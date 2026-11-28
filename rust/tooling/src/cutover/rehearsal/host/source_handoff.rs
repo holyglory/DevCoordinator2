@@ -112,7 +112,9 @@ impl Fixture {
         if old != self.input.work_root.join("source") {
             return Err("source handoff fixture cannot select a real canonical checkout".into());
         }
-        let new = self.input.work_root.join("relocated-source");
+        let declared_source = self.input.work_root.join("approved-source");
+        directory(&declared_source, 0o711, (0, 0))?;
+        let new = declared_source.join("primary");
         required(
             self.runner.as_ref(),
             Path::new("/usr/bin/chown"),
@@ -140,9 +142,15 @@ impl Fixture {
                 &envelope(3, operation, params),
             )
         };
-        let registered = data(call(
-            OperationId::RepositoryRegister,
-            serde_json::json!({"path":old}),
+        // Reproduce the historical root-attributed registration while the
+        // pinned physical source still belongs to the explicit non-root owner.
+        let registered = data(super::super::request(
+            &self.layout.socket_path,
+            &envelope(
+                3,
+                OperationId::RepositoryRegister,
+                serde_json::json!({"path":old}),
+            ),
         )?)?;
         let repository = registered["repository_id"]
             .as_str()
@@ -152,10 +160,78 @@ impl Fixture {
             .as_str()
             .ok_or("source fixture registration has no worktree identity")?
             .to_owned();
+        let linked_parent = self.input.work_root.join("native-checkouts");
+        directory(
+            &linked_parent,
+            0o750,
+            (self.input.caller_uid, self.input.caller_gid),
+        )?;
+        let linked = linked_parent.join("distinct-native-checkout");
+        required(
+            self.runner.as_ref(),
+            Path::new("/usr/bin/setpriv"),
+            vec![
+                format!("--reuid={}", self.input.caller_uid).into(),
+                format!("--regid={}", self.input.caller_gid).into(),
+                "--init-groups".into(),
+                "--reset-env".into(),
+                "--".into(),
+                "/usr/bin/git".into(),
+                "-C".into(),
+                old.as_os_str().to_owned(),
+                "-c".into(),
+                "core.hooksPath=/dev/null".into(),
+                "-c".into(),
+                "core.fsmonitor=false".into(),
+                "worktree".into(),
+                "add".into(),
+                "--quiet".into(),
+                "-b".into(),
+                format!("handoff-native-{}", self.marker.namespace).into(),
+                "--".into(),
+                linked.as_os_str().to_owned(),
+            ],
+        )?;
+        let dirty_value = b"valuable dirty work in a distinct linked native checkout\n";
+        install::atomic_file(
+            &linked.join("dirty-survives.txt"),
+            dirty_value,
+            0o644,
+            Some((self.input.caller_uid, self.input.caller_gid)),
+        )?;
+        let linked_registration = data(call(
+            OperationId::RepositoryRegister,
+            serde_json::json!({"path":linked}),
+        )?)?;
+        let linked_id = linked_registration["worktree_id"]
+            .as_str()
+            .ok_or("distinct native checkout has no registered identity")?
+            .to_owned();
+        let fixture_database =
+            devcoordinator2_control::database::Database::connect_existing(&self.native_config()?)
+                .map_err(|_| "legacy principal fixture observer is unavailable")?;
+        let registered_uid = fixture_database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT registered_by_uid FROM repositories WHERE repository_id=$1",
+                        [&repository],
+                        |row| row.get::<_, u32>(0),
+                    )
+                    .map_err(devcoordinator2_control::database::DatabaseError::from)
+            })
+            .map_err(|_| "legacy principal fixture registration cannot be observed")?;
+        if registered_uid != 0 {
+            return Err("legacy source fixture did not preserve its UID0 attribution".into());
+        }
+        drop(fixture_database);
+        if linked_id == worktree || linked_registration["repository_id"] != repository {
+            return Err("distinct linked native checkout did not retain an independent worktree identity in its source repository".into());
+        }
         let project = "installer-source-handoff";
         data(call(
             OperationId::ProjectConfigure,
-            serde_json::json!({"project_id":project,"expected_revision":0,"name":"Canonical source fixture","slug":"canonical-source-fixture","roots":[{"kind":"source","label":"Fixture sources","path":self.input.work_root}],"repositories":[{"repository_id":repository,"name":"Canonical source","default_branch":"main","physical_repository_ids":[repository]}]}),
+            serde_json::json!({"project_id":project,"expected_revision":0,"name":"Canonical source fixture","slug":"canonical-source-fixture","roots":[{"kind":"source","label":"Approved destination","path":declared_source}],"repositories":[{"repository_id":repository,"name":"Canonical source","default_branch":"main","physical_repository_ids":[repository]}]}),
         )?)?;
         let checkout = data(call(
             OperationId::ProjectCheckoutGet,
@@ -279,6 +355,20 @@ impl Fixture {
             &trial.transaction_dir.join("canonical-source-handoff.json"),
             0,
         )?;
+        if handoff
+            .pointer("/source_proof/owner_uid")
+            .and_then(Value::as_u64)
+            != Some(u64::from(self.input.caller_uid))
+            || handoff
+                .pointer("/source_proof/owner_gid")
+                .and_then(Value::as_u64)
+                != Some(u64::from(self.input.caller_gid))
+        {
+            return Err(
+                "UID0 source attribution did not retain the prepared non-root execution principal"
+                    .into(),
+            );
+        }
         if !error.contains("without replacing the intact database")
             || !edge_fault.contains("EDGE_BASE_DOMAIN is required")
             || handoff["rollback_from"] != "pointers_applied"
@@ -298,8 +388,21 @@ impl Fixture {
         {
             return Err("source handoff rollback replaced the original physical checkout".into());
         }
+        if std::fs::read(linked.join("dirty-survives.txt"))
+            .ok()
+            .as_deref()
+            != Some(dirty_value.as_slice())
+        {
+            return Err(
+                "canonical source rollback lost dirty work in the distinct linked checkout".into(),
+            );
+        }
         report.checks.push(
             "canonical_source_handoff_failure_returns_original_folder_links_registry_and_authority"
+                .into(),
+        );
+        report.checks.push(
+            "uid0_canonical_registration_uses_the_pinned_prepared_nonroot_execution_principal"
                 .into(),
         );
         self.systemctl(&["stop", &self.layout.daemon_unit])?;
@@ -330,6 +433,7 @@ impl Fixture {
             );
         }
         report.checks.push("canonical_source_interruption_replay_preserves_replacement_paths_and_recovers_original_source".into());
+        report.checks.push("canonical_source_return_rename_interruption_repairs_all_captured_native_and_private_git_links".into());
         let mut success = self.layout.clone();
         success.transaction_dir = self.input.work_root.join("cutover/source-handoff-success");
         success.source_handoff = Some(request);
@@ -372,6 +476,26 @@ impl Fixture {
             if observed["worktree_id"] != id || observed["repository_id"] != repository {
                 return Err("registered installer snapshot identity changed during canonical source handoff".into());
             }
+        }
+        let observed_linked = data(client_as(
+            &helper,
+            &self.layout.socket_path,
+            self.input.caller_uid,
+            self.input.caller_gid,
+            &envelope(
+                3,
+                OperationId::RepositoryRegister,
+                serde_json::json!({"path":linked}),
+            ),
+        )?)?;
+        if observed_linked["worktree_id"] != linked_id
+            || observed_linked["repository_id"] != repository
+            || std::fs::read(linked.join("dirty-survives.txt"))
+                .ok()
+                .as_deref()
+                != Some(dirty_value.as_slice())
+        {
+            return Err("canonical source handoff changed the distinct native checkout identity, repaired Git binding or dirty work".into());
         }
         if option_env!("DEVCOORDINATOR2_INSTALLER_BUILD") == Some("1") {
             let probe = self.input.work_root.join("bin/source-path-probe.mjs");
@@ -464,7 +588,7 @@ impl Fixture {
         }
         let moved = devcoordinator2_api::project::relocation::Prepare {
             old_path: path_text(&new)?,
-            new_path: path_text(&old)?,
+            new_path: path_text(&declared_source.join("forbidden-second-move"))?,
             expected_checkout_revision: revision + 2,
             idempotency_key: "online-return-must-refuse".into(),
             ..success.source_handoff.as_ref().unwrap().relocation.clone()

@@ -4,7 +4,7 @@ use super::*;
 use crate::skill_links::{self, PolicyTarget, SkillInstallationStatus};
 use devcoordinator2_api::project::relocation;
 use devcoordinator2_control::database::{Database, DatabaseConfig, DatabaseError};
-use devcoordinator2_control::repository::OfflineSourceRelocation;
+use devcoordinator2_control::repository::{OfflineSourceProof, OfflineSourceRelocation};
 use std::collections::BTreeMap;
 
 const JOURNAL: &str = "canonical-source-handoff.json";
@@ -35,6 +35,8 @@ struct Journal {
     status: String,
     #[serde(default)]
     rollback_from: Option<String>,
+    #[serde(default)]
+    source_proof: Option<OfflineSourceProof>,
 }
 
 pub fn read_request(path: &Path, owner: u32) -> Result<Request, String> {
@@ -305,15 +307,14 @@ fn rename(source: &Path, target: &Path) -> Result<(), String> {
 
 fn repair(
     path: &Path,
-    uid: u32,
+    principal: (u32, u32),
     root_snapshots: bool,
     runner: &dyn CommandRunner,
 ) -> Result<(), String> {
+    let (uid, gid) = principal;
     if uid == 0 {
         return Err("canonical source Git repair requires its non-root registered owner".into());
     }
-    let gid = devcoordinator2_control::systemd::primary_gid(uid)
-        .map_err(|_| "canonical source execution account is unavailable")?;
     let mut args = vec![
         "-C".into(),
         path.as_os_str().to_owned(),
@@ -430,11 +431,15 @@ pub(super) fn apply(
         .for_database(&config.postgres.database_name);
     let database = Database::connect_existing(&db_config)
         .map_err(|_| "private candidate authority is unavailable")?;
-    let (name,uid)=database.read(|connection|{
-        let name=connection.query_row("SELECT current_database()",[],|row|row.get::<_,String>(0))?;
-        let uid=connection.query_row("SELECT registered_by_uid FROM repositories WHERE repository_id=$1 AND root_path=$2",(&request.relocation.repository_id,&request.relocation.old_path),|row|row.get::<_,u32>(0))?;
-        Ok((name,uid))
-    }).map_err(|_:DatabaseError|"canonical source does not match the candidate registry")?;
+    let name = database
+        .read(|connection| {
+            connection
+                .query_row("SELECT current_database()", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(DatabaseError::from)
+        })
+        .map_err(|_| "canonical source candidate identity cannot be observed")?;
     if name != config.postgres.database_name {
         return Err("canonical source handoff cannot mutate the running authority".into());
     }
@@ -449,6 +454,16 @@ pub(super) fn apply(
     }
     let receipt = offline
         .prepare(request.relocation.clone(), &caller())
+        .map_err(|error| error.message)?;
+    let reference = relocation::Reference {
+        relocation_id: receipt.relocation_id.clone(),
+        expected_fingerprint: receipt.fingerprint.clone(),
+    };
+    let source_proof = offline
+        .prepared_source_proof(&reference, &caller())
+        .map_err(|error| error.message)?;
+    let principal = source_proof
+        .execution_principal()
         .map_err(|error| error.message)?;
     let mut targets = request.policy_targets.clone();
     let plan = skill_links::build_skill_link_plan(old, &request.skill_roots, None)
@@ -470,12 +485,18 @@ pub(super) fn apply(
         policy_digest: None,
         status: "prepared".into(),
         rollback_from: None,
+        source_proof: Some(source_proof),
     };
     save(&config.transaction_dir, &journal, owner)?;
     rename(old, new)?;
     journal.status = "source_moved".into();
     save(&config.transaction_dir, &journal, owner)?;
-    repair(new, uid, !request.installer_snapshots.is_empty(), runner)?;
+    repair(
+        new,
+        principal,
+        !request.installer_snapshots.is_empty(),
+        runner,
+    )?;
     for source in &request.installer_snapshots {
         let mut moved = source.clone();
         moved.repository = new.to_path_buf();
@@ -484,10 +505,6 @@ pub(super) fn apply(
     if install::validate_live_checkout(new, false, runner)? != manifest.source_commit {
         return Err("moved canonical source is no longer the exact clean main candidate".into());
     }
-    let reference = relocation::Reference {
-        relocation_id: receipt.relocation_id,
-        expected_fingerprint: receipt.fingerprint,
-    };
     offline
         .verify(reference.clone(), &caller())
         .map_err(|error| error.message)?;
@@ -565,14 +582,14 @@ pub(super) fn rollback(
     if snapshot.status == "committed" {
         return Err("canonical source has admitted writes; recover the current installation without reversing its source".into());
     }
-    if journal.status == "rolled_back" {
-        return Ok(());
-    }
+    let already_rolled_back = journal.status == "rolled_back";
+    let proof=journal.source_proof.clone().ok_or("legacy source handoff journal has no captured native proof; preserve the installation guard for reviewed recovery")?;
+    let principal = proof.execution_principal().map_err(|error| error.message)?;
     journal
         .rollback_from
         .get_or_insert_with(|| journal.status.clone());
     save(transaction, &journal, owner)?;
-    if let Some(digest) = &journal.policy_digest {
+    if !already_rolled_back && let Some(digest) = &journal.policy_digest {
         skill_links::rollback_policy_transaction(
             &transaction.join("canonical-policy-links"),
             digest,
@@ -580,7 +597,7 @@ pub(super) fn rollback(
         .map_err(|error| error.to_string())?;
     }
     let skills = transaction.join("canonical-skill-links");
-    if skills.exists() {
+    if !already_rolled_back && skills.exists() {
         skill_links::rollback_skill_links(&skills, false).map_err(|error| error.to_string())?;
     }
     let old = Path::new(&journal.request.relocation.old_path);
@@ -592,16 +609,24 @@ pub(super) fn rollback(
             == Some(journal.source_identity.as_str())
     };
     if !old.exists() && matches(new) {
-        let uid = install::checkout_build_identity(new)?.uid;
         rename(new, old)?;
-        repair(
-            old,
-            uid,
-            !journal.request.installer_snapshots.is_empty(),
-            runner,
-        )?;
     } else if !matches(old) || new.exists() {
         return Err("canonical source recovery paths changed; preserve both paths and the installation guard".into());
+    }
+    // A previous attempt may have returned the primary before dying during
+    // repair. The complete captured membership must be repaired on every retry.
+    proof
+        .verify_repair_targets(old)
+        .map_err(|error| error.message)?;
+    repair(
+        old,
+        principal,
+        !journal.request.installer_snapshots.is_empty(),
+        runner,
+    )?;
+    proof.verify_original(old).map_err(|error| error.message)?;
+    for source in &journal.request.installer_snapshots {
+        install::edge_source::verify(source, runner)?;
     }
     if install::validate_live_checkout(old, false, runner)? != journal.source_commit {
         return Err(
@@ -689,7 +714,11 @@ pub(super) fn rehearse_interrupted_recovery(
     if !old.starts_with(&root) || !new.starts_with(&root) {
         return Err("source interruption fixture escapes its owned root".into());
     }
-    let uid = install::checkout_build_identity(&old)?.uid;
+    let proof = journal
+        .source_proof
+        .clone()
+        .ok_or("interruption fixture has no prepared native proof")?;
+    let principal = proof.execution_principal().map_err(|error| error.message)?;
     journal.status = "source_moved".into();
     journal.rollback_from = None;
     journal.policy_digest = None;
@@ -701,7 +730,7 @@ pub(super) fn rehearse_interrupted_recovery(
     rename(&old, &new)?;
     repair(
         &new,
-        uid,
+        principal,
         !journal.request.installer_snapshots.is_empty(),
         runner,
     )?;
@@ -725,6 +754,37 @@ pub(super) fn rehearse_interrupted_recovery(
             != journal.source_identity
     {
         return Err("interrupted source recovery failed its physical identity proof".into());
+    }
+    let return_replay = root.join("cutover/source-handoff-return-rename-replay");
+    if return_replay.exists() {
+        return Err("return-rename interruption fixture already exists".into());
+    }
+    install::ensure_owned_directory(&return_replay, 0o700, (0, 0))?;
+    journal.status = "source_moved".into();
+    journal.rollback_from = None;
+    save(&return_replay, &journal, (0, 0))?;
+    let mut returned_snapshot = read_snapshot(completed, 0)?;
+    returned_snapshot.status = "prepared".into();
+    returned_snapshot.transaction_dir = path_text(&return_replay)?;
+    write_snapshot(&returned_snapshot, "prepared", (0, 0))?;
+    rename(&old, &new)?;
+    repair(
+        &new,
+        principal,
+        !journal.request.installer_snapshots.is_empty(),
+        runner,
+    )?;
+    // Simulate process death after the return rename, before linked worktrees
+    // or root-private pins have been repaired.
+    rename(&new, &old)?;
+    if proof.verify_original(&old).is_ok() {
+        return Err("return-rename fault did not leave captured Git links unrepaired".into());
+    }
+    rollback(&return_replay, runner, (0, 0))?;
+    proof.verify_original(&old).map_err(|error| error.message)?;
+    let returned = finalize::private(&return_replay.join(JOURNAL), 0)?;
+    if returned["status"] != "rolled_back" {
+        return Err("resumed return-rename recovery did not publish a verified rollback".into());
     }
     Ok(())
 }

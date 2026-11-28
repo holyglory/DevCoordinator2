@@ -5,6 +5,8 @@ mod docker_engine;
 mod evidence;
 mod lifecycle;
 mod mounts;
+#[cfg(test)]
+mod relocation_tests;
 mod revalidate;
 mod sources;
 #[doc(hidden)]
@@ -629,9 +631,22 @@ pub(super) fn candidate(
 ) -> Result<Record, ProtocolError> {
     let encoded = json(&locator)?;
     let fingerprint = hash(encoded.as_bytes());
+    let relocated_key = crate::storage::model::relocated_locator_key(&locator)?;
+    if !context.relocated_artifact_ids.contains_key(&fingerprint)
+        && relocated_key
+            .as_ref()
+            .is_some_and(|key| context.relocated_identity_conflicts.contains(key))
+    {
+        return Err(blocked("relocated_storage_identity_ambiguous"));
+    }
     let id = context
         .relocated_artifact_ids
         .get(&fingerprint)
+        .or_else(|| {
+            relocated_key
+                .as_ref()
+                .and_then(|key| context.relocated_artifact_ids.get(key))
+        })
         .cloned()
         .unwrap_or_else(|| stable_id("sa", encoded.as_bytes()));
     Ok(Record {
@@ -799,12 +814,16 @@ pub(crate) fn processes_reference(paths: &[PathBuf]) -> Result<bool, ProtocolErr
                 for item in fd {
                     match item {
                         Ok(item) => links.push(item.path()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                || e.raw_os_error() == Some(libc::ESRCH) => {}
                         Err(_) => return Err(unavailable("process_inventory_incomplete")),
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) => {}
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
         }
         for link in links {
@@ -814,10 +833,11 @@ pub(crate) fn processes_reference(paths: &[PathBuf]) -> Result<bool, ProtocolErr
                 }
                 Ok(_) => {}
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                    ) => {}
+                    if e.raw_os_error() == Some(libc::ESRCH)
+                        || matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                        ) => {}
                 Err(_) => return Err(unavailable("process_inventory_incomplete")),
             }
         }
@@ -832,7 +852,11 @@ pub(crate) fn processes_reference(paths: &[PathBuf]) -> Result<bool, ProtocolErr
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // An opened proc file can report ESRCH if its original task exits
+            // before read. This proves disappearance, never scan permission.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) => {}
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
         }
     }

@@ -405,16 +405,17 @@ impl CheckoutSnapshotCursor {
                     && stat.st_nlink > 1;
             }
             let kind = unix::FileType::from_raw_mode(stat.st_mode);
+            let inert = super::uv_git_sentinel(&frame.directory, &name, &stat);
             let protected = super::super::protected_metadata_name(&name)
                 || super::super::checkout_entry_protected(
-                    &relative,
-                    kind == unix::FileType::Directory,
+                    if inert { &frame.relative } else { &relative },
+                    inert || kind == unix::FileType::Directory,
                 );
             if protected {
                 self.protected = true;
                 continue;
             }
-            if name == ".git" && !frame.relative.as_os_str().is_empty() {
+            if name == ".git" && !frame.relative.as_os_str().is_empty() && !inert {
                 self.nested_git = true;
             }
             match kind {

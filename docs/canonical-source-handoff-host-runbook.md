@@ -33,6 +33,25 @@ or inserting an old-root compatibility symlink is not a supported shortcut.
 
 ## Prepare the integrated source and external release
 
+First reconcile any disagreement between the protected installed manifest and
+the independently observed running release. A verified older manifest proves
+its recorded files, not the daemon currently executing. Match the live process
+start identity and executable inode, effective service fragments and drop-ins,
+active executable links, all four freshly hashed and stamped binaries, and
+protected source lineage. A build-user-owned manifest beside a release is an
+untrusted inventory until those independent proofs support the separate
+source-owned active-release recovery procedure and its private receipt.
+
+Keep runtime adoption distinct from authority activation. The protected native
+authority marker and its existing transaction may still correctly describe an
+earlier database activation. Preserve that marker and historical receipts, and
+retain the original protected manifest byte for byte in private repair history
+before replacing the active manifest. Do not rewrite authority lineage
+to describe a binary-only change. Complete the separate active-release recovery
+workstream before using the recorded prior release for this runbook's first
+activation. Ordinary `install verify`, `install location`, `repair-edge-source`
+or a new activation are not substitutes for reconciling that drift.
+
 Coordinate the sole installer slot. Inspect the current native drain/owner and
 active work immediately before any publication or canonical fast-forward;
 `/run/devcoordinator2/test-drain.json` belongs to that existing admission boundary.
