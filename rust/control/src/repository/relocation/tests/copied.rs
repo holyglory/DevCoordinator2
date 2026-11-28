@@ -271,7 +271,13 @@ fn real_copy_rehashes_a_protected_target_before_resuming_any_source_unlink() {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_copy_refuses_changed_content_replacement_and_reused_old_path() {
-    for mutation in ["content", "replacement", "old"] {
+    for mutation in [
+        "content",
+        "replacement",
+        "file_identity",
+        "index_identity",
+        "old",
+    ] {
         let fixture = CopyWorld::new();
         let world = &fixture.world;
         let prepared = fixture.prepared();
@@ -286,6 +292,29 @@ fn real_copy_refuses_changed_content_replacement_and_reused_old_path() {
             let replaced = fixture.destination.path().join("replaced");
             std::fs::rename(&world.new, &replaced).unwrap();
             fixture.copy();
+        } else if matches!(mutation, "file_identity" | "index_identity") {
+            let path = if mutation == "file_identity" {
+                world.new.join("tracked.txt")
+            } else {
+                world.new.join(".git/index")
+            };
+            let parent = path.parent().unwrap();
+            let modified = std::fs::metadata(parent).unwrap().modified().unwrap();
+            let displaced = fixture.destination.path().join("verified-entry-original");
+            std::fs::rename(&path, &displaced).unwrap();
+            assert!(
+                Command::new("/usr/bin/cp")
+                    .args(["-a", "--"])
+                    .arg(&displaced)
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::File::open(parent)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
         } else {
             test_fault::phase(&world.registry, &prepared, "SourceRemoved");
             assert!(
@@ -651,4 +680,565 @@ fn real_copy_rejects_metadata_acl_or_attribute_drift_without_retiring_original()
         );
         assert!(world.new.exists());
     }
+}
+
+fn evidence_directories(world: &World) -> Vec<PathBuf> {
+    std::fs::read_dir(world.old.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".dc2-relocation-")
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_primary_preserves_an_external_linked_sibling_and_legacy_source_binding() {
+    let fixture = CopyWorld::new();
+    let world = &fixture.world;
+    let sibling = world.old.with_file_name("external-linked");
+    let linked = world.add_linked(&sibling);
+    write_owned(sibling.join("tracked.txt"), "sibling valuable dirty work\n");
+    // Only the destination is declared. The exact current project/native source
+    // binding authorizes leaving legacy storage without widening project roots.
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "DELETE FROM project_roots WHERE project_id='p-relocation' AND root_id='root'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unowned = world.old.with_file_name("unowned");
+    std::fs::create_dir(&unowned).unwrap();
+    own(&unowned);
+    git(&unowned, &["init", "-q", "-b", "main"]);
+    write_owned(unowned.join("valuable.txt"), "unowned source\n");
+    let mut invalid = world.request.clone();
+    invalid.old_path = unowned.to_string_lossy().into_owned();
+    assert!(
+        world
+            .registry
+            .relocate_prepare(invalid, &world.caller)
+            .unwrap_err()
+            .message
+            .contains("project checkout, physical repository and source path do not match")
+    );
+    assert!(unowned.join("valuable.txt").exists() && evidence_directories(world).is_empty());
+    let original = native_identity(
+        &resolve_worktree(&sibling, Some((world.caller.uid, world.caller.gid))).unwrap(),
+    )
+    .unwrap();
+    let prepared = fixture.prepared();
+    fixture.copy();
+    world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert!(world.old.exists());
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    let current = resolve_worktree(&sibling, Some((world.caller.uid, world.caller.gid))).unwrap();
+    assert_eq!(current.repository_root, world.new);
+    assert_eq!(
+        native_identity(&current).unwrap().worktree_root,
+        original.worktree_root
+    );
+    assert_eq!(
+        world.observe(&sibling).unwrap(),
+        (linked.repository_id, linked.worktree_id)
+    );
+    assert_eq!(
+        world.observe(&world.new).unwrap(),
+        (
+            world.registered.repository_id.clone(),
+            world.registered.worktree_id.clone()
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("tracked.txt")).unwrap(),
+        "sibling valuable dirty work\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(world.new.join("tracked.txt")).unwrap(),
+        "valuable dirty work\n"
+    );
+    assert!(!world.old.exists());
+    assert!(evidence_directories(world).is_empty());
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_preserves_shared_and_private_git_lock_fences_without_orphan_evidence() {
+    for linked in [false, true] {
+        let mut fixture = CopyWorld::new();
+        let lock = if linked {
+            let old = fixture.world.old.with_file_name("linked");
+            let registered = fixture.world.add_linked(&old);
+            fixture.world.request.worktree_id = registered.worktree_id;
+            fixture.world.request.old_path = old.to_string_lossy().into_owned();
+            fixture.world.old = old;
+            let info = resolve_worktree(
+                &fixture.world.old,
+                Some((fixture.world.caller.uid, fixture.world.caller.gid)),
+            )
+            .unwrap();
+            let native = native_identity(&info).unwrap();
+            info.repository_root
+                .join(".git")
+                .join(native.git_relative)
+                .join("index.lock")
+        } else {
+            fixture.world.old.join(".git/index.lock")
+        };
+        write_owned(&lock, "unresolved Git lock\n");
+        let error = fixture
+            .world
+            .registry
+            .relocate_prepare(fixture.world.request.clone(), &fixture.world.caller)
+            .unwrap_err();
+        assert!(error.message.contains("Git lock"), "{}", error.message);
+        assert!(evidence_directories(&fixture.world).is_empty());
+        assert!(lock.exists() && fixture.world.old.exists() && !fixture.world.new.exists());
+        std::fs::remove_file(lock).unwrap();
+        write_owned(
+            fixture.world.old.join("ordinary.lock"),
+            "source data, not Git metadata\n",
+        );
+        let sibling_lock = if linked {
+            let info = resolve_worktree(
+                &fixture.world.old,
+                Some((fixture.world.caller.uid, fixture.world.caller.gid)),
+            )
+            .unwrap();
+            let lock = info.repository_root.join(".git/index.lock");
+            write_owned(&lock, "unrelated primary checkout lock\n");
+            Some(lock)
+        } else {
+            None
+        };
+        let prepared = fixture.prepared();
+        fixture
+            .world
+            .registry
+            .relocate_cancel(World::reference(&prepared), &fixture.world.caller)
+            .unwrap();
+        if let Some(lock) = sibling_lock {
+            assert!(lock.exists());
+            std::fs::remove_file(lock).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_rejected_prepare_and_idempotent_winner_retire_only_unused_evidence() {
+    for fault in [
+        test_fault::PrepareFault::Revision,
+        test_fault::PrepareFault::Winner,
+        test_fault::PrepareFault::Ambiguous,
+    ] {
+        let fixture = CopyWorld::new();
+        let world = &fixture.world;
+        test_fault::prepare(&world.old, fault);
+        let result = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller);
+        if matches!(fault, test_fault::PrepareFault::Revision) {
+            assert!(result.unwrap_err().message.contains("checkout changed"));
+            assert!(evidence_directories(world).is_empty());
+            world
+                .database
+                .read(|connection| {
+                    let count: u32 = connection.query_row(
+                        "SELECT count(*) FROM repository_relocations",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(count, 0);
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            let prepared = if matches!(fault, test_fault::PrepareFault::Ambiguous) {
+                assert!(result.unwrap_err().message.contains("ambiguous"));
+                world
+                    .registry
+                    .relocate_prepare(world.request.clone(), &world.caller)
+                    .unwrap()
+            } else {
+                result.unwrap()
+            };
+            let evidence = evidence_directories(world);
+            assert_eq!(evidence.len(), 1);
+            assert!(
+                evidence[0]
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(&prepared.relocation_id)
+            );
+            world
+                .registry
+                .relocate_cancel(World::reference(&prepared), &world.caller)
+                .unwrap();
+            assert!(evidence_directories(world).is_empty());
+        }
+        assert!(world.old.join("tracked.txt").exists() && !world.new.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_late_source_use_retires_only_its_unregistered_prepare_evidence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut fixture = CopyWorld::new();
+    let world = &mut fixture.world;
+    let checks = AtomicUsize::new(0);
+    let child = Arc::new(std::sync::Mutex::new(None::<std::process::Child>));
+    let holder = child.clone();
+    let path = world.old.clone();
+    let owner = world.caller.clone();
+    world.registry.additional_archive_blockers = Arc::new(move |_: &str, current: &Path| {
+        if current == path && checks.fetch_add(1, Ordering::SeqCst) == 1 {
+            *holder.lock().unwrap() = Some(
+                Command::new("/usr/bin/setpriv")
+                    .args([
+                        format!("--reuid={}", owner.uid),
+                        format!("--regid={}", owner.gid),
+                    ])
+                    .args(["--init-groups", "--reset-env", "--", "/usr/bin/sleep", "60"])
+                    .current_dir(&path)
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        Ok(None)
+    });
+    let refused = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller);
+    let mut process = child.lock().unwrap().take().unwrap();
+    process.kill().unwrap();
+    process.wait().unwrap();
+    assert!(refused.unwrap_err().message.contains("active_process"));
+    assert!(evidence_directories(world).is_empty());
+    assert!(world.old.join("tracked.txt").exists() && !world.new.exists());
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_changed_destination_authority_preserves_complete_original_before_retirement() {
+    for (phase, changed_revision) in [
+        ("BothHeld", false),
+        ("BothHeld", true),
+        ("SourceRemoved", false),
+    ] {
+        let fixture = CopyWorld::new();
+        let world = &fixture.world;
+        let prepared = fixture.prepared();
+        fixture.copy();
+        test_fault::phase(&world.registry, &prepared, phase);
+        assert!(
+            world
+                .registry
+                .relocate_commit(World::reference(&prepared), &world.caller)
+                .unwrap_err()
+                .message
+                .contains("injected")
+        );
+        world.database.transaction(|connection| {
+            if changed_revision {connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)) WHERE project_id='p-relocation' AND worktree_id=$1",[&world.registered.worktree_id])?;}
+            else {connection.execute("DELETE FROM project_roots WHERE project_id='p-relocation' AND root_id='copy-destination'",[])?;}
+            Ok(())
+        }).unwrap();
+        let error = world
+            .registry
+            .relocate_commit(World::reference(&prepared), &world.caller)
+            .unwrap_err();
+        assert!(
+            error.message.contains("destination is outside"),
+            "{}",
+            error.message
+        );
+        let (original, target) = test_fault::paths(&world.registry, &prepared);
+        if phase == "BothHeld" {
+            assert_eq!(
+                std::fs::read_to_string(original.join("tracked.txt")).unwrap(),
+                "valuable dirty work\n"
+            );
+            assert!(
+                original.join("untracked.txt").exists()
+                    && original.join("ignored/cache.bin").exists()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(target.join("tracked.txt")).unwrap(),
+            "valuable dirty work\n"
+        );
+        assert!(!world.new.exists());
+        world.database.transaction(|connection| {
+            if changed_revision {connection.execute("UPDATE project_checkouts SET revision=$1,record_json=jsonb_set(record_json,'{revision}',to_jsonb($1::bigint)) WHERE project_id='p-relocation' AND worktree_id=$2",(prepared.checkout_revision,&world.registered.worktree_id))?;}
+            else {connection.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('p-relocation','copy-destination','source','Destination',$1)",[fixture.destination.path().to_string_lossy().into_owned()])?;}
+            Ok(())
+        }).unwrap();
+        world
+            .registry
+            .relocate_commit(World::reference(&prepared), &world.caller)
+            .unwrap();
+        assert!(!world.old.exists());
+    }
+}
+
+fn attach_artifact(
+    world: &mut World,
+    path: &Path,
+    id: &str,
+) -> devcoordinator2_api::project::artifacts::Association {
+    let metadata = std::fs::metadata(path).unwrap();
+    let measured = crate::storage::fs::measure(path).unwrap();
+    let record = serde_json::json!({
+        "artifact":{"artifact_id":id,"revision":1,"repository_id":world.registered.repository_id,"name":id,"kind":"build_output","effect":"rebuildable","ownership":"recognized","accounting_id":crate::storage::hash(id.as_bytes()),"filesystem_id":format!("fs-{}",metadata.dev()),"allocated_bytes":measured.bytes,"observed_since_ms":0,"safety":"needs_review","reasons":[],"protected":false,"deletable":false,"automatic_eligible":false,"dependencies":[],"aliases":[]},
+        "resource_key":format!("fs:{}:{}",metadata.dev(),metadata.ino()),"ancestor_keys":[],
+        "locator":{"type":"directory","path":path,"root":world._temporary.path(),"git_root":world.old,"device":metadata.dev(),"inode":metadata.ino()},
+        "fingerprint":"fixture","last_activity_signature":"fixture","discovered_effect":"rebuildable","disposal_approved":false,"blockers":[],"recovery_verified":false,
+        "private_aliases":[path,world.old.with_file_name(format!("historical-{id}"))]
+    });
+    serde_json::from_value::<crate::storage::model::Record>(record.clone()).unwrap();
+    world.database.transaction(|connection| {connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES($1,$2,'build_output',1,$3,0)",(id,&world.registered.repository_id,record.to_string()))?;Ok(())}).unwrap();
+    let projects =
+        crate::project::ProjectService::new(world.database.clone(), world.registry.clone());
+    let association = projects
+        .adopt_artifact(
+            devcoordinator2_api::project::artifacts::Adopt {
+                project_id: "p-relocation".into(),
+                worktree_id: world.registered.worktree_id.clone(),
+                artifact_id: id.into(),
+                expected_checkout_revision: world.request.expected_checkout_revision as u32,
+                expected_artifact_revision: 1,
+                expected_revision: 0,
+                ownership: "shared".into(),
+                idempotency_key: format!("adopt-{id}"),
+            },
+            &world.caller,
+        )
+        .unwrap();
+    assert!(association.identity_valid && association.active);
+    world.request.expected_checkout_revision=world.database.read(|connection| connection.query_row("SELECT revision FROM project_checkouts WHERE project_id='p-relocation' AND worktree_id=$1",[&world.registered.worktree_id],|row| row.get::<_,u64>(0)).map_err(DatabaseError::from)).unwrap();
+    association
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_rebinds_attached_artifacts_and_preserves_external_accounting_aliases_and_leases() {
+    let mut fixture = CopyWorld::new();
+    let internal = fixture.world.old.join("build-output");
+    std::fs::create_dir(&internal).unwrap();
+    own(&internal);
+    write_owned(internal.join("valuable.bin"), "built internal data\n");
+    let external = fixture.world.old.with_file_name("external-output");
+    std::fs::create_dir(&external).unwrap();
+    own(&external);
+    write_owned(external.join("valuable.bin"), "external build data\n");
+    let internal_association = attach_artifact(&mut fixture.world, &internal, "sa-copy-internal");
+    let external_association = attach_artifact(&mut fixture.world, &external, "sa-copy-external");
+    let before_internal = std::fs::metadata(&internal).unwrap();
+    let before_external = std::fs::metadata(&external).unwrap();
+    let world = &fixture.world;
+    world.database.transaction(|connection| {connection.execute("INSERT INTO storage_leases(lease_id,actor,lease_json,expires_at_ms) VALUES('copy-artifact-lease','fixture','{\"artifact_ids\":[\"sa-copy-internal\"]}',9223372036854775807)",[])?;Ok(())}).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap_err()
+            .message
+            .contains("resource lease")
+    );
+    assert!(internal.join("valuable.bin").exists() && evidence_directories(world).is_empty());
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "DELETE FROM storage_leases WHERE lease_id='copy-artifact-lease'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let prepared = fixture.prepared();
+    fixture.copy();
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    let after_internal = std::fs::metadata(world.new.join("build-output")).unwrap();
+    assert_ne!(before_internal.dev(), after_internal.dev());
+    let projects =
+        crate::project::ProjectService::new(world.database.clone(), world.registry.clone());
+    let associations = projects
+        .artifact_associations(
+            devcoordinator2_api::project::artifacts::List {
+                project_id: "p-relocation".into(),
+                worktree_id: world.registered.worktree_id.clone(),
+                cursor: None,
+                limit: 20,
+            },
+            &world.caller,
+        )
+        .unwrap();
+    assert_eq!(associations.associations.len(), 2);
+    for prior in [&internal_association, &external_association] {
+        let current = associations
+            .associations
+            .iter()
+            .find(|association| association.association_id == prior.association_id)
+            .unwrap();
+        assert!(current.identity_valid && current.active);
+        assert_eq!(current.ownership, "shared");
+        assert_eq!(current.artifact_id, prior.artifact_id);
+    }
+    world
+        .database
+        .read(|connection| {
+            let records = crate::project::artifacts::active_records(
+                connection,
+                "p-relocation",
+                &world.registered.worktree_id,
+            )?;
+            assert_eq!(records.len(), 2);
+            for record in records {
+                assert_eq!(
+                    record.artifact.accounting_id,
+                    crate::storage::hash(record.artifact.artifact_id.as_bytes())
+                );
+                let crate::storage::model::Locator::Directory {
+                    path,
+                    device,
+                    inode,
+                    root,
+                    git_root,
+                } = &record.locator
+                else {
+                    panic!("directory artifact required")
+                };
+                let expected = if record.artifact.artifact_id == "sa-copy-internal" {
+                    assert_eq!(record.artifact.allocated_bytes, None);
+                    (after_internal.dev(), after_internal.ino())
+                } else {
+                    assert!(record.artifact.allocated_bytes.is_some());
+                    (before_external.dev(), before_external.ino())
+                };
+                assert_eq!((*device, *inode), expected);
+                assert_eq!(
+                    record.resource_key,
+                    format!("fs:{}:{}", expected.0, expected.1)
+                );
+                assert_eq!(
+                    record.artifact.filesystem_id,
+                    Some(format!("fs-{}", expected.0))
+                );
+                assert!(path.starts_with(root));
+                assert_eq!(git_root.as_ref(), Some(&world.new));
+                assert!(
+                    record.private_aliases.contains(
+                        &world
+                            .old
+                            .with_file_name(format!("historical-{}", record.artifact.artifact_id))
+                    )
+                );
+                let projection: String = connection.query_row(
+                    "SELECT projection_resource_key FROM storage_artifacts WHERE artifact_id=$1",
+                    [&record.artifact.artifact_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(projection, record.resource_key);
+                assert!(
+                    !record.artifact.deletable
+                        && record
+                            .blockers
+                            .contains(&"source_relocated_revalidation_required".into())
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(world.new.join("build-output/valuable.bin")).unwrap(),
+        "built internal data\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(external.join("valuable.bin")).unwrap(),
+        "external build data\n"
+    );
+    assert!(!world.old.exists());
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_copy_replaced_attached_artifact_is_preserved_and_never_rebound_from_a_path() {
+    let mut fixture = CopyWorld::new();
+    let artifact = fixture.world.old.join("build-output");
+    std::fs::create_dir(&artifact).unwrap();
+    own(&artifact);
+    write_owned(artifact.join("valuable"), "original artifact\n");
+    let association = attach_artifact(&mut fixture.world, &artifact, "sa-copy-replaced");
+    let retired = fixture.world.old.with_file_name("original-artifact");
+    std::fs::rename(&artifact, &retired).unwrap();
+    std::fs::create_dir(&artifact).unwrap();
+    own(&artifact);
+    write_owned(
+        artifact.join("replacement"),
+        "unreviewed replacement data\n",
+    );
+    let world = &fixture.world;
+    let prepared = fixture.prepared();
+    fixture.copy();
+    let error = world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("associated_artifact_identity_changed_before_copy"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        std::fs::read_to_string(retired.join("valuable")).unwrap(),
+        "original artifact\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(artifact.join("replacement")).unwrap(),
+        "unreviewed replacement data\n"
+    );
+    assert!(world.old.join("tracked.txt").exists());
+    let projects =
+        crate::project::ProjectService::new(world.database.clone(), world.registry.clone());
+    let page = projects
+        .artifact_associations(
+            devcoordinator2_api::project::artifacts::List {
+                project_id: "p-relocation".into(),
+                worktree_id: world.registered.worktree_id.clone(),
+                cursor: None,
+                limit: 20,
+            },
+            &world.caller,
+        )
+        .unwrap();
+    let current = page
+        .associations
+        .iter()
+        .find(|candidate| candidate.association_id == association.association_id)
+        .unwrap();
+    assert!(!current.identity_valid && current.active);
+    assert_eq!(current.revision, association.revision);
 }

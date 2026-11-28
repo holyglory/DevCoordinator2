@@ -388,13 +388,11 @@ pub(super) fn prepare(
     let source = tree::observe(old)?;
     let source_logical = source.logical_digest(&pointers(native))?;
     let head = head(old, (native.owner_uid, native.owner_gid))?;
-    let (_, evidence, evidence_identity) = custody(parent(old)?, id, "source", None)?;
-    let source_manifest = save_manifest(&evidence, "source.json", &source)?;
-    let (admin_manifest, admin_logical, admin_parent) = if let Some(path) = admin_path(native) {
+    let (admin_source, admin_logical, admin_parent) = if let Some(path) = admin_path(native) {
         verify_links(old, old, native, Some(&path))?;
-        let observed = tree::observe(&path)?;
+        let observed = tree::observe_git(&path)?;
         (
-            Some(save_manifest(&evidence, "admin-source.json", &observed)?),
+            Some(observed.clone()),
             Some(observed.logical_digest(&admin_pointers())?),
             Some(directory_identity(parent(&path)?)?),
         )
@@ -406,15 +404,16 @@ pub(super) fn prepare(
         serde_json::to_vec(&(&source_logical, &admin_logical, &head))
             .map_err(|_| fail("copy fingerprint cannot be encoded"))?,
     ));
-    let proof = Proof {
+    let (_, evidence, evidence_identity) = custody(parent(old)?, id, "source", None)?;
+    let mut proof = Proof {
         version: 1,
         id: id.into(),
         source_parent,
         target_parent,
         evidence: evidence_identity,
-        source_manifest,
+        source_manifest: String::new(),
         source_logical,
-        admin_manifest,
+        admin_manifest: None,
         admin_logical,
         fingerprint,
         head,
@@ -425,8 +424,18 @@ pub(super) fn prepare(
         target_manifest: None,
         held_admin_manifest: None,
     };
-    verify_parents(&proof, old, new)?;
-    Ok(proof)
+    let result = (|| {
+        proof.source_manifest = save_manifest(&evidence, "source.json", &source)?;
+        if let Some(admin) = &admin_source {
+            proof.admin_manifest = Some(save_manifest(&evidence, "admin-source.json", admin)?);
+        }
+        verify_parents(&proof, old, new)?;
+        Ok(proof.clone())
+    })();
+    if result.is_err() {
+        discard_unused(old, &proof)?;
+    }
+    result
 }
 
 pub(super) fn fingerprint(proof: &Proof) -> &str {
@@ -435,6 +444,62 @@ pub(super) fn fingerprint(proof: &Proof) -> &str {
 
 pub(super) fn published(proof: &Proof) -> bool {
     proof.phase == Phase::Published
+}
+
+pub(super) fn source_directory_identities(
+    proof: &Proof,
+    old: &Path,
+) -> Result<crate::storage::lifecycle::DirectoryIdentities, ProtocolError> {
+    let evidence = open_private(&evidence_path(old, proof)?)?;
+    if directory_identity(&evidence_path(old, proof)?)? != proof.evidence {
+        return Err(fail("copy artifact evidence custody was replaced"));
+    }
+    manifest(&evidence, "source.json", &proof.source_manifest)?.directory_identities(old)
+}
+
+pub(super) fn directory_rebindings(
+    stored: &StoredRelocation,
+) -> Result<
+    (
+        crate::storage::lifecycle::DirectoryIdentities,
+        crate::storage::lifecycle::DirectoryIdentities,
+    ),
+    ProtocolError,
+> {
+    let proof = stored
+        .native
+        .copy_proof
+        .as_ref()
+        .ok_or_else(|| fail("copy artifact manifest proof missing"))?;
+    if proof.phase != Phase::Published {
+        return Err(fail(
+            "copy artifacts cannot rebind before verified publication",
+        ));
+    }
+    let old = Path::new(&stored.receipt.old_path);
+    let new = Path::new(&stored.receipt.new_path);
+    verify_parents(proof, old, new)?;
+    let evidence = open_private(&evidence_path(old, proof)?)?;
+    let source = manifest(&evidence, "source.json", &proof.source_manifest)?;
+    let target = manifest(
+        &evidence,
+        "target.json",
+        proof
+            .target_manifest
+            .as_deref()
+            .ok_or_else(|| fail("copy artifact target manifest missing"))?,
+    )?;
+    if source.logical_digest(&pointers(&stored.native))? != proof.source_logical
+        || target.logical_digest(&pointers(&stored.native))? != proof.source_logical
+    {
+        return Err(fail(
+            "copy artifact manifests do not describe the same logical source",
+        ));
+    }
+    Ok((
+        source.directory_identities(old)?,
+        target.directory_identities(old)?,
+    ))
 }
 
 pub(super) fn verify(
@@ -466,6 +531,13 @@ pub(super) fn verify(
             "copied destination content, permissions, ACLs, attributes, timestamps or hardlinks differ from the prepared source",
         ));
     }
+    if let Some(expected) = &proof.target_manifest
+        && target != manifest(&evidence, "target.json", expected)?
+    {
+        return Err(fail(
+            "verified destination file identities changed; the original source was preserved",
+        ));
+    }
     let admin = admin_path(native);
     verify_links(new, new, native, admin.as_deref())?;
     if let Some(admin) = &admin {
@@ -477,7 +549,8 @@ pub(super) fn verify(
         {
             return Err(fail("copy Git admin parent changed"));
         }
-        if tree::observe(admin)?.logical_digest(&admin_pointers())?
+        let observed = tree::observe_git(admin)?;
+        if observed.logical_digest(&admin_pointers())?
             != *proof
                 .admin_logical
                 .as_ref()
@@ -485,10 +558,81 @@ pub(super) fn verify(
         {
             return Err(fail("copied checkout Git metadata changed"));
         }
+        if let Some(expected) = &proof.held_admin_manifest
+            && observed != manifest(&evidence, "admin-target.json", expected)?
+        {
+            return Err(fail(
+                "verified destination Git file identities changed; the original source was preserved",
+            ));
+        }
     }
     if head(new, (native.owner_uid, native.owner_gid))? != proof.head {
         return Err(fail("copied checkout HEAD changed"));
     }
+    Ok(())
+}
+
+pub(super) fn pin_verified_target(
+    stored: &mut StoredRelocation,
+    target: &VerifiedTarget,
+) -> Result<(), ProtocolError> {
+    let proof = stored
+        .native
+        .copy_proof
+        .as_ref()
+        .ok_or_else(|| fail("copy target identity proof missing"))?
+        .clone();
+    let old = Path::new(&stored.receipt.old_path);
+    let new = Path::new(&stored.receipt.new_path);
+    verify_parents(&proof, old, new)?;
+    let evidence = open_private(&evidence_path(old, &proof)?)?;
+    let observed = tree::observe(new)?;
+    if observed.logical_digest(&pointers(&stored.native))? != proof.source_logical
+        || observed
+            .entries
+            .first()
+            .is_none_or(|entry| entry.identity != target.identity.worktree_root)
+    {
+        return Err(fail(
+            "copy destination changed while pinning its verified identity",
+        ));
+    }
+    if stored.native.moves_repository_root
+        && observed
+            .entries
+            .iter()
+            .find(|entry| entry.path == b".git")
+            .is_none_or(|entry| entry.identity != target.identity.common)
+    {
+        return Err(fail(
+            "copy common Git identity changed while pinning its verified identity",
+        ));
+    }
+    let target_manifest = save_manifest(&evidence, "target.json", &observed)?;
+    let held_admin_manifest = if let Some(admin) = admin_path(&stored.native) {
+        let observed = tree::observe_git(&admin)?;
+        if observed.logical_digest(&admin_pointers())?
+            != *proof
+                .admin_logical
+                .as_ref()
+                .ok_or_else(|| fail("copy Git admin proof missing"))?
+            || observed
+                .entries
+                .first()
+                .is_none_or(|entry| entry.identity != target.identity.git)
+        {
+            return Err(fail(
+                "copy Git metadata changed while pinning its verified identity",
+            ));
+        }
+        Some(save_manifest(&evidence, "admin-target.json", &observed)?)
+    } else {
+        None
+    };
+    crate::storage::ensure_relocation_inactive(&affected_paths(old, new, &stored.native))?;
+    let proof = stored.native.copy_proof.as_mut().unwrap();
+    proof.target_manifest = Some(target_manifest);
+    proof.held_admin_manifest = held_admin_manifest;
     Ok(())
 }
 
@@ -644,7 +788,7 @@ fn held_target(
                 "Git metadata changed between copy verification and private custody; original source was preserved",
             ));
         }
-        if tree::observe(&held)? != expected {
+        if tree::observe_git(&held)? != expected {
             return Err(fail(
                 "protected surviving Git metadata changed; remaining source was preserved",
             ));
@@ -719,6 +863,8 @@ pub(super) fn finish(
     verify_parents(initial_proof, &old, &new)?;
     let evidence_path = evidence_path(&old, initial_proof)?;
     let evidence = open_private(&evidence_path)?;
+    let artifact_sources = manifest(&evidence, "source.json", &initial_proof.source_manifest)?
+        .directory_identities(&old)?;
     loop {
         let proof = stored
             .native
@@ -736,7 +882,7 @@ pub(super) fn finish(
                 let (_, _, identity) = custody(parent(&new)?, &proof.id, "target", None)?;
                 let (admin_custody, held_admin_manifest) =
                     if let Some(path) = admin_path(&stored.native) {
-                        let observed = tree::observe(&path)?;
+                        let observed = tree::observe_git(&path)?;
                         let (_, _, identity) =
                             custody(admin_custody_parent(&path)?, &proof.id, "admin", None)?;
                         (
@@ -829,7 +975,6 @@ pub(super) fn finish(
                 if tree::observe(&original)? != expected {
                     return Err(fail("source changed while entering private copy custody"));
                 }
-                let _ = target;
                 protected_clear(&protected)?;
                 // Destination bytes, attributes and directory entries must be
                 // durable before a source unlink can become durable.
@@ -840,7 +985,15 @@ pub(super) fn finish(
                 }
                 registry
                     .database
-                    .read(|connection| inactive(connection, &stored.receipt.repository_id))
+                    .read(|connection| {
+                        copy_custody_admission(
+                            connection,
+                            &stored.receipt,
+                            &stored.native,
+                            &target,
+                            &artifact_sources,
+                        )
+                    })
                     .map_err(db_error)?;
                 set_phase(registry, &mut stored, Phase::Retiring)?;
             }
@@ -849,7 +1002,6 @@ pub(super) fn finish(
                 protected_clear(&protected)?;
                 let target = held_target(&proof, &old, &new, &stored.native)?;
                 let original = evidence_path.join("original");
-                let _ = target;
                 protected_clear(&protected)?;
                 for path in &protected {
                     if path != &original {
@@ -858,7 +1010,15 @@ pub(super) fn finish(
                 }
                 registry
                     .database
-                    .read(|connection| inactive(connection, &stored.receipt.repository_id))
+                    .read(|connection| {
+                        copy_custody_admission(
+                            connection,
+                            &stored.receipt,
+                            &stored.native,
+                            &target,
+                            &artifact_sources,
+                        )
+                    })
                     .map_err(db_error)?;
                 if !crate::storage::fs::absent(&old)? || !crate::storage::fs::absent(&new)? {
                     return Err(fail(
@@ -882,7 +1042,19 @@ pub(super) fn finish(
                 set_phase(registry, &mut stored, Phase::SourceRemoved)?;
             }
             Phase::SourceRemoved => {
-                held_target(&proof, &old, &new, &stored.native)?;
+                let target = held_target(&proof, &old, &new, &stored.native)?;
+                registry
+                    .database
+                    .read(|connection| {
+                        copy_custody_admission(
+                            connection,
+                            &stored.receipt,
+                            &stored.native,
+                            &target,
+                            &artifact_sources,
+                        )
+                    })
+                    .map_err(db_error)?;
                 if !crate::storage::fs::absent(&old)? || !crate::storage::fs::absent(&new)? {
                     return Err(fail(
                         "copy endpoint path was reused; the protected copy was preserved",
@@ -891,7 +1063,19 @@ pub(super) fn finish(
                 set_phase(registry, &mut stored, Phase::Publishing)?;
             }
             Phase::Publishing => {
-                held_target(&proof, &old, &new, &stored.native)?;
+                let protected = held_target(&proof, &old, &new, &stored.native)?;
+                registry
+                    .database
+                    .read(|connection| {
+                        copy_custody_admission(
+                            connection,
+                            &stored.receipt,
+                            &stored.native,
+                            &protected,
+                            &artifact_sources,
+                        )
+                    })
+                    .map_err(db_error)?;
                 if let Some(admin) = admin_path(&stored.native) {
                     let hold = custody_path(admin_custody_parent(&admin)?, &proof.id, "admin")
                         .join("metadata");
@@ -983,6 +1167,41 @@ pub(super) fn cleanup(stored: &StoredRelocation) -> Result<(), ProtocolError> {
             "admin",
         ));
     }
+    cleanup_directories(directories, &proof.id)
+}
+
+/// This is called only when prepare did not reach a possible COMMIT, or its
+/// successful transaction returned another idempotent winner. It cannot retire
+/// held source/target data and never treats a transport error as rollback.
+pub(super) fn discard_unused(old: &Path, proof: &Proof) -> Result<(), ProtocolError> {
+    if proof.phase != Phase::Prepared
+        || proof.target_custody.is_some()
+        || proof.admin_custody.is_some()
+    {
+        return Err(fail(
+            "copy evidence may already own a transfer; unused cleanup refused",
+        ));
+    }
+    let path = evidence_path(old, proof)?;
+    if crate::storage::fs::absent(&path)? {
+        return Ok(());
+    }
+    let directory = open_private(&path)?;
+    if directory_identity(parent(old)?)? != proof.source_parent
+        || directory_identity(&path)? != proof.evidence
+        || read_private(&directory, "owner")? != marker(&proof.id, "source")
+    {
+        return Err(fail(
+            "unused copy evidence identity changed; cleanup preserved it",
+        ));
+    }
+    cleanup_directories(vec![(path, proof.evidence.clone(), "source")], &proof.id)
+}
+
+fn cleanup_directories(
+    directories: Vec<(PathBuf, String, &str)>,
+    id: &str,
+) -> Result<(), ProtocolError> {
     for (path, identity, role) in directories {
         if crate::storage::fs::absent(&path)? {
             continue;
@@ -1044,13 +1263,14 @@ pub(super) fn cleanup(stored: &StoredRelocation) -> Result<(), ProtocolError> {
                     "terminal copy custody contains an unowned entry; cleanup preserved it",
                 ));
             }
-            if name == "owner" && read_private(&directory, "owner")? != marker(&proof.id, role) {
+            if name == "owner" && read_private(&directory, "owner")? != marker(id, role) {
                 return Err(fail(
                     "terminal copy custody marker changed; cleanup preserved it",
                 ));
             }
             names.push((name, metadata.dev(), metadata.ino()));
         }
+        names.sort_by_key(|(name, _, _)| name == "owner");
         for (name, device, inode) in names {
             let metadata = unix::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| fail("terminal copy custody entry changed before cleanup"))?;

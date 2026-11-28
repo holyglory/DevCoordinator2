@@ -7,21 +7,77 @@ use std::os::unix::ffi::OsStringExt;
 fn read(path: &Path) -> Result<Option<String>, ProtocolError> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(None);
+        }
         Err(_) => {
             return Err(fail(
                 "complete copy process or mount inspection is unavailable",
             ));
         }
     };
+    read_opened(path, file)
+}
+
+fn read_opened(path: &Path, file: File) -> Result<Option<String>, ProtocolError> {
     let mut content = String::new();
-    file.take(16_777_217)
-        .read_to_string(&mut content)
-        .map_err(|_| fail("copy process or mount evidence cannot be read"))?;
+    if let Err(error) = file.take(16_777_217).read_to_string(&mut content) {
+        // An open proc FD remains bound to the original task. Linux returns
+        // ESRCH when that task exits between open and read; no live process
+        // was left uninspected. Permission and other errors still fail closed.
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        let kind = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| matches!(*name, "stat" | "maps" | "mountinfo"))
+            .unwrap_or("unknown");
+        return Err(
+            fail("copy process or mount evidence cannot be read").with_detail(format!(
+                "kernel_file={kind}; io_kind={:?}; os_error={:?}",
+                error.kind(),
+                error.raw_os_error()
+            )),
+        );
+    }
     if content.len() > 16_777_216 {
         return Err(fail("copy process or mount inspection exceeded its bound"));
     }
     Ok(Some(content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proc_fd_whose_exact_task_exited_is_not_an_incomplete_live_scan() {
+        for kind in ["stat", "maps"] {
+            let mut child = std::process::Command::new("/usr/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let path = PathBuf::from(format!("/proc/{}/{kind}", child.id()));
+            let file = File::open(&path).unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(
+                read_opened(&path, file)
+                    .unwrap()
+                    .is_none_or(|value| value.is_empty())
+            );
+        }
+        let temporary = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temporary.path(), [0xff]).unwrap();
+        assert!(
+            read_opened(temporary.path(), File::open(temporary.path()).unwrap()).is_err(),
+            "invalid live evidence must remain blocking"
+        );
+    }
 }
 
 fn decode(value: &str) -> Result<PathBuf, ProtocolError> {
@@ -184,12 +240,16 @@ pub(super) fn ensure(
                 for file in files {
                     match file {
                         Ok(file) => links.push(file.path()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                || error.raw_os_error() == Some(libc::ESRCH) => {}
                         Err(_) => return Err(fail("copy file descriptor inventory is incomplete")),
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) => {}
             Err(_) => return Err(fail("copy file descriptor inventory is incomplete")),
         }
         for link in links {
@@ -205,10 +265,11 @@ pub(super) fn ensure(
                 }
                 Ok(_) => {}
                 Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                    ) => {}
+                    if error.raw_os_error() == Some(libc::ESRCH)
+                        || matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                        ) => {}
                 Err(_) => {
                     return Err(fail(
                         "copy file descriptor identity inspection is incomplete",

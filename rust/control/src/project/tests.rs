@@ -624,6 +624,42 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
             .iter()
             .any(|r| r == "checkout inspection unavailable")
     );
+    // Registration can finish between an inventory read and an operator editing the roots.
+    let registration = service
+        .registry
+        .register(&unavailable, caller().uid, caller().gid)
+        .unwrap();
+    let project = &partial.project;
+    service
+        .configure(
+            api::Configure {
+                project_id: Some(project.project_id.clone()),
+                expected_revision: project.revision,
+                name: project.name.clone(),
+                slug: project.slug.clone(),
+                roots: vec![api::RootInput {
+                    kind: "source".into(),
+                    label: "Sources".into(),
+                    path: fixture._temporary.path().to_string_lossy().into_owned(),
+                }],
+                repositories: vec![
+                    source("project-alpha", &["project-alpha", "physical-clone"]),
+                    source("source-second", &["source-second"]),
+                ],
+            },
+            &caller(),
+        )
+        .unwrap();
+    let alias = service
+        .checkout(
+            api::CheckoutItem {
+                project_id: project.project_id.clone(),
+                worktree_id: unavailable_copy.worktree_id.clone(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    assert_eq!(alias.worktree_id, registration.worktree_id);
     drain(&service, &status.project.project_id, "available-copy");
     let recovered = service
         .status(reference(&status.project.project_id), &caller())
@@ -1649,6 +1685,7 @@ fn large_project_metadata_retains_bounded_pages_and_full_point_details() {
         "Large",
         vec![source("project-alpha", &["project-alpha"])],
     );
+    let configured_root = status.roots[0].absolute_path.clone().unwrap();
     let project = status.project.project_id;
     let long = "A long accepted description. ".repeat(70);
     let long = long[..2000].to_string();
@@ -1663,6 +1700,10 @@ fn large_project_metadata_retains_bounded_pages_and_full_point_details() {
     }).unwrap();
     let status = service.status(reference(&project), &caller()).unwrap();
     assert!(encoded_len(&status) < 192 * 1024);
+    assert_eq!(
+        status.roots[0].absolute_path.as_ref(),
+        Some(&configured_root)
+    );
     assert!(!status.branches.is_empty());
     assert!(!status.checkouts.is_empty());
     assert!(status.next_branch_cursor.is_some());

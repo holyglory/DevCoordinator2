@@ -9,6 +9,60 @@ fn faults() -> &'static Mutex<Faults> {
     FAULTS.get_or_init(|| Mutex::new((BTreeSet::new(), BTreeMap::new())))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PrepareFault {
+    Revision,
+    Winner,
+    Ambiguous,
+}
+type PrepareFaults = (BTreeMap<PathBuf, PrepareFault>, BTreeSet<PathBuf>);
+fn prepare_faults() -> &'static Mutex<PrepareFaults> {
+    static FAULTS: OnceLock<Mutex<PrepareFaults>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new((BTreeMap::new(), BTreeSet::new())))
+}
+
+pub(crate) fn prepare(path: &Path, fault: PrepareFault) {
+    prepare_faults()
+        .lock()
+        .unwrap()
+        .0
+        .insert(path.to_owned(), fault);
+}
+
+pub(crate) fn after_prepare(
+    registry: &Registry,
+    request: &api::Prepare,
+    caller: &Caller,
+) -> Result<(), ProtocolError> {
+    let action = prepare_faults()
+        .lock()
+        .unwrap()
+        .0
+        .remove(Path::new(&request.old_path));
+    match action {
+        Some(PrepareFault::Revision) => registry.database.transaction(|connection| {connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)) WHERE project_id=$1 AND worktree_id=$2",(&request.project_id,&request.worktree_id))?;Ok(())}).map_err(db_error)?,
+        Some(PrepareFault::Winner) => {registry.relocate_prepare(request.clone(),caller)?;},
+        Some(PrepareFault::Ambiguous) => {prepare_faults().lock().unwrap().1.insert(PathBuf::from(&request.old_path));},
+        None => {},
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_result(
+    request: &api::Prepare,
+    result: Result<api::Receipt, ProtocolError>,
+) -> Result<api::Receipt, ProtocolError> {
+    let lost = prepare_faults()
+        .lock()
+        .unwrap()
+        .1
+        .remove(Path::new(&request.old_path));
+    if lost && result.is_ok() {
+        return Err(fail("injected ambiguous prepare response after commit"));
+    }
+    result
+}
+
 pub(super) fn after_phase(stored: &StoredRelocation) -> Result<(), ProtocolError> {
     let proof = stored
         .native

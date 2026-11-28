@@ -1,6 +1,11 @@
-//! Deployment-bound moves remain unavailable until native runtime rebinding
-//! and recovery have their own verified implementation. Stopped is still owned.
+//! Exact deployment consumers and content-pinned stopped-source rebinding.
 use super::*;
+
+mod inputs;
+mod native;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RelocationComponent {
@@ -13,6 +18,10 @@ pub(crate) struct RelocationComponent {
     pub binding_identity: Option<String>,
     #[serde(default)]
     pub container_ids: Vec<String>,
+    #[serde(default)]
+    pub runtime_fingerprint: String,
+    #[serde(default)]
+    pub spec_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,9 +34,27 @@ pub(crate) struct RelocationConsumer {
     pub specification: serde_json::Value,
     pub generation_paths: Vec<(u32, PathBuf)>,
     pub components: Vec<RelocationComponent>,
+    #[serde(default)]
+    pub repository_id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub generation_origins: Vec<(u32, String, PathBuf)>,
+    #[serde(default)]
+    pub snapshot_version: u32,
+    #[serde(default)]
+    pub record_fingerprint: String,
+    #[serde(default)]
+    pub input_fingerprint: String,
+    #[serde(default)]
+    pub owner_uid: u32,
 }
 
 impl Registry {
+    // Repository-wide admission is retained for legacy receipts and callers.
+    #[allow(dead_code)]
     pub(crate) fn ensure_execution_available(
         &self,
         repository_id: &str,
@@ -43,9 +70,18 @@ pub(super) fn assert_supported(
     observed: &[RelocationConsumer],
     expected: &[RelocationConsumer],
 ) -> Result<(), ProtocolError> {
-    if !observed.is_empty() || !expected.is_empty() {
+    if observed
+        .iter()
+        .chain(expected)
+        .any(|consumer| consumer.snapshot_version != 1)
+    {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
+        ));
+    }
+    if observed != expected {
+        return Err(blocked(
+            "deployment ownership changed after relocation preparation",
         ));
     }
     Ok(())
@@ -75,4 +111,359 @@ pub(super) fn assert_unchanged(
 ) -> Result<(), DatabaseError> {
     let current = collect(connection, repository_id)?;
     assert_supported(&current, expected).map_err(DatabaseError::Domain)
+}
+
+/// Select consumers of this physical move, rather than every deployment that
+/// happens to share its Git repository. A root move also changes the common Git
+/// store used by siblings, whereas a linked-worktree move does not.
+pub(super) fn collect_for(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    old: &Path,
+    moves_repository_root: bool,
+) -> Result<Vec<RelocationConsumer>, DatabaseError> {
+    collect_for_at(
+        connection,
+        repository_id,
+        worktree_id,
+        old,
+        moves_repository_root,
+        None,
+    )
+}
+
+fn collect_for_at(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    old: &Path,
+    moves_repository_root: bool,
+    relocated: Option<&Path>,
+) -> Result<Vec<RelocationConsumer>, DatabaseError> {
+    let mut query = connection.prepare("SELECT d.deployment_id,d.repository_id,d.worktree_id,d.state,d.source,d.current_generation,d.previous_generation,d.spec_fingerprint,d.spec_json,w.worktree_path,d.name,d.created_by_uid FROM deployments d JOIN worktrees w USING(worktree_id) WHERE d.state<>'removed' OR d.current_generation IS NOT NULL OR d.previous_generation IS NOT NULL OR EXISTS(SELECT 1 FROM generations g WHERE g.deployment_id=d.deployment_id) ORDER BY d.deployment_id")?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<u32>>(5)?,
+                row.get::<_, Option<u32>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                PathBuf::from(row.get::<_, String>(9)?),
+                row.get::<_, String>(10)?,
+                row.get::<_, u32>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut consumers = Vec::new();
+    for (
+        deployment_id,
+        owner_repository,
+        owner_worktree,
+        state,
+        source,
+        current_generation,
+        previous_generation,
+        spec_fingerprint,
+        spec_json,
+        source_path,
+        name,
+        uid,
+    ) in rows
+    {
+        let specification: serde_json::Value = serde_json::from_str(&spec_json).map_err(|_| {
+            DatabaseError::Domain(blocked("saved deployment specification is invalid"))
+        })?;
+        let mut query = connection.prepare("SELECT number,path,commit_hash,dirty,fingerprint,state FROM generations WHERE deployment_id=$1 ORDER BY number")?;
+        let generations = query
+            .query_map([&deployment_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let generation_paths: Vec<_> = generations
+            .iter()
+            .map(|(number, path, ..)| (*number, path.clone()))
+            .collect();
+        let mut query = connection.prepare("SELECT number,worktree_id,path FROM generation_source_origins WHERE deployment_id=$1 ORDER BY number")?;
+        let generation_origins = query
+            .query_map([&deployment_id], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, String>(1)?,
+                    PathBuf::from(row.get::<_, String>(2)?),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut components = recorded_components(connection, &deployment_id)?;
+        let selected = (owner_repository == repository_id
+            && (owner_worktree == worktree_id || moves_repository_root))
+            || path_bound(&source_path, old)
+            || generation_paths
+                .iter()
+                .any(|(_, path)| path_bound(path, old))
+            || generation_origins
+                .iter()
+                .any(|(_, id, path)| id == worktree_id || path_bound(path, old))
+            || value_bound(&specification, old)
+            || inputs::configuration_bound(
+                &source_path,
+                &generation_paths,
+                &specification,
+                old,
+                relocated,
+            )?
+            || native::references(&components, old)?;
+        if !selected {
+            continue;
+        }
+        if state != "stopped" {
+            return Err(blocked(
+                "deployment-bound relocation requires the affected deployment to be stopped",
+            )
+            .into());
+        }
+        if value_bound(&specification, old) {
+            return Err(blocked("deployment specification still contains an old source path; update and reapply it before relocation").into());
+        }
+        for number in [current_generation, previous_generation]
+            .into_iter()
+            .flatten()
+        {
+            if !generation_paths
+                .iter()
+                .any(|(recorded, _)| *recorded == number)
+            {
+                return Err(blocked("applied or rollback generation receipt is missing").into());
+            }
+        }
+        // A failed apply deletes its checkout but retains the diagnostic row.
+        // Keep every row and path in the snapshot/history. Only a missing,
+        // failed, unselected generation with no runtime reference may omit a
+        // physical input read; extant or still-referenced data stays required.
+        let mut input_generations = Vec::new();
+        for (number, path, _, _, _, generation_state) in &generations {
+            let required = current_generation == Some(*number)
+                || previous_generation == Some(*number)
+                || components
+                    .iter()
+                    .any(|component| component.generation == Some(*number));
+            let physical = relocated_path(path, old, relocated);
+            if generation_state == "failed"
+                && !required
+                && crate::storage::fs::absent(&physical).map_err(DatabaseError::Domain)?
+            {
+                continue;
+            }
+            input_generations.push((*number, path.clone()));
+        }
+        let input_fingerprint = inputs::verify(
+            &source_path,
+            &input_generations,
+            &specification,
+            &name,
+            &source,
+            old,
+            relocated,
+        )?;
+        native::verify(
+            &deployment_id,
+            &owner_repository,
+            &owner_worktree,
+            uid,
+            &generation_paths,
+            &specification,
+            old,
+            relocated,
+            &mut components,
+        )?;
+        let record_fingerprint = digest(&serde_json::json!([name, uid, source_path, generations]));
+        consumers.push(RelocationConsumer {
+            deployment_id,
+            worktree_id: owner_worktree,
+            current_generation,
+            previous_generation,
+            spec_fingerprint,
+            specification,
+            generation_paths,
+            components,
+            repository_id: owner_repository,
+            state,
+            source,
+            generation_origins,
+            snapshot_version: 1,
+            record_fingerprint,
+            input_fingerprint,
+            owner_uid: uid,
+        });
+    }
+    assert_supported(&consumers, &consumers).map_err(DatabaseError::Domain)?;
+    Ok(consumers)
+}
+
+fn recorded_components(
+    connection: &Connection,
+    deployment_id: &str,
+) -> Result<Vec<RelocationComponent>, DatabaseError> {
+    let mut query=connection.prepare("SELECT name,type,desired_state,state,generation,binding_kind,binding_identity,spec_fingerprint FROM components WHERE deployment_id=$1 ORDER BY name")?;
+    Ok(query
+        .query_map([deployment_id], |row| {
+            Ok(RelocationComponent {
+                name: row.get(0)?,
+                kind: row.get(1)?,
+                desired_state: row.get(2)?,
+                state: row.get(3)?,
+                generation: row.get(4)?,
+                binding_kind: row.get(5)?,
+                binding_identity: row.get(6)?,
+                container_ids: Vec::new(),
+                runtime_fingerprint: String::new(),
+                spec_fingerprint: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(super) fn assert_unchanged_for(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    old: &Path,
+    moves_repository_root: bool,
+    expected: &[RelocationConsumer],
+) -> Result<(), DatabaseError> {
+    let current = collect_for(
+        connection,
+        repository_id,
+        worktree_id,
+        old,
+        moves_repository_root,
+    )?;
+    if current != expected {
+        return Err(blocked("deployment ownership changed after relocation preparation").into());
+    }
+    Ok(())
+}
+
+pub(super) fn collect_relocated_for(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    old: &Path,
+    new: &Path,
+    moves_repository_root: bool,
+) -> Result<Vec<RelocationConsumer>, DatabaseError> {
+    collect_for_at(
+        connection,
+        repository_id,
+        worktree_id,
+        old,
+        moves_repository_root,
+        Some(new),
+    )
+}
+
+fn path_bound(path: &Path, old: &Path) -> bool {
+    path.starts_with(old)
+        || path
+            .canonicalize()
+            .is_ok_and(|physical| physical.starts_with(old))
+}
+
+fn text_bound(value: &str, old: &Path) -> bool {
+    let Some(old) = old.to_str() else {
+        return true;
+    };
+    value.match_indices(old).any(|(offset, _)| {
+        let before = value[..offset].chars().next_back();
+        let after = value[offset + old.len()..].chars().next();
+        before.is_none_or(|c| c.is_whitespace() || matches!(c, '=' | ':' | '\'' | '"' | '[' | '('))
+            && after.is_none_or(|c| {
+                c == '/'
+                    || c.is_whitespace()
+                    || matches!(c, ':' | '\'' | '"' | ']' | ')' | ',' | ';')
+            })
+    }) || (value.starts_with('/') && path_bound(Path::new(value), Path::new(old)))
+}
+
+fn value_bound(value: &serde_json::Value, old: &Path) -> bool {
+    match value {
+        serde_json::Value::String(value) => text_bound(value, old),
+        serde_json::Value::Array(values) => values.iter().any(|value| value_bound(value, old)),
+        serde_json::Value::Object(values) => values.values().any(|value| value_bound(value, old)),
+        _ => false,
+    }
+}
+
+fn digest(value: &serde_json::Value) -> String {
+    Sha256::digest(serde_json::to_vec(value).expect("JSON value is serializable"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn relocated_path(path: &Path, old: &Path, relocated: Option<&Path>) -> PathBuf {
+    relocated
+        .and_then(|new| {
+            path.strip_prefix(old)
+                .ok()
+                .map(|relative| new.join(relative))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Revalidate the stopped runtime and retained content before changing durable
+/// path receipts. The enclosing relocation transaction owns atomic publication.
+pub(super) fn rebind_stopped(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    old: &Path,
+    new: &Path,
+    moves_repository_root: bool,
+    expected: &[RelocationConsumer],
+) -> Result<(), DatabaseError> {
+    let observed = collect_for_at(
+        connection,
+        repository_id,
+        worktree_id,
+        old,
+        moves_repository_root,
+        Some(new),
+    )?;
+    assert_supported(&observed, expected).map_err(DatabaseError::Domain)?;
+    for consumer in expected {
+        for (number, path) in &consumer.generation_paths {
+            let replacement = relocated_path(path, old, Some(new));
+            if replacement != *path {
+                let changed=connection.execute("UPDATE generations SET path=$1 WHERE deployment_id=$2 AND number=$3 AND path=$4",(replacement.to_string_lossy().into_owned(),&consumer.deployment_id,*number,path.to_string_lossy().into_owned()))?;
+                if changed != 1 {
+                    return Err(blocked("deployment generation changed during relocation").into());
+                }
+            }
+        }
+        for (number, id, path) in &consumer.generation_origins {
+            let replacement = relocated_path(path, old, Some(new));
+            if replacement != *path {
+                let changed=connection.execute("UPDATE generation_source_origins SET path=$1 WHERE deployment_id=$2 AND number=$3 AND worktree_id=$4 AND path=$5",(replacement.to_string_lossy().into_owned(),&consumer.deployment_id,*number,id,path.to_string_lossy().into_owned()))?;
+                if changed != 1 {
+                    return Err(
+                        blocked("deployment source origin changed during relocation").into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }

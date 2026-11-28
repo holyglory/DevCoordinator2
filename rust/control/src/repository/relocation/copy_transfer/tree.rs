@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Entry {
-    path: Vec<u8>,
-    identity: String,
+    pub(super) path: Vec<u8>,
+    pub(super) identity: String,
     mode: u32,
     uid: u32,
     gid: u32,
@@ -243,6 +243,7 @@ fn walk(
     relative: &Path,
     device: u64,
     depth: usize,
+    git: bool,
     entries: &mut Vec<Entry>,
     budget: &mut Budget,
 ) -> Result<(), ProtocolError> {
@@ -267,6 +268,9 @@ fn walk(
             ));
         }
         let child = relative.join(name);
+        if git && name.as_bytes().ends_with(b".lock") {
+            return Err(blocked("a Git lock still uses this checkout"));
+        }
         if name == ".git"
             && child != Path::new(".git")
             && !(kind == libc::S_IFREG && stat.st_size == 0)
@@ -291,7 +295,15 @@ fn walk(
             return Err(blocked("copy entry was replaced during observation"));
         }
         if opened.is_dir() {
-            walk(&file, &child, device, depth + 1, entries, budget)?;
+            walk(
+                &file,
+                &child,
+                device,
+                depth + 1,
+                git || child == Path::new(".git"),
+                entries,
+                budget,
+            )?;
         } else {
             entries.push(inspect(
                 &file,
@@ -322,11 +334,15 @@ fn walk(
 }
 
 pub(super) fn observe(path: &Path) -> Result<Manifest, ProtocolError> {
-    observe_with(path, true)
+    observe_with(path, true, false)
+}
+
+pub(super) fn observe_git(path: &Path) -> Result<Manifest, ProtocolError> {
+    observe_with(path, true, true)
 }
 
 pub(super) fn observe_metadata(path: &Path) -> Result<Manifest, ProtocolError> {
-    observe_with(path, false)
+    observe_with(path, false, false)
 }
 
 pub(super) fn synchronize(path: &Path) -> Result<(), ProtocolError> {
@@ -379,7 +395,7 @@ pub(super) fn synchronize(path: &Path) -> Result<(), ProtocolError> {
     visit(&open_root(path)?, 0, &mut 1_000_000)
 }
 
-fn observe_with(path: &Path, contents: bool) -> Result<Manifest, ProtocolError> {
+fn observe_with(path: &Path, contents: bool, git: bool) -> Result<Manifest, ProtocolError> {
     let root = open_root(path)?;
     let device = root
         .metadata()
@@ -392,7 +408,15 @@ fn observe_with(path: &Path, contents: bool) -> Result<Manifest, ProtocolError> 
         deadline: Instant::now() + Duration::from_secs(1800),
         contents,
     };
-    walk(&root, Path::new(""), device, 0, &mut entries, &mut budget)?;
+    walk(
+        &root,
+        Path::new(""),
+        device,
+        0,
+        git,
+        &mut entries,
+        &mut budget,
+    )?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     let mut groups = BTreeMap::<String, Vec<usize>>::new();
     for (index, entry) in entries
@@ -422,6 +446,44 @@ fn observe_with(path: &Path, contents: bool) -> Result<Manifest, ProtocolError> 
 }
 
 impl Manifest {
+    pub(super) fn directory_identities(
+        &self,
+        root: &Path,
+    ) -> Result<crate::storage::lifecycle::DirectoryIdentities, ProtocolError> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.mode & libc::S_IFMT == libc::S_IFDIR)
+            .map(|entry| {
+                let relative = PathBuf::from(OsString::from_vec(entry.path.clone()));
+                if relative
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+                {
+                    return Err(blocked("copy manifest directory path is invalid"));
+                }
+                let mut fields = entry.identity.split(':');
+                if fields.next() != Some("linux-handle-v1") {
+                    return Err(blocked("copy manifest native identity is invalid"));
+                }
+                let device = u64::from_str_radix(
+                    fields
+                        .next()
+                        .ok_or_else(|| blocked("copy manifest device missing"))?,
+                    16,
+                )
+                .map_err(|_| blocked("copy manifest device is invalid"))?;
+                let inode = u64::from_str_radix(
+                    fields
+                        .next()
+                        .ok_or_else(|| blocked("copy manifest inode missing"))?,
+                    16,
+                )
+                .map_err(|_| blocked("copy manifest inode is invalid"))?;
+                Ok((root.join(relative), (device, inode)))
+            })
+            .collect()
+    }
+
     pub(super) fn objects(&self) -> Result<BTreeSet<(u64, u64)>, ProtocolError> {
         self.entries
             .iter()

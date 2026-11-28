@@ -100,14 +100,29 @@ remote archive tags.
 
 ## Local migration and recovery
 
-The Console edits metadata and manages removal; it is not a bulk directory mover.
-Trusted local migration supports inactive checkouts renamed within one
-filesystem and explicitly prepared copies between filesystems. Inventory
-ownership and active consumers first. Prepare the exact old/new location with
-`project.checkout.relocate.prepare`, perform the supported filesystem move,
-verify the resulting content and Git identity, then commit the relocation.
-Use the returned fingerprint for verify, commit or cancellation. A path alias is
-history, never permission to remove a replacement directory at an old path.
+Inventory the checkout, its Git metadata and its consumers before moving it.
+A trusted local caller can prepare an exact registered legacy path with
+`project.checkout.relocate.prepare`. Choose a destination under a declared
+project root. Use Git's worktree move for a linked checkout, or rename an
+independent checkout on the same filesystem and repair its linked worktrees.
+Call `project.checkout.relocate.verify` and `project.checkout.relocate.commit`
+with the returned relocation ID and fingerprint. If a move is interrupted,
+replay the exact prepare request to read its current receipt before taking
+another action.
+
+An idle linked checkout can move while a sibling checkout is in use. The
+Coordinator checks the selected files, private Git metadata, checked-out commit,
+leases, processes, mounts and deployment references. Moving a primary also
+requires checking the shared Git directory and affected worktrees. The receipt
+preserves the physical repository and checkout IDs, their history and the old
+path alias.
+
+For an affected deployment, stop the affected services through their normal
+deployment operation. The Coordinator checks the stopped native bindings and
+the current and rollback generations before committing any path changes.
+An active binding, a mount or an absolute configuration reference that still
+needs the old source keeps the move pending. After a supported move, restart
+the deployment and verify readiness and rollback from its retained settings.
 
 For a `verified_copy` receipt, copy the complete source while preserving its
 ownership, permissions, modification timestamps, ACLs, extended attributes,
@@ -121,6 +136,13 @@ the pinned original entries, and publishes the destination by an atomic
 no-replace rename. Registry IDs and history remain stable; native physical
 identities are rebound to the verified destination.
 
+Attached build artifacts retain their artifact, accounting and ownership IDs.
+The saved source and destination manifests bind the copied directories to their
+new filesystem identities; external allocations stay in place. A replaced or
+unverified attached directory blocks source retirement. Copied allocation sizes
+remain unknown until fresh storage validation, and cleanup still requires that
+validation.
+
 An interrupted copy commit resumes through the same receipt. Every retry
 rehashes the complete protected surviving copy before removing more source.
 Changed or replaced endpoints, reused old paths, incomplete process or mount
@@ -129,16 +151,11 @@ hardlinks keep the remaining data protected. Completed or cancelled transfers
 remove only their identity-bound staging metadata; no checkout archive is
 created. Historical copy receipts without this versioned evidence remain
 unavailable and never authorize source removal.
+Rejected prepares remove only their own unused, identity-bound evidence. An
+uncertain database response retains evidence for the exact request's idempotent
+retry, so a successfully committed plan cannot lose its recovery proof.
 
-The copy workflow follows the confirmed trusted same-owner local operator
-boundary in `security-assumptions.md`. It prevents ordinary active use,
-concurrent API actions, interrupted transfers and inadvertent mutation; it
-does not establish isolation from a hostile root account or deliberate
-descriptor smuggling by a credentialed owner. Linux generation-bearing file
-handles, complete process/mount visibility and readable ACL/attribute evidence
-are required. A filesystem or permission failure preserves both copies rather
-than substituting weaker proof. Deployment-bound checkouts still require their
-own verified stopped-runtime rebinding before this workflow can include them.
+The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
 ## Authority and credentials
 

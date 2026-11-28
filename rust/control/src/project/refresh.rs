@@ -240,7 +240,15 @@ impl ProjectService {
         Ok(1)
     }
     fn physical(&self, project: &str, id: &str) -> Result<Physical, ProtocolError> {
-        self.database.read(|c|{ensure_not_relocating(c,&[id.to_owned()])?;c.query_row("SELECT r.repository_id,m.repository_id,r.root_path,r.registered_by_uid FROM project_repository_memberships m JOIN repositories r ON r.repository_id=m.physical_repository_id WHERE m.project_id=$1 AND m.physical_repository_id=$2",params![project,id],|r|Ok(Physical{id:r.get(0)?,source:r.get(1)?,path:PathBuf::from(r.get::<_,String>(2)?),uid:r.get(3)?})).optional()?.ok_or_else(not_found_db)}).map_err(database_error)
+        let mut physical = self.database.read(|c|{ensure_not_relocating(c,&[id.to_owned()])?;c.query_row("SELECT r.repository_id,m.repository_id,r.root_path,r.registered_by_uid FROM project_repository_memberships m JOIN repositories r ON r.repository_id=m.physical_repository_id WHERE m.project_id=$1 AND m.physical_repository_id=$2",params![project,id],|r|Ok(Physical{id:r.get(0)?,source:r.get(1)?,path:PathBuf::from(r.get::<_,String>(2)?),uid:r.get(3)?})).optional()?.ok_or_else(not_found_db)}).map_err(database_error)?;
+        physical.uid = crate::repository::relocation::verification_uid(
+            &self.database,
+            &physical.id,
+            &physical.path,
+            physical.uid,
+            None,
+        )?;
+        Ok(physical)
     }
     fn verify_physical(&self, physical: &Physical) -> Result<(), ProtocolError> {
         if physical.uid == 0 {

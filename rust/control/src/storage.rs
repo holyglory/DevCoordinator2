@@ -4,6 +4,7 @@ pub mod fs;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) use lifecycle::relocate_source_paths;
+pub(crate) use lifecycle::{relocate_copied_source_paths, validate_copied_source_artifacts};
 
 pub(crate) fn ensure_artifact_ownership_editable(
     connection: &crate::database::Connection,
