@@ -43,7 +43,31 @@ fn wait_history(path: &Path, expected: &str) {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operations() {
-    let world = World::new();
+    stopped_deployment_journey(false);
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_stopped_deployment_copies_across_devices_restarts_and_rolls_back() {
+    stopped_deployment_journey(true);
+}
+
+fn stopped_deployment_journey(copied: bool) {
+    let mut world = World::new();
+    let _destination = if copied {
+        let destination = tempfile::tempdir_in("/dev/shm").unwrap();
+        own(destination.path());
+        assert_ne!(
+            std::fs::metadata(&world.old).unwrap().dev(),
+            std::fs::metadata(destination.path()).unwrap().dev()
+        );
+        world.new = destination.path().join("copied-deployment");
+        world.request.new_path = world.new.to_string_lossy().into_owned();
+        world.database.transaction(|connection| {connection.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('p-relocation','copy-destination','source','Destination',$1)",[destination.path().to_string_lossy().into_owned()])?;Ok(())}).unwrap();
+        Some(destination)
+    } else {
+        None
+    };
     let data = world._temporary.path().join("persistent-data");
     std::fs::create_dir(&data).unwrap();
     own(&data);
@@ -200,18 +224,45 @@ fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operatio
     world.database.transaction(|connection| {connection.execute("INSERT INTO users(user_id,email,created_at,created_by) VALUES('fixture-viewer','fixture@example.invalid','t','fixture')",[])?;connection.execute("INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES('fixture-viewer', $1,'viewer','t','fixture')",[&id])?;Ok(())}).unwrap();
     let prepared = world.prepare();
     assert_eq!(prepared.pending_deployments, vec![id.clone()]);
-    std::fs::rename(&world.old, &world.new).unwrap();
+    assert_eq!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap()
+            .pending_deployments,
+        vec![id.clone()]
+    );
+    if copied {
+        assert!(
+            Command::new("/usr/bin/cp")
+                .args(["-a", "--"])
+                .arg(&world.old)
+                .arg(&world.new)
+                .status()
+                .unwrap()
+                .success()
+        );
+    } else {
+        std::fs::rename(&world.old, &world.new).unwrap();
+    }
     git(&world.new, &["worktree", "repair"]);
     let verified = world
         .registry
         .relocate_verify(World::reference(&prepared), &world.caller)
         .unwrap();
     assert_eq!(verified.state, "verified");
+    assert_eq!(verified.pending_deployments, vec![id.clone()]);
+    assert_eq!(
+        world.old.exists(),
+        copied,
+        "copy verification retains the complete original"
+    );
     let committed = world
         .registry
         .relocate_commit(World::reference(&prepared), &world.caller)
         .unwrap();
     assert_eq!(committed.state, "committed");
+    assert!(committed.pending_deployments.is_empty());
     assert_eq!(
         store.generation(&id, failed.number).unwrap().unwrap(),
         failed,

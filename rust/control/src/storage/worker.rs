@@ -464,6 +464,22 @@ impl StorageService {
         }
         for value in relocated {
             let record: super::model::Record = parse(&value)?;
+            if let Some(key) = super::model::relocated_locator_key(&record.locator)?
+                && !context.relocated_identity_conflicts.contains(&key)
+            {
+                if context
+                    .relocated_artifact_ids
+                    .get(&key)
+                    .is_some_and(|prior| prior != &record.artifact.artifact_id)
+                {
+                    context.relocated_artifact_ids.remove(&key);
+                    context.relocated_identity_conflicts.insert(key);
+                } else {
+                    context
+                        .relocated_artifact_ids
+                        .insert(key, record.artifact.artifact_id.clone());
+                }
+            }
             context.relocated_artifact_ids.insert(
                 hash(json(&record.locator)?.as_bytes()),
                 record.artifact.artifact_id,
