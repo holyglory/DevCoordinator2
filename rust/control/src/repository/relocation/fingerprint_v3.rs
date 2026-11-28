@@ -6,6 +6,8 @@ use super::*;
 use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use std::fs::File;
 
+mod packaged_marker;
+
 const MAX_ENTRIES: u64 = 1_000_000;
 const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
@@ -232,6 +234,7 @@ fn walk(
                 before.st_mode,
                 u64::try_from(before.st_size).unwrap_or(u64::MAX),
             )
+            && !packaged_marker::verified(directory, &before, tree, &child, budget)?
         {
             return Err(blocked(
                 "nested Git repositories require separate reviewed relocation",
