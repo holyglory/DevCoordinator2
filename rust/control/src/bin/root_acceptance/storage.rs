@@ -1054,6 +1054,9 @@ pub(super) fn shared_alias_protection(world: &mut World) -> Result<(), String> {
     world.write_config("schema = 2\n")?;
     world.write_owned(".gitignore", "cache/\n")?;
     world.write_owned("cache/shared/data", vec![6u8; 16384])?;
+    const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+    world.write_owned("cache/shared/CACHEDIR.TAG", CACHE_TAG)?;
+    world.write_owned("cache/shared/sdists-v9/.git", "")?;
     let alias = world.base.join("cache-alias");
     fs::create_dir(&alias).map_err(|e| e.to_string())?;
     let output = Command::new("systemd-escape")
@@ -1190,9 +1193,25 @@ pub(super) fn shared_alias_protection(world: &mut World) -> Result<(), String> {
     );
     world.write_owned("cache/tree/leaf/data", vec![8u8; 4096])?;
     world.write_owned("cache/sibling/data", vec![9u8; 4096])?;
+    world.write_owned("cache/linked-source/CACHEDIR.TAG", CACHE_TAG)?;
+    world.write_owned(
+        "cache/linked-source/sdists-v9/.git",
+        "gitdir: ../real-source\n",
+    )?;
     data(&world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":"Nested cache","path":world.repo.join("cache/tree"),"kind":"dependency_cache"}))?)?;
     let inventory = scanned(world, &repo, "nested-protection")?;
     let all = inventory["artifacts"].as_array().unwrap();
+    let linked = all
+        .iter()
+        .find(|row| row["name"] == "linked-source")
+        .ok_or("nested Git pointer missing")?;
+    ensure!(
+        linked["deletable"] == false
+            && linked["reasons"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|reason| reason == "nested_repository")),
+        "cache cleanup lost nested Git pointer protection"
+    );
     let leaf = all
         .iter()
         .find(|r| r["name"] == "leaf")

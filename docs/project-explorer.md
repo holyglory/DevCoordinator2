@@ -100,22 +100,33 @@ remote archive tags.
 
 ## Local migration and recovery
 
-The Console edits metadata and manages removal; it is not a bulk directory mover.
-Trusted local migration currently supports inactive checkouts renamed within
-one filesystem. Inventory ownership and active consumers first. Prepare the exact old/new location with
-`project.checkout.relocate.prepare`, perform the supported filesystem move,
-verify the resulting content and Git identity, then commit the relocation.
-Use the returned fingerprint for verify, commit or cancellation. A path alias is
-history, never permission to remove a replacement directory at an old path.
+Inventory the checkout, its Git metadata and its consumers before moving it.
+A trusted local caller can prepare an exact registered legacy path with
+`project.checkout.relocate.prepare`. Choose a destination under a declared
+project root. Use Git's worktree move for a linked checkout, or rename an
+independent checkout on the same filesystem and repair its linked worktrees.
+Call `project.checkout.relocate.verify` and `project.checkout.relocate.commit`
+with the returned relocation ID and fingerprint. If a move is interrupted,
+replay the exact prepare request to read its current receipt before taking
+another action.
 
-Cross-filesystem copies and deployment-bound checkouts, including stopped applied
-or rollback generations, remain unavailable. Their runtime recreation and
-content-pinned copy recovery require separate verified implementations; this
-release never removes an original source after a copy. Preserve those locations
-and their pending records for recovery. Failed migration keeps the pending record and exact
-paths available for recovery. Registry, project and storage identities must
-remain stable through relocation; directory reuse must never inherit an old
-copy's cleanup authorization.
+An idle linked checkout can move while a sibling checkout is in use. The
+Coordinator checks the selected files, private Git metadata, checked-out commit,
+leases, processes, mounts and deployment references. Moving a primary also
+requires checking the shared Git directory and affected worktrees. The receipt
+preserves the physical repository and checkout IDs, their history and the old
+path alias.
+
+For an affected deployment, stop the affected services through their normal
+deployment operation. The Coordinator checks the stopped native bindings and
+the current and rollback generations before committing any path changes.
+An active binding, a mount or an absolute configuration reference that still
+needs the old source keeps the move pending. After a supported move, restart
+the deployment and verify readiness and rollback from its retained settings.
+
+Cross-filesystem checkout copies require a separate content-pinned transfer.
+Keep both copies and their records until that transfer can safely retire the
+original. An old path alias continues to identify the recorded move only.
 
 ## Authority and credentials
 

@@ -1,0 +1,204 @@
+//! Real deployment/relocation journey over private Git, systemd and PostgreSQL.
+//! Runtime paths, units, logs and persistent data belong only to this fixture.
+use super::*;
+use crate::deployment_state::DeploymentStore;
+
+fn config(world: &World) -> crate::config::Config {
+    let base = world._temporary.path();
+    crate::config::Config {
+        socket_path: base.join("unused.sock"),
+        sandbox_bridge_dir: base.join("unused-bridge"),
+        state_dir: base.join("runtime"),
+        unit_prefix: format!("devcoordinator2-rustint-relocation-{}", std::process::id()),
+        slice_name: format!(
+            "devcoordinator2-rustint-relocation-{}.slice",
+            std::process::id()
+        ),
+        client_group: "fixture".into(),
+        port_range: (46000, 46100),
+        base_domain: "fixture.invalid".into(),
+        edge_uid: None,
+        admin_emails: vec![],
+        telegram_token_file: None,
+        telegram_api: "https://fixture.invalid".into(),
+        bugs_dir: base.join("bugs"),
+        compose_env_allowlist_file: None,
+        compose_env_authorizations: Default::default(),
+        codex_usage_sources_file: None,
+        codex_usage_sources: vec![],
+    }
+}
+
+fn wait_history(path: &Path, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::fs::read_to_string(path).ok().as_deref() != Some(expected) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the real deployed process did not publish its expected version"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operations() {
+    let world = World::new();
+    let data = world._temporary.path().join("persistent-data");
+    std::fs::create_dir(&data).unwrap();
+    own(&data);
+    let configuration = config(&world);
+    let deployments = crate::deployments::Deployments::new(
+        configuration.clone(),
+        world.database.clone(),
+        world.registry.clone(),
+    );
+    let command = serde_json::to_string(&vec![
+        "/bin/sh",
+        "-c",
+        "cat version.txt >> \"$DATA_ROOT/history\"; exec /usr/bin/sleep 300",
+    ])
+    .unwrap();
+    let declaration = format!(
+        "schema=2\n[deployment.service]\nsource='checkout'\ncomponents=['worker']\n[deployment.service.component.worker]\ntype='process'\ncommand={command}\nenv={{DATA_ROOT={}}}\n",
+        serde_json::to_string(data.to_str().unwrap()).unwrap()
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), &declaration);
+    write_owned(world.old.join("version.txt"), "one\n");
+    git(&world.old, &["add", ".devcoordinator.toml", "version.txt"]);
+    git(&world.old, &["commit", "-qm", "version one"]);
+    let id = DeploymentStore::deployment_id(&world.registered.worktree_id, "service", "checkout");
+    struct Cleanup {
+        deployments: crate::deployments::Deployments,
+        id: String,
+        caller: Caller,
+        slices: Vec<String>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ =
+                self.deployments
+                    .control("stop", None, None, Some(&self.id), None, &self.caller);
+            use crate::systemd::SystemdControl;
+            let systemd = crate::systemd::SystemdCli::default();
+            for slice in &self.slices {
+                if let Ok(cgroup) = systemd.control_group_path(slice)
+                    && systemd.prove_cgroup_empty(cgroup.as_deref(), std::time::Duration::ZERO)
+                {
+                    let _ = systemd.stop_unit(slice);
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup {
+        deployments: deployments.clone(),
+        id: id.clone(),
+        caller: world.caller.clone(),
+        slices: vec![
+            format!("{}-{id}.slice", configuration.deploy_unit_prefix()),
+            format!("{}.slice", configuration.deploy_unit_prefix()),
+            configuration.slice_name.clone(),
+        ],
+    };
+    let first = deployments
+        .apply(world.old.to_str(), Some("service"), None, &world.caller)
+        .unwrap();
+    assert_eq!(first.deployment_id, id);
+    wait_history(&data.join("history"), "one\n");
+    write_owned(world.old.join("version.txt"), "two\n");
+    git(&world.old, &["add", "version.txt"]);
+    git(&world.old, &["commit", "-qm", "version two"]);
+    let second = deployments
+        .apply(world.old.to_str(), Some("service"), None, &world.caller)
+        .unwrap();
+    assert_eq!(second.deployment_id, id);
+    wait_history(&data.join("history"), "one\ntwo\n");
+    let stopped = deployments
+        .control("stop", None, None, Some(&id), None, &world.caller)
+        .unwrap();
+    assert_eq!(stopped.state, "stopped");
+    let store = DeploymentStore::new(world.database.clone());
+    let before = store.get(&id).unwrap().unwrap();
+    let current = before.current_generation.unwrap();
+    let previous = before.previous_generation.unwrap();
+    let current_before = store.generation(&id, current).unwrap().unwrap();
+    let previous_before = store.generation(&id, previous).unwrap().unwrap();
+    world.database.transaction(|connection| {connection.execute("INSERT INTO users(user_id,email,created_at,created_by) VALUES('fixture-viewer','fixture@example.invalid','t','fixture')",[])?;connection.execute("INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES('fixture-viewer', $1,'viewer','t','fixture')",[&id])?;Ok(())}).unwrap();
+    let prepared = world.prepare();
+    assert_eq!(prepared.pending_deployments, vec![id.clone()]);
+    std::fs::rename(&world.old, &world.new).unwrap();
+    git(&world.new, &["worktree", "repair"]);
+    let verified = world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(verified.state, "verified");
+    let committed = world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(committed.state, "committed");
+    let after = store.get(&id).unwrap().unwrap();
+    assert_eq!(
+        (
+            after.current_generation,
+            after.previous_generation,
+            after.spec_fingerprint.clone()
+        ),
+        (
+            before.current_generation,
+            before.previous_generation,
+            before.spec_fingerprint
+        )
+    );
+    assert_eq!(
+        store.generation(&id, current).unwrap().unwrap(),
+        current_before
+    );
+    assert_eq!(
+        store.generation(&id, previous).unwrap().unwrap(),
+        previous_before
+    );
+    assert_eq!(
+        world.preview(&world.new).unwrap(),
+        (
+            world.registered.repository_id.clone(),
+            world.registered.worktree_id.clone()
+        )
+    );
+    assert!(!world.old.exists());
+    assert_eq!(
+        std::fs::read_to_string(world.new.join("tracked.txt")).unwrap(),
+        "valuable dirty work\n"
+    );
+    assert_eq!(world.database.read(|connection|connection.query_row("SELECT count(*) FROM grants WHERE deployment_id=$1 AND user_id='fixture-viewer'",[&id],|row|row.get::<_,u32>(0)).map_err(DatabaseError::from)).unwrap(),1);
+    let restarted = deployments
+        .control("start", None, None, Some(&id), None, &world.caller)
+        .unwrap();
+    assert_eq!(restarted.state, "running");
+    wait_history(&data.join("history"), "one\ntwo\ntwo\n");
+    let status = deployments
+        .status(None, None, Some(&id), &world.caller)
+        .unwrap();
+    assert!(
+        status
+            .readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.ready),
+        "the restarted deployment must prove the relocated source identity and applied source readiness"
+    );
+    let rollback = deployments
+        .rollback(None, None, Some(&id), &world.caller)
+        .unwrap();
+    assert_eq!(rollback.state, "running");
+    wait_history(&data.join("history"), "one\ntwo\ntwo\none\n");
+    assert_eq!(
+        std::fs::read_to_string(previous_before.path.join("version.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(store.get(&id).unwrap().unwrap().deployment_id, id);
+    assert_eq!(
+        std::fs::read_to_string(world.new.join(".devcoordinator.toml")).unwrap(),
+        declaration
+    );
+}

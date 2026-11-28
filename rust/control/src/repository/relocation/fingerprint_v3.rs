@@ -1,0 +1,487 @@
+//! Version 3 preserves a complete same-filesystem tree with streaming reads.
+//! A linked move owns its checkout and private Git administration, plus the
+//! commit actually selected by HEAD. Shared sibling refs, objects and hooks do
+//! not belong to that move. Versions 1 and 2 retain their original contract.
+use super::*;
+use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use std::fs::File;
+
+const MAX_ENTRIES: u64 = 1_000_000;
+const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const MAX_DEPTH: usize = 128;
+const REVIEW_TIME: Duration = Duration::from_secs(30 * 60);
+
+struct Budget {
+    entries: u64,
+    names: u64,
+    bytes: u64,
+    deadline: Instant,
+    buffer: Vec<u8>,
+}
+
+impl Budget {
+    fn check(&self) -> Result<(), ProtocolError> {
+        if Instant::now() >= self.deadline {
+            return Err(blocked(
+                "relocation fingerprint reached its thirty-minute review deadline; no new proof was accepted",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct Tree<'a> {
+    device: u64,
+    git: bool,
+    // Only the two exact linked-worktree control files may be rewritten by
+    // Git's move/repair. Their destinations and metadata remain validated.
+    repair_destination: Option<&'a Path>,
+    physical_root: &'a Path,
+}
+
+fn names(directory: &File, budget: &Budget) -> Result<Vec<OsString>, ProtocolError> {
+    let mut result = Vec::new();
+    let mut name_bytes = 0_u64;
+    let mut entries =
+        Dir::read_from(directory).map_err(|_| blocked("relocation directory cannot be read"))?;
+    for entry in &mut entries {
+        budget.check()?;
+        let entry = entry.map_err(|_| blocked("relocation directory changed during review"))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        name_bytes += name.len() as u64;
+        if result.len() as u64 >= MAX_ENTRIES || name_bytes > MAX_NAME_BYTES {
+            return Err(blocked(
+                "relocation directory exceeds its bounded entry inventory; no new proof was accepted",
+            ));
+        }
+        result.push(OsString::from_vec(name.to_vec()));
+    }
+    result.sort();
+    Ok(result)
+}
+
+fn same_snapshot(before: &Stat, after: &Stat) -> bool {
+    (
+        before.st_dev,
+        before.st_ino,
+        before.st_mode,
+        before.st_uid,
+        before.st_gid,
+        before.st_nlink,
+        before.st_size,
+        before.st_mtime,
+        before.st_mtime_nsec,
+        before.st_ctime,
+        before.st_ctime_nsec,
+    ) == (
+        after.st_dev,
+        after.st_ino,
+        after.st_mode,
+        after.st_uid,
+        after.st_gid,
+        after.st_nlink,
+        after.st_size,
+        after.st_mtime,
+        after.st_mtime_nsec,
+        after.st_ctime,
+        after.st_ctime_nsec,
+    )
+}
+
+fn hash_metadata(digest: &mut Sha256, metadata: &Stat, identity: bool) {
+    digest.update(metadata.st_mode.to_be_bytes());
+    digest.update(metadata.st_uid.to_be_bytes());
+    digest.update(metadata.st_gid.to_be_bytes());
+    if identity {
+        digest.update(metadata.st_dev.to_be_bytes());
+        digest.update(metadata.st_ino.to_be_bytes());
+        digest.update(metadata.st_nlink.to_be_bytes());
+    }
+}
+
+fn open_file(directory: &File, name: &OsString, before: &Stat) -> Result<File, ProtocolError> {
+    let file = File::from(
+        unix::openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| blocked("relocation file identity changed"))?,
+    );
+    let opened = unix::fstat(&file).map_err(|_| blocked("relocation metadata unavailable"))?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || !same_snapshot(before, &opened)
+    {
+        return Err(blocked("relocation file identity changed"));
+    }
+    Ok(file)
+}
+
+fn validate_repair_pointer(
+    directory: &File,
+    name: &OsString,
+    before: &Stat,
+    tree: &Tree<'_>,
+    expected: &Path,
+) -> Result<(), ProtocolError> {
+    if before.st_size < 1 || before.st_size > 4096 {
+        return Err(blocked("linked worktree repair pointer is invalid"));
+    }
+    let mut file = open_file(directory, name, before)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| blocked("linked worktree repair pointer cannot be read"))?;
+    if bytes.len() > 4096 {
+        return Err(blocked("linked worktree repair pointer exceeds its bound"));
+    }
+    if !tree.git {
+        bytes = bytes
+            .strip_prefix(b"gitdir: ")
+            .ok_or_else(|| blocked("linked worktree Git marker is invalid"))?
+            .to_vec();
+    }
+    // Git writes one newline. Preserve spaces within an actual path.
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    let pointer = PathBuf::from(OsString::from_vec(bytes));
+    if tree
+        .physical_root
+        .join(&pointer)
+        .canonicalize()
+        .ok()
+        .as_deref()
+        != Some(expected)
+    {
+        return Err(blocked(
+            "linked worktree repair pointer does not identify this exact checkout",
+        ));
+    }
+    let after =
+        unix::fstat(&file).map_err(|_| blocked("linked worktree repair pointer changed"))?;
+    if !same_snapshot(before, &after) {
+        return Err(blocked("linked worktree repair pointer changed"));
+    }
+    Ok(())
+}
+
+fn walk(
+    directory: &File,
+    relative: &Path,
+    tree: &Tree<'_>,
+    digest: &mut Sha256,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<(), ProtocolError> {
+    budget.check()?;
+    if depth > MAX_DEPTH {
+        return Err(blocked("relocation fingerprint reached its depth limit"));
+    }
+    let directory_before =
+        unix::fstat(directory).map_err(|_| blocked("relocation directory metadata unavailable"))?;
+    let entries = names(directory, budget)?;
+    for name in &entries {
+        budget.check()?;
+        budget.entries += 1;
+        budget.names += name.as_bytes().len() as u64;
+        if budget.entries > MAX_ENTRIES || budget.names > MAX_NAME_BYTES {
+            return Err(blocked(
+                "relocation fingerprint exceeds its bounded entry inventory; no new proof was accepted",
+            ));
+        }
+        let child = relative.join(name);
+        if tree.git && name.as_bytes().ends_with(b".lock") {
+            return Err(blocked("a Git lock still uses this repository"));
+        }
+        let before = unix::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| blocked("relocation contents changed during review"))?;
+        if before.st_dev != tree.device {
+            return Err(blocked(
+                "relocation tree contains another mounted filesystem",
+            ));
+        }
+        let kind = FileType::from_raw_mode(before.st_mode);
+        let root_marker = !tree.git && child == Path::new(".git");
+        let repair_pointer = tree
+            .repair_destination
+            .filter(|_| root_marker || (tree.git && child == Path::new("gitdir")));
+        // An empty regular .git is not a Git repository or a gitdir pointer.
+        // uv places exactly such a sentinel in its sdists-v9 cache. Retain and
+        // hash it like any other file; unknown nonempty markers stay blocked.
+        if !root_marker
+            && name == ".git"
+            && !crate::storage::fs::inert_empty_git_marker(
+                name,
+                before.st_mode,
+                u64::try_from(before.st_size).unwrap_or(u64::MAX),
+            )
+        {
+            return Err(blocked(
+                "nested Git repositories require separate reviewed relocation",
+            ));
+        }
+        let encoded = child.as_os_str().as_bytes();
+        digest.update((encoded.len() as u64).to_be_bytes());
+        digest.update(encoded);
+        hash_metadata(digest, &before, repair_pointer.is_none());
+        if let Some(expected) = repair_pointer {
+            digest.update(b"\0exact-git-repair-pointer\0");
+            validate_repair_pointer(directory, name, &before, tree, expected)?;
+        } else if root_marker {
+            if kind != FileType::Directory {
+                return Err(blocked("repository root Git directory changed"));
+            }
+            // The complete .git directory is hashed separately below. Its
+            // exact inode and metadata are still retained at this entry.
+            digest.update(b"\0git-administration-follows\0");
+        } else {
+            match kind {
+                FileType::Directory => {
+                    let file = File::from(
+                        unix::openat2(
+                            directory,
+                            name,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                            unix::ResolveFlags::BENEATH
+                                | unix::ResolveFlags::NO_SYMLINKS
+                                | unix::ResolveFlags::NO_XDEV,
+                        )
+                        .map_err(|_| blocked("relocation directory identity changed"))?,
+                    );
+                    let opened = unix::fstat(&file)
+                        .map_err(|_| blocked("relocation metadata unavailable"))?;
+                    if !same_snapshot(&before, &opened) {
+                        return Err(blocked("relocation directory identity changed"));
+                    }
+                    walk(&file, &child, tree, digest, budget, depth + 1)?;
+                }
+                FileType::RegularFile => {
+                    let mut file = open_file(directory, name, &before)?;
+                    let expected = u64::try_from(before.st_size)
+                        .map_err(|_| blocked("relocation source file size is invalid"))?;
+                    if expected > MAX_BYTES.saturating_sub(budget.bytes) {
+                        return Err(blocked(
+                            "relocation fingerprint exceeds its one-TiB streaming review bound; no new proof was accepted",
+                        ));
+                    }
+                    digest.update(expected.to_be_bytes());
+                    let mut read = 0_u64;
+                    loop {
+                        budget.check()?;
+                        let count = file
+                            .read(&mut budget.buffer)
+                            .map_err(|_| blocked("relocation source file cannot be read"))?;
+                        if count == 0 {
+                            break;
+                        }
+                        read += count as u64;
+                        budget.bytes += count as u64;
+                        if read > expected || budget.bytes > MAX_BYTES {
+                            return Err(blocked("relocation source file changed during review"));
+                        }
+                        digest.update(&budget.buffer[..count]);
+                    }
+                    let after = unix::fstat(&file)
+                        .map_err(|_| blocked("relocation source file changed"))?;
+                    if read != expected || !same_snapshot(&before, &after) {
+                        return Err(blocked("relocation source file changed during review"));
+                    }
+                }
+                FileType::Symlink => {
+                    let target = unix::readlinkat(directory, name, Vec::new())
+                        .map_err(|_| blocked("relocation symlink changed"))?;
+                    digest.update((target.as_bytes().len() as u64).to_be_bytes());
+                    digest.update(target.as_bytes());
+                }
+                _ => {
+                    return Err(blocked(
+                        "relocation source contains a socket, pipe, device or another live special file",
+                    ));
+                }
+            }
+        }
+        let after = unix::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| blocked("relocation contents changed during review"))?;
+        if !same_snapshot(&before, &after) {
+            return Err(blocked("relocation contents changed during review"));
+        }
+    }
+    let directory_after = unix::fstat(directory)
+        .map_err(|_| blocked("relocation directory changed during review"))?;
+    if names(directory, budget)? != entries || !same_snapshot(&directory_before, &directory_after) {
+        return Err(blocked(
+            "relocation directory entries changed during review",
+        ));
+    }
+    Ok(())
+}
+
+fn checked_out_head(source: &Path, owner: (u32, u32)) -> Result<Vec<u8>, ProtocolError> {
+    if owner.0 == 0 {
+        return Err(ProtocolError::new(
+            ErrorCode::PermissionDenied,
+            "linked worktree HEAD verification requires its verified non-root execution account",
+        ));
+    }
+    let arguments = [
+        "--no-optional-locks",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        "HEAD^{commit}",
+    ];
+    // Reuse the bounded, argv-only repository helper, including its drop to the
+    // verified non-root execution account. Repository code and configuration
+    // never run as the privileged daemon to obtain the checked-out commit.
+    let head = run_git_arguments(source, Some(owner), &arguments, Duration::from_secs(30))
+        .map_err(|_| blocked("linked worktree checked-out HEAD cannot be verified"))?;
+    if head.status.success() {
+        let head = head.stdout.strip_suffix(b"\n").unwrap_or(&head.stdout);
+        if matches!(head.len(), 40 | 64) && head.iter().all(u8::is_ascii_hexdigit) {
+            return Ok(head.to_vec());
+        }
+        return Err(blocked("linked worktree checked-out HEAD is invalid"));
+    }
+    // An orphan checkout can legitimately have no first commit. Prove an
+    // absent symbolic branch explicitly; malformed or unavailable objects
+    // must not be mistaken for an unborn branch.
+    let symbolic = run_git_arguments(
+        source,
+        Some(owner),
+        &["symbolic-ref", "--quiet", "HEAD"],
+        Duration::from_secs(30),
+    )
+    .map_err(|_| blocked("linked worktree unborn HEAD cannot be verified"))?;
+    let name = std::str::from_utf8(&symbolic.stdout)
+        .ok()
+        .map(str::trim)
+        .filter(|name| name.starts_with("refs/heads/") && !name.contains('\0'))
+        .filter(|_| symbolic.status.success())
+        .ok_or_else(|| blocked("linked worktree checked-out HEAD cannot be verified"))?;
+    let branch = run_git_arguments(
+        source,
+        Some(owner),
+        &["show-ref", "--verify", "--quiet", name],
+        Duration::from_secs(30),
+    )
+    .map_err(|_| blocked("linked worktree unborn branch cannot be verified"))?;
+    if branch.status.code() != Some(1) {
+        return Err(blocked(
+            "linked worktree checked-out HEAD cannot be verified",
+        ));
+    }
+    Ok(format!("unborn:{name}").into_bytes())
+}
+
+pub(super) fn fingerprint(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+) -> Result<String, ProtocolError> {
+    let linked = !native.git_relative.is_empty();
+    let common = repository_root.join(".git");
+    let git_path = if linked {
+        let components: Vec<_> = Path::new(&native.git_relative).components().collect();
+        if components.len() != 2
+            || components[0] != std::path::Component::Normal(std::ffi::OsStr::new("worktrees"))
+            || !matches!(components[1], std::path::Component::Normal(_))
+        {
+            return Err(blocked("linked worktree private Git scope is invalid"));
+        }
+        common.join(&native.git_relative)
+    } else {
+        common
+    };
+    let source_directory = crate::storage::fs::open_directory(source)?;
+    let git_directory = crate::storage::fs::open_directory(&git_path)?;
+    let source_metadata = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source metadata unavailable"))?;
+    let git_metadata = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration metadata unavailable"))?;
+    let mut budget = Budget {
+        entries: 0,
+        names: 0,
+        bytes: 0,
+        deadline: Instant::now() + REVIEW_TIME,
+        buffer: vec![0_u8; 1024 * 1024],
+    };
+    let head = linked
+        .then(|| checked_out_head(source, owner))
+        .transpose()?;
+    let mut digest = Sha256::new();
+    digest.update(b"dc2-inode-preserving-relocation-v3\0");
+    digest.update(if linked {
+        b"linked\0".as_slice()
+    } else {
+        b"full-root\0".as_slice()
+    });
+    hash_metadata(&mut digest, &source_metadata, true);
+    hash_metadata(&mut digest, &git_metadata, true);
+    walk(
+        &source_directory,
+        Path::new(""),
+        &Tree {
+            device: source_metadata.st_dev,
+            git: false,
+            repair_destination: linked.then_some(git_path.as_path()),
+            physical_root: source,
+        },
+        &mut digest,
+        &mut budget,
+        0,
+    )?;
+    digest.update(if linked {
+        b"\0git-private\0".as_slice()
+    } else {
+        b"\0git-common\0".as_slice()
+    });
+    let source_marker = source.join(".git");
+    walk(
+        &git_directory,
+        Path::new(""),
+        &Tree {
+            device: git_metadata.st_dev,
+            git: true,
+            repair_destination: linked.then_some(source_marker.as_path()),
+            physical_root: &git_path,
+        },
+        &mut digest,
+        &mut budget,
+        0,
+    )?;
+    if let Some(head) = head {
+        budget.check()?;
+        if checked_out_head(source, owner)? != head {
+            return Err(blocked(
+                "linked worktree checked-out HEAD changed during review",
+            ));
+        }
+        digest.update(b"\0checked-out-head\0");
+        digest.update((head.len() as u64).to_be_bytes());
+        digest.update(head);
+    }
+    let source_after = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source changed during review"))?;
+    let git_after = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration changed during review"))?;
+    if !same_snapshot(&source_metadata, &source_after) || !same_snapshot(&git_metadata, &git_after)
+    {
+        return Err(blocked("relocation roots changed during review"));
+    }
+    budget.check()?;
+    Ok(lower_hex(&digest.finalize()))
+}

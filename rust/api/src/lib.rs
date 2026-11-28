@@ -874,10 +874,10 @@ operation_catalog! {
     ProjectCheckoutArtifactList, "project.checkout.artifact.list", "List explicit build and dependency artifact ownership links for one checkout.", READ_SERVER_VIEWER, Protocol, ["project_checkout_artifact_list"], project::artifacts::List, project::artifacts::Page;
     ProjectCheckoutArtifactAdopt, "project.checkout.artifact.adopt", "Bind one observed build artifact to a checkout with revision and identity proof.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_adopt"], project::artifacts::Adopt, project::artifacts::Association;
     ProjectCheckoutArtifactDetach, "project.checkout.artifact.detach", "Detach one explicit checkout artifact ownership link.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_detach"], project::artifacts::Detach, project::artifacts::Association;
-    ProjectCheckoutRelocatePrepare, "project.checkout.relocate.prepare", "Prepare one trusted local checkout relocation while preserving its identities.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_prepare"], project::relocation::Prepare, project::relocation::Receipt;
-    ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt;
-    ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt;
-    ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt;
+    ProjectCheckoutRelocatePrepare, "project.checkout.relocate.prepare", "Prepare one trusted local checkout relocation while preserving its identities.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_prepare"], project::relocation::Prepare, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ServerRegister, "server.register", "Adopt one systemd-supervised local listener into the server inventory.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, [], params::ServerRegister, results::ServerRow;
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
@@ -1510,6 +1510,23 @@ mod tests {
             let definition = operation(name).expect("read operation");
             assert!(!definition.long_running(), "{name} must remain a read");
             assert_eq!(definition.response_timeout_seconds(), Some(20));
+        }
+    }
+
+    #[test]
+    fn relocation_operations_wait_for_the_bounded_fingerprint_review() {
+        for name in [
+            "project.checkout.relocate.prepare",
+            "project.checkout.relocate.verify",
+            "project.checkout.relocate.commit",
+            "project.checkout.relocate.cancel",
+        ] {
+            let definition = operation(name).expect("relocation operation");
+            assert!(
+                definition.long_running(),
+                "{name} must wait for its bounded native review"
+            );
+            assert_eq!(definition.response_timeout_seconds(), None);
         }
     }
 

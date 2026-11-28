@@ -11,6 +11,13 @@ pub struct Measurement {
     pub multiply_linked: bool,
 }
 
+/// A zero-byte regular `.git` is neither a Git directory nor a gitdir pointer.
+/// Pass mode/size from nofollow metadata. This predicate classifies an entry;
+/// it does not authorize deletion or relax a caller's cache-context checks.
+pub(crate) fn inert_empty_git_marker(name: &std::ffi::OsStr, mode: u32, size: u64) -> bool {
+    name == ".git" && mode & libc::S_IFMT == libc::S_IFREG && size == 0
+}
+
 pub(crate) fn protected_metadata_name(name: &std::ffi::OsStr) -> bool {
     matches!(
         name.to_str(),

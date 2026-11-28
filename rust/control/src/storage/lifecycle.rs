@@ -142,7 +142,10 @@ pub(crate) fn relocate_source_paths(
     let old_text = old
         .to_str()
         .ok_or_else(|| DatabaseError::Domain(invalid("non_utf8_relocation_path")))?;
-    let mut query=connection.prepare("SELECT record_json FROM storage_artifacts a WHERE removed_at_ms IS NULL AND EXISTS(SELECT 1 FROM (SELECT value FROM (VALUES(a.record_json#>>'{locator,path}'),(a.record_json#>>'{locator,root}'),(a.record_json#>>'{locator,git_root}'),(a.record_json#>>'{locator,worktree}'),(a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}')) p(value) UNION ALL SELECT value FROM jsonb_array_elements_text(a.record_json->'private_aliases')) paths WHERE value=$1 OR strpos(value,$1||'/')=1 OR strpos($1,value||'/')=1) ORDER BY artifact_id FOR UPDATE")?;
+    // Select records whose stored location actually changes. A shared storage
+    // root above the source stays in place and does not make sibling artifacts
+    // participants in this move. Admission separately protects overlapping use.
+    let mut query=connection.prepare("SELECT record_json FROM storage_artifacts a WHERE removed_at_ms IS NULL AND EXISTS(SELECT 1 FROM (SELECT value FROM (VALUES(a.record_json#>>'{locator,path}'),(a.record_json#>>'{locator,root}'),(a.record_json#>>'{locator,git_root}'),(a.record_json#>>'{locator,worktree}'),(a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}')) p(value) UNION ALL SELECT value FROM jsonb_array_elements_text(a.record_json->'private_aliases')) paths WHERE value=$1 OR strpos(value,$1||'/')=1) ORDER BY artifact_id FOR UPDATE")?;
     let values = query
         .query_map([old_text], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
