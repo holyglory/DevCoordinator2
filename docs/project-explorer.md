@@ -124,9 +124,38 @@ An active binding, a mount or an absolute configuration reference that still
 needs the old source keeps the move pending. After a supported move, restart
 the deployment and verify readiness and rollback from its retained settings.
 
-Cross-filesystem checkout copies require a separate content-pinned transfer.
-Keep both copies and their records until that transfer can safely retire the
-original. An old path alias continues to identify the recorded move only.
+For a `verified_copy` receipt, copy the complete source while preserving its
+ownership, permissions, modification timestamps, ACLs, extended attributes,
+symlinks and internal hardlinks, then repair Git's links. Verification checks
+the independent copy against immutable complete transfer evidence and retains
+the entire original. Commit briefly holds both endpoints and any affected
+private Git metadata in exact, root-owned mode-0700 custody directories. It
+checks open processes, mapped files, mounted aliases and external hardlinks,
+synchronizes the surviving copy, records the retirement phase, removes only
+the pinned original entries, and publishes the destination by an atomic
+no-replace rename. Registry IDs and history remain stable; native physical
+identities are rebound to the verified destination.
+
+Attached build artifacts retain their artifact, accounting and ownership IDs.
+The saved source and destination manifests bind the copied directories to their
+new filesystem identities; external allocations stay in place. A replaced or
+unverified attached directory blocks source retirement. Copied allocation sizes
+remain unknown until fresh storage validation, and cleanup still requires that
+validation.
+
+An interrupted copy commit resumes through the same receipt. Every retry
+rehashes the complete protected surviving copy before removing more source.
+Changed or replaced endpoints, reused old paths, incomplete process or mount
+inspection, unsupported special files, nested repositories and external
+hardlinks keep the remaining data protected. Completed or cancelled transfers
+remove only their identity-bound staging metadata; no checkout archive is
+created. Historical copy receipts without this versioned evidence remain
+unavailable and never authorize source removal.
+Rejected prepares remove only their own unused, identity-bound evidence. An
+uncertain database response retains evidence for the exact request's idempotent
+retry, so a successfully committed plan cannot lose its recovery proof.
+
+The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
 ## Authority and credentials
 

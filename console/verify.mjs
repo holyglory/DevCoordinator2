@@ -1361,6 +1361,12 @@ async function main() {
         }
         else {
           await page.waitForFunction(() => !document.querySelector('.skeleton'), null, { timeout: 15000 }).catch(() => {});
+          if (scenarioName === 'populated' && view === '#/health') {
+            // Capacity and incident data load independently. Wait for both
+            // before observing the default disclosure state and their layout.
+            await page.locator('.hi-host .hi-capacity-cell').first().waitFor();
+            await page.locator('#hi-incident-panel').waitFor({ state: 'attached' });
+          }
           await waitForRenderFrame(page);
         }
         await page.screenshot({ path: path.join(OUT, `${label}.png`), fullPage: true });
