@@ -6,6 +6,8 @@ use super::*;
 use devcoordinator2_api::ClientKind;
 use std::process::Command;
 
+mod copied;
+
 fn caller() -> Caller {
     assert_eq!(
         unsafe { libc::geteuid() },
@@ -341,7 +343,7 @@ fn real_git_linked_move_preserves_the_canonical_checkout_and_both_identities() {
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
-fn real_git_cross_filesystem_prepare_preserves_source_and_creates_no_plan() {
+fn real_git_cross_filesystem_prepare_requires_declared_destination_and_preserves_source() {
     let world = World::new();
     let destination = tempfile::tempdir_in("/dev/shm").unwrap();
     own(destination.path());
@@ -363,7 +365,7 @@ fn real_git_cross_filesystem_prepare_preserves_source_and_creates_no_plan() {
     assert!(
         error
             .message
-            .contains("cross-filesystem relocation is unavailable")
+            .contains("both relocation paths must be inside explicitly declared project roots")
     );
     assert_eq!(
         std::fs::read_to_string(world.old.join("tracked.txt")).unwrap(),

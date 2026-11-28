@@ -101,21 +101,44 @@ remote archive tags.
 ## Local migration and recovery
 
 The Console edits metadata and manages removal; it is not a bulk directory mover.
-Trusted local migration currently supports inactive checkouts renamed within
-one filesystem. Inventory ownership and active consumers first. Prepare the exact old/new location with
+Trusted local migration supports inactive checkouts renamed within one
+filesystem and explicitly prepared copies between filesystems. Inventory
+ownership and active consumers first. Prepare the exact old/new location with
 `project.checkout.relocate.prepare`, perform the supported filesystem move,
 verify the resulting content and Git identity, then commit the relocation.
 Use the returned fingerprint for verify, commit or cancellation. A path alias is
 history, never permission to remove a replacement directory at an old path.
 
-Cross-filesystem copies and deployment-bound checkouts, including stopped applied
-or rollback generations, remain unavailable. Their runtime recreation and
-content-pinned copy recovery require separate verified implementations; this
-release never removes an original source after a copy. Preserve those locations
-and their pending records for recovery. Failed migration keeps the pending record and exact
-paths available for recovery. Registry, project and storage identities must
-remain stable through relocation; directory reuse must never inherit an old
-copy's cleanup authorization.
+For a `verified_copy` receipt, copy the complete source while preserving its
+ownership, permissions, modification timestamps, ACLs, extended attributes,
+symlinks and internal hardlinks, then repair Git's links. Verification checks
+the independent copy against immutable complete transfer evidence and retains
+the entire original. Commit briefly holds both endpoints and any affected
+private Git metadata in exact, root-owned mode-0700 custody directories. It
+checks open processes, mapped files, mounted aliases and external hardlinks,
+synchronizes the surviving copy, records the retirement phase, removes only
+the pinned original entries, and publishes the destination by an atomic
+no-replace rename. Registry IDs and history remain stable; native physical
+identities are rebound to the verified destination.
+
+An interrupted copy commit resumes through the same receipt. Every retry
+rehashes the complete protected surviving copy before removing more source.
+Changed or replaced endpoints, reused old paths, incomplete process or mount
+inspection, unsupported special files, nested repositories and external
+hardlinks keep the remaining data protected. Completed or cancelled transfers
+remove only their identity-bound staging metadata; no checkout archive is
+created. Historical copy receipts without this versioned evidence remain
+unavailable and never authorize source removal.
+
+The copy workflow follows the confirmed trusted same-owner local operator
+boundary in `security-assumptions.md`. It prevents ordinary active use,
+concurrent API actions, interrupted transfers and inadvertent mutation; it
+does not establish isolation from a hostile root account or deliberate
+descriptor smuggling by a credentialed owner. Linux generation-bearing file
+handles, complete process/mount visibility and readable ACL/attribute evidence
+are required. A filesystem or permission failure preserves both copies rather
+than substituting weaker proof. Deployment-bound checkouts still require their
+own verified stopped-runtime rebinding before this workflow can include them.
 
 ## Authority and credentials
 

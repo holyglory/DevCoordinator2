@@ -383,6 +383,22 @@ fn current_registered_identity(
 }
 
 impl Registry {
+    /// A stopped deployment may consume a moved checkout indirectly through a
+    /// retained generation, origin or binding while its own worktree is elsewhere.
+    /// Fence the exact retained consumer ID as well as direct source membership.
+    pub(crate) fn ensure_deployment_execution_available(
+        &self,
+        repository_id: &str,
+        worktree_id: &str,
+        deployment_id: &str,
+    ) -> Result<(), ProtocolError> {
+        self.database.read(|connection| {
+            let pending:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE state IN ('prepared','verified') AND ((repository_id=$1 AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3)) OR coalesce(native_json->'consumers','[]'::jsonb) @> jsonb_build_array(jsonb_build_object('deployment_id',$3::text))))",(repository_id,worktree_id,deployment_id),|row| row.get(0))?;
+            if pending {return Err(blocked("source relocation is pending for this deployment; stop remains available and execution must wait").into());}
+            Ok(())
+        }).map_err(db_error)
+    }
+
     /// Preview desired-source IDs without registering a new checkout. Execution
     /// still registers it, and recorded generation origins remain strict.
     pub(crate) fn preview_source_identity(
@@ -480,6 +496,8 @@ struct PreparedNative {
     linked: Vec<(String, PathBuf, NativeIdentity)>,
     #[serde(default)]
     copied: bool,
+    #[serde(default)]
+    copy_proof: Option<copy_transfer::Proof>,
     #[serde(default = "legacy_fingerprint_version")]
     fingerprint_version: u32,
     #[serde(default)]
@@ -499,6 +517,9 @@ struct VerifiedTarget {
 }
 
 mod consumers;
+mod copy_transfer;
+#[cfg(test)]
+mod deployment_fence_tests;
 use consumers::RelocationConsumer;
 
 #[derive(Clone)]
@@ -671,11 +692,6 @@ impl Registry {
             != std::fs::metadata(parent)
                 .map_err(|_| blocked("destination metadata unavailable"))?
                 .dev();
-        if copied {
-            return Err(blocked(
-                "cross-filesystem relocation is unavailable; preserve both source and copy until a content-pinned recovery workflow is implemented",
-            ));
-        }
         let (root,uid,revision)=self.database.read(|connection|{
             let row=connection.query_row("SELECT r.root_path,r.registered_by_uid,c.revision FROM project_checkouts c JOIN worktrees w USING(worktree_id) JOIN repositories r ON r.repository_id=w.repository_id WHERE c.project_id=$1 AND c.worktree_id=$2 AND c.physical_repository_id=$3 AND w.repository_id=$3 AND c.absolute_path=$4 AND w.worktree_path=$4 AND r.archived_at IS NULL",(&request.project_id,&request.worktree_id,&request.repository_id,&request.old_path),|row|Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?,row.get::<_,u64>(2)?))).optional()?.ok_or_else(||DatabaseError::Domain(blocked("project checkout, physical repository and source path do not match")))?;
             if row.2!=request.expected_checkout_revision {return Err(blocked("checkout changed; refresh its revision before preparing relocation").into());}
@@ -753,7 +769,7 @@ impl Registry {
         verify_git_worktrees(&info.repository_root, uid, gid, &affected)?;
         affected.push(new.clone());
         crate::storage::ensure_relocation_inactive(&affected)?;
-        let native = PreparedNative {
+        let mut native = PreparedNative {
             identity,
             repository_root: info.repository_root.clone(),
             owner_uid: uid,
@@ -761,17 +777,26 @@ impl Registry {
             moves_repository_root: info.repository_root == old,
             linked: linked_native,
             copied,
-            fingerprint_version: 2,
+            copy_proof: None,
+            fingerprint_version: if copied { 4 } else { 2 },
             target: None,
             consumers: consumer_snapshots,
         };
-        let fingerprint = relocation_fingerprint(
-            &old,
-            &native.repository_root,
-            &native.identity,
-            native.fingerprint_version,
-        )?;
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
+        let fingerprint = if copied {
+            let proof = copy_transfer::prepare(&old, &new, &native, &relocation_id)?;
+            let fingerprint = copy_transfer::fingerprint(&proof).to_owned();
+            native.copy_proof = Some(proof);
+            fingerprint
+        } else {
+            relocation_fingerprint(
+                &old,
+                &native.repository_root,
+                &native.identity,
+                native.fingerprint_version,
+            )?
+        };
+        crate::storage::ensure_relocation_inactive(&affected)?;
         let now = timestamp()?;
         self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
@@ -829,7 +854,7 @@ impl Registry {
         // Old persisted copy plans must not reach the former destructive path.
         // A root inode and a previous hash do not pin the surviving contents
         // while an interrupted recursive source removal is recovered.
-        if native.copied {
+        if native.copied && native.copy_proof.is_none() {
             return Err(blocked(
                 "cross-filesystem relocation is unavailable; preserve both source and copy until a content-pinned recovery workflow is implemented",
             ));
@@ -840,7 +865,13 @@ impl Registry {
         affected.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
         crate::storage::ensure_relocation_inactive(&affected)?;
         let old_absent = crate::storage::fs::absent(old)?;
-        if !old_absent {
+        if !old_absent
+            && (!native.copied
+                || native
+                    .copy_proof
+                    .as_ref()
+                    .is_some_and(copy_transfer::published))
+        {
             return Err(blocked(
                 "the old source path still exists or was replaced; no relocation is committed",
             ));
@@ -865,7 +896,14 @@ impl Registry {
             &expected_worktrees,
         )?;
         let identity = native_identity(&info)?;
-        if identity != native.identity {
+        if (!native.copied && identity != native.identity)
+            || (native.copied
+                && (identity.git_relative != native.identity.git_relative
+                    || (!native.moves_repository_root
+                        && (identity.repository_root != native.identity.repository_root
+                            || identity.common != native.identity.common
+                            || identity.git != native.identity.git))))
+        {
             return Err(blocked(
                 "relocation destination is not the original physical checkout",
             ));
@@ -879,7 +917,7 @@ impl Registry {
                 || current.git_relative != original.git_relative
                 || current.repository_root != identity.repository_root
                 || current.common != identity.common
-                || current != *original
+                || (!native.copied && current != *original)
             {
                 return Err(blocked(
                     "linked worktree Git metadata is unrepaired or was replaced",
@@ -901,9 +939,17 @@ impl Registry {
         {
             return Err(blocked("an active test uses the relocation destination"));
         }
-        if relocation_fingerprint(new, &expected_root, &identity, native.fingerprint_version)?
-            != receipt.fingerprint
-        {
+        let fingerprint = if native.copied {
+            let proof = native
+                .copy_proof
+                .as_ref()
+                .ok_or_else(|| blocked("copied relocation has no custody proof"))?;
+            copy_transfer::verify(proof, old, new, native)?;
+            copy_transfer::fingerprint(proof).to_owned()
+        } else {
+            relocation_fingerprint(new, &expected_root, &identity, native.fingerprint_version)?
+        };
+        if fingerprint != receipt.fingerprint {
             return Err(blocked(
                 "destination files, dirty work, ignored data, index or Git refs do not match the prepared source",
             ));
@@ -921,6 +967,7 @@ impl Registry {
                 "the verified destination was replaced before relocation commit",
             ));
         }
+        crate::storage::ensure_relocation_inactive(&affected)?;
         self.database
             .read(|connection| {
                 inactive(connection, &receipt.repository_id)?;
@@ -938,6 +985,17 @@ impl Registry {
         let mut stored = self.relocation_reference(&request, caller)?;
         if stored.receipt.state == "committed" {
             return Ok(stored.receipt);
+        }
+        if stored.receipt.state == "cancelled" {
+            return Err(blocked("relocation was cancelled"));
+        }
+        let _copy_guard;
+        if stored.native.copied && stored.native.copy_proof.is_some() {
+            let (current, guard) = copy_transfer::acquire(self, &request, caller)?;
+            stored = current;
+            _copy_guard = Some(guard);
+        } else {
+            _copy_guard = None;
         }
         let observed = self
             .database
@@ -962,7 +1020,19 @@ impl Registry {
     ) -> Result<api::Receipt, ProtocolError> {
         let mut stored = self.relocation_reference(&request, caller)?;
         if stored.receipt.state == "committed" {
+            copy_transfer::cleanup(&stored)?;
             return Ok(stored.receipt);
+        }
+        if stored.receipt.state == "cancelled" {
+            return Err(blocked("relocation was cancelled"));
+        }
+        let _copy_guard;
+        if stored.native.copied && stored.native.copy_proof.is_some() {
+            let (recovered, guard) = copy_transfer::finish(self, &request, caller)?;
+            stored = recovered;
+            _copy_guard = Some(guard);
+        } else {
+            _copy_guard = None;
         }
         let observed = self
             .database
@@ -976,7 +1046,7 @@ impl Registry {
             return Err(blocked("old source removal could not be verified"));
         }
         let receipt = &stored.receipt;
-        self.database.transaction(|connection|{
+        let committed=self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
             let current=load_relocation(connection,&request.relocation_id)?;
             if current.receipt.state=="committed" {return Ok(current.receipt);}
@@ -997,7 +1067,10 @@ impl Registry {
             connection.execute("INSERT INTO registry_path_aliases(old_path,repository_id,worktree_id,new_path,relocation_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",(&receipt.old_path,&receipt.repository_id,&receipt.worktree_id,&receipt.new_path,&receipt.relocation_id,&now))?;
             connection.execute("UPDATE repository_relocations SET state='committed',verified_at=coalesce(verified_at,$1),committed_at=$1,checkout_revision=checkout_revision+1,native_json=$3 WHERE relocation_id=$2",(&now,&receipt.relocation_id,encode_native(&stored.native)?))?;
             Ok(load_relocation(connection,&receipt.relocation_id)?.receipt)
-        }).map_err(db_error)
+        }).map_err(db_error)?;
+        stored.receipt = committed.clone();
+        copy_transfer::cleanup(&stored)?;
+        Ok(committed)
     }
 
     pub(crate) fn relocate_cancel(
@@ -1005,12 +1078,24 @@ impl Registry {
         request: api::Reference,
         caller: &Caller,
     ) -> Result<api::Receipt, ProtocolError> {
-        let stored = self.relocation_reference(&request, caller)?;
+        let mut stored = self.relocation_reference(&request, caller)?;
         if stored.receipt.state == "committed" {
             return Err(blocked("a committed relocation cannot be cancelled"));
         }
         if stored.receipt.state == "cancelled" {
+            copy_transfer::cleanup(&stored)?;
             return Ok(stored.receipt);
+        }
+        let _copy_guard;
+        if stored.native.copied && stored.native.copy_proof.is_some() {
+            let (current, guard) = copy_transfer::acquire(self, &request, caller)?;
+            stored = current;
+            _copy_guard = Some(guard);
+        } else {
+            _copy_guard = None;
+        }
+        if let Some(proof) = &stored.native.copy_proof {
+            copy_transfer::cancel_allowed(proof)?;
         }
         if std::fs::symlink_metadata(&stored.receipt.new_path).is_ok() {
             return Err(blocked(
@@ -1026,10 +1111,13 @@ impl Registry {
                 "the original source no longer matches the prepared plan",
             ));
         }
-        self.database.transaction(|connection|{
+        let cancelled=self.database.transaction(|connection|{
             connection.execute("UPDATE repository_relocations SET state='cancelled' WHERE relocation_id=$1 AND state IN ('prepared','verified')",[&request.relocation_id])?;
             Ok(load_relocation(connection,&request.relocation_id)?.receipt)
-        }).map_err(db_error)
+        }).map_err(db_error)?;
+        stored.receipt = cancelled.clone();
+        copy_transfer::cleanup(&stored)?;
+        Ok(cancelled)
     }
 }
 

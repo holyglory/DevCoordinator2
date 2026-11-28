@@ -1,0 +1,252 @@
+//! Identity-based alias inspection supplements the existing path-based guard.
+//! Deleted hardlink names and bind-mount names cannot hide an open writer.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::ffi::OsStringExt;
+
+fn read(path: &Path) -> Result<Option<String>, ProtocolError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(fail(
+                "complete copy process or mount inspection is unavailable",
+            ));
+        }
+    };
+    let mut content = String::new();
+    file.take(16_777_217)
+        .read_to_string(&mut content)
+        .map_err(|_| fail("copy process or mount evidence cannot be read"))?;
+    if content.len() > 16_777_216 {
+        return Err(fail("copy process or mount inspection exceeded its bound"));
+    }
+    Ok(Some(content))
+}
+
+fn decode(value: &str) -> Result<PathBuf, ProtocolError> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            if index + 3 >= bytes.len()
+                || !bytes[index + 1..=index + 3]
+                    .iter()
+                    .all(|byte| (b'0'..=b'7').contains(byte))
+            {
+                return Err(fail("kernel mount path encoding is invalid"));
+            }
+            let number = (bytes[index + 1] - b'0') as u16 * 64
+                + (bytes[index + 2] - b'0') as u16 * 8
+                + (bytes[index + 3] - b'0') as u16;
+            if number == 0 || number > 255 {
+                return Err(fail("kernel mount path encoding is invalid"));
+            }
+            decoded.push(number as u8);
+            index += 4;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let path = PathBuf::from(OsString::from_vec(decoded));
+    if !path.is_absolute() {
+        return Err(fail("kernel mount path is not absolute"));
+    }
+    Ok(path)
+}
+
+#[derive(Clone)]
+struct Mount {
+    device: String,
+    root: PathBuf,
+    target: PathBuf,
+}
+
+fn mounts(content: &str) -> Result<Vec<Mount>, ProtocolError> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 6 {
+                return Some(Err(fail("kernel mount record is incomplete")));
+            }
+            // Namespace handles are kernel pseudo-files, not directory-tree
+            // aliases. Their synthetic roots intentionally are not paths.
+            if fields
+                .iter()
+                .position(|field| *field == "-")
+                .and_then(|index| fields.get(index + 1))
+                == Some(&"nsfs")
+            {
+                return None;
+            }
+            Some((|| {
+                Ok(Mount {
+                    device: fields[2].into(),
+                    root: decode(fields[3])?,
+                    target: decode(fields[4])?,
+                })
+            })())
+        })
+        .collect()
+}
+
+pub(super) fn ensure(
+    roots: &[PathBuf],
+    manifests: &[&tree::Manifest],
+) -> Result<(), ProtocolError> {
+    crate::storage::ensure_relocation_inactive(roots)?;
+    let mut objects = BTreeSet::new();
+    for manifest in manifests {
+        objects.extend(manifest.objects()?);
+    }
+    let mapped_objects = objects
+        .iter()
+        .map(|(device, inode)| ((libc::major(*device), libc::minor(*device)), *inode))
+        .collect::<BTreeSet<_>>();
+    let own_mounts = mounts(
+        &read(Path::new("/proc/self/mountinfo"))?
+            .ok_or_else(|| fail("copy mount namespace is unavailable"))?,
+    )?;
+    let mut protected = Vec::new();
+    for root in roots {
+        let metadata = std::fs::metadata(root)
+            .map_err(|_| fail("protected copy root metadata unavailable"))?;
+        let device = format!(
+            "{}:{}",
+            libc::major(metadata.dev()),
+            libc::minor(metadata.dev())
+        );
+        let mounted = own_mounts
+            .iter()
+            .filter(|mount| mount.device == device && root.starts_with(&mount.target))
+            .max_by_key(|mount| mount.target.components().count())
+            .ok_or_else(|| fail("protected copy filesystem mount could not be resolved"))?;
+        let relative = root
+            .strip_prefix(&mounted.target)
+            .map_err(|_| fail("protected copy filesystem path is invalid"))?;
+        protected.push((device, mounted.root.join(relative)));
+    }
+    let own = std::process::id();
+    let mut namespaces = BTreeMap::<(u64, u64), Vec<Mount>>::new();
+    let mut inspected = 0_u64;
+    for process in std::fs::read_dir("/proc")
+        .map_err(|_| fail("complete copy process inspection unavailable"))?
+    {
+        let process = process.map_err(|_| fail("copy process inventory changed unexpectedly"))?;
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let root = process.path();
+        let Some(status) = read(&root.join("stat"))? else {
+            continue;
+        };
+        let (_, fields) = status
+            .rsplit_once(')')
+            .ok_or_else(|| fail("copy process lifecycle evidence is invalid"))?;
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        let state = fields
+            .first()
+            .ok_or_else(|| fail("copy process lifecycle evidence is incomplete"))?;
+        let flags = fields
+            .get(6)
+            .ok_or_else(|| fail("copy process flags are incomplete"))?
+            .parse::<u64>()
+            .map_err(|_| fail("copy process flags are invalid"))?;
+        // Kernel threads have no userspace files or mount namespace. Zombies
+        // have already released their open-file table. Distinguish these from
+        // an unreadable live process, which remains a verification failure.
+        if flags & 0x0020_0000 != 0 || matches!(*state, "Z" | "X" | "x") {
+            continue;
+        }
+        if let Ok(namespace) = std::fs::metadata(root.join("ns/mnt")) {
+            let key = (namespace.dev(), namespace.ino());
+            if let std::collections::btree_map::Entry::Vacant(entry) = namespaces.entry(key)
+                && let Some(content) = read(&root.join("mountinfo"))?
+            {
+                entry.insert(mounts(&content)?);
+            }
+        } else if root.exists() && root.join("mountinfo").exists() {
+            return Err(fail("complete copy mount namespace inspection unavailable"));
+        }
+        if pid == own {
+            continue;
+        }
+        let mut links = vec![root.join("cwd"), root.join("exe"), root.join("root")];
+        match std::fs::read_dir(root.join("fd")) {
+            Ok(files) => {
+                for file in files {
+                    match file {
+                        Ok(file) => links.push(file.path()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(fail("copy file descriptor inventory is incomplete")),
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(fail("copy file descriptor inventory is incomplete")),
+        }
+        for link in links {
+            inspected += 1;
+            if inspected > 2_000_000 {
+                return Err(fail("complete copy process inspection exceeded its bound"));
+            }
+            match std::fs::metadata(&link) {
+                Ok(metadata) if objects.contains(&(metadata.dev(), metadata.ino())) => {
+                    return Err(fail(
+                        "an open process handle or filesystem alias still uses the protected copy",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(_) => {
+                    return Err(fail(
+                        "copy file descriptor identity inspection is incomplete",
+                    ));
+                }
+            }
+        }
+        if let Some(content) = read(&root.join("maps"))? {
+            for line in content.lines() {
+                let fields = line.split_whitespace().take(5).collect::<Vec<_>>();
+                if fields.len() != 5 {
+                    return Err(fail("copy mapped-file inspection is incomplete"));
+                }
+                let inode = fields[4]
+                    .parse::<u64>()
+                    .map_err(|_| fail("copy mapped-file identity is invalid"))?;
+                let Some((major, minor)) = fields[3].split_once(':') else {
+                    return Err(fail("copy mapped-file device is invalid"));
+                };
+                let device = (
+                    u32::from_str_radix(major, 16)
+                        .map_err(|_| fail("copy mapped-file device is invalid"))?,
+                    u32::from_str_radix(minor, 16)
+                        .map_err(|_| fail("copy mapped-file device is invalid"))?,
+                );
+                if inode != 0 && mapped_objects.contains(&(device, inode)) {
+                    return Err(fail("a mapped process file still uses the protected copy"));
+                }
+            }
+        }
+    }
+    for mount in namespaces.values().flatten() {
+        if protected
+            .iter()
+            .any(|(device, path)| &mount.device == device && mount.root.starts_with(path))
+        {
+            return Err(fail("a mounted alias bypasses private copy custody"));
+        }
+    }
+    Ok(())
+}
