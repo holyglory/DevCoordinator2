@@ -1,0 +1,568 @@
+//! Scoped relocation extends the existing real Git/PostgreSQL acceptance world.
+use super::*;
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_retained_generation_adoption_checks_its_recorded_head_before_registration() {
+    for mismatch in [false, true] {
+        let world = World::new();
+        let declaration = "schema=2\n[deployment.service]\nsource='checkout'\ncomponents=['worker']\n[deployment.service.component.worker]\ntype='process'\ncommand=['/bin/true']\n";
+        write_owned(world.old.join(".devcoordinator.toml"), declaration);
+        write_owned(world.old.join("version"), "one\n");
+        git(&world.old, &["add", ".devcoordinator.toml", "version"]);
+        git(&world.old, &["commit", "-qm", "recorded generation"]);
+        let expected_head = git(&world.old, &["rev-parse", "HEAD"]);
+        let generation = world.old.with_file_name("retained-generation");
+        git(
+            &world.old,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "-q",
+                generation.to_str().unwrap(),
+                &expected_head,
+            ],
+        );
+        write_owned(world.old.join("version"), "two\n");
+        git(&world.old, &["add", "version"]);
+        git(
+            &world.old,
+            &["commit", "-qm", "different code, unchanged configuration"],
+        );
+        if mismatch {
+            let changed_head = git(&world.old, &["rev-parse", "HEAD"]);
+            git(&generation, &["checkout", "--detach", "-q", &changed_head]);
+        }
+        let specification =
+            crate::repository_config::load_deployment_spec(&world.old, "service").unwrap();
+        let fingerprint = crate::deployment_state::DeploymentStore::component_fingerprint(
+            &specification.components[0],
+        );
+        let unit = format!(
+            "devcoordinator2-rustint-review-{}-d-adoption-worker-g1.service",
+            std::process::id()
+        );
+        world.database.transaction(|connection| {
+            connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,current_generation,created_at,created_by_uid,client,updated_at) VALUES('d-adoption',$1,$2,'service','checkout','recorded',$3,'stopped',1,'t',$4,'fixture','t')", (&world.registered.repository_id, &world.registered.worktree_id, specification.canonical("checkout").to_string(), world.caller.uid))?;
+            connection.execute("INSERT INTO generations(deployment_id,number,commit_hash,path,fingerprint,created_at,state) VALUES('d-adoption',1,$1,$2,'recorded','t','current')", (&expected_head, generation.to_string_lossy().into_owned()))?;
+            connection.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,generation,binding_kind,binding_identity,updated_at) VALUES('d-adoption','worker','process',0,$1,'stopped','stopped','none',1,'unit',$2,'t')", (&fingerprint,&unit))?;
+            Ok(())
+        }).unwrap();
+        let result = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller);
+        let registered = world
+            .database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_path=$1)",
+                        [generation.to_string_lossy().into_owned()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(DatabaseError::from)
+            })
+            .unwrap();
+        if mismatch {
+            assert!(
+                !registered,
+                "a different commit must not acquire the retained generation's registration"
+            );
+            assert!(result.unwrap_err().message.contains("commit"));
+        } else {
+            assert!(
+                registered,
+                "the exact stopped retained generation can be adopted"
+            );
+            let prepared = result.unwrap();
+            world
+                .registry
+                .relocate_cancel(World::reference(&prepared), &world.caller)
+                .unwrap();
+        }
+    }
+}
+
+fn linked_request(world: &World, old: &Path, new: &Path) -> api::Prepare {
+    let linked = world.add_linked(old);
+    let mut request = world.request.clone();
+    request.worktree_id = linked.worktree_id;
+    request.old_path = old.to_string_lossy().into_owned();
+    request.new_path = new.to_string_lossy().into_owned();
+    request
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_idle_linked_move_keeps_busy_and_missing_siblings_available() {
+    let world = World::new();
+    let old = world.old.with_file_name("idle");
+    let new = world.old.with_file_name("idle-moved");
+    let request = linked_request(&world, &old, &new);
+    let missing = world.old.with_file_name("missing");
+    git(
+        &world.old,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "missing",
+            missing.to_str().unwrap(),
+        ],
+    );
+    let missing_registration = world
+        .registry
+        .register(&missing, world.caller.uid, world.caller.gid)
+        .unwrap();
+    std::fs::remove_dir_all(&missing).unwrap();
+    let mut process = Command::new("/usr/bin/setpriv")
+        .args([
+            format!("--reuid={}", world.caller.uid),
+            format!("--regid={}", world.caller.gid),
+        ])
+        .args(["--init-groups", "--reset-env", "--", "/usr/bin/sleep", "60"])
+        .current_dir(&world.old)
+        .spawn()
+        .unwrap();
+    let result = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller);
+    process.kill().unwrap();
+    process.wait().unwrap();
+    let prepared =
+        result.expect("a busy primary and missing sibling do not use the idle linked source");
+    assert_eq!(
+        world.observe(&world.old).unwrap(),
+        (
+            world.registered.repository_id.clone(),
+            world.registered.worktree_id.clone()
+        )
+    );
+    git(&world.old, &["branch", "sibling-progress"]);
+    write_owned(
+        world.old.join(".git/hooks/fixture-sibling-hook"),
+        "sibling hook churn\n",
+    );
+    write_owned(
+        world.old.join("sibling-object.txt"),
+        "sibling object churn\n",
+    );
+    git(&world.old, &["hash-object", "-w", "sibling-object.txt"]);
+    git(
+        &world.old,
+        &[
+            "worktree",
+            "move",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+        ],
+    );
+    let committed = world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(committed.state, "committed");
+    assert!(!old.exists());
+    assert_eq!(
+        world.observe(&new).unwrap(),
+        (request.repository_id, request.worktree_id)
+    );
+    world
+        .database
+        .read(|connection| {
+            let path: String = connection.query_row(
+                "SELECT worktree_path FROM worktrees WHERE worktree_id=$1",
+                [&missing_registration.worktree_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(path, missing.to_str().unwrap());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_linked_move_does_not_fence_or_change_a_sibling_deployment() {
+    let world = World::new();
+    let old = world.old.with_file_name("idle");
+    let new = world.old.with_file_name("idle-moved");
+    let request = linked_request(&world, &old, &new);
+    world.database.transaction(|connection| {
+        connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,current_generation,created_at,created_by_uid,client,updated_at) VALUES('d-scoped-sibling',$1,$2,'fixture','worktree','f','{}','running',1,'t',1,'fixture','t')", (&world.registered.repository_id, &world.registered.worktree_id))?;
+        Ok(())
+    }).unwrap();
+    let prepared = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .ensure_checkout_execution_available(
+            &world.registered.repository_id,
+            &world.registered.worktree_id,
+        )
+        .unwrap();
+    world
+        .registry
+        .registered_execution_source(&world.old)
+        .unwrap();
+    assert!(
+        world
+            .registry
+            .ensure_checkout_execution_available(&request.repository_id, &request.worktree_id)
+            .is_err()
+    );
+    assert!(world.preview(&old).is_err());
+    git(
+        &world.old,
+        &[
+            "worktree",
+            "move",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+        ],
+    );
+    world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    world.database.read(|connection| {
+        let state: (String, u32, String) = connection.query_row("SELECT state,current_generation,worktree_id FROM deployments WHERE deployment_id='d-scoped-sibling'", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        assert_eq!(state, ("running".into(),1,world.registered.worktree_id.clone()));
+        Ok(())
+    }).unwrap();
+}
+
+fn protect_path(world: &World, path: &Path) {
+    let metadata =
+        std::fs::metadata(path).unwrap_or_else(|_| std::fs::metadata(&world.old).unwrap());
+    let record = serde_json::json!({
+        "artifact":{
+            "artifact_id":"a-scoped", "revision":1,
+            "repository_id":world.registered.repository_id,
+            "name":"Protected fixture checkout", "kind":"worktree",
+            "effect":"source_worktree", "ownership":"fixture",
+            "observed_since_ms":0, "safety":"in_use", "reasons":[],
+            "protected":true, "deletable":false, "automatic_eligible":false,
+            "dependencies":[], "aliases":[]
+        },
+        "resource_key":"scoped-resource", "ancestor_keys":[],
+        "locator":{"type":"directory","path":path,"root":world._temporary.path(),"device":metadata.dev(),"inode":metadata.ino()},
+        "fingerprint":"fixture", "last_activity_signature":"fixture",
+        "discovered_effect":"source_worktree", "disposal_approved":false,
+        "blockers":[], "recovery_verified":false, "private_aliases":[]
+    });
+    serde_json::from_value::<crate::storage::model::Record>(record.clone()).unwrap();
+    world.database.transaction(|connection| {
+        connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES('a-scoped',$1,'worktree',1,$2,0)", (&world.registered.repository_id, record.to_string()))?;
+        connection.execute("INSERT INTO storage_leases(lease_id,actor,lease_json,expires_at_ms) VALUES('l-scoped','fixture','{\"artifact_ids\":[\"a-scoped\"]}',9223372036854775807)", [])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_linked_leases_cover_only_the_source_destination_and_private_git_metadata() {
+    for protection in ["sibling", "source", "destination", "git"] {
+        let world = World::new();
+        let old = world.old.with_file_name("idle");
+        let new = world.old.with_file_name("idle-moved");
+        let request = linked_request(&world, &old, &new);
+        let git_dir = world.old.join(".git/worktrees/idle");
+        let path = match protection {
+            "sibling" => &world.old,
+            "source" => &old,
+            "destination" => &new,
+            _ => &git_dir,
+        };
+        protect_path(&world, path);
+        let result = world.registry.relocate_prepare(request, &world.caller);
+        if protection == "sibling" {
+            let prepared = result.expect("a sibling-only lease must not block the move");
+            git(
+                &world.old,
+                &[
+                    "worktree",
+                    "move",
+                    old.to_str().unwrap(),
+                    new.to_str().unwrap(),
+                ],
+            );
+            world
+                .registry
+                .relocate_commit(World::reference(&prepared), &world.caller)
+                .unwrap();
+            world.database.read(|connection| {
+                let protected: (u64,bool) = connection.query_row("SELECT revision,EXISTS(SELECT 1 FROM storage_leases WHERE lease_id='l-scoped') FROM storage_artifacts WHERE artifact_id='a-scoped'", [], |row| Ok((row.get(0)?,row.get(1)?)))?;
+                assert_eq!(protected,(1,true));
+                Ok(())
+            }).unwrap();
+        } else {
+            assert!(
+                result.unwrap_err().message.contains("resource lease"),
+                "{protection} must remain protected"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_registered_legacy_source_moves_to_declared_destination_without_widening_roots() {
+    let mut world = World::new();
+    let destination = world.old.with_file_name("destination-root");
+    std::fs::create_dir(&destination).unwrap();
+    own(&destination);
+    world.new = destination.join("moved");
+    world.request.new_path = world.new.to_string_lossy().into_owned();
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE project_roots SET absolute_path=$1 WHERE project_id='p-relocation'",
+                [destination.to_string_lossy().into_owned()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let prepared = world.prepare();
+    std::fs::rename(&world.old, &world.new).unwrap();
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(
+        world.observe(&world.new).unwrap(),
+        (
+            world.registered.repository_id.clone(),
+            world.registered.worktree_id.clone()
+        )
+    );
+    assert!(!world.old.exists());
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_unowned_source_cannot_borrow_a_project_checkout_binding() {
+    let world = World::new();
+    let unrelated = world.old.with_file_name("unowned");
+    std::fs::create_dir(&unrelated).unwrap();
+    own(&unrelated);
+    git(&unrelated, &["init", "-q", "-b", "main"]);
+    write_owned(unrelated.join("valuable.txt"), "unowned source\n");
+    let mut request = world.request.clone();
+    request.old_path = unrelated.to_string_lossy().into_owned();
+    let refused = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("project checkout, physical repository and source path do not match")
+    );
+    assert!(unrelated.join("valuable.txt").exists());
+    world
+        .database
+        .read(|connection| {
+            let count: u32 =
+                connection.query_row("SELECT count(*) FROM repository_relocations", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_linked_verification_still_rejects_target_content_head_and_index_changes() {
+    for mutation in ["content", "head", "index"] {
+        let world = World::new();
+        let old = world.old.with_file_name("idle");
+        let new = world.old.with_file_name("idle-moved");
+        let request = linked_request(&world, &old, &new);
+        let prepared = world
+            .registry
+            .relocate_prepare(request, &world.caller)
+            .unwrap();
+        git(
+            &world.old,
+            &[
+                "worktree",
+                "move",
+                old.to_str().unwrap(),
+                new.to_str().unwrap(),
+            ],
+        );
+        match mutation {
+            "content" => write_owned(new.join("tracked.txt"), "changed after prepare\n"),
+            "head" => {
+                git(&new, &["checkout", "-q", "--detach"]);
+            }
+            _ => {
+                git(&new, &["update-index", "--assume-unchanged", "tracked.txt"]);
+            }
+        }
+        let refused = world
+            .registry
+            .relocate_commit(World::reference(&prepared), &world.caller)
+            .unwrap_err();
+        assert!(
+            refused.message.contains("do not match the prepared source"),
+            "{mutation}: {}",
+            refused.message
+        );
+        assert!(new.exists());
+        world
+            .database
+            .read(|connection| {
+                let state: String = connection.query_row(
+                    "SELECT state FROM repository_relocations WHERE relocation_id=$1",
+                    [&prepared.relocation_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(state, "prepared");
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_primary_move_preserves_missing_prunable_checkout_history() {
+    let world = World::new();
+    let missing = world.old.with_file_name("missing");
+    let registered = world.add_linked(&missing);
+    std::fs::remove_dir_all(&missing).unwrap();
+    let prepared = world.prepare();
+    std::fs::rename(&world.old, &world.new).unwrap();
+    git(&world.new, &["worktree", "repair"]);
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    world
+        .database
+        .read(|connection| {
+            let path: String = connection.query_row(
+                "SELECT worktree_path FROM worktrees WHERE worktree_id=$1",
+                [&registered.worktree_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(path, missing.to_str().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    assert!(!missing.exists());
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_linked_move_refuses_a_process_in_its_private_git_directory() {
+    let world = World::new();
+    let old = world.old.with_file_name("idle");
+    let new = world.old.with_file_name("idle-moved");
+    let request = linked_request(&world, &old, &new);
+    let mut process = Command::new("/usr/bin/setpriv")
+        .args([
+            format!("--reuid={}", world.caller.uid),
+            format!("--regid={}", world.caller.gid),
+        ])
+        .args(["--init-groups", "--reset-env", "--", "/usr/bin/sleep", "60"])
+        .current_dir(world.old.join(".git/worktrees/idle"))
+        .spawn()
+        .unwrap();
+    let refused = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller);
+    process.kill().unwrap();
+    process.wait().unwrap();
+    assert!(refused.unwrap_err().message.contains("active_process"));
+    let prepared = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_cancel(World::reference(&prepared), &world.caller)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_rechecks_native_use_after_prepare_and_commit_fingerprints() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for committing in [false, true] {
+        let mut world = World::new();
+        let prepared = if committing {
+            let receipt = world.prepare();
+            std::fs::rename(&world.old, &world.new).unwrap();
+            Some(receipt)
+        } else {
+            None
+        };
+        let path = if committing { &world.new } else { &world.old }.clone();
+        let checks = AtomicUsize::new(0);
+        let child = Arc::new(std::sync::Mutex::new(None::<std::process::Child>));
+        let observed_child = child.clone();
+        let owner = world.caller.clone();
+        // The existing external-blocker boundary is invoked before and after
+        // hashing. Introduce a real process at the second invocation without
+        // a timing assumption or an expensive artificial source tree.
+        world.registry.additional_archive_blockers = Arc::new(move |_: &str, current: &Path| {
+            if current == path && checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                let process = Command::new("/usr/bin/setpriv")
+                    .args([
+                        format!("--reuid={}", owner.uid),
+                        format!("--regid={}", owner.gid),
+                    ])
+                    .args(["--init-groups", "--reset-env", "--", "/usr/bin/sleep", "60"])
+                    .current_dir(&path)
+                    .spawn()
+                    .unwrap();
+                *observed_child.lock().unwrap() = Some(process);
+            }
+            Ok(None)
+        });
+        let refused = if let Some(receipt) = &prepared {
+            world
+                .registry
+                .relocate_commit(World::reference(receipt), &world.caller)
+        } else {
+            world
+                .registry
+                .relocate_prepare(world.request.clone(), &world.caller)
+        };
+        let mut process = child
+            .lock()
+            .unwrap()
+            .take()
+            .expect("late process must have been introduced");
+        process.kill().unwrap();
+        process.wait().unwrap();
+        assert!(refused.unwrap_err().message.contains("active_process"));
+        world.registry.additional_archive_blockers = Arc::new(NoAdditionalArchiveBlockers);
+        if let Some(receipt) = &prepared {
+            world
+                .registry
+                .relocate_commit(World::reference(receipt), &world.caller)
+                .unwrap();
+        } else {
+            let receipt = world.prepare();
+            world
+                .registry
+                .relocate_cancel(World::reference(&receipt), &world.caller)
+                .unwrap();
+        }
+    }
+}

@@ -6,6 +6,10 @@ use super::*;
 use devcoordinator2_api::ClientKind;
 use std::process::Command;
 
+mod deployment_journey;
+
+mod scoped;
+
 fn caller() -> Caller {
     assert_eq!(
         unsafe { libc::geteuid() },
@@ -521,13 +525,45 @@ fn real_native_inventory_never_allows_an_incomplete_nonroot_scan() {
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_git_dirty_primary_move_commits_with_the_same_registry_and_history_identity() {
     let world = World::new();
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE repositories SET registered_by_uid=0 WHERE repository_id=$1",
+                [&world.registered.repository_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let old_status = git(
         &world.old,
         &["status", "--porcelain=v1", "--untracked-files=all"],
     );
     let old_refs = git(&world.old, &["show-ref", "--head"]);
+    assert_eq!(
+        verification_uid(
+            &world.database,
+            &world.registered.repository_id,
+            &world.old,
+            0,
+            None
+        )
+        .unwrap(),
+        world.caller.uid,
+        "background inventory uses the pinned checkout owner for a legacy root registration"
+    );
     let prepared = world.prepare();
     assert_eq!(prepared.state, "prepared");
+    let execution_uid = world
+        .database
+        .read(|connection| {
+            Ok(load_relocation(connection, &prepared.relocation_id)?
+                .native
+                .owner_uid)
+        })
+        .unwrap();
+    assert_eq!(execution_uid, world.caller.uid);
+    assert_ne!(execution_uid, 0);
     assert!(
         world
             .registry
@@ -725,11 +761,7 @@ fn real_git_prepare_refuses_active_deployment_and_public_caller_then_can_cancel(
             .registry
             .relocate_prepare(world.request.clone(), &world.caller)
             .unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("deployment-bound relocation is unavailable")
-        );
+        assert_eq!(error.code, ErrorCode::ConfigurationConflict);
         assert!(world.old.is_dir() && !world.new.exists());
     }
     world

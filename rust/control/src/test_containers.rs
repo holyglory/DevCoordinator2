@@ -626,7 +626,7 @@ impl TestContainerService {
     ) -> Result<ContainerOperationResult, ProtocolError> {
         let context = self.resolve_reference(&params, caller)?;
         crate::repository::Registry::new(self.database.clone())
-            .ensure_execution_available(&context.repository_id)?;
+            .ensure_checkout_execution_available(&context.repository_id, &context.worktree_id)?;
         if context.status != TestStatus::Running {
             return Err(ProtocolError::new(
                 ErrorCode::TestStartFailed,
@@ -1105,7 +1105,7 @@ impl TestContainerService {
         };
         if create {
             crate::repository::Registry::new(self.database.clone())
-                .ensure_execution_available(&repository_id)?;
+                .ensure_checkout_execution_available(&repository_id, &worktree_id)?;
         }
         validate_identity(run_id, "run_id", 96)?;
         let summary = self

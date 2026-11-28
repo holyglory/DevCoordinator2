@@ -847,7 +847,7 @@ impl Deployments {
             self.resolve_target(path, name, deployment_id, caller)?
         };
         self.registry
-            .ensure_execution_available(&target.repository_id)?;
+            .ensure_checkout_execution_available(&target.repository_id, &target.worktree_id)?;
         let mut source_origin = None;
         if let Some(candidate) = candidate {
             if caller.identity.is_some() || caller.via_edge {
@@ -1166,7 +1166,7 @@ impl Deployments {
             self.resolve_target(path, name, None, caller)?
         };
         self.registry
-            .ensure_execution_available(&target.repository_id)?;
+            .ensure_checkout_execution_available(&target.repository_id, &target.worktree_id)?;
         let row = target
             .row
             .as_ref()
@@ -1302,7 +1302,7 @@ impl Deployments {
         };
         if action != "stop" {
             self.registry
-                .ensure_execution_available(&target.repository_id)?;
+                .ensure_checkout_execution_available(&target.repository_id, &target.worktree_id)?;
         }
         let row = target
             .row

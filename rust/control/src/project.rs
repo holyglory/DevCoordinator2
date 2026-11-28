@@ -315,6 +315,7 @@ impl ProjectService {
                     c.execute("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",params![id,source.repository_id,physical])?;
                     let worktrees=c.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 ORDER BY worktree_id LIMIT 4097")?.query_map([physical],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
                     if worktrees.len()>4096{return Err(invalid("physical repository has too many registered checkouts").into());}
+                    adopt_observed_registrations(c, &id, physical, &now, &actor)?;
                     for (wid,path) in worktrees {
                         let role=if path==root {if physical==&source.repository_id {"primary"}else{"clone"}}else{"worktree"};
                         let (relative_path,root_kind)=display_path(&p.roots,&path);
@@ -1266,9 +1267,8 @@ fn compact_checkout(row: &mut api::Checkout) {
 }
 fn bound_status(status: &mut api::Status) {
     if encoded_len(status) > STATUS_BYTES {
-        for root in &mut status.roots {
-            root.absolute_path = None;
-        }
+        // Individual checkouts have point reads. The configured roots used for a move
+        // are only available here, so preserve them while paging large inventories.
         for row in &mut status.checkouts {
             if row.absolute_path.take().is_some() {
                 row.details_omitted = true;
@@ -1324,6 +1324,37 @@ pub(crate) fn canonical_checkout_id(
 ) -> Result<String, DatabaseError> {
     c.query_row("SELECT worktree_id FROM project_checkouts WHERE project_id=$1 AND worktree_id=$2 UNION ALL SELECT worktree_id FROM project_checkout_aliases WHERE project_id=$1 AND alias_worktree_id=$2 LIMIT 1",params![project,id],|r|r.get(0)).optional()?.ok_or_else(not_found_db)
 }
+fn adopt_observed_registrations(
+    connection: &Connection,
+    project: &str,
+    physical: &str,
+    now: &str,
+    actor: &str,
+) -> Result<(), DatabaseError> {
+    let matches = connection
+        .prepare(
+            "SELECT c.worktree_id,w.worktree_id,c.physical_repository_id,c.registration_state
+         FROM project_checkouts c JOIN worktrees w ON w.worktree_path=c.absolute_path
+         WHERE c.project_id=$1 AND w.repository_id=$2 AND c.worktree_id<>w.worktree_id",
+        )?
+        .query_map((project, physical), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<crate::database::Result<Vec<_>>>()?;
+    for (observed, registered, prior_physical, state) in matches {
+        if prior_physical != physical || state != "unregistered" {
+            return Err(conflict().into());
+        }
+        rekey_project_checkout(connection, project, &observed, &registered, now, actor)?;
+    }
+    Ok(())
+}
+
 fn rekey_project_checkout(
     c: &Connection,
     project: &str,
