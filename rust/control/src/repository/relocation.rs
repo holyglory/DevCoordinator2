@@ -997,16 +997,60 @@ impl Registry {
                         && !consumer.input_fingerprint.is_empty()
                         && consumer.generation_paths.iter().any(|(_, candidate)| candidate == &path)
                 }).ok_or_else(|| blocked("Git worktree membership differs from the registered relocation set; register every affected linked checkout before moving"))?;
-                let generation_uid = self.database.read(|connection| {
-                    connection.query_row("SELECT d.created_by_uid FROM deployments d JOIN generations g USING(deployment_id) WHERE d.deployment_id=$1 AND d.repository_id=$2 AND d.state='stopped' AND d.source='checkout' AND d.spec_fingerprint=$3 AND g.path=$4", (&consumer.deployment_id, &repository_id, &consumer.spec_fingerprint, path.to_string_lossy().into_owned()), |row| row.get::<_,u32>(0)).map_err(DatabaseError::from)
+                let generations = self.database.read(|connection| {
+                    let mut query = connection.prepare("SELECT d.created_by_uid,g.commit_hash FROM deployments d JOIN generations g USING(deployment_id) WHERE d.deployment_id=$1 AND d.repository_id=$2 AND d.state='stopped' AND d.source='checkout' AND d.spec_fingerprint=$3 AND g.path=$4 ORDER BY g.number")?;
+                    query.query_map((&consumer.deployment_id, &repository_id, &consumer.spec_fingerprint, path.to_string_lossy().into_owned()), |row| Ok((row.get::<_,u32>(0)?, row.get::<_,Option<String>>(1)?)))?.collect::<Result<Vec<_>,_>>().map_err(DatabaseError::from)
                 }).map_err(db_error)?;
-                if generation_uid == 0 || generation_uid != consumer.owner_uid {
+                let generation_uid = consumer.owner_uid;
+                if generation_uid == 0
+                    || generations.is_empty()
+                    || generations.iter().any(|(uid, _)| *uid != generation_uid)
+                {
                     return Err(blocked(
                         "retained generation requires a verified non-root execution account",
                     ));
                 }
                 let generation_gid = crate::systemd::primary_gid(generation_uid)
                     .map_err(|_| blocked("retained generation execution account is unavailable"))?;
+                let generation_info =
+                    resolve_worktree(&path, Some((generation_uid, generation_gid)))?;
+                if generation_info.worktree_root != path
+                    || generation_info.repository_root != info.repository_root
+                {
+                    return Err(blocked(
+                        "retained generation belongs to a different native repository",
+                    ));
+                }
+                let head = run_git_arguments(
+                    &path,
+                    Some((generation_uid, generation_gid)),
+                    &[
+                        "--no-optional-locks",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        "HEAD^{commit}",
+                    ],
+                    Duration::from_secs(30),
+                )
+                .map_err(|_| blocked("retained generation commit cannot be verified"))?;
+                let actual = head.stdout.strip_suffix(b"\n").unwrap_or(&head.stdout);
+                if !head.status.success()
+                    || !matches!(actual.len(), 40 | 64)
+                    || !actual.iter().all(u8::is_ascii_hexdigit)
+                    || generations
+                        .iter()
+                        .any(|(_, commit)| commit.as_deref().map(str::as_bytes) != Some(actual))
+                {
+                    return Err(blocked(
+                        "retained generation commit differs from its recorded receipt",
+                    ));
+                }
                 let registered = self.register(&path, generation_uid, generation_gid)?;
                 if registered.repository_id != repository_id {
                     return Err(blocked(

@@ -113,16 +113,90 @@ fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operatio
         .unwrap();
     assert_eq!(second.deployment_id, id);
     wait_history(&data.join("history"), "one\ntwo\n");
+    // A failed checkout build retires its physical worktree while preserving
+    // the diagnostic generation row and the successful rollback pointers.
+    let failing = declaration.replace(
+        "components=['worker']",
+        "build=['/bin/false']\ncomponents=['worker']",
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), failing);
+    assert!(
+        deployments
+            .apply(world.old.to_str(), Some("service"), None, &world.caller)
+            .is_err()
+    );
+    let store = DeploymentStore::new(world.database.clone());
+    let failed = store
+        .generations(&id)
+        .unwrap()
+        .into_iter()
+        .find(|generation| generation.state == "failed")
+        .expect("failed apply retains its diagnostic receipt");
+    assert!(
+        !failed.path.exists(),
+        "the normal failed-apply path retires its checkout"
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), &declaration);
     let stopped = deployments
         .control("stop", None, None, Some(&id), None, &world.caller)
         .unwrap();
     assert_eq!(stopped.state, "stopped");
-    let store = DeploymentStore::new(world.database.clone());
     let before = store.get(&id).unwrap().unwrap();
     let current = before.current_generation.unwrap();
     let previous = before.previous_generation.unwrap();
     let current_before = store.generation(&id, current).unwrap().unwrap();
     let previous_before = store.generation(&id, previous).unwrap().unwrap();
+    for retained in [&current_before, &previous_before] {
+        let hidden = retained.path.with_extension("fixture-hidden");
+        std::fs::rename(&retained.path, &hidden).unwrap();
+        let missing = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller);
+        std::fs::rename(&hidden, &retained.path).unwrap();
+        assert!(
+            missing.is_err(),
+            "missing current or rollback data must remain protected"
+        );
+    }
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE components SET generation=$1 WHERE deployment_id=$2 AND name='worker'",
+                (failed.number, &id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let referenced = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller);
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE components SET generation=$1 WHERE deployment_id=$2 AND name='worker'",
+                (current, &id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        referenced.is_err(),
+        "a component reference keeps even a failed generation required"
+    );
+    std::fs::create_dir(&failed.path).unwrap();
+    own(&failed.path);
+    write_owned(failed.path.join("valuable"), "unreviewed retained data\n");
+    let existing = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller);
+    std::fs::remove_file(failed.path.join("valuable")).unwrap();
+    std::fs::remove_dir(&failed.path).unwrap();
+    assert!(
+        existing.is_err(),
+        "an extant failed-generation directory cannot be ignored"
+    );
     world.database.transaction(|connection| {connection.execute("INSERT INTO users(user_id,email,created_at,created_by) VALUES('fixture-viewer','fixture@example.invalid','t','fixture')",[])?;connection.execute("INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES('fixture-viewer', $1,'viewer','t','fixture')",[&id])?;Ok(())}).unwrap();
     let prepared = world.prepare();
     assert_eq!(prepared.pending_deployments, vec![id.clone()]);
@@ -138,6 +212,11 @@ fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operatio
         .relocate_commit(World::reference(&prepared), &world.caller)
         .unwrap();
     assert_eq!(committed.state, "committed");
+    assert_eq!(
+        store.generation(&id, failed.number).unwrap().unwrap(),
+        failed,
+        "relocation preserves the failed diagnostic receipt"
+    );
     let after = store.get(&id).unwrap().unwrap();
     assert_eq!(
         (

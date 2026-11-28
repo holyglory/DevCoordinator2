@@ -133,10 +133,10 @@ pub(super) fn configuration_bound(
     for root in locations(source, generations) {
         for relative in files(specification)? {
             let path = relocated_path(&root.join(relative), old, relocated);
-            if let Some(bytes) = read(&path)? {
-                if bound(&bytes, &root, old) {
-                    return Ok(true);
-                }
+            if let Some(bytes) = read(&path)?
+                && bound(&bytes, &root, old)
+            {
+                return Ok(true);
             }
         }
     }

@@ -1,6 +1,89 @@
 //! Scoped relocation extends the existing real Git/PostgreSQL acceptance world.
 use super::*;
 
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_git_retained_generation_adoption_checks_its_recorded_head_before_registration() {
+    for mismatch in [false, true] {
+        let world = World::new();
+        let declaration = "schema=2\n[deployment.service]\nsource='checkout'\ncomponents=['worker']\n[deployment.service.component.worker]\ntype='process'\ncommand=['/bin/true']\n";
+        write_owned(world.old.join(".devcoordinator.toml"), declaration);
+        write_owned(world.old.join("version"), "one\n");
+        git(&world.old, &["add", ".devcoordinator.toml", "version"]);
+        git(&world.old, &["commit", "-qm", "recorded generation"]);
+        let expected_head = git(&world.old, &["rev-parse", "HEAD"]);
+        let generation = world.old.with_file_name("retained-generation");
+        git(
+            &world.old,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "-q",
+                generation.to_str().unwrap(),
+                &expected_head,
+            ],
+        );
+        write_owned(world.old.join("version"), "two\n");
+        git(&world.old, &["add", "version"]);
+        git(
+            &world.old,
+            &["commit", "-qm", "different code, unchanged configuration"],
+        );
+        if mismatch {
+            let changed_head = git(&world.old, &["rev-parse", "HEAD"]);
+            git(&generation, &["checkout", "--detach", "-q", &changed_head]);
+        }
+        let specification =
+            crate::repository_config::load_deployment_spec(&world.old, "service").unwrap();
+        let fingerprint = crate::deployment_state::DeploymentStore::component_fingerprint(
+            &specification.components[0],
+        );
+        let unit = format!(
+            "devcoordinator2-rustint-review-{}-d-adoption-worker-g1.service",
+            std::process::id()
+        );
+        world.database.transaction(|connection| {
+            connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,current_generation,created_at,created_by_uid,client,updated_at) VALUES('d-adoption',$1,$2,'service','checkout','recorded',$3,'stopped',1,'t',$4,'fixture','t')", (&world.registered.repository_id, &world.registered.worktree_id, specification.canonical("checkout").to_string(), world.caller.uid))?;
+            connection.execute("INSERT INTO generations(deployment_id,number,commit_hash,path,fingerprint,created_at,state) VALUES('d-adoption',1,$1,$2,'recorded','t','current')", (&expected_head, generation.to_string_lossy().into_owned()))?;
+            connection.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,generation,binding_kind,binding_identity,updated_at) VALUES('d-adoption','worker','process',0,$1,'stopped','stopped','none',1,'unit',$2,'t')", (&fingerprint,&unit))?;
+            Ok(())
+        }).unwrap();
+        let result = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller);
+        let registered = world
+            .database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_path=$1)",
+                        [generation.to_string_lossy().into_owned()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(DatabaseError::from)
+            })
+            .unwrap();
+        if mismatch {
+            assert!(
+                !registered,
+                "a different commit must not acquire the retained generation's registration"
+            );
+            assert!(result.unwrap_err().message.contains("commit"));
+        } else {
+            assert!(
+                registered,
+                "the exact stopped retained generation can be adopted"
+            );
+            let prepared = result.unwrap();
+            world
+                .registry
+                .relocate_cancel(World::reference(&prepared), &world.caller)
+                .unwrap();
+        }
+    }
+}
+
 fn linked_request(world: &World, old: &Path, new: &Path) -> api::Prepare {
     let linked = world.add_linked(old);
     let mut request = world.request.clone();

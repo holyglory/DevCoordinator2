@@ -321,6 +321,7 @@ fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
     }
     fs::remove_file(nested.join(".git")).unwrap();
     fs::create_dir(nested.join(".git")).unwrap();
+    fs::write(nested.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
     assert!(
         fixture
             .fingerprint(&fixture.root, 3)
@@ -328,6 +329,7 @@ fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
             .message
             .contains("nested Git")
     );
+    fs::remove_file(nested.join(".git/HEAD")).unwrap();
     fs::remove_dir(nested.join(".git")).unwrap();
     std::os::unix::fs::symlink(fixture.root.join(".git"), nested.join(".git")).unwrap();
     assert!(
@@ -362,6 +364,71 @@ fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
             .unwrap_err()
             .message
             .contains("special file")
+    );
+}
+
+#[test]
+fn v3_preserves_directory_only_nested_git_skeletons_and_refuses_content() {
+    let fixture = Fixture::new();
+    let skeleton = fixture.root.join("hardware/crpa0_antenna/.history/.git");
+    for directory in [
+        "branches",
+        "hooks",
+        "info",
+        "objects/info",
+        "objects/pack",
+        "refs/heads",
+        "refs/tags",
+        "logs/refs/heads",
+    ] {
+        fs::create_dir_all(skeleton.join(directory)).unwrap();
+    }
+    fs::create_dir_all(fixture.root.join("empty-parent/.git")).unwrap();
+    let before = fixture.fingerprint(&fixture.root, 3).unwrap();
+    assert!(
+        fixture
+            .fingerprint(&fixture.root, 2)
+            .unwrap_err()
+            .message
+            .contains("nested Git")
+    );
+    fs::create_dir(skeleton.join("additional-directory")).unwrap();
+    assert_ne!(
+        before,
+        fixture.fingerprint(&fixture.root, 3).unwrap(),
+        "directory-only skeleton entries remain part of the exact proof"
+    );
+    fs::write(skeleton.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    assert!(
+        fixture
+            .fingerprint(&fixture.root, 3)
+            .unwrap_err()
+            .message
+            .contains("nested Git")
+    );
+    fs::remove_file(skeleton.join("HEAD")).unwrap();
+    std::os::unix::fs::symlink("../objects", skeleton.join("linked")).unwrap();
+    assert!(
+        fixture
+            .fingerprint(&fixture.root, 3)
+            .unwrap_err()
+            .message
+            .contains("nested Git")
+    );
+    fs::remove_file(skeleton.join("linked")).unwrap();
+    let moved = fixture.root.with_file_name("preserved-root");
+    let proof = fixture.fingerprint(&fixture.root, 3).unwrap();
+    fs::rename(&fixture.root, &moved).unwrap();
+    let native = NativeIdentity {
+        repository_root: String::new(),
+        common: String::new(),
+        worktree_root: String::new(),
+        git: String::new(),
+        git_relative: String::new(),
+    };
+    assert_eq!(
+        proof,
+        relocation_fingerprint(&moved, &moved, &native, 3, fixture.owner).unwrap()
     );
 }
 

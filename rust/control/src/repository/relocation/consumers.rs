@@ -248,9 +248,29 @@ fn collect_for_at(
                 return Err(blocked("applied or rollback generation receipt is missing").into());
             }
         }
+        // A failed apply deletes its checkout but retains the diagnostic row.
+        // Keep every row and path in the snapshot/history. Only a missing,
+        // failed, unselected generation with no runtime reference may omit a
+        // physical input read; extant or still-referenced data stays required.
+        let mut input_generations = Vec::new();
+        for (number, path, _, _, _, generation_state) in &generations {
+            let required = current_generation == Some(*number)
+                || previous_generation == Some(*number)
+                || components
+                    .iter()
+                    .any(|component| component.generation == Some(*number));
+            let physical = relocated_path(path, old, relocated);
+            if generation_state == "failed"
+                && !required
+                && crate::storage::fs::absent(&physical).map_err(DatabaseError::Domain)?
+            {
+                continue;
+            }
+            input_generations.push((*number, path.clone()));
+        }
         let input_fingerprint = inputs::verify(
             &source_path,
-            &generation_paths,
+            &input_generations,
             &specification,
             &name,
             &source,

@@ -179,6 +179,7 @@ fn walk(
     digest: &mut Sha256,
     budget: &mut Budget,
     depth: usize,
+    directory_only: bool,
 ) -> Result<(), ProtocolError> {
     budget.check()?;
     if depth > MAX_DEPTH {
@@ -208,15 +209,24 @@ fn walk(
             ));
         }
         let kind = FileType::from_raw_mode(before.st_mode);
+        if directory_only && kind != FileType::Directory {
+            return Err(blocked(
+                "nested Git repositories require separate reviewed relocation",
+            ));
+        }
         let root_marker = !tree.git && child == Path::new(".git");
         let repair_pointer = tree
             .repair_destination
             .filter(|_| root_marker || (tree.git && child == Path::new("gitdir")));
-        // An empty regular .git is not a Git repository or a gitdir pointer.
+        // Empty regular markers and directory-only skeletons are not Git
+        // repositories or gitdir pointers. Retain their contents and metadata;
+        // the recursive directory-only mode rejects files, links and specials
+        // and uses the same nofollow, no-mount and snapshot checks as the tree.
         // uv places exactly such a sentinel in its sdists-v9 cache. Retain and
         // hash it like any other file; unknown nonempty markers stay blocked.
         if !root_marker
             && name == ".git"
+            && kind != FileType::Directory
             && !crate::storage::fs::inert_empty_git_marker(
                 name,
                 before.st_mode,
@@ -261,7 +271,15 @@ fn walk(
                     if !same_snapshot(&before, &opened) {
                         return Err(blocked("relocation directory identity changed"));
                     }
-                    walk(&file, &child, tree, digest, budget, depth + 1)?;
+                    walk(
+                        &file,
+                        &child,
+                        tree,
+                        digest,
+                        budget,
+                        depth + 1,
+                        directory_only || (!tree.git && name == ".git"),
+                    )?;
                 }
                 FileType::RegularFile => {
                     let mut file = open_file(directory, name, &before)?;
@@ -443,6 +461,7 @@ pub(super) fn fingerprint(
         &mut digest,
         &mut budget,
         0,
+        false,
     )?;
     digest.update(if linked {
         b"\0git-private\0".as_slice()
@@ -462,6 +481,7 @@ pub(super) fn fingerprint(
         &mut digest,
         &mut budget,
         0,
+        false,
     )?;
     if let Some(head) = head {
         budget.check()?;
