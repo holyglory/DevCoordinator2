@@ -7,10 +7,10 @@ use std::time::Duration;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use tokio::net::{UnixListener, UnixStream};
 
-struct EndpointLease(File);
+pub(crate) struct EndpointLease(File);
 
 impl EndpointLease {
-    fn acquire(path: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         let mut name = path
             .file_name()
             .ok_or_else(|| {

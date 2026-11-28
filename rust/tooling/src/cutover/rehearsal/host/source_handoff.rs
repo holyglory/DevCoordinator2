@@ -1,0 +1,499 @@
+//! Extends the existing marker-bound real installer journey, preserving its
+//! complete ordinary and native upgrade/rollback proofs.
+use super::*;
+
+pub(super) fn cleanup_retained(root: &Path, report: &Path) -> Result<Value, String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("retained installer cleanup requires its root fixture driver".into());
+    }
+    let owned = marker(root, 0)?;
+    let result = finalize::private(report, 0)?;
+    if result["fixture_only"] != true
+        || result["namespace"] != owned.namespace
+        || result["report_path"].as_str() != report.to_str()
+        || result["status"] != "failed"
+        || result["cleanup_complete"] != false
+        || owned.native_binding_sha256.is_some()
+    {
+        return Err("retained cleanup requires the exact failed current-native fixture report and ownership marker".into());
+    }
+    let manifest = install::read_and_verify_manifest_owned(
+        &root.join("etc/install-manifest.json"),
+        &install::HostRunner,
+        0,
+    )?;
+    if manifest.source_commit != owned.source_commit
+        || !Path::new(&manifest.source_root).starts_with(root)
+    {
+        return Err("retained source fixture no longer owns its installation source".into());
+    }
+    let source = std::fs::metadata(&manifest.source_root)
+        .map_err(|_| "retained fixture source is unavailable")?;
+    let input = Config {
+        canonical_source_handoff: true,
+        candidate_manifest: root.join("candidate.json"),
+        prior_manifest: root.join("candidate.json"),
+        native_prior_manifest: None,
+        work_root: root.into(),
+        report: report.into(),
+        postgres_bin: "/usr/lib/postgresql/17/bin".into(),
+        postgres_account: "devcoordinator2-pg".into(),
+        caller_uid: source.uid(),
+        caller_gid: source.gid(),
+    };
+    let layout = Fixture::layout(&input, &owned.namespace);
+    let snapshot = read_snapshot(&root.join("cutover/source-handoff-success"), 0)?;
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| Path::new(&entry.path) == layout.installed_manifest)
+        .ok_or("retained fixture has no captured original installation")?;
+    let prior: InstallManifest = serde_json::from_slice(
+        &BASE64
+            .decode(
+                entry
+                    .content_base64
+                    .as_deref()
+                    .ok_or("retained prior fixture manifest is unavailable")?,
+            )
+            .map_err(|_| "retained fixture manifest encoding is invalid")?,
+    )
+    .map_err(|_| "retained prior fixture manifest is invalid")?;
+    let artifacts = report.with_extension("cleanup-retry.artifacts");
+    if artifacts.exists() {
+        return Err("retained cleanup retry evidence already exists".into());
+    }
+    directory(&artifacts, 0o700, (0, 0))?;
+    let mut fixture = Fixture {
+        marker: owned,
+        input,
+        layout,
+        candidate: manifest,
+        final_candidate: None,
+        prior,
+        artifacts: artifacts.clone(),
+        runner: Arc::new(Recorder {
+            directory: artifacts.clone(),
+            next: Mutex::new(0),
+            owner: (0, 0),
+        }),
+        repository_id: String::new(),
+        runtime_prepared: true,
+    };
+    fixture.cleanup()?;
+    let receipt = serde_json::json!({"schema":1,"fixture_only":true,"status":"cleaned","original_report":report,"work_root":root,"cleanup_complete":true,"evidence":artifacts});
+    write(
+        &report.with_extension("cleanup-retry.json"),
+        &serde_json::to_vec(&receipt).map_err(|_| "cannot retain fixture cleanup retry receipt")?,
+        0o600,
+    )?;
+    Ok(receipt)
+}
+
+impl Fixture {
+    pub(super) fn prepare_current_source(&mut self) -> Result<(), String> {
+        let source = self.input.work_root.join("source");
+        guard_scenario::clone_source(
+            Path::new(&self.candidate.source_root),
+            &source,
+            self.runner.as_ref(),
+        )?;
+        if install::validate_live_checkout(&source, false, self.runner.as_ref())?
+            != self.candidate.source_commit
+        {
+            return Err("current-native fixture source differs from its normal candidate".into());
+        }
+        self.candidate.source_root = path_text(&source)?;
+        self.prior.source_root = self.candidate.source_root.clone();
+        Ok(())
+    }
+    pub fn exercise_source_handoff(&mut self, report: &mut Report) -> Result<(), String> {
+        let old = PathBuf::from(&self.candidate.source_root);
+        if old != self.input.work_root.join("source") {
+            return Err("source handoff fixture cannot select a real canonical checkout".into());
+        }
+        let new = self.input.work_root.join("relocated-source");
+        required(
+            self.runner.as_ref(),
+            Path::new("/usr/bin/chown"),
+            vec![
+                "--recursive".into(),
+                format!("{}:{}", self.input.caller_uid, self.input.caller_gid).into(),
+                "--".into(),
+                old.as_os_str().to_owned(),
+            ],
+        )?;
+        install::set_env_value(
+            &self.layout.instance_env,
+            "DEVCOORDINATOR2_SOURCE_ROOT",
+            &path_text(&old)?,
+        )?;
+        self.systemctl(&["restart", &self.layout.daemon_unit])?;
+        self.wait_ping(3, &self.candidate.source_commit)?;
+        let helper = self.input.work_root.join("bin/fixture-client");
+        let call = |operation, params| {
+            client_as(
+                &helper,
+                &self.layout.socket_path,
+                self.input.caller_uid,
+                self.input.caller_gid,
+                &envelope(3, operation, params),
+            )
+        };
+        let registered = data(call(
+            OperationId::RepositoryRegister,
+            serde_json::json!({"path":old}),
+        )?)?;
+        let repository = registered["repository_id"]
+            .as_str()
+            .ok_or("source fixture registration has no repository identity")?
+            .to_owned();
+        let worktree = registered["worktree_id"]
+            .as_str()
+            .ok_or("source fixture registration has no worktree identity")?
+            .to_owned();
+        let project = "installer-source-handoff";
+        data(call(
+            OperationId::ProjectConfigure,
+            serde_json::json!({"project_id":project,"expected_revision":0,"name":"Canonical source fixture","slug":"canonical-source-fixture","roots":[{"kind":"source","label":"Fixture sources","path":self.input.work_root}],"repositories":[{"repository_id":repository,"name":"Canonical source","default_branch":"main","physical_repository_ids":[repository]}]}),
+        )?)?;
+        let checkout = data(call(
+            OperationId::ProjectCheckoutGet,
+            serde_json::json!({"project_id":project,"worktree_id":worktree}),
+        )?)?;
+        let revision = checkout["revision"]
+            .as_u64()
+            .ok_or("source fixture checkout revision is unavailable")?;
+        let relocation = devcoordinator2_api::project::relocation::Prepare {
+            project_id: project.into(),
+            repository_id: repository.clone(),
+            worktree_id: worktree.clone(),
+            old_path: path_text(&old)?,
+            new_path: path_text(&new)?,
+            expected_checkout_revision: revision,
+            idempotency_key: "installer-source-handoff-fixture".into(),
+        };
+        let native_config = self.native_config()?;
+        let database =
+            devcoordinator2_control::database::Database::connect_existing(&native_config)
+                .map_err(|_| "private fixture authority is unavailable")?;
+        if devcoordinator2_control::repository::OfflineSourceRelocation::acquire(
+            database,
+            &self.layout.socket_path,
+            &old,
+        )
+        .is_ok()
+        {
+            return Err(
+                "offline source handoff acquired an endpoint still owned by the serving daemon"
+                    .into(),
+            );
+        }
+        let skills = self.input.work_root.join("agent/skills");
+        directory(&skills, 0o755, (0, 0))?;
+        let policy = self.input.work_root.join("agent/AGENTS.md");
+        crate::skill_links::apply_skill_links(
+            &old,
+            std::slice::from_ref(&skills),
+            &self.input.work_root.join("cutover/initial-agent-skills"),
+            &crate::skill_links::SkillLinkApplyOptions {
+                selected_skills: None,
+                allow_noncanonical: false,
+                failure_after_links: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(old.join("reference/universal/AGENTS.md"), &policy)
+            .map_err(|_| "cannot bind fixture canonical policy")?;
+        let source_identity =
+            devcoordinator2_control::repository::OfflineSourceRelocation::physical_identity(&old)
+                .map_err(|error| error.message)?;
+        let history = self.decision_history()?;
+        let before = self.native_state()?;
+        let mut pinned = Vec::new();
+        for manifest in [&self.prior, &self.candidate] {
+            let source = install::edge_source::prepare(
+                manifest,
+                &self.layout.source_cache_dir,
+                (0, 0),
+                self.runner.as_ref(),
+            )?;
+            if !pinned
+                .iter()
+                .any(|existing: &install::edge_source::PinnedSource| {
+                    existing.checkout == source.checkout
+                })
+            {
+                pinned.push(source);
+            }
+        }
+        let mut snapshot_ids = Vec::new();
+        for source in &pinned {
+            let observed = data(super::super::request(
+                &self.layout.socket_path,
+                &envelope(
+                    3,
+                    OperationId::RepositoryRegister,
+                    serde_json::json!({"path":source.checkout}),
+                ),
+            )?)?;
+            snapshot_ids.push((
+                source.checkout.clone(),
+                observed["worktree_id"]
+                    .as_str()
+                    .ok_or("registered installer snapshot has no worktree identity")?
+                    .to_owned(),
+            ));
+        }
+        let request = super::super::super::source_handoff::Request {
+            schema: 1,
+            expected_installed_manifest_sha256: install::hash_file(
+                &self.layout.installed_manifest,
+            )?,
+            relocation,
+            skill_roots: vec![skills.clone()],
+            policy_targets: vec![policy.clone()],
+            installer_snapshots: pinned,
+        };
+        let mut trial = self.layout.clone();
+        trial.transaction_dir = self.input.work_root.join("cutover/source-handoff-rollback");
+        trial.source_handoff = Some(request.clone());
+        let mut failing =
+            HostCutover::new_owned_checked(trial.clone(), self.runner.clone(), (0, 0), true)?;
+        failing.rehearsal_fail_edge_start = true;
+        let edge_before = std::fs::metadata(self.input.work_root.join("service-logs/edge.log"))
+            .map_err(|_| "source handoff fixture edge evidence is unavailable")?
+            .len();
+        let error = activate(&mut failing)
+            .err()
+            .ok_or("source handoff fixture did not reach its injected rollback")?;
+        let mut edge = std::fs::File::open(self.input.work_root.join("service-logs/edge.log"))
+            .map_err(|_| "source handoff edge fault evidence is missing")?;
+        edge.seek(SeekFrom::Start(edge_before))
+            .map_err(|_| "source handoff edge fault evidence cannot be read")?;
+        let mut edge_fault = String::new();
+        edge.take(64 * 1024)
+            .read_to_string(&mut edge_fault)
+            .map_err(|_| "source handoff edge fault evidence is invalid")?;
+        let handoff = finalize::private(
+            &trial.transaction_dir.join("canonical-source-handoff.json"),
+            0,
+        )?;
+        if !error.contains("without replacing the intact database")
+            || !edge_fault.contains("EDGE_BASE_DOMAIN is required")
+            || handoff["rollback_from"] != "pointers_applied"
+            || !old.is_dir()
+            || new.exists()
+            || before != self.native_state()?
+            || history != self.decision_history()?
+            || std::fs::read_link(&policy).ok() != Some(old.join("reference/universal/AGENTS.md"))
+        {
+            return Err(format!(
+                "source handoff rollback did not restore exact source, pointers and native authority: {error}"
+            ));
+        }
+        if devcoordinator2_control::repository::OfflineSourceRelocation::physical_identity(&old)
+            .map_err(|error| error.message)?
+            != source_identity
+        {
+            return Err("source handoff rollback replaced the original physical checkout".into());
+        }
+        report.checks.push(
+            "canonical_source_handoff_failure_returns_original_folder_links_registry_and_authority"
+                .into(),
+        );
+        self.systemctl(&["stop", &self.layout.daemon_unit])?;
+        self.systemctl(&["stop", &self.layout.edge_unit])?;
+        super::super::super::source_handoff::rehearse_interrupted_recovery(
+            &self.layout,
+            &trial.transaction_dir,
+            self.runner.as_ref(),
+        )?;
+        self.systemctl(&["start", &self.layout.daemon_unit])?;
+        self.systemctl(&["start", &self.layout.edge_unit])?;
+        self.wait_ping(3, &self.candidate.source_commit)?;
+        self.edge_ping(3, &self.candidate.source_commit)?;
+        let location =
+            install::installed_location(&self.layout.installed_manifest, self.runner.as_ref())?;
+        if location["source_root"].as_str() != old.to_str()
+            || location["checkout_commit"] != self.candidate.source_commit
+        {
+            return Err(
+                "verified installer location did not resolve the recovered clean-main source"
+                    .into(),
+            );
+        }
+        if before != self.native_state()? || history != self.decision_history()? {
+            return Err(
+                "interrupted source recovery changed the original authority or accepted history"
+                    .into(),
+            );
+        }
+        report.checks.push("canonical_source_interruption_replay_preserves_replacement_paths_and_recovers_original_source".into());
+        let mut success = self.layout.clone();
+        success.transaction_dir = self.input.work_root.join("cutover/source-handoff-success");
+        success.source_handoff = Some(request);
+        let mut host =
+            HostCutover::new_owned_checked(success.clone(), self.runner.clone(), (0, 0), true)?;
+        let receipt = activate(&mut host)?;
+        self.candidate.source_root = path_text(&new)?;
+        self.wait_ping(3, &self.candidate.source_commit)?;
+        self.edge_ping(3, &self.candidate.source_commit)?;
+        let location =
+            install::installed_location(&self.layout.installed_manifest, self.runner.as_ref())?;
+        if location["source_root"].as_str() != new.to_str()
+            || location["checkout_commit"] != self.candidate.source_commit
+        {
+            return Err(
+                "verified installer location did not resolve the relocated clean-main source"
+                    .into(),
+            );
+        }
+        for snapshot in &success.source_handoff.as_ref().unwrap().installer_snapshots {
+            let inspected = install::edge_source::inspect(
+                &new,
+                &snapshot.checkout,
+                &snapshot.source_commit,
+                self.runner.as_ref(),
+            )?;
+            if inspected.repository != new || inspected.source_sha256 != snapshot.source_sha256 {
+                return Err("read-only source inspection did not preserve the pinned source identity after handoff".into());
+            }
+        }
+        for (path, id) in snapshot_ids {
+            let observed = data(super::super::request(
+                &self.layout.socket_path,
+                &envelope(
+                    3,
+                    OperationId::RepositoryRegister,
+                    serde_json::json!({"path":path}),
+                ),
+            )?)?;
+            if observed["worktree_id"] != id || observed["repository_id"] != repository {
+                return Err("registered installer snapshot identity changed during canonical source handoff".into());
+            }
+        }
+        if option_env!("DEVCOORDINATOR2_INSTALLER_BUILD") == Some("1") {
+            let probe = self.input.work_root.join("bin/source-path-probe.mjs");
+            let observed = self
+                .input
+                .work_root
+                .join("state/observed-verifier-path.txt");
+            write(&probe,b"import fs from 'node:fs'; fs.writeFileSync(process.env.DC2_FIXTURE_SOURCE_PROBE, process.argv[1] || '');\n",0o600)?;
+            let checked = self.runner.run(&CommandRequest {
+                program: binary(&self.candidate, "devcoordinator2-tooling")?,
+                args: vec![
+                    "formal-ui".into(),
+                    "verify".into(),
+                    "--".into(),
+                    "--help".into(),
+                ],
+                environment: BTreeMap::from([
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    (
+                        "DEVCOORDINATOR2_INSTANCE_ENV".into(),
+                        self.layout.instance_env.as_os_str().to_owned(),
+                    ),
+                    (
+                        "NODE_OPTIONS".into(),
+                        format!("--import={}", probe.display()).into(),
+                    ),
+                    (
+                        "DC2_FIXTURE_SOURCE_PROBE".into(),
+                        observed.as_os_str().to_owned(),
+                    ),
+                ]),
+                clear_environment: true,
+            })?;
+            if !checked.success
+                || std::fs::read_to_string(&observed).ok().as_deref()
+                    != new
+                        .join("skills/formal-web-ui-verification/scripts/formal_web_ui_verify.mjs")
+                        .to_str()
+            {
+                return Err(
+                    "installed formal-verifier adapter did not execute the relocated source".into(),
+                );
+            }
+            report.checks.push(
+                "installed_tooling_executes_the_verifier_from_the_current_installer_source_binding"
+                    .into(),
+            );
+        }
+        if old.exists()
+            || !new.is_dir()
+            || devcoordinator2_control::repository::OfflineSourceRelocation::physical_identity(&new)
+                .map_err(|error| error.message)?
+                != source_identity
+        {
+            return Err("canonical source handoff changed the physical checkout identity".into());
+        }
+        let actual = data(client_as(
+            &helper,
+            &self.layout.socket_path,
+            self.input.caller_uid,
+            self.input.caller_gid,
+            &envelope(
+                3,
+                OperationId::RepositoryRegister,
+                serde_json::json!({"path":new}),
+            ),
+        )?)?;
+        if actual["repository_id"] != repository
+            || actual["worktree_id"] != worktree
+            || history != self.decision_history()?
+            || std::fs::read_link(&policy).ok() != Some(new.join("reference/universal/AGENTS.md"))
+        {
+            return Err("canonical source handoff changed stable registry identities, accepted history or policy pointers".into());
+        }
+        if !crate::skill_links::build_skill_link_plan(&new, std::slice::from_ref(&skills), None)
+            .map_err(|error| error.to_string())?
+            .is_verified()
+        {
+            return Err("canonical source handoff left stale installed skill pointers".into());
+        }
+        for (link, name) in [
+            (&self.layout.cli_link, "devcoordinator2"),
+            (&self.layout.tooling_link, "devcoordinator2-tooling"),
+        ] {
+            if std::fs::read_link(link).ok() != Some(binary(&self.candidate, name)?) {
+                return Err(
+                    "canonical source handoff changed a stable verified executable pointer".into(),
+                );
+            }
+        }
+        let moved = devcoordinator2_api::project::relocation::Prepare {
+            old_path: path_text(&new)?,
+            new_path: path_text(&old)?,
+            expected_checkout_revision: revision + 2,
+            idempotency_key: "online-return-must-refuse".into(),
+            ..success.source_handoff.as_ref().unwrap().relocation.clone()
+        };
+        let refusal = client_as(
+            &helper,
+            &self.layout.socket_path,
+            self.input.caller_uid,
+            self.input.caller_gid,
+            &envelope(
+                3,
+                OperationId::ProjectCheckoutRelocatePrepare,
+                serde_json::to_value(moved).map_err(|_| "cannot encode fixture online refusal")?,
+            ),
+        )?;
+        if refusal["ok"] != false
+            || !refusal["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("separate reviewed installer"))
+        {
+            return Err("new canonical source lost its online relocation guard".into());
+        }
+        self.verify_admitted_write(
+            &mut host,
+            &success.transaction_dir,
+            &receipt.backup,
+            "INSTALLER-SOURCE-HANDOFF-AFTER",
+        )?;
+        report.checks.push("canonical_source_handoff_preserves_native_ids_links_services_history_and_new_root_guard".into());
+        Ok(())
+    }
+}

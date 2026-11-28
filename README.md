@@ -32,8 +32,12 @@ contracts.
 
 ## One live source checkout
 
-`/home/DevCoordinator2` is the live source for the daemon, edge, command line,
-skills, and policy. It remains a clean `main` fast-forwarded to `origin/main`.
+The single live source for the daemon, edge, command line, skills and policy is
+the `source_root` returned by the verified `sudo devcoordinator2-tooling install
+location` command. Before the reviewed source handoff it is
+`/home/DevCoordinator2`; the project layout places it at
+`<configured-source-parent>/devcoordinator2/repos/devcoordinator2/primary` afterward.
+It remains a clean `main` fast-forwarded to `origin/main`.
 All development happens in linked worktrees.
 
 After a change is merged and validated:
@@ -57,11 +61,11 @@ Use the reviewed managers for explicit runtime roots and policy targets:
 
 ```bash
 devcoordinator2-tooling skills links plan \
-  --repo-root /home/DevCoordinator2 \
+  --repo-root '<VERIFIED_CANONICAL_SOURCE_ROOT>' \
   --target-root /absolute/runtime/skills
 
 devcoordinator2-tooling skills policy plan \
-  --repo-root /home/DevCoordinator2 \
+  --repo-root '<VERIFIED_CANONICAL_SOURCE_ROOT>' \
   --transaction-dir /absolute/private/transaction \
   --codex-target /absolute/runtime/AGENTS.md
 ```
@@ -69,6 +73,9 @@ devcoordinator2-tooling skills policy plan \
 Apply only the reviewed plan using its required private transaction and digest.
 Installed entries are direct absolute links to this checkout. Unrelated skills
 and runtime files are preserved.
+The reviewed [canonical-source handoff](docs/canonical-source-handoff-host-runbook.md)
+keeps executable releases outside source and moves the checkout only within the
+offline installer transaction.
 
 ## Recovering saved planning history
 

@@ -11,6 +11,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+pub mod installer;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NativeIdentity {
     repository_root: String,
@@ -479,6 +481,8 @@ struct PreparedNative {
     moves_repository_root: bool,
     linked: Vec<(String, PathBuf, NativeIdentity)>,
     #[serde(default)]
+    installer_snapshots: Vec<(PathBuf, NativeIdentity)>,
+    #[serde(default)]
     copied: bool,
     #[serde(default = "legacy_fingerprint_version")]
     fingerprint_version: u32,
@@ -680,7 +684,8 @@ impl Registry {
             let row=connection.query_row("SELECT r.root_path,r.registered_by_uid,c.revision FROM project_checkouts c JOIN worktrees w USING(worktree_id) JOIN repositories r ON r.repository_id=w.repository_id WHERE c.project_id=$1 AND c.worktree_id=$2 AND c.physical_repository_id=$3 AND w.repository_id=$3 AND c.absolute_path=$4 AND w.worktree_path=$4 AND r.archived_at IS NULL",(&request.project_id,&request.worktree_id,&request.repository_id,&request.old_path),|row|Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?,row.get::<_,u64>(2)?))).optional()?.ok_or_else(||DatabaseError::Domain(blocked("project checkout, physical repository and source path do not match")))?;
             if row.2!=request.expected_checkout_revision {return Err(blocked("checkout changed; refresh its revision before preparing relocation").into());}
             let roots={let mut query=connection.prepare("SELECT absolute_path FROM project_roots WHERE project_id=$1")?;query.query_map([&request.project_id],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
-            if !roots.iter().any(|root|old.starts_with(Path::new(root)))||!roots.iter().any(|root|new.starts_with(Path::new(root))) {return Err(blocked("both relocation paths must be inside explicitly declared project roots").into());}
+            let installed_source=self.installer_relocation && old==self.canonical_source_root;
+            if (!installed_source && !roots.iter().any(|root|old.starts_with(Path::new(root))))||!roots.iter().any(|root|new.starts_with(Path::new(root))) {return Err(blocked("both relocation paths must be inside explicitly declared project roots").into());}
             inactive(connection,&request.repository_id)?;
             Ok(row)
         }).map_err(db_error)?;
@@ -703,7 +708,9 @@ impl Registry {
         if repository_id != request.repository_id || worktree_id != request.worktree_id {
             return Err(blocked("registered IDs do not match the prepared source"));
         }
-        if info.repository_root == Path::new("/home/DevCoordinator2") && old == info.repository_root
+        if info.repository_root == self.canonical_source_root
+            && old == info.repository_root
+            && !self.installer_relocation
         {
             return Err(blocked(
                 "the installed Coordinator canonical root requires its separate reviewed installer migration",
@@ -722,6 +729,11 @@ impl Registry {
         let linked=self.database.read(|connection|{let mut query=connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id<>$2 ORDER BY worktree_id")?;Ok(query.query_map((&request.repository_id,&request.worktree_id),|row|Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?)}).map_err(db_error)?;
         let mut linked_native = Vec::new();
         for (id, path) in linked {
+            if self.installer_relocation && self.installer_snapshot_paths.contains(&path) {
+                // Existing snapshot registry/history rows keep their IDs. The
+                // root-private source is verified below in its installer role.
+                continue;
+            }
             if path.starts_with(&old) {
                 return Err(blocked(
                     "nested registered checkouts require separate relocation plans",
@@ -750,6 +762,17 @@ impl Registry {
             .map_err(db_error)?;
         let mut affected = vec![old.clone()];
         affected.extend(linked_native.iter().map(|(_, path, _)| path.clone()));
+        let mut installer_snapshots = Vec::new();
+        if self.installer_relocation {
+            for path in &self.installer_snapshot_paths {
+                let resolved = resolve_worktree(path, Some((0, 0)))?;
+                if resolved.repository_root != info.repository_root {
+                    return Err(blocked("installer source snapshot Git membership changed"));
+                }
+                installer_snapshots.push((path.clone(), native_identity(&resolved)?));
+                affected.push(path.clone());
+            }
+        }
         verify_git_worktrees(&info.repository_root, uid, gid, &affected)?;
         affected.push(new.clone());
         crate::storage::ensure_relocation_inactive(&affected)?;
@@ -760,6 +783,7 @@ impl Registry {
             owner_gid: gid,
             moves_repository_root: info.repository_root == old,
             linked: linked_native,
+            installer_snapshots,
             copied,
             fingerprint_version: 2,
             target: None,
@@ -838,6 +862,12 @@ impl Registry {
         let new = Path::new(&receipt.new_path);
         let mut affected = vec![old.to_owned(), new.to_owned()];
         affected.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
+        affected.extend(
+            native
+                .installer_snapshots
+                .iter()
+                .map(|(path, _)| path.clone()),
+        );
         crate::storage::ensure_relocation_inactive(&affected)?;
         let old_absent = crate::storage::fs::absent(old)?;
         if !old_absent {
@@ -858,6 +888,12 @@ impl Registry {
         }
         let mut expected_worktrees = vec![new.to_owned()];
         expected_worktrees.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
+        expected_worktrees.extend(
+            native
+                .installer_snapshots
+                .iter()
+                .map(|(path, _)| path.clone()),
+        );
         verify_git_worktrees(
             &expected_root,
             native.owner_uid,
@@ -871,6 +907,15 @@ impl Registry {
             ));
         }
         let mut linked_targets = Vec::new();
+        for (path, original) in &native.installer_snapshots {
+            let resolved = resolve_worktree(path, Some((0, 0)))?;
+            if resolved.repository_root != expected_root || native_identity(&resolved)? != *original
+            {
+                return Err(blocked(
+                    "installer source snapshot was replaced or its Git pointer was not repaired",
+                ));
+            }
+        }
         for (id, path, original) in &native.linked {
             let linked = resolve_worktree(path, Some((native.owner_uid, native.owner_gid)))?;
             let current = native_identity(&linked)?;

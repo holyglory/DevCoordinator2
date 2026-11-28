@@ -385,7 +385,7 @@ impl HostBackend {
             protections.push(format!("protected_{role}_checkout"));
         }
         if binding.path == binding.primary_path
-            || binding.path == Path::new("/home/DevCoordinator2")
+            || binding.path == crate::repository::canonical_source_root()
         {
             protections.push("canonical_checkout".into());
         }
@@ -513,7 +513,7 @@ impl HostBackend {
             return Err(blocked("checkout_has_protected_or_active_uses"));
         }
         if binding.path == binding.primary_path
-            || binding.path == Path::new("/home/DevCoordinator2")
+            || binding.path == crate::repository::canonical_source_root()
             || binding.protected_role.is_some()
         {
             return Err(blocked("canonical_checkout"));

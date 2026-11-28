@@ -6,6 +6,8 @@ use super::*;
 use devcoordinator2_api::ClientKind;
 use std::process::Command;
 
+mod installer;
+
 fn caller() -> Caller {
     assert_eq!(
         unsafe { libc::geteuid() },
