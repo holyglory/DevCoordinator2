@@ -117,6 +117,70 @@ impl Fixture {
     }
 }
 
+fn wheel_record(relative: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!(
+        "{relative},sha256={},{}\r\n",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
+        bytes.len()
+    )
+}
+
+pub(super) fn install_wheel_marker(root: &Path) -> PathBuf {
+    let site = root.join(".venv/lib/python3.12/site-packages");
+    let relative = "workflow/bridge/sdk-core/.git";
+    let marker = site.join(relative);
+    let metadata = site.join("workflow-1.0.dist-info");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::create_dir_all(&metadata).unwrap();
+    let bytes = b"gitdir: ../../../.git/modules/sdk-core\n";
+    fs::write(&marker, bytes).unwrap();
+    fs::write(metadata.join("RECORD"), wheel_record(relative, bytes)).unwrap();
+    marker
+}
+
+#[test]
+fn v3_preserves_the_verified_dangling_git_pointer_distributed_inside_a_wheel() {
+    let mut fixture = Fixture::new();
+    let relative = "workflow/bridge/sdk-core/.git";
+    let marker = install_wheel_marker(&fixture.root);
+    let bytes = fs::read(&marker).unwrap();
+    let cache_copy = fixture._temporary.path().join("wheel-cache-entry");
+    fs::hard_link(&marker, &cache_copy).unwrap();
+    let expected = fixture.fingerprint(&fixture.root, 3).unwrap();
+    fs::rename(&fixture.root, fixture._temporary.path().join("moved")).unwrap();
+    let moved = fixture._temporary.path().join("moved");
+    fixture.root = moved.clone();
+    assert_eq!(fixture.fingerprint(&moved, 3).unwrap(), expected);
+    let site = moved.join(".venv/lib/python3.12/site-packages");
+    assert_eq!(
+        fs::metadata(&cache_copy).unwrap().ino(),
+        fs::metadata(site.join(relative)).unwrap().ino()
+    );
+    let record = site.join("workflow-1.0.dist-info/RECORD");
+    fs::write(&record, b"unrelated,sha256=invalid,0\n").unwrap();
+    assert!(fixture.fingerprint(&moved, 3).is_err());
+    let entry = wheel_record(relative, &bytes);
+    fs::write(&record, entry.repeat(2)).unwrap();
+    assert!(fixture.fingerprint(&moved, 3).is_err());
+    fs::write(&record, entry).unwrap();
+    fs::create_dir_all(site.join(".git/modules/sdk-core")).unwrap();
+    assert!(fixture.fingerprint(&moved, 3).is_err());
+    fs::remove_dir(site.join(".git/modules/sdk-core")).unwrap();
+    std::os::unix::fs::symlink(
+        fixture._temporary.path(),
+        site.join(".git/modules/sdk-core"),
+    )
+    .unwrap();
+    assert!(fixture.fingerprint(&moved, 3).is_err());
+    fs::remove_file(site.join(".git/modules/sdk-core")).unwrap();
+    let escaping = b"gitdir: ../../../../../../../../unrelated/.git\n";
+    fs::write(site.join(relative), escaping).unwrap();
+    fs::write(&record, wheel_record(relative, escaping)).unwrap();
+    assert!(fixture.fingerprint(&moved, 3).is_err());
+}
+
 #[test]
 fn v3_hashes_empty_uv_cache_git_sentinel_without_treating_it_as_a_repository() {
     let fixture = Fixture::new();
