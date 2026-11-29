@@ -19,14 +19,14 @@ Coordinator receipt stops this helper without discarding custody evidence.
 Read the exact backing directory and existing logical primary from the native
 mount table and the protected fstab. Use the accepted prepare receipt for the
 destination. Derive both systemd unit names from those paths with
-\`systemd-escape --path\`. Inspect a nonrecursive private bind of the old
+`systemd-escape --path`. Inspect a nonrecursive private bind of the old
 endpoint's parent to verify the directory beneath the mount. Retain its actual
 device, inode, owner, group and mode in private operation evidence. The helper
 rechecks this identity after stopping the selected units.
 
 Preserve the entire fstab record, including its source, options, dependencies,
 dump/pass fields and spacing. Change only its target token. The proven empty
-mountpoint moves with \`RENAME_NOREPLACE\` while the backing data stays on its
+mountpoint moves with `RENAME_NOREPLACE` while the backing data stays on its
 drive. A foreign or nonempty mountpoint requires separate review.
 
 ## Prepare the exact checked operation
