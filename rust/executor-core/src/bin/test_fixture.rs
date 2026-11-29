@@ -106,7 +106,7 @@ fn hold_terminal_ipc() -> Result<i32, String> {
     }
     let mut listener = None;
     let mut pipe = None;
-    if mode == "socket" {
+    if mode == "socket" || mode == "socket-unlinked" {
         let endpoint = PathBuf::from(environment("FIXTURE_IPC_ENDPOINT")?);
         listener = Some(UnixListener::bind(&endpoint).map_err(|e| e.to_string())?);
         let name = std::ffi::CString::new(endpoint.as_os_str().as_encoded_bytes())
@@ -116,6 +116,9 @@ fn hold_terminal_ipc() -> Result<i32, String> {
         }
         fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
+        if mode == "socket-unlinked" {
+            fs::remove_file(environment("FIXTURE_IPC_ENDPOINT")?).map_err(|e| e.to_string())?;
+        }
     } else if mode == "fifo" || mode == "run-lease" || mode == "mapped" {
         pipe = Some(
             OpenOptions::new()
@@ -270,10 +273,19 @@ fn run() -> Result<i32, String> {
                 b"retained runtime output\n",
             )
             .map_err(|e| e.to_string())?;
+            if argument(2, "outcome")?.ends_with("-fifo-only") {
+                drop(_listener);
+                fs::remove_file(&socket).map_err(|e| e.to_string())?;
+            }
             println!(
-                "created three real runtime IPC entries; run evidence must survive relocation"
+                "created {} real runtime IPC entries; run evidence must survive relocation",
+                if argument(2, "outcome")?.ends_with("-fifo-only") {
+                    2
+                } else {
+                    3
+                }
             );
-            Ok(i32::from(argument(2, "outcome")? == "failed"))
+            Ok(i32::from(argument(2, "outcome")?.starts_with("failed")))
         }
         "exit" => argument(2, "exit code")?
             .parse::<i32>()
