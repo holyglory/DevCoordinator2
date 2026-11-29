@@ -140,6 +140,25 @@ fn native_retained_generation_origin_spec_and_compose_paths_own_their_source() {
         assert!(
             world
                 .database
+                .read(|connection| collect_with_draft(
+                    connection,
+                    "r-consumers",
+                    "w-idle",
+                    &world.old,
+                    false,
+                    None,
+                    false,
+                    DraftPolicy {
+                        scoped_configuration: true,
+                        ..Default::default()
+                    }
+                ))
+                .is_err(),
+            "new scoped input receipts preserve the {cause} dependency"
+        );
+        assert!(
+            world
+                .database
                 .read(|connection| assert_unchanged_for(
                     connection,
                     "r-consumers",

@@ -4,11 +4,17 @@ use super::*;
 mod draft;
 mod inputs;
 mod native;
+mod scoped_inputs;
+
+pub(super) use scoped_inputs::TestReference;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct DraftPolicy<'a> {
     pub enabled: bool,
     pub inputs: Option<&'a DeploymentInputContext>,
+    pub scoped_configuration: bool,
+    pub test_references: Option<&'a std::sync::Mutex<Vec<TestReference>>>,
+    pub expected_test_references: Option<&'a [TestReference]>,
 }
 
 pub(super) fn require_supported_transfer(
@@ -231,6 +237,7 @@ fn collect_for_at(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut consumers = Vec::new();
+    let mut test_references = Vec::new();
     for (
         deployment_id,
         owner_repository,
@@ -292,6 +299,40 @@ fn collect_for_at(
                 ))
             })
             .collect::<Result<std::collections::BTreeMap<_, _>, DatabaseError>>()?;
+        let mut required_generations: Vec<u32> = [current_generation, previous_generation]
+            .into_iter()
+            .flatten()
+            .collect();
+        required_generations.extend(
+            components
+                .iter()
+                .filter_map(|component| component.generation),
+        );
+        let scoped = if draft_policy.scoped_configuration {
+            Some(scoped_inputs::configuration_inputs(
+                &source_path,
+                &generation_paths,
+                &required_generations,
+                &specification,
+                &name,
+                &source,
+                old,
+                relocated,
+            )?)
+        } else {
+            None
+        };
+        let configuration_bound = if let Some(scoped) = &scoped {
+            scoped.application_bound
+        } else {
+            inputs::configuration_bound(
+                &source_path,
+                &generation_paths,
+                &specification,
+                old,
+                relocated,
+            )?
+        };
         let selected = (owner_repository == repository_id
             && (owner_worktree == worktree_id || moves_repository_root))
             || path_bound(&source_path, old)
@@ -302,14 +343,31 @@ fn collect_for_at(
                 .iter()
                 .any(|(_, id, path)| id == worktree_id || path_bound(path, old))
             || value_bound(&specification, old)
-            || inputs::configuration_bound(
-                &source_path,
-                &generation_paths,
-                &specification,
-                old,
-                relocated,
-            )?
+            || configuration_bound
             || native::references(&components, old)?;
+        if let Some(scoped) = scoped
+            && !scoped.test_roots.is_empty()
+        {
+            for root in &scoped.test_roots {
+                scoped_inputs::quiet_test_input(&relocated_path(root, old, relocated))?;
+            }
+            test_references.push(TestReference {
+                deployment_id: deployment_id.clone(),
+                roots: scoped.test_roots,
+                fingerprint: digest(&serde_json::json!([
+                    name,
+                    uid,
+                    source_path,
+                    generations,
+                    generation_origins,
+                    specification,
+                    spec_fingerprint,
+                    current_generation,
+                    previous_generation,
+                    scoped.fingerprint
+                ])),
+            });
+        }
         if !selected {
             continue;
         }
@@ -363,6 +421,7 @@ fn collect_for_at(
             relocated,
             draft_policy.enabled,
             current_generation,
+            draft_policy.scoped_configuration,
         )?;
         native::verify(
             &deployment_id,
@@ -417,6 +476,20 @@ fn collect_for_at(
         });
     }
     assert_supported(&consumers, &consumers).map_err(DatabaseError::Domain)?;
+    if let Some(expected) = draft_policy.expected_test_references
+        && test_references != expected
+    {
+        return Err(blocked(
+            "test-only deployment input identity changed after relocation preparation",
+        )
+        .into());
+    }
+    if let Some(output) = draft_policy.test_references {
+        *output
+            .lock()
+            .map_err(|_| DatabaseError::Domain(blocked("test input snapshot is unavailable")))? =
+            test_references;
+    }
     Ok(consumers)
 }
 
@@ -472,7 +545,7 @@ pub(super) fn collect_with_draft(
     allow_rebind: bool,
     policy: DraftPolicy<'_>,
 ) -> Result<Vec<RelocationConsumer>, DatabaseError> {
-    if !policy.enabled {
+    if !policy.enabled && !policy.scoped_configuration {
         return collect_mode(
             connection,
             repository,

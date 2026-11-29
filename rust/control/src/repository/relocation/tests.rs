@@ -17,6 +17,7 @@ mod mounted_compose;
 
 mod compose_journey;
 mod scoped;
+mod scoped_inputs;
 mod storage_inventory;
 mod submodules;
 
