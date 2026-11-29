@@ -157,6 +157,26 @@ retry, so a successfully committed plan cannot lose its recovery proof.
 
 The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
+A same-filesystem rename of the complete repository can include real tracked
+submodules. New version-5 receipts require an unambiguous stage-zero gitlink,
+its tracked `.gitmodules` declaration, and a relative `.git` file pointing to
+that submodule's exact private administration under the moving `.git/modules`
+tree. The relative `core.worktree` must return to the exact declared checkout.
+The complete working data and private administration, including dirty,
+untracked and ignored files, objects, index, HEAD, identities and modes, are
+preserved and rechecked before commit. The review is bounded to 128 initialized
+modules and 16 nested levels within the existing streaming review deadline.
+
+An independent nested repository, external or aliased Git administration,
+object alternate, additional native worktree, mount or active user still
+blocks the move. A separately registered nested repository also requires its
+own coordinated relocation; a parent receipt cannot rewrite its identity.
+Existing version-1 through version-4 receipts keep their original meaning.
+This submodule support does not permit cross-device copy retirement or a
+linked-checkout move whose submodule administration remains outside that move.
+It also does not apply to a bind retarget, where the repository data remains
+on its backing storage and the existing version-3 rules still apply.
+
 For an existing directory bind mount, preparation can return
 `retarget_bind_mount`. The backing directory and its Git data stay on the
 same filesystem. The Coordinator verifies the current mount and its single

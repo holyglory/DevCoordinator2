@@ -457,6 +457,23 @@ pub(super) fn journeys(mounted: bool) {
             .registry
             .register(&previous.path, world.caller.uid, world.caller.gid)
             .unwrap();
+        // Freeze the clean immutable candidate first. The subsequent ordinary
+        // worktree move preserves real dirty, untracked and ignored submodule
+        // data with its v5 proof; the mounted variant retains v3 unchanged.
+        let module_proof = (!mounted).then(|| {
+            let module = super::submodules::modules(&world, 1).remove(0);
+            ["payload.txt", "untracked.txt", "ignored/cache.bin"].map(|name| {
+                let file = module.join(name);
+                let m = std::fs::metadata(&file).unwrap();
+                (
+                    file.strip_prefix(&world.old).unwrap().to_owned(),
+                    m.dev(),
+                    m.ino(),
+                    m.mode(),
+                    std::fs::read(&file).unwrap(),
+                )
+            })
+        });
         // Return to stock worktree Compose ownership without managed labels.
         write_owned(world.old.join(".devcoordinator.toml"), declaration());
         write_owned(world.old.join("compose.yaml"), compose(&world, false, None));
@@ -603,6 +620,14 @@ pub(super) fn journeys(mounted: bool) {
                 panic!("prepare refused: {error:?}; native_changed_fields={changed:?}");
             });
         cleanup.relocation = Some(prepared.relocation_id.clone());
+        let stored = world
+            .database
+            .read(|connection| load_relocation(connection, &prepared.relocation_id))
+            .unwrap();
+        assert_eq!(
+            stored.native.fingerprint_version,
+            if mounted { 3 } else { 5 }
+        );
         assert_eq!(
             prepared.method,
             if mounted {
@@ -894,6 +919,22 @@ pub(super) fn journeys(mounted: bool) {
             assert!(resources.0.iter().any(|id| id == original.as_str()));
             assert!(!resources.1.is_empty());
             retention_proof(&world, &id, &original, &witness, &witness_image);
+        }
+        if let Some(proof) = module_proof {
+            let root = if restore { &world.old } else { &world.new };
+            for (relative, dev, ino, mode, bytes) in proof {
+                let file = root.join(relative);
+                let metadata = std::fs::metadata(&file).unwrap();
+                assert_eq!(
+                    (metadata.dev(), metadata.ino(), metadata.mode()),
+                    (dev, ino, mode)
+                );
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    bytes,
+                    "Compose rebind must preserve tracked, untracked and ignored submodule data"
+                );
+            }
         }
         drop(cleanup);
         drop(binding);
