@@ -534,18 +534,25 @@ impl HostCutover {
                 .ok_or("PostgreSQL data directory has no parent")?
                 .join("authority-current.json");
             let current = finalize::private(&current_path, expected_owner.0)?;
-            if current["schema"] != 1
-                || current["source_commit"]
-                    != installed_manifest
-                        .as_ref()
-                        .and_then(|m| m.get("source_commit"))
-                        .cloned()
-                        .unwrap_or(Value::Null)
+            if current["schema"] != 1 {
+                return Err("current PostgreSQL authority binding is invalid".into());
+            }
+            if current["source_commit"]
+                != installed_manifest
+                    .as_ref()
+                    .and_then(|m| m.get("source_commit"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
             {
-                return Err(
-                    "current PostgreSQL authority binding does not match the installed source"
-                        .into(),
-                );
+                install::active_runtime::verify_adoption(
+                    &config.installed_manifest,
+                    &current_path,
+                    &config.postgres.config_path,
+                    current["source_commit"]
+                        .as_str()
+                        .ok_or("current authority source identity is invalid")?,
+                    runner.as_ref(),
+                )?;
             }
             let transaction = Path::new(
                 current["transaction_dir"]
@@ -2132,7 +2139,7 @@ pub fn verify_reconciled_routes(database_path: &Path, edge_state: &Path) -> Resu
     }
 }
 
-fn read_snapshot(
+pub(crate) fn read_snapshot(
     transaction_dir: &Path,
     expected_uid: u32,
 ) -> Result<InstallationSnapshot, String> {
@@ -2845,7 +2852,7 @@ fn timestamp() -> Result<String, String> {
         .map_err(|error| format!("cannot format cutover time: {error}"))
 }
 
-fn random_hex(bytes: usize) -> Result<String, String> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String, String> {
     let mut value = vec![0u8; bytes];
     getrandom::fill(&mut value)
         .map_err(|error| format!("cannot create cutover identity: {error}"))?;
