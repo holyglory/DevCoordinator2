@@ -27,6 +27,7 @@ pub use discovery::{DiscoveryBudget, DiscoveryCursor};
 pub use lifecycle::CheckoutObservationCursor;
 pub(crate) use mounts::execute as run_mount_helper;
 pub use revalidate::ReobserveCursor;
+pub(crate) use revalidate::supports_revalidation;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

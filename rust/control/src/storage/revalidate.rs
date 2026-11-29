@@ -1,6 +1,6 @@
 use super::{
     StorageService, blocked, conflict, db_error, hash, json, locks,
-    model::{Context, Locator, Record},
+    model::{Context, Record},
     native, parse, text,
 };
 use crate::{
@@ -68,11 +68,7 @@ impl StorageService {
             if bound.artifact.revision != input.expected_revision || bound.artifact.removed_at_ms.is_some() {
                 return Err(DatabaseError::Domain(conflict("artifact_changed")));
             }
-            if bound.artifact.kind != api::Kind::Worktree
-                || bound.artifact.effect != api::Effect::SourceWorktree
-                || bound.discovered_effect != api::Effect::SourceWorktree
-                || !matches!(bound.locator, Locator::Directory { git_root: Some(_), .. })
-            {
+            if !native::supports_revalidation(&bound) {
                 return Err(DatabaseError::Domain(blocked("revalidation_target_unsupported")));
             }
             let job = api::Job {
@@ -283,6 +279,7 @@ impl StorageService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::model::Locator;
     use crate::{automation_test_support::Fixture, storage::read_tests};
 
     fn caller() -> Caller {

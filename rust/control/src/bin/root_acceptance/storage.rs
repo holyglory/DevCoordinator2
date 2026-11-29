@@ -1887,7 +1887,7 @@ fn mcp(world: &World, name: &str, arguments: Value) -> Result<Value, String> {
     })
 }
 
-fn wait_job(world: &World, id: &str) -> Result<Value, String> {
+pub(super) fn wait_job(world: &World, id: &str) -> Result<Value, String> {
     let deadline = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
     let deadline = deadline
         .format(&time::format_description::well_known::Rfc3339)
@@ -1914,13 +1914,13 @@ fn wait_job(world: &World, id: &str) -> Result<Value, String> {
     }
 }
 
-fn set_clock(world: &World, now: u64) -> Result<(), String> {
+pub(super) fn set_clock(world: &World, now: u64) -> Result<(), String> {
     let path = world.state.join("storage-test-clock-ms");
     fs::write(path.with_extension("next"), now.to_string()).map_err(|e| e.to_string())?;
     fs::rename(path.with_extension("next"), path).map_err(|e| e.to_string())
 }
 
-fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, String> {
+pub(super) fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, String> {
     let scan = world.call(
         "storage.scan",
         json!({"repository_id":repo,"idempotency_key":key}),
