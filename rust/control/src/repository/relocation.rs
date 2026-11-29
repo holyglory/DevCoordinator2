@@ -702,6 +702,39 @@ fn inactive_for(
     inactive_resources(connection, repository_id, moves_repository_root, paths)
 }
 
+// The host catalog can be large while only a few resources have active use.
+// Materialize actual interest before expanding private paths and aliases. The
+// correlated OFFSET 0 keeps primary-key/resource lookups driven by those IDs
+// (and zero locks from scanning artifacts), rather than a full-catalog join.
+// The final owner/ancestor/path predicate retains the original guard exactly.
+const STORAGE_INTEREST_QUERY: &str = r#"
+WITH active_ids AS MATERIALIZED (
+    SELECT artifact_id FROM storage_item_intents
+    UNION
+    SELECT artifact_id FROM dc2_storage_lease_artifacts WHERE expires_at_ms > $4
+    UNION
+    SELECT a.artifact_id
+    FROM storage_resource_locks l
+    CROSS JOIN LATERAL (
+        SELECT x.artifact_id
+        FROM storage_artifacts x
+        WHERE x.removed_at_ms IS NULL
+          AND (x.projection_resource_key = l.resource_key
+               OR x.projection_ancestors ? l.resource_key)
+        OFFSET 0
+    ) a
+), active_records AS MATERIALIZED (
+    SELECT a.*
+    FROM active_ids i
+    CROSS JOIN LATERAL (
+        SELECT x.* FROM storage_artifacts x
+        WHERE x.artifact_id = i.artifact_id AND x.removed_at_ms IS NULL
+        OFFSET 0
+    ) a
+)
+SELECT EXISTS(SELECT 1 FROM active_records a WHERE (($1 AND a.repository_id=$2) OR EXISTS(SELECT 1 FROM jsonb_to_recordset($3::jsonb) scope(path text,include_ancestors boolean) CROSS JOIN LATERAL (SELECT location FROM (VALUES(a.record_json#>>'{locator,path}'),(a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}'),(a.record_json#>>'{locator,worktree}')) locations(location) UNION ALL SELECT value FROM jsonb_array_elements_text(coalesce(a.record_json->'private_aliases','[]'::jsonb))) locations WHERE location=scope.path OR strpos(location,scope.path||'/')=1 OR ((scope.include_ancestors OR EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id)) AND strpos(scope.path,location||'/')=1))))
+"#;
+
 fn inactive_resources(
     connection: &Connection,
     repository_id: &str,
@@ -720,7 +753,11 @@ fn inactive_resources(
     let paths = serde_json::to_string(&scoped_paths)
         .map_err(|_| DatabaseError::Domain(blocked("relocation paths cannot be retained")))?;
     let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-    let storage:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.removed_at_ms IS NULL AND (($1 AND a.repository_id=$2) OR EXISTS(SELECT 1 FROM jsonb_to_recordset($3::jsonb) scope(path text,include_ancestors boolean) CROSS JOIN LATERAL (SELECT location FROM (VALUES(a.record_json#>>'{locator,path}'),(a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}'),(a.record_json#>>'{locator,worktree}')) locations(location) UNION ALL SELECT value FROM jsonb_array_elements_text(coalesce(a.record_json->'private_aliases','[]'::jsonb))) locations WHERE location=scope.path OR strpos(location,scope.path||'/')=1 OR ((scope.include_ancestors OR EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id)) AND strpos(scope.path,location||'/')=1))) AND (EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id) OR EXISTS(SELECT 1 FROM dc2_storage_lease_artifacts x WHERE x.artifact_id=a.artifact_id AND x.expires_at_ms>$4)))",(moves_repository_root,repository_id,paths,now),|row|row.get(0))?;
+    let storage: bool = connection.query_row(
+        STORAGE_INTEREST_QUERY,
+        (moves_repository_root, repository_id, paths, now),
+        |row| row.get(0),
+    )?;
     if storage {
         return Err(blocked(
             "storage cleanup or an active resource lease still uses this checkout",

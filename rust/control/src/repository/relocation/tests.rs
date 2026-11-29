@@ -11,6 +11,7 @@ mod deployment_journey;
 mod installer;
 
 mod scoped;
+mod storage_inventory;
 
 fn caller() -> Caller {
     assert_eq!(
