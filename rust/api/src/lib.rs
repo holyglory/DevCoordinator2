@@ -815,7 +815,7 @@ operation_catalog! {
     AgentInstructionCurrent, "agent.instruction.current", "Return concise current ownership and spawn guidance for this harness.", READ_SERVER_ADMIN, Protocol, ["agent_instruction_current"], params::AgentInstructionCurrent, results::AgentInstruction;
     StorageArtifactGet, "storage.artifact.get", "Inspect one tracked artifact and its protection reasons.", READ_SERVER_ADMIN, Protocol, ["storage_artifact_get"], storage::Reference, storage::Artifact;
     StorageScan, "storage.scan", "Queue storage discovery and return a durable job.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["storage_scan"], storage::Scan, storage::Job;
-    StorageRevalidate, "storage.revalidate", "Refresh one existing source worktree without granting ownership or deleting data.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["storage_revalidate"], storage::Revalidate, storage::Job;
+    StorageRevalidate, "storage.revalidate", "Refresh one existing source worktree or adopted rebuildable directory without granting ownership or deleting data.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["storage_revalidate"], storage::Revalidate, storage::Job;
     StorageRegister, "storage.register", "Record a disposal decision for an exact discovered artifact.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_register"], storage::Register, storage::Artifact;
     StorageLegacyRegister, "storage.legacy.register", "Queue cleanup-only ownership verification of a legacy group.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_legacy_register"], storage::LegacyRegister, storage::Job;
     StorageProtectionSet, "storage.protection.set", "Protect an artifact or remove its explicit protection.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_protection_set"], storage::Protection, storage::Artifact;
@@ -1371,14 +1371,15 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 226);
-        assert_eq!(tools.len(), 196);
+        assert_eq!(OPERATIONS.len(), 227);
+        assert_eq!(tools.len(), 197);
         for name in [
             "project.checkout.remove.plan.status",
             "project.checkout.remove.plan.cancel",
             "project.checkout.artifact.list",
             "project.checkout.artifact.adopt",
             "project.checkout.artifact.detach",
+            "project.checkout.relocate.rebind",
         ] {
             assert!(
                 operations.contains(name),
@@ -1406,6 +1407,28 @@ mod tests {
         assert_eq!(
             operation("project.branch.retire").unwrap().policy.role,
             Role::Administrator
+        );
+        assert_eq!(
+            operation("project.checkout.relocate.rebind")
+                .unwrap()
+                .policy,
+            REVERSIBLE_SERVER_ADMIN,
+            "stopped Compose rebind must retain its administrative write guard"
+        );
+        assert_eq!(
+            mcp_tool("project_checkout_relocate_rebind").map(|tool| tool.operation.name),
+            Some("project.checkout.relocate.rebind")
+        );
+        let recorded_contract: Value = serde_json::from_str(include_str!(
+            "../../../contracts/devcoordinator2-v3.schema.json"
+        ))
+        .expect("checked-in protocol contract");
+        let recorded_edge: Value =
+            serde_json::from_str(include_str!("../../../edge/lib/operations.json"))
+                .expect("checked-in edge operation metadata");
+        assert!(
+            recorded_contract == contract_document() && recorded_edge == edge_operation_metadata(),
+            "generated CLI/MCP and edge contracts drifted; run devcoordinator2-tooling contract export"
         );
         assert_eq!(cli_routes.len(), OPERATIONS.len());
         let discovered = catalog_summary("storage.");

@@ -112,6 +112,14 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
     assert_eq!(in_use.unwrap_err().message, "active_process");
     let receipt = world.prepare();
     assert_eq!(receipt.method, "retarget_bind_mount");
+    let stored = world
+        .database
+        .read(|connection| load_relocation(connection, &receipt.relocation_id))
+        .unwrap();
+    assert_eq!(
+        stored.native.fingerprint_version, 3,
+        "a bind retarget must preserve the existing proof contract"
+    );
     assert_eq!(
         world.prepare(),
         receipt,
