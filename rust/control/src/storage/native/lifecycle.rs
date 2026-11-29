@@ -3,9 +3,12 @@
 use super::*;
 use crate::database::OptionalExtension;
 use crate::repository::{GIT_AUDIT_OUTPUT_LIMIT, PROCESS_OUTPUT_CAP};
+use crate::storage::checkout_sources::SourceScope;
 use crate::storage::db_error;
 use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, IntegrationProof};
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
+
+mod committed_sources;
 
 #[derive(Clone)]
 struct GitState {
@@ -25,6 +28,7 @@ struct GitState {
     fingerprint: String,
     merge_commit: Option<String>,
     locked: bool,
+    source_scope: SourceScope,
 }
 
 /// One native command or one bounded index read per maintenance step. Cached
@@ -66,7 +70,11 @@ impl GitProbe {
         self.used = true;
         // Only complete inventories scale with repository contents. Identity
         // and ancestry probes retain the generic bound, with overflow rejected.
-        let limit = if worktrees || matches!(args, ["ls-files", "--stage", "-z"]) {
+        let limit = if worktrees
+            || matches!(
+                args,
+                ["ls-files", "--stage", "-z"] | ["ls-tree", "-r", "-z", "--full-tree", _]
+            ) {
             WORKTREE_LIST_OUTPUT_LIMIT
         } else if matches!(
             args,
@@ -269,7 +277,15 @@ impl HostBackend {
         }
         if cursor.content.is_none() {
             if cursor.snapshot.is_none() {
-                cursor.snapshot = Some(fs::CheckoutSnapshotCursor::new(&binding.path)?);
+                cursor.snapshot = Some(fs::CheckoutSnapshotCursor::with_sources(
+                    &binding.path,
+                    cursor
+                        .before
+                        .as_ref()
+                        .expect("checkout git observed")
+                        .source_scope
+                        .clone(),
+                )?);
             }
             let walk = cursor
                 .snapshot
@@ -505,6 +521,16 @@ impl HostBackend {
         target: &BoundCheckout,
         context: &Context,
     ) -> Result<(), ProtocolError> {
+        self.validate_checkout_source_scope(record, target, context)
+            .map(|_| ())
+    }
+
+    fn validate_checkout_source_scope(
+        &self,
+        record: &Record,
+        target: &BoundCheckout,
+        context: &Context,
+    ) -> Result<SourceScope, ProtocolError> {
         let binding = &target.binding;
         if context.now_ms > target.expires_at_ms {
             return Err(blocked("plan_expired"));
@@ -547,7 +573,8 @@ impl HostBackend {
         if state.fingerprint != target.git_fingerprint || state.independent != target.independent {
             return Err(blocked("checkout_git_changed"));
         }
-        let snapshot = fs::checkout_snapshot(&binding.path)?;
+        let snapshot =
+            fs::checkout_snapshot_with_sources(&binding.path, state.source_scope.clone())?;
         if snapshot.fingerprint != target.observed.content_fingerprint {
             return Err(blocked("checkout_contents_changed"));
         }
@@ -563,7 +590,7 @@ impl HostBackend {
         if !target.observed.possible_data_loss.is_empty() && !target.data_loss_approved {
             return Err(blocked("exact_data_loss_approval_required"));
         }
-        Ok(())
+        Ok(state.source_scope)
     }
 
     pub(super) fn remove_checkout_target(
@@ -574,7 +601,7 @@ impl HostBackend {
         job_id: &str,
     ) -> Result<(), ProtocolError> {
         let started = std::time::Instant::now();
-        self.validate_checkout_target(record, target, context)?;
+        let sources = self.validate_checkout_source_scope(record, target, context)?;
         let running = self
             .database
             .read(|connection| {
@@ -600,11 +627,10 @@ impl HostBackend {
         // The existing nofollow, inode-bound storage deletion engine removes
         // files. Git then removes only the exact worktree registration. Using
         // Git alone for file deletion would lose the path-replacement guard.
-        fs::remove_tree(
+        fs::remove_checkout_tree(
             &target.binding.path,
             (target.device, target.inode),
-            true,
-            true,
+            &sources,
         )?;
         if !target.independent {
             let path = target
@@ -819,6 +845,7 @@ fn git_state_probed(
         context,
         "checkout_index_unverified",
     )?;
+    let source_scope = committed_sources::observe(path, &head, &staged, context, probe)?;
     let common_identity = fs::identity(Path::new(&common))?;
     let owner_identity = fs::identity(&binding.canonical_path)?;
     let independent = common == git_dir
@@ -1170,6 +1197,7 @@ fn git_state_probed(
         fingerprint,
         merge_commit,
         locked,
+        source_scope,
     })
 }
 

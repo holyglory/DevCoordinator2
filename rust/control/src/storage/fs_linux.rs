@@ -1,8 +1,10 @@
 //! Directory-fd traversal shared by measurement, revalidation and removal.
 use super::Measurement;
+use crate::storage::checkout_sources::{SourceFile, SourceScope};
 use crate::storage::{blocked, unavailable};
 use devcoordinator2_api::ProtocolError;
 use rustix::fs::{self as unix, AtFlags, Dir, Mode, OFlags};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
@@ -71,6 +73,7 @@ fn uv_git_sentinel(directory: &File, name: &std::ffi::OsStr, stat: &unix::Stat) 
 
 #[path = "fs_snapshot_linux.rs"]
 mod checkout_content;
+pub(crate) use checkout_content::checkout_snapshot_with_sources;
 pub use checkout_content::{
     CheckoutIndexCursor, CheckoutSnapshot, CheckoutSnapshotCursor, checkout_index_fingerprint,
     checkout_snapshot,
@@ -418,7 +421,37 @@ pub fn remove_tree(
     allow_git: bool,
     preserve_metadata: bool,
 ) -> Result<(), ProtocolError> {
-    remove_tree_checked(path, expected, allow_git, preserve_metadata, None, None)
+    remove_tree_checked(
+        path,
+        expected,
+        allow_git,
+        preserve_metadata,
+        RemovalGuards::default(),
+    )
+}
+
+pub(crate) fn remove_checkout_tree(
+    path: &Path,
+    expected: (u64, u64),
+    sources: &SourceScope,
+) -> Result<(), ProtocolError> {
+    remove_tree_checked(
+        path,
+        expected,
+        true,
+        true,
+        RemovalGuards {
+            sources: Some(sources),
+            ..RemovalGuards::default()
+        },
+    )
+}
+
+#[derive(Default)]
+struct RemovalGuards<'a> {
+    native_parent: Option<(u64, u64)>,
+    links: Option<&'a mut hardlinks::GeneratedUnlinkGuard>,
+    sources: Option<&'a SourceScope>,
 }
 
 pub fn validate_native_snapshot(path: &Path) -> Result<(), ProtocolError> {
@@ -511,7 +544,16 @@ pub fn remove_native_snapshot(
     expected: (u64, u64),
     expected_parent: (u64, u64),
 ) -> Result<(), ProtocolError> {
-    remove_tree_checked(path, expected, false, true, Some(expected_parent), None)
+    remove_tree_checked(
+        path,
+        expected,
+        false,
+        true,
+        RemovalGuards {
+            native_parent: Some(expected_parent),
+            ..RemovalGuards::default()
+        },
+    )
 }
 
 fn remove_tree_checked(
@@ -519,8 +561,7 @@ fn remove_tree_checked(
     expected: (u64, u64),
     allow_git: bool,
     preserve_metadata: bool,
-    native_parent: Option<(u64, u64)>,
-    links: Option<&mut hardlinks::GeneratedUnlinkGuard>,
+    mut guards: RemovalGuards<'_>,
 ) -> Result<(), ProtocolError> {
     if path.parent().is_none() || path == Path::new("/") {
         return Err(blocked("protected_root"));
@@ -532,7 +573,7 @@ fn remove_tree_checked(
         return Err(blocked("mounted_path"));
     }
     let parent = open_directory(path.parent().ok_or_else(|| blocked("protected_root"))?)?;
-    if let Some(expected_parent) = native_parent {
+    if let Some(expected_parent) = guards.native_parent {
         let parent_metadata = parent
             .metadata()
             .map_err(|_| unavailable("directory_metadata_unavailable"))?;
@@ -556,7 +597,7 @@ fn remove_tree_checked(
     if (st.dev(), st.ino()) != expected {
         return Err(blocked("identity_changed"));
     }
-    if native_parent.is_some() {
+    if guards.native_parent.is_some() {
         // Delete only this fixed native file set. Newly added entries are never
         // traversed or removed; they make the final directory removal fail.
         for entry in native_snapshot_entries(&child)? {
@@ -579,7 +620,7 @@ fn remove_tree_checked(
             preserve_metadata,
             Path::new(""),
             0,
-            links,
+            &mut guards,
         )?;
     }
     let current = unix::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -601,7 +642,7 @@ fn remove_children(
     preserve_metadata: bool,
     relative: &Path,
     depth: usize,
-    mut links: Option<&mut hardlinks::GeneratedUnlinkGuard>,
+    guards: &mut RemovalGuards<'_>,
 ) -> Result<(), ProtocolError> {
     if depth > MAX_DEPTH {
         return Err(blocked("directory_depth_limit"));
@@ -620,8 +661,22 @@ fn remove_children(
             return Err(blocked("nested_repository"));
         }
     }
-    if preserve_metadata && entries.iter().any(|n| super::protected_metadata_name(n)) {
-        return Err(blocked("protected_source_or_credentials"));
+    // Preserve the existing before-any-unlink credential check. Only the
+    // exact freshly proved regular source config can pass it.
+    if preserve_metadata {
+        for name in entries
+            .iter()
+            .filter(|name| super::protected_metadata_name(name))
+        {
+            let relative = relative.join(name);
+            let source = guards
+                .sources
+                .and_then(|scope| scope.file(&relative))
+                .ok_or_else(|| blocked("protected_source_or_credentials"))?;
+            let stat = unix::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| blocked("directory_changed"))?;
+            verify_source_file(dir, name, &stat, source)?;
+        }
     }
     for name in entries {
         let st = unix::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
@@ -631,14 +686,39 @@ fn remove_children(
         }
         let child_relative = relative.join(&name);
         let inert = uv_git_sentinel(dir, &name, &st);
-        if allow_git
-            && preserve_metadata
-            && super::checkout_entry_protected(
-                if inert { relative } else { &child_relative },
-                inert || unix::FileType::from_raw_mode(st.st_mode) == unix::FileType::Directory,
-            )
-        {
-            return Err(blocked("protected_checkout_data"));
+        let source = guards.sources.and_then(|scope| scope.file(&child_relative));
+        let mut source_metadata = None;
+        let protected = preserve_metadata
+            && (super::protected_metadata_name(&name)
+                || (allow_git
+                    && super::checkout_entry_protected(
+                        if inert { relative } else { &child_relative },
+                        inert
+                            || unix::FileType::from_raw_mode(st.st_mode)
+                                == unix::FileType::Directory,
+                    )));
+        if protected {
+            let allowed = match unix::FileType::from_raw_mode(st.st_mode) {
+                unix::FileType::Directory => guards
+                    .sources
+                    .is_some_and(|scope| scope.directory(&child_relative)),
+                unix::FileType::RegularFile => {
+                    if let Some(proof) = source {
+                        source_metadata = Some(verify_source_file(dir, &name, &st, proof)?);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(blocked(if super::protected_metadata_name(&name) {
+                    "protected_source_or_credentials"
+                } else {
+                    "protected_checkout_data"
+                }));
+            }
         }
         let flags = if unix::FileType::from_raw_mode(st.st_mode) == unix::FileType::Directory {
             let child = File::from(
@@ -666,7 +746,7 @@ fn remove_children(
                 preserve_metadata,
                 &child_relative,
                 depth + 1,
-                links.as_deref_mut(),
+                guards,
             )?;
             AtFlags::REMOVEDIR
         } else {
@@ -680,15 +760,66 @@ fn remove_children(
         if (fresh.st_dev, fresh.st_ino) != (st.st_dev, st.st_ino) {
             return Err(blocked("identity_changed"));
         }
-        if let Some(proof) = links.as_deref() {
+        if let Some(before) = source_metadata
+            && (!checkout_content::same_file(&before, &fresh) || fresh.st_nlink != 1)
+        {
+            return Err(blocked("checkout_contents_changed"));
+        }
+        if let Some(proof) = guards.links.as_deref() {
             proof.before(&fresh)?;
         }
         unix::unlinkat(dir, &name, flags).map_err(|_| unavailable("directory_remove_failed"))?;
-        if let Some(proof) = links.as_deref_mut() {
+        if let Some(proof) = guards.links.as_deref_mut() {
             proof.after(&fresh)?;
         }
     }
     Ok(())
+}
+
+fn verify_source_file(
+    directory: &File,
+    name: &std::ffi::OsStr,
+    stat: &unix::Stat,
+    proof: &SourceFile,
+) -> Result<std::fs::Metadata, ProtocolError> {
+    if stat.st_nlink != 1 || stat.st_size as u64 != proof.length() {
+        return Err(blocked("protected_source_or_credentials"));
+    }
+    let mut file = File::from(
+        unix::openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| blocked("checkout_contents_changed"))?,
+    );
+    let before = file
+        .metadata()
+        .map_err(|_| unavailable("file_metadata_unavailable"))?;
+    if !before.is_file() || !checkout_content::same_file(&before, stat) {
+        return Err(blocked("checkout_file_identity_changed"));
+    }
+    let mut digest = Sha256::new();
+    let mut length = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| unavailable("checkout_file_unreadable"))?;
+        if count == 0 {
+            break;
+        }
+        length = length.saturating_add(count as u64);
+        if length > proof.length() {
+            return Err(blocked("checkout_contents_changed"));
+        }
+        digest.update(&buffer[..count]);
+    }
+    if !proof.matches(before.mode(), length, &digest.finalize()) {
+        return Err(blocked("protected_source_or_credentials"));
+    }
+    Ok(before)
 }
 
 pub fn filesystem(

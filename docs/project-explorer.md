@@ -98,6 +98,23 @@ checkout does not complete its unfinished development outcome. Lifecycle history
 remains in Coordinator; cleanup does not create whole-checkout archives or
 remote archive tags.
 
+Checkout removal distinguishes committed public frontend source from private
+message history. Exact App Router source files and locale catalogs in the
+frontend layout, including its retired source layout, must match both HEAD and
+the stage-zero index. The opened working files are independently hashed, so a
+clean status or an index masking flag cannot hide private changes. Directory
+permissions to traverse this source never exempt untracked files or private
+inboxes. The same proof is freshly checked before removal and its exact files
+are checked again by the native deletion engine.
+
+The repository-root `.npmrc` has one separate narrow source classification: a
+fully parsed file containing only unique `auto-install-peers` and
+`strict-peer-dependencies` boolean options. Harmless ASCII whitespace and blank
+lines are accepted. Comments, other directives, credentials, interpolation,
+nested configs and changed working bytes retain their existing protection.
+These source classifications do not grant data-loss consent or relax generic
+storage and ignored-file cleanup.
+
 ## Local migration and recovery
 
 Inventory the checkout, its Git metadata and its consumers before moving it.

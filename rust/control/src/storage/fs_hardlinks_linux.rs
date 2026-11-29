@@ -247,5 +247,14 @@ pub fn remove_generated_tree(
         check_use(&BTreeSet::new())?;
         GeneratedUnlinkGuard::Single
     };
-    remove_tree_checked(path, expected, false, true, None, Some(&mut guard))
+    remove_tree_checked(
+        path,
+        expected,
+        false,
+        true,
+        RemovalGuards {
+            links: Some(&mut guard),
+            ..RemovalGuards::default()
+        },
+    )
 }
