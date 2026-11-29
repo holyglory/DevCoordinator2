@@ -355,9 +355,14 @@ pub(super) fn recover(
         .as_str()
         .filter(|name| name.ends_with(".service") && !name.is_empty() && !name.starts_with('-'))
         .ok_or("native recovery has no exact PostgreSQL service")?;
-    install::validate_live_checkout(&config.source_root, false, runner).map_err(|error| {
-        format!("Console source binding is unverified; native authority was preserved: {error}")
-    })?;
+    let source_handoff =
+        super::source_handoff::recovery_source(&config.transaction_dir, snapshot, owner.0)?
+            .is_some();
+    if !source_handoff {
+        install::validate_live_checkout(&config.source_root, false, runner).map_err(|error| {
+            format!("Console source binding is unverified; native authority was preserved: {error}")
+        })?;
+    }
     let drain = begin_drain(&config.runtime_dir, owner)?;
     startup_guard::apply_recovery(config, snapshot, runner, owner)?;
     run_systemctl_all(
@@ -367,6 +372,8 @@ pub(super) fn recover(
     )?;
     startup_guard::require_stopped(&config.systemctl, runner, &config.daemon_unit)?;
     startup_guard::require_stopped(&config.systemctl, runner, &config.edge_unit)?;
+    super::source_handoff::rollback(&config.transaction_dir, runner, owner)?;
+    install::validate_live_checkout(&config.source_root, false, runner)?;
     for entry in snapshot.entries.iter().rev() {
         restore_entry(entry)?;
     }

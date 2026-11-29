@@ -11,6 +11,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+pub mod installer;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NativeIdentity {
     repository_root: String,
@@ -563,6 +565,8 @@ struct PreparedNative {
     moves_repository_root: bool,
     linked: Vec<(String, PathBuf, NativeIdentity)>,
     #[serde(default)]
+    installer_snapshots: Vec<(PathBuf, NativeIdentity)>,
+    #[serde(default)]
     copied: bool,
     #[serde(default)]
     copy_proof: Option<copy_transfer::Proof>,
@@ -729,6 +733,12 @@ fn inactive_resources(
 fn affected_paths(old: &Path, new: &Path, native: &PreparedNative) -> Vec<PathBuf> {
     let mut affected = vec![old.to_owned(), new.to_owned()];
     affected.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
+    affected.extend(
+        native
+            .installer_snapshots
+            .iter()
+            .map(|(path, _)| path.clone()),
+    );
     if native.fingerprint_version >= 3 && !native.moves_repository_root {
         affected.push(
             native
@@ -997,7 +1007,9 @@ impl Registry {
         if repository_id != request.repository_id || worktree_id != request.worktree_id {
             return Err(blocked("registered IDs do not match the prepared source"));
         }
-        if info.repository_root == Path::new("/home/DevCoordinator2") && old == info.repository_root
+        if info.repository_root == self.canonical_source_root
+            && old == info.repository_root
+            && !self.installer_relocation
         {
             return Err(blocked(
                 "the installed Coordinator canonical root requires its separate reviewed installer migration",
@@ -1044,6 +1056,11 @@ impl Registry {
             vec![old.clone()]
         };
         for path in paths.into_iter().filter(|path| path != &old) {
+            if self.installer_relocation && self.installer_snapshot_paths.contains(&path) {
+                // Verify only the explicitly sealed private installer snapshots in their
+                // original role below. Preserve a pre-existing registry/history identity.
+                continue;
+            }
             let id = if let Some((id, _)) =
                 linked.iter().find(|(_, registered)| registered == &path)
             {
@@ -1142,6 +1159,13 @@ impl Registry {
         }
         let mut affected = vec![old.clone()];
         affected.extend(linked_native.iter().map(|(_, path, _)| path.clone()));
+        let mut installer_snapshots = Vec::new();
+        if self.installer_relocation {
+            for path in &self.installer_snapshot_paths {
+                installer_snapshots.push((path.clone(), self.installer_snapshot_identity(path)?));
+                affected.push(path.clone());
+            }
+        }
         verify_git_scope(
             &info.repository_root,
             uid,
@@ -1165,6 +1189,7 @@ impl Registry {
             owner_gid: gid,
             moves_repository_root,
             linked: linked_native,
+            installer_snapshots,
             copied,
             copy_proof: None,
             fingerprint_version: if copied { 4 } else { 3 },
@@ -1303,6 +1328,12 @@ impl Registry {
         }
         let mut expected_worktrees = vec![new.to_owned()];
         expected_worktrees.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
+        expected_worktrees.extend(
+            native
+                .installer_snapshots
+                .iter()
+                .map(|(path, _)| path.clone()),
+        );
         if native.fingerprint_version < 3 {
             verify_git_worktrees(
                 &expected_root,
@@ -1333,6 +1364,15 @@ impl Registry {
             ));
         }
         let mut linked_targets = Vec::new();
+        for (path, original) in &native.installer_snapshots {
+            let resolved = resolve_worktree(path, Some((0, 0)))?;
+            if resolved.repository_root != expected_root || native_identity(&resolved)? != *original
+            {
+                return Err(blocked(
+                    "installer source snapshot was replaced or its Git pointer was not repaired",
+                ));
+            }
+        }
         for (id, path, original) in &native.linked {
             let linked = resolve_worktree(path, Some((native.owner_uid, native.owner_gid)))?;
             let current = native_identity(&linked)?;

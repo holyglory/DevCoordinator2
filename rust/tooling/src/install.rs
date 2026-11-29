@@ -503,6 +503,7 @@ pub fn build_release_binaries_at<R: CommandRunner>(
             format!("HOME={}", identity.home.display()).into(),
             "PATH=/usr/bin:/bin".into(),
             format!("DEVCOORDINATOR2_SOURCE_COMMIT={source_commit}").into(),
+            "DEVCOORDINATOR2_INSTALLER_BUILD=1".into(),
             format!("CARGO_TARGET_DIR={}", cargo_target_dir.display()).into(),
             tools.cargo.as_os_str().to_owned(),
             "build".into(),
@@ -776,6 +777,64 @@ pub fn installation_plan(
         tests_slice_unit_path: "/etc/systemd/system/devcoordinator2-tests.slice".to_owned(),
         binary_links: links,
     })
+}
+
+pub fn installed_location<R: CommandRunner + ?Sized>(
+    manifest_path: &Path,
+    runner: &R,
+) -> Result<serde_json::Value, String> {
+    let manifest = read_and_verify_manifest_owned(manifest_path, runner, 0)?;
+    let checkout = validate_live_checkout(Path::new(&manifest.source_root), false, runner)?;
+    Ok(
+        serde_json::json!({"schema":1,"source_root":manifest.source_root,"installed_source_commit":manifest.source_commit,"checkout_commit":checkout,"manifest_sha256":hash_file(manifest_path)?}),
+    )
+}
+
+/// Installed commands use the installer binding after relocation. Development
+/// binaries retain their own checkout, so testing a worktree cannot silently
+/// switch to another branch's source. No repository-local .env owns this choice.
+pub fn tooling_source_root() -> Result<PathBuf, String> {
+    let compiled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("tooling package has no source root")?
+        .to_path_buf();
+    let installed = option_env!("DEVCOORDINATOR2_INSTALLER_BUILD") == Some("1")
+        || std::env::current_exe()
+            .ok()
+            .and_then(|path| path.canonicalize().ok())
+            .zip(
+                Path::new("/usr/local/bin/devcoordinator2-tooling")
+                    .canonicalize()
+                    .ok(),
+            )
+            .is_some_and(|(actual, current)| actual == current);
+    tooling_source_root_at(
+        &compiled,
+        installed,
+        devcoordinator2_control::config::installed_source_root(),
+    )
+}
+
+fn tooling_source_root_at(
+    compiled: &Path,
+    installed: bool,
+    configured: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let root = if installed {
+        configured.unwrap_or_else(|| compiled.to_path_buf())
+    } else if compiled.is_dir() {
+        compiled.to_path_buf()
+    } else {
+        configured.ok_or("compiled source moved and the installer has no current source binding")?
+    };
+    if !root.is_absolute()
+        || root.canonicalize().ok().as_deref() != Some(root.as_path())
+        || !root.join("Cargo.toml").is_file()
+    {
+        return Err("current tooling source is unavailable or traverses an alias; verify the installed location".into());
+    }
+    Ok(root)
 }
 
 pub fn render_tests_slice_unit(source_root: &Path) -> Result<String, String> {
@@ -1820,7 +1879,10 @@ where
     runner.run(&CommandRequest {
         program: PathBuf::from("/usr/bin/git"),
         args: command_args,
-        environment: BTreeMap::from([(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]),
+        environment: BTreeMap::from([
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("GIT_OPTIONAL_LOCKS"), OsString::from("0")),
+        ]),
         clear_environment: true,
     })
 }
@@ -2279,6 +2341,35 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocated_installed_source_never_reuses_a_foreign_old_directory_and_worktrees_keep_their_source()
+     {
+        let temporary = tempfile::tempdir().unwrap();
+        let old = temporary.path().join("old");
+        let current = temporary.path().join("current");
+        let moved = temporary.path().join("gone");
+        for path in [&old, &current] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("Cargo.toml"), "[workspace]\n").unwrap();
+        }
+        assert_eq!(
+            tooling_source_root_at(&old, true, Some(current.clone())).unwrap(),
+            current
+        );
+        assert_eq!(
+            tooling_source_root_at(&old, false, Some(current.clone())).unwrap(),
+            old
+        );
+        assert_eq!(
+            tooling_source_root_at(&moved, false, Some(current.clone())).unwrap(),
+            current
+        );
+        assert!(tooling_source_root_at(&moved, true, None).is_err());
+        let alias = temporary.path().join("alias");
+        std::os::unix::fs::symlink(&current, &alias).unwrap();
+        assert!(tooling_source_root_at(&moved, true, Some(alias)).is_err());
+    }
     use std::collections::VecDeque;
     use std::process::Command;
     use std::sync::{Arc, Mutex};

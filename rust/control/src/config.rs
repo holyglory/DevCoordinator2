@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
@@ -257,6 +258,31 @@ fn instance_file_values() -> HashMap<String, String> {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .map(|text| parse_env(&text))
         .unwrap_or_default()
+}
+
+/// The installer-owned source binding is independent of a target repository's
+/// local .env. It contains only a location; privileged verification remains in
+/// the installer's manifest/source checks.
+pub fn installed_source_root() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("DEVCOORDINATOR2_SOURCE_ROOT").map(PathBuf::from) {
+        return path.is_absolute().then_some(path);
+    }
+    let path = std::env::var_os("DEVCOORDINATOR2_INSTANCE_ENV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(INSTALLED_ENV_PATH));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(64 * 1024 + 1).read_to_string(&mut text).ok()?;
+    let path = PathBuf::from(parse_env(&text).remove("DEVCOORDINATOR2_SOURCE_ROOT")?);
+    path.is_absolute().then_some(path)
 }
 
 fn parse_env(text: &str) -> HashMap<String, String> {
