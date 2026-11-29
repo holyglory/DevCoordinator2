@@ -183,6 +183,18 @@ linked-checkout move whose submodule administration remains outside that move.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
 
+A new same-volume receipt can distinguish a path used only by a validated test
+declaration from the deployment declared in the same file. It still pins the
+complete configuration bytes, saved specification, required current and rollback
+generations, and the union of saved and declared Compose/environment inputs.
+Actual deployment and native runtime references remain protected. A running,
+unfinalized or leased test blocks preparation; a pending move fences new tests
+on its exact referring roots while unrelated application services keep running.
+The operator must retain the exact historical test locator with a compatible
+alias after committing the move, and verify the historical reader before
+retiring that locator. Unknown ownership, missing required inputs and copied
+transfers remain refused. Older receipts retain the whole-file reference rule.
+
 A physical same-filesystem rename can preserve stale Linux .NET diagnostic
 sockets and debugger FIFOs in the exact `.devcoordinator/test/current/scratch`
 directory. New version-6 receipts require a consistent terminal governed run,

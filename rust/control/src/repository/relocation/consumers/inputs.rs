@@ -13,7 +13,7 @@ pub(super) struct VerifiedInputs {
     pub unapplied_draft: bool,
 }
 
-fn locations(source: &Path, generations: &[(u32, PathBuf)]) -> Vec<PathBuf> {
+pub(super) fn locations(source: &Path, generations: &[(u32, PathBuf)]) -> Vec<PathBuf> {
     let mut roots = vec![source.to_path_buf()];
     roots.extend(generations.iter().map(|(_, path)| path.clone()));
     roots.sort();
@@ -21,7 +21,7 @@ fn locations(source: &Path, generations: &[(u32, PathBuf)]) -> Vec<PathBuf> {
     roots
 }
 
-fn files(specification: &serde_json::Value) -> Result<Vec<PathBuf>, DatabaseError> {
+pub(super) fn files(specification: &serde_json::Value) -> Result<Vec<PathBuf>, DatabaseError> {
     let mut files = vec![PathBuf::from(".devcoordinator.toml")];
     if let Some(components) = specification
         .get("components")
@@ -61,7 +61,15 @@ fn files(specification: &serde_json::Value) -> Result<Vec<PathBuf>, DatabaseErro
     Ok(files)
 }
 
-fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
+pub(super) fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
+    reference_bound(bytes, root, old, false)
+}
+
+pub(super) fn scoped_bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
+    reference_bound(bytes, root, old, true)
+}
+
+fn reference_bound(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> bool {
     let text = String::from_utf8_lossy(bytes);
     if text_bound(&text, old) {
         return true;
@@ -78,7 +86,13 @@ fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
                 '\'' | '"' | '[' | ']' | '{' | '}' | ',' | '=' | ':' | ';'
             )
     })
-    .filter(|token| token.starts_with("./") || token.starts_with("../") || token.starts_with('/'))
+    .filter(|token| {
+        !token.is_empty()
+            && (bare_relative
+                || token.starts_with("./")
+                || token.starts_with("../")
+                || token.starts_with('/'))
+    })
     .any(|token| {
         let candidate = root.join(token);
         let mut normalized = PathBuf::new();
@@ -92,6 +106,9 @@ fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
             }
         }
         path_bound(&normalized, old)
+            || (bare_relative
+                && crate::repository_config::canonicalize_allow_missing(&normalized)
+                    .map_or(true, |path| path.starts_with(old)))
     })
 }
 
@@ -199,6 +216,7 @@ pub(super) fn verify(
     relocated: Option<&Path>,
     allow_draft: bool,
     current: Option<u32>,
+    scoped_configuration: bool,
 ) -> Result<VerifiedInputs, DatabaseError> {
     if specification
         .get("name")
@@ -253,7 +271,28 @@ pub(super) fn verify(
             let bytes = read(&physical)?.ok_or_else(|| {
                 DatabaseError::Domain(blocked("retained deployment input is missing"))
             })?;
-            if bound(&bytes, &root, old) {
+            let application_bound = if scoped_configuration
+                && relative == Path::new(".devcoordinator.toml")
+                && scoped_bound(&bytes, &root, old)
+            {
+                let view = crate::repository_config::deployment_input_view(
+                    &relocated_path(&root, old, relocated),
+                    &bytes,
+                    name,
+                )
+                .map_err(|_| {
+                    DatabaseError::Domain(blocked(
+                        "retained deployment input ownership is unavailable",
+                    ))
+                })?;
+                super::scoped_inputs::application_bound(&view, &root, old)
+            } else if scoped_configuration {
+                scoped_bound(&bytes, &root, old)
+                    || scoped_bound(&bytes, logical.parent().unwrap(), old)
+            } else {
+                bound(&bytes, &root, old)
+            };
+            if application_bound {
                 return Err(blocked("deployment configuration or environment still refers to the old source path; rebind it before relocation").into());
             }
             let sha = Sha256::digest(&bytes)

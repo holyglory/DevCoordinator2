@@ -461,6 +461,13 @@ pub fn load_deployment_spec(
     name: &str,
 ) -> Result<DeploymentSpec, RepositoryConfigError> {
     let parsed = read_config(worktree_root)?;
+    deployment_from_parsed(&parsed, name)
+}
+
+fn deployment_from_parsed(
+    parsed: &ParsedConfig,
+    name: &str,
+) -> Result<DeploymentSpec, RepositoryConfigError> {
     let mut available = parsed
         .table
         .get("deployment")
@@ -539,7 +546,16 @@ fn read_config(worktree_root: &Path) -> Result<ParsedConfig, RepositoryConfigErr
             "{CONFIG_NAME} exceeds {MAX_CONFIG_BYTES} bytes"
         )));
     }
-    let text = std::str::from_utf8(&raw)
+    parse_config(root, &raw)
+}
+
+fn parse_config(root: PathBuf, raw: &[u8]) -> Result<ParsedConfig, RepositoryConfigError> {
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(RepositoryConfigError::new(
+            "configuration exceeds its byte bound",
+        ));
+    }
+    let text = std::str::from_utf8(raw)
         .map_err(|_| RepositoryConfigError::new("invalid TOML: input is not UTF-8"))?;
     let data: Value = toml::from_str(text)
         .map_err(|error| RepositoryConfigError::new(format!("invalid TOML: {error}")))?;
@@ -564,6 +580,12 @@ fn load_all_test_specs(
     worktree_root: &Path,
 ) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
     let parsed = read_config(worktree_root)?;
+    tests_from_parsed(&parsed)
+}
+
+fn tests_from_parsed(
+    parsed: &ParsedConfig,
+) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
     let tests = parsed
         .table
         .get("test")
@@ -612,6 +634,9 @@ fn load_all_test_specs(
     }
     Ok((default, named))
 }
+
+mod input_view;
+pub(crate) use input_view::{DeploymentInputView, deployment_input_view};
 
 fn validate_test(
     root: &Path,
@@ -1604,7 +1629,7 @@ fn resolve_inside(root: &Path, value: &str) -> Result<PathBuf, ()> {
     }
 }
 
-fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, ()> {
+pub(crate) fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, ()> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
     }
