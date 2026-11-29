@@ -90,7 +90,7 @@ fn normal(path: &Path, commit: &str, runner: &dyn CommandRunner) -> Result<Strin
     install::hash_file(path)
 }
 
-fn clone_source(
+pub(super) fn clone_source(
     source: &Path,
     destination: &Path,
     runner: &dyn CommandRunner,
@@ -240,6 +240,7 @@ fn layout(input: &GuardConfig, namespace: &str) -> HostCutoverConfig {
     let unit = |name: &str| format!("{namespace}-{name}");
     let runtime_unit = |name: &str| Path::new("/run/systemd/system").join(unit(name));
     HostCutoverConfig {
+        source_handoff: None,
         candidate_acceptance: root.join("unused-guard-only-inputs.json"),
         candidate_manifest: root.join("unused-candidate.json"),
         installed_manifest: root.join("unused-installed.json"),

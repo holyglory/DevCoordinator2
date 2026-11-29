@@ -375,6 +375,41 @@ enum JourneyDocsCommand {
 
 #[derive(Debug, Subcommand)]
 enum InstallCommand {
+    /// Review the current runtime against an independently rebuilt private release.
+    ActiveRuntimePlan {
+        #[arg(long)]
+        rebuilt_manifest: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+    },
+    /// Reconcile only the protected runtime manifest using the exact reviewed plan.
+    ActiveRuntimeApply {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        plan_digest: String,
+    },
+    /// Verify and report the single installed canonical source checkout.
+    Location {
+        #[arg(long, default_value = "/etc/devcoordinator2/install-manifest.json")]
+        installed_manifest: PathBuf,
+    },
+    /// Verify an existing pinned edge/Console source without changing it.
+    InspectSourceSnapshot {
+        #[arg(long)]
+        source_root: PathBuf,
+        #[arg(long)]
+        checkout: PathBuf,
+        #[arg(long)]
+        source_commit: String,
+    },
+    /// Review an exact canonical-source handoff without changing installation.
+    SourceHandoffPlan {
+        #[arg(long)]
+        candidate_manifest: PathBuf,
+        #[arg(long)]
+        source_handoff: PathBuf,
+    },
     /// Reconnect the edge to the exact installed daemon's verified source commit.
     RepairEdgeSource {
         #[arg(long, default_value = "/etc/devcoordinator2/install-manifest.json")]
@@ -425,6 +460,9 @@ enum InstallCommand {
     Build {
         #[arg(long, default_value = ".")]
         source_root: PathBuf,
+        /// Stable declared output root, outside source for a later source handoff.
+        #[arg(long)]
+        build_root: Option<PathBuf>,
         #[arg(
             long,
             default_value = "/etc/devcoordinator2/candidate-install-manifest.json"
@@ -446,6 +484,9 @@ enum InstallCommand {
         manifest: PathBuf,
     },
     Activate {
+        /// Root-owned exact canonical source relocation request for this cutover.
+        #[arg(long)]
+        source_handoff: Option<PathBuf>,
         #[arg(
             long,
             default_value = "/etc/devcoordinator2/candidate-install-manifest.json"
@@ -1217,12 +1258,9 @@ fn run_formal_ui(command: FormalUiCommand) -> ExitCode {
             Err(error) => formal_ui_error(&error),
         },
         FormalUiCommand::Verify { arguments } => {
-            let source_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map(std::path::Path::to_owned);
-            let Some(source_root) = source_root else {
-                return formal_ui_error("cannot resolve the canonical tooling source root");
+            let source_root = match devcoordinator2_tooling::install::tooling_source_root() {
+                Ok(root) => root,
+                Err(error) => return formal_ui_error(&error),
             };
             let verifier = source_root
                 .join("skills/formal-web-ui-verification/scripts/formal_web_ui_verify.mjs");
@@ -1398,28 +1436,31 @@ fn run_audit(command: AuditCommand) -> ExitCode {
 
 fn run_marker_free(command: MarkerFreeCommand) -> ExitCode {
     let result = match command {
-        MarkerFreeCommand::ValidateSuite { suite_root } => {
-            let root =
-                suite_root.unwrap_or_else(devcoordinator2_tooling::marker_free::default_root);
-            devcoordinator2_tooling::marker_free::validate_suite_result(&root)
-        }
+        MarkerFreeCommand::ValidateSuite { suite_root } => suite_root
+            .map(Ok)
+            .unwrap_or_else(devcoordinator2_tooling::marker_free::default_root)
+            .and_then(|root| devcoordinator2_tooling::marker_free::validate_suite_result(&root)),
         MarkerFreeCommand::ValidateResponse {
             suite_root,
             case_id,
             response,
-        } => {
-            let root =
-                suite_root.unwrap_or_else(devcoordinator2_tooling::marker_free::default_root);
-            devcoordinator2_tooling::marker_free::validate_one_response(&root, &case_id, &response)
-        }
+        } => suite_root
+            .map(Ok)
+            .unwrap_or_else(devcoordinator2_tooling::marker_free::default_root)
+            .and_then(|root| {
+                devcoordinator2_tooling::marker_free::validate_one_response(
+                    &root, &case_id, &response,
+                )
+            }),
         MarkerFreeCommand::Score {
             suite_root,
             responses,
-        } => {
-            let root =
-                suite_root.unwrap_or_else(devcoordinator2_tooling::marker_free::default_root);
-            devcoordinator2_tooling::marker_free::score_response_directory(&root, &responses)
-        }
+        } => suite_root
+            .map(Ok)
+            .unwrap_or_else(devcoordinator2_tooling::marker_free::default_root)
+            .and_then(|root| {
+                devcoordinator2_tooling::marker_free::score_response_directory(&root, &responses)
+            }),
     };
     match result {
         Ok(result) => {
@@ -2093,6 +2134,35 @@ fn audit_archive_stamp() -> Result<String, String> {
 fn run_install(command: InstallCommand) -> ExitCode {
     use devcoordinator2_tooling::install::{self, HostRunner};
     let result = match command {
+        InstallCommand::ActiveRuntimePlan {
+            rebuilt_manifest,
+            plan,
+        } => install::active_runtime::host_config(rebuilt_manifest)
+            .and_then(|config| install::active_runtime::plan(&config, &plan, &HostRunner)),
+        InstallCommand::ActiveRuntimeApply { plan, plan_digest } => {
+            install::active_runtime::apply(&plan, &plan_digest, &HostRunner)
+        }
+        InstallCommand::Location { installed_manifest } => {
+            install::installed_location(&installed_manifest, &HostRunner)
+        }
+        InstallCommand::InspectSourceSnapshot {
+            source_root,
+            checkout,
+            source_commit,
+        } => install::edge_source::inspect(&source_root, &checkout, &source_commit, &HostRunner)
+            .and_then(|receipt| {
+                serde_json::to_value(receipt)
+                    .map_err(|_| "cannot encode pinned source inspection".into())
+            }),
+        InstallCommand::SourceHandoffPlan {
+            candidate_manifest,
+            source_handoff,
+        } => devcoordinator2_tooling::cutover::source_handoff::plan(
+            &candidate_manifest,
+            &source_handoff,
+            &HostRunner,
+            0,
+        ),
         InstallCommand::TlsRenewalConfigure { lineage } => {
             devcoordinator2_tooling::edge_tls::configure(&lineage, SOURCE_COMMIT, &HostRunner)
                 .and_then(|receipt| {
@@ -2217,6 +2287,7 @@ fn run_install(command: InstallCommand) -> ExitCode {
         }
         InstallCommand::Build {
             source_root,
+            build_root,
             manifest: manifest_path,
         } => (|| {
             if rustix::process::geteuid().as_raw() != 0 {
@@ -2234,9 +2305,12 @@ fn run_install(command: InstallCommand) -> ExitCode {
                 std::process::id(),
                 time::OffsetDateTime::now_utc().unix_timestamp_nanos()
             );
-            let artifact_target = source_root
-                .join("target/coordinator-releases")
-                .join(artifact_id);
+            let artifact_base =
+                build_root.unwrap_or_else(|| source_root.join("target/coordinator-releases"));
+            if !artifact_base.is_absolute() {
+                return Err("installation build root must be absolute".into());
+            }
+            let artifact_target = artifact_base.join(artifact_id);
             let binaries = install::build_release_binaries_at(
                 &source_root,
                 &source_commit,
@@ -2265,6 +2339,7 @@ fn run_install(command: InstallCommand) -> ExitCode {
                 })
         }
         InstallCommand::Activate {
+            source_handoff,
             candidate_manifest,
             candidate_acceptance,
             transaction_dir,
@@ -2281,6 +2356,15 @@ fn run_install(command: InstallCommand) -> ExitCode {
                 return tooling_error("install activate must run as root", 2);
             }
             let config = devcoordinator2_tooling::cutover::HostCutoverConfig {
+                source_handoff: match source_handoff
+                    .map(|path| {
+                        devcoordinator2_tooling::cutover::source_handoff::read_request(&path, 0)
+                    })
+                    .transpose()
+                {
+                    Ok(request) => request,
+                    Err(error) => return tooling_error(&error, 2),
+                },
                 candidate_manifest,
                 candidate_acceptance,
                 transaction_dir: transaction_dir.unwrap_or_else(|| {
@@ -2397,6 +2481,14 @@ fn run_install(command: InstallCommand) -> ExitCode {
             }
             let config = devcoordinator2_tooling::cutover::RecoveryConfig {
                 transaction_dir: transaction_dir.unwrap_or_default(),
+                source_root: match install::read_and_verify_prior_manifest_owned(
+                    std::path::Path::new("/etc/devcoordinator2/install-manifest.json"),
+                    &HostRunner,
+                    0,
+                ) {
+                    Ok(manifest) => PathBuf::from(manifest.source_root),
+                    Err(error) => return tooling_error(&error, 2),
+                },
                 ..Default::default()
             };
             devcoordinator2_tooling::cutover::recover_host(&config, &HostRunner, (0, 0)).and_then(

@@ -148,6 +148,26 @@ pub(super) fn require_rebound(consumers: &[RelocationConsumer]) -> Result<(), Pr
     Ok(())
 }
 
+/// The first reversible Compose binding plan pins the original host payload
+/// inodes. A cross-device copy needs its own qualified rebinding contract.
+/// Unaffected v4 transfers and same-backing retargets do not enter this gate.
+pub(super) fn require_supported_copy(
+    copied: bool,
+    consumers: &[RelocationConsumer],
+) -> Result<(), ProtocolError> {
+    if copied
+        && consumers
+            .iter()
+            .flat_map(|consumer| &consumer.components)
+            .any(|component| component.kind == "compose")
+    {
+        return Err(blocked(
+            "cross-filesystem relocation with an affected Compose deployment requires a qualified copied-payload rebind; preserve the source and bindings",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn owned_compose(
     info: &Value,

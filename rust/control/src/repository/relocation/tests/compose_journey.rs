@@ -915,3 +915,158 @@ fn real_compose_rebind_refuses_external_bind_and_conflicting_native_owner() {
         drop(cleanup);
     }
 }
+
+fn declare_copy_destination(world: &World, destination: &Path) {
+    world.database.transaction(|connection|{connection.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('p-relocation','compose-copy-destination','source','Copy fixture',$1)",[destination.to_string_lossy().into_owned()])?;Ok(())}).unwrap();
+}
+
+#[test]
+#[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
+fn real_cross_device_affected_compose_refuses_before_plan_or_copy_custody() {
+    let world = World::new();
+    let (deployments, _adapter, cleanup, id) = setup(&world, true, None);
+    deployments
+        .apply(world.old.to_str(), Some("service"), None, &world.caller)
+        .unwrap();
+    deployments
+        .control("stop", None, None, Some(&id), None, &world.caller)
+        .unwrap();
+    let destination = tempfile::tempdir_in("/dev/shm").unwrap();
+    own(destination.path());
+    declare_copy_destination(&world, destination.path());
+    assert_ne!(
+        std::fs::metadata(&world.old).unwrap().dev(),
+        std::fs::metadata(destination.path()).unwrap().dev()
+    );
+    let names = |path: &Path| {
+        let mut names = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = names(world._temporary.path());
+    let original = one(&cleanup.projects[0]);
+    let mut request = world.request.clone();
+    request.new_path = destination
+        .path()
+        .join("refused-compose-copy")
+        .to_string_lossy()
+        .into_owned();
+    request.allow_stopped_compose_rebind = true;
+    let error = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap_err();
+    assert!(
+        error.message.contains("affected Compose"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        names(world._temporary.path()),
+        before,
+        "unsupported transfers create no source custody or evidence paths"
+    );
+    assert!(
+        names(destination.path()).is_empty(),
+        "the copy destination remains untouched"
+    );
+    assert_eq!(one(&cleanup.projects[0]), original);
+    assert_eq!(
+        std::fs::read_to_string(world.old.join("data/valuable")).unwrap(),
+        "bind-data"
+    );
+    assert_eq!(
+        world
+            .database
+            .read(|connection| connection
+                .query_row("SELECT count(*) FROM repository_relocations", [], |row| row
+                    .get::<_, u32>(0))
+                .map_err(DatabaseError::from))
+            .unwrap(),
+        0
+    );
+    drop(cleanup);
+}
+
+#[test]
+#[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
+fn real_cross_device_idle_sibling_copy_keeps_unrelated_compose_running() {
+    let world = World::new();
+    let source = world.old.with_file_name("idle-copy-source");
+    let linked = world.add_linked(&source);
+    let (deployments, _adapter, cleanup, id) = setup(&world, true, None);
+    deployments
+        .apply(world.old.to_str(), Some("service"), None, &world.caller)
+        .unwrap();
+    let native = one(&cleanup.projects[0]);
+    let destination = tempfile::tempdir_in("/dev/shm").unwrap();
+    own(destination.path());
+    declare_copy_destination(&world, destination.path());
+    let target = destination.path().join("copied-idle-sibling");
+    let mut request = world.request.clone();
+    request.worktree_id = linked.worktree_id.clone();
+    request.old_path = source.to_string_lossy().into_owned();
+    request.new_path = target.to_string_lossy().into_owned();
+    request.allow_stopped_compose_rebind = true;
+    let prepared = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    assert_eq!(prepared.method, "verified_copy");
+    assert!(prepared.pending_deployments.is_empty());
+    world
+        .registry
+        .ensure_deployment_execution_available(
+            &world.registered.repository_id,
+            &world.registered.worktree_id,
+            &id,
+        )
+        .expect("an unrelated actual Compose consumer remains admitted while the sibling copies");
+    assert!(
+        Command::new("/usr/bin/cp")
+            .args(["-a", "--"])
+            .arg(&source)
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(&target, &["worktree", "repair"]);
+    git(
+        &world.old,
+        &["worktree", "repair", target.to_str().unwrap()],
+    );
+    world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert!(!source.exists());
+    assert_eq!(
+        world.observe(&target).unwrap(),
+        (linked.repository_id, linked.worktree_id)
+    );
+    assert_eq!(one(&cleanup.projects[0]), native);
+    assert_eq!(
+        DockerCli::system()
+            .inspect(&native)
+            .unwrap()
+            .pointer("/State/Running")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    exec(
+        &native,
+        "test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data",
+    );
+    deployments
+        .control("stop", None, None, Some(&id), None, &world.caller)
+        .unwrap();
+    drop(cleanup);
+}

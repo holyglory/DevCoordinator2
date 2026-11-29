@@ -7,6 +7,12 @@ use std::sync::{Arc, Mutex};
 
 #[path = "host/startup_guard.rs"]
 mod guard_scenario;
+#[path = "host/source_handoff.rs"]
+mod source_handoff_scenario;
+
+pub(super) fn cleanup_source_handoff(root: &Path, report: &Path) -> Result<Value, String> {
+    source_handoff_scenario::cleanup_retained(root, report)
+}
 
 pub(super) fn hold_startup_guard(work_root: &Path, case: &str) -> Result<(), String> {
     guard_scenario::hold(work_root, case)
@@ -247,6 +253,47 @@ fn client_as(
 }
 
 impl Fixture {
+    fn layout(input: &Config, namespace: &str) -> HostCutoverConfig {
+        let root = &input.work_root;
+        let unit = |suffix: &str| format!("{namespace}-{suffix}");
+        let unit_path = |suffix: &str| Path::new("/run/systemd/system").join(unit(suffix));
+        HostCutoverConfig {
+            source_handoff: None,
+            candidate_acceptance: root.join("inputs.json"),
+            candidate_manifest: root.join("candidate.json"),
+            installed_manifest: root.join("etc/install-manifest.json"),
+            source_cache_dir: root.join("sources"),
+            tmpfiles_path: root.join("etc/tmpfiles.conf"),
+            transaction_dir: root.join("cutover/rollback"),
+            runtime_dir: root.join("run"),
+            socket_path: root.join("run/daemon.sock"),
+            database_path: root.join("state/authority.sqlite3"),
+            daemon_unit_path: unit_path("daemon.service"),
+            edge_unit_path: unit_path("edge.service"),
+            edge_env: root.join("etc/edge.env"),
+            tests_slice_unit_path: unit_path("tests.slice"),
+            cli_link: root.join("bin/devcoordinator2"),
+            tooling_link: root.join("bin/devcoordinator2-tooling"),
+            systemctl: "/usr/bin/systemctl".into(),
+            ss: "/usr/bin/ss".into(),
+            instance_env: root.join("etc/instance.env"),
+            daemon_unit: unit("daemon.service"),
+            edge_unit: unit("edge.service"),
+            edge_state_dir: root.join("edge-state"),
+            canary: true,
+            ephemeral_services: true,
+            postgres: install::postgres::PostgresSetup {
+                account: input.postgres_account.clone(),
+                database_name: "devcoordinator2_rehearsal".into(),
+                bin_dir: input.postgres_bin.clone(),
+                data_dir: root.join("postgres/data"),
+                socket_dir: root.join("run/postgres"),
+                config_path: root.join("etc/postgres.json"),
+                unit_path: unit_path("postgres.service"),
+                unit: unit("postgres.service"),
+            },
+        }
+    }
     pub fn prepare(
         input: &Config,
         candidate: &InstallManifest,
@@ -293,44 +340,7 @@ impl Fixture {
             &serde_json::to_vec(&marker).map_err(|_| "cannot retain fixture ownership")?,
             0o600,
         )?;
-        let root = &input.work_root;
-        let unit = |suffix: &str| format!("{namespace}-{suffix}");
-        let unit_path = |suffix: &str| Path::new("/run/systemd/system").join(unit(suffix));
-        let layout = HostCutoverConfig {
-            candidate_acceptance: root.join("inputs.json"),
-            candidate_manifest: root.join("candidate.json"),
-            installed_manifest: root.join("etc/install-manifest.json"),
-            source_cache_dir: root.join("sources"),
-            tmpfiles_path: root.join("etc/tmpfiles.conf"),
-            transaction_dir: root.join("cutover/rollback"),
-            runtime_dir: root.join("run"),
-            socket_path: root.join("run/daemon.sock"),
-            database_path: root.join("state/authority.sqlite3"),
-            daemon_unit_path: unit_path("daemon.service"),
-            edge_unit_path: unit_path("edge.service"),
-            edge_env: root.join("etc/edge.env"),
-            tests_slice_unit_path: unit_path("tests.slice"),
-            cli_link: root.join("bin/devcoordinator2"),
-            tooling_link: root.join("bin/devcoordinator2-tooling"),
-            systemctl: "/usr/bin/systemctl".into(),
-            ss: "/usr/bin/ss".into(),
-            instance_env: root.join("etc/instance.env"),
-            daemon_unit: unit("daemon.service"),
-            edge_unit: unit("edge.service"),
-            edge_state_dir: root.join("edge-state"),
-            canary: true,
-            ephemeral_services: true,
-            postgres: install::postgres::PostgresSetup {
-                account: input.postgres_account.clone(),
-                database_name: "devcoordinator2_rehearsal".into(),
-                bin_dir: input.postgres_bin.clone(),
-                data_dir: root.join("postgres/data"),
-                socket_dir: root.join("run/postgres"),
-                config_path: root.join("etc/postgres.json"),
-                unit_path: unit_path("postgres.service"),
-                unit: unit("postgres.service"),
-            },
-        };
+        let layout = Self::layout(input, &namespace);
         let mut fixture = Self {
             marker,
             input: input.clone(),
@@ -350,6 +360,8 @@ impl Fixture {
         let initialized = (|| {
             if let Some(native) = native_prior {
                 fixture.prepare_native_source(native)?;
+            } else if input.canonical_source_handoff {
+                fixture.prepare_current_source()?;
             }
             fixture.initialize(&edge)
         })();
@@ -800,6 +812,41 @@ impl Fixture {
             0o644,
         )?;
         self.systemctl(&["daemon-reload"])?;
+        if self.input.canonical_source_handoff && self.final_candidate.is_none() {
+            config.postgres.prepare(
+                Path::new(&self.candidate.source_root),
+                self.runner.as_ref(),
+                (0, 0),
+            )?;
+            self.systemctl(&["daemon-reload"])?;
+            self.systemctl(&["start", &config.postgres.unit])?;
+            config.postgres.bootstrap(self.runner.as_ref())?;
+            self.systemctl(&["start", &config.daemon_unit])?;
+            self.systemctl(&["start", &config.edge_unit])?;
+            self.wait_ping(3, &self.prior.source_commit)?;
+            self.edge_ping(3, &self.prior.source_commit)?;
+            let initial = self.input.work_root.join("cutover/current-bootstrap");
+            directory(&initial, 0o700, (0, 0))?;
+            write(&initial.join("retirement-pending.json"),&serde_json::to_vec(&serde_json::json!({"schema":1,"source_commit":self.prior.source_commit,"retirement_targets":[]})).map_err(|_|"cannot bind native fixture retirement")?,0o600)?;
+            // This newly created native fixture has no retired source data.
+            // It carries an empty pending baseline, never a release receipt.
+            let marker = config
+                .postgres
+                .data_dir
+                .parent()
+                .ok_or("fixture authority has no parent")?
+                .join("authority-current.json");
+            write(&marker,&serde_json::to_vec(&serde_json::json!({"schema":1,"source_commit":self.prior.source_commit,"transaction_dir":initial,"database_name":config.postgres.database_name,"activated_at_ms":0})).map_err(|_|"cannot bind current fixture authority")?,0o600)?;
+            data(request(
+                &config.socket_path,
+                &envelope(
+                    3,
+                    OperationId::DecisionRecord,
+                    serde_json::json!({"path":repository,"aspect":"testing","title":"Before current native fixture","body":"Synthetic authority history must survive canonical source handoff.","ref":"INSTALLER-REHEARSAL-BEFORE"}),
+                ),
+            )?)?;
+            return Ok(());
+        }
         self.systemctl(&["start", &config.daemon_unit])?;
         self.systemctl(&["start", &config.edge_unit])?;
         self.wait_ping(2, &self.prior.source_commit)?;
@@ -1812,7 +1859,8 @@ fn copy_cold(source: &Path, destination: &Path) -> Result<(), String> {
         .symlink_metadata()
         .map_err(|_| "fixture cold evidence is unavailable")?;
     if metadata.file_type().is_symlink() {
-        return Err("fixture cold evidence traverses an alias".into());
+        let entry = capture_entry(source)?;
+        return write(destination,&serde_json::to_vec(&serde_json::json!({"schema":1,"evidence_kind":"symlink_metadata_only","entry":entry})).map_err(|_|"cannot retain fixture link metadata")?,0o600);
     }
     if metadata.is_dir() {
         directory(destination, 0o700, (0, 0))?;
@@ -1833,6 +1881,39 @@ fn copy_cold(source: &Path, destination: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the root-owned installer fixture driver"]
+    fn cold_link_evidence_retains_metadata_without_following_the_referent() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("retained");
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(&outside, b"must not copy referent bytes").unwrap();
+        std::os::unix::fs::symlink(&outside, source.join("backup")).unwrap();
+        copy_cold(&source, &destination).unwrap();
+        assert!(
+            destination
+                .join("backup")
+                .symlink_metadata()
+                .unwrap()
+                .is_file()
+        );
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(destination.join("backup")).unwrap()).unwrap();
+        assert_eq!(value["evidence_kind"], "symlink_metadata_only");
+        assert_eq!(
+            value["entry"]["link_target"],
+            outside.to_string_lossy().as_ref()
+        );
+        assert!(
+            !std::fs::read_to_string(destination.join("backup"))
+                .unwrap()
+                .contains("must not copy referent bytes")
+        );
+    }
 
     #[test]
     fn fixture_unit_preflight_accepts_only_unbacked_inactive_slices() {

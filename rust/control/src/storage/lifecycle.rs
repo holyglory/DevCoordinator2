@@ -139,6 +139,80 @@ pub(crate) fn relocate_source_paths(
     relocation_id: &str,
     now_ms: u64,
 ) -> Result<(), DatabaseError> {
+    relocate_source_paths_with(connection, old, new, relocation_id, now_ms, None)
+}
+
+pub(crate) type DirectoryIdentities = BTreeMap<std::path::PathBuf, (u64, u64)>;
+
+pub(crate) fn validate_copied_source_artifacts(
+    connection: &crate::database::Connection,
+    old: &std::path::Path,
+    source: &DirectoryIdentities,
+) -> Result<(), DatabaseError> {
+    let mut query=connection.prepare("SELECT a.record_json,p.bound_device,p.bound_inode FROM storage_artifacts a JOIN project_checkout_artifacts p USING(artifact_id) WHERE a.removed_at_ms IS NULL AND p.active AND a.record_json#>>'{locator,type}'='directory' AND (a.record_json#>>'{locator,path}'=$1 OR strpos(a.record_json#>>'{locator,path}',$1||'/')=1) ORDER BY a.artifact_id,p.association_id")?;
+    let rows = query
+        .query_map([old.to_string_lossy().into_owned()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (value, bound_device, bound_inode) in rows {
+        let record: Record = parse(&value).map_err(DatabaseError::Domain)?;
+        let Locator::Directory {
+            path,
+            device,
+            inode,
+            ..
+        } = record.locator
+        else {
+            return Err(DatabaseError::Domain(blocked(
+                "copied_artifact_locator_unverified",
+            )));
+        };
+        if source.get(&path) != Some(&(device, inode))
+            || bound_device != device.to_string()
+            || bound_inode != inode.to_string()
+        {
+            return Err(DatabaseError::Domain(blocked(
+                "associated_artifact_identity_changed_before_copy",
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn relocate_copied_source_paths(
+    connection: &crate::database::Connection,
+    old: &std::path::Path,
+    new: &std::path::Path,
+    relocation_id: &str,
+    now_ms: u64,
+    source: &DirectoryIdentities,
+    target: &DirectoryIdentities,
+) -> Result<(), DatabaseError> {
+    validate_copied_source_artifacts(connection, old, source)?;
+    relocate_source_paths_with(
+        connection,
+        old,
+        new,
+        relocation_id,
+        now_ms,
+        Some((source, target)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relocate_source_paths_with(
+    connection: &crate::database::Connection,
+    old: &std::path::Path,
+    new: &std::path::Path,
+    relocation_id: &str,
+    now_ms: u64,
+    copied: Option<(&DirectoryIdentities, &DirectoryIdentities)>,
+) -> Result<(), DatabaseError> {
     let old_text = old
         .to_str()
         .ok_or_else(|| DatabaseError::Domain(invalid("non_utf8_relocation_path")))?;
@@ -183,12 +257,47 @@ pub(crate) fn relocate_source_paths(
         match &mut record.locator {
             Locator::Directory {
                 path,
+                device,
+                inode,
                 root,
                 git_root,
-                ..
             } => {
+                let old_path = path.clone();
+                let old_pair = (*device, *inode);
+                if let Some((source, target)) = copied
+                    && old_path.starts_with(old)
+                {
+                    if source.get(&old_path) == Some(&old_pair)
+                        && let Some(pair) = target.get(&old_path)
+                    {
+                        *device = pair.0;
+                        *inode = pair.1;
+                        record.resource_key = format!("fs:{}:{}", pair.0, pair.1);
+                        record.artifact.filesystem_id = Some(format!("fs-{}", pair.0));
+                        record.artifact.allocated_bytes = None;
+                        let updated_at = time::OffsetDateTime::from_unix_timestamp_nanos(
+                            i128::from(now_ms) * 1_000_000,
+                        )
+                        .map_err(|_| DatabaseError::Domain(blocked("relocation_time_invalid")))?
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(|_| DatabaseError::Domain(blocked("relocation_time_invalid")))?;
+                        connection.execute("UPDATE project_checkout_artifacts SET bound_device=$1,bound_inode=$2,revision=revision+1,updated_at=$3,updated_by=$4 WHERE artifact_id=$5 AND active AND bound_device=$6 AND bound_inode=$7",crate::database::params![pair.0.to_string(),pair.1.to_string(),updated_at,format!("relocation:{relocation_id}"),record.artifact.artifact_id,old_pair.0.to_string(),old_pair.1.to_string()])?;
+                    } else {
+                        record
+                            .blockers
+                            .push("source_relocated_identity_unverified".into());
+                    }
+                }
                 changed |= remap(path);
                 changed |= remap(root);
+                if copied.is_some() && !path.starts_with(&*root) {
+                    let declared:Option<String>=connection.query_row("SELECT r.absolute_path FROM project_roots r JOIN repository_relocations m USING(project_id) WHERE m.relocation_id=$1 AND ($2=r.absolute_path OR strpos($2,r.absolute_path||'/')=1) ORDER BY length(r.absolute_path) DESC LIMIT 1",(relocation_id,path.to_string_lossy().into_owned()),|row| row.get(0)).optional()?;
+                    *root = declared.map(std::path::PathBuf::from).ok_or_else(|| {
+                        DatabaseError::Domain(blocked(
+                            "copied_artifact_destination_root_unverified",
+                        ))
+                    })?;
+                }
                 if let Some(git) = git_root {
                     changed |= remap(git);
                 }
@@ -214,7 +323,11 @@ pub(crate) fn relocate_source_paths(
             .filter(|key| !key.starts_with("fs:"))
             .cloned()
             .collect::<BTreeSet<_>>();
-        for path in &record.private_aliases {
+        let mut ancestry_paths = record.private_aliases.clone();
+        if let Locator::Directory { path, .. } = &record.locator {
+            ancestry_paths.push(path.clone());
+        }
+        for path in &ancestry_paths {
             for ancestor in path.ancestors() {
                 if let Ok((device, inode)) = fs::identity(ancestor) {
                     let key = format!("fs:{device}:{inode}");

@@ -42,17 +42,34 @@ pub(super) fn finish_activation(
         return Err("committed activation manifest is outside its captured installation".into());
     }
     let manifest = read_and_verify_manifest_owned(&manifest_path, runner, owner.0)?;
-    if manifest.source_commit != snapshot.candidate_commit
-        || Path::new(&manifest.source_root) != config.source_root
-        || install::validate_live_checkout(&config.source_root, false, runner)?
-            != manifest.source_commit
-    {
+    let adopted = manifest.source_commit != snapshot.candidate_commit;
+    let authority_manifest = if adopted {
+        install::active_runtime::verify_adoption(
+            &manifest_path,
+            &bound_path("authority_marker")?,
+            &bound_path("postgres_config")?,
+            &snapshot.candidate_commit,
+            runner,
+        )?
+    } else {
+        manifest.clone()
+    };
+    if Path::new(&manifest.source_root) != config.source_root {
+        return Err("committed activation source no longer matches the exact candidate".into());
+    }
+    let current = install::validate_live_checkout(&config.source_root, false, runner)?;
+    if adopted {
+        install::validate_source_commit(&config.source_root, &manifest.source_commit, runner)?;
+    } else if current != manifest.source_commit {
         return Err("committed activation source no longer matches the exact candidate".into());
     }
     let accepted = bound_path("candidate_acceptance")?;
     if accepted != config.transaction_dir.join("candidate-acceptance.json")
         || pending["candidate_acceptance_sha256"].as_str()
-            != Some(install::postgres::verify_acceptance(&accepted, &manifest, owner.0)?.as_str())
+            != Some(
+                install::postgres::verify_acceptance(&accepted, &authority_manifest, owner.0)?
+                    .as_str(),
+            )
     {
         return Err("committed activation acceptance is unverified".into());
     }
@@ -355,9 +372,14 @@ pub(super) fn recover(
         .as_str()
         .filter(|name| name.ends_with(".service") && !name.is_empty() && !name.starts_with('-'))
         .ok_or("native recovery has no exact PostgreSQL service")?;
-    install::validate_live_checkout(&config.source_root, false, runner).map_err(|error| {
-        format!("Console source binding is unverified; native authority was preserved: {error}")
-    })?;
+    let source_handoff =
+        super::source_handoff::recovery_source(&config.transaction_dir, snapshot, owner.0)?
+            .is_some();
+    if !source_handoff {
+        install::validate_live_checkout(&config.source_root, false, runner).map_err(|error| {
+            format!("Console source binding is unverified; native authority was preserved: {error}")
+        })?;
+    }
     let drain = begin_drain(&config.runtime_dir, owner)?;
     startup_guard::apply_recovery(config, snapshot, runner, owner)?;
     run_systemctl_all(
@@ -367,6 +389,8 @@ pub(super) fn recover(
     )?;
     startup_guard::require_stopped(&config.systemctl, runner, &config.daemon_unit)?;
     startup_guard::require_stopped(&config.systemctl, runner, &config.edge_unit)?;
+    super::source_handoff::rollback(&config.transaction_dir, runner, owner)?;
+    install::validate_live_checkout(&config.source_root, false, runner)?;
     for entry in snapshot.entries.iter().rev() {
         restore_entry(entry)?;
     }

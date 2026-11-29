@@ -80,12 +80,8 @@ pub struct Response {
     pub precision_controls: Vec<PrecisionControl>,
 }
 
-pub fn default_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("tooling package is nested under the repository root")
-        .join("skills/full-repo-audit/evals/marker-free")
+pub fn default_root() -> Result<PathBuf, String> {
+    Ok(crate::install::tooling_source_root()?.join("skills/full-repo-audit/evals/marker-free"))
 }
 
 fn strict_object(path: &Path, anchor: &Path, label: &str) -> Result<Map<String, Value>, String> {
@@ -680,7 +676,7 @@ mod tests {
 
     #[test]
     fn canonical_suite_and_perfect_six_case_response_set_score_one_hundred() {
-        let root = default_root();
+        let root = default_root().unwrap();
         let (suite, oracles) = load_and_validate_suite(&root).unwrap();
         assert_eq!(suite.cases.len(), 6);
         let directory = tempfile::tempdir().unwrap();
@@ -710,7 +706,7 @@ mod tests {
 
     #[test]
     fn scoring_preserves_recall_control_and_false_positive_weights() {
-        let root = default_root();
+        let root = default_root().unwrap();
         let (suite, oracles) = load_and_validate_suite(&root).unwrap();
         let case = &suite.cases[0];
         let oracle = &oracles[&case.id];
@@ -747,7 +743,7 @@ mod tests {
 
     #[test]
     fn response_validation_rejects_extra_fields_traversal_and_duplicates() {
-        let root = default_root();
+        let root = default_root().unwrap();
         let (suite, oracles) = load_and_validate_suite(&root).unwrap();
         let case = &suite.cases[0];
         let repo = root.join(&case.repo);

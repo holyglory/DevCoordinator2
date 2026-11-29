@@ -661,7 +661,24 @@ impl Deployments {
             }
             return Ok(status);
         }
-        let resolved = self.resolve(path, name, deployment_id, caller)?;
+        // An exact ID still identifies its applied runtime when the original
+        // checkout or declaration has disappeared. Keep its readiness unknown.
+        let resolved = match self.resolve(path, name, deployment_id, caller) {
+            Ok(resolved) => resolved,
+            Err(error) if error.code == ErrorCode::RepositoryConfigInvalid => {
+                let Some(id) = deployment_id else {
+                    return Err(error);
+                };
+                let Some(row) = self.store.get(id)? else {
+                    return Err(error);
+                };
+                let specification = stored_deployment_specification(&row)?;
+                let mut status = self.managed_status(&ResolvedDeployment { row, specification })?;
+                Self::mark_source_unavailable(&mut status, error);
+                return Ok(status);
+            }
+            Err(error) => return Err(error),
+        };
         if deployment_id.is_none()
             && let Some(number) = resolved.row.current_generation
             && self
@@ -674,22 +691,27 @@ impl Deployments {
         let mut status = self.managed_status(&resolved)?;
         match self.resolve_target_readonly(path, name, deployment_id, caller) {
             Ok(target) => self.refresh_readiness(&target, &mut status)?,
-            Err(error) => {
-                if let Some(readiness) = &mut status.readiness {
-                    readiness
-                        .blockers
-                        .push(devcoordinator2_api::results::DeploymentBlocker {
-                        component: String::new(),
-                        code: error.code,
-                        file: None,
-                        message:
-                            "current deployment source is unavailable; readiness cannot be verified"
-                                .into(),
-                    });
-                }
-            }
+            Err(error) => Self::mark_source_unavailable(&mut status, error),
         }
         Ok(status)
+    }
+
+    fn mark_source_unavailable(status: &mut DeploymentStatus, error: ProtocolError) {
+        if let Some(readiness) = &mut status.readiness {
+            readiness.ready = false;
+            readiness.pending_apply = None;
+            readiness.source_state = "unknown".into();
+            readiness
+                .blockers
+                .push(devcoordinator2_api::results::DeploymentBlocker {
+                    component: String::new(),
+                    code: error.code,
+                    file: None,
+                    message:
+                        "Current deployment source is unavailable. Readiness cannot be verified."
+                            .into(),
+                });
+        }
     }
 
     fn refresh_readiness(
@@ -847,8 +869,11 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, deployment_id, caller)?
         };
-        self.registry
-            .ensure_checkout_execution_available(&target.repository_id, &target.worktree_id)?;
+        self.registry.ensure_deployment_execution_available(
+            &target.repository_id,
+            &target.worktree_id,
+            &target.deployment_id,
+        )?;
         let mut source_origin = None;
         if let Some(candidate) = candidate {
             if caller.identity.is_some() || caller.via_edge {
@@ -1166,8 +1191,11 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, None, caller)?
         };
-        self.registry
-            .ensure_checkout_execution_available(&target.repository_id, &target.worktree_id)?;
+        self.registry.ensure_deployment_execution_available(
+            &target.repository_id,
+            &target.worktree_id,
+            &target.deployment_id,
+        )?;
         let row = target
             .row
             .as_ref()
@@ -1302,8 +1330,11 @@ impl Deployments {
             self.resolve_target(path, name, None, caller)?
         };
         if action != "stop" {
-            self.registry
-                .ensure_checkout_execution_available(&target.repository_id, &target.worktree_id)?;
+            self.registry.ensure_deployment_execution_available(
+                &target.repository_id,
+                &target.worktree_id,
+                &target.deployment_id,
+            )?;
         }
         let row = target
             .row
@@ -1648,6 +1679,11 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, None, caller)?
         };
+        self.registry.ensure_deployment_execution_available(
+            &target.repository_id,
+            &target.worktree_id,
+            &target.deployment_id,
+        )?;
         if delete_data
             && self
                 .database
@@ -6991,6 +7027,26 @@ tcp="127.0.0.1:25"
         assert_eq!(status.domain.as_deref(), Some("app"));
         assert_eq!(status.route_port, Some(20001));
         assert!(status.log_dir.is_none());
+        let original = world.worktree.with_file_name("source-during-move");
+        std::fs::rename(&world.worktree, &original).unwrap();
+        let preserved = world
+            .deployments
+            .status(None, None, Some(&deployment_id), &World::caller())
+            .unwrap();
+        assert_eq!(preserved.state, status.state);
+        assert_eq!(preserved.current_generation, status.current_generation);
+        assert_eq!(preserved.components.len(), status.components.len());
+        let readiness = preserved.readiness.unwrap();
+        assert!(!readiness.ready);
+        assert_eq!(readiness.source_state, "unknown");
+        assert!(readiness.pending_apply.is_none());
+        assert!(
+            readiness
+                .blockers
+                .iter()
+                .any(|b| b.code == ErrorCode::RepositoryConfigInvalid)
+        );
+        std::fs::rename(&original, &world.worktree).unwrap();
         let api = status
             .components
             .iter()

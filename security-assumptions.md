@@ -1,6 +1,7 @@
 # Security Assumptions
 
-Last reviewed: 2026-11-05 (owner-approved PostgreSQL authority migration)
+Last reviewed: 2026-11-28 (owner-authorized canonical-source handoff; PostgreSQL
+authority migration reviewed 2026-11-05)
 
 Installation-specific values (the concrete accounts, groups, domain, and
 owner identity) are deliberately not in this file. They live in the
@@ -24,9 +25,12 @@ untracked `instance/` directory and in the installed instance configuration
   on the checkout root and inherited read/traverse only on `edge/` and
   `console/`, never write access or Git metadata access
   (DC2-2026-09-01-EDGE-LIVE-SOURCE-READ).
-- `/home/DevCoordinator2` is the one live source checkout. It stays on a clean
+- The active verified installer manifest identifies the one live source
+  checkout. It is `/home/DevCoordinator2` before the approved project handoff
+  and follows the declared project layout afterward. It stays on a clean
   `main` exactly fast-forwarded to `origin/main`; development mutations occur
-  only in linked worktrees.
+  only in linked worktrees. Resolve the current location with the reviewed
+  `install location` verifier, not a cached path or historical receipt.
 
 ## Runtime trust boundary
 
@@ -345,7 +349,8 @@ untracked `instance/` directory and in the installed instance configuration
 - `devcoordinatord` (the DevCoordinator2 daemon) runs as root in a hardened
   systemd unit. It is the only component that changes system state.
 - By explicit owner decision, the daemon, edge, and command-line source are
-  loaded directly from the shared `/home/DevCoordinator2` checkout
+  loaded directly from the single shared canonical checkout (originally
+  `/home/DevCoordinator2`)
   (DC2-2026-09-01-TRUSTED-LIVE-CHECKOUT). Every account allowed to write that
   checkout is controlled by the same owner and is trusted to affect code that
   executes as root on daemon restart. A dirty, stale, or non-`main` canonical
@@ -507,7 +512,7 @@ changing the local-agent marker or accepting it from a non-loopback or
 forwarded request;
 re-granting any account direct Docker access (reversing the authoritative
 cutover); or exposing the repository through any network service.
-Also review it before allowing another writer to `/home/DevCoordinator2`,
+Also review it before allowing another writer to the current canonical checkout,
 running the root daemon from a different checkout, or weakening the clean-main
 fast-forward operating rule. Review it before broadening the edge ACL beyond
 the two source trees or granting that service write access.

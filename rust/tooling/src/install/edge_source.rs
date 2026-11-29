@@ -46,6 +46,26 @@ pub struct RepairReceipt {
     pub restarted_unit: String,
 }
 
+/// Inspect an existing pinned source without creating a worktree, changing an
+/// environment, granting access or restarting the edge.
+pub fn inspect<R: CommandRunner + ?Sized>(
+    repository: &Path,
+    checkout: &Path,
+    commit: &str,
+    runner: &R,
+) -> Result<PinnedSource, String> {
+    validate_commit(commit)?;
+    let source = PinnedSource {
+        schema: 1,
+        repository: physical(repository)?,
+        checkout: physical(checkout)?,
+        source_commit: commit.to_owned(),
+        source_sha256: source_hash(checkout, commit, runner)?,
+    };
+    verify(&source, runner)?;
+    Ok(source)
+}
+
 fn physical(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute()
         || path
