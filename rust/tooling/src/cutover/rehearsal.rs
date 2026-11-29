@@ -13,6 +13,7 @@ const PREFIX: &str = "devcoordinator2-rustint-installer-";
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub canonical_source_handoff: bool,
     pub candidate_manifest: PathBuf,
     pub prior_manifest: PathBuf,
     pub native_prior_manifest: Option<PathBuf>,
@@ -41,6 +42,9 @@ pub struct GuardConfig {
 
 pub fn run_startup_guard(config: GuardConfig) -> Result<Value, String> {
     host::run_startup_guard(config)
+}
+pub fn cleanup_source_handoff(root: &Path, report: &Path) -> Result<Value, String> {
+    host::cleanup_source_handoff(root, report)
 }
 pub fn hold_startup_guard(work_root: &Path, case: &str) -> Result<(), String> {
     host::hold_startup_guard(work_root, case)
@@ -464,7 +468,7 @@ pub fn run(config: Config) -> Result<Report, String> {
         &install::HostRunner,
         0,
     )?;
-    if prior.binaries.len() != 3 {
+    if prior.binaries.len() != 3 && !config.canonical_source_handoff {
         return Err("the one-time SQLite rehearsal requires the explicit prior schema-34/v2 three-binary bundle".into());
     }
     if candidate.source_root != prior.source_root {
@@ -499,10 +503,22 @@ pub fn run(config: Config) -> Result<Report, String> {
         error: None,
         report_path: config.report.clone(),
     };
-    let result = if native_prior.is_some() {
-        fixture.exercise_native(&mut report)
+    let result = if config.canonical_source_handoff && native_prior.is_none() {
+        fixture.exercise_source_handoff(&mut report)
+    } else if native_prior.is_some() {
+        fixture.exercise_native(&mut report).and_then(|()| {
+            if config.canonical_source_handoff {
+                fixture.exercise_source_handoff(&mut report)
+            } else {
+                Ok(())
+            }
+        })
     } else {
-        fixture.exercise(&mut report)
+        if config.canonical_source_handoff {
+            Err("canonical source handoff rehearsal requires the explicit normal native prior bundle".into())
+        } else {
+            fixture.exercise(&mut report)
+        }
     };
     let cleanup = fixture.cleanup();
     report.cleanup_complete = cleanup.is_ok();

@@ -38,6 +38,7 @@ mod native_recovery;
 #[cfg(feature = "selftest-fixtures")]
 #[path = "cutover/rehearsal.rs"]
 pub mod rehearsal;
+pub mod source_handoff;
 mod startup_guard;
 pub use finalize::{FinalizationConfig, FinalizationReceipt, LiveAcceptance, finalize_host};
 
@@ -274,6 +275,7 @@ fn combine(primary: String, operation: &str, secondary: Result<(), String>) -> S
 
 #[derive(Clone, Debug)]
 pub struct HostCutoverConfig {
+    pub source_handoff: Option<source_handoff::Request>,
     pub candidate_acceptance: PathBuf,
     pub postgres: install::postgres::PostgresSetup,
     pub candidate_manifest: PathBuf,
@@ -326,7 +328,8 @@ impl Default for RecoveryConfig {
             daemon_unit: "devcoordinator2.service".to_owned(),
             edge_unit: "devcoordinator2-edge.service".to_owned(),
             edge_state_dir: "/var/lib/devcoordinator2-edge".into(),
-            source_root: "/home/DevCoordinator2".into(),
+            source_root: devcoordinator2_control::config::installed_source_root()
+                .unwrap_or_else(|| "/home/DevCoordinator2".into()),
             edge_env: "/etc/devcoordinator2/edge.env".into(),
         }
     }
@@ -343,6 +346,7 @@ pub struct RecoveryReceipt {
 impl Default for HostCutoverConfig {
     fn default() -> Self {
         Self {
+            source_handoff: None,
             candidate_acceptance: "/etc/devcoordinator2/candidate-acceptance.json".into(),
             postgres: install::postgres::PostgresSetup::default(),
             candidate_manifest: "/etc/devcoordinator2/candidate-install-manifest.json".into(),
@@ -382,7 +386,7 @@ pub struct InstallationSnapshot {
     pub candidate_commit: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotEntry {
     pub path: String,
@@ -394,7 +398,7 @@ pub struct SnapshotEntry {
     pub gid: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotKind {
     Missing,
@@ -479,6 +483,15 @@ impl HostCutover {
             runner.as_ref(),
             expected_owner.0,
         )?;
+        if let Some(request) = &config.source_handoff {
+            source_handoff::validate(
+                &config,
+                &manifest,
+                request,
+                runner.as_ref(),
+                expected_owner.0,
+            )?;
+        }
         let acceptance_sha256 = if fixture_only {
             #[cfg(feature = "selftest-fixtures")]
             {
@@ -1330,6 +1343,11 @@ impl CutoverAdapter for HostCutover {
             "DEVCOORDINATOR2_DATABASE_CONFIG",
             &path_text(&self.config.postgres.config_path)?,
         )?;
+        install::set_env_value(
+            &self.config.instance_env,
+            "DEVCOORDINATOR2_SOURCE_ROOT",
+            &self.manifest.source_root,
+        )?;
         self.config.postgres.prepare(
             Path::new(&self.manifest.source_root),
             self.runner.as_ref(),
@@ -1351,6 +1369,53 @@ impl CutoverAdapter for HostCutover {
             self.migrate_authority("restore-candidate", "native-candidate-restored.json")?;
             self.migrate_authority("verify-backup", "native-candidate-copy-verified.json")?;
             self.migrate_authority("migrate", "native-candidate-migrated.json")?;
+            source_handoff::apply(
+                &self.config,
+                &self.manifest,
+                self.runner.as_ref(),
+                self.expected_owner,
+                self.prior_edge_source.as_ref(),
+            )?;
+            if let Some(destination) =
+                source_handoff::destination(&self.config).map(Path::to_path_buf)
+            {
+                self.manifest.source_root = path_text(&destination)?;
+                let (daemon, edge) = render_host_units(
+                    &self.config,
+                    &destination,
+                    &self.installed_binary("devcoordinator2")?,
+                )?;
+                self.daemon_unit_text = daemon;
+                self.edge_unit_text = edge;
+                install::atomic_file(
+                    &self.config.daemon_unit_path,
+                    self.daemon_unit_text.as_bytes(),
+                    0o644,
+                    Some(self.expected_owner),
+                )?;
+                install::atomic_file(
+                    &self.config.edge_unit_path,
+                    self.edge_unit_text.as_bytes(),
+                    0o644,
+                    Some(self.expected_owner),
+                )?;
+                install::write_manifest(
+                    &self.config.installed_manifest,
+                    &self.manifest,
+                    self.expected_owner,
+                )?;
+                install::configure_edge_console_source(
+                    &self.config.edge_env,
+                    &destination,
+                    self.expected_owner.0,
+                )?;
+                install::set_env_value(
+                    &self.config.instance_env,
+                    "DEVCOORDINATOR2_SOURCE_ROOT",
+                    &path_text(&destination)?,
+                )?;
+                self.systemctl(&["daemon-reload"])?;
+            }
             self.systemctl(&["restart", &self.config.postgres.unit])?;
             self.config.postgres.wait_ready(self.runner.as_ref())?;
             let archive = self
@@ -1488,6 +1553,14 @@ impl CutoverAdapter for HostCutover {
         &mut self,
         snapshot: &Self::InstallationSnapshot,
     ) -> Result<(), String> {
+        source_handoff::rollback(
+            &self.config.transaction_dir,
+            self.runner.as_ref(),
+            self.expected_owner,
+        )?;
+        if let Some(request) = &self.config.source_handoff {
+            self.manifest.source_root = request.relocation.old_path.clone();
+        }
         for entry in snapshot.entries.iter().rev() {
             restore_entry(entry)?;
         }
@@ -1840,6 +1913,13 @@ pub fn recover_host(
     let invalid_target = |error| format!("recovery target invalid: {error}");
     let snapshot =
         read_snapshot(&config.transaction_dir, expected_owner.0).map_err(invalid_target)?;
+    let mut bound_config = config.clone();
+    if let Some(source) =
+        source_handoff::recovery_source(&config.transaction_dir, &snapshot, expected_owner.0)?
+    {
+        bound_config.source_root = source;
+    }
+    let config = &bound_config;
     if snapshot.status == "freezing" {
         startup_guard::require_freezing(&snapshot)?;
         startup_guard::validate_freezing_source(config, &snapshot, runner, expected_owner)?;
@@ -3923,6 +4003,7 @@ mod tests {
         .unwrap();
         HostWorld {
             config: HostCutoverConfig {
+                source_handoff: None,
                 candidate_acceptance,
                 postgres: install::postgres::PostgresSetup {
                     account: "fixture-pg".into(),

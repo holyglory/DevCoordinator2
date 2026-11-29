@@ -11,6 +11,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Retry cleanup only for an exact failed marker-owned current-native fixture.
+    CleanupSourceHandoff {
+        #[arg(long)]
+        work_root: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+    },
     #[command(hide = true)]
     StartupGuardHold {
         #[arg(long)]
@@ -50,6 +57,8 @@ enum Command {
     },
     Run {
         #[arg(long)]
+        canonical_source_handoff: bool,
+        #[arg(long)]
         candidate_manifest: PathBuf,
         #[arg(long)]
         prior_manifest: PathBuf,
@@ -83,6 +92,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result=match Cli::parse().command {
+        Command::CleanupSourceHandoff{work_root,report}=>rehearsal::cleanup_source_handoff(&work_root,&report),
         Command::StartupGuardHold{work_root,case} => {
             match rehearsal::hold_startup_guard(&work_root,&case) {
                 Ok(()) => { println!("owned-startup-guard-held"); std::process::exit(86) },
@@ -93,8 +103,8 @@ fn main() -> ExitCode {
         Command::StartupGuard{base_daemon,base_source_commit,candidate_daemon,source_root,work_root,report,postgres_bin,postgres_account,caller_uid,caller_gid} => {
             rehearsal::run_startup_guard(rehearsal::GuardConfig{base_daemon,base_source_commit,candidate_daemon,source_root,work_root,report,postgres_bin,postgres_account,caller_uid,caller_gid})
         },
-        Command::Run{candidate_manifest,prior_manifest,native_prior_manifest,work_root,report,postgres_bin,postgres_account,caller_uid,caller_gid}=>{
-            rehearsal::run(Config{candidate_manifest,prior_manifest,native_prior_manifest,work_root,report,postgres_bin,postgres_account,caller_uid,caller_gid})
+        Command::Run{canonical_source_handoff,candidate_manifest,prior_manifest,native_prior_manifest,work_root,report,postgres_bin,postgres_account,caller_uid,caller_gid}=>{
+            rehearsal::run(Config{canonical_source_handoff,candidate_manifest,prior_manifest,native_prior_manifest,work_root,report,postgres_bin,postgres_account,caller_uid,caller_gid})
                 .map(|report|serde_json::json!({"schema":1,"fixture_only":true,"status":report.status,"checks":report.checks,"report":report.report_path}))
         },
         Command::Request{socket}=>rehearsal::request_stdin(&socket),

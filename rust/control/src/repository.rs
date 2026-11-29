@@ -22,6 +22,11 @@ use crate::database::{Database, DatabaseError};
 use crate::ids;
 
 pub(crate) mod relocation;
+pub use relocation::installer::{OfflineSourceProof, OfflineSourceRelocation};
+
+pub(crate) fn canonical_source_root() -> PathBuf {
+    crate::config::installed_source_root().unwrap_or_else(|| PathBuf::from("/home/DevCoordinator2"))
+}
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_POLL: Duration = Duration::from_millis(10);
@@ -88,6 +93,9 @@ where
 pub struct Registry {
     database: Database,
     additional_archive_blockers: Arc<dyn ArchiveBlockerQuery>,
+    canonical_source_root: PathBuf,
+    installer_relocation: bool,
+    installer_snapshot_paths: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Registry {
@@ -136,6 +144,9 @@ impl Registry {
         Self {
             database,
             additional_archive_blockers: Arc::new(blockers),
+            canonical_source_root: canonical_source_root(),
+            installer_relocation: false,
+            installer_snapshot_paths: Default::default(),
         }
     }
 
