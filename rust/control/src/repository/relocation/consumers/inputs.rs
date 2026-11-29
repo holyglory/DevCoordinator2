@@ -1,6 +1,17 @@
 //! Bounded, no-follow source inputs. Only digests enter relocation receipts.
 use super::*;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+
+pub(super) struct InputEvidence {
+    pub bytes: Vec<u8>,
+    pub identity: (u64, u64, u32, u32, u32),
+}
+
+pub(super) struct VerifiedInputs {
+    pub fingerprint: String,
+    pub unapplied_draft: bool,
+}
 
 fn locations(source: &Path, generations: &[(u32, PathBuf)]) -> Vec<PathBuf> {
     let mut roots = vec![source.to_path_buf()];
@@ -85,6 +96,10 @@ fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
 }
 
 pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, DatabaseError> {
+    Ok(read_evidence(path)?.map(|input| input.bytes))
+}
+
+pub(super) fn read_evidence(path: &Path) -> Result<Option<InputEvidence>, DatabaseError> {
     let parent = path
         .parent()
         .ok_or_else(|| DatabaseError::Domain(blocked("deployment input path is invalid")))?;
@@ -92,7 +107,7 @@ pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, DatabaseError> {
         return Ok(None);
     }
     let parent = crate::storage::fs::open_directory(parent).map_err(DatabaseError::Domain)?;
-    let file = rustix::fs::openat(
+    let mut file = rustix::fs::openat(
         &parent,
         path.file_name().unwrap(),
         rustix::fs::OFlags::RDONLY
@@ -114,13 +129,43 @@ pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, DatabaseError> {
         return Err(blocked("deployment input is not a bounded regular file").into());
     }
     let mut bytes = Vec::new();
-    file.take(1024 * 1024 + 1)
+    (&mut file)
+        .take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| DatabaseError::Domain(blocked("deployment input cannot be read")))?;
     if bytes.len() > 1024 * 1024 {
         return Err(blocked("deployment input exceeds its inspected bound").into());
     }
-    Ok(Some(bytes))
+    let after = file
+        .metadata()
+        .map_err(|_| DatabaseError::Domain(blocked("deployment input metadata is unavailable")))?;
+    let snapshot = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.mode(),
+            m.uid(),
+            m.gid(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if bytes.len() as u64 != metadata.len() || snapshot(&metadata) != snapshot(&after) {
+        return Err(blocked("deployment input changed during inspection").into());
+    }
+    Ok(Some(InputEvidence {
+        bytes,
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+        ),
+    }))
 }
 
 pub(super) fn configuration_bound(
@@ -152,7 +197,9 @@ pub(super) fn verify(
     source_kind: &str,
     old: &Path,
     relocated: Option<&Path>,
-) -> Result<String, DatabaseError> {
+    allow_draft: bool,
+    current: Option<u32>,
+) -> Result<VerifiedInputs, DatabaseError> {
     if specification
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -165,6 +212,8 @@ pub(super) fn verify(
         return Err(blocked("saved deployment specification does not match its identity").into());
     }
     let mut snapshots = Vec::new();
+    let mut draft = None;
+    let mut retained_current = None;
     for root in locations(source, generations) {
         let physical = relocated_path(&root, old, relocated);
         let declared =
@@ -178,10 +227,27 @@ pub(super) fn verify(
                 blocked("retained deployment configuration no longer declares its source").into(),
             );
         }
-        if root == source && declared.canonical(source_kind) != *specification {
-            return Err(blocked("deployment source configuration changed since apply; reconcile it before relocation").into());
+        let canonical = declared.canonical(source_kind);
+        if root == source && canonical != *specification {
+            if !allow_draft {
+                return Err(blocked("deployment source configuration changed since apply; reconcile it before relocation").into());
+            }
+            draft = Some(digest(&canonical));
         }
-        for relative in files(&declared.canonical(source_kind))? {
+        if root != source
+            && generations
+                .iter()
+                .any(|(number, path)| Some(*number) == current && path == &root)
+        {
+            retained_current = Some(canonical.clone());
+        }
+        let mut referenced = files(&canonical)?;
+        if root == source && draft.is_some() {
+            referenced.extend(files(specification)?);
+            referenced.sort();
+            referenced.dedup();
+        }
+        for relative in referenced {
             let logical = root.join(&relative);
             let physical = relocated_path(&logical, old, relocated);
             let bytes = read(&physical)?.ok_or_else(|| {
@@ -197,5 +263,26 @@ pub(super) fn verify(
             snapshots.push((logical, sha));
         }
     }
-    Ok(digest(&serde_json::json!(snapshots)))
+    if let Some(draft) = draft {
+        if retained_current
+            .as_ref()
+            .is_some_and(|current| current != specification)
+        {
+            return Err(blocked(
+                "retained applied configuration differs from its saved specification",
+            )
+            .into());
+        }
+        Ok(VerifiedInputs {
+            fingerprint: digest(
+                &serde_json::json!({"version":2,"saved_specification":digest(specification),"draft_specification":draft,"inputs":snapshots}),
+            ),
+            unapplied_draft: true,
+        })
+    } else {
+        Ok(VerifiedInputs {
+            fingerprint: digest(&serde_json::json!(snapshots)),
+            unapplied_draft: false,
+        })
+    }
 }

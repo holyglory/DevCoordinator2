@@ -96,6 +96,7 @@ pub struct Registry {
     canonical_source_root: PathBuf,
     installer_relocation: bool,
     installer_snapshot_paths: std::collections::BTreeSet<PathBuf>,
+    deployment_inputs: Option<relocation::DeploymentInputContext>,
 }
 
 impl Registry {
@@ -147,7 +148,13 @@ impl Registry {
             canonical_source_root: canonical_source_root(),
             installer_relocation: false,
             installer_snapshot_paths: Default::default(),
+            deployment_inputs: None,
         }
+    }
+
+    pub(crate) fn with_deployment_inputs(mut self, config: &crate::config::Config) -> Self {
+        self.deployment_inputs = Some(relocation::DeploymentInputContext::from_config(config));
+        self
     }
 
     pub fn register(

@@ -43,16 +43,22 @@ fn wait_history(path: &Path, expected: &str) {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operations() {
-    stopped_deployment_journey(false);
+    stopped_deployment_journey(false, false);
 }
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_copies_across_devices_restarts_and_rolls_back() {
-    stopped_deployment_journey(true);
+    stopped_deployment_journey(true, false);
 }
 
-fn stopped_deployment_journey(copied: bool) {
+#[test]
+#[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
+fn real_stopped_checkout_keeps_current_rollback_and_unapplied_draft_separate() {
+    stopped_deployment_journey(false, true);
+}
+
+fn stopped_deployment_journey(copied: bool, unapplied_draft: bool) {
     let mut world = World::new();
     let _destination = if copied {
         let destination = tempfile::tempdir_in("/dev/shm").unwrap();
@@ -72,6 +78,9 @@ fn stopped_deployment_journey(copied: bool) {
     std::fs::create_dir(&data).unwrap();
     own(&data);
     let configuration = config(&world);
+    if unapplied_draft {
+        world.registry = world.registry.with_deployment_inputs(&configuration);
+    }
     let deployments = crate::deployments::Deployments::new(
         configuration.clone(),
         world.database.clone(),
@@ -222,6 +231,13 @@ fn stopped_deployment_journey(copied: bool) {
         "an extant failed-generation directory cannot be ignored"
     );
     world.database.transaction(|connection| {connection.execute("INSERT INTO users(user_id,email,created_at,created_by) VALUES('fixture-viewer','fixture@example.invalid','t','fixture')",[])?;connection.execute("INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES('fixture-viewer', $1,'viewer','t','fixture')",[&id])?;Ok(())}).unwrap();
+    let draft = declaration.replace(
+        "cat version.txt",
+        "printf draft > $DATA_ROOT/never-applied; cat version.txt",
+    );
+    if unapplied_draft {
+        write_owned(world.old.join(".devcoordinator.toml"), &draft);
+    }
     let prepared = world.prepare();
     assert_eq!(prepared.pending_deployments, vec![id.clone()]);
     assert_eq!(
@@ -310,13 +326,26 @@ fn stopped_deployment_journey(copied: bool) {
     let status = deployments
         .status(None, None, Some(&id), &world.caller)
         .unwrap();
-    assert!(
-        status
-            .readiness
-            .as_ref()
-            .is_some_and(|readiness| readiness.ready),
-        "the restarted deployment must prove the relocated source identity and applied source readiness"
-    );
+    if unapplied_draft {
+        assert!(
+            status
+                .readiness
+                .as_ref()
+                .is_some_and(|readiness| readiness.pending_apply == Some(true) && !readiness.ready)
+        );
+        assert!(
+            !data.join("never-applied").exists(),
+            "normal restart must still use the saved applied recipe"
+        );
+    } else {
+        assert!(
+            status
+                .readiness
+                .as_ref()
+                .is_some_and(|readiness| readiness.ready),
+            "the restarted deployment must prove the relocated source identity and applied source readiness"
+        );
+    }
     let rollback = deployments
         .rollback(None, None, Some(&id), &world.caller)
         .unwrap();
@@ -329,6 +358,6 @@ fn stopped_deployment_journey(copied: bool) {
     assert_eq!(store.get(&id).unwrap().unwrap().deployment_id, id);
     assert_eq!(
         std::fs::read_to_string(world.new.join(".devcoordinator.toml")).unwrap(),
-        declaration
+        if unapplied_draft { draft } else { declaration }
     );
 }
