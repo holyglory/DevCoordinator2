@@ -1,8 +1,32 @@
 //! Exact deployment consumers and content-pinned stopped-source rebinding.
 use super::*;
 
+mod draft;
 mod inputs;
 mod native;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DraftPolicy<'a> {
+    pub enabled: bool,
+    pub inputs: Option<&'a DeploymentInputContext>,
+}
+
+pub(super) fn require_supported_transfer(
+    copied: bool,
+    consumers: &[RelocationConsumer],
+) -> Result<(), ProtocolError> {
+    super::compose_rebind::require_supported_copy(copied, consumers)?;
+    if copied
+        && consumers
+            .iter()
+            .any(|consumer| consumer.snapshot_version == 2)
+    {
+        return Err(blocked(
+            "unapplied deployment drafts require an inode-preserving same-volume relocation",
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;
@@ -77,7 +101,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| consumer.snapshot_version != 1)
+        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
@@ -172,9 +196,11 @@ pub(super) fn collect_for(
         moves_repository_root,
         None,
         false,
+        DraftPolicy::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_for_at(
     connection: &Connection,
     repository_id: &str,
@@ -183,6 +209,7 @@ fn collect_for_at(
     moves_repository_root: bool,
     relocated: Option<&Path>,
     allow_compose_rebind: bool,
+    draft_policy: DraftPolicy<'_>,
 ) -> Result<Vec<RelocationConsumer>, DatabaseError> {
     let mut query = connection.prepare("SELECT d.deployment_id,d.repository_id,d.worktree_id,d.state,d.source,d.current_generation,d.previous_generation,d.spec_fingerprint,d.spec_json,w.worktree_path,d.name,d.created_by_uid FROM deployments d JOIN worktrees w USING(worktree_id) WHERE d.state<>'removed' OR d.current_generation IS NOT NULL OR d.previous_generation IS NOT NULL OR EXISTS(SELECT 1 FROM generations g WHERE g.deployment_id=d.deployment_id) ORDER BY d.deployment_id")?;
     let rows = query
@@ -326,7 +353,7 @@ fn collect_for_at(
             }
             input_generations.push((*number, path.clone()));
         }
-        let input_fingerprint = inputs::verify(
+        let input = inputs::verify(
             &source_path,
             &input_generations,
             &specification,
@@ -334,6 +361,8 @@ fn collect_for_at(
             &source,
             old,
             relocated,
+            draft_policy.enabled,
+            current_generation,
         )?;
         native::verify(
             &deployment_id,
@@ -349,7 +378,25 @@ fn collect_for_at(
             &projects,
             current_generation,
         )?;
-        let record_fingerprint = digest(&serde_json::json!([name, uid, source_path, generations]));
+        let mut record_fingerprint =
+            digest(&serde_json::json!([name, uid, source_path, generations]));
+        let mut input_fingerprint = input.fingerprint;
+        if input.unapplied_draft {
+            let applied = draft::applied_inputs(
+                draft_policy.inputs,
+                &deployment_id,
+                current_generation,
+                previous_generation,
+                &spec_fingerprint,
+                &generations,
+                &input_generations,
+                &components,
+                old,
+            )?;
+            input_fingerprint = digest(&serde_json::json!([input_fingerprint, applied]));
+            let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
+            record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
+        }
         consumers.push(RelocationConsumer {
             deployment_id,
             worktree_id: owner_worktree,
@@ -363,7 +410,7 @@ fn collect_for_at(
             state,
             source,
             generation_origins,
-            snapshot_version: 1,
+            snapshot_version: if input.unapplied_draft { 2 } else { 1 },
             record_fingerprint,
             input_fingerprint,
             owner_uid: uid,
@@ -381,7 +428,16 @@ pub(super) fn collect_for_rebind(
     root: bool,
     relocated: Option<&Path>,
 ) -> Result<Vec<RelocationConsumer>, DatabaseError> {
-    collect_for_at(connection, repository, worktree, old, root, relocated, true)
+    collect_for_at(
+        connection,
+        repository,
+        worktree,
+        old,
+        root,
+        relocated,
+        true,
+        DraftPolicy::default(),
+    )
 }
 
 pub(super) fn collect_mode(
@@ -401,6 +457,41 @@ pub(super) fn collect_mode(
         root,
         relocated,
         allow_rebind,
+        DraftPolicy::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_with_draft(
+    connection: &Connection,
+    repository: &str,
+    worktree: &str,
+    old: &Path,
+    root: bool,
+    relocated: Option<&Path>,
+    allow_rebind: bool,
+    policy: DraftPolicy<'_>,
+) -> Result<Vec<RelocationConsumer>, DatabaseError> {
+    if !policy.enabled {
+        return collect_mode(
+            connection,
+            repository,
+            worktree,
+            old,
+            root,
+            relocated,
+            allow_rebind,
+        );
+    }
+    collect_for_at(
+        connection,
+        repository,
+        worktree,
+        old,
+        root,
+        relocated,
+        allow_rebind,
+        policy,
     )
 }
 
@@ -516,6 +607,7 @@ pub(super) fn rebind_stopped(
     moves_repository_root: bool,
     expected: &[RelocationConsumer],
     allow_rebind: bool,
+    draft_policy: DraftPolicy<'_>,
 ) -> Result<(), DatabaseError> {
     let observed = collect_for_at(
         connection,
@@ -525,6 +617,7 @@ pub(super) fn rebind_stopped(
         moves_repository_root,
         Some(new),
         allow_rebind,
+        draft_policy,
     )?;
     assert_supported(&observed, expected).map_err(DatabaseError::Domain)?;
     for consumer in expected {
