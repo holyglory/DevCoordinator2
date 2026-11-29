@@ -138,7 +138,7 @@ type DesiredSnapshot = (
     BTreeMap<String, BTreeMap<String, String>>,
 );
 
-struct BusyGuard {
+pub(crate) struct BusyGuard {
     deployment_id: String,
     locks: Arc<MutationLocks>,
 }
@@ -147,6 +147,9 @@ struct BusyGuard {
 enum MutationOwner {
     Foreground,
     Maintenance,
+    Stop,
+    SourceRebind,
+    Relocation,
 }
 
 #[derive(Default)]
@@ -155,7 +158,7 @@ struct MutationEntry {
     pending: usize,
 }
 
-struct MutationLocks {
+pub(crate) struct MutationLocks {
     entries: Mutex<BTreeMap<String, MutationEntry>>,
     changed: tokio::sync::watch::Sender<()>,
 }
@@ -166,6 +169,42 @@ impl Default for MutationLocks {
             entries: Mutex::new(BTreeMap::new()),
             changed: tokio::sync::watch::channel(()).0,
         }
+    }
+}
+
+impl MutationLocks {
+    pub(crate) fn acquire_relocation(
+        self: &Arc<Self>,
+        ids: &[String],
+    ) -> Result<Vec<BusyGuard>, ProtocolError> {
+        let ids: std::collections::BTreeSet<_> = ids.iter().cloned().collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ids.iter().any(|id| {
+            entries
+                .get(id)
+                .is_some_and(|entry| entry.owner.is_some() || entry.pending != 0)
+        }) {
+            return Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "an affected deployment has a queued or active mutation; finish it before relocating its source",
+            ));
+        }
+        for id in &ids {
+            entries.entry(id.clone()).or_default().owner = Some(MutationOwner::Relocation);
+        }
+        Ok(ids
+            .into_iter()
+            .map(|deployment_id| BusyGuard {
+                deployment_id,
+                locks: Arc::clone(self),
+            })
+            .collect())
     }
 }
 
@@ -271,6 +310,7 @@ impl Deployments {
         port_availability: Arc<dyn crate::ports::PortAvailability>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let busy = registry.deployment_mutation_locks();
         let routes = RouteFilePublisher::new(
             database.clone(),
             config.routes_path(),
@@ -293,7 +333,7 @@ impl Deployments {
             files,
             clock,
             port_availability,
-            busy: Arc::new(MutationLocks::default()),
+            busy,
             finite_operations: crate::deployment_cancellation::FiniteOperations::default(),
             routes,
             events: Arc::new(Mutex::new(None)),
@@ -1387,7 +1427,11 @@ impl Deployments {
             }
             return Ok(status);
         }
-        let _busy = self.acquire_busy(&target.deployment_id)?;
+        let _busy = if action == "stop" {
+            self.acquire_mutation(&target.deployment_id, MutationOwner::Stop)?
+        } else {
+            self.acquire_busy(&target.deployment_id)?
+        };
         if let Some(reference) = component
             && let Some((parent, service)) = reference.split_once('/')
         {
@@ -1984,10 +2028,22 @@ impl Deployments {
             ));
         }
         entry.owner = Some(owner);
-        Ok(BusyGuard {
+        let guard = BusyGuard {
             deployment_id: deployment_id.to_owned(),
             locks: Arc::clone(&self.busy),
-        })
+        };
+        drop(entries);
+        // A request can have passed its first source check before relocation
+        // reserved the path. Repeat it while holding the same mutation guard
+        // used by relocation's final observation/CAS. Stop remains available.
+        if !matches!(
+            owner,
+            MutationOwner::Stop | MutationOwner::SourceRebind | MutationOwner::Relocation
+        ) {
+            self.registry
+                .ensure_recorded_deployment_execution_available(deployment_id)?;
+        }
+        Ok(guard)
     }
 
     pub(crate) fn prepare_mutation_admission(
@@ -2022,7 +2078,10 @@ impl Deployments {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = entries.entry(deployment_id.to_owned()).or_default();
         entry.pending += 1;
-        let maintenance = entry.owner == Some(MutationOwner::Maintenance);
+        let maintenance = matches!(
+            entry.owner,
+            Some(MutationOwner::Maintenance | MutationOwner::Relocation)
+        );
         drop(entries);
         self.busy.changed.send_replace(());
         let intent = ForegroundIntent {
@@ -2042,7 +2101,7 @@ impl Deployments {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&intent.deployment_id)
-                        .is_some_and(|entry| entry.owner == Some(MutationOwner::Maintenance));
+                        .is_some_and(|entry| matches!(entry.owner,Some(MutationOwner::Maintenance|MutationOwner::Relocation)));
                     if !maintenance {
                         return Ok(Box::new(intent) as crate::daemon::AdmissionHold);
                     }

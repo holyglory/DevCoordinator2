@@ -117,7 +117,7 @@ fn directory_handle(directory: &std::fs::File) -> Result<String, ProtocolError> 
     // They survive rename/content changes but distinguish inode reuse; ctime,
     // birthtime and dev/inode alone do not provide that guarantee.
     // SAFETY: repr(C) preserves the file_handle header followed by 128 writable
-    // bytes. The live nofollow directory FD and empty NUL-terminated path make
+    // bytes. The live nofollow FD and empty NUL-terminated path make
     // AT_EMPTY_PATH identify that FD rather than resolving the pathname again.
     let result = unsafe {
         libc::name_to_handle_at(
@@ -456,6 +456,41 @@ impl Registry {
         }).map_err(db_error)
     }
 
+    pub(crate) fn ensure_recorded_deployment_execution_available(
+        &self,
+        deployment: &str,
+    ) -> Result<(), ProtocolError> {
+        let source = self
+            .database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT repository_id,worktree_id FROM deployments WHERE deployment_id=$1",
+                        [deployment],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .map_err(DatabaseError::from)
+            })
+            .map_err(db_error)?;
+        if let Some((repository, worktree)) = source {
+            self.ensure_deployment_execution_available(&repository, &worktree, deployment)?;
+        }
+        Ok(())
+    }
+
+    fn guard_relocation_deployments(
+        &self,
+        native: &PreparedNative,
+    ) -> Result<Vec<crate::deployments::BusyGuard>, ProtocolError> {
+        let ids = native
+            .consumers
+            .iter()
+            .map(|consumer| consumer.deployment_id.clone())
+            .collect::<Vec<_>>();
+        self.deployment_mutations.acquire_relocation(&ids)
+    }
+
     pub(crate) fn ensure_checkout_execution_available(
         &self,
         repository_id: &str,
@@ -632,6 +667,8 @@ struct PreparedNative {
     retained_history: Vec<retained_history::History>,
     #[serde(default)]
     allow_unbound_failed_process: bool,
+    #[serde(default)]
+    allow_independent_origins: bool,
 }
 
 impl PreparedNative {
@@ -645,6 +682,7 @@ impl PreparedNative {
                 .scoped_configuration_inputs
                 .then_some(&self.test_input_references),
             allow_unbound_failed_process: self.allow_unbound_failed_process,
+            allow_independent_origins: self.allow_independent_origins,
         }
     }
 
@@ -714,6 +752,7 @@ fn load_relocation(connection: &Connection, id: &str) -> Result<StoredRelocation
             native
                 .consumers
                 .iter()
+                .filter(|consumer| consumer.snapshot_version != 3)
                 .map(|consumer| consumer.deployment_id.clone()),
         );
         receipt.pending_deployments.sort();
@@ -1304,7 +1343,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,allow_independent_origins:true,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1400,6 +1439,7 @@ impl Registry {
                         test_references: Some(&test_input_references),
                         expected_test_references: None,
                         allow_unbound_failed_process: true,
+                        allow_independent_origins: true,
                     },
                 )
             })
@@ -1407,6 +1447,16 @@ impl Registry {
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
         consumers::require_supported_transfer(copied, &consumer_snapshots)?;
+        if bind.is_some()
+            && consumer_snapshots
+                .iter()
+                .any(|consumer| consumer.snapshot_version == 3)
+        {
+            return Err(blocked(
+                "independent generation origins require a physical linked checkout rename; bind retargets need their own proof",
+            ));
+        }
+        let allow_independent_origins = !copied && !moves_repository_root && bind.is_none();
         let test_input_references = test_input_references
             .into_inner()
             .map_err(|_| blocked("test input snapshot is unavailable"))?;
@@ -1606,6 +1656,7 @@ impl Registry {
             test_input_references,
             retained_history,
             allow_unbound_failed_process: !copied,
+            allow_independent_origins,
         };
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
         let fingerprint = if copied {
@@ -1640,6 +1691,7 @@ impl Registry {
                 }
             }
             mounted::inactive(&affected, native.bind.as_ref(), &old, &new, false)?;
+            let _deployment_guards = self.guard_relocation_deployments(&native)?;
             let now = timestamp()?;
             self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
@@ -1652,7 +1704,7 @@ impl Registry {
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
-            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
+            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),pending_deployments:native.consumers.iter().filter(|consumer|consumer.snapshot_version!=3).map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
             connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14)",crate::database::params![relocation_id,request.project_id,request.repository_id,request.worktree_id,request.old_path,request.new_path,native.moves_repository_root,request.idempotency_key,serde_json::to_string(&request).map_err(|_|DatabaseError::Domain(blocked("relocation request cannot be retained")))?,fingerprint,serde_json::to_string(&native).map_err(|_|DatabaseError::Domain(blocked("relocation identity cannot be retained")))?,revision+1,i64::from(caller.uid),now])?;
             for consumer in &native.consumers {
                 if consumer.components.iter().any(|component|component.compose_rebind_required) {
@@ -1700,14 +1752,15 @@ impl Registry {
             ));
         }
         let unbound_inputs = stored.native.consumers.iter().any(|consumer| {
-            consumer.components.iter().any(|component| {
-                component
-                    .runtime_fields
-                    .contains_key("unbound_process_absence")
-            })
+            consumer.snapshot_version == 3
+                || consumer.components.iter().any(|component| {
+                    component
+                        .runtime_fields
+                        .contains_key("unbound_process_absence")
+                })
         });
         let saved_inputs = stored.native.consumers.iter().any(|consumer| {
-            consumer.snapshot_version == 2
+            matches!(consumer.snapshot_version, 2 | 3)
                 && consumer
                     .components
                     .iter()
@@ -2021,6 +2074,7 @@ impl Registry {
         }
         let now = timestamp()?;
         stored.native.target = Some(target);
+        let _deployment_guards = self.guard_relocation_deployments(&stored.native)?;
         self.database.transaction(|connection|{
             inactive_native(connection,&stored.receipt,&stored.native)?;
             connection.execute("UPDATE repository_relocations SET state='verified',verified_at=$1,native_json=$3 WHERE relocation_id=$2 AND state IN ('prepared','verified')",(&now,&request.relocation_id,encode_native(&stored.native)?))?;
@@ -2083,6 +2137,7 @@ impl Registry {
             return Err(blocked("old source removal could not be verified"));
         }
         let receipt = &stored.receipt;
+        let _deployment_guards = self.guard_relocation_deployments(&stored.native)?;
         let committed=self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
             let current=load_relocation(connection,&request.relocation_id)?;

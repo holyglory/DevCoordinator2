@@ -1832,6 +1832,26 @@ fn reconcile_recovers_missing_saved_process_on_original_route_lease() {
         );
         drop(maintenance);
         assert!(fixture.deployments.busy.entries.lock().unwrap().is_empty());
+
+        // Exercise the second fence after a caller has already passed the
+        // ordinary source check. The relocation consumes an indirect origin,
+        // rather than this deployment's own declared worktree.
+        let row=fixture.deployments.store.get(&first.deployment_id).unwrap().unwrap();
+        fixture.deployments.registry.ensure_deployment_execution_available(&row.repository_id,&row.worktree_id,&first.deployment_id).unwrap();
+        fixture.deployments.database.transaction(|connection| {
+            connection.execute("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by) VALUES('p-route-fence','Fence fixture','route-fence','t','t','fixture')",[])?;
+            connection.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES('w-route-origin-fence',$1,'/not-a-live-source/origin','t','t')",[&row.repository_id])?;
+            connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES('m-route-origin-fence','p-route-fence',$1,'w-route-origin-fence','/not-a-live-source/origin','/not-a-live-source/moved',false,'route-origin-fence','{}',$2,$3,'prepared',1,1000,'t')",(&row.repository_id,"0".repeat(64),serde_json::json!({"fingerprint_version":3,"consumers":[{"deployment_id":first.deployment_id,"snapshot_version":3}]}).to_string()))?;
+            Ok(())
+        }).unwrap();
+        let error=match fixture.deployments.acquire_busy(&first.deployment_id) {
+            Err(error)=>error,
+            Ok(guard)=>{drop(guard);panic!("an already checked execution bypassed a newly pending origin move")},
+        };
+        assert_eq!(error.code,ErrorCode::ConfigurationConflict);
+        assert!(fixture.deployments.busy.entries.lock().unwrap().is_empty(),"a refused second check releases the exact mutation guard");
+        let stopped=fixture.deployments.control("stop",None,None,Some(&first.deployment_id),None,&fixture.caller).unwrap();
+        assert_eq!(stopped.state,"stopped","an explicit owner stop remains available while provenance is pending");
     });
 }
 

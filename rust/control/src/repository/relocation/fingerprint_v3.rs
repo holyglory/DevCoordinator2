@@ -26,16 +26,33 @@ struct Budget {
     bytes: u64,
     deadline: Instant,
     buffer: Vec<u8>,
+    git_owner: Option<u32>,
 }
 
 impl Budget {
     fn check(&self) -> Result<(), ProtocolError> {
         if Instant::now() >= self.deadline {
-            return Err(blocked(
-                "relocation fingerprint reached its thirty-minute review deadline; no new proof was accepted",
-            ));
+            return Err(blocked(if self.git_owner.is_some() {
+                "retained Git administration reached its ten-second inspection deadline; no partial proof was accepted"
+            } else {
+                "relocation fingerprint reached its thirty-minute review deadline; no new proof was accepted"
+            }));
         }
         Ok(())
+    }
+    fn byte_limit(&self) -> u64 {
+        if self.git_owner.is_some() {
+            64 * 1024 * 1024
+        } else {
+            MAX_BYTES
+        }
+    }
+    fn entry_limit(&self) -> u64 {
+        if self.git_owner.is_some() {
+            4096
+        } else {
+            MAX_ENTRIES
+        }
     }
 }
 
@@ -65,7 +82,7 @@ fn names(directory: &File, budget: &Budget) -> Result<Vec<OsString>, ProtocolErr
             continue;
         }
         name_bytes += name.len() as u64;
-        if result.len() as u64 >= MAX_ENTRIES || name_bytes > MAX_NAME_BYTES {
+        if result.len() as u64 >= budget.entry_limit() || name_bytes > MAX_NAME_BYTES {
             return Err(blocked(
                 "relocation directory exceeds its bounded entry inventory; no new proof was accepted",
             ));
@@ -116,13 +133,33 @@ fn hash_metadata(digest: &mut Sha256, metadata: &Stat, identity: bool) {
 }
 
 fn open_file(directory: &File, name: &OsString, before: &Stat) -> Result<File, ProtocolError> {
+    open_file_mode(directory, name, before, false)
+}
+fn open_file_mode(
+    directory: &File,
+    name: &OsString,
+    before: &Stat,
+    no_xdev: bool,
+) -> Result<File, ProtocolError> {
     let file = File::from(
-        unix::openat(
-            directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
+        (if no_xdev {
+            unix::openat2(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+                unix::ResolveFlags::BENEATH
+                    | unix::ResolveFlags::NO_SYMLINKS
+                    | unix::ResolveFlags::NO_XDEV,
+            )
+        } else {
+            unix::openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+        })
         .map_err(|_| blocked("relocation file identity changed"))?,
     );
     let opened = unix::fstat(&file).map_err(|_| blocked("relocation metadata unavailable"))?;
@@ -218,7 +255,7 @@ fn walk(
                 "retained terminal data exceeds its supported entry bound",
             ));
         }
-        if budget.entries > MAX_ENTRIES || budget.names > MAX_NAME_BYTES {
+        if budget.entries > budget.entry_limit() || budget.names > MAX_NAME_BYTES {
             return Err(blocked(
                 "relocation fingerprint exceeds its bounded entry inventory; no new proof was accepted",
             ));
@@ -235,6 +272,16 @@ fn walk(
             ));
         }
         let kind = FileType::from_raw_mode(before.st_mode);
+        if let Some(owner) = budget.git_owner
+            && (before.st_uid != owner
+                || !matches!(kind, FileType::Directory | FileType::RegularFile)
+                || name == ".git"
+                || name.as_bytes().ends_with(b".lock"))
+        {
+            return Err(blocked(
+                "retained Git administration has an active lock, alias, special file or unknown owner",
+            ));
+        }
         if let Some(owner) = tree.history_owner
             && (before.st_uid != owner
                 || !matches!(kind, FileType::Directory | FileType::RegularFile)
@@ -323,6 +370,11 @@ fn walk(
                     if !same_snapshot(&before, &opened) {
                         return Err(blocked("relocation directory identity changed"));
                     }
+                    if budget.git_owner.is_some() {
+                        let handle = super::directory_handle(&file)?;
+                        digest.update((handle.len() as u64).to_be_bytes());
+                        digest.update(handle.as_bytes());
+                    }
                     walk(
                         &file,
                         &child,
@@ -334,7 +386,13 @@ fn walk(
                     )?;
                 }
                 FileType::RegularFile => {
-                    let mut file = open_file(directory, name, &before)?;
+                    let mut file =
+                        open_file_mode(directory, name, &before, budget.git_owner.is_some())?;
+                    if budget.git_owner.is_some() {
+                        let handle = super::directory_handle(&file)?;
+                        digest.update((handle.len() as u64).to_be_bytes());
+                        digest.update(handle.as_bytes());
+                    }
                     let expected = u64::try_from(before.st_size)
                         .map_err(|_| blocked("relocation source file size is invalid"))?;
                     if tree.history_owner.is_some()
@@ -344,10 +402,12 @@ fn walk(
                             "retained terminal data exceeds its supported sixty-four-MiB content bound",
                         ));
                     }
-                    if expected > MAX_BYTES.saturating_sub(budget.bytes) {
-                        return Err(blocked(
-                            "relocation fingerprint exceeds its one-TiB streaming review bound; no new proof was accepted",
-                        ));
+                    if expected > budget.byte_limit().saturating_sub(budget.bytes) {
+                        return Err(blocked(if budget.git_owner.is_some() {
+                            "retained Git administration exceeds its sixty-four-MiB content bound; no partial proof was accepted"
+                        } else {
+                            "relocation fingerprint exceeds its one-TiB streaming review bound; no new proof was accepted"
+                        }));
                     }
                     digest.update(expected.to_be_bytes());
                     let mut read = 0_u64;
@@ -361,7 +421,7 @@ fn walk(
                         }
                         read += count as u64;
                         budget.bytes += count as u64;
-                        if read > expected || budget.bytes > MAX_BYTES {
+                        if read > expected || budget.bytes > budget.byte_limit() {
                             return Err(blocked("relocation source file changed during review"));
                         }
                         digest.update(&budget.buffer[..count]);
@@ -530,6 +590,7 @@ fn fingerprint_version(
         bytes: 0,
         deadline: Instant::now() + REVIEW_TIME,
         buffer: vec![0_u8; 1024 * 1024],
+        git_owner: None,
     };
     let terminal_ipc = if version == 6 {
         Some(super::terminal_ipc::Observation::capture(
@@ -645,14 +706,23 @@ fn fingerprint_version(
 /// Complete, path-independent content and inode proof for one preserved bind
 /// payload. Ordinary files named `.git` or `*.lock` have no Git meaning here.
 pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
-    payload_mode(path, None)
+    payload_mode(path, None, None)
 }
 
 pub(super) fn ordinary_history(path: &Path, owner: u32) -> Result<String, ProtocolError> {
-    payload_mode(path, Some(owner))
+    payload_mode(path, Some(owner), None)
 }
 
-fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, ProtocolError> {
+/// Repeated runtime observations inspect private administration only. Full
+/// checkout fingerprints retain their existing streaming/digest contract.
+pub(super) fn private_administration(path: &Path, owner: u32) -> Result<String, ProtocolError> {
+    payload_mode(path, None, Some(owner))
+}
+fn payload_mode(
+    path: &Path,
+    history_owner: Option<u32>,
+    git_owner: Option<u32>,
+) -> Result<String, ProtocolError> {
     let parent = path
         .parent()
         .ok_or_else(|| blocked("bind payload has no physical parent"))?;
@@ -664,7 +734,17 @@ fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, Proto
     let before = unix::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|_| blocked("bind payload is unavailable"))?;
     let mut digest = Sha256::new();
-    if let Some(owner) = history_owner {
+    if let Some(owner) = git_owner {
+        if owner == 0
+            || before.st_uid != owner
+            || FileType::from_raw_mode(before.st_mode) != FileType::Directory
+        {
+            return Err(blocked(
+                "retained Git administration directory owner is unavailable",
+            ));
+        }
+        digest.update(b"dc2-retained-git-administration-v1\0");
+    } else if let Some(owner) = history_owner {
         if owner == 0
             || before.st_uid != owner
             || FileType::from_raw_mode(before.st_mode) != FileType::Directory
@@ -682,8 +762,14 @@ fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, Proto
         entries: 0,
         names: 0,
         bytes: 0,
-        deadline: Instant::now() + REVIEW_TIME,
+        deadline: Instant::now()
+            + if git_owner.is_some() {
+                Duration::from_secs(10)
+            } else {
+                REVIEW_TIME
+            },
         buffer: vec![0; 1024 * 1024],
+        git_owner,
     };
     match FileType::from_raw_mode(before.st_mode) {
         FileType::Directory => {
@@ -704,6 +790,11 @@ fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, Proto
                 &unix::fstat(&file).map_err(|_| blocked("bind payload metadata is unavailable"))?,
             ) {
                 return Err(blocked("bind payload identity changed"));
+            }
+            if git_owner.is_some() {
+                let handle = super::directory_handle(&file)?;
+                digest.update((handle.len() as u64).to_be_bytes());
+                digest.update(handle.as_bytes());
             }
             walk(
                 &file,
@@ -728,7 +819,7 @@ fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, Proto
             let mut file = open_file(&parent, &name, &before)?;
             let expected = u64::try_from(before.st_size)
                 .map_err(|_| blocked("bind payload size is invalid"))?;
-            if expected > MAX_BYTES {
+            if expected > budget.byte_limit() {
                 return Err(blocked("bind payload exceeds the streaming review bound"));
             }
             digest.update(expected.to_be_bytes());

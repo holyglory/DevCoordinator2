@@ -184,7 +184,9 @@ impl Deployments {
             .collect::<BTreeSet<_>>();
         let mut guards = Vec::new();
         for id in &ids {
-            guards.push(self.acquire_busy(id)?);
+            // rebind_state above authorizes this exact pending journal. Normal
+            // lifecycle execution remains fenced while its recovery proceeds.
+            guards.push(self.acquire_mutation(id, MutationOwner::SourceRebind)?);
         }
         self.registry.rebind_check_contents(
             &reference,
