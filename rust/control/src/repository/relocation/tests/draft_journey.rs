@@ -514,6 +514,17 @@ fn real_stopped_worktree_and_failed_unselected_deployment_preserve_saved_spec_an
         "pending applied-input proof must not switch its configured runtime root"
     );
     let mut changed = environment_bytes.clone();
+    let mut different_prefix = configuration.clone();
+    different_prefix.unit_prefix.push_str("-different");
+    assert!(
+        world
+            .registry
+            .clone()
+            .with_deployment_inputs(&different_prefix)
+            .relocate_verify(World::reference(&prepared), &world.caller)
+            .is_err(),
+        "a new unbound-absence receipt depends on the exact configured instance prefix"
+    );
     changed.extend_from_slice(b"\nCHANGED_AFTER_PREPARE=1\n");
     std::fs::write(&environment, changed).unwrap();
     assert!(
