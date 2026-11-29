@@ -43,22 +43,28 @@ fn wait_history(path: &Path, expected: &str) {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operations() {
-    stopped_deployment_journey(false, false);
+    stopped_deployment_journey(false, false, false);
 }
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_copies_across_devices_restarts_and_rolls_back() {
-    stopped_deployment_journey(true, false);
+    stopped_deployment_journey(true, false, false);
 }
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_checkout_keeps_current_rollback_and_unapplied_draft_separate() {
-    stopped_deployment_journey(false, true);
+    stopped_deployment_journey(false, true, false);
 }
 
-fn stopped_deployment_journey(copied: bool, unapplied_draft: bool) {
+#[test]
+#[ignore = "root Git/PostgreSQL/systemd; preserve pending receipts from before unbound-process support"]
+fn real_pre_unbound_pending_draft_receipt_preserves_configured_input_roots() {
+    stopped_deployment_journey(false, true, true);
+}
+
+fn stopped_deployment_journey(copied: bool, unapplied_draft: bool, legacy_context: bool) {
     let mut world = World::new();
     let _destination = if copied {
         let destination = tempfile::tempdir_in("/dev/shm").unwrap();
@@ -239,6 +245,32 @@ fn stopped_deployment_journey(copied: bool, unapplied_draft: bool) {
         write_owned(world.old.join(".devcoordinator.toml"), &draft);
     }
     let prepared = world.prepare();
+    if legacy_context {
+        world
+            .database
+            .transaction(|connection| {
+                let document: String = connection.query_row(
+                    "SELECT native_json FROM repository_relocations WHERE relocation_id=$1",
+                    [&prepared.relocation_id],
+                    |row| row.get(0),
+                )?;
+                let mut document: serde_json::Value = serde_json::from_str(&document).unwrap();
+                document
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("allow_unbound_failed_process");
+                document["deployment_inputs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("unit_prefix");
+                connection.execute(
+                    "UPDATE repository_relocations SET native_json=$1 WHERE relocation_id=$2",
+                    (document.to_string(), &prepared.relocation_id),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
     assert_eq!(prepared.pending_deployments, vec![id.clone()]);
     assert_eq!(
         world

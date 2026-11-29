@@ -190,6 +190,10 @@ that row is retained and never becomes an activation or Git identity. An
 unknown unit, foreign prefix, descendant, current or rollback generation,
 missing input, active reader, or ambiguous schema remains protected. Existing
 receipts keep their prior unloaded-unit behavior.
+Saved inputs are validated after selecting the affected deployment, so an
+unrelated historical recipe does not block an otherwise independent move.
+Pending draft receipts continue to verify their recorded deployment and secret
+roots; only a new unbound-process absence proof also pins the instance prefix.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
 
