@@ -317,3 +317,9 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         .insert("directory_native_refusal_classes".into(), 10);
     Ok(())
 }
+
+#[path = "directory_revalidation/hardlinks.rs"]
+mod hardlinks;
+pub(super) fn internal_hardlinks(world: &mut World) -> Result<(), String> {
+    hardlinks::run(world)
+}

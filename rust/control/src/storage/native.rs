@@ -29,6 +29,7 @@ pub use lifecycle::CheckoutObservationCursor;
 pub(crate) use mounts::execute as run_mount_helper;
 pub use revalidate::ReobserveCursor;
 pub(crate) use revalidate::supports_revalidation;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -330,6 +331,27 @@ impl Backend for HostBackend {
                 root,
                 git_root,
             } => {
+                let adopted_generated = revalidate::adopted_generated(r, context);
+                if r.artifact.kind != api::Kind::Worktree
+                    && supports_revalidation(r)
+                    && r.artifact.group_id.is_some()
+                    && !adopted_generated
+                {
+                    return Err(blocked("revalidation_root_membership_changed"));
+                }
+                if adopted_generated {
+                    let configured = context
+                        .roots
+                        .iter()
+                        .find(|configured| {
+                            configured.path == *root
+                                && r.artifact.group_id.as_ref() == Some(&configured.root.root_id)
+                        })
+                        .ok_or_else(|| blocked("revalidation_root_membership_changed"))?;
+                    if fs::identity(root)? != (configured.device, configured.inode) {
+                        return Err(blocked("configured_root_identity_changed"));
+                    }
+                }
                 let native_backup =
                     native_backup_generation(path, root, r.artifact.kind, &self.config);
                 validate_path(path, &self.config, native_backup, &self.database)?;
@@ -381,16 +403,19 @@ impl Backend for HostBackend {
                 } else {
                     fs::measure(path)?
                 };
-                if measured.protected_metadata && generated_kind(r.artifact.kind) {
+                if measured.protected_metadata
+                    && (generated_kind(r.artifact.kind) || adopted_generated)
+                {
                     return Err(blocked("protected_source_or_credentials"));
                 }
                 if !context.discovering
-                    && matches!(
-                        r.artifact.kind,
-                        api::Kind::BuildOutput
-                            | api::Kind::DependencyCache
-                            | api::Kind::BackingDirectory
-                    )
+                    && (adopted_generated
+                        || matches!(
+                            r.artifact.kind,
+                            api::Kind::BuildOutput
+                                | api::Kind::DependencyCache
+                                | api::Kind::BackingDirectory
+                        ))
                     && r.last_activity_signature
                         != format!(
                             "{}:{}:{}",
@@ -401,6 +426,13 @@ impl Backend for HostBackend {
                 }
                 if measured.nested_git && r.artifact.kind != api::Kind::Worktree {
                     return Err(blocked("nested_repository"));
+                }
+                if r.artifact.kind != api::Kind::Worktree
+                    && supports_revalidation(r)
+                    && measured.multiply_linked
+                    && !adopted_generated
+                {
+                    return Err(blocked("external_alias"));
                 }
                 if r.artifact.kind == api::Kind::Worktree {
                     if let Some(target) = context.checkout_removals.get(&r.artifact.artifact_id) {
@@ -450,6 +482,24 @@ impl Backend for HostBackend {
                     && !allowed_mount
                 {
                     return Err(blocked("mounted_path"));
+                }
+                #[cfg(target_os = "linux")]
+                if adopted_generated && measured.multiply_linked {
+                    let (fresh, proof) = fs::measure_closed_links(path)?;
+                    if fresh.protected_metadata {
+                        return Err(blocked("protected_source_or_credentials"));
+                    }
+                    if fresh.nested_git {
+                        return Err(blocked("nested_repository"));
+                    }
+                    if fresh != measured {
+                        return Err(blocked("activity_changed"));
+                    }
+                    if processes_reference_with_identities(&r.private_aliases, &proof.identities())?
+                    {
+                        return Err(blocked("active_process"));
+                    }
+                    proof.validate()?;
                 }
                 Ok(())
             }
@@ -504,6 +554,16 @@ impl Backend for HostBackend {
                         self.native_backup_root_identity(r, root, context)?,
                     )
                 } else {
+                    #[cfg(target_os = "linux")]
+                    if revalidate::adopted_generated(r, context) {
+                        return fs::remove_generated_tree(path, (*device, *inode), |identities| {
+                            if processes_reference_with_identities(&r.private_aliases, identities)?
+                            {
+                                return Err(blocked("active_process"));
+                            }
+                            Ok(())
+                        });
+                    }
                     fs::remove_tree(
                         path,
                         (*device, *inode),
@@ -791,9 +851,30 @@ fn git_bytes_with_stderr_limit(
 }
 
 pub(crate) fn processes_reference(paths: &[PathBuf]) -> Result<bool, ProtocolError> {
-    if paths.is_empty() {
+    processes_reference_with_identities(paths, &BTreeSet::new())
+}
+
+fn processes_reference_with_identities(
+    paths: &[PathBuf],
+    identities: &BTreeSet<(u64, u64)>,
+) -> Result<bool, ProtocolError> {
+    use std::os::unix::fs::MetadataExt;
+    if paths.is_empty() && identities.is_empty() {
         return Ok(false);
     }
+    #[cfg(target_os = "linux")]
+    let mapped = identities
+        .iter()
+        .map(|(device, inode)| {
+            (
+                u64::from(libc::major(*device)),
+                u64::from(libc::minor(*device)),
+                *inode,
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    #[cfg(not(target_os = "linux"))]
+    let mapped = BTreeSet::<(u64, u64, u64)>::new();
     let entries =
         std::fs::read_dir("/proc").map_err(|_| unavailable("process_inventory_unavailable"))?;
     let own = std::process::id();
@@ -829,6 +910,21 @@ pub(crate) fn processes_reference(paths: &[PathBuf]) -> Result<bool, ProtocolErr
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
         }
         for link in links {
+            if !identities.is_empty() {
+                match std::fs::metadata(&link) {
+                    Ok(metadata) if identities.contains(&(metadata.dev(), metadata.ino())) => {
+                        return Ok(true);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ESRCH)
+                            || matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                            ) => {}
+                    Err(_) => return Err(unavailable("process_inventory_incomplete")),
+                }
+            }
             match std::fs::read_link(link) {
                 Ok(target) if paths.iter().any(|p| target == *p || target.starts_with(p)) => {
                     return Ok(true);
@@ -846,6 +942,24 @@ pub(crate) fn processes_reference(paths: &[PathBuf]) -> Result<bool, ProtocolErr
         match std::fs::read_to_string(root.join("maps")) {
             Ok(maps) => {
                 for line in maps.lines() {
+                    if !mapped.is_empty() {
+                        let fields = line.split_whitespace().take(5).collect::<Vec<_>>();
+                        let device = fields
+                            .get(3)
+                            .and_then(|s| s.split_once(':'))
+                            .ok_or_else(|| unavailable("process_inventory_incomplete"))?;
+                        let major = u64::from_str_radix(device.0, 16)
+                            .map_err(|_| unavailable("process_inventory_incomplete"))?;
+                        let minor = u64::from_str_radix(device.1, 16)
+                            .map_err(|_| unavailable("process_inventory_incomplete"))?;
+                        let inode = fields
+                            .get(4)
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .ok_or_else(|| unavailable("process_inventory_incomplete"))?;
+                        if mapped.contains(&(major, minor, inode)) {
+                            return Ok(true);
+                        }
+                    }
                     if let Some(position) = line.find('/') {
                         let path = Path::new(&line[position..]);
                         if paths.iter().any(|p| path == p || path.starts_with(p)) {
