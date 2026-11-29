@@ -426,7 +426,7 @@ fn historical_reader(root: &Path) -> Vec<u8> {
     output.stdout
 }
 
-fn relative_reference(root: &Path, target: &Path) -> String {
+pub(super) fn relative_reference(root: &Path, target: &Path) -> String {
     let shared = root
         .components()
         .zip(target.components())

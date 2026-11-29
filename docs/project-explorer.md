@@ -180,6 +180,8 @@ own coordinated relocation; a parent receipt cannot rewrite its identity.
 Existing version-1 through version-4 receipts keep their original meaning.
 This submodule support does not permit cross-device copy retirement or a
 linked-checkout move whose submodule administration remains outside that move.
+It also does not apply to a bind retarget, where the repository data remains
+on its backing storage and the existing version-3 rules still apply.
 
 New same-filesystem relocation receipts may preserve a stopped process profile
 that never acquired a native unit or generation, but only after a complete
@@ -190,8 +192,11 @@ that row is retained and never becomes an activation or Git identity. An
 unknown unit, foreign prefix, descendant, current or rollback generation,
 missing input, active reader, or ambiguous schema remains protected. Existing
 receipts keep their prior unloaded-unit behavior.
-It also does not apply to a bind retarget, where the repository data remains
-on its backing storage and the existing version-3 rules still apply.
+Saved inputs are validated after selecting the affected deployment, so an
+unrelated historical recipe does not block an otherwise independent move.
+Pending draft receipts continue to verify their recorded deployment and secret
+roots. New unbound-process and independent-origin runtime proofs also pin the
+instance prefix.
 
 New parent-rename receipts can preserve a previously uninspected historical
 checkout record whose folder contains only verified terminal governed-test data.
@@ -207,6 +212,25 @@ and refused. It applies only to an inode-preserving parent rename, with no new
 cross-device retirement or bind-retarget permission. Existing receipts cannot
 acquire the new history proof after preparation; unrelated external historical
 paths stay unchanged.
+
+An inode-preserving linked-checkout rename can update only the source origins
+of independently serving current and rollback generations. The first supported
+case requires the original declaration worktree to remain absent, both retained
+checkouts to have their exact recorded detached Git commits and private index
+state, and all application/input paths to remain outside the move. Running
+process bindings and an owned persistent PostgreSQL container keep their PIDs,
+image, endpoint and named-volume identities. The persistent generation-zero
+binding retains its original native creation label even when that old checkout
+receipt has expired; no history is invented. Metadata, saved inputs, ports and
+grants are pinned and rechecked before only the matching origin paths and their
+recorded path alias are committed. No stop, start, apply or desired-state change is
+performed by relocation. Queued/active mutations refuse preparation; the
+existing mutation guards and a second pending check fence later actions, while
+explicit stop and authorized Compose recovery keep their existing controls.
+Private retained Git administration is inspected with a 64-MiB, 4,096-entry,
+ten-second bound, with no partial proof. Root moves, bind retargets, copies,
+missing current/rollback/origin inputs, unknown bindings and actual source
+readers retain their refusal. Existing receipts retain their preparation rules.
 
 Saved process profiles from the earlier component schema remain readable when
 they have the exact known process fields and an unused `compose_file: null`.

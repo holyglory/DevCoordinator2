@@ -97,6 +97,7 @@ pub struct Registry {
     installer_relocation: bool,
     installer_snapshot_paths: std::collections::BTreeSet<PathBuf>,
     deployment_inputs: Option<relocation::DeploymentInputContext>,
+    deployment_mutations: Arc<crate::deployments::MutationLocks>,
 }
 
 impl Registry {
@@ -149,12 +150,17 @@ impl Registry {
             installer_relocation: false,
             installer_snapshot_paths: Default::default(),
             deployment_inputs: None,
+            deployment_mutations: Arc::new(crate::deployments::MutationLocks::default()),
         }
     }
 
     pub(crate) fn with_deployment_inputs(mut self, config: &crate::config::Config) -> Self {
         self.deployment_inputs = Some(relocation::DeploymentInputContext::from_config(config));
         self
+    }
+
+    pub(crate) fn deployment_mutation_locks(&self) -> Arc<crate::deployments::MutationLocks> {
+        Arc::clone(&self.deployment_mutations)
     }
 
     pub fn register(

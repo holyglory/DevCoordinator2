@@ -4,6 +4,7 @@ use super::*;
 mod draft;
 mod inputs;
 mod native;
+mod origins;
 mod scoped_inputs;
 mod unbound;
 
@@ -17,6 +18,7 @@ pub(super) struct DraftPolicy<'a> {
     pub test_references: Option<&'a std::sync::Mutex<Vec<TestReference>>>,
     pub expected_test_references: Option<&'a [TestReference]>,
     pub allow_unbound_failed_process: bool,
+    pub allow_independent_origins: bool,
 }
 
 pub(super) fn require_supported_transfer(
@@ -24,6 +26,15 @@ pub(super) fn require_supported_transfer(
     consumers: &[RelocationConsumer],
 ) -> Result<(), ProtocolError> {
     super::compose_rebind::require_supported_copy(copied, consumers)?;
+    if copied
+        && consumers
+            .iter()
+            .any(|consumer| consumer.snapshot_version == 3)
+    {
+        return Err(blocked(
+            "independent generation origins require an inode-preserving linked checkout rename",
+        ));
+    }
     if copied
         && consumers.iter().any(|consumer| {
             consumer.components.iter().any(|component| {
@@ -122,7 +133,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2))
+        .any(|consumer| !matches!(consumer.snapshot_version, 1..=3))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
@@ -271,29 +282,6 @@ fn collect_for_at(
         let specification: serde_json::Value = serde_json::from_str(&spec_json).map_err(|_| {
             DatabaseError::Domain(blocked("saved deployment specification is invalid"))
         })?;
-        if draft_policy.allow_unbound_failed_process {
-            if specification
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                != Some(name.as_str())
-                || specification
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(source.as_str())
-            {
-                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
-            }
-            let components = specification.get("components").ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is unavailable",
-                ))
-            })?;
-            crate::repository_config::decode_saved_components(components).map_err(|_| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is invalid",
-                ))
-            })?;
-        }
         let mut query = connection.prepare("SELECT number,path,commit_hash,dirty,fingerprint,state FROM generations WHERE deployment_id=$1 ORDER BY number")?;
         let generations = query
             .query_map([&deployment_id], |row| {
@@ -371,18 +359,19 @@ fn collect_for_at(
                 relocated,
             )?
         };
-        let selected = (owner_repository == repository_id
+        let direct = (owner_repository == repository_id
             && (owner_worktree == worktree_id || moves_repository_root))
             || path_bound(&source_path, old)
             || generation_paths
                 .iter()
                 .any(|(_, path)| path_bound(path, old))
-            || generation_origins
-                .iter()
-                .any(|(_, id, path)| id == worktree_id || path_bound(path, old))
             || value_bound(&specification, old)
-            || configuration_bound
-            || native::references(&components, old)?;
+            || configuration_bound;
+        let origin_reference = generation_origins
+            .iter()
+            .any(|(_, id, path)| id == worktree_id || path_bound(path, old));
+        let native_reference = !direct && native::references(&components, old)?;
+        let selected = direct || origin_reference || native_reference;
         if let Some(scoped) = scoped
             && !scoped.test_roots.is_empty()
         {
@@ -409,32 +398,55 @@ fn collect_for_at(
         if !selected {
             continue;
         }
-        if draft_policy.allow_unbound_failed_process
+        if draft_policy.allow_independent_origins
+            && !moves_repository_root
+            && !direct
+            && origin_reference
+            && !native_reference
             && owner_repository == repository_id
-            && owner_worktree == worktree_id
-            && state == "stopped"
+            && source == "checkout"
+            && state == "running"
         {
-            if specification
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                != Some(name.as_str())
-                || specification
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(source.as_str())
-            {
-                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
-            }
-            let components = specification.get("components").ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is unavailable",
-                ))
-            })?;
-            crate::repository_config::decode_saved_components(components).map_err(|_| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is invalid",
-                ))
-            })?;
+            let proof = origins::verify(
+                connection,
+                origins::Candidate {
+                    deployment: &deployment_id,
+                    repository: &owner_repository,
+                    worktree: &owner_worktree,
+                    name: &name,
+                    uid,
+                    source_path: &source_path,
+                    specification: &specification,
+                    spec_fingerprint: &spec_fingerprint,
+                    generations: &generations,
+                    origins: &generation_origins,
+                    current: current_generation,
+                    previous: previous_generation,
+                    moving_worktree: worktree_id,
+                    old,
+                    context: draft_policy.inputs,
+                },
+                &mut components,
+            )?;
+            consumers.push(RelocationConsumer {
+                deployment_id,
+                worktree_id: owner_worktree,
+                current_generation,
+                previous_generation,
+                spec_fingerprint,
+                specification,
+                generation_paths,
+                components,
+                repository_id: owner_repository,
+                state,
+                source,
+                generation_origins,
+                snapshot_version: 3,
+                record_fingerprint: proof.record,
+                input_fingerprint: proof.inputs,
+                owner_uid: uid,
+            });
+            continue;
         }
         if state != "stopped" {
             return Err(blocked(
@@ -618,7 +630,7 @@ pub(super) fn collect_with_draft(
     allow_rebind: bool,
     policy: DraftPolicy<'_>,
 ) -> Result<Vec<RelocationConsumer>, DatabaseError> {
-    if !policy.enabled && !policy.scoped_configuration {
+    if !policy.enabled && !policy.scoped_configuration && !policy.allow_independent_origins {
         return collect_mode(
             connection,
             repository,

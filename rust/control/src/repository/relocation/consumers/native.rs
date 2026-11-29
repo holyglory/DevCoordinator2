@@ -478,9 +478,61 @@ fn verify_container_identity(
     worktree: &str,
     component: &RelocationComponent,
 ) -> Result<(), DatabaseError> {
+    verify_container_ownership(info, identity, deployment, repository, worktree, component)?;
+    if info
+        .pointer("/State/Running")
+        .and_then(serde_json::Value::as_bool)
+        != Some(false)
+        || info
+            .pointer("/State/Paused")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || info
+            .pointer("/State/Restarting")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return Err(blocked("deployment container is active despite its stopped record").into());
+    }
+    Ok(())
+}
+
+fn verify_container_ownership(
+    info: &serde_json::Value,
+    identity: &ExactContainerId,
+    deployment: &str,
+    repository: &str,
+    worktree: &str,
+    component: &RelocationComponent,
+) -> Result<(), DatabaseError> {
     let generation = component
         .generation
-        .map(|generation| generation.to_string());
+        .ok_or_else(|| {
+            DatabaseError::Domain(blocked(
+                "deployment container ownership differs from its recorded identity",
+            ))
+        })?
+        .to_string();
+    verify_container_owner_labels(
+        info,
+        identity,
+        deployment,
+        repository,
+        worktree,
+        &component.name,
+        &generation,
+    )
+}
+
+pub(super) fn verify_container_owner_labels(
+    info: &serde_json::Value,
+    identity: &ExactContainerId,
+    deployment: &str,
+    repository: &str,
+    worktree: &str,
+    component: &str,
+    generation: &str,
+) -> Result<(), DatabaseError> {
     if info.get("Id").and_then(serde_json::Value::as_str) != Some(identity.as_str())
         || info
             .pointer("/Config/Labels/devcoordinator2.deployment")
@@ -497,31 +549,15 @@ fn verify_container_identity(
         || info
             .pointer("/Config/Labels/devcoordinator2.component")
             .and_then(serde_json::Value::as_str)
-            != Some(component.name.as_str())
-        || generation.is_none()
+            != Some(component)
         || info
             .pointer("/Config/Labels/devcoordinator2.generation")
             .and_then(serde_json::Value::as_str)
-            != generation.as_deref()
+            != Some(generation)
     {
         return Err(
             blocked("deployment container ownership differs from its recorded identity").into(),
         );
-    }
-    if info
-        .pointer("/State/Running")
-        .and_then(serde_json::Value::as_bool)
-        != Some(false)
-        || info
-            .pointer("/State/Paused")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || info
-            .pointer("/State/Restarting")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-    {
-        return Err(blocked("deployment container is active despite its stopped record").into());
     }
     Ok(())
 }
