@@ -178,7 +178,13 @@ pub(super) fn verify(
                 blocked("retained deployment configuration no longer declares its source").into(),
             );
         }
-        if root == source && declared.canonical(source_kind) != *specification {
+        let saved = crate::repository_config::normalized_saved_specification(specification)
+            .map_err(|_| {
+                DatabaseError::Domain(blocked(
+                    "saved deployment component specification is invalid",
+                ))
+            })?;
+        if root == source && declared.canonical(source_kind) != saved {
             return Err(blocked("deployment source configuration changed since apply; reconcile it before relocation").into());
         }
         for relative in files(&declared.canonical(source_kind))? {

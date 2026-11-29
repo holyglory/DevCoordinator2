@@ -162,10 +162,9 @@ fn fingerprint(rows: &Rows, proof: &str) -> Result<String, ProtocolError> {
 fn saved_components(row: &Row) -> Result<Vec<ComponentSpec>, ProtocolError> {
     let value: Value = serde_json::from_str(text(row, "spec_json")?)
         .map_err(|_| invalid("invalid saved specification"))?;
-    let components: Vec<ComponentSpec> = serde_json::from_value(
+    let components = crate::repository_config::decode_saved_components(
         value
             .get("components")
-            .cloned()
             .ok_or_else(|| invalid("saved component specifications are missing"))?,
     )
     .map_err(|_| invalid("invalid saved component specifications"))?;

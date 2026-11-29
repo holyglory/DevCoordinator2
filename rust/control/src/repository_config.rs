@@ -153,6 +153,78 @@ pub struct ComponentSpec {
     pub tcp: Option<String>,
 }
 
+mod saved_process;
+
+pub(crate) fn decode_saved_components(
+    value: &JsonValue,
+) -> Result<Vec<ComponentSpec>, RepositoryConfigError> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| RepositoryConfigError::new("saved component inventory is unavailable"))?;
+    let legacy = values
+        .iter()
+        .any(|value| value.get("compose_file").is_some());
+    if legacy
+        && values
+            .iter()
+            .any(|value| value.get("compose_file").is_none())
+    {
+        return Err(RepositoryConfigError::new(
+            "saved legacy component inventory mixes schema forms",
+        ));
+    }
+    let components = values
+        .iter()
+        .map(saved_process::decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    if legacy {
+        let mut names = std::collections::BTreeSet::new();
+        if components.iter().enumerate().any(|(index, component)| {
+            component.order != index || !names.insert(component.name.clone())
+        }) {
+            return Err(RepositoryConfigError::new(
+                "saved legacy process component inventory is ambiguous",
+            ));
+        }
+    }
+    Ok(components)
+}
+
+/// Normalize only known historical option defaults for comparison in memory.
+/// The authoritative saved JSON and its original fingerprints stay untouched.
+pub(crate) fn normalized_saved_specification(
+    value: &JsonValue,
+) -> Result<JsonValue, RepositoryConfigError> {
+    let mut normalized = value.clone();
+    let components = value
+        .get("components")
+        .ok_or_else(|| RepositoryConfigError::new("saved component inventory is unavailable"))?;
+    if components.as_array().is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| value.get("compose_file").is_some())
+    }) {
+        decode_saved_components(components)?;
+    }
+    normalized["components"] = JsonValue::Array(
+        components
+            .as_array()
+            .ok_or_else(|| RepositoryConfigError::new("saved component inventory is unavailable"))?
+            .iter()
+            .map(|component| {
+                if component.get("compose_file").is_some() {
+                    serde_json::to_value(saved_process::decode(component)?).map_err(|_| {
+                        RepositoryConfigError::new("saved component normalization failed")
+                    })
+                } else {
+                    Ok(component.clone())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    Ok(normalized)
+}
+
 impl ComponentSpec {
     pub fn is_finite_workload(&self) -> bool {
         self.kind == ComponentKind::Compose
