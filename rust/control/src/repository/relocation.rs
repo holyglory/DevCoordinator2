@@ -1135,14 +1135,20 @@ impl Registry {
         // Only a physical same-filesystem move of the complete common Git
         // directory can preserve contained submodule administration. A bind
         // retarget and a cross-device copy retain their established proofs.
+        #[cfg(target_os = "linux")]
+        let terminal_runtime_ipc = !copied && bind.is_none() && terminal_ipc::prepare(&old)?;
+        #[cfg(not(target_os = "linux"))]
+        let terminal_runtime_ipc = false;
         let fingerprint_version = if copied {
             4
+        } else if terminal_runtime_ipc {
+            6
         } else if moves_repository_root && bind.is_none() {
             5
         } else {
             3
         };
-        if fingerprint_version == 5 {
+        if fingerprint_version >= 5 {
             self.database
                 .read(|connection| {
                     nested_registration_interest(connection, &worktree_id, &old, &new)
@@ -1444,6 +1450,11 @@ impl Registry {
         if native.copied && native.copy_proof.is_none() {
             return Err(blocked(
                 "cross-filesystem relocation is unavailable; preserve both source and copy until a content-pinned recovery workflow is implemented",
+            ));
+        }
+        if native.fingerprint_version == 6 && (native.copied || native.bind.is_some()) {
+            return Err(blocked(
+                "terminal runtime IPC can be preserved only by a physical same-filesystem rename",
             ));
         }
         let old = Path::new(&receipt.old_path);
@@ -2042,6 +2053,14 @@ fn relocation_fingerprint(
             execution_owner,
         );
     }
+    if version == 6 {
+        return fingerprint_v3::fingerprint_terminal(
+            source,
+            repository_root,
+            native,
+            execution_owner,
+        );
+    }
     if version > 3 {
         return Err(blocked(
             "stored relocation fingerprint version is unsupported",
@@ -2343,6 +2362,8 @@ fn lower_hex(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "linux")]
 mod fingerprint_v3;
+#[cfg(target_os = "linux")]
+pub(super) mod terminal_ipc;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn preserved_payload_fingerprint(path: &Path) -> Result<String, ProtocolError> {

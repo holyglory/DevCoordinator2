@@ -1,0 +1,600 @@
+//! Real accepted runs leave actual stale sockets/FIFOs; no replacement run is started.
+use super::*;
+
+struct Holder {
+    child: Child,
+    _control: UnixStream,
+}
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn holder(world: &World, mode: &str, network: &str, endpoint: &Path) -> Result<Holder, String> {
+    let gate_path = world.base.join(format!("ipc-{mode}-{network}-ready.sock"));
+    let gate = std::os::unix::net::UnixListener::bind(&gate_path).map_err(|e| e.to_string())?;
+    chown_path(
+        &gate_path,
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+    )?;
+    let child = Command::new(&world.harness.fixture)
+        .args(["hold-terminal-ipc", mode])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("FIXTURE_IPC_UID", world.harness.caller_uid.to_string())
+        .env("FIXTURE_IPC_GID", world.harness.caller_gid.to_string())
+        .env("FIXTURE_IPC_NETWORK", network)
+        .env("FIXTURE_IPC_ENDPOINT", endpoint)
+        .env("FIXTURE_IPC_GATE", &gate_path)
+        .current_dir(&world.base)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(
+            File::create(world.base.join(format!("ipc-{mode}-{network}.log")))
+                .map_err(|e| e.to_string())?,
+        )
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut held = Holder {
+        child,
+        _control: UnixStream::pair().map_err(|e| e.to_string())?.0,
+    };
+    held._control = await_database_case(&gate)?;
+    Ok(held)
+}
+
+fn refused(world: &World, request: &Value, reason: &str) -> Result<(), String> {
+    let reply = world.call("project.checkout.relocate.prepare", request.clone())?;
+    ensure!(
+        reply["ok"] == false
+            && reply["error"]["code"] == "configuration_conflict"
+            && reply["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains(reason)),
+        "terminal runtime refusal did not preserve its expected guard: {}",
+        bounded_json(&reply)
+    );
+    Ok(())
+}
+
+fn same_mtime(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    let name =
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    let times = [
+        libc::timespec {
+            tv_sec: metadata.atime(),
+            tv_nsec: metadata.atime_nsec(),
+        },
+        libc::timespec {
+            tv_sec: metadata.mtime(),
+            tv_nsec: metadata.mtime_nsec(),
+        },
+    ];
+    ensure!(
+        unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0,
+        "cannot restore fixture endpoint timestamp"
+    );
+    Ok(())
+}
+
+fn retained_state(root: &Path) -> Result<BTreeMap<PathBuf, Value>, String> {
+    let mut pending = vec![root.to_owned()];
+    let mut state = BTreeMap::new();
+    while let Some(path) = pending.pop() {
+        ensure!(
+            state.len() < 4096,
+            "fixture run tree exceeded its review bound"
+        );
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let content = if metadata.is_file() {
+            sha256_hex(&fs::read(&path).map_err(|e| e.to_string())?)
+        } else if metadata.file_type().is_symlink() {
+            sha256_hex(
+                fs::read_link(&path)
+                    .map_err(|e| e.to_string())?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            )
+        } else {
+            String::new()
+        };
+        state.insert(path.strip_prefix(root).map_err(|e|e.to_string())?.to_owned(),json!({"dev":metadata.dev(),"ino":metadata.ino(),"mode":metadata.mode(),"uid":metadata.uid(),"gid":metadata.gid(),"links":metadata.nlink(),"sha256":content}));
+        if metadata.is_dir() {
+            for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                pending.push(entry.map_err(|e| e.to_string())?.path());
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn negative_guards(
+    world: &mut World,
+    request: &Value,
+    endpoints: &[PathBuf],
+) -> Result<(), String> {
+    let socket = endpoints
+        .iter()
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket()))
+        .ok_or("fixture socket missing")?;
+    let fifo = endpoints
+        .iter()
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_fifo()))
+        .ok_or("fixture FIFO missing")?;
+    let source = Path::new(
+        request["old_path"]
+            .as_str()
+            .ok_or("fixture source missing")?,
+    );
+    let summary: Value = serde_json::from_slice(
+        &fs::read(source.join(".devcoordinator/test/current/summary.json"))
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let run = source
+        .join(".devcoordinator/test/logs/runs")
+        .join(summary["run_id"].as_str().ok_or("fixture run missing")?);
+    let pending = run.join("finalization.pending");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)
+        .map_err(|e| e.to_string())?;
+    chown_path(&pending, world.harness.caller_uid, world.harness.caller_gid)?;
+    let finalizing = refused(world, request, "log finalization is still pending");
+    fs::remove_file(&pending).map_err(|e| e.to_string())?;
+    finalizing?;
+    {
+        let _lease = holder(world, "run-lease", "", &run.join("active.lock"))?;
+        refused(world, request, "log lease is still active")?;
+    }
+    for network in ["private", "detached"] {
+        let original = fs::symlink_metadata(socket).map_err(|e| e.to_string())?;
+        let saved = world.base.join(format!("saved-{network}-socket"));
+        fs::rename(socket, &saved).map_err(|e| e.to_string())?;
+        let test = (|| {
+            let _live = holder(world, "socket", network, socket)?;
+            same_mtime(socket, &original)?;
+            refused(world, request, "UNIX socket")
+        })();
+        if socket.exists() {
+            fs::remove_file(socket).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&saved, socket).map_err(|e| e.to_string())?;
+        test?;
+    }
+    let alias = world.base.join("terminal-fifo-alias");
+    fs::hard_link(fifo, &alias).map_err(|e| e.to_string())?;
+    let test = (|| {
+        let _held = holder(world, "fifo", "", &alias)?;
+        fs::remove_file(&alias).map_err(|e| e.to_string())?;
+        ensure!(
+            fs::symlink_metadata(fifo)
+                .map_err(|e| e.to_string())?
+                .nlink()
+                == 1,
+            "fixture did not unlink its external alias"
+        );
+        refused(world, request, "open descriptor or deleted alias")
+    })();
+    if alias.exists() {
+        fs::remove_file(&alias).map_err(|e| e.to_string())?;
+    }
+    test?;
+    chown_path(fifo, 0, 0)?;
+    let changed_owner = refused(world, request, "ownership or state");
+    chown_path(fifo, world.harness.caller_uid, world.harness.caller_gid)?;
+    changed_owner?;
+    fs::hard_link(fifo, &alias).map_err(|e| e.to_string())?;
+    let linked = refused(world, request, "ownership or state");
+    fs::remove_file(&alias).map_err(|e| e.to_string())?;
+    linked?;
+    let unrelated = fifo.parent().unwrap().join("ordinary-user-pipe");
+    run_status("mkfifo", &[unrelated.to_str().ok_or("invalid FIFO path")?])?;
+    chown_path(
+        &unrelated,
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+    )?;
+    let unknown = refused(world, request, "special file");
+    fs::remove_file(unrelated).map_err(|e| e.to_string())?;
+    unknown?;
+    world
+        .measurements
+        .insert("terminal_runtime_refusal_guards".into(), 8);
+    Ok(())
+}
+
+pub(super) fn passed(world: &mut World) -> Result<(), String> {
+    journey(world, "passed")
+}
+pub(super) fn failed(world: &mut World) -> Result<(), String> {
+    journey(world, "failed")
+}
+pub(super) fn replaced(world: &mut World) -> Result<(), String> {
+    journey(world, "replaced")
+}
+
+fn journey(world: &mut World, profile: &str) -> Result<(), String> {
+    let outcome = if profile == "failed" {
+        "failed"
+    } else {
+        "passed"
+    };
+    let short = tempfile::Builder::new()
+        .prefix("i6-")
+        .tempdir_in("/var/tmp")
+        .map_err(|e| e.to_string())?;
+    fs::set_permissions(short.path(), fs::Permissions::from_mode(0o711))
+        .map_err(|e| e.to_string())?;
+    let padding = 31usize
+        .saturating_sub(short.path().as_os_str().as_encoded_bytes().len() + 1)
+        .max(1);
+    let source = short.path().join("s".repeat(padding));
+    if outcome == "failed" {
+        let common = short.path().join("common");
+        fs::rename(&world.repo, &common).map_err(|e| e.to_string())?;
+        run_as(
+            world.harness.caller_uid,
+            world.harness.caller_gid,
+            &common,
+            "/usr/bin/git",
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture base",
+            ],
+            &world.base,
+        )?;
+        fs::create_dir(&source).map_err(|e| e.to_string())?;
+        chown_path(&source, world.harness.caller_uid, world.harness.caller_gid)?;
+        run_as(
+            world.harness.caller_uid,
+            world.harness.caller_gid,
+            &common,
+            "/usr/bin/git",
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "ipc-linked",
+                source.to_str().ok_or("fixture source path invalid")?,
+            ],
+            &world.base,
+        )?;
+    } else {
+        fs::rename(&world.repo, &source).map_err(|e| e.to_string())?;
+    }
+    world.repo = source.clone();
+    let target = short.path().join("moved");
+    let result = (|| {
+        let mut command = vec![
+            world.harness.fixture.to_string_lossy().into_owned(),
+            "terminal-dotnet-ipc".into(),
+            outcome.into(),
+        ];
+        let producer_gate = if profile == "passed" {
+            let (gate, path) = database_case_gate(world)?;
+            command.push(path.to_string_lossy().into_owned());
+            Some(gate)
+        } else {
+            None
+        };
+        world.write_config(&format!("schema=2\n[test.ipc]\ntimeout_seconds=60\n[[test.ipc.check]]\nname=\"runtime\"\ntier=\"development\"\ncommand={}\n",command_json(&command)?))?;
+        world.write_owned(".gitignore", ".devcoordinator/\n")?;
+        let registered = data(&world.call("repository.register", json!({"path":source}))?)?.clone();
+        let project=data(&world.call("project.configure",json!({"expected_revision":0,"name":"Terminal runtime fixture","slug":"terminal-runtime-fixture","roots":[{"kind":"source","label":"Source","path":short.path()}],"repositories":[{"repository_id":registered["repository_id"],"name":"Fixture","physical_repository_ids":[registered["repository_id"]]}]}))?)?.clone();
+        let project_id = project
+            .get("project_id")
+            .or_else(|| project.get("project").and_then(|p| p.get("project_id")))
+            .and_then(Value::as_str)
+            .ok_or("fixture project ID missing")?;
+        let started = world.start_fresh(
+            json!({"path":source,"test":"ipc","tier":"development"}),
+            None,
+        )?;
+        let producer = if let Some(gate) = producer_gate {
+            let mut emitting = await_database_case(&gate)?;
+            let live = holder(world, "producer", "", &world.base)?;
+            let stat = fs::read_to_string(format!("/proc/{}/stat", live.child.id()))
+                .map_err(|e| e.to_string())?;
+            let ticks = stat
+                .rsplit_once(')')
+                .and_then(|(_, s)| s.split_whitespace().nth(19))
+                .ok_or("producer start ticks missing")?
+                .parse::<u64>()
+                .map_err(|e| e.to_string())?;
+            writeln!(
+                emitting,
+                "{}",
+                serde_json::to_string(&(live.child.id(), ticks)).map_err(|e| e.to_string())?
+            )
+            .map_err(|e| e.to_string())?;
+            Some(live)
+        } else {
+            None
+        };
+        let finished = world.wait_run_status(&started, &[outcome], Duration::from_secs(90))?;
+        ensure!(
+            finished["status"] == outcome,
+            "real governed runtime did not finish with its expected outcome"
+        );
+        let run_path = source.join(".devcoordinator/test/logs/runs").join(
+            finished["run_id"]
+                .as_str()
+                .ok_or("fixture run ID missing")?,
+        );
+        wait_for_value(
+            "actual governed run log finalization",
+            Duration::from_secs(90),
+            || {
+                let status = data(&world.call("test.status", json!({"path":source}))?)?.clone();
+                Ok((status["run_id"] == finished["run_id"]
+                    && !run_path.join("finalization.pending").exists())
+                .then_some(status))
+            },
+        )?;
+        let current = source.join(".devcoordinator/test/current");
+        let scratch = current.join("scratch");
+        let endpoint_paths = fs::read_dir(&scratch)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("dotnet-diagnostic-")
+                    || e.file_name()
+                        .to_string_lossy()
+                        .starts_with("clr-debug-pipe-")
+            })
+            .map(|e| e.path())
+            .collect::<Vec<_>>();
+        ensure!(
+            endpoint_paths.len() == 3,
+            "fixture did not create its real runtime triplet"
+        );
+        let copy = data(&world.call(
+            "project.checkout.get",
+            json!({"project_id":project_id,"worktree_id":registered["worktree_id"]}),
+        )?)?
+        .clone();
+        let mut request = json!({"project_id":project_id,"repository_id":registered["repository_id"],"worktree_id":registered["worktree_id"],"old_path":source,"new_path":target,"expected_checkout_revision":copy["revision"],"idempotency_key":"preserve-terminal-runtime"});
+        if producer.is_some() {
+            refused(world, &request, "producer is still active")?;
+            world
+                .measurements
+                .insert("active_producer_refusals".into(), 1);
+        }
+        drop(producer);
+        let _unrelated = if profile == "passed" {
+            Some(holder(world, "unbound", "", &world.base)?)
+        } else {
+            None
+        };
+        if profile == "passed" {
+            negative_guards(world, &request, &endpoint_paths)?;
+        }
+        // Materialize the existing log service's empty advisory-lock file
+        // before independently snapshotting the run. Its first background
+        // creation is bookkeeping, not a lost or rewritten retained log.
+        drop(
+            devcoordinator2_executor_core::log_query::lock_retention(&source)
+                .map_err(|e| e.to_string())?,
+        );
+        let identities = endpoint_paths
+            .iter()
+            .map(|p| {
+                fs::symlink_metadata(p).map(|m| {
+                    (
+                        p.file_name().unwrap().to_owned(),
+                        m.dev(),
+                        m.ino(),
+                        m.mode(),
+                        m.uid(),
+                        m.gid(),
+                        m.nlink(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let summary = fs::read(current.join("summary.json")).map_err(|e| e.to_string())?;
+        let report = fs::read(current.join("check-report.json")).map_err(|e| e.to_string())?;
+        let original =
+            fs::read(scratch.join("retained-user-output.txt")).map_err(|e| e.to_string())?;
+        let retained = retained_state(&source.join(".devcoordinator/test"))?;
+        write_private_json(
+            &world.base.join("retained-state-before.json"),
+            &json!(retained),
+        )?;
+        let prepared =
+            data(&world.call("project.checkout.relocate.prepare", request.clone())?)?.clone();
+        let version:u32=world.authority()?.read(|connection|connection.query_row("SELECT (native_json->>'fingerprint_version')::integer FROM repository_relocations WHERE relocation_id=$1",[prepared["relocation_id"].as_str().unwrap()],|row|row.get(0)).map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;
+        ensure!(
+            version == 6,
+            "terminal runtime did not select its explicit version-6 proof"
+        );
+        fs::rename(&source, &target).map_err(|e| e.to_string())?;
+        world.repo = target.clone();
+        run_status(
+            "git",
+            &["-C", target.to_str().unwrap(), "worktree", "repair"],
+        )?;
+        let mut reference = json!({"relocation_id":prepared["relocation_id"],"expected_fingerprint":prepared["fingerprint"]});
+        if profile == "replaced" {
+            let fifo = target.join(".devcoordinator/test/current/scratch").join(
+                identities
+                    .iter()
+                    .find(|(_, _, _, mode, _, _, _)| mode & libc::S_IFMT == libc::S_IFIFO)
+                    .ok_or("fixture FIFO missing")?
+                    .0
+                    .clone(),
+            );
+            let original = fs::symlink_metadata(&fifo).map_err(|e| e.to_string())?;
+            let preserved = world.base.join("preserved-original-ipc-fifo");
+            fs::rename(&fifo, &preserved).map_err(|e| e.to_string())?;
+            run_status(
+                "mkfifo",
+                &[
+                    "-m",
+                    "700",
+                    fifo.to_str().ok_or("fixture FIFO path invalid")?,
+                ],
+            )?;
+            chown_path(&fifo, original.uid(), original.gid())?;
+            same_mtime(&fifo, &original)?;
+            for operation in [
+                "project.checkout.relocate.verify",
+                "project.checkout.relocate.commit",
+            ] {
+                let reply = world.call(operation, reference.clone())?;
+                ensure!(
+                    reply["ok"] == false
+                        && reply["error"]["code"] == "configuration_conflict"
+                        && reply["error"]["message"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("do not match the prepared source")),
+                    "a same-name replacement runtime endpoint reached verify or commit: {}",
+                    bounded_json(&reply)
+                );
+            }
+            ensure!(
+                fs::symlink_metadata(&preserved)
+                    .map_err(|e| e.to_string())?
+                    .ino()
+                    == original.ino(),
+                "original runtime FIFO was not retained"
+            );
+            world
+                .measurements
+                .insert("replaced_runtime_verify_and_commit_refusals".into(), 2);
+            return Ok(());
+        }
+        data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
+        if profile == "failed" {
+            world.stop_daemon(false)?;
+            world.start_daemon(None, None, None)?;
+            data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
+            fs::rename(&target, &source).map_err(|e| e.to_string())?;
+            world.repo = source.clone();
+            run_status(
+                "git",
+                &["-C", source.to_str().unwrap(), "worktree", "repair"],
+            )?;
+            let cancelled =
+                data(&world.call("project.checkout.relocate.cancel", reference.clone())?)?.clone();
+            ensure!(
+                cancelled["state"] == "cancelled" && !target.exists(),
+                "restored terminal-run move did not cancel"
+            );
+            ensure!(
+                retained_state(&source.join(".devcoordinator/test"))? == retained,
+                "restoring the source changed its retained run"
+            );
+            let restored = data(&world.call("test.status", json!({"path":source}))?)?.clone();
+            ensure!(
+                restored["run_id"] == finished["run_id"] && restored["status"] == outcome,
+                "restored test evidence became unavailable"
+            );
+            request["idempotency_key"] = json!("terminal-runtime-after-restoration");
+            let refreshed = data(&world.call(
+                "project.checkout.get",
+                json!({"project_id":project_id,"worktree_id":registered["worktree_id"]}),
+            )?)?
+            .clone();
+            request["expected_checkout_revision"] = refreshed["revision"].clone();
+            let retry = data(&world.call("project.checkout.relocate.prepare", request)?)?.clone();
+            fs::rename(&source, &target).map_err(|e| e.to_string())?;
+            world.repo = target.clone();
+            run_status(
+                "git",
+                &["-C", target.to_str().unwrap(), "worktree", "repair"],
+            )?;
+            reference = json!({"relocation_id":retry["relocation_id"],"expected_fingerprint":retry["fingerprint"]});
+            data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
+            world
+                .measurements
+                .insert("same_run_restore_cancel_retry".into(), 1);
+        }
+        let committed = data(&world.call("project.checkout.relocate.commit", reference)?)?.clone();
+        ensure!(
+            committed["state"] == "committed",
+            "terminal runtime relocation did not commit"
+        );
+        let moved = target.join(".devcoordinator/test/current");
+        let after_state = retained_state(&target.join(".devcoordinator/test"))?;
+        write_private_json(
+            &world.base.join("retained-state-after.json"),
+            &json!(after_state),
+        )?;
+        let changed = retained
+            .iter()
+            .filter(|(key, value)| after_state.get(*key) != Some(*value))
+            .map(|(key, _)| key)
+            .take(8)
+            .collect::<Vec<_>>();
+        ensure!(
+            after_state == retained,
+            "retained run files, logs, history or native identities changed: {:?}",
+            changed
+        );
+        world
+            .measurements
+            .insert("preserved_run_tree_entries".into(), retained.len() as u128);
+        ensure!(
+            fs::read(moved.join("summary.json")).map_err(|e| e.to_string())? == summary
+                && fs::read(moved.join("check-report.json")).map_err(|e| e.to_string())? == report
+                && fs::read(moved.join("scratch/retained-user-output.txt"))
+                    .map_err(|e| e.to_string())?
+                    == original,
+            "a retained run or ordinary file changed during relocation"
+        );
+        for (name, dev, ino, mode, uid, gid, links) in identities {
+            let m = fs::symlink_metadata(moved.join("scratch").join(name))
+                .map_err(|e| e.to_string())?;
+            ensure!(
+                (m.dev(), m.ino(), m.mode(), m.uid(), m.gid(), m.nlink())
+                    == (dev, ino, mode, uid, gid, links),
+                "runtime endpoint was recreated or removed"
+            );
+        }
+        let after = data(&world.call("test.status", json!({"path":target}))?)?.clone();
+        ensure!(
+            after["run_id"] == finished["run_id"] && after["status"] == outcome,
+            "moved real test history became unavailable"
+        );
+        world
+            .measurements
+            .insert("preserved_runtime_endpoints".into(), 3);
+        Ok(())
+    })();
+    // Keep failure evidence under the harness's exact marker-owned case root.
+    let retained = world.base.join("terminal-runtime-source");
+    let moved = target.exists();
+    fs::rename(short.path(), &retained).map_err(|e| e.to_string())?;
+    world.repo = retained.join(if moved {
+        "moved"
+    } else {
+        source.file_name().unwrap().to_str().unwrap()
+    });
+    result
+}

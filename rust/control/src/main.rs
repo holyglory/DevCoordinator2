@@ -37,6 +37,23 @@ async fn main() -> ExitCode {
     if let Some(path) = repository_config_validation_requested() {
         return validate_repository_config(&path);
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().skip(1).collect::<Vec<_>>()
+        == [std::ffi::OsString::from(
+            "--internal-terminal-ipc-unix-dump",
+        )]
+    {
+        return match devcoordinator2_control::repository::native_terminal_ipc_namespace_dump() {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("privileged terminal IPC namespace observation unavailable");
+                ExitCode::from(2)
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("storage-maintenance") {
         #[derive(clap::Parser)]
         struct Maintenance {

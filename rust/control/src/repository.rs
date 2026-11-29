@@ -1895,6 +1895,13 @@ fn database_error(error: DatabaseError) -> ProtocolError {
     .with_detail(error.to_string())
 }
 
+/// Internal read-only child used after entering a pinned kernel net namespace.
+/// It has no daemon endpoint or caller-selected process/path input.
+#[cfg(target_os = "linux")]
+pub fn native_terminal_ipc_namespace_dump() -> Result<serde_json::Value, ProtocolError> {
+    relocation::terminal_ipc::dump_current_namespace()
+}
+
 fn id_error(error: ids::IdError) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::InternalError,
