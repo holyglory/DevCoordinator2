@@ -1,5 +1,5 @@
-//! Explicit trusted-local, inactive, same-filesystem checkout relocation.
-//! Stopped Compose source bindings require the explicit reversible rebind path.
+//! Explicit trusted-local checkout relocation with identity-preserving receipts.
+//! Stopped Compose source dependencies require an explicitly reviewed rebind.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +53,7 @@ pub struct Receipt {
     pub old_path: String,
     pub new_path: String,
     pub fingerprint: String,
-    /// New plans use `rename`; historical copy receipts may retain `verified_copy`.
+    /// Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.
     #[serde(default)]
     pub method: String,
     #[serde(default)]

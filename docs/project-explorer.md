@@ -157,6 +157,24 @@ retry, so a successfully committed plan cannot lose its recovery proof.
 
 The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
+For an existing directory bind mount, preparation can return
+`retarget_bind_mount`. The backing directory and its Git data stay on the
+same filesystem. The Coordinator verifies the current mount and its single
+root-owned fstab declaration, the physical backing directory, endpoint parents,
+mount options and the absence of active users or other mounted aliases.
+
+Use a coordinated host maintenance window to retarget that exact existing
+bind from the old path to the new project path. Preserve its source and
+options, take a private copy of its original configuration, and change only
+the target field. For a systemd automount, stop the old automount and mount
+units, reload the generated units, and start the new ones. Inspect the old
+mountpoint after unmounting; remove it with an empty-directory operation
+only. Repair Git's worktree pointers with the repository's non-root owner.
+Verify the move and commit the same relocation receipt. Before commit, an
+interrupted change can be reversed by restoring the exact previous declaration,
+mount, and Git links and then cancelling the receipt. The backing directory
+remains intact throughout.
+
 For an owned stopped Compose stack with relative bind sources, explicitly set
 `allow_stopped_compose_rebind: true` on prepare. Keep the returned relocation ID
 and fingerprint for every subsequent call. The supported same-filesystem path is:

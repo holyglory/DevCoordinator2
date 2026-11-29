@@ -9,6 +9,8 @@ use std::process::Command;
 mod copied;
 mod deployment_journey;
 mod installer;
+mod mounted;
+mod mounted_compose;
 
 mod compose_journey;
 mod scoped;

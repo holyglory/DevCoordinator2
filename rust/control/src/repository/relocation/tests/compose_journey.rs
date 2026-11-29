@@ -383,8 +383,21 @@ fn retention_proof(
 #[test]
 #[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
 fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_reply() {
-    for restore in [true, false] {
-        let world = World::new();
+    journeys(false);
+}
+
+pub(super) fn journeys(mounted: bool) {
+    for &restore in if mounted {
+        &[false][..]
+    } else {
+        &[true, false][..]
+    } {
+        let (world, mut binding) = if mounted {
+            let (world, binding) = super::mounted_compose::Client::world();
+            (world, Some(binding))
+        } else {
+            (World::new(), None)
+        };
         let (deployments, adapter, mut cleanup, id) = setup(&world, true, None);
         deployments
             .apply(world.old.to_str(), Some("service"), None, &world.caller)
@@ -487,6 +500,9 @@ fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_
             &original,
             "printf valuable-container-layer > /layer-preserved; test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts; test -f /data/valuable; test -f /var/lib/postgresql/data/valuable",
         );
+        if let Some(binding) = &binding {
+            binding.assert_container(&world.old, &original);
+        }
         deployments
             .control("stop", None, None, Some(&id), None, &world.caller)
             .unwrap();
@@ -587,24 +603,35 @@ fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_
                 panic!("prepare refused: {error:?}; native_changed_fields={changed:?}");
             });
         cleanup.relocation = Some(prepared.relocation_id.clone());
+        assert_eq!(
+            prepared.method,
+            if mounted {
+                "retarget_bind_mount"
+            } else {
+                "rename"
+            }
+        );
         cleanup
             .projects
             .push(format!("{original_project}-{}", prepared.relocation_id));
-        assert!(
-            world
-                .registry
-                .relocate_verify(World::reference(&prepared), &world.caller)
-                .unwrap_err()
-                .message
-                .contains("explicit relocation rebind")
-        );
+        let before_move = world
+            .registry
+            .relocate_verify(World::reference(&prepared), &world.caller)
+            .unwrap_err();
+        if !mounted {
+            assert!(before_move.message.contains("explicit relocation rebind"));
+        }
         deployments
             .relocate_rebind(request(&prepared, RebindAction::Freeze), &world.caller)
             .unwrap();
         retention_proof(&world, &id, &original, &witness, &witness_image);
         let journal=world.database.read(|connection|connection.query_row("SELECT snapshot_json::text FROM relocation_consumers WHERE relocation_id=$1",[&prepared.relocation_id],|row|row.get::<_,String>(0)).map_err(DatabaseError::from)).unwrap();
         assert!(!journal.contains("fixture-private-value-must-not-enter-receipts"));
-        std::fs::rename(&world.old, &world.new).unwrap();
+        if let Some(binding) = &mut binding {
+            binding.retarget(&world);
+        } else {
+            std::fs::rename(&world.old, &world.new).unwrap();
+        }
         git(&world.new, &["worktree", "repair"]);
         deployments
             .control("stop", None, None, Some(&id), None, &world.caller)
@@ -709,10 +736,11 @@ fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_
                 changed.message.contains("payload changed"),
                 "commit must not rely on an earlier payload verification"
             );
-            world
+            let committed = world
                 .registry
                 .relocate_commit(World::reference(&prepared), &world.caller)
                 .unwrap();
+            assert_eq!(committed.method, prepared.method);
             retention_proof(&world, &id, &original, &witness, &witness_image);
             let after = store.get(&id).unwrap().unwrap();
             assert_eq!(
@@ -741,6 +769,9 @@ fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_
                 &replacement,
                 "test \"$(cat /layer-preserved)\" = valuable-container-layer; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data; test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts",
             );
+            if let Some(binding) = &binding {
+                binding.assert_container(&world.new, &replacement);
+            }
             assert_eq!(
                 store
                     .compose_completions(&id, "stack", prior.current_generation.unwrap())
@@ -865,6 +896,7 @@ fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_
             retention_proof(&world, &id, &original, &witness, &witness_image);
         }
         drop(cleanup);
+        drop(binding);
     }
 }
 
@@ -916,7 +948,7 @@ fn real_compose_rebind_refuses_external_bind_and_conflicting_native_owner() {
     }
 }
 
-fn declare_copy_destination(world: &World, destination: &Path) {
+pub(super) fn declare_copy_destination(world: &World, destination: &Path) {
     world.database.transaction(|connection|{connection.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('p-relocation','compose-copy-destination','source','Copy fixture',$1)",[destination.to_string_lossy().into_owned()])?;Ok(())}).unwrap();
 }
 

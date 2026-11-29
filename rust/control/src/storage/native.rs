@@ -5,6 +5,7 @@ mod docker_engine;
 mod evidence;
 mod lifecycle;
 mod mounts;
+pub(crate) use mounts::persistent_checkout_bind;
 #[cfg(test)]
 mod relocation_tests;
 mod revalidate;

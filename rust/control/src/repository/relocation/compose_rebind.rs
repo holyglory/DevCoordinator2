@@ -396,7 +396,7 @@ impl Registry {
             ));
         }
         let affected = affected_paths(old, new, native);
-        crate::storage::ensure_relocation_inactive(&affected)?;
+        super::mounted::inactive(&affected, native.bind.as_ref(), old, new, false)?;
         self.database
             .read(|connection| {
                 inactive_resources(
