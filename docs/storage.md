@@ -54,6 +54,19 @@ repository owner. The registered root identity, membership and aliases must
 still match. Unknown unowned directories, credentials, Git metadata, special
 files, external hard links, mounts, live consumers, pins and leases retain their
 normal safety refusals. Unrelated directories are neither traversed nor updated.
+For these adopted generated directories, multiply-linked files may be observed
+only when a complete bounded walk proves that every native link is named inside
+the same target. The proof pins regular-file and directory identities, checks
+stable inode/link counts and metadata, and rejects open descriptors or mapped
+files even through a deleted external name. Ordinary measurements keep their
+existing multiply-linked classification. A missing observation or more than
+16,384 distinct pinned inodes blocks this additional proof.
+
+Ordinary cleanup repeats the closed-link and live-use checks before removal and
+checks each remaining native link count around its own unlink operations. A new
+external link, replaced entry or live reader blocks cleanup; a ready plan alone
+does not authorize those changed inputs. The independently retained destination
+is not part of the selected original and is never removed by that plan.
 The saved observation time comes from the final fresh safety checks, and an
 older in-flight repository scan cannot overwrite the target's new receipt.
 It preserves disposal authorization only for the same native identity, grants

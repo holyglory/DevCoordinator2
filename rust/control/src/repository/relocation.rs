@@ -471,6 +471,24 @@ impl Registry {
             .map_err(db_error)
     }
 
+    /// A test-only retained reference fences tests on its exact input roots,
+    /// while an unrelated running application keeps its ordinary lifecycle.
+    pub(crate) fn ensure_test_input_execution_available(
+        &self,
+        path: &Path,
+    ) -> Result<(), ProtocolError> {
+        let path = path_text(path)?;
+        self.database.transaction(|connection| {
+            // Share the final relocation admission lock. The test lifecycle
+            // publishes its running summary before its final check, so either
+            // relocation sees that reader or the reader sees the pending move.
+            connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)", [], |_| Ok(()))?;
+            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations r CROSS JOIN LATERAL jsonb_array_elements(coalesce(r.native_json->'test_input_references','[]'::jsonb)) reference WHERE r.state IN ('prepared','verified') AND reference->'roots' @> jsonb_build_array($1::text))", [&path], |row|row.get(0))?;
+            if pending { return Err(blocked("a retained test input is being relocated; finish or cancel that move before starting tests").into()); }
+            Ok(())
+        }).map_err(db_error)
+    }
+
     /// Preview desired-source IDs without registering a new checkout. Execution
     /// still registers it, and recorded generation origins remain strict.
     pub(crate) fn preview_source_identity(
@@ -604,6 +622,10 @@ struct PreparedNative {
     #[serde(default)]
     deployment_inputs: Option<DeploymentInputContext>,
     #[serde(default)]
+    scoped_configuration_inputs: bool,
+    #[serde(default)]
+    test_input_references: Vec<consumers::TestReference>,
+    #[serde(default)]
     retained_history: Vec<retained_history::History>,
 }
 
@@ -612,6 +634,11 @@ impl PreparedNative {
         consumers::DraftPolicy {
             enabled: self.allow_unapplied_draft,
             inputs: self.deployment_inputs.as_ref(),
+            scoped_configuration: self.scoped_configuration_inputs,
+            test_references: None,
+            expected_test_references: self
+                .scoped_configuration_inputs
+                .then_some(&self.test_input_references),
         }
     }
 
@@ -1271,7 +1298,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1348,6 +1375,7 @@ impl Registry {
                 })
                 .map_err(db_error)?;
         }
+        let test_input_references = std::sync::Mutex::new(Vec::new());
         let consumer_snapshots = self
             .database
             .read(|connection| {
@@ -1362,6 +1390,9 @@ impl Registry {
                     consumers::DraftPolicy {
                         enabled: true,
                         inputs: self.deployment_inputs.as_ref(),
+                        scoped_configuration: true,
+                        test_references: Some(&test_input_references),
+                        expected_test_references: None,
                     },
                 )
             })
@@ -1369,6 +1400,14 @@ impl Registry {
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
         consumers::require_supported_transfer(copied, &consumer_snapshots)?;
+        let test_input_references = test_input_references
+            .into_inner()
+            .map_err(|_| blocked("test input snapshot is unavailable"))?;
+        if copied && !test_input_references.is_empty() {
+            return Err(blocked(
+                "retained test-only input references require an inode-preserving same-volume relocation and an explicit compatible locator",
+            ));
+        }
         let linked=self.database.read(|connection|{let mut query=connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id<>$2 ORDER BY worktree_id")?;Ok(query.query_map((&request.repository_id,&request.worktree_id),|row|Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?)}).map_err(db_error)?;
         let supports_retained_history =
             moves_repository_root && !copied && bind.is_none() && fingerprint_version >= 5;
@@ -1556,6 +1595,8 @@ impl Registry {
             compose_rebind_journals: Vec::new(),
             allow_unapplied_draft: !copied,
             deployment_inputs: self.deployment_inputs.clone(),
+            scoped_configuration_inputs: !copied,
+            test_input_references,
             retained_history,
         };
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);

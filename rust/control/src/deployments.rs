@@ -4618,10 +4618,52 @@ impl Deployments {
                     }
                     identity.to_owned()
                 } else {
-                    let context =
-                        self.compose_context(target, specification, generation_path, generation)?;
-                    self.docker.compose_stop(&context).map_err(runtime_error)?;
-                    context.project
+                    let ordinary = match self.compose_context(
+                        target,
+                        specification,
+                        generation_path,
+                        generation,
+                    ) {
+                        Ok(context) => {
+                            if context.project != identity {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::ConfigurationConflict,
+                                    "recorded Compose binding differs from its verified runtime context",
+                                ));
+                            }
+                            self.docker
+                                .compose_stop(&context)
+                                .map(|()| context.project)
+                                .map_err(runtime_error)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match ordinary {
+                        Ok(project) => project,
+                        Err(error) => {
+                            // Stop may acknowledge an exactly owned runtime
+                            // that is already completely absent. Preserve its
+                            // saved generation and missing interpolation files;
+                            // never recreate inputs just to stop nothing.
+                            if identity
+                                != crate::docker::compose_project(
+                                    &target.deployment_id,
+                                    &specification.name,
+                                )
+                                || !self
+                                    .docker
+                                    .compose_runtime_absent(
+                                        &target.deployment_id,
+                                        &specification.name,
+                                        identity,
+                                    )
+                                    .map_err(runtime_error)?
+                            {
+                                return Err(error);
+                            }
+                            identity.to_owned()
+                        }
+                    }
                 };
                 if specification.is_finite_workload() {
                     let state = self
@@ -8136,6 +8178,47 @@ route=true
                 .iter()
                 .any(|service| service.name == "worker" && service.independent)
         );
+
+        deployments
+            .store
+            .set_component_runtime(
+                &applied.deployment_id,
+                "stack",
+                ComponentRuntimePatch {
+                    binding_identity: Some(Some("dc2-foreign-stack".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let actions_before_refusal = docker.actions.lock().unwrap().len();
+        let foreign = deployments
+            .control(
+                "stop",
+                None,
+                None,
+                Some(&applied.deployment_id),
+                None,
+                &caller,
+            )
+            .unwrap_err();
+        assert!(foreign.message.contains("recorded Compose binding differs"));
+        assert_eq!(docker.actions.lock().unwrap().len(), actions_before_refusal);
+        deployments
+            .store
+            .set_component_runtime(
+                &applied.deployment_id,
+                "stack",
+                ComponentRuntimePatch {
+                    binding_identity: Some(Some(crate::docker::compose_project(
+                        &applied.deployment_id,
+                        "stack",
+                    ))),
+                    state: Some("running".into()),
+                    last_error: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let stopped = deployments
             .control(
