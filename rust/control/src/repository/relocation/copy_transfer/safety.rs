@@ -205,6 +205,33 @@ fn mounts(content: &str) -> Result<Vec<Mount>, ProtocolError> {
         .collect()
 }
 
+/// Reuse the existing complete mount-namespace alias guard for preservation
+/// of terminal runtime IPC. This does not change copy-retirement semantics.
+pub(in super::super) fn ensure_terminal_ipc_mounts(source: &Path) -> Result<(), ProtocolError> {
+    let metadata =
+        std::fs::metadata(source).map_err(|_| fail("terminal IPC source unavailable"))?;
+    let device = format!(
+        "{}:{}",
+        libc::major(metadata.dev()),
+        libc::minor(metadata.dev())
+    );
+    let own = mounts(
+        &read(Path::new("/proc/self/mountinfo"))?
+            .ok_or_else(|| fail("mount namespace unavailable"))?,
+    )?;
+    let mount = own
+        .iter()
+        .filter(|mount| mount.device == device && source.starts_with(&mount.target))
+        .max_by_key(|mount| mount.target.components().count())
+        .ok_or_else(|| fail("source filesystem mount unavailable"))?;
+    let root = mount.root.join(
+        source
+            .strip_prefix(&mount.target)
+            .map_err(|_| fail("source mount binding invalid"))?,
+    );
+    check_checkout_mount_aliases(&device, &root, source, source)
+}
+
 pub(super) fn ensure(
     roots: &[PathBuf],
     manifests: &[&tree::Manifest],

@@ -365,6 +365,36 @@ fn real_copy_refuses_external_hardlinks_before_accepting_a_plan() {
         .unwrap_err();
     assert!(error.message.contains("external hardlink"));
     assert!(world.old.join("tracked.txt").exists() && outside.exists() && !world.new.exists());
+    std::fs::remove_file(&outside).unwrap();
+    let scratch = world.old.join(".devcoordinator/test/current/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let fifo = scratch.join("clr-debug-pipe-123-456-in");
+    let encoded = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o700) }, 0);
+    let error = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("socket, FIFO, device or unsupported file kind")
+    );
+    assert!(fifo.exists() && !world.new.exists());
+    std::fs::remove_file(&fifo).unwrap();
+    let socket = scratch.join("dotnet-diagnostic-123-456-so");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    let error = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("socket, FIFO, device or unsupported file kind")
+    );
+    assert!(socket.exists() && !world.new.exists());
     world
         .database
         .read(|connection| {

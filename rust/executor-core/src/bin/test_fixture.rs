@@ -89,9 +89,156 @@ fn serve_http(version: &str) -> Result<i32, String> {
     Ok(0)
 }
 
+fn hold_terminal_ipc() -> Result<i32, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{fs::OpenOptionsExt, net::UnixListener, net::UnixStream};
+    let mode = argument(2, "terminal IPC fixture mode")?;
+    let uid = environment("FIXTURE_IPC_UID")?
+        .parse::<u32>()
+        .map_err(|e| e.to_string())?;
+    let gid = environment("FIXTURE_IPC_GID")?
+        .parse::<u32>()
+        .map_err(|e| e.to_string())?;
+    let network = env::var("FIXTURE_IPC_NETWORK").unwrap_or_default();
+    let original = File::open("/proc/self/ns/net").map_err(|e| e.to_string())?;
+    if !network.is_empty() && unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let mut listener = None;
+    let mut pipe = None;
+    if mode == "socket" {
+        let endpoint = PathBuf::from(environment("FIXTURE_IPC_ENDPOINT")?);
+        listener = Some(UnixListener::bind(&endpoint).map_err(|e| e.to_string())?);
+        let name = std::ffi::CString::new(endpoint.as_os_str().as_encoded_bytes())
+            .map_err(|e| e.to_string())?;
+        if unsafe { libc::chown(name.as_ptr(), uid, gid) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    } else if mode == "fifo" || mode == "run-lease" {
+        pipe = Some(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(environment("FIXTURE_IPC_ENDPOINT")?)
+                .map_err(|e| e.to_string())?,
+        );
+        if mode == "run-lease"
+            && unsafe {
+                libc::flock(
+                    pipe.as_ref().unwrap().as_raw_fd(),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } != 0
+        {
+            return Err(io::Error::last_os_error().to_string());
+        }
+    } else if mode != "producer" && mode != "unbound" {
+        return Err("invalid terminal IPC fixture mode".into());
+    }
+    if network == "detached"
+        && unsafe { libc::setns(original.as_raw_fd(), libc::CLONE_NEWNET) } != 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0
+        || unsafe { libc::setgid(gid) } != 0
+        || unsafe { libc::setuid(uid) } != 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let _unbound = if mode == "unbound" {
+        fn socket() -> File {
+            let raw =
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(raw >= 0, "fixture unbound socket unavailable");
+            unsafe { File::from_raw_fd(raw) }
+        }
+        // No bind, connect, port reservation or traffic. A live unrelated
+        // socket plus reused descriptor slots must not block the checkout.
+        let keep = socket();
+        thread::spawn(|| {
+            loop {
+                let _socket = socket();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Some(keep)
+    } else {
+        None
+    };
+    let mut gate =
+        UnixStream::connect(environment("FIXTURE_IPC_GATE")?).map_err(|e| e.to_string())?;
+    gate.write_all(b"ready").map_err(|e| e.to_string())?;
+    let mut release = [0];
+    let _ = gate.read(&mut release).map_err(|e| e.to_string())?;
+    drop((listener, pipe));
+    Ok(0)
+}
+
 fn run() -> Result<i32, String> {
     let action = argument(1, "action")?;
     match action.as_str() {
+        "hold-terminal-ipc" => hold_terminal_ipc(),
+        "terminal-dotnet-ipc" => {
+            use std::os::unix::{ffi::OsStringExt, net::UnixListener};
+            let scratch = PathBuf::from(environment("TMPDIR")?);
+            let status = fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string())?;
+            let ticks = status
+                .rsplit_once(')')
+                .and_then(|(_, tail)| tail.split_whitespace().nth(19))
+                .ok_or("fixture process start ticks missing")?;
+            let mut producer = (
+                std::process::id(),
+                ticks.parse::<u64>().map_err(|e| e.to_string())?,
+            );
+            if let Some(gate) = env::args().nth(3) {
+                use std::io::BufRead;
+                let mut gate =
+                    std::os::unix::net::UnixStream::connect(gate).map_err(|e| e.to_string())?;
+                gate.write_all(b"ready").map_err(|e| e.to_string())?;
+                let mut message = String::new();
+                io::BufReader::new(gate)
+                    .read_line(&mut message)
+                    .map_err(|e| e.to_string())?;
+                producer = serde_json::from_str(&message).map_err(|e| e.to_string())?;
+            }
+            let (pid, ticks) = producer;
+            let full = scratch.join(format!("dotnet-diagnostic-{pid}-{ticks}-socket"));
+            // Older runtimes used this exact sockaddr_un byte boundary.
+            let socket = PathBuf::from(std::ffi::OsString::from_vec(
+                full.as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .copied()
+                    .take(107)
+                    .collect(),
+            ));
+            let _listener = UnixListener::bind(&socket).map_err(|e| e.to_string())?;
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            for direction in ["in", "out"] {
+                let pipe = scratch.join(format!("clr-debug-pipe-{pid}-{ticks}-{direction}"));
+                let encoded = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes())
+                    .map_err(|e| e.to_string())?;
+                // SAFETY: this is a new FIFO inside the governed fixture scratch.
+                if unsafe { libc::mkfifo(encoded.as_ptr(), 0o700) } != 0 {
+                    return Err(io::Error::last_os_error().to_string());
+                }
+                fs::set_permissions(&pipe, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
+            fs::write(
+                scratch.join("retained-user-output.txt"),
+                b"retained runtime output\n",
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "created three real runtime IPC entries; run evidence must survive relocation"
+            );
+            Ok(i32::from(argument(2, "outcome")? == "failed"))
+        }
         "exit" => argument(2, "exit code")?
             .parse::<i32>()
             .map_err(|_| "invalid exit code".to_owned()),
