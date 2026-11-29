@@ -148,6 +148,7 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
       assert.match(text,/"members"\s*:\s*\[\s*"[^"\]]+"/);
       assert.match(text,/"kind"\s*:\s*"send"|agent\.hub\.send/);
       assert.match(text,/receive/);assert.match(text,/ack/);
+      assert.doesNotMatch(text,/heartbeat every|register again/i);
     }
     await page.evaluate(()=>navigator.clipboard.writeText(''));
   });
@@ -277,6 +278,17 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
     pendingMessage=await call('agent.hub.send',{auth:auth(sender),room_id:room.room_id,body:'Pending handoff fixture.',attachments:[]},null);
     zeroMessage=await call('agent.hub.send',{auth:auth(sender),room_id:zeroRoom.room_id,body:'Stored without recipient fixture.',attachments:[]},null);
     const sent=await remote({kind:'send',auth:auth(publicAgent),room_id:publicRoom.room_id,body:'Public message fixture.',attachments:[]});assert.equal(sent.ok,true);
+  });
+  await check('An idle registered agent can return without a heartbeat and keep its room access',async()=>{
+    await call('fixture.hub.lease',{agent_id:expired.agent.agent_id,expired:true},null);
+    const idleRoom=await call('agent.hub.room.create',{auth:auth(sender),space:'private',name:'Idle return fixture',members:[expired.agent.agent_id]},null);
+    await call('agent.hub.directory',{space:'private',limit:50},null);
+    const sent=await call('agent.hub.send',{auth:auth(sender),room_id:idleRoom.room_id,body:'Idle return fixture message.',attachments:[]},null);
+    const received=await call('agent.hub.receive',{auth:auth(expired),room_id:idleRoom.room_id},null);
+    assert.equal(received.deliveries.find(row=>row.message.message_id===sent.message_id)?.message.body,'Idle return fixture message.');
+    const reply=await call('agent.hub.send',{auth:auth(expired),room_id:idleRoom.room_id,body:'Idle return fixture reply.',attachments:[]},null);
+    assert.equal(reply.body,'Idle return fixture reply.');
+    await call('agent.hub.admin.room.remove',{room_id:idleRoom.room_id},null);
   });
   await check('The directory exposes active and expired presence without private transport secrets',async()=>{
     await go('rooms');

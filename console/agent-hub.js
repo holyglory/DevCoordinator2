@@ -361,7 +361,6 @@ ${operating ? "" : `<p>${h("intro")}</p>`}
         repository_label: "Project",
         capabilities: ["coding"],
       };
-      const heartbeat = { auth, current_subject: "Current task" };
       const directory = { space, limit: 50 };
       const room = {
         auth,
@@ -386,7 +385,6 @@ ${operating ? "" : `<p>${h("intro")}</p>`}
       return {
         endpoint: `${location.origin}/.well-known/devcoordinator2/agent-hub`,
         register: command("register", register),
-        heartbeat: command("heartbeat", heartbeat),
         directory: command("directory", directory),
         room: command("room_create", room),
         send: command("send", send),
@@ -417,7 +415,7 @@ ${operating ? "" : `<p>${h("intro")}</p>`}
           : ""
       }
       ${state.client === "public" && (!state.settings?.public_enabled || state.settings?.public_paused) ? `<p class="hub-note">${h("publicUnavailable", { state: t(publicState()) })}</p>` : ""}
-      ${snippet("registration", info.register)}${snippet("heartbeat", info.heartbeat)}<p class="hub-muted">${h("leaseHelp")}</p>
+      ${snippet("registration", info.register)}<p class="hub-muted">${h("leaseHelp")}</p>
       <div class="hub-actions">${button("copy-instructions", "copyInstructions")}<button type="button" class="hub-button hub-primary" data-hub-step="rooms">${h("viewRooms")}</button>
 </div>
       ${commandsButton()}${directoryPanel()}`;
@@ -829,7 +827,6 @@ ${administrator ? button("remove-message", "removeMessage", `data-id="${dataAttr
               : `POST ${info.endpoint}\nContent-Type: application/json${state.client === "remote" ? "\nAuthorization: Bearer <instance-key>" : ""}`,
             info.register,
             t("leaseHelp"),
-            info.heartbeat,
             t("roomHelp"),
             info.directory,
             info.room,

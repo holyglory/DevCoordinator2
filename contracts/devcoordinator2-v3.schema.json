@@ -71547,6 +71547,7 @@
             ]
           },
           "lease_seconds": {
+            "description": "Compatibility field describing the directory presence window. It does\nnot expire the registration token or block room operations.",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
@@ -71587,7 +71588,7 @@
           }
         ]
       },
-      "description": "Renew one agent's 90-second lease.",
+      "description": "Refresh an agent's optional directory presence.",
       "inputSchema": {
         "$defs": {
           "AgentAuth": {

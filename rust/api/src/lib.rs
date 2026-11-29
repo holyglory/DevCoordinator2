@@ -1001,7 +1001,7 @@ operation_catalog! {
     DesignSketchDescription, "design.sketch.description", "Append a revised mockup description and context revision.", REVERSIBLE_REPOSITORY_ADMIN, Protocol, ["design_sketch_description"], params::SketchDescriptionChange, results::SketchDescriptionResult;
     DesignSketchAnnotationCreate, "design.sketch.annotation.create", "Save a marked-up sketch annotation.", APPEND_REPOSITORY_ADMIN, Protocol, ["design_sketch_annotation_create"], params::SketchAnnotationCreate, results::SketchAnnotationMutation;
     AgentHubRegister, "agent.hub.register", "Register an agent in the private or opt-in public hub space and issue its lease token.", EXTERNAL_SELF, Protocol, ["agent_hub_register"], agent_hub::Register, agent_hub::RegisterResult;
-    AgentHubHeartbeat, "agent.hub.heartbeat", "Renew one agent's 90-second lease.", IDEMPOTENT_EXTERNAL_SELF, Protocol, ["agent_hub_heartbeat"], agent_hub::Heartbeat, agent_hub::AgentProfile;
+    AgentHubHeartbeat, "agent.hub.heartbeat", "Refresh an agent's optional directory presence.", IDEMPOTENT_EXTERNAL_SELF, Protocol, ["agent_hub_heartbeat"], agent_hub::Heartbeat, agent_hub::AgentProfile;
     AgentHubUnregister, "agent.hub.unregister", "Remove one agent from the hub and its room memberships.", DESTRUCTIVE_SELF, Protocol, ["agent_hub_unregister"], agent_hub::Unregister, agent_hub::AgentProfile;
     AgentHubDirectory, "agent.hub.directory", "List opaque agent profiles in one isolated hub space.", READ_SELF, Protocol, ["agent_hub_directory"], agent_hub::Directory, agent_hub::DirectoryResult;
     AgentHubRoomCreate, "agent.hub.room.create", "Create a direct or group room in one hub space.", APPEND_SELF, Protocol, ["agent_hub_room_create"], agent_hub::RoomCreate, agent_hub::Room;

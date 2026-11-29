@@ -74,6 +74,8 @@ pub struct RegisterResult {
     /// response, profile, history or callback payload.
     pub token: String,
     pub callback_secret: Option<String>,
+    /// Compatibility field describing the directory presence window. It does
+    /// not expire the registration token or block room operations.
     pub lease_seconds: u16,
 }
 

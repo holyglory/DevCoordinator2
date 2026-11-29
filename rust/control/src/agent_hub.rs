@@ -21,7 +21,11 @@ use crate::access::Caller;
 use crate::database::{Database, DatabaseError};
 use crate::ids;
 
-const LEASE_SECONDS: i64 = 90;
+// Presence is deliberately short-lived so the directory can distinguish an
+// agent seen recently from one that has been idle. It is not an authentication
+// or room-membership lease. Registration tokens remain usable until explicit
+// unregister or administrator removal.
+const PRESENCE_SECONDS: i64 = 90;
 const KEY_OVERLAP_SECONDS: i64 = 7 * 24 * 60 * 60;
 const MAX_ATTACHMENTS: usize = 16;
 const MAX_FILE_BYTES: u32 = 16 * 1024 * 1024;
@@ -92,7 +96,7 @@ impl AgentHubService {
         let token = secret()?;
         let callback_secret = callback_url.as_ref().map(|_| secret()).transpose()?;
         let now = now_text()?;
-        let expiry = timestamp_after(LEASE_SECONDS)?;
+        let expiry = timestamp_after(PRESENCE_SECONDS)?;
         let handle = format!("agent-{}", &agent_id[1..]);
         let hash = hash_secret(&token);
         let row = AgentRow {
@@ -123,7 +127,9 @@ impl AgentHubService {
             agent: row.to_profile(),
             token,
             callback_secret,
-            lease_seconds: LEASE_SECONDS as u16,
+            // Retain the field for protocol compatibility. It describes the
+            // directory presence window, not token validity.
+            lease_seconds: PRESENCE_SECONDS as u16,
         })
     }
 
@@ -134,7 +140,7 @@ impl AgentHubService {
     ) -> Result<api::AgentProfile, ProtocolError> {
         validate_optional_label(request.current_subject.as_deref())?;
         let now = now_text()?;
-        let expiry = timestamp_after(LEASE_SECONDS)?;
+        let expiry = timestamp_after(PRESENCE_SECONDS)?;
         let agent = self.authenticate(&request.auth, caller, None)?;
         let id = agent.agent_id.clone();
         let subject = request.current_subject;
@@ -216,7 +222,7 @@ impl AgentHubService {
             tx.execute("INSERT INTO agent_hub_rooms(room_id,space,name,created_by,created_at) VALUES($1,$2,$3,$4,$5)", crate::database::params![room_id_for_insert.clone(),space_text(space),name,creator_id,now])?;
             tx.execute("INSERT INTO agent_hub_room_members(room_id,agent_id,joined_at) VALUES($1,$2,$3)", crate::database::params![room_id_for_insert.clone(),creator_id,now])?;
             for member in requested_members {
-                let member_space: String = tx.query_row("SELECT space FROM agent_hub_agents WHERE agent_id=$1 AND state='active'", [&member], |r| r.get(0)).optional()?.ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
+                let member_space: String = tx.query_row("SELECT space FROM agent_hub_agents WHERE agent_id=$1 AND state!='unregistered'", [&member], |r| r.get(0)).optional()?.ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
                 if member_space != space_text(space) { return Err(DatabaseError::Domain(invalid("room members must use one hub space"))); }
                 tx.execute("INSERT INTO agent_hub_room_members(room_id,agent_id,joined_at) VALUES($1,$2,$3) ON CONFLICT(room_id,agent_id) DO NOTHING", crate::database::params![room_id_for_insert.clone(),member,now])?;
             }
@@ -276,7 +282,7 @@ impl AgentHubService {
             let space: String = tx.query_row("SELECT space FROM agent_hub_rooms WHERE room_id=$1 AND archived_at IS NULL", [&room_id], |r| r.get(0)).optional()?.ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
             let actor_member: i64 = tx.query_row("SELECT count(*) FROM agent_hub_room_members WHERE room_id=$1 AND agent_id=$2", crate::database::params![room_id.clone(),actor_id], |r| r.get(0))?;
             if actor_member == 0 { return Err(DatabaseError::Domain(denied())); }
-            let member_space: Option<String> = tx.query_row("SELECT space FROM agent_hub_agents WHERE agent_id=$1 AND state='active'", [&member], |r| r.get(0)).optional()?;
+            let member_space: Option<String> = tx.query_row("SELECT space FROM agent_hub_agents WHERE agent_id=$1 AND state!='unregistered'", [&member], |r| r.get(0)).optional()?;
             if add {
                 if member_space.as_deref() != Some(&space) { return Err(DatabaseError::Domain(hub_not_found())); }
                 tx.execute("INSERT INTO agent_hub_room_members(room_id,agent_id,joined_at) VALUES($1,$2,$3) ON CONFLICT(room_id,agent_id) DO NOTHING", crate::database::params![room_id.clone(),member,now])?;
@@ -973,9 +979,9 @@ impl AgentHubService {
                 tx.execute("DELETE FROM agent_hub_uploads WHERE upload_id=$1",[upload_id])?;
             }
             let attachment_meta = attachments_for(tx, &message_id)?;
-            let mut recipients=Vec::new(); let mut q=tx.prepare("SELECT a.agent_id,a.callback_url,a.callback_secret FROM agent_hub_room_members m JOIN agent_hub_agents a ON a.agent_id=m.agent_id WHERE m.room_id=$1 AND a.state='active' AND a.agent_id IS DISTINCT FROM $2")?;
-            for row in q.query_map(crate::database::params![room_id_owned,sender_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))? { recipients.push(row?); }
-            for (recipient,callback,secret) in recipients { let delivery=ids::hub_delivery_id().map_err(id_error)?; let callback_nonce=ids::hub_delivery_id().map_err(id_error)?; tx.execute("INSERT INTO agent_hub_deliveries(delivery_id,message_id,recipient_agent_id,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4)",crate::database::params![delivery,message_id,recipient,now])?; if let (Some(url),Some(secret))=(callback,secret) { let payload=serde_json::json!({"delivery_id":delivery,"message_id":message_id,"room_id":room_id_owned,"body":body_owned,"attachments":attachment_meta,"created_at":now,"timestamp":now,"nonce":callback_nonce}); let payload_json=serde_json::to_string(&payload).map_err(|e|DatabaseError::Domain(internal(e.to_string())))?; let signature=hmac_signature(&secret,payload_json.as_bytes()); tx.execute("INSERT INTO agent_hub_outbox(delivery_id,callback_url,payload_json,signature,callback_nonce,signed_at,next_attempt_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$6,$6)",crate::database::params![delivery,url,payload_json,signature,callback_nonce,now])?; } }
+            let mut recipients=Vec::new(); let mut q=tx.prepare("SELECT a.agent_id,a.state,a.callback_url,a.callback_secret FROM agent_hub_room_members m JOIN agent_hub_agents a ON a.agent_id=m.agent_id WHERE m.room_id=$1 AND a.state!='unregistered' AND a.agent_id IS DISTINCT FROM $2")?;
+            for row in q.query_map(crate::database::params![room_id_owned,sender_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))? { recipients.push(row?); }
+            for (recipient,state,callback,secret) in recipients { let delivery=ids::hub_delivery_id().map_err(id_error)?; let callback_nonce=ids::hub_delivery_id().map_err(id_error)?; tx.execute("INSERT INTO agent_hub_deliveries(delivery_id,message_id,recipient_agent_id,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4)",crate::database::params![delivery,message_id,recipient,now])?; if state == "active" { if let (Some(url),Some(secret))=(callback,secret) { let payload=serde_json::json!({"delivery_id":delivery,"message_id":message_id,"room_id":room_id_owned,"body":body_owned,"attachments":attachment_meta,"created_at":now,"timestamp":now,"nonce":callback_nonce}); let payload_json=serde_json::to_string(&payload).map_err(|e|DatabaseError::Domain(internal(e.to_string())))?; let signature=hmac_signature(&secret,payload_json.as_bytes()); tx.execute("INSERT INTO agent_hub_outbox(delivery_id,callback_url,payload_json,signature,callback_nonce,signed_at,next_attempt_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$6,$6)",crate::database::params![delivery,url,payload_json,signature,callback_nonce,now])?; } } }
             tx.execute("DELETE FROM agent_hub_outbox WHERE outbox_id IN (SELECT outbox_id FROM agent_hub_outbox ORDER BY outbox_id DESC OFFSET $1)",[MAX_OUTBOX_ROWS])?;
             let _=space;
             Ok(message_id)
@@ -1054,7 +1060,6 @@ impl AgentHubService {
     ) -> Result<AgentRow, ProtocolError> {
         let id = auth.agent_id.clone();
         let token = auth.token.clone();
-        let local = caller.is_local();
         let row = self
             .database
             .read(move |db| agent_row_from_id(db, &id))
@@ -1065,10 +1070,7 @@ impl AgentHubService {
         if row.state == api::AgentState::Unregistered {
             return Err(hub_not_found());
         }
-        if row.lease_expires_at <= now_text()? && !local {
-            return Err(hub_lease_expired());
-        }
-        if !local && hash_secret(&token) != row.token_hash {
+        if !caller.is_local() && hash_secret(&token) != row.token_hash {
             return Err(denied());
         }
         Ok(row)
@@ -1089,9 +1091,6 @@ impl AgentHubService {
         }
         if row.state == api::AgentState::Unregistered {
             return Err(hub_not_found());
-        }
-        if row.lease_expires_at <= now_text()? {
-            return Err(hub_lease_expired());
         }
         self.authorize_remote_space(row.space, bearer)?;
         Ok(row)
@@ -1186,12 +1185,6 @@ fn hub_disabled() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::HubDisabled,
         "the public agent hub is disabled or paused",
-    )
-}
-fn hub_lease_expired() -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::HubLeaseExpired,
-        "agent lease expired; register again",
     )
 }
 fn hub_attachment_invalid(message: impl Into<String>) -> ProtocolError {
@@ -1672,6 +1665,75 @@ mod tests {
             })
             .unwrap();
         assert_eq!(listed.agents[0].state, api::AgentState::Expired);
+    }
+
+    #[test]
+    fn an_idle_agent_can_reconnect_and_use_rooms_without_a_heartbeat() {
+        let (_temp, service) = world();
+        let sender = register(&service, "sender");
+        let idle = register(&service, "idle");
+        let room = service
+            .room_create(
+                api::RoomCreate {
+                    auth: auth(&sender),
+                    space: api::Space::Private,
+                    name: "idle room".into(),
+                    members: vec![idle.agent.agent_id.clone()],
+                },
+                &local(),
+            )
+            .unwrap();
+        let idle_id = idle.agent.agent_id.clone();
+        service
+            .database
+            .call(move |db| {
+                db.execute(
+                    "UPDATE agent_hub_agents SET lease_expires_at='1970-01-01T00:00:00Z',state='expired' WHERE agent_id=$1",
+                    [&idle_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        service
+            .send(
+                api::Send {
+                    auth: auth(&sender),
+                    room_id: room.room_id.clone(),
+                    body: "while idle".into(),
+                    attachments: vec![],
+                    client_message_id: None,
+                },
+                &edge(),
+            )
+            .unwrap();
+        let received = service
+            .receive(
+                api::Receive {
+                    auth: auth(&idle),
+                    room_id: Some(room.room_id.clone()),
+                    after: None,
+                    limit: 20,
+                },
+                &edge(),
+            )
+            .unwrap();
+        assert_eq!(received.deliveries.len(), 1);
+        assert_eq!(received.deliveries[0].message.body, "while idle");
+
+        let reply = service
+            .send(
+                api::Send {
+                    auth: auth(&idle),
+                    room_id: room.room_id,
+                    body: "back after days".into(),
+                    attachments: vec![],
+                    client_message_id: None,
+                },
+                &edge(),
+            )
+            .unwrap();
+        assert_eq!(reply.body, "back after days");
     }
 
     #[test]

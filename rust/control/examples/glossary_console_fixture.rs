@@ -203,7 +203,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         // A fixture-owned clock adjustment keeps the browser matrix independent
-        // of the 90-second lease. It is never compiled into a shipped binary.
+        // of the 90-second directory-presence window. It is never compiled
+        // into a shipped binary.
         if agent_hub && request.operation == "fixture.hub.lease" {
             let id = request.params["agent_id"]
                 .as_str()
