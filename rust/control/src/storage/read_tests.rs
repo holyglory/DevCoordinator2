@@ -3,6 +3,9 @@ use super::*;
 use crate::automation_test_support::{Fixture, FixtureClock};
 use serde_json::json;
 
+#[path = "read_tests/relocation_lock_scope.rs"]
+mod relocation_lock_scope;
+
 pub(super) fn record(id: &str, now: u64) -> Record {
     Record {
         update_sequence: 1,

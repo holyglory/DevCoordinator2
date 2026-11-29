@@ -780,9 +780,20 @@ fn inactive_for(
 // Materialize actual interest before expanding private paths and aliases. The
 // correlated OFFSET 0 keeps primary-key/resource lookups driven by those IDs
 // (and zero locks from scanning artifacts), rather than a full-catalog join.
-// The final owner/ancestor/path predicate retains the original guard exactly.
+// Shared claims stamp selected descendants; they do not exclusively own every
+// sibling below that ancestor. Match storage::locks::ensure_tree_editable:
+// any exact claim protects a moved root, only exclusive claims cover ancestors.
 const STORAGE_INTEREST_QUERY: &str = r#"
-WITH active_ids AS MATERIALIZED (
+WITH scopes AS MATERIALIZED (
+    SELECT * FROM jsonb_to_recordset($3::jsonb)
+      scope(path text,include_ancestors boolean,resource_key text,ancestor_keys jsonb)
+), native_locks AS MATERIALIZED (
+    SELECT l.resource_key,l.job_id,l.exclusive
+    FROM storage_resource_locks l
+    WHERE EXISTS(SELECT 1 FROM scopes s WHERE l.resource_key=s.resource_key
+        OR (l.exclusive=1 AND s.ancestor_keys ? l.resource_key))
+    LIMIT 1
+), active_ids AS MATERIALIZED (
     SELECT artifact_id FROM storage_item_intents
     UNION
     SELECT artifact_id FROM dc2_storage_lease_artifacts WHERE expires_at_ms > $4
@@ -794,20 +805,146 @@ WITH active_ids AS MATERIALIZED (
         FROM storage_artifacts x
         WHERE x.removed_at_ms IS NULL
           AND (x.projection_resource_key = l.resource_key
-               OR x.projection_ancestors ? l.resource_key)
+               OR (l.exclusive=1 AND x.projection_ancestors ? l.resource_key))
         OFFSET 0
     ) a
 ), active_records AS MATERIALIZED (
-    SELECT a.*
+    SELECT a.*,
+      EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id) has_intent,
+      EXISTS(SELECT 1 FROM dc2_storage_lease_artifacts x
+             WHERE x.artifact_id=a.artifact_id AND x.expires_at_ms>$4) has_lease,
+      EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.exclusive=1
+             AND (l.resource_key=a.projection_resource_key
+                  OR a.projection_ancestors ? l.resource_key)) has_exclusive_lock
     FROM active_ids i
     CROSS JOIN LATERAL (
         SELECT x.* FROM storage_artifacts x
         WHERE x.artifact_id = i.artifact_id AND x.removed_at_ms IS NULL
         OFFSET 0
     ) a
+), affected AS MATERIALIZED (
+    SELECT a.artifact_id,a.projection_resource_key,a.projection_ancestors,
+           a.has_intent,a.has_lease,a.has_exclusive_lock
+    FROM active_records a
+    WHERE ($1 AND a.repository_id=$2
+               AND (a.has_intent OR a.has_lease OR a.has_exclusive_lock))
+       OR EXISTS(SELECT 1 FROM scopes scope
+         CROSS JOIN LATERAL (
+           SELECT location FROM (VALUES(a.record_json#>>'{locator,path}'),
+             (a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}'),
+             (a.record_json#>>'{locator,worktree}')) locations(location)
+           UNION ALL SELECT value FROM jsonb_array_elements_text(
+             coalesce(a.record_json->'private_aliases','[]'::jsonb))
+         ) locations
+         WHERE location=scope.path OR strpos(location,scope.path||'/')=1
+            OR (((scope.include_ancestors AND a.has_lease)
+                  OR a.has_intent OR a.has_exclusive_lock)
+                 AND strpos(scope.path,location||'/')=1))
+    LIMIT 1
+), observation AS MATERIALIZED (
+    SELECT (SELECT a.artifact_id FROM storage_artifacts a
+             WHERE a.removed_at_ms IS NULL
+               AND a.projection_resource_key=l.resource_key LIMIT 1) artifact_id,
+           l.job_id,CASE WHEN l.exclusive=1 THEN 'exclusive_lock' ELSE 'shared_lock' END interest
+    FROM native_locks l
+    UNION ALL
+    SELECT a.artifact_id,
+      CASE WHEN a.has_intent THEN (SELECT i.job_id FROM storage_item_intents i
+                                   WHERE i.artifact_id=a.artifact_id LIMIT 1)
+           WHEN a.has_exclusive_lock THEN (SELECT l.job_id FROM storage_resource_locks l
+             WHERE l.exclusive=1 AND (l.resource_key=a.projection_resource_key
+                  OR a.projection_ancestors ? l.resource_key) LIMIT 1)
+           WHEN NOT a.has_lease THEN (SELECT l.job_id FROM storage_resource_locks l
+             WHERE l.resource_key=a.projection_resource_key LIMIT 1) END job_id,
+      CASE WHEN a.has_intent THEN 'cleanup_intent'
+           WHEN a.has_exclusive_lock THEN 'exclusive_lock'
+           WHEN a.has_lease THEN 'active_lease' ELSE 'shared_lock' END interest
+    FROM affected a
 )
-SELECT EXISTS(SELECT 1 FROM active_records a WHERE (($1 AND a.repository_id=$2) OR EXISTS(SELECT 1 FROM jsonb_to_recordset($3::jsonb) scope(path text,include_ancestors boolean) CROSS JOIN LATERAL (SELECT location FROM (VALUES(a.record_json#>>'{locator,path}'),(a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}'),(a.record_json#>>'{locator,worktree}')) locations(location) UNION ALL SELECT value FROM jsonb_array_elements_text(coalesce(a.record_json->'private_aliases','[]'::jsonb))) locations WHERE location=scope.path OR strpos(location,scope.path||'/')=1 OR ((scope.include_ancestors OR EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id)) AND strpos(scope.path,location||'/')=1))))
+SELECT EXISTS(SELECT 1 FROM observation),
+       (SELECT jsonb_build_object('artifact_id',artifact_id,'job_id',job_id,
+                                  'interest',interest)::text FROM observation LIMIT 1)
 "#;
+
+fn storage_scopes(
+    paths: &[PathBuf],
+    moves_repository_root: bool,
+) -> Result<Vec<serde_json::Value>, DatabaseError> {
+    fn key(
+        observed: &mut std::collections::BTreeMap<PathBuf, Option<String>>,
+        path: &Path,
+    ) -> Result<Option<String>, DatabaseError> {
+        if let Some(value) = observed.get(path) {
+            return Ok(value.clone());
+        }
+        if path != Path::new("/")
+            && crate::storage::fs::absent(path).map_err(DatabaseError::Domain)?
+        {
+            observed.insert(path.to_owned(), None);
+            return Ok(None);
+        }
+        let (device, inode) = crate::storage::fs::identity(path).map_err(DatabaseError::Domain)?;
+        let value = Some(format!("fs:{device}:{inode}"));
+        observed.insert(path.to_owned(), value.clone());
+        Ok(value)
+    }
+    // Directory lineage only, never a tree scan. Large registered sibling sets
+    // share these parents; inspect each unique path once inside this guard.
+    let mut observed = std::collections::BTreeMap::new();
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let resource = key(&mut observed, path)?;
+            let ancestors = path
+                .ancestors()
+                .skip(1)
+                .map(|path| key(&mut observed, path))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            Ok(
+                serde_json::json!({"path":path,"include_ancestors":moves_repository_root || index<2,
+                              "resource_key":resource,"ancestor_keys":ancestors}),
+            )
+        })
+        .collect()
+}
+
+fn storage_interest_refusal(observation: Option<&str>) -> ProtocolError {
+    // Only bounded opaque IDs and a closed interest enum cross this boundary.
+    // Never forward record JSON, locator paths, aliases, jobs or private input.
+    let value = observation
+        .filter(|text| text.len() <= 4096)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let id = |field: &str| {
+        value
+            .as_ref()
+            .and_then(|v| v.get(field))
+            .and_then(|v| v.as_str())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+            })
+    };
+    let interest = value
+        .as_ref()
+        .and_then(|v| v.get("interest"))
+        .and_then(|v| v.as_str())
+        .filter(|kind| {
+            matches!(
+                *kind,
+                "exclusive_lock" | "shared_lock" | "cleanup_intent" | "active_lease"
+            )
+        })
+        .unwrap_or("unavailable");
+    blocked("storage cleanup or an active resource lease still uses this checkout")
+        .with_detail(serde_json::json!({"artifact_id":id("artifact_id"),"job_id":id("job_id"),"interest":interest}).to_string())
+}
 
 fn inactive_resources(
     connection: &Connection,
@@ -823,20 +960,17 @@ fn inactive_resources(
     }
     // A source-use lease on another checkout does not own this checkout's
     // private Git directory. Exact metadata leases and broad mutation locks do.
-    let scoped_paths = paths.iter().enumerate().map(|(index, path)| serde_json::json!({"path":path,"include_ancestors":moves_repository_root || index<2})).collect::<Vec<_>>();
+    let scoped_paths = storage_scopes(paths, moves_repository_root)?;
     let paths = serde_json::to_string(&scoped_paths)
         .map_err(|_| DatabaseError::Domain(blocked("relocation paths cannot be retained")))?;
     let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-    let storage: bool = connection.query_row(
+    let (storage, observation): (bool, Option<String>) = connection.query_row(
         STORAGE_INTEREST_QUERY,
         (moves_repository_root, repository_id, paths, now),
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if storage {
-        return Err(blocked(
-            "storage cleanup or an active resource lease still uses this checkout",
-        )
-        .into());
+        return Err(storage_interest_refusal(observation.as_deref()).into());
     }
     Ok(())
 }

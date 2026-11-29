@@ -183,6 +183,14 @@ linked-checkout move whose submodule administration remains outside that move.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
 
+Saved process profiles from the earlier component schema remain readable when
+they have the exact known process fields and an unused `compose_file: null`.
+The reader supplies only the neutral Compose option defaults introduced after
+that schema, in memory. Normal stop, recovery and relocation preserve the raw
+saved specification and its original component fingerprint. They do not apply
+the current source or rewrite historical rows. Missing fields, mixed schema
+forms and non-process options remain refused.
+
 A new same-volume receipt can distinguish a path used only by a validated test
 declaration from the deployment declared in the same file. It still pins the
 complete configuration bytes, saved specification, required current and rollback
