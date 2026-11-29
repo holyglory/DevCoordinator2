@@ -1962,6 +1962,205 @@ pub trait DockerControl: Send + Sync {
         Ok(services)
     }
 
+    /// Resolve private Compose inputs in memory; callers must never publish the
+    /// expanded values or a subprocess error containing those values.
+    fn compose_resolved_config(
+        &self,
+        context: &ComposeContext,
+    ) -> Result<serde_json::Value, DockerError> {
+        let output = self.compose_invoke(
+            context,
+            &["config".into(), "--format".into(), "json".into()],
+            Duration::from_secs(120),
+        )?;
+        if !output.success() {
+            return Err(DockerError::InvalidOutput(
+                "private Compose configuration could not be resolved".into(),
+            ));
+        }
+        ensure_exact_output(&output, "private Compose configuration")?;
+        serde_json::from_str(&output.stdout).map_err(|_| {
+            DockerError::InvalidOutput("private Compose configuration is invalid".into())
+        })
+    }
+
+    fn compose_service_hashes(
+        &self,
+        context: &ComposeContext,
+    ) -> Result<BTreeMap<String, String>, DockerError> {
+        let output = self.compose_invoke(
+            context,
+            &["config".into(), "--hash".into(), "*".into()],
+            Duration::from_secs(120),
+        )?;
+        if !output.success() {
+            return Err(DockerError::InvalidOutput(
+                "private Compose service hashes cannot be resolved".into(),
+            ));
+        }
+        ensure_exact_output(&output, "private Compose service hashes")?;
+        let mut hashes = BTreeMap::new();
+        for line in output.stdout.lines().filter(|line| !line.is_empty()) {
+            let values = line.split_whitespace().collect::<Vec<_>>();
+            if values.len() != 2
+                || !valid_compose_service(values[0])
+                || values[1].len() != 64
+                || !values[1].bytes().all(|byte| byte.is_ascii_hexdigit())
+                || hashes
+                    .insert(values[0].to_owned(), values[1].to_owned())
+                    .is_some()
+            {
+                return Err(DockerError::InvalidOutput(
+                    "private Compose service hash output is invalid".into(),
+                ));
+            }
+        }
+        Ok(hashes)
+    }
+
+    fn compose_create_stopped(
+        &self,
+        context: &ComposeContext,
+        services: &[String],
+        private_log: Option<Arc<Mutex<File>>>,
+    ) -> Result<(), DockerError> {
+        validate_services(services)?;
+        let mut arguments = vec![
+            "up".into(),
+            "--no-start".into(),
+            "--no-build".into(),
+            "--pull".into(),
+            "never".into(),
+            "--no-deps".into(),
+            "--no-recreate".into(),
+        ];
+        arguments.extend(services.iter().cloned());
+        let output = self.compose_invoke_logged(
+            context,
+            &arguments,
+            Duration::from_secs(1800),
+            private_log,
+        )?;
+        if !output.success() {
+            return Err(DockerError::InvalidOutput("stopped Compose replacement could not be created; original containers and private recovery state were preserved".into()));
+        }
+        Ok(())
+    }
+
+    fn snapshot_stopped_container(
+        &self,
+        identity: &ExactContainerId,
+        tag: &str,
+        relocation: &str,
+    ) -> Result<String, DockerError> {
+        if tag.is_empty()
+            || tag.len() > 240
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_:/.".contains(&b))
+            || relocation.is_empty()
+            || !relocation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(DockerError::InvalidRequest(
+                "invalid private layer snapshot identity".into(),
+            ));
+        }
+        let info = self.inspect(identity)?;
+        if info
+            .pointer("/State/Running")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+            || info
+                .pointer("/State/Paused")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            || info
+                .pointer("/State/Restarting")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+        {
+            return Err(DockerError::InvalidRequest(
+                "only an actually stopped container can be snapshotted".into(),
+            ));
+        }
+        let output = self.invoke(DockerInvocation::new(
+            vec![
+                "commit".into(),
+                "--change".into(),
+                format!("LABEL devcoordinator2.source-rebind={relocation}").into(),
+                "--change".into(),
+                format!("LABEL devcoordinator2.source-rebind-container={identity}").into(),
+                "--change".into(),
+                // This locator is generated by Compose, rather than part
+                // of the service environment. A replacement using a fully
+                // expanded private recipe has no interpolation env file;
+                // inheriting the former source path would be misleading.
+                "LABEL com.docker.compose.project.environment_file=".into(),
+                identity.as_str().into(),
+                tag.into(),
+            ],
+            Duration::from_secs(1800),
+        )?)?;
+        let image = output.stdout.trim();
+        if !output.success()
+            || image.len() != 71
+            || !image.starts_with("sha256:")
+            || !image[7..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(DockerError::InvalidOutput(
+                "private stopped-container snapshot could not be verified".into(),
+            ));
+        }
+        Ok(image.into())
+    }
+
+    fn rename_stopped_container(
+        &self,
+        identity: &ExactContainerId,
+        name: &str,
+    ) -> Result<(), DockerError> {
+        if name.is_empty()
+            || name.len() > 240
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            return Err(DockerError::InvalidRequest(
+                "invalid recovery container name".into(),
+            ));
+        }
+        let info = self.inspect(identity)?;
+        if info
+            .pointer("/State/Running")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+            || info
+                .pointer("/State/Paused")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            || info
+                .pointer("/State/Restarting")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+        {
+            return Err(DockerError::InvalidRequest(
+                "an active container cannot be renamed for recovery".into(),
+            ));
+        }
+        let output = self.invoke(DockerInvocation::new(
+            vec!["rename".into(), identity.as_str().into(), name.into()],
+            Duration::from_secs(30),
+        )?)?;
+        if !output.success() {
+            return Err(DockerError::InvalidOutput(
+                "owned stopped recovery container could not be renamed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn compose_up(
         &self,
         context: &ComposeContext,

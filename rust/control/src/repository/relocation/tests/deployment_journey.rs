@@ -3,7 +3,7 @@
 use super::*;
 use crate::deployment_state::DeploymentStore;
 
-fn config(world: &World) -> crate::config::Config {
+pub(super) fn config(world: &World) -> crate::config::Config {
     let base = world._temporary.path();
     crate::config::Config {
         socket_path: base.join("unused.sock"),

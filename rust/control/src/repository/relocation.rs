@@ -211,7 +211,7 @@ fn pending_for(
     repository_id: &str,
     worktree_id: &str,
 ) -> Result<bool, DatabaseError> {
-    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified') AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3))",(repository_id,worktree_id),|row|row.get(0))?)
+    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified') AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3)) OR EXISTS(SELECT 1 FROM relocation_consumers c JOIN repository_relocations m USING(relocation_id) JOIN deployments d USING(deployment_id) WHERE d.repository_id=$1 AND d.worktree_id=$2 AND m.state IN('prepared','verified'))",(repository_id,worktree_id),|row|row.get(0))?)
 }
 
 fn validate_native_bindings(
@@ -554,6 +554,10 @@ struct PreparedNative {
     target: Option<VerifiedTarget>,
     #[serde(default)]
     consumers: Vec<RelocationConsumer>,
+    #[serde(default)]
+    allow_compose_rebind: bool,
+    #[serde(default)]
+    compose_rebind_journals: Vec<serde_json::Value>,
 }
 
 fn legacy_fingerprint_version() -> u32 {
@@ -566,8 +570,9 @@ struct VerifiedTarget {
     linked: Vec<(String, PathBuf, NativeIdentity)>,
 }
 
-mod consumers;
+pub(crate) mod consumers;
 use consumers::RelocationConsumer;
+pub(crate) mod compose_rebind;
 
 #[derive(Clone)]
 struct StoredRelocation {
@@ -656,13 +661,16 @@ fn inactive_for(
     old: &Path,
     moves_repository_root: bool,
     paths: &[PathBuf],
+    allow_rebind: bool,
 ) -> Result<(), DatabaseError> {
-    consumers::collect_for(
+    consumers::collect_mode(
         connection,
         repository_id,
         worktree_id,
         old,
         moves_repository_root,
+        None,
+        allow_rebind,
     )?;
     inactive_resources(connection, repository_id, moves_repository_root, paths)
 }
@@ -718,13 +726,14 @@ fn inactive_native(
         inactive(connection, &receipt.repository_id)?;
         return consumers::assert_unchanged(connection, &receipt.repository_id, &native.consumers);
     }
-    let observed = consumers::collect_relocated_for(
+    let observed = consumers::collect_mode(
         connection,
         &receipt.repository_id,
         &receipt.worktree_id,
         Path::new(&receipt.old_path),
-        Path::new(&receipt.new_path),
         native.moves_repository_root,
+        Some(Path::new(&receipt.new_path)),
+        native.allow_compose_rebind,
     )?;
     consumers::assert_supported(&observed, &native.consumers).map_err(DatabaseError::Domain)?;
     inactive_resources(
@@ -907,7 +916,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
+            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,&[old.clone(),new.clone()],request.allow_stopped_compose_rebind)?;
             Ok(row)
         }).map_err(db_error)?;
         // Older operator registrations can be stamped with root's UID. Verify them
@@ -953,12 +962,14 @@ impl Registry {
         let consumer_snapshots = self
             .database
             .read(|connection| {
-                consumers::collect_for(
+                consumers::collect_mode(
                     connection,
                     &repository_id,
                     &worktree_id,
                     &old,
                     moves_repository_root,
+                    None,
+                    request.allow_stopped_compose_rebind,
                 )
             })
             .map_err(db_error)?;
@@ -1105,6 +1116,8 @@ impl Registry {
             fingerprint_version: 3,
             target: None,
             consumers: consumer_snapshots,
+            allow_compose_rebind: request.allow_stopped_compose_rebind,
+            compose_rebind_journals: Vec::new(),
         };
         let fingerprint = relocation_fingerprint(
             &old,
@@ -1133,12 +1146,19 @@ impl Registry {
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
-            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected)?;
-            consumers::assert_unchanged_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&native.consumers)?;
+            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind)?;
+            let observed=consumers::collect_mode(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind)?;
+            consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
             let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:if copied {"verified_copy"}else{"rename"}.into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
             connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14)",crate::database::params![relocation_id,request.project_id,request.repository_id,request.worktree_id,request.old_path,request.new_path,native.moves_repository_root,request.idempotency_key,serde_json::to_string(&request).map_err(|_|DatabaseError::Domain(blocked("relocation request cannot be retained")))?,fingerprint,serde_json::to_string(&native).map_err(|_|DatabaseError::Domain(blocked("relocation identity cannot be retained")))?,revision+1,i64::from(caller.uid),now])?;
+            for consumer in &native.consumers {
+                if consumer.components.iter().any(|component|component.compose_rebind_required) {
+                    let journal=serde_json::json!({"schema":1,"phase":"awaiting_freeze","original":consumer,"bindings":[]});
+                    connection.execute("INSERT INTO relocation_consumers(relocation_id,deployment_id,snapshot_json,state,observed_at) VALUES($1,$2,$3,'stopped',$4)",(&receipt.relocation_id,&consumer.deployment_id,journal.to_string(),&now))?;
+                }
+            }
             Ok(receipt)
         }).map_err(db_error)
     }
@@ -1176,6 +1196,14 @@ impl Registry {
     fn verify_relocation_target(
         &self,
         stored: &StoredRelocation,
+    ) -> Result<VerifiedTarget, ProtocolError> {
+        self.verify_relocation_target_mode(stored, true)
+    }
+
+    fn verify_relocation_target_mode(
+        &self,
+        stored: &StoredRelocation,
+        check_consumers: bool,
     ) -> Result<VerifiedTarget, ProtocolError> {
         let receipt = &stored.receipt;
         let native = &stored.native;
@@ -1305,8 +1333,41 @@ impl Registry {
             }
         }
         crate::storage::ensure_relocation_inactive(&affected)?;
+        if check_consumers && native.allow_compose_rebind {
+            crate::deployments::source_rebind::verify_receipts(
+                receipt,
+                &native.consumers,
+                &native.compose_rebind_journals,
+            )?;
+            for journal in &native.compose_rebind_journals {
+                let deployment = journal
+                    .pointer("/original/deployment_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| blocked("saved Compose rebind deployment is absent"))?;
+                let observed = self
+                    .database
+                    .read(|connection| compose_rebind::metadata(connection, deployment))
+                    .map_err(db_error)?;
+                if journal["metadata"].as_str() != Some(observed.as_str()) {
+                    return Err(blocked(
+                        "deployment metadata or finite execution receipts changed before source verification",
+                    ));
+                }
+            }
+        }
         self.database
-            .read(|connection| inactive_native(connection, receipt, native))
+            .read(|connection| {
+                if check_consumers {
+                    inactive_native(connection, receipt, native)
+                } else {
+                    inactive_resources(
+                        connection,
+                        &receipt.repository_id,
+                        native.moves_repository_root,
+                        &affected,
+                    )
+                }
+            })
             .map_err(db_error)?;
         Ok(target)
     }
@@ -1320,19 +1381,21 @@ impl Registry {
         if stored.receipt.state == "committed" {
             return Ok(stored.receipt);
         }
+        compose_rebind::require_rebound(&stored.native.consumers)?;
         let observed = self
             .database
             .read(|connection| {
                 if stored.native.fingerprint_version < 3 {
                     consumers::collect(connection, &stored.receipt.repository_id)
                 } else {
-                    consumers::collect_relocated_for(
+                    consumers::collect_mode(
                         connection,
                         &stored.receipt.repository_id,
                         &stored.receipt.worktree_id,
                         Path::new(&stored.receipt.old_path),
-                        Path::new(&stored.receipt.new_path),
                         stored.native.moves_repository_root,
+                        Some(Path::new(&stored.receipt.new_path)),
+                        stored.native.allow_compose_rebind,
                     )
                 }
             })
@@ -1357,19 +1420,21 @@ impl Registry {
         if stored.receipt.state == "committed" {
             return Ok(stored.receipt);
         }
+        compose_rebind::require_rebound(&stored.native.consumers)?;
         let observed = self
             .database
             .read(|connection| {
                 if stored.native.fingerprint_version < 3 {
                     consumers::collect(connection, &stored.receipt.repository_id)
                 } else {
-                    consumers::collect_relocated_for(
+                    consumers::collect_mode(
                         connection,
                         &stored.receipt.repository_id,
                         &stored.receipt.worktree_id,
                         Path::new(&stored.receipt.old_path),
-                        Path::new(&stored.receipt.new_path),
                         stored.native.moves_repository_root,
+                        Some(Path::new(&stored.receipt.new_path)),
+                        stored.native.allow_compose_rebind,
                     )
                 }
             })
@@ -1391,7 +1456,7 @@ impl Registry {
             validate_project_destinations(connection,receipt)?;
             let new=Path::new(&receipt.new_path);let old=Path::new(&receipt.old_path);
             if stored.native.fingerprint_version>=3 {
-                consumers::rebind_stopped(connection,&receipt.repository_id,&receipt.worktree_id,old,new,stored.native.moves_repository_root,&stored.native.consumers)?;
+                consumers::rebind_stopped(connection,&receipt.repository_id,&receipt.worktree_id,old,new,stored.native.moves_repository_root,&stored.native.consumers,stored.native.allow_compose_rebind)?;
             }
             let changed=connection.execute("UPDATE worktrees SET worktree_path=$1 WHERE worktree_id=$2 AND repository_id=$3 AND worktree_path=$4",(&receipt.new_path,&receipt.worktree_id,&receipt.repository_id,&receipt.old_path))?;
             if changed!=1 {return Err(blocked("registered source path changed before relocation commit").into());}
@@ -1404,6 +1469,7 @@ impl Registry {
             crate::storage::relocate_source_paths(connection,old,new,&receipt.relocation_id,OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000)?;
             connection.execute("INSERT INTO registry_path_aliases(old_path,repository_id,worktree_id,new_path,relocation_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",(&receipt.old_path,&receipt.repository_id,&receipt.worktree_id,&receipt.new_path,&receipt.relocation_id,&now))?;
             connection.execute("UPDATE repository_relocations SET state='committed',verified_at=coalesce(verified_at,$1),committed_at=$1,checkout_revision=checkout_revision+1,native_json=$3 WHERE relocation_id=$2",(&now,&receipt.relocation_id,encode_native(&stored.native)?))?;
+            connection.execute("DELETE FROM relocation_consumers WHERE relocation_id=$1 AND state='rebound'",[&receipt.relocation_id])?;
             Ok(load_relocation(connection,&receipt.relocation_id)?.receipt)
         }).map_err(db_error)
     }
@@ -1425,6 +1491,14 @@ impl Registry {
                 "relocation destination exists; recover or complete the move before cancellation",
             ));
         }
+        if stored.native.allow_compose_rebind {
+            let recovering=self.database.read(|connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM relocation_consumers WHERE relocation_id=$1 AND snapshot_json->>'phase' IN('applying','rebound','restoring'))",[&request.relocation_id],|row|row.get::<_,bool>(0)).map_err(DatabaseError::from)).map_err(db_error)?;
+            if recovering {
+                return Err(blocked(
+                    "restore the exact original stopped Compose bindings before cancelling this source relocation",
+                ));
+            }
+        }
         let info = resolve_worktree(
             Path::new(&stored.receipt.old_path),
             Some((stored.native.owner_uid, stored.native.owner_gid)),
@@ -1435,6 +1509,10 @@ impl Registry {
             ));
         }
         self.database.transaction(|connection|{
+            let journals=connection.prepare("SELECT snapshot_json::text FROM relocation_consumers WHERE relocation_id=$1 ORDER BY deployment_id")?.query_map([&request.relocation_id],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            let mut native=stored.native.clone();native.compose_rebind_journals=journals.into_iter().map(|value|serde_json::from_str(&value).map_err(|_|DatabaseError::Domain(blocked("saved recovery journal is invalid")))).collect::<Result<Vec<_>,_>>()?;
+            connection.execute("UPDATE repository_relocations SET native_json=$2 WHERE relocation_id=$1",(&request.relocation_id,encode_native(&native)?))?;
+            connection.execute("DELETE FROM relocation_consumers WHERE relocation_id=$1",[&request.relocation_id])?;
             connection.execute("UPDATE repository_relocations SET state='cancelled' WHERE relocation_id=$1 AND state IN ('prepared','verified')",[&request.relocation_id])?;
             Ok(load_relocation(connection,&request.relocation_id)?.receipt)
         }).map_err(db_error)
@@ -1915,6 +1993,18 @@ fn lower_hex(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "linux")]
 mod fingerprint_v3;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn preserved_payload_fingerprint(path: &Path) -> Result<String, ProtocolError> {
+    fingerprint_v3::payload(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn preserved_payload_fingerprint(_: &Path) -> Result<String, ProtocolError> {
+    Err(blocked(
+        "verified bind-payload preservation is unavailable on this platform",
+    ))
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod fingerprint_tests;
