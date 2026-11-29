@@ -557,6 +557,21 @@ impl Registry {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DeploymentInputContext {
+    deployments: PathBuf,
+    secrets: PathBuf,
+}
+
+impl DeploymentInputContext {
+    pub(crate) fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            deployments: config.deployments_dir(),
+            secrets: config.secrets_dir(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct PreparedNative {
     identity: NativeIdentity,
@@ -583,9 +598,20 @@ struct PreparedNative {
     allow_compose_rebind: bool,
     #[serde(default)]
     compose_rebind_journals: Vec<serde_json::Value>,
+    #[serde(default)]
+    allow_unapplied_draft: bool,
+    #[serde(default)]
+    deployment_inputs: Option<DeploymentInputContext>,
 }
 
 impl PreparedNative {
+    fn draft_policy(&self) -> consumers::DraftPolicy<'_> {
+        consumers::DraftPolicy {
+            enabled: self.allow_unapplied_draft,
+            inputs: self.deployment_inputs.as_ref(),
+        }
+    }
+
     fn method(&self) -> &'static str {
         if self.bind.is_some() {
             "retarget_bind_mount"
@@ -699,6 +725,7 @@ fn inactive(connection: &Connection, repository_id: &str) -> Result<(), Database
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inactive_for(
     connection: &Connection,
     repository_id: &str,
@@ -707,8 +734,9 @@ fn inactive_for(
     moves_repository_root: bool,
     paths: &[PathBuf],
     allow_rebind: bool,
+    draft_policy: consumers::DraftPolicy<'_>,
 ) -> Result<(), DatabaseError> {
-    consumers::collect_mode(
+    consumers::collect_with_draft(
         connection,
         repository_id,
         worktree_id,
@@ -716,6 +744,7 @@ fn inactive_for(
         moves_repository_root,
         None,
         allow_rebind,
+        draft_policy,
     )?;
     inactive_resources(connection, repository_id, moves_repository_root, paths)
 }
@@ -724,9 +753,20 @@ fn inactive_for(
 // Materialize actual interest before expanding private paths and aliases. The
 // correlated OFFSET 0 keeps primary-key/resource lookups driven by those IDs
 // (and zero locks from scanning artifacts), rather than a full-catalog join.
-// The final owner/ancestor/path predicate retains the original guard exactly.
+// Shared claims stamp selected descendants; they do not exclusively own every
+// sibling below that ancestor. Match storage::locks::ensure_tree_editable:
+// any exact claim protects a moved root, only exclusive claims cover ancestors.
 const STORAGE_INTEREST_QUERY: &str = r#"
-WITH active_ids AS MATERIALIZED (
+WITH scopes AS MATERIALIZED (
+    SELECT * FROM jsonb_to_recordset($3::jsonb)
+      scope(path text,include_ancestors boolean,resource_key text,ancestor_keys jsonb)
+), native_locks AS MATERIALIZED (
+    SELECT l.resource_key,l.job_id,l.exclusive
+    FROM storage_resource_locks l
+    WHERE EXISTS(SELECT 1 FROM scopes s WHERE l.resource_key=s.resource_key
+        OR (l.exclusive=1 AND s.ancestor_keys ? l.resource_key))
+    LIMIT 1
+), active_ids AS MATERIALIZED (
     SELECT artifact_id FROM storage_item_intents
     UNION
     SELECT artifact_id FROM dc2_storage_lease_artifacts WHERE expires_at_ms > $4
@@ -738,20 +778,146 @@ WITH active_ids AS MATERIALIZED (
         FROM storage_artifacts x
         WHERE x.removed_at_ms IS NULL
           AND (x.projection_resource_key = l.resource_key
-               OR x.projection_ancestors ? l.resource_key)
+               OR (l.exclusive=1 AND x.projection_ancestors ? l.resource_key))
         OFFSET 0
     ) a
 ), active_records AS MATERIALIZED (
-    SELECT a.*
+    SELECT a.*,
+      EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id) has_intent,
+      EXISTS(SELECT 1 FROM dc2_storage_lease_artifacts x
+             WHERE x.artifact_id=a.artifact_id AND x.expires_at_ms>$4) has_lease,
+      EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.exclusive=1
+             AND (l.resource_key=a.projection_resource_key
+                  OR a.projection_ancestors ? l.resource_key)) has_exclusive_lock
     FROM active_ids i
     CROSS JOIN LATERAL (
         SELECT x.* FROM storage_artifacts x
         WHERE x.artifact_id = i.artifact_id AND x.removed_at_ms IS NULL
         OFFSET 0
     ) a
+), affected AS MATERIALIZED (
+    SELECT a.artifact_id,a.projection_resource_key,a.projection_ancestors,
+           a.has_intent,a.has_lease,a.has_exclusive_lock
+    FROM active_records a
+    WHERE ($1 AND a.repository_id=$2
+               AND (a.has_intent OR a.has_lease OR a.has_exclusive_lock))
+       OR EXISTS(SELECT 1 FROM scopes scope
+         CROSS JOIN LATERAL (
+           SELECT location FROM (VALUES(a.record_json#>>'{locator,path}'),
+             (a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}'),
+             (a.record_json#>>'{locator,worktree}')) locations(location)
+           UNION ALL SELECT value FROM jsonb_array_elements_text(
+             coalesce(a.record_json->'private_aliases','[]'::jsonb))
+         ) locations
+         WHERE location=scope.path OR strpos(location,scope.path||'/')=1
+            OR (((scope.include_ancestors AND a.has_lease)
+                  OR a.has_intent OR a.has_exclusive_lock)
+                 AND strpos(scope.path,location||'/')=1))
+    LIMIT 1
+), observation AS MATERIALIZED (
+    SELECT (SELECT a.artifact_id FROM storage_artifacts a
+             WHERE a.removed_at_ms IS NULL
+               AND a.projection_resource_key=l.resource_key LIMIT 1) artifact_id,
+           l.job_id,CASE WHEN l.exclusive=1 THEN 'exclusive_lock' ELSE 'shared_lock' END interest
+    FROM native_locks l
+    UNION ALL
+    SELECT a.artifact_id,
+      CASE WHEN a.has_intent THEN (SELECT i.job_id FROM storage_item_intents i
+                                   WHERE i.artifact_id=a.artifact_id LIMIT 1)
+           WHEN a.has_exclusive_lock THEN (SELECT l.job_id FROM storage_resource_locks l
+             WHERE l.exclusive=1 AND (l.resource_key=a.projection_resource_key
+                  OR a.projection_ancestors ? l.resource_key) LIMIT 1)
+           WHEN NOT a.has_lease THEN (SELECT l.job_id FROM storage_resource_locks l
+             WHERE l.resource_key=a.projection_resource_key LIMIT 1) END job_id,
+      CASE WHEN a.has_intent THEN 'cleanup_intent'
+           WHEN a.has_exclusive_lock THEN 'exclusive_lock'
+           WHEN a.has_lease THEN 'active_lease' ELSE 'shared_lock' END interest
+    FROM affected a
 )
-SELECT EXISTS(SELECT 1 FROM active_records a WHERE (($1 AND a.repository_id=$2) OR EXISTS(SELECT 1 FROM jsonb_to_recordset($3::jsonb) scope(path text,include_ancestors boolean) CROSS JOIN LATERAL (SELECT location FROM (VALUES(a.record_json#>>'{locator,path}'),(a.record_json#>>'{locator,source}'),(a.record_json#>>'{locator,target}'),(a.record_json#>>'{locator,worktree}')) locations(location) UNION ALL SELECT value FROM jsonb_array_elements_text(coalesce(a.record_json->'private_aliases','[]'::jsonb))) locations WHERE location=scope.path OR strpos(location,scope.path||'/')=1 OR ((scope.include_ancestors OR EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id)) AND strpos(scope.path,location||'/')=1))))
+SELECT EXISTS(SELECT 1 FROM observation),
+       (SELECT jsonb_build_object('artifact_id',artifact_id,'job_id',job_id,
+                                  'interest',interest)::text FROM observation LIMIT 1)
 "#;
+
+fn storage_scopes(
+    paths: &[PathBuf],
+    moves_repository_root: bool,
+) -> Result<Vec<serde_json::Value>, DatabaseError> {
+    fn key(
+        observed: &mut std::collections::BTreeMap<PathBuf, Option<String>>,
+        path: &Path,
+    ) -> Result<Option<String>, DatabaseError> {
+        if let Some(value) = observed.get(path) {
+            return Ok(value.clone());
+        }
+        if path != Path::new("/")
+            && crate::storage::fs::absent(path).map_err(DatabaseError::Domain)?
+        {
+            observed.insert(path.to_owned(), None);
+            return Ok(None);
+        }
+        let (device, inode) = crate::storage::fs::identity(path).map_err(DatabaseError::Domain)?;
+        let value = Some(format!("fs:{device}:{inode}"));
+        observed.insert(path.to_owned(), value.clone());
+        Ok(value)
+    }
+    // Directory lineage only, never a tree scan. Large registered sibling sets
+    // share these parents; inspect each unique path once inside this guard.
+    let mut observed = std::collections::BTreeMap::new();
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let resource = key(&mut observed, path)?;
+            let ancestors = path
+                .ancestors()
+                .skip(1)
+                .map(|path| key(&mut observed, path))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            Ok(
+                serde_json::json!({"path":path,"include_ancestors":moves_repository_root || index<2,
+                              "resource_key":resource,"ancestor_keys":ancestors}),
+            )
+        })
+        .collect()
+}
+
+fn storage_interest_refusal(observation: Option<&str>) -> ProtocolError {
+    // Only bounded opaque IDs and a closed interest enum cross this boundary.
+    // Never forward record JSON, locator paths, aliases, jobs or private input.
+    let value = observation
+        .filter(|text| text.len() <= 4096)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let id = |field: &str| {
+        value
+            .as_ref()
+            .and_then(|v| v.get(field))
+            .and_then(|v| v.as_str())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+            })
+    };
+    let interest = value
+        .as_ref()
+        .and_then(|v| v.get("interest"))
+        .and_then(|v| v.as_str())
+        .filter(|kind| {
+            matches!(
+                *kind,
+                "exclusive_lock" | "shared_lock" | "cleanup_intent" | "active_lease"
+            )
+        })
+        .unwrap_or("unavailable");
+    blocked("storage cleanup or an active resource lease still uses this checkout")
+        .with_detail(serde_json::json!({"artifact_id":id("artifact_id"),"job_id":id("job_id"),"interest":interest}).to_string())
+}
 
 fn inactive_resources(
     connection: &Connection,
@@ -767,20 +933,17 @@ fn inactive_resources(
     }
     // A source-use lease on another checkout does not own this checkout's
     // private Git directory. Exact metadata leases and broad mutation locks do.
-    let scoped_paths = paths.iter().enumerate().map(|(index, path)| serde_json::json!({"path":path,"include_ancestors":moves_repository_root || index<2})).collect::<Vec<_>>();
+    let scoped_paths = storage_scopes(paths, moves_repository_root)?;
     let paths = serde_json::to_string(&scoped_paths)
         .map_err(|_| DatabaseError::Domain(blocked("relocation paths cannot be retained")))?;
     let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-    let storage: bool = connection.query_row(
+    let (storage, observation): (bool, Option<String>) = connection.query_row(
         STORAGE_INTEREST_QUERY,
         (moves_repository_root, repository_id, paths, now),
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if storage {
-        return Err(blocked(
-            "storage cleanup or an active resource lease still uses this checkout",
-        )
-        .into());
+        return Err(storage_interest_refusal(observation.as_deref()).into());
     }
     Ok(())
 }
@@ -853,7 +1016,7 @@ fn inactive_at(
             Path::new(&receipt.new_path),
         )?;
     }
-    let observed = consumers::collect_mode(
+    let observed = consumers::collect_with_draft(
         connection,
         &receipt.repository_id,
         &receipt.worktree_id,
@@ -861,6 +1024,7 @@ fn inactive_at(
         native.moves_repository_root,
         Some(physical_target),
         native.allow_compose_rebind,
+        native.draft_policy(),
     )?;
     consumers::assert_supported(&observed, &native.consumers).map_err(DatabaseError::Domain)?;
     inactive_resources(
@@ -882,7 +1046,7 @@ fn copy_custody_admission(
     physical_target: &Path,
     artifact_sources: &crate::storage::lifecycle::DirectoryIdentities,
 ) -> Result<(), DatabaseError> {
-    compose_rebind::require_supported_copy(native.copied, &native.consumers)
+    consumers::require_supported_transfer(native.copied, &native.consumers)
         .map_err(DatabaseError::Domain)?;
     let current:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM worktrees w JOIN repositories r USING(repository_id) JOIN repository_relocations m ON m.repository_id=r.repository_id AND m.worktree_id=w.worktree_id WHERE m.relocation_id=$1 AND m.fingerprint=$2 AND m.state IN ('prepared','verified') AND w.repository_id=$3 AND w.worktree_id=$4 AND w.worktree_path=$5 AND r.root_path=$6 AND r.archived_at IS NULL)",crate::database::params![receipt.relocation_id,receipt.fingerprint,receipt.repository_id,receipt.worktree_id,receipt.old_path,native.repository_root.to_string_lossy().into_owned()],|row| row.get(0))?;
     if !current {
@@ -906,6 +1070,21 @@ fn copy_custody_admission(
     inactive_at(connection, receipt, native, physical_target)
 }
 
+// Complete native membership can take tens of seconds for hundreds of real
+// worktrees. Relocation already has a supported finite wait; keep this command
+// bounded separately from small Git probes, with the same output/row limits.
+const RELOCATION_GIT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn inventory_error(error: std::io::Error) -> ProtocolError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        blocked(
+            "complete Git worktree inventory reached its two-minute relocation deadline; no partial inventory was accepted",
+        )
+    } else {
+        blocked("complete Git worktree inventory is unavailable")
+    }
+}
+
 fn git_worktree_paths(
     root: &Path,
     uid: u32,
@@ -916,9 +1095,9 @@ fn git_worktree_paths(
         root,
         Some((uid, gid)),
         &["worktree", "list", "--porcelain", "-z"],
-        GIT_TIMEOUT,
+        RELOCATION_GIT_INVENTORY_TIMEOUT,
     )
-    .map_err(|_| blocked("complete Git worktree inventory is unavailable"))?;
+    .map_err(inventory_error)?;
     if !output.status.success() {
         return Err(blocked("complete Git worktree inventory is unavailable"));
     }
@@ -981,9 +1160,9 @@ fn verify_git_worktrees(
         root,
         Some((uid, gid)),
         &["worktree", "list", "--porcelain", "-z"],
-        GIT_TIMEOUT,
+        RELOCATION_GIT_INVENTORY_TIMEOUT,
     )
-    .map_err(|_| blocked("complete Git worktree inventory is unavailable"))?;
+    .map_err(inventory_error)?;
     if !output.status.success() || expected.len() > 4096 {
         return Err(blocked("complete Git worktree inventory is unavailable"));
     }
@@ -1063,7 +1242,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_mode(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind)?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1120,14 +1299,20 @@ impl Registry {
         // Only a physical same-filesystem move of the complete common Git
         // directory can preserve contained submodule administration. A bind
         // retarget and a cross-device copy retain their established proofs.
+        #[cfg(target_os = "linux")]
+        let terminal_runtime_ipc = !copied && bind.is_none() && terminal_ipc::prepare(&old)?;
+        #[cfg(not(target_os = "linux"))]
+        let terminal_runtime_ipc = false;
         let fingerprint_version = if copied {
             4
+        } else if terminal_runtime_ipc {
+            6
         } else if moves_repository_root && bind.is_none() {
             5
         } else {
             3
         };
-        if fingerprint_version == 5 {
+        if fingerprint_version >= 5 {
             self.database
                 .read(|connection| {
                     nested_registration_interest(connection, &worktree_id, &old, &new)
@@ -1137,7 +1322,7 @@ impl Registry {
         let consumer_snapshots = self
             .database
             .read(|connection| {
-                consumers::collect_mode(
+                consumers::collect_with_draft(
                     connection,
                     &repository_id,
                     &worktree_id,
@@ -1145,12 +1330,16 @@ impl Registry {
                     moves_repository_root,
                     None,
                     request.allow_stopped_compose_rebind,
+                    consumers::DraftPolicy {
+                        enabled: true,
+                        inputs: self.deployment_inputs.as_ref(),
+                    },
                 )
             })
             .map_err(db_error)?;
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
-        compose_rebind::require_supported_copy(copied, &consumer_snapshots)?;
+        consumers::require_supported_transfer(copied, &consumer_snapshots)?;
         let linked=self.database.read(|connection|{let mut query=connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id<>$2 ORDER BY worktree_id")?;Ok(query.query_map((&request.repository_id,&request.worktree_id),|row|Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?)}).map_err(db_error)?;
         for (_, path) in linked.iter().filter(|(_, path)| path.starts_with(&old)) {
             if !crate::storage::fs::absent(path)? {
@@ -1186,7 +1375,7 @@ impl Registry {
                     consumer.repository_id == repository_id
                         && consumer.state == "stopped"
                         && consumer.source == "checkout"
-                        && consumer.snapshot_version == 1
+                        && matches!(consumer.snapshot_version,1|2)
                         && !consumer.record_fingerprint.is_empty()
                         && !consumer.input_fingerprint.is_empty()
                         && consumer.generation_paths.iter().any(|(_, candidate)| candidate == &path)
@@ -1311,6 +1500,8 @@ impl Registry {
             consumers: consumer_snapshots,
             allow_compose_rebind: request.allow_stopped_compose_rebind,
             compose_rebind_journals: Vec::new(),
+            allow_unapplied_draft: !copied,
+            deployment_inputs: self.deployment_inputs.clone(),
         };
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
         let fingerprint = if copied {
@@ -1351,8 +1542,8 @@ impl Registry {
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
             if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new)?;}
-            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind)?;
-            let observed=consumers::collect_mode(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind)?;
+            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind,native.draft_policy())?;
+            let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
@@ -1403,6 +1594,18 @@ impl Registry {
                 "relocation fingerprint changed; use the exact prepared plan",
             ));
         }
+        if stored.native.consumers.iter().any(|consumer| {
+            consumer.snapshot_version == 2
+                && consumer
+                    .components
+                    .iter()
+                    .any(|component| component.generation.is_some())
+        }) && stored.native.deployment_inputs != self.deployment_inputs
+        {
+            return Err(blocked(
+                "saved deployment input context changed; preserve the pending relocation and its environments",
+            ));
+        }
         Ok(stored)
     }
 
@@ -1429,6 +1632,11 @@ impl Registry {
         if native.copied && native.copy_proof.is_none() {
             return Err(blocked(
                 "cross-filesystem relocation is unavailable; preserve both source and copy until a content-pinned recovery workflow is implemented",
+            ));
+        }
+        if native.fingerprint_version == 6 && (native.copied || native.bind.is_some()) {
+            return Err(blocked(
+                "terminal runtime IPC can be preserved only by a physical same-filesystem rename",
             ));
         }
         let old = Path::new(&receipt.old_path);
@@ -1652,7 +1860,7 @@ impl Registry {
             return Err(blocked("relocation was cancelled"));
         }
         compose_rebind::require_rebound(&stored.native.consumers)?;
-        compose_rebind::require_supported_copy(stored.native.copied, &stored.native.consumers)?;
+        consumers::require_supported_transfer(stored.native.copied, &stored.native.consumers)?;
         let _copy_guard;
         if stored.native.copied && stored.native.copy_proof.is_some() {
             let (current, guard) = copy_transfer::acquire(self, &request, caller)?;
@@ -1667,7 +1875,7 @@ impl Registry {
                 if stored.native.fingerprint_version < 3 {
                     consumers::collect(connection, &stored.receipt.repository_id)
                 } else {
-                    consumers::collect_mode(
+                    consumers::collect_with_draft(
                         connection,
                         &stored.receipt.repository_id,
                         &stored.receipt.worktree_id,
@@ -1675,6 +1883,7 @@ impl Registry {
                         stored.native.moves_repository_root,
                         Some(Path::new(&stored.receipt.new_path)),
                         stored.native.allow_compose_rebind,
+                        stored.native.draft_policy(),
                     )
                 }
             })
@@ -1707,7 +1916,7 @@ impl Registry {
             return Err(blocked("relocation was cancelled"));
         }
         compose_rebind::require_rebound(&stored.native.consumers)?;
-        compose_rebind::require_supported_copy(stored.native.copied, &stored.native.consumers)?;
+        consumers::require_supported_transfer(stored.native.copied, &stored.native.consumers)?;
         let _copy_guard;
         if stored.native.copied && stored.native.copy_proof.is_some() {
             let (recovered, guard) = copy_transfer::finish(self, &request, caller)?;
@@ -1722,7 +1931,7 @@ impl Registry {
                 if stored.native.fingerprint_version < 3 {
                     consumers::collect(connection, &stored.receipt.repository_id)
                 } else {
-                    consumers::collect_mode(
+                    consumers::collect_with_draft(
                         connection,
                         &stored.receipt.repository_id,
                         &stored.receipt.worktree_id,
@@ -1730,6 +1939,7 @@ impl Registry {
                         stored.native.moves_repository_root,
                         Some(Path::new(&stored.receipt.new_path)),
                         stored.native.allow_compose_rebind,
+                        stored.native.draft_policy(),
                     )
                 }
             })
@@ -1756,7 +1966,7 @@ impl Registry {
             validate_project_destinations(connection,receipt)?;
             let new=Path::new(&receipt.new_path);let old=Path::new(&receipt.old_path);
             if stored.native.fingerprint_version>=3 {
-                consumers::rebind_stopped(connection,&receipt.repository_id,&receipt.worktree_id,old,new,stored.native.moves_repository_root,&stored.native.consumers,stored.native.allow_compose_rebind)?;
+                consumers::rebind_stopped(connection,&receipt.repository_id,&receipt.worktree_id,old,new,stored.native.moves_repository_root,&stored.native.consumers,stored.native.allow_compose_rebind,stored.native.draft_policy())?;
             }
             let changed=connection.execute("UPDATE worktrees SET worktree_path=$1 WHERE worktree_id=$2 AND repository_id=$3 AND worktree_path=$4",(&receipt.new_path,&receipt.worktree_id,&receipt.repository_id,&receipt.old_path))?;
             if changed!=1 {return Err(blocked("registered source path changed before relocation commit").into());}
@@ -2021,6 +2231,14 @@ fn relocation_fingerprint(
     }
     if version == 5 {
         return fingerprint_v3::fingerprint_contained(
+            source,
+            repository_root,
+            native,
+            execution_owner,
+        );
+    }
+    if version == 6 {
+        return fingerprint_v3::fingerprint_terminal(
             source,
             repository_root,
             native,
@@ -2328,6 +2546,8 @@ fn lower_hex(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "linux")]
 mod fingerprint_v3;
+#[cfg(target_os = "linux")]
+pub(super) mod terminal_ipc;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn preserved_payload_fingerprint(path: &Path) -> Result<String, ProtocolError> {

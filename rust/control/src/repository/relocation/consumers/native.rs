@@ -97,8 +97,7 @@ pub(super) fn verify(
             "saved deployment component specification is missing",
         ))
     })?;
-    let declared: Vec<crate::repository_config::ComponentSpec> = serde_json::from_value(declared)
-        .map_err(|_| {
+    let declared = crate::repository_config::decode_saved_components(&declared).map_err(|_| {
         DatabaseError::Domain(blocked(
             "saved deployment component specification is invalid",
         ))
@@ -115,9 +114,26 @@ pub(super) fn verify(
                     "saved deployment component identity differs from its specification",
                 ))
             })?;
-        if component.spec_fingerprint
-            != crate::deployment_state::DeploymentStore::component_fingerprint(spec)
-        {
+        let raw = specification["components"]
+            .as_array()
+            .and_then(|values| {
+                values.iter().find(|value| {
+                    value.get("name").and_then(serde_json::Value::as_str)
+                        == Some(component.name.as_str())
+                })
+            })
+            .ok_or_else(|| {
+                DatabaseError::Domain(blocked("saved component source identity is missing"))
+            })?;
+        let expected = if raw.get("compose_file").is_some() {
+            // The strict decoder above proved the exact historic process form.
+            // Its existing receipt hashes the raw shape, not newly added no-op
+            // Compose fields. Never rewrite that historical identity.
+            crate::deployment_state::DeploymentStore::fingerprint(raw)
+        } else {
+            crate::deployment_state::DeploymentStore::component_fingerprint(spec)
+        };
+        if component.spec_fingerprint != expected {
             return Err(blocked(
                 "deployment component fingerprint differs from its saved specification",
             )

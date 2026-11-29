@@ -157,6 +157,12 @@ retry, so a successfully committed plan cannot lose its recovery proof.
 
 The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
+Relocation waits up to two minutes for Git's complete native worktree inventory.
+This observation can take tens of seconds in a repository with hundreds of
+checkouts. Use the supported finite-operation wait. The inventory still has
+its one-MiB output and 4096-worktree bounds; a timeout, failed command or excess
+output refuses the move without accepting partial membership.
+
 A same-filesystem rename of the complete repository can include real tracked
 submodules. New version-5 receipts require an unambiguous stage-zero gitlink,
 its tracked `.gitmodules` declaration, and a relative `.git` file pointing to
@@ -176,6 +182,34 @@ This submodule support does not permit cross-device copy retirement or a
 linked-checkout move whose submodule administration remains outside that move.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
+
+Saved process profiles from the earlier component schema remain readable when
+they have the exact known process fields and an unused `compose_file: null`.
+The reader supplies only the neutral Compose option defaults introduced after
+that schema, in memory. Normal stop, recovery and relocation preserve the raw
+saved specification and its original component fingerprint. They do not apply
+the current source or rewrite historical rows. Missing fields, mixed schema
+forms and non-process options remain refused.
+
+A physical same-filesystem rename can preserve stale Linux .NET diagnostic
+sockets and debugger FIFOs in the exact `.devcoordinator/test/current/scratch`
+directory. New version-6 receipts require a consistent terminal governed run,
+its original plan, report and history, and complete owner-matched PID/start-tick
+triplets. Log finalization must be closed and the existing run lease must be
+idle; the producer must have exited. Inspection checks open descriptors,
+deleted aliases, mounts and UNIX socket filesystem identities across process
+and retained network namespaces. An unavailable observation blocks the move.
+Legacy socket names truncated at the 107-byte Linux pathname boundary must
+match the full FIFO names and the original plan's source path exactly.
+
+The move preserves these entries, their native identities and every retained
+run file. It neither starts a replacement test nor deletes scratch. Verification
+repeats the live-use checks and rejects replaced endpoints. Ordinary pipes,
+sockets, devices, unknown names, active producers, extra links, changed owners
+and unverified run evidence retain their refusal. Version 6 also retains the
+existing Git and contained-submodule checks. Existing version-1 through
+version-5 receipts are unchanged; cross-device copies and bind retargets do
+not gain this special-file support.
 
 For an existing directory bind mount, preparation can return
 `retarget_bind_mount`. The backing directory and its Git data stay on the
@@ -239,6 +273,28 @@ another preservation contract. Changed volume/network declarations require
 explicit reconciliation; static endpoint IP assignments also require their own
 network handoff. Cross-device support must provide a qualified copied
 target and payload proof to the rebind gate; it cannot skip inode checks.
+
+A stopped process deployment may keep an unapplied draft in its source tree.
+For an inode-preserving move, relocation records the saved applied recipe and
+generation separately from the valid draft and its inputs. The applied process
+bindings, selected and rollback data, saved environment identity/content, ports,
+grants and source bytes must remain unchanged. Migration does not apply the
+draft, start a stopped service or change its desired state. A later explicit
+start still uses the saved recipe; applying the draft remains a separate action.
+
+This proof also permits a stopped process profile with no selected generation
+and no native binding. An explicit owner stop can acknowledge a process that
+failed before receiving its first binding only after matching native units are
+absent and its deployment cgroup is empty. Failed diagnostics and history remain
+available. A live or unrecorded native unit is refused rather than stopped under
+an inferred identity.
+
+Unapplied-draft support is limited to same-volume process moves. Cross-device
+copying, missing or unknown required historical inputs, affected private runtime
+input locations, unsupported component kinds and absolute references to the old
+source keep the move refused. An unavailable historical saved specification is
+never reconstructed from the current draft. Earlier relocation receipts retain
+their original input contract.
 
 ## Authority and credentials
 

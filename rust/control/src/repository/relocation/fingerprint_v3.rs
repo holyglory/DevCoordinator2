@@ -43,6 +43,7 @@ struct Tree<'a> {
     physical_root: &'a Path,
     submodules: &'a submodules::Graph,
     ordinary: bool,
+    terminal_ipc: Option<&'a super::terminal_ipc::Observation>,
 }
 
 fn names(directory: &File, budget: &Budget) -> Result<Vec<OsString>, ProtocolError> {
@@ -332,6 +333,13 @@ fn walk(
                     digest.update((target.as_bytes().len() as u64).to_be_bytes());
                     digest.update(target.as_bytes());
                 }
+                FileType::Socket | FileType::Fifo
+                    if tree
+                        .terminal_ipc
+                        .is_some_and(|proof| proof.allows(&child, &before)) =>
+                {
+                    digest.update(b"\0preserved-terminal-runtime-ipc\0");
+                }
                 _ => {
                     return Err(blocked(
                         "relocation source contains a socket, pipe, device or another live special file",
@@ -435,6 +443,15 @@ pub(super) fn fingerprint_contained(
     fingerprint_version(source, repository_root, native, owner, 5)
 }
 
+pub(super) fn fingerprint_terminal(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+) -> Result<String, ProtocolError> {
+    fingerprint_version(source, repository_root, native, owner, 6)
+}
+
 fn fingerprint_version(
     source: &Path,
     repository_root: &Path,
@@ -469,7 +486,15 @@ fn fingerprint_version(
         deadline: Instant::now() + REVIEW_TIME,
         buffer: vec![0_u8; 1024 * 1024],
     };
-    let submodules = if version == 5 && !linked {
+    let terminal_ipc = if version == 6 {
+        Some(super::terminal_ipc::Observation::capture(
+            source,
+            budget.deadline,
+        )?)
+    } else {
+        None
+    };
+    let submodules = if version >= 5 && !linked {
         submodules::Graph::capture(&source_directory, source, owner, &budget)?
     } else {
         submodules::Graph::default()
@@ -478,7 +503,9 @@ fn fingerprint_version(
         .then(|| checked_out_head(source, owner))
         .transpose()?;
     let mut digest = Sha256::new();
-    digest.update(if version == 5 {
+    digest.update(if version == 6 {
+        b"dc2-inode-preserving-relocation-v6\0".as_slice()
+    } else if version == 5 {
         b"dc2-inode-preserving-relocation-v5\0".as_slice()
     } else {
         b"dc2-inode-preserving-relocation-v3\0".as_slice()
@@ -490,6 +517,9 @@ fn fingerprint_version(
     });
     hash_metadata(&mut digest, &source_metadata, true);
     hash_metadata(&mut digest, &git_metadata, true);
+    if let Some(proof) = &terminal_ipc {
+        proof.bind(&mut digest)?;
+    }
     walk(
         &source_directory,
         Path::new(""),
@@ -500,6 +530,7 @@ fn fingerprint_version(
             physical_root: source,
             submodules: &submodules,
             ordinary: false,
+            terminal_ipc: terminal_ipc.as_ref(),
         },
         &mut digest,
         &mut budget,
@@ -522,6 +553,7 @@ fn fingerprint_version(
             physical_root: &git_path,
             submodules: &submodules,
             ordinary: false,
+            terminal_ipc: None,
         },
         &mut digest,
         &mut budget,
@@ -539,7 +571,7 @@ fn fingerprint_version(
         digest.update((head.len() as u64).to_be_bytes());
         digest.update(head);
     }
-    if version == 5
+    if version >= 5
         && !linked
         && submodules::Graph::capture(&source_directory, source, owner, &budget)? != submodules
     {
@@ -556,6 +588,10 @@ fn fingerprint_version(
         return Err(blocked("relocation roots changed during review"));
     }
     budget.check()?;
+    if let Some(proof) = &terminal_ipc {
+        proof.unchanged(source, budget.deadline)?;
+        budget.check()?;
+    }
     Ok(lower_hex(&digest.finalize()))
 }
 
@@ -612,6 +648,7 @@ pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
                     physical_root: path,
                     submodules: &submodules::Graph::default(),
                     ordinary: true,
+                    terminal_ipc: None,
                 },
                 &mut digest,
                 &mut budget,
