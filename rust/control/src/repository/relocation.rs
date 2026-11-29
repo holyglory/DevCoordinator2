@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub mod installer;
 mod mounted;
+mod retained_history;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NativeIdentity {
@@ -470,6 +471,24 @@ impl Registry {
             .map_err(db_error)
     }
 
+    /// A test-only retained reference fences tests on its exact input roots,
+    /// while an unrelated running application keeps its ordinary lifecycle.
+    pub(crate) fn ensure_test_input_execution_available(
+        &self,
+        path: &Path,
+    ) -> Result<(), ProtocolError> {
+        let path = path_text(path)?;
+        self.database.transaction(|connection| {
+            // Share the final relocation admission lock. The test lifecycle
+            // publishes its running summary before its final check, so either
+            // relocation sees that reader or the reader sees the pending move.
+            connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)", [], |_| Ok(()))?;
+            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations r CROSS JOIN LATERAL jsonb_array_elements(coalesce(r.native_json->'test_input_references','[]'::jsonb)) reference WHERE r.state IN ('prepared','verified') AND reference->'roots' @> jsonb_build_array($1::text))", [&path], |row|row.get(0))?;
+            if pending { return Err(blocked("a retained test input is being relocated; finish or cancel that move before starting tests").into()); }
+            Ok(())
+        }).map_err(db_error)
+    }
+
     /// Preview desired-source IDs without registering a new checkout. Execution
     /// still registers it, and recorded generation origins remain strict.
     pub(crate) fn preview_source_identity(
@@ -561,6 +580,8 @@ impl Registry {
 pub(crate) struct DeploymentInputContext {
     deployments: PathBuf,
     secrets: PathBuf,
+    #[serde(default)]
+    unit_prefix: Option<String>,
 }
 
 impl DeploymentInputContext {
@@ -568,6 +589,7 @@ impl DeploymentInputContext {
         Self {
             deployments: config.deployments_dir(),
             secrets: config.secrets_dir(),
+            unit_prefix: Some(config.deploy_unit_prefix()),
         }
     }
 }
@@ -602,6 +624,14 @@ struct PreparedNative {
     allow_unapplied_draft: bool,
     #[serde(default)]
     deployment_inputs: Option<DeploymentInputContext>,
+    #[serde(default)]
+    scoped_configuration_inputs: bool,
+    #[serde(default)]
+    test_input_references: Vec<consumers::TestReference>,
+    #[serde(default)]
+    retained_history: Vec<retained_history::History>,
+    #[serde(default)]
+    allow_unbound_failed_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention_receipt: Option<crate::storage::evidence::expired_run::Proof>,
 }
@@ -611,6 +641,12 @@ impl PreparedNative {
         consumers::DraftPolicy {
             enabled: self.allow_unapplied_draft,
             inputs: self.deployment_inputs.as_ref(),
+            scoped_configuration: self.scoped_configuration_inputs,
+            test_references: None,
+            expected_test_references: self
+                .scoped_configuration_inputs
+                .then_some(&self.test_input_references),
+            allow_unbound_failed_process: self.allow_unbound_failed_process,
         }
     }
 
@@ -1049,6 +1085,17 @@ fn inactive_at(
     native: &PreparedNative,
     physical_target: &Path,
 ) -> Result<(), DatabaseError> {
+    if !native.retained_history.is_empty()
+        && (native.fingerprint_version < 5
+            || !native.moves_repository_root
+            || native.copied
+            || native.bind.is_some())
+    {
+        return Err(blocked(
+            "retained checkout history requires its prepared same-filesystem parent rename",
+        )
+        .into());
+    }
     if native.fingerprint_version >= 5 {
         nested_registration_interest(
             connection,
@@ -1056,6 +1103,21 @@ fn inactive_at(
             Path::new(&receipt.old_path),
             Path::new(&receipt.new_path),
         )?;
+        if native.moves_repository_root && !native.copied && native.bind.is_none() {
+            retained_history::unchanged(
+                connection,
+                retained_history::Context {
+                    project: &receipt.project_id,
+                    repository: &receipt.repository_id,
+                    worktree: &receipt.worktree_id,
+                    old: Path::new(&receipt.old_path),
+                    new: Path::new(&receipt.new_path),
+                    physical: physical_target,
+                    owner: native.owner_uid,
+                },
+                &native.retained_history,
+            )?;
+        }
     }
     let observed = consumers::collect_with_draft(
         connection,
@@ -1283,7 +1345,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1373,6 +1435,7 @@ impl Registry {
                 })
                 .map_err(db_error)?;
         }
+        let test_input_references = std::sync::Mutex::new(Vec::new());
         let consumer_snapshots = self
             .database
             .read(|connection| {
@@ -1387,6 +1450,10 @@ impl Registry {
                     consumers::DraftPolicy {
                         enabled: true,
                         inputs: self.deployment_inputs.as_ref(),
+                        scoped_configuration: true,
+                        test_references: Some(&test_input_references),
+                        expected_test_references: None,
+                        allow_unbound_failed_process: true,
                     },
                 )
             })
@@ -1394,12 +1461,24 @@ impl Registry {
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
         consumers::require_supported_transfer(copied, &consumer_snapshots)?;
+        let test_input_references = test_input_references
+            .into_inner()
+            .map_err(|_| blocked("test input snapshot is unavailable"))?;
+        if copied && !test_input_references.is_empty() {
+            return Err(blocked(
+                "retained test-only input references require an inode-preserving same-volume relocation and an explicit compatible locator",
+            ));
+        }
         let linked=self.database.read(|connection|{let mut query=connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id<>$2 ORDER BY worktree_id")?;Ok(query.query_map((&request.repository_id,&request.worktree_id),|row|Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?)}).map_err(db_error)?;
-        for (_, path) in linked.iter().filter(|(_, path)| path.starts_with(&old)) {
-            if !crate::storage::fs::absent(path)? {
-                return Err(blocked(
-                    "nested registered checkouts require separate relocation plans",
-                ));
+        let supports_retained_history =
+            moves_repository_root && !copied && bind.is_none() && fingerprint_version >= 5;
+        if !supports_retained_history {
+            for (_, path) in linked.iter().filter(|(_, path)| path.starts_with(&old)) {
+                if !crate::storage::fs::absent(path)? {
+                    return Err(blocked(
+                        "nested registered checkouts require separate relocation plans",
+                    ));
+                }
             }
         }
         let mut linked_native = Vec::new();
@@ -1410,6 +1489,27 @@ impl Registry {
             git_worktree_paths(&info.repository_root, uid, gid, true)?
         } else {
             vec![old.clone()]
+        };
+        let retained_history = if supports_retained_history {
+            self.database
+                .read(|connection| {
+                    retained_history::collect(
+                        connection,
+                        retained_history::Context {
+                            project: &request.project_id,
+                            repository: &repository_id,
+                            worktree: &worktree_id,
+                            old: &old,
+                            new: &new,
+                            physical: &old,
+                            owner: uid,
+                        },
+                        Some(&paths),
+                    )
+                })
+                .map_err(db_error)?
+        } else {
+            Vec::new()
         };
         for path in paths.into_iter().filter(|path| path != &old) {
             if self.installer_relocation && self.installer_snapshot_paths.contains(&path) {
@@ -1556,6 +1656,10 @@ impl Registry {
             compose_rebind_journals: Vec::new(),
             allow_unapplied_draft: !copied,
             deployment_inputs: self.deployment_inputs.clone(),
+            scoped_configuration_inputs: !copied,
+            test_input_references,
+            retained_history,
+            allow_unbound_failed_process: !copied,
             retention_receipt: None,
         };
         if let Some(run_id) = retention_candidate.as_deref() {
@@ -1623,6 +1727,7 @@ impl Registry {
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
             if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new)?;}
+            if supports_retained_history {retained_history::unchanged(connection,retained_history::Context{project:&request.project_id,repository:&repository_id,worktree:&worktree_id,old:&old,new:&new,physical:&old,owner:uid},&native.retained_history)?;}
             inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind,native.draft_policy())?;
             let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
@@ -2079,6 +2184,7 @@ impl Registry {
             }
             rebind_native(connection,receipt,&stored.native,&target)?;
             update_project_paths(connection,receipt,&now,&caller.actor())?;
+            retained_history::commit(connection,receipt,&stored.native.retained_history,stored.native.owner_uid,&now,&caller.actor())?;
             let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
             if let Some((source,target))=&copied_artifacts {crate::storage::relocate_copied_source_paths(connection,old,new,&receipt.relocation_id,now_ms,source,target)?;}
             else {crate::storage::relocate_source_paths(connection,old,new,&receipt.relocation_id,now_ms)?;}

@@ -42,6 +42,23 @@ pub(crate) fn supports_revalidation(record: &Record) -> bool {
             && record.disposal_approved)
 }
 
+/// Only a real direct child of its explicitly configured generated root can
+/// gain the closed-link proof. A disposal annotation cannot invent this scope.
+pub(super) fn adopted_generated(record: &Record, context: &Context) -> bool {
+    let Locator::Directory { path, root, .. } = &record.locator else {
+        return false;
+    };
+    record.artifact.kind != api::Kind::Worktree
+        && supports_revalidation(record)
+        && path.parent() == Some(root.as_path())
+        && context.roots.iter().any(|configured| {
+            configured.path == *root
+                && record.artifact.group_id.as_ref() == Some(&configured.root.root_id)
+                && configured.root.kind == record.artifact.kind
+                && configured.root.repository_id == record.artifact.repository_id
+        })
+}
+
 impl ReobserveCursor {
     #[cfg(feature = "root-acceptance")]
     pub(crate) fn awaiting_final_context(&self) -> bool {
@@ -325,13 +342,8 @@ impl HostBackend {
         if (measured.device, measured.inode) != (*device, *inode) {
             return Err(blocked("identity_changed"));
         }
-        if record.artifact.kind != api::Kind::Worktree {
-            if measured.protected_metadata {
-                return Err(blocked("protected_source_or_credentials"));
-            }
-            if measured.multiply_linked {
-                return Err(blocked("external_alias"));
-            }
+        if record.artifact.kind != api::Kind::Worktree && measured.protected_metadata {
+            return Err(blocked("protected_source_or_credentials"));
         }
         if state.phase == 1 {
             state

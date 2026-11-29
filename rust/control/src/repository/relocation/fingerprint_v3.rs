@@ -14,6 +14,11 @@ const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 const REVIEW_TIME: Duration = Duration::from_secs(30 * 60);
+// The new legacy-history classification is deliberately bounded separately
+// from complete checkout preservation. Larger retained datasets remain intact
+// and require their own reviewed history move; no directory is skipped.
+const HISTORY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const HISTORY_MAX_ENTRIES: u64 = 16_384;
 
 struct Budget {
     entries: u64,
@@ -43,6 +48,7 @@ struct Tree<'a> {
     physical_root: &'a Path,
     submodules: &'a submodules::Graph,
     ordinary: bool,
+    history_owner: Option<u32>,
     terminal_ipc: Option<&'a super::terminal_ipc::Observation>,
 }
 
@@ -194,10 +200,24 @@ fn walk(
     let directory_before =
         unix::fstat(directory).map_err(|_| blocked("relocation directory metadata unavailable"))?;
     let entries = names(directory, budget)?;
+    if tree.history_owner.is_some()
+        && ["HEAD", "objects", "refs"]
+            .iter()
+            .all(|name| entries.iter().any(|entry| entry == name))
+    {
+        return Err(blocked(
+            "retained test data contains possible Git administration",
+        ));
+    }
     for name in &entries {
         budget.check()?;
         budget.entries += 1;
         budget.names += name.as_bytes().len() as u64;
+        if tree.history_owner.is_some() && budget.entries > HISTORY_MAX_ENTRIES {
+            return Err(blocked(
+                "retained terminal data exceeds its supported entry bound",
+            ));
+        }
         if budget.entries > MAX_ENTRIES || budget.names > MAX_NAME_BYTES {
             return Err(blocked(
                 "relocation fingerprint exceeds its bounded entry inventory; no new proof was accepted",
@@ -215,6 +235,24 @@ fn walk(
             ));
         }
         let kind = FileType::from_raw_mode(before.st_mode);
+        if let Some(owner) = tree.history_owner
+            && (before.st_uid != owner
+                || !matches!(kind, FileType::Directory | FileType::RegularFile)
+                || (kind == FileType::RegularFile && before.st_nlink != 1)
+                || matches!(
+                    name.as_bytes(),
+                    b".git"
+                        | b".gitmodules"
+                        | b"commondir"
+                        | b"gitdir"
+                        | b"finalization.pending"
+                        | b"active.lock"
+                ))
+        {
+            return Err(blocked(
+                "retained test data has Git metadata, live state, aliases or nonordinary ownership",
+            ));
+        }
         if tree.git && kind == FileType::Symlink && tree.submodules.administration(&child) {
             return Err(blocked(
                 "submodule Git administration contains an external alias",
@@ -299,6 +337,13 @@ fn walk(
                     let mut file = open_file(directory, name, &before)?;
                     let expected = u64::try_from(before.st_size)
                         .map_err(|_| blocked("relocation source file size is invalid"))?;
+                    if tree.history_owner.is_some()
+                        && expected > HISTORY_MAX_BYTES.saturating_sub(budget.bytes)
+                    {
+                        return Err(blocked(
+                            "retained terminal data exceeds its supported sixty-four-MiB content bound",
+                        ));
+                    }
                     if expected > MAX_BYTES.saturating_sub(budget.bytes) {
                         return Err(blocked(
                             "relocation fingerprint exceeds its one-TiB streaming review bound; no new proof was accepted",
@@ -664,6 +709,7 @@ fn fingerprint_version(
             physical_root: source,
             submodules: &submodules,
             ordinary: false,
+            history_owner: None,
             terminal_ipc: terminal_ipc.as_ref(),
         },
         &mut digest,
@@ -687,6 +733,7 @@ fn fingerprint_version(
             physical_root: &git_path,
             submodules: &submodules,
             ordinary: false,
+            history_owner: None,
             terminal_ipc: None,
         },
         &mut digest,
@@ -732,6 +779,14 @@ fn fingerprint_version(
 /// Complete, path-independent content and inode proof for one preserved bind
 /// payload. Ordinary files named `.git` or `*.lock` have no Git meaning here.
 pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
+    payload_mode(path, None)
+}
+
+pub(super) fn ordinary_history(path: &Path, owner: u32) -> Result<String, ProtocolError> {
+    payload_mode(path, Some(owner))
+}
+
+fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, ProtocolError> {
     let parent = path
         .parent()
         .ok_or_else(|| blocked("bind payload has no physical parent"))?;
@@ -743,7 +798,19 @@ pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
     let before = unix::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|_| blocked("bind payload is unavailable"))?;
     let mut digest = Sha256::new();
-    digest.update(b"dc2-preserved-bind-payload-v1\0");
+    if let Some(owner) = history_owner {
+        if owner == 0
+            || before.st_uid != owner
+            || FileType::from_raw_mode(before.st_mode) != FileType::Directory
+        {
+            return Err(blocked(
+                "retained test data owner or directory identity is unavailable",
+            ));
+        }
+        digest.update(b"dc2-retained-test-history-v1\0");
+    } else {
+        digest.update(b"dc2-preserved-bind-payload-v1\0");
+    }
     hash_metadata(&mut digest, &before, true);
     let mut budget = Budget {
         entries: 0,
@@ -782,6 +849,7 @@ pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
                     physical_root: path,
                     submodules: &submodules::Graph::default(),
                     ordinary: true,
+                    history_owner,
                     terminal_ipc: None,
                 },
                 &mut digest,
