@@ -14,6 +14,7 @@ mod mounted_compose;
 
 mod compose_journey;
 mod scoped;
+mod storage_inventory;
 
 fn caller() -> Caller {
     assert_eq!(
