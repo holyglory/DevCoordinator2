@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use thiserror::Error;
 
+#[path = "docker/compose_absence.rs"]
+mod compose_absence;
+
 pub const LABEL_PREFIX: &str = "devcoordinator2";
 pub const DEFAULT_DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -2227,6 +2230,17 @@ pub trait DockerControl: Send + Sync {
         self.compose_require_success(context, &["stop".into()], "compose stop failed")
     }
 
+    /// An adapter without a complete native inventory must use the ordinary
+    /// saved-context stop path. Only a positive proof can replace that action.
+    fn compose_runtime_absent(
+        &self,
+        _deployment: &str,
+        _component: &str,
+        _project: &str,
+    ) -> Result<bool, DockerError> {
+        Ok(false)
+    }
+
     fn compose_start(
         &self,
         context: &ComposeContext,
@@ -2542,6 +2556,15 @@ pub trait DockerControl: Send + Sync {
 }
 
 impl DockerControl for DockerCli {
+    fn compose_runtime_absent(
+        &self,
+        deployment: &str,
+        component: &str,
+        project: &str,
+    ) -> Result<bool, DockerError> {
+        compose_absence::prove(self, deployment, component, project)
+    }
+
     fn invoke(&self, mut invocation: DockerInvocation) -> Result<DockerOutput, DockerError> {
         if let Some(deadline) = CLEANUP_DEADLINE.with(Cell::get) {
             let remaining = deadline.saturating_duration_since(Instant::now());
