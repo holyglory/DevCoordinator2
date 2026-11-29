@@ -345,7 +345,7 @@ in the same authority database but are filtered by space at every query.
 | Table | Purpose and bounds |
 | --- | --- |
 | `agent_hub_settings` | One revisioned row for public enable/pause state, current bearer-key digest and seven-day previous-key overlap; key material is never returned from reads. |
-| `agent_hub_agents` | Opaque private/public agent profiles, token digest, 90-second lease, bounded labels/capabilities and optional private callback configuration. |
+| `agent_hub_agents` | Opaque private/public agent profiles, durable token digest, 90-second directory-presence window, bounded labels/capabilities and optional private callback configuration. |
 | `agent_hub_rooms`, `agent_hub_room_members` | Durable one-space rooms and membership edges. |
 | `agent_hub_messages`, `agent_hub_attachments` | Durable room messages and committed attachment bytes (16 files/message, 16 MiB/file, 32 MiB/message). |
 | `agent_hub_deliveries` | One at-least-once delivery row per recipient, retained until explicit acknowledgement. |
