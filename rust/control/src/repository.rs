@@ -22,6 +22,11 @@ use crate::database::{Database, DatabaseError};
 use crate::ids;
 
 pub(crate) mod relocation;
+pub use relocation::installer::{OfflineSourceProof, OfflineSourceRelocation};
+
+pub(crate) fn canonical_source_root() -> PathBuf {
+    crate::config::installed_source_root().unwrap_or_else(|| PathBuf::from("/home/DevCoordinator2"))
+}
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_POLL: Duration = Duration::from_millis(10);
@@ -88,6 +93,10 @@ where
 pub struct Registry {
     database: Database,
     additional_archive_blockers: Arc<dyn ArchiveBlockerQuery>,
+    canonical_source_root: PathBuf,
+    installer_relocation: bool,
+    installer_snapshot_paths: std::collections::BTreeSet<PathBuf>,
+    deployment_inputs: Option<relocation::DeploymentInputContext>,
 }
 
 impl Registry {
@@ -101,7 +110,10 @@ impl Registry {
         let (registration,uid)=self.database.read(move|connection|{
             connection.query_row("SELECT repository.repository_id,repository.root_path,repository.display_name,worktree.worktree_id,worktree.worktree_path,repository.registered_by_uid FROM worktrees worktree JOIN repositories repository USING(repository_id) WHERE worktree.worktree_path=$1 AND repository.archived_at IS NULL",[requested],|row|Ok((RegisteredRepository{repository_id:row.get(0)?,root_path:row.get(1)?,display_name:row.get(2)?,worktree_id:row.get(3)?,worktree_path:row.get(4)?,registered:false},row.get::<_,u32>(5)?))).optional().map_err(DatabaseError::from)
         }).map_err(database_error)?.ok_or_else(||repository_not_found("No registered worktree matches this request."))?;
-        self.ensure_execution_available(&registration.repository_id)?;
+        self.ensure_checkout_execution_available(
+            &registration.repository_id,
+            &registration.worktree_id,
+        )?;
         if uid == 0 {
             return Err(ProtocolError::new(
                 ErrorCode::ParamsInvalid,
@@ -133,7 +145,16 @@ impl Registry {
         Self {
             database,
             additional_archive_blockers: Arc::new(blockers),
+            canonical_source_root: canonical_source_root(),
+            installer_relocation: false,
+            installer_snapshot_paths: Default::default(),
+            deployment_inputs: None,
         }
+    }
+
+    pub(crate) fn with_deployment_inputs(mut self, config: &crate::config::Config) -> Self {
+        self.deployment_inputs = Some(relocation::DeploymentInputContext::from_config(config));
+        self
     }
 
     pub fn register(
@@ -1879,6 +1900,13 @@ fn database_error(error: DatabaseError) -> ProtocolError {
         "repository database operation failed",
     )
     .with_detail(error.to_string())
+}
+
+/// Internal read-only child used after entering a pinned kernel net namespace.
+/// It has no daemon endpoint or caller-selected process/path input.
+#[cfg(target_os = "linux")]
+pub fn native_terminal_ipc_namespace_dump() -> Result<serde_json::Value, ProtocolError> {
+    relocation::terminal_ipc::dump_current_namespace()
 }
 
 fn id_error(error: ids::IdError) -> ProtocolError {

@@ -2514,7 +2514,7 @@
           }
         ]
       },
-      "description": "Refresh one existing source worktree without granting ownership or deleting data.",
+      "description": "Refresh one existing source worktree or adopted rebuildable directory without granting ownership or deleting data.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -18513,6 +18513,11 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "allow_stopped_compose_rebind": {
+            "default": false,
+            "description": "Explicitly prepare a journaled, stopped Compose source rebind. Existing\ncallers keep the observation-only refusal for source-bound containers.",
+            "type": "boolean"
+          },
           "expected_checkout_revision": {
             "format": "uint64",
             "minimum": 0,
@@ -18557,6 +18562,11 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "allow_stopped_compose_rebind": {
+                "default": false,
+                "description": "Explicitly prepare a journaled, stopped Compose source rebind. Existing\ncallers keep the observation-only refusal for source-bound containers.",
+                "type": "boolean"
+              },
               "expected_checkout_revision": {
                 "format": "uint64",
                 "minimum": 0,
@@ -18619,7 +18629,7 @@
           },
           "method": {
             "default": "",
-            "description": "New plans use `rename`; historical copy receipts may retain `verified_copy`.",
+            "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
           },
           "new_path": {
@@ -18682,9 +18692,180 @@
         "scope": "server"
       },
       "transport": {
-        "longRunning": false,
+        "longRunning": true,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": null
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call project.checkout.relocate.rebind"
+          }
+        ]
+      },
+      "description": "Freeze, recreate or restore exact stopped Compose bindings for one prepared source move.",
+      "inputSchema": {
+        "$defs": {
+          "RebindAction": {
+            "enum": [
+              "freeze",
+              "apply",
+              "restore"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/$defs/RebindAction"
+          },
+          "expected_fingerprint": {
+            "type": "string"
+          },
+          "relocation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "relocation_id",
+          "expected_fingerprint",
+          "action"
+        ],
+        "title": "Rebind",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "RebindAction": {
+                "enum": [
+                  "freeze",
+                  "apply",
+                  "restore"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/RebindAction"
+              },
+              "expected_fingerprint": {
+                "type": "string"
+              },
+              "relocation_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "relocation_id",
+              "expected_fingerprint",
+              "action"
+            ],
+            "title": "Rebind",
+            "type": "object"
+          },
+          "name": "project_checkout_relocate_rebind",
+          "transform": "identity"
+        }
+      ],
+      "name": "project.checkout.relocate.rebind",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "checkout_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "committed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "method": {
+            "default": "",
+            "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
+            "type": "string"
+          },
+          "new_path": {
+            "type": "string"
+          },
+          "old_path": {
+            "type": "string"
+          },
+          "pending_deployments": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "prepared_at": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "relocation_id": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "verified_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "relocation_id",
+          "project_id",
+          "repository_id",
+          "worktree_id",
+          "old_path",
+          "new_path",
+          "fingerprint",
+          "state",
+          "checkout_revision",
+          "prepared_at"
+        ],
+        "title": "Receipt",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": true,
+        "passiveWait": false,
+        "responseTimeoutSeconds": null
       }
     },
     {
@@ -18762,7 +18943,7 @@
           },
           "method": {
             "default": "",
-            "description": "New plans use `rename`; historical copy receipts may retain `verified_copy`.",
+            "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
           },
           "new_path": {
@@ -18825,9 +19006,9 @@
         "scope": "server"
       },
       "transport": {
-        "longRunning": false,
+        "longRunning": true,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": null
       }
     },
     {
@@ -18905,7 +19086,7 @@
           },
           "method": {
             "default": "",
-            "description": "New plans use `rename`; historical copy receipts may retain `verified_copy`.",
+            "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
           },
           "new_path": {
@@ -18968,9 +19149,9 @@
         "scope": "server"
       },
       "transport": {
-        "longRunning": false,
+        "longRunning": true,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": null
       }
     },
     {
@@ -19048,7 +19229,7 @@
           },
           "method": {
             "default": "",
-            "description": "New plans use `rename`; historical copy receipts may retain `verified_copy`.",
+            "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
           },
           "new_path": {
@@ -19111,9 +19292,9 @@
         "scope": "server"
       },
       "transport": {
-        "longRunning": false,
+        "longRunning": true,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": null
       }
     },
     {

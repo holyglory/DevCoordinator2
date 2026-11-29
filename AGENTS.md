@@ -5,8 +5,23 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 
 ## Canonical checkout and worktrees
 
-- `/home/DevCoordinator2` is the one live source for the daemon, edge, command
-  line, six agent skills, and universal policy.
+- There is exactly one live canonical source for the daemon, edge, command
+  line, six agent skills and universal policy. Resolve its current path from
+  the active verified installer state with the source-owned tooling command
+  `sudo devcoordinator2-tooling install location`; its default manifest is
+  `/etc/devcoordinator2/install-manifest.json`. The command verifies the release
+  binaries and current clean-main checkout. Do not infer canonical ownership
+  from this working directory, a cached path, a symlink or an older receipt.
+  Until installed tooling has this command, use the verified integrated tooling
+  executable, or inspect `install verify --manifest` for that installed manifest
+  and run `install preflight --source-root` for its returned root.
+- Before the reviewed handoff, that source is `/home/DevCoordinator2`. The
+  project layout's expected destination is
+  `<configured-source-parent>/devcoordinator2/repos/devcoordinator2/primary`, with development
+  copies in the adjacent `worktrees/` directory. The active manifest remains the
+  path authority; a planned destination is not a second canonical checkout.
+  During an active installation, preserve both transaction-bound paths and the
+  installer owner's window rather than advancing either source.
 - Keep that checkout on a clean `main` exactly fast-forwarded to
   `origin/main`. Fetch before consequential repository-wide work.
 - Develop in a separate linked worktree and merge through Git. Never stash,
@@ -19,7 +34,7 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 - Keep project copies and their build outputs under the declared source/build
   roots once that project has migrated. Until its explicit migration, retain
   known locations and account for them; do not independently move a live or
-  shared checkout. The canonical path below changes only through the reviewed
+  shared checkout. Changing the current canonical path requires the reviewed
   project migration and installer workflow.
 - A dirty, stale, non-main, or non-fast-forward live checkout blocks service
   restart and readiness.
@@ -44,7 +59,7 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   shared changes into one restart so agents do not restart over one another.
 - Preserve the canonical clean-main requirement. When serving unmerged UI
   changes, direct the shared server at a designated shared development
-  worktree rather than editing the canonical checkout.
+  worktree rather than editing the current canonical checkout.
 - The test-server designation authorizes rapid preview and verification. It
   does not make persistent data, credentials, authorization controls, or
   root-service state disposable.
@@ -107,7 +122,8 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   `AGENTS.md` is repository policy and must not be installed globally.
 - Installed skill and policy entries are direct absolute symlinks into this
   checkout. Preserve unrelated runtime entries and use the reviewed link
-  managers under `scripts/skills/`.
+  transactions exposed by the source-owned `devcoordinator2-tooling skills links`
+  and `devcoordinator2-tooling skills policy` commands.
 - Shared policies, skill contracts, generated prompts, and generic
   documentation remain runtime-neutral. Runtime names belong only in factual
   installation adapters, provider metadata, product integrations, or history.

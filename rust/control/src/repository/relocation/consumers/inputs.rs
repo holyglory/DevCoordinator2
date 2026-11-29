@@ -1,0 +1,333 @@
+//! Bounded, no-follow source inputs. Only digests enter relocation receipts.
+use super::*;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+
+pub(super) struct InputEvidence {
+    pub bytes: Vec<u8>,
+    pub identity: (u64, u64, u32, u32, u32),
+}
+
+pub(super) struct VerifiedInputs {
+    pub fingerprint: String,
+    pub unapplied_draft: bool,
+}
+
+pub(super) fn locations(source: &Path, generations: &[(u32, PathBuf)]) -> Vec<PathBuf> {
+    let mut roots = vec![source.to_path_buf()];
+    roots.extend(generations.iter().map(|(_, path)| path.clone()));
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+pub(super) fn files(specification: &serde_json::Value) -> Result<Vec<PathBuf>, DatabaseError> {
+    let mut files = vec![PathBuf::from(".devcoordinator.toml")];
+    if let Some(components) = specification
+        .get("components")
+        .and_then(serde_json::Value::as_array)
+    {
+        for component in components {
+            if let Some(names) = component
+                .get("compose_files")
+                .and_then(serde_json::Value::as_array)
+            {
+                files.extend(
+                    names
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(PathBuf::from),
+                );
+            }
+            if let Some(name) = component
+                .get("compose_env_file")
+                .and_then(serde_json::Value::as_str)
+            {
+                files.push(PathBuf::from(name));
+            }
+        }
+    }
+    for file in &files {
+        if file.as_os_str().is_empty()
+            || file
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(blocked("saved deployment configuration path is invalid").into());
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+pub(super) fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
+    reference_bound(bytes, root, old, false)
+}
+
+pub(super) fn scoped_bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
+    reference_bound(bytes, root, old, true)
+}
+
+fn reference_bound(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    if text_bound(&text, old) {
+        return true;
+    }
+    // Relative references inside the moving tree keep their meaning. A sibling
+    // configuration reaching into that tree does depend on its old location.
+    if root.starts_with(old) {
+        return false;
+    }
+    text.split(|character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '\'' | '"' | '[' | ']' | '{' | '}' | ',' | '=' | ':' | ';'
+            )
+    })
+    .filter(|token| {
+        !token.is_empty()
+            && (bare_relative
+                || token.starts_with("./")
+                || token.starts_with("../")
+                || token.starts_with('/'))
+    })
+    .any(|token| {
+        let candidate = root.join(token);
+        let mut normalized = PathBuf::new();
+        for part in candidate.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    normalized.pop();
+                }
+                std::path::Component::CurDir => {}
+                part => normalized.push(part.as_os_str()),
+            }
+        }
+        path_bound(&normalized, old)
+            || (bare_relative
+                && crate::repository_config::canonicalize_allow_missing(&normalized)
+                    .map_or(true, |path| path.starts_with(old)))
+    })
+}
+
+pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, DatabaseError> {
+    Ok(read_evidence(path)?.map(|input| input.bytes))
+}
+
+pub(super) fn read_evidence(path: &Path) -> Result<Option<InputEvidence>, DatabaseError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| DatabaseError::Domain(blocked("deployment input path is invalid")))?;
+    if crate::storage::fs::absent(path).map_err(DatabaseError::Domain)? {
+        return Ok(None);
+    }
+    let parent = crate::storage::fs::open_directory(parent).map_err(DatabaseError::Domain)?;
+    let mut file = rustix::fs::openat(
+        &parent,
+        path.file_name().unwrap(),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|_| {
+        DatabaseError::Domain(blocked(
+            "deployment input cannot be opened without following links",
+        ))
+    })?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| DatabaseError::Domain(blocked("deployment input metadata is unavailable")))?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err(blocked("deployment input is not a bounded regular file").into());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| DatabaseError::Domain(blocked("deployment input cannot be read")))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(blocked("deployment input exceeds its inspected bound").into());
+    }
+    let after = file
+        .metadata()
+        .map_err(|_| DatabaseError::Domain(blocked("deployment input metadata is unavailable")))?;
+    let snapshot = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.mode(),
+            m.uid(),
+            m.gid(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if bytes.len() as u64 != metadata.len() || snapshot(&metadata) != snapshot(&after) {
+        return Err(blocked("deployment input changed during inspection").into());
+    }
+    Ok(Some(InputEvidence {
+        bytes,
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+        ),
+    }))
+}
+
+pub(super) fn configuration_bound(
+    source: &Path,
+    generations: &[(u32, PathBuf)],
+    specification: &serde_json::Value,
+    old: &Path,
+    relocated: Option<&Path>,
+) -> Result<bool, DatabaseError> {
+    for root in locations(source, generations) {
+        for relative in files(specification)? {
+            let path = relocated_path(&root.join(relative), old, relocated);
+            if let Some(bytes) = read(&path)?
+                && bound(&bytes, &root, old)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify(
+    source: &Path,
+    generations: &[(u32, PathBuf)],
+    specification: &serde_json::Value,
+    name: &str,
+    source_kind: &str,
+    old: &Path,
+    relocated: Option<&Path>,
+    allow_draft: bool,
+    current: Option<u32>,
+    scoped_configuration: bool,
+) -> Result<VerifiedInputs, DatabaseError> {
+    if specification
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        != Some(name)
+        || specification
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            != Some(source_kind)
+    {
+        return Err(blocked("saved deployment specification does not match its identity").into());
+    }
+    let saved =
+        crate::repository_config::normalized_saved_specification(specification).map_err(|_| {
+            DatabaseError::Domain(blocked(
+                "saved deployment component specification is invalid",
+            ))
+        })?;
+    let mut snapshots = Vec::new();
+    let mut draft = None;
+    let mut retained_current = None;
+    for root in locations(source, generations) {
+        let physical = relocated_path(&root, old, relocated);
+        let declared =
+            crate::repository_config::load_deployment_spec(&physical, name).map_err(|_| {
+                DatabaseError::Domain(blocked(
+                    "retained deployment source configuration is unavailable or invalid",
+                ))
+            })?;
+        if !declared.sources.iter().any(|source| source == source_kind) {
+            return Err(
+                blocked("retained deployment configuration no longer declares its source").into(),
+            );
+        }
+        let canonical = declared.canonical(source_kind);
+        if root == source && canonical != saved {
+            if !allow_draft {
+                return Err(blocked("deployment source configuration changed since apply; reconcile it before relocation").into());
+            }
+            draft = Some(digest(&canonical));
+        }
+        if root != source
+            && generations
+                .iter()
+                .any(|(number, path)| Some(*number) == current && path == &root)
+        {
+            retained_current = Some(canonical.clone());
+        }
+        let mut referenced = files(&canonical)?;
+        if root == source && draft.is_some() {
+            referenced.extend(files(specification)?);
+            referenced.sort();
+            referenced.dedup();
+        }
+        for relative in referenced {
+            let logical = root.join(&relative);
+            let physical = relocated_path(&logical, old, relocated);
+            let bytes = read(&physical)?.ok_or_else(|| {
+                DatabaseError::Domain(blocked("retained deployment input is missing"))
+            })?;
+            let application_bound = if scoped_configuration
+                && relative == Path::new(".devcoordinator.toml")
+                && scoped_bound(&bytes, &root, old)
+            {
+                let view = crate::repository_config::deployment_input_view(
+                    &relocated_path(&root, old, relocated),
+                    &bytes,
+                    name,
+                )
+                .map_err(|_| {
+                    DatabaseError::Domain(blocked(
+                        "retained deployment input ownership is unavailable",
+                    ))
+                })?;
+                super::scoped_inputs::application_bound(&view, &root, old)
+            } else if scoped_configuration {
+                scoped_bound(&bytes, &root, old)
+                    || scoped_bound(&bytes, logical.parent().unwrap(), old)
+            } else {
+                bound(&bytes, &root, old)
+            };
+            if application_bound {
+                return Err(blocked("deployment configuration or environment still refers to the old source path; rebind it before relocation").into());
+            }
+            let sha = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            snapshots.push((logical, sha));
+        }
+    }
+    if let Some(draft) = draft {
+        if retained_current
+            .as_ref()
+            .is_some_and(|current| current != &saved)
+        {
+            return Err(blocked(
+                "retained applied configuration differs from its saved specification",
+            )
+            .into());
+        }
+        Ok(VerifiedInputs {
+            fingerprint: digest(
+                &serde_json::json!({"version":2,"saved_specification":digest(specification),"draft_specification":draft,"inputs":snapshots}),
+            ),
+            unapplied_draft: true,
+        })
+    } else {
+        Ok(VerifiedInputs {
+            fingerprint: digest(&serde_json::json!(snapshots)),
+            unapplied_draft: false,
+        })
+    }
+}

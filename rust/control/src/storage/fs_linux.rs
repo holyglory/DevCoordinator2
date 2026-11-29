@@ -7,11 +7,67 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 128;
+
+#[path = "fs_hardlinks_linux.rs"]
+mod hardlinks;
+pub use hardlinks::{measure_closed_links, remove_generated_tree};
+
+/// uv puts an empty .git file in its source-distribution cache to stop Git discovery.
+/// Verify the cache tag and the enclosing directory through open directory handles.
+fn uv_git_sentinel(directory: &File, name: &std::ffi::OsStr, stat: &unix::Stat) -> bool {
+    if !super::inert_empty_git_marker(name, stat.st_mode, stat.st_size as u64) {
+        return false;
+    }
+    let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd())) else {
+        return false;
+    };
+    let Some(dirname) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(version) = dirname.strip_prefix("sdists-v") else {
+        return false;
+    };
+    if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(cache) = unix::openat(directory, "..", flags | OFlags::DIRECTORY, Mode::empty()) else {
+        return false;
+    };
+    let (Ok(child), Ok(current)) = (
+        unix::statat(&cache, dirname, AtFlags::SYMLINK_NOFOLLOW),
+        directory.metadata(),
+    ) else {
+        return false;
+    };
+    if (child.st_dev, child.st_ino) != (current.dev(), current.ino()) {
+        return false;
+    }
+    let Ok(tag) = unix::openat(
+        &cache,
+        "CACHEDIR.TAG",
+        flags | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let mut tag = File::from(tag);
+    if !tag
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.dev() == stat.st_dev)
+    {
+        return false;
+    }
+    const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let mut prefix = [0; SIGNATURE.len()];
+    tag.read_exact(&mut prefix).is_ok() && prefix == SIGNATURE
+}
 
 #[path = "fs_snapshot_linux.rs"]
 mod checkout_content;
@@ -137,6 +193,7 @@ pub struct MeasurementCursor {
     stack: Vec<(File, Dir, usize)>,
     seen: HashSet<(u64, u64)>,
     value: Measurement,
+    links: Option<hardlinks::LinkClosure>,
 }
 
 impl MeasurementCursor {
@@ -152,6 +209,7 @@ impl MeasurementCursor {
         Ok(Self {
             stack: vec![(directory, entries, 0)],
             seen,
+            links: None,
             value: Measurement {
                 device: own.dev(),
                 inode: own.ino(),
@@ -175,6 +233,9 @@ impl MeasurementCursor {
         let mut visited = 0;
         while visited < max_entries.max(1) && (visited == 0 || started.elapsed() < budget) {
             let Some((directory, entries, depth)) = self.stack.last_mut() else {
+                if let Some(proof) = &self.links {
+                    proof.validate()?;
+                }
                 return Ok(Some(self.value.clone()));
             };
             let Some(entry) = entries.next() else {
@@ -192,10 +253,10 @@ impl MeasurementCursor {
                 return Err(blocked("directory_entry_limit"));
             }
             let name = OsString::from_vec(bytes.to_vec());
-            self.value.nested_git |= name == ".git";
             self.value.protected_metadata |= super::protected_metadata_name(&name);
             let stat = unix::statat(&*directory, &name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| blocked("directory_changed"))?;
+            self.value.nested_git |= name == ".git" && !uv_git_sentinel(directory, &name, &stat);
             if stat.st_dev != self.value.device {
                 return Err(blocked("unexpected_filesystem"));
             }
@@ -233,9 +294,15 @@ impl MeasurementCursor {
                     }
                     let entries =
                         Dir::read_from(&child).map_err(|_| unavailable("directory_read_failed"))?;
+                    if let Some(proof) = &mut self.links {
+                        proof.directory(&child)?;
+                    }
                     self.stack.push((child, entries, child_depth));
                 }
                 unix::FileType::RegularFile | unix::FileType::Symlink => {
+                    if let Some(proof) = &mut self.links {
+                        proof.entry(directory, &name, &stat)?;
+                    }
                     self.value.multiply_linked |=
                         stat.st_nlink > 1 && kind == unix::FileType::RegularFile;
                     if self.seen.insert((stat.st_dev, stat.st_ino)) {
@@ -250,6 +317,9 @@ impl MeasurementCursor {
             }
         }
         Ok(if self.stack.is_empty() {
+            if let Some(proof) = &self.links {
+                proof.validate()?;
+            }
             Some(self.value.clone())
         } else {
             None
@@ -280,12 +350,10 @@ fn walk_measure(
         if out.entries > MAX_ENTRIES {
             return Err(blocked("directory_entry_limit"));
         }
-        if name == ".git" {
-            out.nested_git = true;
-        }
         out.protected_metadata |= super::protected_metadata_name(&name);
         let st = unix::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| blocked("directory_changed"))?;
+        out.nested_git |= name == ".git" && !uv_git_sentinel(dir, &name, &st);
         if st.st_dev != out.device {
             return Err(blocked("unexpected_filesystem"));
         }
@@ -350,7 +418,7 @@ pub fn remove_tree(
     allow_git: bool,
     preserve_metadata: bool,
 ) -> Result<(), ProtocolError> {
-    remove_tree_checked(path, expected, allow_git, preserve_metadata, None)
+    remove_tree_checked(path, expected, allow_git, preserve_metadata, None, None)
 }
 
 pub fn validate_native_snapshot(path: &Path) -> Result<(), ProtocolError> {
@@ -443,7 +511,7 @@ pub fn remove_native_snapshot(
     expected: (u64, u64),
     expected_parent: (u64, u64),
 ) -> Result<(), ProtocolError> {
-    remove_tree_checked(path, expected, false, true, Some(expected_parent))
+    remove_tree_checked(path, expected, false, true, Some(expected_parent), None)
 }
 
 fn remove_tree_checked(
@@ -452,6 +520,7 @@ fn remove_tree_checked(
     allow_git: bool,
     preserve_metadata: bool,
     native_parent: Option<(u64, u64)>,
+    links: Option<&mut hardlinks::GeneratedUnlinkGuard>,
 ) -> Result<(), ProtocolError> {
     if path.parent().is_none() || path == Path::new("/") {
         return Err(blocked("protected_root"));
@@ -510,6 +579,7 @@ fn remove_tree_checked(
             preserve_metadata,
             Path::new(""),
             0,
+            links,
         )?;
     }
     let current = unix::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -531,13 +601,24 @@ fn remove_children(
     preserve_metadata: bool,
     relative: &Path,
     depth: usize,
+    mut links: Option<&mut hardlinks::GeneratedUnlinkGuard>,
 ) -> Result<(), ProtocolError> {
     if depth > MAX_DEPTH {
         return Err(blocked("directory_depth_limit"));
     }
-    let entries = names(dir)?;
-    if !allow_git && entries.iter().any(|n| n == ".git") {
-        return Err(blocked("nested_repository"));
+    let mut entries = names(dir)?;
+    // A source-distribution subtree can still require the tag on a retry.
+    // Remove its evidence only after the rest of this cache has been retired.
+    if let Some(index) = entries.iter().position(|name| name == "CACHEDIR.TAG") {
+        let tag = entries.remove(index);
+        entries.push(tag);
+    }
+    if !allow_git && let Some(name) = entries.iter().find(|n| *n == ".git") {
+        let marker = unix::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| blocked("directory_changed"))?;
+        if !uv_git_sentinel(dir, name, &marker) {
+            return Err(blocked("nested_repository"));
+        }
     }
     if preserve_metadata && entries.iter().any(|n| super::protected_metadata_name(n)) {
         return Err(blocked("protected_source_or_credentials"));
@@ -549,11 +630,12 @@ fn remove_children(
             return Err(blocked("unexpected_filesystem"));
         }
         let child_relative = relative.join(&name);
+        let inert = uv_git_sentinel(dir, &name, &st);
         if allow_git
             && preserve_metadata
             && super::checkout_entry_protected(
-                &child_relative,
-                unix::FileType::from_raw_mode(st.st_mode) == unix::FileType::Directory,
+                if inert { relative } else { &child_relative },
+                inert || unix::FileType::from_raw_mode(st.st_mode) == unix::FileType::Directory,
             )
         {
             return Err(blocked("protected_checkout_data"));
@@ -584,6 +666,7 @@ fn remove_children(
                 preserve_metadata,
                 &child_relative,
                 depth + 1,
+                links.as_deref_mut(),
             )?;
             AtFlags::REMOVEDIR
         } else {
@@ -591,10 +674,19 @@ fn remove_children(
         };
         let fresh = unix::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| blocked("directory_changed"))?;
+        if inert && !uv_git_sentinel(dir, &name, &fresh) {
+            return Err(blocked("nested_repository"));
+        }
         if (fresh.st_dev, fresh.st_ino) != (st.st_dev, st.st_ino) {
             return Err(blocked("identity_changed"));
         }
+        if let Some(proof) = links.as_deref() {
+            proof.before(&fresh)?;
+        }
         unix::unlinkat(dir, &name, flags).map_err(|_| unavailable("directory_remove_failed"))?;
+        if let Some(proof) = links.as_deref_mut() {
+            proof.after(&fresh)?;
+        }
     }
     Ok(())
 }
@@ -621,6 +713,35 @@ pub fn filesystem(
 #[cfg(test)]
 mod cursor_tests {
     use super::*;
+
+    #[test]
+    fn deletion_recognizes_only_the_empty_uv_git_marker_inside_its_tagged_cache() {
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = temporary.path().join("cache");
+        let sdists = cache.join("sdists-v9");
+        std::fs::create_dir_all(&sdists).unwrap();
+        let marker = sdists.join(".git");
+        std::fs::write(&marker, b"").unwrap();
+        assert!(measure(&cache).unwrap().nested_git);
+        std::fs::write(
+            cache.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(&marker, b"gitdir: ../worktree-metadata\n").unwrap();
+        assert!(measure(&cache).unwrap().nested_git);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(!measure(&cache).unwrap().nested_git);
+        let mut cursor = MeasurementCursor::new(&cache).unwrap();
+        let observed = loop {
+            if let Some(value) = cursor.step(1, std::time::Duration::from_secs(1)).unwrap() {
+                break value;
+            }
+        };
+        assert!(!observed.nested_git);
+        remove_tree(&cache, identity(&cache).unwrap(), false, true).unwrap();
+        assert!(absent(&cache).unwrap());
+    }
     #[test]
     fn bounded_measurement_matches_full_safety_observation_without_following_links() {
         let temporary = tempfile::tempdir().unwrap();
@@ -663,5 +784,26 @@ mod cursor_tests {
         );
         assert!(bounded.nested_git && bounded.protected_metadata && bounded.multiply_linked);
         assert!(MeasurementCursor::new(&root.join("alias")).is_err());
+        let (closed, proof) = measure_closed_links(&root).unwrap();
+        assert_eq!(closed, bounded);
+        proof.validate().unwrap();
+        let outside_link = temporary.path().join("late-external-link");
+        std::fs::hard_link(root.join("nested/file-0"), &outside_link).unwrap();
+        assert_eq!(proof.validate().unwrap_err().message, "external_alias");
+        assert_eq!(
+            measure_closed_links(&root).err().unwrap().message,
+            "external_alias"
+        );
+        std::fs::remove_file(outside_link).unwrap();
+        // A pinned directory detects a replaced name even when summary byte,
+        // entry and modification measurements could otherwise look identical.
+        let (_, proof) = measure_closed_links(&root).unwrap();
+        std::fs::rename(
+            root.join("nested/file-1"),
+            temporary.path().join("saved-file"),
+        )
+        .unwrap();
+        std::fs::write(root.join("nested/file-1"), b"fixture").unwrap();
+        assert_eq!(proof.validate().unwrap_err().message, "activity_changed");
     }
 }

@@ -1,6 +1,7 @@
 //! Deployment resolution, truthful status, observed control, and route changes.
 mod recovery;
 mod routing_recovery;
+pub(crate) mod source_rebind;
 mod wait;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -660,7 +661,24 @@ impl Deployments {
             }
             return Ok(status);
         }
-        let resolved = self.resolve(path, name, deployment_id, caller)?;
+        // An exact ID still identifies its applied runtime when the original
+        // checkout or declaration has disappeared. Keep its readiness unknown.
+        let resolved = match self.resolve(path, name, deployment_id, caller) {
+            Ok(resolved) => resolved,
+            Err(error) if error.code == ErrorCode::RepositoryConfigInvalid => {
+                let Some(id) = deployment_id else {
+                    return Err(error);
+                };
+                let Some(row) = self.store.get(id)? else {
+                    return Err(error);
+                };
+                let specification = stored_deployment_specification(&row)?;
+                let mut status = self.managed_status(&ResolvedDeployment { row, specification })?;
+                Self::mark_source_unavailable(&mut status, error);
+                return Ok(status);
+            }
+            Err(error) => return Err(error),
+        };
         if deployment_id.is_none()
             && let Some(number) = resolved.row.current_generation
             && self
@@ -673,22 +691,27 @@ impl Deployments {
         let mut status = self.managed_status(&resolved)?;
         match self.resolve_target_readonly(path, name, deployment_id, caller) {
             Ok(target) => self.refresh_readiness(&target, &mut status)?,
-            Err(error) => {
-                if let Some(readiness) = &mut status.readiness {
-                    readiness
-                        .blockers
-                        .push(devcoordinator2_api::results::DeploymentBlocker {
-                        component: String::new(),
-                        code: error.code,
-                        file: None,
-                        message:
-                            "current deployment source is unavailable; readiness cannot be verified"
-                                .into(),
-                    });
-                }
-            }
+            Err(error) => Self::mark_source_unavailable(&mut status, error),
         }
         Ok(status)
+    }
+
+    fn mark_source_unavailable(status: &mut DeploymentStatus, error: ProtocolError) {
+        if let Some(readiness) = &mut status.readiness {
+            readiness.ready = false;
+            readiness.pending_apply = None;
+            readiness.source_state = "unknown".into();
+            readiness
+                .blockers
+                .push(devcoordinator2_api::results::DeploymentBlocker {
+                    component: String::new(),
+                    code: error.code,
+                    file: None,
+                    message:
+                        "Current deployment source is unavailable. Readiness cannot be verified."
+                            .into(),
+                });
+        }
     }
 
     fn refresh_readiness(
@@ -846,8 +869,11 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, deployment_id, caller)?
         };
-        self.registry
-            .ensure_execution_available(&target.repository_id)?;
+        self.registry.ensure_deployment_execution_available(
+            &target.repository_id,
+            &target.worktree_id,
+            &target.deployment_id,
+        )?;
         let mut source_origin = None;
         if let Some(candidate) = candidate {
             if caller.identity.is_some() || caller.via_edge {
@@ -1165,8 +1191,11 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, None, caller)?
         };
-        self.registry
-            .ensure_execution_available(&target.repository_id)?;
+        self.registry.ensure_deployment_execution_available(
+            &target.repository_id,
+            &target.worktree_id,
+            &target.deployment_id,
+        )?;
         let row = target
             .row
             .as_ref()
@@ -1301,8 +1330,11 @@ impl Deployments {
             self.resolve_target(path, name, None, caller)?
         };
         if action != "stop" {
-            self.registry
-                .ensure_execution_available(&target.repository_id)?;
+            self.registry.ensure_deployment_execution_available(
+                &target.repository_id,
+                &target.worktree_id,
+                &target.deployment_id,
+            )?;
         }
         let row = target
             .row
@@ -1647,6 +1679,27 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, None, caller)?
         };
+        self.registry.ensure_deployment_execution_available(
+            &target.repository_id,
+            &target.worktree_id,
+            &target.deployment_id,
+        )?;
+        if delete_data
+            && self
+                .database
+                .read(|connection| {
+                    crate::repository::relocation::compose_rebind::retains_deployment(
+                        connection,
+                        &target.deployment_id,
+                    )
+                })
+                .map_err(database_error)?
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfigurationConflict,
+                "source-rebind recovery data is still retained; exact recovery retirement is required before a data-deleting deployment removal",
+            ));
+        }
         let row = target
             .row
             .clone()
@@ -2162,6 +2215,52 @@ impl Deployments {
                 continue;
             }
             let Some(identity) = binding.binding_identity.as_deref() else {
+                if component.kind == ComponentKind::Process
+                    && binding.binding_kind.is_none()
+                    && binding.generation.is_none()
+                    && row.current_generation.is_none()
+                    && row.previous_generation.is_none()
+                {
+                    // An explicit stop also owns a process that failed before
+                    // receiving its first binding. Prove native absence; do
+                    // not relabel a live or foreign unrecorded process.
+                    let pattern = format!(
+                        "{}-{}-{}-g*.service",
+                        self.config.deploy_unit_prefix(),
+                        target.deployment_id,
+                        component.name
+                    );
+                    let units = self
+                        .systemd
+                        .list_matching_units(&pattern)
+                        .map_err(systemd_error)?;
+                    let slice =
+                        deployment_slice(&self.config.deploy_unit_prefix(), &target.deployment_id);
+                    let cgroup = self
+                        .systemd
+                        .control_group_path(&slice)
+                        .map_err(systemd_error)?;
+                    if !units.is_empty()
+                        || !self
+                            .systemd
+                            .prove_cgroup_empty(cgroup.as_deref(), Duration::ZERO)
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::DeploymentActionFailed,
+                            "unbound process still has native resources; preserve them and reconcile its exact binding",
+                        ));
+                    }
+                    self.store.set_component_runtime(
+                        &target.deployment_id,
+                        &component.name,
+                        ComponentRuntimePatch {
+                            desired_state: Some("stopped".into()),
+                            state: Some("stopped".into()),
+                            health: Some("none".into()),
+                            ..Default::default()
+                        },
+                    )?;
+                }
                 continue;
             };
             let kind = binding.binding_kind.as_deref().unwrap_or("");
@@ -3683,9 +3782,9 @@ impl Deployments {
                 Ok(("container".into(), identity.to_string()))
             }
             ComponentKind::Compose => {
-                let project = compose_project(&target.deployment_id, &component.name);
                 let context =
                     self.compose_context(target, component, generation_path, generation)?;
+                let project = context.project.clone();
                 let mut log = self
                     .files
                     .open_log_append(
@@ -4092,12 +4191,16 @@ impl Deployments {
                 .environment_path(&target.deployment_id, &component.name, generation)
                 .map_err(file_apply_error)?,
         );
-        Ok(ComposeContext {
-            project: compose_project(&target.deployment_id, &component.name),
-            files,
-            cwd: generation_path.to_owned(),
-            env_files,
-        })
+        self.rebound_compose_context(
+            target,
+            component,
+            ComposeContext {
+                project: compose_project(&target.deployment_id, &component.name),
+                files,
+                cwd: generation_path.to_owned(),
+                env_files,
+            },
+        )
     }
 
     fn prove_health(
@@ -4482,14 +4585,91 @@ impl Deployments {
                 let Some(specification) = specification else {
                     return Ok(());
                 };
-                let context =
-                    self.compose_context(target, specification, generation_path, generation)?;
-                self.docker.compose_stop(&context).map_err(runtime_error)?;
+                let pending = self
+                    .database
+                    .read(|connection| {
+                        crate::repository::relocation::compose_rebind::pending_stop_ids(
+                            connection,
+                            &target.deployment_id,
+                            &specification.name,
+                            identity,
+                        )
+                    })
+                    .map_err(database_error)?;
+                let project = if let Some(ids) = pending {
+                    let expected = ids.into_iter().collect::<BTreeSet<_>>();
+                    let actual = self
+                        .docker
+                        .compose_container_ids(identity)
+                        .map_err(runtime_error)?
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<BTreeSet<_>>();
+                    if expected != actual {
+                        return Err(ProtocolError::new(
+                            ErrorCode::ConfigurationConflict,
+                            "pending Compose stop inventory changed; preserve unrecognized containers",
+                        ));
+                    }
+                    for id in expected {
+                        self.docker
+                            .stop_container(&ExactContainerId::parse(id).map_err(runtime_error)?)
+                            .map_err(runtime_error)?;
+                    }
+                    identity.to_owned()
+                } else {
+                    let ordinary = match self.compose_context(
+                        target,
+                        specification,
+                        generation_path,
+                        generation,
+                    ) {
+                        Ok(context) => {
+                            if context.project != identity {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::ConfigurationConflict,
+                                    "recorded Compose binding differs from its verified runtime context",
+                                ));
+                            }
+                            self.docker
+                                .compose_stop(&context)
+                                .map(|()| context.project)
+                                .map_err(runtime_error)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match ordinary {
+                        Ok(project) => project,
+                        Err(error) => {
+                            // Stop may acknowledge an exactly owned runtime
+                            // that is already completely absent. Preserve its
+                            // saved generation and missing interpolation files;
+                            // never recreate inputs just to stop nothing.
+                            if identity
+                                != crate::docker::compose_project(
+                                    &target.deployment_id,
+                                    &specification.name,
+                                )
+                                || !self
+                                    .docker
+                                    .compose_runtime_absent(
+                                        &target.deployment_id,
+                                        &specification.name,
+                                        identity,
+                                    )
+                                    .map_err(runtime_error)?
+                            {
+                                return Err(error);
+                            }
+                            identity.to_owned()
+                        }
+                    }
+                };
                 if specification.is_finite_workload() {
                     let state = self
                         .docker
                         .compose_state(
-                            &context.project,
+                            &project,
                             &specification.services,
                             &specification.finite_services,
                             &BTreeSet::new(),
@@ -5449,7 +5629,7 @@ fn stored_deployment_specification(row: &DeploymentRow) -> Result<DeploymentSpec
         build: Vec<String>,
         ttl_seconds: Option<u64>,
         public: bool,
-        components: Vec<ComponentSpec>,
+        components: serde_json::Value,
     }
     let saved: SavedSpec = serde_json::from_str(&row.spec_json).map_err(|_| {
         ProtocolError::new(
@@ -5474,7 +5654,14 @@ fn stored_deployment_specification(row: &DeploymentRow) -> Result<DeploymentSpec
         build: saved.build,
         ttl_seconds: saved.ttl_seconds,
         public: saved.public,
-        components: saved.components,
+        components: crate::repository_config::decode_saved_components(&saved.components).map_err(
+            |_| {
+                ProtocolError::new(
+                    ErrorCode::DeploymentActionFailed,
+                    "saved deployment specification is unavailable; preserve its exact historical inputs",
+                )
+            },
+        )?,
     })
 }
 
@@ -6935,6 +7122,26 @@ tcp="127.0.0.1:25"
         assert_eq!(status.domain.as_deref(), Some("app"));
         assert_eq!(status.route_port, Some(20001));
         assert!(status.log_dir.is_none());
+        let original = world.worktree.with_file_name("source-during-move");
+        std::fs::rename(&world.worktree, &original).unwrap();
+        let preserved = world
+            .deployments
+            .status(None, None, Some(&deployment_id), &World::caller())
+            .unwrap();
+        assert_eq!(preserved.state, status.state);
+        assert_eq!(preserved.current_generation, status.current_generation);
+        assert_eq!(preserved.components.len(), status.components.len());
+        let readiness = preserved.readiness.unwrap();
+        assert!(!readiness.ready);
+        assert_eq!(readiness.source_state, "unknown");
+        assert!(readiness.pending_apply.is_none());
+        assert!(
+            readiness
+                .blockers
+                .iter()
+                .any(|b| b.code == ErrorCode::RepositoryConfigInvalid)
+        );
+        std::fs::rename(&original, &world.worktree).unwrap();
         let api = status
             .components
             .iter()
@@ -7971,6 +8178,47 @@ route=true
                 .iter()
                 .any(|service| service.name == "worker" && service.independent)
         );
+
+        deployments
+            .store
+            .set_component_runtime(
+                &applied.deployment_id,
+                "stack",
+                ComponentRuntimePatch {
+                    binding_identity: Some(Some("dc2-foreign-stack".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let actions_before_refusal = docker.actions.lock().unwrap().len();
+        let foreign = deployments
+            .control(
+                "stop",
+                None,
+                None,
+                Some(&applied.deployment_id),
+                None,
+                &caller,
+            )
+            .unwrap_err();
+        assert!(foreign.message.contains("recorded Compose binding differs"));
+        assert_eq!(docker.actions.lock().unwrap().len(), actions_before_refusal);
+        deployments
+            .store
+            .set_component_runtime(
+                &applied.deployment_id,
+                "stack",
+                ComponentRuntimePatch {
+                    binding_identity: Some(Some(crate::docker::compose_project(
+                        &applied.deployment_id,
+                        "stack",
+                    ))),
+                    state: Some("running".into()),
+                    last_error: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let stopped = deployments
             .control(

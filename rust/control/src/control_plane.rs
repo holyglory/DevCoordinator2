@@ -123,7 +123,8 @@ impl ControlPlane {
     ) -> Result<Self, ProtocolError> {
         let access = Access::new(&config, database.clone(), publisher)?;
         let events = EventService::new(database.clone())?;
-        let registry = Registry::with_archive_blockers(database.clone(), ActiveTestArchiveBlocker);
+        let registry = Registry::with_archive_blockers(database.clone(), ActiveTestArchiveBlocker)
+            .with_deployment_inputs(&config);
         let deployments = Deployments::with_clock(
             config.clone(),
             database.clone(),
@@ -1226,6 +1227,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     ProjectCheckoutArtifactAdopt => self.project.adopt_artifact(params, caller);
     ProjectCheckoutArtifactDetach => self.project.detach_artifact(params, caller);
     ProjectCheckoutRelocatePrepare => self.registry.relocate_prepare(params, caller);
+    ProjectCheckoutRelocateRebind => self.deployments.relocate_rebind(params, caller);
     ProjectCheckoutRelocateVerify => self.registry.relocate_verify(params, caller);
     ProjectCheckoutRelocateCommit => self.registry.relocate_commit(params, caller);
     ProjectCheckoutRelocateCancel => self.registry.relocate_cancel(params, caller);

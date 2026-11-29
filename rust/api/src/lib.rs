@@ -815,7 +815,7 @@ operation_catalog! {
     AgentInstructionCurrent, "agent.instruction.current", "Return concise current ownership and spawn guidance for this harness.", READ_SERVER_ADMIN, Protocol, ["agent_instruction_current"], params::AgentInstructionCurrent, results::AgentInstruction;
     StorageArtifactGet, "storage.artifact.get", "Inspect one tracked artifact and its protection reasons.", READ_SERVER_ADMIN, Protocol, ["storage_artifact_get"], storage::Reference, storage::Artifact;
     StorageScan, "storage.scan", "Queue storage discovery and return a durable job.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["storage_scan"], storage::Scan, storage::Job;
-    StorageRevalidate, "storage.revalidate", "Refresh one existing source worktree without granting ownership or deleting data.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["storage_revalidate"], storage::Revalidate, storage::Job;
+    StorageRevalidate, "storage.revalidate", "Refresh one existing source worktree or adopted rebuildable directory without granting ownership or deleting data.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["storage_revalidate"], storage::Revalidate, storage::Job;
     StorageRegister, "storage.register", "Record a disposal decision for an exact discovered artifact.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_register"], storage::Register, storage::Artifact;
     StorageLegacyRegister, "storage.legacy.register", "Queue cleanup-only ownership verification of a legacy group.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_legacy_register"], storage::LegacyRegister, storage::Job;
     StorageProtectionSet, "storage.protection.set", "Protect an artifact or remove its explicit protection.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_protection_set"], storage::Protection, storage::Artifact;
@@ -874,10 +874,11 @@ operation_catalog! {
     ProjectCheckoutArtifactList, "project.checkout.artifact.list", "List explicit build and dependency artifact ownership links for one checkout.", READ_SERVER_VIEWER, Protocol, ["project_checkout_artifact_list"], project::artifacts::List, project::artifacts::Page;
     ProjectCheckoutArtifactAdopt, "project.checkout.artifact.adopt", "Bind one observed build artifact to a checkout with revision and identity proof.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_adopt"], project::artifacts::Adopt, project::artifacts::Association;
     ProjectCheckoutArtifactDetach, "project.checkout.artifact.detach", "Detach one explicit checkout artifact ownership link.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_detach"], project::artifacts::Detach, project::artifacts::Association;
-    ProjectCheckoutRelocatePrepare, "project.checkout.relocate.prepare", "Prepare one trusted local checkout relocation while preserving its identities.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_prepare"], project::relocation::Prepare, project::relocation::Receipt;
-    ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt;
-    ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt;
-    ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt;
+    ProjectCheckoutRelocatePrepare, "project.checkout.relocate.prepare", "Prepare one trusted local checkout relocation while preserving its identities.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_prepare"], project::relocation::Prepare, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateRebind, "project.checkout.relocate.rebind", "Freeze, recreate or restore exact stopped Compose bindings for one prepared source move.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_rebind"], project::relocation::Rebind, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ServerRegister, "server.register", "Adopt one systemd-supervised local listener into the server inventory.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, [], params::ServerRegister, results::ServerRow;
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
@@ -1386,6 +1387,7 @@ mod tests {
             "project.checkout.artifact.list",
             "project.checkout.artifact.adopt",
             "project.checkout.artifact.detach",
+            "project.checkout.relocate.rebind",
         ] {
             assert!(
                 operations.contains(name),
@@ -1413,6 +1415,28 @@ mod tests {
         assert_eq!(
             operation("project.branch.retire").unwrap().policy.role,
             Role::Administrator
+        );
+        assert_eq!(
+            operation("project.checkout.relocate.rebind")
+                .unwrap()
+                .policy,
+            REVERSIBLE_SERVER_ADMIN,
+            "stopped Compose rebind must retain its administrative write guard"
+        );
+        assert_eq!(
+            mcp_tool("project_checkout_relocate_rebind").map(|tool| tool.operation.name),
+            Some("project.checkout.relocate.rebind")
+        );
+        let recorded_contract: Value = serde_json::from_str(include_str!(
+            "../../../contracts/devcoordinator2-v3.schema.json"
+        ))
+        .expect("checked-in protocol contract");
+        let recorded_edge: Value =
+            serde_json::from_str(include_str!("../../../edge/lib/operations.json"))
+                .expect("checked-in edge operation metadata");
+        assert!(
+            recorded_contract == contract_document() && recorded_edge == edge_operation_metadata(),
+            "generated CLI/MCP and edge contracts drifted; run devcoordinator2-tooling contract export"
         );
         assert_eq!(cli_routes.len(), OPERATIONS.len());
         let discovered = catalog_summary("storage.");
@@ -1518,6 +1542,24 @@ mod tests {
             let definition = operation(name).expect("read operation");
             assert!(!definition.long_running(), "{name} must remain a read");
             assert_eq!(definition.response_timeout_seconds(), Some(20));
+        }
+    }
+
+    #[test]
+    fn relocation_operations_wait_for_the_bounded_fingerprint_review() {
+        for name in [
+            "project.checkout.relocate.prepare",
+            "project.checkout.relocate.rebind",
+            "project.checkout.relocate.verify",
+            "project.checkout.relocate.commit",
+            "project.checkout.relocate.cancel",
+        ] {
+            let definition = operation(name).expect("relocation operation");
+            assert!(
+                definition.long_running(),
+                "{name} must wait for its bounded native review"
+            );
+            assert_eq!(definition.response_timeout_seconds(), None);
         }
     }
 

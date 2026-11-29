@@ -688,6 +688,9 @@ impl TestLifecycle {
             ));
         }
         let worktree = PathBuf::from(&registered.worktree_path);
+        self.inner
+            .registry
+            .ensure_test_input_execution_available(&worktree)?;
         if mode == devcoordinator2_api::params::StartMode::Attach {
             // An already accepted run remains attachable while admission is
             // draining. This preserves its identity for inspection and wait
@@ -971,6 +974,17 @@ impl TestLifecycle {
             &registered.worktree_id,
             run_id.trim_start_matches('t'),
         );
+        // Current state is durable before this second check. A relocation that
+        // races an earlier source read must either observe this active run or
+        // have published its pending test-input fence before execution starts.
+        if let Err(error) = self
+            .inner
+            .registry
+            .ensure_test_input_execution_available(&worktree)
+        {
+            self.cleanup_unstarted(&worktree, &run_id);
+            return Err(error);
+        }
         if let Err(error) = admission.started(&run_id, &unit) {
             self.cleanup_unstarted(&worktree, &run_id);
             return Err(admission_error(error));

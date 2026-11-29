@@ -153,6 +153,78 @@ pub struct ComponentSpec {
     pub tcp: Option<String>,
 }
 
+mod saved_process;
+
+pub(crate) fn decode_saved_components(
+    value: &JsonValue,
+) -> Result<Vec<ComponentSpec>, RepositoryConfigError> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| RepositoryConfigError::new("saved component inventory is unavailable"))?;
+    let legacy = values
+        .iter()
+        .any(|value| value.get("compose_file").is_some());
+    if legacy
+        && values
+            .iter()
+            .any(|value| value.get("compose_file").is_none())
+    {
+        return Err(RepositoryConfigError::new(
+            "saved legacy component inventory mixes schema forms",
+        ));
+    }
+    let components = values
+        .iter()
+        .map(saved_process::decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    if legacy {
+        let mut names = std::collections::BTreeSet::new();
+        if components.iter().enumerate().any(|(index, component)| {
+            component.order != index || !names.insert(component.name.clone())
+        }) {
+            return Err(RepositoryConfigError::new(
+                "saved legacy process component inventory is ambiguous",
+            ));
+        }
+    }
+    Ok(components)
+}
+
+/// Normalize only known historical option defaults for comparison in memory.
+/// The authoritative saved JSON and its original fingerprints stay untouched.
+pub(crate) fn normalized_saved_specification(
+    value: &JsonValue,
+) -> Result<JsonValue, RepositoryConfigError> {
+    let mut normalized = value.clone();
+    let components = value
+        .get("components")
+        .ok_or_else(|| RepositoryConfigError::new("saved component inventory is unavailable"))?;
+    if components.as_array().is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| value.get("compose_file").is_some())
+    }) {
+        decode_saved_components(components)?;
+    }
+    normalized["components"] = JsonValue::Array(
+        components
+            .as_array()
+            .ok_or_else(|| RepositoryConfigError::new("saved component inventory is unavailable"))?
+            .iter()
+            .map(|component| {
+                if component.get("compose_file").is_some() {
+                    serde_json::to_value(saved_process::decode(component)?).map_err(|_| {
+                        RepositoryConfigError::new("saved component normalization failed")
+                    })
+                } else {
+                    Ok(component.clone())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    Ok(normalized)
+}
+
 impl ComponentSpec {
     pub fn is_finite_workload(&self) -> bool {
         self.kind == ComponentKind::Compose
@@ -461,6 +533,13 @@ pub fn load_deployment_spec(
     name: &str,
 ) -> Result<DeploymentSpec, RepositoryConfigError> {
     let parsed = read_config(worktree_root)?;
+    deployment_from_parsed(&parsed, name)
+}
+
+fn deployment_from_parsed(
+    parsed: &ParsedConfig,
+    name: &str,
+) -> Result<DeploymentSpec, RepositoryConfigError> {
     let mut available = parsed
         .table
         .get("deployment")
@@ -539,7 +618,16 @@ fn read_config(worktree_root: &Path) -> Result<ParsedConfig, RepositoryConfigErr
             "{CONFIG_NAME} exceeds {MAX_CONFIG_BYTES} bytes"
         )));
     }
-    let text = std::str::from_utf8(&raw)
+    parse_config(root, &raw)
+}
+
+fn parse_config(root: PathBuf, raw: &[u8]) -> Result<ParsedConfig, RepositoryConfigError> {
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(RepositoryConfigError::new(
+            "configuration exceeds its byte bound",
+        ));
+    }
+    let text = std::str::from_utf8(raw)
         .map_err(|_| RepositoryConfigError::new("invalid TOML: input is not UTF-8"))?;
     let data: Value = toml::from_str(text)
         .map_err(|error| RepositoryConfigError::new(format!("invalid TOML: {error}")))?;
@@ -564,6 +652,12 @@ fn load_all_test_specs(
     worktree_root: &Path,
 ) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
     let parsed = read_config(worktree_root)?;
+    tests_from_parsed(&parsed)
+}
+
+fn tests_from_parsed(
+    parsed: &ParsedConfig,
+) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
     let tests = parsed
         .table
         .get("test")
@@ -612,6 +706,9 @@ fn load_all_test_specs(
     }
     Ok((default, named))
 }
+
+mod input_view;
+pub(crate) use input_view::{DeploymentInputView, deployment_input_view};
 
 fn validate_test(
     root: &Path,
@@ -1604,7 +1701,7 @@ fn resolve_inside(root: &Path, value: &str) -> Result<PathBuf, ()> {
     }
 }
 
-fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, ()> {
+pub(crate) fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, ()> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
     }

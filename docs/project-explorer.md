@@ -100,22 +100,238 @@ remote archive tags.
 
 ## Local migration and recovery
 
-The Console edits metadata and manages removal; it is not a bulk directory mover.
-Trusted local migration currently supports inactive checkouts renamed within
-one filesystem. Inventory ownership and active consumers first. Prepare the exact old/new location with
-`project.checkout.relocate.prepare`, perform the supported filesystem move,
-verify the resulting content and Git identity, then commit the relocation.
-Use the returned fingerprint for verify, commit or cancellation. A path alias is
-history, never permission to remove a replacement directory at an old path.
+Inventory the checkout, its Git metadata and its consumers before moving it.
+A trusted local caller can prepare an exact registered legacy path with
+`project.checkout.relocate.prepare`. Choose a destination under a declared
+project root. Use Git's worktree move for a linked checkout, or rename an
+independent checkout on the same filesystem and repair its linked worktrees.
+Call `project.checkout.relocate.verify` and `project.checkout.relocate.commit`
+with the returned relocation ID and fingerprint. If a move is interrupted,
+replay the exact prepare request to read its current receipt before taking
+another action.
 
-Cross-filesystem copies and deployment-bound checkouts, including stopped applied
-or rollback generations, remain unavailable. Their runtime recreation and
-content-pinned copy recovery require separate verified implementations; this
-release never removes an original source after a copy. Preserve those locations
-and their pending records for recovery. Failed migration keeps the pending record and exact
-paths available for recovery. Registry, project and storage identities must
-remain stable through relocation; directory reuse must never inherit an old
-copy's cleanup authorization.
+An idle linked checkout can move while a sibling checkout is in use. The
+Coordinator checks the selected files, private Git metadata, checked-out commit,
+leases, processes, mounts and deployment references. Moving a primary also
+requires checking the shared Git directory and affected worktrees. The receipt
+preserves the physical repository and checkout IDs, their history and the old
+path alias.
+
+For an affected deployment, stop the affected services through their normal
+deployment operation. The Coordinator checks the stopped native bindings and
+the current and rollback generations before committing any path changes.
+An active binding, a mount or an absolute configuration reference that still
+needs the old source keeps the move pending. After a supported move, restart
+the deployment and verify readiness and rollback from its retained settings.
+
+For a `verified_copy` receipt, copy the complete source while preserving its
+ownership, permissions, modification timestamps, ACLs, extended attributes,
+symlinks and internal hardlinks, then repair Git's links. Verification checks
+the independent copy against immutable complete transfer evidence and retains
+the entire original. Commit briefly holds both endpoints and any affected
+private Git metadata in exact, root-owned mode-0700 custody directories. It
+checks open processes, mapped files, mounted aliases and external hardlinks,
+synchronizes the surviving copy, records the retirement phase, removes only
+the pinned original entries, and publishes the destination by an atomic
+no-replace rename. Registry IDs and history remain stable; native physical
+identities are rebound to the verified destination.
+
+Attached build artifacts retain their artifact, accounting and ownership IDs.
+The saved source and destination manifests bind the copied directories to their
+new filesystem identities; external allocations stay in place. A replaced or
+unverified attached directory blocks source retirement. Copied allocation sizes
+remain unknown until fresh storage validation, and cleanup still requires that
+validation.
+
+An interrupted copy commit resumes through the same receipt. Every retry
+rehashes the complete protected surviving copy before removing more source.
+Changed or replaced endpoints, reused old paths, incomplete process or mount
+inspection, unsupported special files, nested repositories and external
+hardlinks keep the remaining data protected. Completed or cancelled transfers
+remove only their identity-bound staging metadata; no checkout archive is
+created. Historical copy receipts without this versioned evidence remain
+unavailable and never authorize source removal.
+Rejected prepares remove only their own unused, identity-bound evidence. An
+uncertain database response retains evidence for the exact request's idempotent
+retry, so a successfully committed plan cannot lose its recovery proof.
+
+The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
+
+Relocation waits up to two minutes for Git's complete native worktree inventory.
+This observation can take tens of seconds in a repository with hundreds of
+checkouts. Use the supported finite-operation wait. The inventory still has
+its one-MiB output and 4096-worktree bounds; a timeout, failed command or excess
+output refuses the move without accepting partial membership.
+
+A same-filesystem rename of the complete repository can include real tracked
+submodules. New version-5 receipts require an unambiguous stage-zero gitlink,
+its tracked `.gitmodules` declaration, and a relative `.git` file pointing to
+that submodule's exact private administration under the moving `.git/modules`
+tree. The relative `core.worktree` must return to the exact declared checkout.
+The complete working data and private administration, including dirty,
+untracked and ignored files, objects, index, HEAD, identities and modes, are
+preserved and rechecked before commit. The review is bounded to 128 initialized
+modules and 16 nested levels within the existing streaming review deadline.
+
+An independent nested repository, external or aliased Git administration,
+object alternate, additional native worktree, mount or active user still
+blocks the move. A separately registered nested repository also requires its
+own coordinated relocation; a parent receipt cannot rewrite its identity.
+Existing version-1 through version-4 receipts keep their original meaning.
+This submodule support does not permit cross-device copy retirement or a
+linked-checkout move whose submodule administration remains outside that move.
+
+New same-filesystem relocation receipts may preserve a stopped process profile
+that never acquired a native unit or generation, but only after a complete
+same-principal unit and slice inventory, an empty deployment cgroup, and a
+verified non-root deployment input context prove native absence. A failed
+diagnostic generation may be absent from disk while its saved history remains;
+that row is retained and never becomes an activation or Git identity. An
+unknown unit, foreign prefix, descendant, current or rollback generation,
+missing input, active reader, or ambiguous schema remains protected. Existing
+receipts keep their prior unloaded-unit behavior.
+It also does not apply to a bind retarget, where the repository data remains
+on its backing storage and the existing version-3 rules still apply.
+
+New parent-rename receipts can preserve a previously uninspected historical
+checkout record whose folder contains only verified terminal governed-test data.
+The folder must be absent from complete Git membership and have no native Git
+identity, active owner/task, deployment reference, separate project root or
+unresolved private Git administration. The move preserves its original ID,
+uninspected status, complete bytes, modes and inodes, and records its path alias
+in the same transaction as the parent. It does not turn that record into a
+current Git checkout. Live readers, sockets, pipes, links, mounts, changed data
+and ambiguous or missing receipts remain protected. This narrow classification
+supports up to 64 MiB and 16,384 ordinary entries; larger data remains intact
+and refused. It applies only to an inode-preserving parent rename, with no new
+cross-device retirement or bind-retarget permission. Existing receipts cannot
+acquire the new history proof after preparation; unrelated external historical
+paths stay unchanged.
+
+Saved process profiles from the earlier component schema remain readable when
+they have the exact known process fields and an unused `compose_file: null`.
+The reader supplies only the neutral Compose option defaults introduced after
+that schema, in memory. Normal stop, recovery and relocation preserve the raw
+saved specification and its original component fingerprint. They do not apply
+the current source or rewrite historical rows. Missing fields, mixed schema
+forms and non-process options remain refused.
+
+A new same-volume receipt can distinguish a path used only by a validated test
+declaration from the deployment declared in the same file. It still pins the
+complete configuration bytes, saved specification, required current and rollback
+generations, and the union of saved and declared Compose/environment inputs.
+Actual deployment and native runtime references remain protected. A running,
+unfinalized or leased test blocks preparation; a pending move fences new tests
+on its exact referring roots while unrelated application services keep running.
+The operator must retain the exact historical test locator with a compatible
+alias after committing the move, and verify the historical reader before
+retiring that locator. Unknown ownership, missing required inputs and copied
+transfers remain refused. Older receipts retain the whole-file reference rule.
+
+A physical same-filesystem rename can preserve stale Linux .NET diagnostic
+sockets and debugger FIFOs in the exact `.devcoordinator/test/current/scratch`
+directory. New version-6 receipts require a consistent terminal governed run,
+its original plan, report and history, and complete owner-matched PID/start-tick
+triplets. Log finalization must be closed and the existing run lease must be
+idle; the producer must have exited. Inspection checks open descriptors,
+deleted aliases, mounts and UNIX socket filesystem identities across process
+and retained network namespaces. An unavailable observation blocks the move.
+Legacy socket names truncated at the 107-byte Linux pathname boundary must
+match the full FIFO names and the original plan's source path exactly.
+
+The move preserves these entries, their native identities and every retained
+run file. It neither starts a replacement test nor deletes scratch. Verification
+repeats the live-use checks and rejects replaced endpoints. Ordinary pipes,
+sockets, devices, unknown names, active producers, extra links, changed owners
+and unverified run evidence retain their refusal. Version 6 also retains the
+existing Git and contained-submodule checks. Existing version-1 through
+version-5 receipts are unchanged; cross-device copies and bind retargets do
+not gain this special-file support.
+
+For an existing directory bind mount, preparation can return
+`retarget_bind_mount`. The backing directory and its Git data stay on the
+same filesystem. The Coordinator verifies the current mount and its single
+root-owned fstab declaration, the physical backing directory, endpoint parents,
+mount options and the absence of active users or other mounted aliases.
+
+Use a coordinated host maintenance window to retarget that exact existing
+bind from the old path to the new project path. Preserve its source and
+options, take a private copy of its original configuration, and change only
+the target field. For a systemd automount, stop the old automount and mount
+units, reload the generated units, and start the new ones. Inspect the old
+mountpoint after unmounting; remove it with an empty-directory operation
+only. Repair Git's worktree pointers with the repository's non-root owner.
+Verify the move and commit the same relocation receipt. Before commit, an
+interrupted change can be reversed by restoring the exact previous declaration,
+mount, and Git links and then cancelling the receipt. The backing directory
+remains intact throughout.
+
+For an owned stopped Compose stack with relative bind sources, explicitly set
+`allow_stopped_compose_rebind: true` on prepare. Keep the returned relocation ID
+and fingerprint for every subsequent call. The supported same-filesystem path is:
+
+1. Stop the affected deployments through their normal deployment operation.
+2. Prepare the exact move with the Compose rebind opt-in.
+3. Call `project.checkout.relocate.rebind` with `action: "freeze"` before moving
+   files. This proves the recorded native configuration, ports, grants, finite
+   execution receipts and payloads, then retains private local layer snapshots
+   and immutable private Compose recipes. It does not run a service or a job.
+4. Move/repair the source, then call the same operation with `action: "apply"`.
+   It retains the original stopped containers and creates stopped replacements,
+   pinned to the saved image/layer and existing volume/network identities.
+5. Verify and commit the relocation, then start through the normal deployment
+   operation. A completed finite job keeps its original execution receipt and
+   is not rerun by the rebind or ordinary start.
+
+Replaying an interrupted `apply` verifies and adopts only exact existing
+replacements. To undo a pending move, return the original physical source to its
+prepared old location and repair Git, call `action: "restore"`, then cancel.
+Restore preserves original containers and retains a local snapshot before
+retiring any unstarted replacement; it refuses a replacement that has been run.
+Pending stop remains available through the exact saved native container IDs,
+even while the old configuration path is absent.
+
+Expanded private environment values stay in mode-0600 files under the existing
+private runtime tree. Normal results and authority journals retain identities
+and hashes. Original recovery containers and layer snapshots remain retained
+after commit; rebinding never deletes their data or named volumes. They require
+separate exact-target retirement after their data is no longer needed.
+`deployment.remove` without data deletion can retire the live replacement while
+retaining that recovery data. An explicitly data-deleting removal is refused
+while this exact recovery obligation remains; completing recovery retirement
+and reviewing the persistent volume targets is its prerequisite.
+
+The first path supports one native container per declared service, project-owned
+local volumes/networks, exact Docker built-in `none`/`bridge` networking, and
+exclusive anonymous volumes declared by the immutable image. It refuses active
+or conflicting ownership, outside bind sources, scaled services, device or
+container-shared namespaces, and Compose secrets/config mount types requiring
+another preservation contract. Changed volume/network declarations require
+explicit reconciliation; static endpoint IP assignments also require their own
+network handoff. Cross-device support must provide a qualified copied
+target and payload proof to the rebind gate; it cannot skip inode checks.
+
+A stopped process deployment may keep an unapplied draft in its source tree.
+For an inode-preserving move, relocation records the saved applied recipe and
+generation separately from the valid draft and its inputs. The applied process
+bindings, selected and rollback data, saved environment identity/content, ports,
+grants and source bytes must remain unchanged. Migration does not apply the
+draft, start a stopped service or change its desired state. A later explicit
+start still uses the saved recipe; applying the draft remains a separate action.
+
+This proof also permits a stopped process profile with no selected generation
+and no native binding. An explicit owner stop can acknowledge a process that
+failed before receiving its first binding only after matching native units are
+absent and its deployment cgroup is empty. Failed diagnostics and history remain
+available. A live or unrecorded native unit is refused rather than stopped under
+an inferred identity.
+
+Unapplied-draft support is limited to same-volume process moves. Cross-device
+copying, missing or unknown required historical inputs, affected private runtime
+input locations, unsupported component kinds and absolute references to the old
+source keep the move refused. An unavailable historical saved specification is
+never reconstructed from the current draft. Earlier relocation receipts retain
+their original input contract.
 
 ## Authority and credentials
 

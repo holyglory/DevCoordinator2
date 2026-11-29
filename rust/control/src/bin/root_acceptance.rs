@@ -134,12 +134,16 @@ macro_rules! ensure {
 mod database_lifecycle;
 #[path = "root_acceptance/deployment_diagnostics.rs"]
 mod deployment_diagnostics;
+#[path = "root_acceptance/directory_revalidation.rs"]
+mod directory_revalidation;
 #[path = "root_acceptance/request_responsiveness.rs"]
 mod request_responsiveness;
 #[path = "root_acceptance/storage.rs"]
 mod storage_cases;
 #[path = "root_acceptance/storage_upstream.rs"]
 mod storage_upstream_cases;
+#[path = "root_acceptance/terminal_ipc.rs"]
+mod terminal_ipc;
 
 impl World {
     fn new(harness: &Harness, name: &str) -> Result<Self, String> {
@@ -7359,6 +7363,18 @@ health={{path="/healthz",timeout_seconds=30}}
 fn cases() -> Vec<Case> {
     vec![
         (
+            "terminal_governed_dotnet_ipc_preserves_passed_run",
+            terminal_ipc::passed,
+        ),
+        (
+            "terminal_governed_dotnet_ipc_preserves_failed_run",
+            terminal_ipc::failed,
+        ),
+        (
+            "terminal_governed_dotnet_ipc_refuses_replaced_endpoint",
+            terminal_ipc::replaced,
+        ),
+        (
             "storage_engine_cache_cleanup",
             storage_cases::engine_cache_cleanup,
         ),
@@ -7381,6 +7397,14 @@ fn cases() -> Vec<Case> {
         (
             "storage_automatic_policy_boundaries",
             storage_cases::automatic_policy_boundaries,
+        ),
+        (
+            "exact_owned_directory_revalidation_preserves_native_safety",
+            directory_revalidation::run,
+        ),
+        (
+            "exact_owned_directory_internal_hardlinks_cleanup",
+            directory_revalidation::internal_hardlinks,
         ),
         (
             "storage_real_files_and_protection",

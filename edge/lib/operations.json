@@ -1118,7 +1118,7 @@
         "role": "administrator",
         "scope": "server"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": null
     },
     "project.checkout.relocate.commit": {
       "passiveWait": false,
@@ -1128,7 +1128,7 @@
         "role": "administrator",
         "scope": "server"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": null
     },
     "project.checkout.relocate.prepare": {
       "passiveWait": false,
@@ -1138,7 +1138,17 @@
         "role": "administrator",
         "scope": "server"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": null
+    },
+    "project.checkout.relocate.rebind": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": null
     },
     "project.checkout.relocate.verify": {
       "passiveWait": false,
@@ -1148,7 +1158,7 @@
         "role": "administrator",
         "scope": "server"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": null
     },
     "project.checkout.remove.approve": {
       "passiveWait": false,

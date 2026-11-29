@@ -4,6 +4,7 @@ pub mod fs;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) use lifecycle::relocate_source_paths;
+pub(crate) use lifecycle::{relocate_copied_source_paths, validate_copied_source_artifacts};
 
 pub(crate) fn ensure_artifact_ownership_editable(
     connection: &crate::database::Connection,
@@ -39,6 +40,7 @@ use model::{Locator, Record, RootRecord, StoredPlan, atom};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -56,13 +58,21 @@ pub(crate) const STORAGE_SCAN_MIN_GAP_MS: u64 = 300_000;
 pub(crate) fn ensure_relocation_inactive(
     paths: &[std::path::PathBuf],
 ) -> Result<(), ProtocolError> {
+    ensure_relocation_inactive_except_mount(paths, None)
+}
+
+pub(crate) fn ensure_relocation_inactive_except_mount(
+    paths: &[std::path::PathBuf],
+    verified_bind: Option<&Path>,
+) -> Result<(), ProtocolError> {
     if paths.is_empty() {
         return Ok(());
     }
     if fs::mount_targets()?.iter().any(|mount| {
-        paths
-            .iter()
-            .any(|path| mount == path || mount.starts_with(path))
+        Some(mount.as_path()) != verified_bind
+            && paths
+                .iter()
+                .any(|path| mount == path || mount.starts_with(path))
     }) {
         return Err(blocked("mounted_path"));
     }

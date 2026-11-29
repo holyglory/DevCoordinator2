@@ -464,6 +464,22 @@ impl StorageService {
         }
         for value in relocated {
             let record: super::model::Record = parse(&value)?;
+            if let Some(key) = super::model::relocated_locator_key(&record.locator)?
+                && !context.relocated_identity_conflicts.contains(&key)
+            {
+                if context
+                    .relocated_artifact_ids
+                    .get(&key)
+                    .is_some_and(|prior| prior != &record.artifact.artifact_id)
+                {
+                    context.relocated_artifact_ids.remove(&key);
+                    context.relocated_identity_conflicts.insert(key);
+                } else {
+                    context
+                        .relocated_artifact_ids
+                        .insert(key, record.artifact.artifact_id.clone());
+                }
+            }
             context.relocated_artifact_ids.insert(
                 hash(json(&record.locator)?.as_bytes()),
                 record.artifact.artifact_id,
@@ -560,6 +576,17 @@ impl StorageService {
                 }
             }
         }
+        // A committed rebind retains exact old containers and immutable layer
+        // snapshots as recovery data even after its current project changes.
+        // Do not widen this protection to labels or an entire Compose project.
+        let (retained_containers, retained_images) = self
+            .database
+            .read(|connection| {
+                crate::repository::relocation::compose_rebind::retained_resources(connection)
+            })
+            .map_err(db_error)?;
+        context.current_container_ids.extend(retained_containers);
+        context.current_images.extend(retained_images);
         for value in leases {
             let lease: api::Lease = parse(&value)?;
             context.leased_artifacts.extend(lease.artifact_ids);

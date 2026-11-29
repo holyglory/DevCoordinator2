@@ -34,7 +34,7 @@ completed removals. Running discovery checks cancellation before each batch and
 releases its execution slot between batches so queued cleanup can advance during
 a long scan.
 
-When only one source worktree needs fresh checks, an administrator can call
+When one source worktree or adopted rebuildable directory needs fresh checks, an administrator can call
 `storage.revalidate` with `artifact_id`, `expected_revision`, and
 `idempotency_key`. It returns a durable `revalidate` job observed through the
 same job status, events, cancellation and history operations. The daemon reads
@@ -46,7 +46,29 @@ status `blocked` and leave the bound target unverified. A newer observation or
 mutation prevents an older refresh from changing that target, even when its
 public revision did not change. Restarted jobs repeat their probes.
 
-Revalidation initially supports existing directory-backed source worktrees.
+Revalidation supports existing directory-backed source worktrees and explicitly
+adopted rebuildable direct children of configured storage roots. For a neutral
+root, its `unknown` directory classification stays unchanged: the existing
+`cleanup_owned` disposal decision must supply the rebuildable effect and exact
+repository owner. The registered root identity, membership and aliases must
+still match. Unknown unowned directories, credentials, Git metadata, special
+files, external hard links, mounts, live consumers, pins and leases retain their
+normal safety refusals. Unrelated directories are neither traversed nor updated.
+For these adopted generated directories, multiply-linked files may be observed
+only when a complete bounded walk proves that every native link is named inside
+the same target. The proof pins regular-file and directory identities, checks
+stable inode/link counts and metadata, and rejects open descriptors or mapped
+files even through a deleted external name. Ordinary measurements keep their
+existing multiply-linked classification. A missing observation or more than
+16,384 distinct pinned inodes blocks this additional proof.
+
+Ordinary cleanup repeats the closed-link and live-use checks before removal and
+checks each remaining native link count around its own unlink operations. A new
+external link, replaced entry or live reader blocks cleanup; a ready plan alone
+does not authorize those changed inputs. The independently retained destination
+is not part of the selected original and is never removed by that plan.
+The saved observation time comes from the final fresh safety checks, and an
+older in-flight repository scan cannot overwrite the target's new receipt.
 It preserves disposal authorization only for the same native identity, grants
 no ownership, deletes nothing and queues no cleanup. Prepare and start an
 ordinary cleanup plan separately after checking the refreshed artifact. Neither

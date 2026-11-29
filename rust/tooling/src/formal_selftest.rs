@@ -283,12 +283,8 @@ fn read_fixture_request(reader: &mut impl Read) -> Option<HttpRequest> {
     Some(HttpRequest { path, headers })
 }
 
-fn source_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("tooling package is nested under the repository root")
-        .to_owned()
+fn source_root() -> Result<PathBuf, String> {
+    crate::install::tooling_source_root()
 }
 
 fn verifier_source_sha256(root: &Path) -> Result<String, String> {
@@ -4583,7 +4579,7 @@ pub fn run(options: &SelfTestOptions) -> Result<Value, String> {
                 .to_owned(),
         );
     }
-    let root = source_root();
+    let root = source_root()?;
     validate_skill_contract(&root)?;
     let qualification_inputs =
         if options.phase == "all" && !options.keep && options.qualification_cache.is_some() {
@@ -4995,7 +4991,7 @@ mod tests {
 
     #[test]
     fn suspended_paint_delivery_finishes_with_unavailable_without_a_real_sleep() {
-        let root = source_root();
+        let root = source_root().unwrap();
         let verifier =
             root.join("skills/formal-web-ui-verification/scripts/formal_web_ui_verify.mjs");
         let source = format!(
@@ -5059,7 +5055,7 @@ if(readinessFailure!=='render-frame readiness deadline reached') throw new Error
 
     #[test]
     fn static_fixture_matrix_is_complete_and_contract_bound() {
-        let root = source_root();
+        let root = source_root().unwrap();
         validate_skill_contract(&root).unwrap();
         let pages = load_pages(&root).unwrap();
         let matrix = load_matrix(&root).unwrap();
@@ -5084,9 +5080,11 @@ if(readinessFailure!=='render-frame readiness deadline reached') throw new Error
     #[ignore = "real browser acceptance is also included in the formal state self-test"]
     fn post_capture_cleanup_releases_real_sequential_leases() {
         let work = tempfile::tempdir().unwrap();
-        if let Err(error) =
-            run_capture_cleanup_phase(&source_root(), work.path(), Duration::from_secs(60))
-        {
+        if let Err(error) = run_capture_cleanup_phase(
+            &source_root().unwrap(),
+            work.path(),
+            Duration::from_secs(60),
+        ) {
             panic!("{error}; retained evidence: {}", work.keep().display());
         }
     }

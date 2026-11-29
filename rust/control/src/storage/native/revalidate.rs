@@ -22,6 +22,43 @@ struct HostReobserve {
     phase: u8,
 }
 
+pub(crate) fn supports_revalidation(record: &Record) -> bool {
+    let Locator::Directory { git_root, .. } = &record.locator else {
+        return false;
+    };
+    (record.artifact.kind == api::Kind::Worktree
+        && record.artifact.effect == api::Effect::SourceWorktree
+        && record.discovered_effect == api::Effect::SourceWorktree
+        && git_root.is_some())
+        || (matches!(
+            record.artifact.kind,
+            api::Kind::Unknown | api::Kind::BuildOutput | api::Kind::DependencyCache
+        ) && record.artifact.effect == api::Effect::Rebuildable
+            && matches!(
+                record.discovered_effect,
+                api::Effect::Unknown | api::Effect::Rebuildable
+            )
+            && record.artifact.ownership == "cleanup_owned"
+            && record.disposal_approved)
+}
+
+/// Only a real direct child of its explicitly configured generated root can
+/// gain the closed-link proof. A disposal annotation cannot invent this scope.
+pub(super) fn adopted_generated(record: &Record, context: &Context) -> bool {
+    let Locator::Directory { path, root, .. } = &record.locator else {
+        return false;
+    };
+    record.artifact.kind != api::Kind::Worktree
+        && supports_revalidation(record)
+        && path.parent() == Some(root.as_path())
+        && context.roots.iter().any(|configured| {
+            configured.path == *root
+                && record.artifact.group_id.as_ref() == Some(&configured.root.root_id)
+                && configured.root.kind == record.artifact.kind
+                && configured.root.repository_id == record.artifact.repository_id
+        })
+}
+
 impl ReobserveCursor {
     #[cfg(feature = "root-acceptance")]
     pub(crate) fn awaiting_final_context(&self) -> bool {
@@ -77,6 +114,7 @@ fn context_signature(context: &Context, record: &Record) -> Result<String, Proto
     };
     let value = serde_json::json!({
         "repositories": repositories, "worktrees": worktrees,
+        "roots": context.roots.iter().filter(|root| related(&root.path)).collect::<Vec<_>>(),
         "current_paths": current, "active_worktrees": active,
         "protected_resources": resources(&context.protected_resources),
         "protected_descendant": context.protected_ancestors.contains(&record.resource_key),
@@ -100,6 +138,75 @@ fn ancestors(record: &Record) -> Result<Vec<String>, ProtocolError> {
 }
 
 impl HostBackend {
+    fn revalidation_baseline(
+        &self,
+        record: &Record,
+        path: &Path,
+        root: &Path,
+        git: Option<&Path>,
+        context: &Context,
+    ) -> Result<String, ProtocolError> {
+        if record.artifact.kind == api::Kind::Worktree {
+            let main = git.ok_or_else(|| blocked("git_owner_unknown"))?;
+            self.revalidation_membership(record, path, main, context)?;
+            return self.worktree_baseline(path, main, context);
+        }
+        // A disposal annotation alone cannot invent a directory scope. Bind
+        // this exact child to its still-registered physical root and owner.
+        let configured = context
+            .roots
+            .iter()
+            .find(|configured| {
+                configured.path == root
+                    && record.artifact.group_id.as_ref() == Some(&configured.root.root_id)
+            })
+            .ok_or_else(|| blocked("revalidation_root_membership_changed"))?;
+        if path.parent() != Some(root)
+            || configured.root.kind != record.artifact.kind
+            || configured.root.repository_id != record.artifact.repository_id
+        {
+            return Err(blocked("revalidation_root_membership_changed"));
+        }
+        if fs::identity(root)? != (configured.device, configured.inode) {
+            return Err(blocked("configured_root_identity_changed"));
+        }
+        if record
+            .private_aliases
+            .iter()
+            .any(|alias| !alias.starts_with(root))
+        {
+            return Err(blocked("external_alias"));
+        }
+        let owner = record
+            .artifact
+            .repository_id
+            .as_ref()
+            .and_then(|id| {
+                context
+                    .repositories
+                    .iter()
+                    .find(|repository| &repository.id == id)
+            })
+            .ok_or_else(|| blocked("ownership_unknown"))?;
+        if let Some(git) = git {
+            if owner.root != git
+                || !context
+                    .worktrees
+                    .iter()
+                    .any(|(id, checkout)| id == &owner.id && path.starts_with(checkout))
+            {
+                return Err(blocked("git_owner_unknown"));
+            }
+        } else if context
+            .worktrees
+            .iter()
+            .any(|(_, checkout)| path.starts_with(checkout))
+        {
+            return Err(blocked("git_owner_unknown"));
+        }
+        Ok(hash(json(configured)?.as_bytes()))
+    }
+
     pub(super) fn revalidation_membership(
         &self,
         record: &Record,
@@ -160,15 +267,12 @@ impl HostBackend {
             device,
             inode,
             root,
-            git_root: Some(main),
+            git_root,
         } = &record.locator
         else {
             return Err(blocked("revalidation_target_unsupported"));
         };
-        if record.artifact.kind != api::Kind::Worktree
-            || record.artifact.effect != api::Effect::SourceWorktree
-            || record.discovered_effect != api::Effect::SourceWorktree
-        {
+        if !supports_revalidation(record) {
             return Err(blocked("revalidation_target_unsupported"));
         }
         if fs::identity(path)? != (*device, *inode)
@@ -185,7 +289,8 @@ impl HostBackend {
             return Err(blocked("revalidation_inputs_changed"));
         }
         if cursor.host.is_none() {
-            self.revalidation_membership(record, path, main, context)?;
+            let baseline =
+                self.revalidation_baseline(record, path, root, git_root.as_deref(), context)?;
             let mut context = context.clone();
             context.discovering = true;
             // Never reuse a whole-scan container snapshot, including on restart.
@@ -194,7 +299,7 @@ impl HostBackend {
             context.discovery_measurements.clear();
             cursor.host = Some(HostReobserve {
                 context_signature: context_signature(&context, record)?,
-                baseline: self.worktree_baseline(path, main, &context)?,
+                baseline,
                 measurement: fs::MeasurementCursor::new(path)?,
                 context,
                 first: None,
@@ -217,14 +322,14 @@ impl HostBackend {
             // Run every native guard before reporting context drift so a new
             // active consumer, pin, lease or source change keeps its real reason.
             self.validate(candidate, &fresh, &[])?;
-            self.revalidation_membership(record, path, main, &fresh)?;
             if context_signature(&fresh, record)? != state.context_signature
-                || self.worktree_baseline(path, main, &fresh)? != state.baseline
+                || self.revalidation_baseline(record, path, root, git_root.as_deref(), &fresh)?
+                    != state.baseline
             {
                 return Err(blocked("revalidation_inputs_changed"));
             }
             let mut result = state.candidate.take().expect("candidate measured");
-            result.artifact.verified_at_ms = Some(state.context.now_ms);
+            result.artifact.verified_at_ms = Some(fresh.now_ms);
             state.phase = 4;
             return Ok(Some(result));
         }
@@ -237,6 +342,9 @@ impl HostBackend {
         if (measured.device, measured.inode) != (*device, *inode) {
             return Err(blocked("identity_changed"));
         }
+        if record.artifact.kind != api::Kind::Worktree && measured.protected_metadata {
+            return Err(blocked("protected_source_or_credentials"));
+        }
         if state.phase == 1 {
             state
                 .context
@@ -245,9 +353,9 @@ impl HostBackend {
             let mut candidate = self.directory_candidate(
                 path,
                 root,
-                Some(main),
-                api::Kind::Worktree,
-                true,
+                git_root.as_deref(),
+                record.artifact.kind,
+                record.discovered_effect != api::Effect::Unknown,
                 &state.context,
             )?;
             if candidate.locator != record.locator
@@ -270,7 +378,7 @@ impl HostBackend {
             if candidate.disposal_approved {
                 candidate
                     .blockers
-                    .retain(|b| b != "disposal_not_authorized");
+                    .retain(|b| b != "disposal_not_authorized" && b != "ownership_unknown");
             }
             self.validate(&candidate, &state.context, &[])?;
             if let Some(blocker) = candidate
