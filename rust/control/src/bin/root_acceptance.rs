@@ -7403,6 +7403,10 @@ fn cases() -> Vec<Case> {
             directory_revalidation::run,
         ),
         (
+            "exact_owned_directory_internal_hardlinks_cleanup",
+            directory_revalidation::internal_hardlinks,
+        ),
+        (
             "storage_real_files_and_protection",
             storage_cases::real_files_and_protection,
         ),

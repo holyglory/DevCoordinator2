@@ -116,7 +116,7 @@ fn hold_terminal_ipc() -> Result<i32, String> {
         }
         fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
-    } else if mode == "fifo" || mode == "run-lease" {
+    } else if mode == "fifo" || mode == "run-lease" || mode == "mapped" {
         pipe = Some(
             OpenOptions::new()
                 .read(true)
@@ -148,6 +148,42 @@ fn hold_terminal_ipc() -> Result<i32, String> {
     {
         return Err(io::Error::last_os_error().to_string());
     }
+    struct Mapping(*mut libc::c_void, usize);
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this fixture owns the successful read-only mmap below.
+            unsafe {
+                libc::munmap(self.0, self.1);
+            }
+        }
+    }
+    let _mapping = if mode == "mapped" {
+        let file = pipe.take().ok_or("mapping fixture file missing")?;
+        let length = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
+            .map_err(|e| e.to_string())?;
+        if length == 0 {
+            return Err("mapping fixture file is empty".into());
+        }
+        // SAFETY: a real owned file is mapped read-only; its FD is deliberately
+        // closed so native inspection must recognize the kernel mapping.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        drop(file);
+        Some(Mapping(mapped, length))
+    } else {
+        None
+    };
     let _unbound = if mode == "unbound" {
         fn socket() -> File {
             let raw =

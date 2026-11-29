@@ -14,6 +14,10 @@ use std::path::{Component, Path, PathBuf};
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 128;
 
+#[path = "fs_hardlinks_linux.rs"]
+mod hardlinks;
+pub use hardlinks::{measure_closed_links, remove_generated_tree};
+
 /// uv puts an empty .git file in its source-distribution cache to stop Git discovery.
 /// Verify the cache tag and the enclosing directory through open directory handles.
 fn uv_git_sentinel(directory: &File, name: &std::ffi::OsStr, stat: &unix::Stat) -> bool {
@@ -189,6 +193,7 @@ pub struct MeasurementCursor {
     stack: Vec<(File, Dir, usize)>,
     seen: HashSet<(u64, u64)>,
     value: Measurement,
+    links: Option<hardlinks::LinkClosure>,
 }
 
 impl MeasurementCursor {
@@ -204,6 +209,7 @@ impl MeasurementCursor {
         Ok(Self {
             stack: vec![(directory, entries, 0)],
             seen,
+            links: None,
             value: Measurement {
                 device: own.dev(),
                 inode: own.ino(),
@@ -227,6 +233,9 @@ impl MeasurementCursor {
         let mut visited = 0;
         while visited < max_entries.max(1) && (visited == 0 || started.elapsed() < budget) {
             let Some((directory, entries, depth)) = self.stack.last_mut() else {
+                if let Some(proof) = &self.links {
+                    proof.validate()?;
+                }
                 return Ok(Some(self.value.clone()));
             };
             let Some(entry) = entries.next() else {
@@ -285,9 +294,15 @@ impl MeasurementCursor {
                     }
                     let entries =
                         Dir::read_from(&child).map_err(|_| unavailable("directory_read_failed"))?;
+                    if let Some(proof) = &mut self.links {
+                        proof.directory(&child)?;
+                    }
                     self.stack.push((child, entries, child_depth));
                 }
                 unix::FileType::RegularFile | unix::FileType::Symlink => {
+                    if let Some(proof) = &mut self.links {
+                        proof.entry(directory, &name, &stat)?;
+                    }
                     self.value.multiply_linked |=
                         stat.st_nlink > 1 && kind == unix::FileType::RegularFile;
                     if self.seen.insert((stat.st_dev, stat.st_ino)) {
@@ -302,6 +317,9 @@ impl MeasurementCursor {
             }
         }
         Ok(if self.stack.is_empty() {
+            if let Some(proof) = &self.links {
+                proof.validate()?;
+            }
             Some(self.value.clone())
         } else {
             None
@@ -400,7 +418,7 @@ pub fn remove_tree(
     allow_git: bool,
     preserve_metadata: bool,
 ) -> Result<(), ProtocolError> {
-    remove_tree_checked(path, expected, allow_git, preserve_metadata, None)
+    remove_tree_checked(path, expected, allow_git, preserve_metadata, None, None)
 }
 
 pub fn validate_native_snapshot(path: &Path) -> Result<(), ProtocolError> {
@@ -493,7 +511,7 @@ pub fn remove_native_snapshot(
     expected: (u64, u64),
     expected_parent: (u64, u64),
 ) -> Result<(), ProtocolError> {
-    remove_tree_checked(path, expected, false, true, Some(expected_parent))
+    remove_tree_checked(path, expected, false, true, Some(expected_parent), None)
 }
 
 fn remove_tree_checked(
@@ -502,6 +520,7 @@ fn remove_tree_checked(
     allow_git: bool,
     preserve_metadata: bool,
     native_parent: Option<(u64, u64)>,
+    links: Option<&mut hardlinks::GeneratedUnlinkGuard>,
 ) -> Result<(), ProtocolError> {
     if path.parent().is_none() || path == Path::new("/") {
         return Err(blocked("protected_root"));
@@ -560,6 +579,7 @@ fn remove_tree_checked(
             preserve_metadata,
             Path::new(""),
             0,
+            links,
         )?;
     }
     let current = unix::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -581,6 +601,7 @@ fn remove_children(
     preserve_metadata: bool,
     relative: &Path,
     depth: usize,
+    mut links: Option<&mut hardlinks::GeneratedUnlinkGuard>,
 ) -> Result<(), ProtocolError> {
     if depth > MAX_DEPTH {
         return Err(blocked("directory_depth_limit"));
@@ -645,6 +666,7 @@ fn remove_children(
                 preserve_metadata,
                 &child_relative,
                 depth + 1,
+                links.as_deref_mut(),
             )?;
             AtFlags::REMOVEDIR
         } else {
@@ -658,7 +680,13 @@ fn remove_children(
         if (fresh.st_dev, fresh.st_ino) != (st.st_dev, st.st_ino) {
             return Err(blocked("identity_changed"));
         }
+        if let Some(proof) = links.as_deref() {
+            proof.before(&fresh)?;
+        }
         unix::unlinkat(dir, &name, flags).map_err(|_| unavailable("directory_remove_failed"))?;
+        if let Some(proof) = links.as_deref_mut() {
+            proof.after(&fresh)?;
+        }
     }
     Ok(())
 }
@@ -756,5 +784,26 @@ mod cursor_tests {
         );
         assert!(bounded.nested_git && bounded.protected_metadata && bounded.multiply_linked);
         assert!(MeasurementCursor::new(&root.join("alias")).is_err());
+        let (closed, proof) = measure_closed_links(&root).unwrap();
+        assert_eq!(closed, bounded);
+        proof.validate().unwrap();
+        let outside_link = temporary.path().join("late-external-link");
+        std::fs::hard_link(root.join("nested/file-0"), &outside_link).unwrap();
+        assert_eq!(proof.validate().unwrap_err().message, "external_alias");
+        assert_eq!(
+            measure_closed_links(&root).err().unwrap().message,
+            "external_alias"
+        );
+        std::fs::remove_file(outside_link).unwrap();
+        // A pinned directory detects a replaced name even when summary byte,
+        // entry and modification measurements could otherwise look identical.
+        let (_, proof) = measure_closed_links(&root).unwrap();
+        std::fs::rename(
+            root.join("nested/file-1"),
+            temporary.path().join("saved-file"),
+        )
+        .unwrap();
+        std::fs::write(root.join("nested/file-1"), b"fixture").unwrap();
+        assert_eq!(proof.validate().unwrap_err().message, "activity_changed");
     }
 }
