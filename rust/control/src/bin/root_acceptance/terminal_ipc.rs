@@ -1,5 +1,7 @@
 //! Real accepted runs leave actual stale sockets/FIFOs; no replacement run is started.
 use super::*;
+#[path = "terminal_ipc/retention.rs"]
+mod retention;
 
 struct Holder {
     child: Child,
@@ -13,7 +15,11 @@ impl Drop for Holder {
 }
 
 fn holder(world: &World, mode: &str, network: &str, endpoint: &Path) -> Result<Holder, String> {
-    let gate_path = world.base.join(format!("ipc-{mode}-{network}-ready.sock"));
+    static NEXT_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nonce = NEXT_HOLDER.fetch_add(1, Ordering::Relaxed);
+    let gate_path = world
+        .base
+        .join(format!("ipc-{mode}-{network}-{nonce}.sock"));
     let gate = std::os::unix::net::UnixListener::bind(&gate_path).map_err(|e| e.to_string())?;
     chown_path(
         &gate_path,
@@ -226,8 +232,113 @@ pub(super) fn replaced(world: &mut World) -> Result<(), String> {
     journey(world, "replaced")
 }
 
+pub(super) fn expired(world: &mut World) -> Result<(), String> {
+    journey(world, "expired")
+}
+
+pub(super) fn expired_failed(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_failed")
+}
+
+pub(super) fn expired_pairs(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_pairs")
+}
+
+pub(super) fn expired_long_pairs(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_long_pairs")
+}
+
+pub(super) fn expired_replaced(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_replaced")
+}
+
+fn expire_actual_run(world: &mut World, run: &Path) -> Result<(), String> {
+    // Keep the private background worker quiescent while this fixture runs
+    // its same native maintenance service with an advanced expiry clock.
+    world.stop_daemon(false)?;
+    struct ExpiryClock(time::OffsetDateTime);
+    impl devcoordinator2_control::platform::Clock for ExpiryClock {
+        fn now_utc(&self) -> time::OffsetDateTime {
+            self.0
+        }
+    }
+    let database = world.authority()?;
+    let service = devcoordinator2_control::test_logs::TestLogService::with_clock(
+        database.clone(),
+        devcoordinator2_control::repository::Registry::new(database.clone()),
+        std::sync::Arc::new(ExpiryClock(
+            time::OffsetDateTime::now_utc() + time::Duration::days(2),
+        )),
+    );
+    let mut cursor = None;
+    let mut complete = false;
+    for _ in 0..256 {
+        let step = service
+            .run_maintenance_step(cursor, 1, Duration::from_secs(2))
+            .map_err(|e| e.message)?;
+        if !step.report.errors.is_empty() {
+            let errors = step
+                .report
+                .errors
+                .iter()
+                .map(|e| json!({"repository_id":e.repository_id,"code":e.code}))
+                .collect::<Vec<_>>();
+            write_private_json(
+                &world.base.join("retention-maintenance-errors.json"),
+                &json!({"errors":errors,"complete":step.complete,"cursor":step.next_worktree_id,"visited_entries":step.visited_entries,"processed_bytes":step.processed_bytes}),
+            )?;
+            return Err(format!("real run retention failed: {}", json!(errors)));
+        }
+        cursor = step.next_worktree_id;
+        if step.complete {
+            complete = true;
+            break;
+        }
+    }
+    ensure!(
+        complete,
+        "real run retention did not finish bounded maintenance"
+    );
+    ensure!(
+        fs::symlink_metadata(run).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "real retention did not remove the selected raw run"
+    );
+    let rows=database.read(|c|c.prepare("SELECT job_json::text FROM storage_jobs WHERE kind='retention' ORDER BY created_at_ms DESC LIMIT 2")?.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>().map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;
+    ensure!(
+        rows.len() == 1,
+        "the actual expiry did not produce its one native retention job"
+    );
+    let job: Value = serde_json::from_str(&rows[0]).map_err(|e| e.to_string())?;
+    let removed = job["receipts"]
+        .as_array()
+        .ok_or("native retention receipts missing")?
+        .iter()
+        .filter(|r| r["status"] == "removed")
+        .count();
+    ensure!(
+        job["kind"] == "retention"
+            && job["state"] == "completed"
+            && job["error_code"].is_null()
+            && removed > 0,
+        "actual expiry lacked a completed removal receipt"
+    );
+    write_private_json(
+        &world.base.join("real-terminal-log-retention-job.json"),
+        &job,
+    )?;
+    world
+        .measurements
+        .insert("actual_retention_removed_receipts".into(), removed as u128);
+    world
+        .measurements
+        .insert("raw_terminal_run_absent_after_native_retention".into(), 1);
+    drop(service);
+    world.start_daemon(None, None, None)?;
+    Ok(())
+}
+
 fn journey(world: &mut World, profile: &str) -> Result<(), String> {
-    let outcome = if profile == "failed" {
+    let outcome = if profile == "failed" || profile == "expired_failed" {
         "failed"
     } else {
         "passed"
@@ -238,9 +349,13 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     fs::set_permissions(short.path(), fs::Permissions::from_mode(0o711))
         .map_err(|e| e.to_string())?;
-    let padding = 31usize
-        .saturating_sub(short.path().as_os_str().as_encoded_bytes().len() + 1)
-        .max(1);
+    let padding = (if profile == "expired_long_pairs" {
+        80usize
+    } else {
+        31usize
+    })
+    .saturating_sub(short.path().as_os_str().as_encoded_bytes().len() + 1)
+    .max(1);
     let source = short.path().join("s".repeat(padding));
     if outcome == "failed" {
         let common = short.path().join("common");
@@ -288,7 +403,11 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         let mut command = vec![
             world.harness.fixture.to_string_lossy().into_owned(),
             "terminal-dotnet-ipc".into(),
-            outcome.into(),
+            if matches!(profile, "expired_pairs" | "expired_long_pairs") {
+                format!("{outcome}-fifo-only")
+            } else {
+                outcome.into()
+            },
         ];
         let producer_gate = if profile == "passed" {
             let (gate, path) = database_case_gate(world)?;
@@ -369,7 +488,12 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             .map(|e| e.path())
             .collect::<Vec<_>>();
         ensure!(
-            endpoint_paths.len() == 3,
+            endpoint_paths.len()
+                == if matches!(profile, "expired_pairs" | "expired_long_pairs") {
+                    2
+                } else {
+                    3
+                },
             "fixture did not create its real runtime triplet"
         );
         let copy = data(&world.call(
@@ -393,13 +517,19 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         if profile == "passed" {
             negative_guards(world, &request, &endpoint_paths)?;
         }
+        if profile.starts_with("expired") {
+            expire_actual_run(world, &run_path)?;
+            retention::before_prepare(world, &request, &run_path, &endpoint_paths)?;
+        }
         // Materialize the existing log service's empty advisory-lock file
         // before independently snapshotting the run. Its first background
         // creation is bookkeeping, not a lost or rewritten retained log.
-        drop(
-            devcoordinator2_executor_core::log_query::lock_retention(&source)
-                .map_err(|e| e.to_string())?,
-        );
+        if !profile.starts_with("expired") || source.join(".devcoordinator/test/logs").is_dir() {
+            drop(
+                devcoordinator2_executor_core::log_query::lock_retention(&source)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
         let identities = endpoint_paths
             .iter()
             .map(|p| {
@@ -426,12 +556,26 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             &world.base.join("retained-state-before.json"),
             &json!(retained),
         )?;
+        let mut cohort_request = request.clone();
+        cohort_request["module_member_moves"] = json!([]);
+        refused(
+            world,
+            &cohort_request,
+            "without bind, copy or terminal-IPC composition",
+        )?;
+        ensure!(
+            retained_state(&source.join(".devcoordinator/test"))? == retained,
+            "refused module composition changed the retained test data"
+        );
+        world
+            .measurements
+            .insert("module_cohort_composition_refusals".into(), 1);
         let prepared =
             data(&world.call("project.checkout.relocate.prepare", request.clone())?)?.clone();
         let version:u32=world.authority()?.read(|connection|connection.query_row("SELECT (native_json->>'fingerprint_version')::integer FROM repository_relocations WHERE relocation_id=$1",[prepared["relocation_id"].as_str().unwrap()],|row|row.get(0)).map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;
         ensure!(
-            version == 6,
-            "terminal runtime did not select its explicit version-6 proof"
+            version == if profile.starts_with("expired") { 8 } else { 6 },
+            "terminal runtime did not select its explicit proof version"
         );
         fs::rename(&source, &target).map_err(|e| e.to_string())?;
         world.repo = target.clone();
@@ -440,7 +584,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             &["-C", target.to_str().unwrap(), "worktree", "repair"],
         )?;
         let mut reference = json!({"relocation_id":prepared["relocation_id"],"expected_fingerprint":prepared["fingerprint"]});
-        if profile == "replaced" {
+        if profile == "replaced" || profile == "expired_replaced" {
             let fifo = target.join(".devcoordinator/test/current/scratch").join(
                 identities
                     .iter()
@@ -489,8 +633,11 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
                 .insert("replaced_runtime_verify_and_commit_refusals".into(), 2);
             return Ok(());
         }
+        if profile.starts_with("expired") {
+            retention::after_move(world, &request, &reference, &target)?;
+        }
         data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
-        if profile == "failed" {
+        if profile == "failed" || profile == "expired_failed" {
             world.stop_daemon(false)?;
             world.start_daemon(None, None, None)?;
             data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
@@ -582,9 +729,14 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             after["run_id"] == finished["run_id"] && after["status"] == outcome,
             "moved real test history became unavailable"
         );
-        world
-            .measurements
-            .insert("preserved_runtime_endpoints".into(), 3);
+        world.measurements.insert(
+            "preserved_runtime_endpoints".into(),
+            if matches!(profile, "expired_pairs" | "expired_long_pairs") {
+                2
+            } else {
+                3
+            },
+        );
         Ok(())
     })();
     // Keep failure evidence under the harness's exact marker-owned case root.

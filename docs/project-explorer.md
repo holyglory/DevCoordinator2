@@ -222,8 +222,33 @@ reused paths, new/foreign nested repositories, late consumers, mounts or leases
 retain the source and pending receipt for exact recovery. Requests without the
 optional group field and all existing version-1 through version-6 receipts
 retain their original serialized identities and fingerprint semantics.
+
+New same-filesystem relocation receipts may preserve a stopped process profile
+that never acquired a native unit or generation, but only after a complete
+same-principal unit and slice inventory, an empty deployment cgroup, and a
+verified non-root deployment input context prove native absence. A failed
+diagnostic generation may be absent from disk while its saved history remains;
+that row is retained and never becomes an activation or Git identity. An
+unknown unit, foreign prefix, descendant, current or rollback generation,
+missing input, active reader, or ambiguous schema remains protected. Existing
+receipts keep their prior unloaded-unit behavior.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
+
+New parent-rename receipts can preserve a previously uninspected historical
+checkout record whose folder contains only verified terminal governed-test data.
+The folder must be absent from complete Git membership and have no native Git
+identity, active owner/task, deployment reference, separate project root or
+unresolved private Git administration. The move preserves its original ID,
+uninspected status, complete bytes, modes and inodes, and records its path alias
+in the same transaction as the parent. It does not turn that record into a
+current Git checkout. Live readers, sockets, pipes, links, mounts, changed data
+and ambiguous or missing receipts remain protected. This narrow classification
+supports up to 64 MiB and 16,384 ordinary entries; larger data remains intact
+and refused. It applies only to an inode-preserving parent rename, with no new
+cross-device retirement or bind-retarget permission. Existing receipts cannot
+acquire the new history proof after preparation; unrelated external historical
+paths stay unchanged.
 
 Saved process profiles from the earlier component schema remain readable when
 they have the exact known process fields and an unused `compose_file: null`.
@@ -232,6 +257,18 @@ that schema, in memory. Normal stop, recovery and relocation preserve the raw
 saved specification and its original component fingerprint. They do not apply
 the current source or rewrite historical rows. Missing fields, mixed schema
 forms and non-process options remain refused.
+
+A new same-volume receipt can distinguish a path used only by a validated test
+declaration from the deployment declared in the same file. It still pins the
+complete configuration bytes, saved specification, required current and rollback
+generations, and the union of saved and declared Compose/environment inputs.
+Actual deployment and native runtime references remain protected. A running,
+unfinalized or leased test blocks preparation; a pending move fences new tests
+on its exact referring roots while unrelated application services keep running.
+The operator must retain the exact historical test locator with a compatible
+alias after committing the move, and verify the historical reader before
+retiring that locator. Unknown ownership, missing required inputs and copied
+transfers remain refused. Older receipts retain the whole-file reference rule.
 
 A physical same-filesystem rename can preserve stale Linux .NET diagnostic
 sockets and debugger FIFOs in the exact `.devcoordinator/test/current/scratch`
@@ -252,6 +289,27 @@ and unverified run evidence retain their refusal. Version 6 also retains the
 existing Git and contained-submodule checks. Existing version-1 through
 version-5 receipts are unchanged; cross-device copies and bind retargets do
 not gain this special-file support.
+
+New version-8 receipts cover the separate case where the normal governed-log
+retention service already removed that exact terminal run. They bind the
+existing completed retention job, its nonempty removed-item receipts, original
+source path, permanent checkout ID and run ID. The job and item row identities,
+contents and matching retired artifact locators are rechecked during prepare,
+recovery, verification, commit and cancellation. Actual raw-run absence is
+observed without following links; an old receipt never excuses a reappeared,
+replaced or inaccessible path. Existing log-maintenance locks remain binding.
+
+This profile can preserve either the complete runtime triplet or an exact
+owner-matched debugger FIFO pair after its diagnostic socket has closed. Both
+the full socket name and the measured legacy 107-byte name must be absent
+within the selected source. A live listener retaining an unlinked name in
+any observed process or retained network namespace still blocks the move.
+All original terminal-run, PID/start-time, timestamp, inode, permission,
+hardlink, Git, process and mount guards remain. No pipe is removed or
+recreated, no test is started, and raw-log expiry alone grants no scratch
+cleanup permission. This remains a same-filesystem physical rename; copied
+transfers, bind retargets and unrelated special files keep their existing
+refusals. Version-6 receipts retain their original evidence encoding.
 
 For an existing directory bind mount, preparation can return
 `retarget_bind_mount`. The backing directory and its Git data stay on the

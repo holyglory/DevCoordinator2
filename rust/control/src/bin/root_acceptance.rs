@@ -7363,6 +7363,26 @@ health={{path="/healthz",timeout_seconds=30}}
 fn cases() -> Vec<Case> {
     vec![
         (
+            "terminal_governed_dotnet_ipc_after_retention_preserves_run",
+            terminal_ipc::expired,
+        ),
+        (
+            "terminal_governed_dotnet_ipc_after_retention_failed_run_recovery",
+            terminal_ipc::expired_failed,
+        ),
+        (
+            "terminal_governed_dotnet_fifo_pairs_after_retention_preserve_run",
+            terminal_ipc::expired_pairs,
+        ),
+        (
+            "terminal_governed_dotnet_fifo_pairs_after_retention_long_socket_path",
+            terminal_ipc::expired_long_pairs,
+        ),
+        (
+            "terminal_governed_dotnet_ipc_after_retention_refuses_replaced_endpoint",
+            terminal_ipc::expired_replaced,
+        ),
+        (
             "terminal_governed_dotnet_ipc_preserves_passed_run",
             terminal_ipc::passed,
         ),
@@ -7401,6 +7421,10 @@ fn cases() -> Vec<Case> {
         (
             "exact_owned_directory_revalidation_preserves_native_safety",
             directory_revalidation::run,
+        ),
+        (
+            "exact_owned_directory_internal_hardlinks_cleanup",
+            directory_revalidation::internal_hardlinks,
         ),
         (
             "storage_real_files_and_protection",

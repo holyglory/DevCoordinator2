@@ -14,6 +14,11 @@ const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 const REVIEW_TIME: Duration = Duration::from_secs(30 * 60);
+// The new legacy-history classification is deliberately bounded separately
+// from complete checkout preservation. Larger retained datasets remain intact
+// and require their own reviewed history move; no directory is skipped.
+const HISTORY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const HISTORY_MAX_ENTRIES: u64 = 16_384;
 
 struct Budget {
     entries: u64,
@@ -44,6 +49,7 @@ struct Tree<'a> {
     physical_root: &'a Path,
     submodules: &'a submodules::Graph,
     ordinary: bool,
+    history_owner: Option<u32>,
     terminal_ipc: Option<&'a super::terminal_ipc::Observation>,
     cohort_repairs: Option<&'a std::collections::BTreeMap<PathBuf, super::cohort::Repair>>,
 }
@@ -206,10 +212,24 @@ fn walk(
         );
     }
     let entries = names(directory, budget)?;
+    if tree.history_owner.is_some()
+        && ["HEAD", "objects", "refs"]
+            .iter()
+            .all(|name| entries.iter().any(|entry| entry == name))
+    {
+        return Err(blocked(
+            "retained test data contains possible Git administration",
+        ));
+    }
     for name in &entries {
         budget.check()?;
         budget.entries += 1;
         budget.names += name.as_bytes().len() as u64;
+        if tree.history_owner.is_some() && budget.entries > HISTORY_MAX_ENTRIES {
+            return Err(blocked(
+                "retained terminal data exceeds its supported entry bound",
+            ));
+        }
         if budget.entries > MAX_ENTRIES || budget.names > MAX_NAME_BYTES {
             return Err(blocked(
                 "relocation fingerprint exceeds its bounded entry inventory; no new proof was accepted",
@@ -227,6 +247,24 @@ fn walk(
             ));
         }
         let kind = FileType::from_raw_mode(before.st_mode);
+        if let Some(owner) = tree.history_owner
+            && (before.st_uid != owner
+                || !matches!(kind, FileType::Directory | FileType::RegularFile)
+                || (kind == FileType::RegularFile && before.st_nlink != 1)
+                || matches!(
+                    name.as_bytes(),
+                    b".git"
+                        | b".gitmodules"
+                        | b"commondir"
+                        | b"gitdir"
+                        | b"finalization.pending"
+                        | b"active.lock"
+                ))
+        {
+            return Err(blocked(
+                "retained test data has Git metadata, live state, aliases or nonordinary ownership",
+            ));
+        }
         if tree.git && kind == FileType::Symlink && tree.submodules.administration(&child) {
             return Err(blocked(
                 "submodule Git administration contains an external alias",
@@ -342,6 +380,13 @@ fn walk(
                     }
                     let expected = u64::try_from(before.st_size)
                         .map_err(|_| blocked("relocation source file size is invalid"))?;
+                    if tree.history_owner.is_some()
+                        && expected > HISTORY_MAX_BYTES.saturating_sub(budget.bytes)
+                    {
+                        return Err(blocked(
+                            "retained terminal data exceeds its supported sixty-four-MiB content bound",
+                        ));
+                    }
                     if expected > MAX_BYTES.saturating_sub(budget.bytes) {
                         return Err(blocked(
                             "relocation fingerprint exceeds its one-TiB streaming review bound; no new proof was accepted",
@@ -574,6 +619,7 @@ pub(super) fn fingerprint_cohort(
             physical_root: source,
             submodules: &graph,
             ordinary: false,
+            history_owner: None,
             terminal_ipc: None,
             cohort_repairs: Some(&inputs.repairs),
         },
@@ -593,6 +639,7 @@ pub(super) fn fingerprint_cohort(
             physical_root: &git_path,
             submodules: &graph,
             ordinary: false,
+            history_owner: None,
             terminal_ipc: None,
             cohort_repairs: Some(&inputs.repairs),
         },
@@ -623,6 +670,7 @@ pub(super) fn fingerprint_cohort(
                 physical_root: path,
                 submodules: &submodules::Graph::default(),
                 ordinary: false,
+                history_owner: None,
                 terminal_ipc: None,
                 cohort_repairs: Some(&inputs.repairs),
             },
@@ -651,6 +699,144 @@ pub(super) fn fingerprint_cohort(
     if !same_snapshot(&source_before, &source_after) || !same_snapshot(&git_before, &git_after) {
         return Err(blocked("module owner roots changed during review"));
     }
+    budget.check()?;
+    Ok(lower_hex(&digest.finalize()))
+}
+
+pub(super) fn fingerprint_terminal_retained(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    proof: &crate::storage::evidence::expired_run::Proof,
+) -> Result<String, ProtocolError> {
+    fingerprint_version_retained(source, repository_root, native, owner, proof)
+}
+
+fn fingerprint_version_retained(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    proof: &crate::storage::evidence::expired_run::Proof,
+) -> Result<String, ProtocolError> {
+    let linked = !native.git_relative.is_empty();
+    let common = repository_root.join(".git");
+    let git_path = if linked {
+        let components: Vec<_> = Path::new(&native.git_relative).components().collect();
+        if components.len() != 2
+            || components[0] != std::path::Component::Normal(std::ffi::OsStr::new("worktrees"))
+            || !matches!(components[1], std::path::Component::Normal(_))
+        {
+            return Err(blocked("linked worktree private Git scope is invalid"));
+        }
+        common.join(&native.git_relative)
+    } else {
+        common
+    };
+    let source_directory = crate::storage::fs::open_directory(source)?;
+    let git_directory = crate::storage::fs::open_directory(&git_path)?;
+    let source_metadata = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source metadata unavailable"))?;
+    let git_metadata = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration metadata unavailable"))?;
+    let deadline = Instant::now() + REVIEW_TIME;
+    let terminal_ipc = super::terminal_ipc::Observation::capture_retained(source, proof, deadline)?;
+    let mut budget = Budget {
+        entries: 0,
+        names: 0,
+        bytes: 0,
+        deadline,
+        buffer: vec![0_u8; 1024 * 1024],
+    };
+    let submodules = if !linked {
+        submodules::Graph::capture(&source_directory, source, owner, &budget)?
+    } else {
+        submodules::Graph::default()
+    };
+    let head = linked
+        .then(|| checked_out_head(source, owner))
+        .transpose()?;
+    let mut digest = Sha256::new();
+    digest.update(b"dc2-inode-preserving-relocation-v8\0");
+    digest.update(if linked {
+        b"linked\0".as_slice()
+    } else {
+        b"full-root\0".as_slice()
+    });
+    hash_metadata(&mut digest, &source_metadata, true);
+    hash_metadata(&mut digest, &git_metadata, true);
+    terminal_ipc.bind(&mut digest)?;
+    walk(
+        &source_directory,
+        Path::new(""),
+        &Tree {
+            device: source_metadata.st_dev,
+            git: false,
+            repair_destination: linked.then_some(git_path.as_path()),
+            physical_root: source,
+            submodules: &submodules,
+            ordinary: false,
+            history_owner: None,
+            terminal_ipc: Some(&terminal_ipc),
+            cohort_repairs: None,
+        },
+        &mut digest,
+        &mut budget,
+        0,
+        false,
+    )?;
+    digest.update(if linked {
+        b"\0git-private\0".as_slice()
+    } else {
+        b"\0git-common\0".as_slice()
+    });
+    walk(
+        &git_directory,
+        Path::new(""),
+        &Tree {
+            device: git_metadata.st_dev,
+            git: true,
+            repair_destination: linked.then_some(source.join(".git").as_path()),
+            physical_root: &git_path,
+            submodules: &submodules,
+            ordinary: false,
+            history_owner: None,
+            terminal_ipc: None,
+            cohort_repairs: None,
+        },
+        &mut digest,
+        &mut budget,
+        0,
+        false,
+    )?;
+    if let Some(head) = head {
+        budget.check()?;
+        if checked_out_head(source, owner)? != head {
+            return Err(blocked(
+                "linked worktree checked-out HEAD changed during review",
+            ));
+        }
+        digest.update(b"\0checked-out-head\0");
+        digest.update((head.len() as u64).to_be_bytes());
+        digest.update(head);
+    }
+    if !linked
+        && submodules::Graph::capture(&source_directory, source, owner, &budget)? != submodules
+    {
+        return Err(blocked(
+            "contained submodule identity changed during review",
+        ));
+    }
+    let source_after = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source changed during review"))?;
+    let git_after = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration changed during review"))?;
+    if !same_snapshot(&source_metadata, &source_after) || !same_snapshot(&git_metadata, &git_after)
+    {
+        return Err(blocked("relocation roots changed during review"));
+    }
+    terminal_ipc.unchanged_retained(source, proof, deadline)?;
     budget.check()?;
     Ok(lower_hex(&digest.finalize()))
 }
@@ -733,6 +919,7 @@ fn fingerprint_version(
             physical_root: source,
             submodules: &submodules,
             ordinary: false,
+            history_owner: None,
             terminal_ipc: terminal_ipc.as_ref(),
             cohort_repairs: None,
         },
@@ -757,6 +944,7 @@ fn fingerprint_version(
             physical_root: &git_path,
             submodules: &submodules,
             ordinary: false,
+            history_owner: None,
             terminal_ipc: None,
             cohort_repairs: None,
         },
@@ -803,6 +991,14 @@ fn fingerprint_version(
 /// Complete, path-independent content and inode proof for one preserved bind
 /// payload. Ordinary files named `.git` or `*.lock` have no Git meaning here.
 pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
+    payload_mode(path, None)
+}
+
+pub(super) fn ordinary_history(path: &Path, owner: u32) -> Result<String, ProtocolError> {
+    payload_mode(path, Some(owner))
+}
+
+fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, ProtocolError> {
     let parent = path
         .parent()
         .ok_or_else(|| blocked("bind payload has no physical parent"))?;
@@ -814,7 +1010,19 @@ pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
     let before = unix::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|_| blocked("bind payload is unavailable"))?;
     let mut digest = Sha256::new();
-    digest.update(b"dc2-preserved-bind-payload-v1\0");
+    if let Some(owner) = history_owner {
+        if owner == 0
+            || before.st_uid != owner
+            || FileType::from_raw_mode(before.st_mode) != FileType::Directory
+        {
+            return Err(blocked(
+                "retained test data owner or directory identity is unavailable",
+            ));
+        }
+        digest.update(b"dc2-retained-test-history-v1\0");
+    } else {
+        digest.update(b"dc2-preserved-bind-payload-v1\0");
+    }
     hash_metadata(&mut digest, &before, true);
     let mut budget = Budget {
         entries: 0,
@@ -853,6 +1061,7 @@ pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
                     physical_root: path,
                     submodules: &submodules::Graph::default(),
                     ordinary: true,
+                    history_owner,
                     terminal_ipc: None,
                     cohort_repairs: None,
                 },

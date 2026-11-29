@@ -12,6 +12,7 @@ const HANDLE_LIMIT: usize = 2_000_000;
 struct UnixSocket {
     inode: u64,
     vfs: Option<(u32, u32)>,
+    name: Option<Vec<u8>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +175,15 @@ pub(super) fn ensure(
     entries: &[Entry],
     deadline: std::time::Instant,
 ) -> Result<(), ProtocolError> {
+    ensure_with_missing(source, entries, deadline, &BTreeSet::new())
+}
+
+pub(super) fn ensure_with_missing(
+    source: &Path,
+    entries: &[Entry],
+    deadline: std::time::Instant,
+    missing_socket_names: &BTreeSet<Vec<u8>>,
+) -> Result<(), ProtocolError> {
     let within_budget = || {
         if std::time::Instant::now() < deadline {
             Ok(())
@@ -314,6 +324,15 @@ pub(super) fn ensure(
             inspect_namespace(&file)?
         };
         for socket in dump.unix {
+            if socket
+                .name
+                .as_ref()
+                .is_some_and(|name| missing_socket_names.contains(name))
+            {
+                return Err(blocked(
+                    "a live UNIX listener still owns an absent terminal diagnostic path",
+                ));
+            }
             if socket.vfs.is_some_and(|vfs| socket_files.contains(&vfs)) {
                 return Err(blocked(
                     "a UNIX socket in a network namespace still uses terminal runtime IPC",
@@ -364,6 +383,15 @@ pub(super) fn ensure(
     for (_, file) in extra_namespaces {
         within_budget()?;
         for socket in inspect_namespace(&file)?.unix {
+            if socket
+                .name
+                .as_ref()
+                .is_some_and(|name| missing_socket_names.contains(name))
+            {
+                return Err(blocked(
+                    "a retained-namespace UNIX listener still owns an absent terminal diagnostic path",
+                ));
+            }
             if socket.vfs.is_some_and(|vfs| socket_files.contains(&vfs)) {
                 return Err(blocked(
                     "a UNIX socket in a retained network namespace still uses terminal runtime IPC",
@@ -511,7 +539,10 @@ fn unix_vfs() -> Result<Vec<UnixSocket>, ProtocolError> {
     request[8..12].copy_from_slice(&1u32.to_ne_bytes());
     request[16] = libc::AF_UNIX as u8;
     request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
-    request[28..32].copy_from_slice(&2u32.to_ne_bytes());
+    // UDIAG_SHOW_NAME | UDIAG_SHOW_VFS. Names are only additional negative
+    // evidence for v8's explicitly absent diagnostic endpoints; v6 continues
+    // to decide ownership by its original exact VFS inode identities.
+    request[28..32].copy_from_slice(&3u32.to_ne_bytes());
     request[32..40].fill(0xff);
     if unsafe {
         libc::sendto(
@@ -583,6 +614,7 @@ fn unix_vfs() -> Result<Vec<UnixSocket>, ProtocolError> {
             let mut entry = UnixSocket {
                 inode: u64::from(u32_at(message, 4)?),
                 vfs: None,
+                name: None,
             };
             let mut offset = 16usize;
             while offset < message.len() {
@@ -591,7 +623,18 @@ fn unix_vfs() -> Result<Vec<UnixSocket>, ProtocolError> {
                 if size < 4 || offset + size > message.len() {
                     return Err(unavailable());
                 }
-                if attribute == 1 {
+                if attribute == 0 {
+                    let value = &message[offset + 4..offset + size];
+                    if value.len() > 108 {
+                        return Err(unavailable());
+                    }
+                    let value = if value.first() == Some(&0) {
+                        value
+                    } else {
+                        value.strip_suffix(&[0]).unwrap_or(value)
+                    };
+                    entry.name = Some(value.to_vec());
+                } else if attribute == 1 {
                     if size != 12 {
                         return Err(unavailable());
                     }
