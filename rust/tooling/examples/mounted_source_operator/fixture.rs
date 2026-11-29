@@ -305,6 +305,7 @@ fn real_fstab_automount_retargets_restores_and_recovers_an_interrupted_rename() 
     );
     let request = Request {
         prepare: Prepare {
+            allow_stopped_compose_rebind: false,
             project_id: "fixture".into(),
             repository_id: "fixture".into(),
             worktree_id: "fixture".into(),

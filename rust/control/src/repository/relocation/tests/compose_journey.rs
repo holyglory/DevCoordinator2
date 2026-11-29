@@ -1,0 +1,1104 @@
+//! Real stopped Compose source binding, writable-layer and interruption coverage.
+//! Every container, layer, network and volume belongs to this disposable world.
+use super::*;
+use crate::docker::{
+    DockerCli, DockerControl, DockerError, DockerInvocation, DockerOutput, ExactContainerId,
+    LogFollower,
+};
+use devcoordinator2_api::project::relocation::{Rebind, RebindAction};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+struct InterruptedDocker {
+    real: DockerCli,
+    armed: AtomicBool,
+}
+impl DockerControl for InterruptedDocker {
+    fn default_bridge_preflight(&self) -> Result<(), DockerError> {
+        self.real.default_bridge_preflight()
+    }
+    fn invoke(&self, request: DockerInvocation) -> Result<DockerOutput, DockerError> {
+        let interrupt = request.args().iter().any(|arg| arg == "--no-start")
+            && self.armed.swap(false, Ordering::AcqRel);
+        let result = self.real.invoke(request)?;
+        if interrupt && result.success() {
+            return Err(DockerError::InvalidOutput(
+                "fixture lost its reply after successful stopped-container creation".into(),
+            ));
+        }
+        Ok(result)
+    }
+    fn spawn_follow_logs(&self, id: &ExactContainerId) -> Result<LogFollower, DockerError> {
+        self.real.spawn_follow_logs(id)
+    }
+}
+
+struct Cleanup {
+    projects: Vec<String>,
+    relocation: Option<String>,
+    images: Vec<String>,
+}
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let docker = DockerCli::system();
+        let mut native_volumes = std::collections::BTreeSet::new();
+        for project in &self.projects {
+            if let Ok(ids) = docker.compose_container_ids(project) {
+                for id in ids {
+                    if let Ok(info) = docker.inspect(&id) {
+                        for mount in info["Mounts"].as_array().into_iter().flatten() {
+                            if mount["Type"].as_str() == Some("volume")
+                                && let Some(name) = mount["Name"].as_str()
+                            {
+                                native_volumes.insert(name.to_owned());
+                            }
+                        }
+                    }
+                    let _ = docker.remove_container_verified(&id, true);
+                }
+            }
+        }
+        for name in native_volumes {
+            let _ = docker.invoke(
+                DockerInvocation::new(
+                    vec!["volume".into(), "rm".into(), name.into()],
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            );
+        }
+        for project in &self.projects {
+            for (resource, label) in [
+                ("network", "com.docker.compose.project"),
+                ("volume", "com.docker.compose.project"),
+            ] {
+                let args = vec![
+                    resource.into(),
+                    "ls".into(),
+                    "--quiet".into(),
+                    "--filter".into(),
+                    format!("label={label}={project}").into(),
+                ];
+                if let Ok(request) = DockerInvocation::new(args, Duration::from_secs(30))
+                    && let Ok(output) = docker.invoke(request)
+                {
+                    for id in output.stdout.lines().filter(|line| !line.is_empty()) {
+                        let _ = docker.invoke(
+                            DockerInvocation::new(
+                                vec![resource.into(), "rm".into(), id.into()],
+                                Duration::from_secs(30),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(relocation) = &self.relocation {
+            let output = docker.invoke(
+                DockerInvocation::new(
+                    vec![
+                        "image".into(),
+                        "ls".into(),
+                        "--all".into(),
+                        "--quiet".into(),
+                        "--no-trunc".into(),
+                        "--filter".into(),
+                        format!("label=devcoordinator2.source-rebind={relocation}").into(),
+                    ],
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            );
+            if let Ok(output) = output {
+                let mut pending = output
+                    .stdout
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<std::collections::BTreeSet<_>>();
+                // Restore snapshots descend from frozen images. Docker will
+                // not remove a parent until its children are gone. Retry only
+                // this exact owned set after retiring a leaf; never prune or
+                // widen the native fixture's ownership filter.
+                for _ in 0..pending.len() + 1 {
+                    let before = pending.len();
+                    pending.retain(|image| {
+                        !docker
+                            .invoke(
+                                DockerInvocation::new(
+                                    vec![
+                                        "image".into(),
+                                        "rm".into(),
+                                        "--force".into(),
+                                        image.into(),
+                                    ],
+                                    Duration::from_secs(30),
+                                )
+                                .unwrap(),
+                            )
+                            .is_ok_and(|output| output.success())
+                    });
+                    if pending.is_empty() || pending.len() == before {
+                        break;
+                    }
+                }
+                assert!(
+                    pending.is_empty() || std::thread::panicking(),
+                    "exact owned fixture snapshot cleanup is incomplete"
+                );
+            }
+        }
+        for image in &self.images {
+            let _ = docker.invoke(
+                DockerInvocation::new(
+                    vec!["image".into(), "rm".into(), "--force".into(), image.into()],
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            );
+        }
+    }
+}
+
+fn declaration() -> &'static str {
+    "schema=2\n[deployment.service]\nsource='worktree'\ncomponents=['stack']\n[deployment.service.component.stack]\ntype='compose'\nfile='compose.yaml'\nenv_file='private.env'\nservices=['bootstrap','worker','isolated','bridge_worker']\nfinite_services=['bootstrap']\nport=true\nroute=false\ntimeout_seconds=30\n"
+}
+fn compose(world: &World, labels: bool, external: Option<&Path>) -> String {
+    let mut value = serde_json::json!({"services":{"worker":{"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["test -e /layer-preserved || printf initial-layer > /layer-preserved; test -e /data/valuable || printf bind-data > /data/valuable; test -e /var/lib/postgresql/data/valuable || printf named-data > /var/lib/postgresql/data/valuable; exec sleep 300"],"environment":{"FIXTURE_PRIVATE":"${FIXTURE_PRIVATE:?fixture secret required}"},"volumes":[{"type":"bind","source":"./readonly","target":"/readonly","read_only":true},{"type":"bind","source":"./data","target":"/data"},{"type":"volume","source":"state","target":"/var/lib/postgresql/data"}],"ports":["127.0.0.1:${PORT:?fixture needs leased port}:8080"]}},"volumes":{"state":{}},"networks":{"default":{"ipam":{"config":[{"subnet":"172.16.250.0/24"}]}}}});
+    value["services"]["bootstrap"] = serde_json::json!({"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["n=$$(cat /data/finite-runs 2>/dev/null || echo 0); expr $$n + 1 > /data/finite-runs"],"volumes":[{"type":"bind","source":"./data","target":"/data"},{"type":"volume","source":"state","target":"/var/lib/postgresql/data"}]});
+    value["services"]["worker"]["depends_on"] =
+        serde_json::json!({"bootstrap":{"condition":"service_completed_successfully"}});
+    for (name, mode) in [("isolated", "none"), ("bridge_worker", "bridge")] {
+        value["services"][name] = serde_json::json!({"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["exec sleep 300"],"network_mode":mode});
+    }
+    if labels {
+        for name in ["worker", "bootstrap", "isolated", "bridge_worker"] {
+            value["services"][name]["labels"] = serde_json::json!({"devcoordinator2.deployment":"${DC2_DEPLOYMENT}","devcoordinator2.repository":world.registered.repository_id,"devcoordinator2.worktree":world.registered.worktree_id,"devcoordinator2.component":"${DC2_COMPONENT}","devcoordinator2.generation":"${DC2_GENERATION}"});
+        }
+    }
+    if let Some(external) = external {
+        value["services"]["worker"]["volumes"].as_array_mut().unwrap().push(serde_json::json!({"type":"bind","source":external,"target":"/external","read_only":true}));
+    }
+    value.to_string()
+}
+fn setup(
+    world: &World,
+    labels: bool,
+    external: Option<&Path>,
+) -> (
+    crate::deployments::Deployments,
+    Arc<InterruptedDocker>,
+    Cleanup,
+    String,
+) {
+    for name in ["readonly", "data"] {
+        std::fs::create_dir(world.old.join(name)).unwrap();
+        own(&world.old.join(name));
+    }
+    write_owned(
+        world.old.join("readonly/config"),
+        "read-only configuration\n",
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), declaration());
+    write_owned(
+        world.old.join("compose.yaml"),
+        compose(world, labels, external),
+    );
+    write_owned(
+        world.old.join("private.env"),
+        "FIXTURE_PRIVATE=fixture-private-value-must-not-enter-receipts\n",
+    );
+    write_owned(world.old.join(".gitignore"), "ignored/\nprivate.env\n");
+    git(
+        &world.old,
+        &[
+            "add",
+            ".devcoordinator.toml",
+            "compose.yaml",
+            ".gitignore",
+            "readonly",
+        ],
+    );
+    git(&world.old, &["commit", "-qm", "Compose source fixture"]);
+    let mut config = super::deployment_journey::config(world);
+    config.port_range = (30750, 30799);
+    config
+        .compose_env_authorizations
+        .insert((world.registered.repository_id.clone(), "private.env".into()));
+    let adapter = Arc::new(InterruptedDocker {
+        real: DockerCli::system(),
+        armed: AtomicBool::new(false),
+    });
+    let deployments = crate::deployments::Deployments::with_adapters(
+        config,
+        world.database.clone(),
+        world.registry.clone(),
+        adapter.clone(),
+        Arc::new(crate::systemd::SystemdCli::default()),
+        Arc::new(crate::deployments::HostNetworkProbe),
+        Arc::new(crate::platform::HostClock),
+    );
+    let id = crate::deployment_state::DeploymentStore::deployment_id(
+        &world.registered.worktree_id,
+        "service",
+        "worktree",
+    );
+    let project = crate::docker::compose_project(&id, "stack");
+    (
+        deployments,
+        adapter,
+        Cleanup {
+            projects: vec![project],
+            relocation: None,
+            images: Vec::new(),
+        },
+        id,
+    )
+}
+fn one(project: &str) -> ExactContainerId {
+    let docker = DockerCli::system();
+    let ids = docker
+        .compose_container_ids(project)
+        .unwrap()
+        .into_iter()
+        .filter(|id| {
+            docker
+                .inspect(id)
+                .unwrap()
+                .pointer("/Config/Labels/com.docker.compose.service")
+                .and_then(serde_json::Value::as_str)
+                == Some("worker")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 1);
+    ids[0].clone()
+}
+fn request(receipt: &api::Receipt, action: RebindAction) -> Rebind {
+    Rebind {
+        relocation_id: receipt.relocation_id.clone(),
+        expected_fingerprint: receipt.fingerprint.clone(),
+        action,
+    }
+}
+fn exec(id: &ExactContainerId, script: &str) {
+    assert!(DockerCli::system().exec_ok(
+        id,
+        &["/bin/sh".into(), "-c".into(), script.into()],
+        Duration::from_secs(30)
+    ));
+}
+
+fn retention_proof(
+    world: &World,
+    _id: &str,
+    original: &ExactContainerId,
+    unrelated: &ExactContainerId,
+    unrelated_image: &str,
+) {
+    use crate::storage::native::Backend;
+    let config = super::deployment_journey::config(world);
+    let service = crate::storage::StorageService::new(
+        config.clone(),
+        world.database.clone(),
+        Arc::new(crate::platform::HostClock),
+        crate::capacity::CapacityBroker::new(world.database.clone(), config.socket_path.clone())
+            .unwrap(),
+        crate::events::EventService::new(world.database.clone()).unwrap(),
+    );
+    let context = service.context().unwrap();
+    assert!(
+        context
+            .current_container_ids
+            .iter()
+            .any(|value| value == original.as_str())
+    );
+    assert!(
+        !context
+            .current_container_ids
+            .iter()
+            .any(|value| value == unrelated.as_str())
+    );
+    assert!(
+        !context
+            .current_images
+            .iter()
+            .any(|value| value == unrelated_image)
+    );
+    let backend = crate::storage::native::HostBackend::new(config, world.database.clone());
+    let docker = DockerCli::system();
+    let record = |kind: &str, identity: &str, created: &str| -> crate::storage::model::Record {
+        serde_json::from_value(serde_json::json!({"artifact":{"artifact_id":format!("fixture-{kind}"),"revision":1,"name":"isolated-retention-fixture","kind":kind,"effect":"runtime_resource","ownership":"fixture_owned","observed_since_ms":0,"safety":"safe","reasons":[],"protected":false,"deletable":true,"automatic_eligible":true,"dependencies":[],"aliases":[]},"locator":{"type":"docker","object_type":kind,"identity":identity,"created":created},"resource_key":format!("docker:{kind}:{identity}"),"fingerprint":"fixture","last_activity_signature":"fixture","discovered_effect":"runtime_resource","disposal_approved":true,"blockers":[],"recovery_verified":false,"private_aliases":[]})).unwrap()
+    };
+    for (identity, protected) in [(original, true), (unrelated, false)] {
+        let info = docker.inspect(identity).unwrap();
+        let record = record(
+            "container",
+            identity.as_str(),
+            info["Created"].as_str().unwrap(),
+        );
+        let result = backend.validate(
+            &record,
+            &context,
+            std::slice::from_ref(&record.artifact.artifact_id),
+        );
+        if protected {
+            assert_eq!(result.unwrap_err().message, "current_deployment");
+        } else {
+            result.expect("a different inactive fixture container remains reclaimable");
+        }
+    }
+    let snapshots = world
+        .database
+        .read(|connection| super::super::compose_rebind::retained_resources(connection))
+        .unwrap()
+        .1;
+    assert!(!snapshots.is_empty());
+    for (image, protected) in [(snapshots[0].as_str(), true), (unrelated_image, false)] {
+        let output = docker
+            .invoke(
+                DockerInvocation::new(
+                    vec!["image".into(), "inspect".into(), image.into()],
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        let record = record("image", image, info[0]["Created"].as_str().unwrap());
+        let result = backend.validate(
+            &record,
+            &context,
+            std::slice::from_ref(&record.artifact.artifact_id),
+        );
+        if protected {
+            assert_eq!(result.unwrap_err().message, "current_deployment");
+        } else {
+            result.expect("an unrelated unused fixture image remains reclaimable");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
+fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_reply() {
+    journeys(false);
+}
+
+pub(super) fn journeys(mounted: bool) {
+    for &restore in if mounted {
+        &[false][..]
+    } else {
+        &[true, false][..]
+    } {
+        let (world, mut binding) = if mounted {
+            let (world, binding) = super::mounted_compose::Client::world();
+            (world, Some(binding))
+        } else {
+            (World::new(), None)
+        };
+        let (deployments, adapter, mut cleanup, id) = setup(&world, true, None);
+        deployments
+            .apply(world.old.to_str(), Some("service"), None, &world.caller)
+            .unwrap();
+        deployments
+            .control("stop", None, None, Some(&id), None, &world.caller)
+            .unwrap();
+        let original_refusal = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap_err();
+        assert!(
+            original_refusal
+                .message
+                .contains("still binds the old source path")
+                || original_refusal.message.contains("ownership differs"),
+            "legacy callers retain the original real bind refusal: {}",
+            original_refusal.message
+        );
+        // Retain an actual immutable candidate as the previous generation.
+        // Its declaration deliberately needs no ignored private input, which
+        // the Git freeze correctly does not copy into retained source.
+        write_owned(
+            world.old.join(".devcoordinator.toml"),
+            declaration().replace("env_file='private.env'\n", ""),
+        );
+        let mut frozen: serde_json::Value =
+            serde_json::from_str(&compose(&world, false, None)).unwrap();
+        frozen["services"]["worker"]["environment"]["FIXTURE_PRIVATE"] =
+            serde_json::json!("initial-public-fixture");
+        write_owned(world.old.join("compose.yaml"), frozen.to_string());
+        git(
+            &world.old,
+            &[
+                "add",
+                ".devcoordinator.toml",
+                "compose.yaml",
+                "tracked.txt",
+                "untracked.txt",
+                "data",
+            ],
+        );
+        git(&world.old, &["commit", "-qm", "retained immutable source"]);
+        let candidate = devcoordinator2_api::params::DeploymentCandidateSource {
+            path: world.old.to_string_lossy().into_owned(),
+            commit: git(&world.old, &["rev-parse", "HEAD"]),
+        };
+        let retained = deployments
+            .apply_with_candidate(None, None, Some(&id), Some(&candidate), &world.caller)
+            .unwrap();
+        let store = crate::deployment_state::DeploymentStore::new(world.database.clone());
+        let previous = store
+            .generation(&id, retained.current_generation.unwrap())
+            .unwrap()
+            .unwrap();
+        world
+            .registry
+            .register(&previous.path, world.caller.uid, world.caller.gid)
+            .unwrap();
+        // Return to stock worktree Compose ownership without managed labels.
+        write_owned(world.old.join(".devcoordinator.toml"), declaration());
+        write_owned(world.old.join("compose.yaml"), compose(&world, false, None));
+        git(&world.old, &["add", "compose.yaml", ".devcoordinator.toml"]);
+        git(&world.old, &["commit", "-qm", "legacy Compose ownership"]);
+        deployments
+            .apply(world.old.to_str(), Some("service"), None, &world.caller)
+            .unwrap();
+        let original_project = cleanup.projects[0].clone();
+        let original = one(&original_project);
+        let witness_project = format!("{original_project}-unrelated");
+        cleanup.projects.push(witness_project.clone());
+        let docker = DockerCli::system();
+        let output = docker
+            .invoke(
+                DockerInvocation::new(
+                    vec![
+                        "create".into(),
+                        "--network=none".into(),
+                        "--label".into(),
+                        format!("com.docker.compose.project={witness_project}").into(),
+                        "postgres:16-alpine".into(),
+                        "/bin/true".into(),
+                    ],
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(output.success());
+        let witness = ExactContainerId::parse(output.stdout.trim().to_owned()).unwrap();
+        let witness_image = docker
+            .snapshot_stopped_container(
+                &witness,
+                &format!("dc2-retention-witness-{}:fixture", &witness.as_str()[..12]),
+                "fixture-unrelated",
+            )
+            .unwrap();
+        cleanup.images.push(witness_image.clone());
+        exec(
+            &original,
+            "printf valuable-container-layer > /layer-preserved; test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts; test -f /data/valuable; test -f /var/lib/postgresql/data/valuable",
+        );
+        if let Some(binding) = &binding {
+            binding.assert_container(&world.old, &original);
+        }
+        deployments
+            .control("stop", None, None, Some(&id), None, &world.caller)
+            .unwrap();
+        let prior = store.get(&id).unwrap().unwrap();
+        assert!(prior.previous_generation.is_some());
+        assert_eq!(prior.previous_generation, Some(previous.number));
+        let previous = store.generation(&id, previous.number).unwrap().unwrap();
+        let before_origin = store
+            .generation_origin(&id, previous.number)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before_origin.worktree_id, world.registered.worktree_id,
+            "candidate source identity must be the actual source checkout"
+        );
+        assert_eq!(
+            before_origin.path, world.old,
+            "candidate source provenance must point to its actual source before the move"
+        );
+        world.database.transaction(|connection|{connection.execute("INSERT INTO users(user_id,email,created_at,created_by) VALUES('rebind-viewer','fixture@example.invalid','t','fixture')",[])?;connection.execute("INSERT INTO grants(user_id,deployment_id,role,granted_at,granted_by) VALUES('rebind-viewer',$1,'viewer','t','fixture')",[&id])?;Ok(())}).unwrap();
+        let metadata = world
+            .database
+            .read(|connection| super::super::compose_rebind::metadata(connection, &id))
+            .unwrap();
+        let finite_receipts = store
+            .compose_completions(&id, "stack", prior.current_generation.unwrap())
+            .unwrap();
+        assert_eq!(
+            finite_receipts.len(),
+            1,
+            "the fixture retains a real finite execution receipt"
+        );
+        let finite_runs = std::fs::read(world.old.join("data/finite-runs")).unwrap();
+        let mut prepare = world.request.clone();
+        prepare.allow_stopped_compose_rebind = true;
+        let observe = || {
+            world
+                .database
+                .read(|connection| {
+                    super::super::consumers::collect_for_rebind(
+                        connection,
+                        &world.registered.repository_id,
+                        &world.registered.worktree_id,
+                        &world.old,
+                        true,
+                        None,
+                    )
+                })
+                .unwrap()
+        };
+        let stable = observe();
+        for _ in 0..8 {
+            assert_eq!(
+                stable,
+                observe(),
+                "native map iteration order must not invalidate unchanged stopped mounts"
+            );
+        }
+        let inspect_fields = || {
+            let docker = DockerCli::system();
+            docker
+                .compose_container_ids(&original_project)
+                .unwrap()
+                .into_iter()
+                .map(|id| {
+                    let info = docker.inspect(&id).unwrap();
+                    let values = info
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(key, value)| {
+                            (
+                                key.clone(),
+                                super::super::lower_hex(&Sha256::digest(
+                                    serde_json::to_vec(value).unwrap(),
+                                )),
+                            )
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    (id.to_string(), values)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before_native = inspect_fields();
+        let prepared = world
+            .registry
+            .relocate_prepare(prepare, &world.caller)
+            .unwrap_or_else(|error| {
+                let after_native = inspect_fields();
+                let mut changed = std::collections::BTreeSet::new();
+                for (id, fields) in &before_native {
+                    for (key, value) in fields {
+                        if after_native.get(id).and_then(|fields| fields.get(key)) != Some(value) {
+                            changed.insert(key.clone());
+                        }
+                    }
+                }
+                panic!("prepare refused: {error:?}; native_changed_fields={changed:?}");
+            });
+        cleanup.relocation = Some(prepared.relocation_id.clone());
+        assert_eq!(
+            prepared.method,
+            if mounted {
+                "retarget_bind_mount"
+            } else {
+                "rename"
+            }
+        );
+        cleanup
+            .projects
+            .push(format!("{original_project}-{}", prepared.relocation_id));
+        let before_move = world
+            .registry
+            .relocate_verify(World::reference(&prepared), &world.caller)
+            .unwrap_err();
+        if !mounted {
+            assert!(before_move.message.contains("explicit relocation rebind"));
+        }
+        deployments
+            .relocate_rebind(request(&prepared, RebindAction::Freeze), &world.caller)
+            .unwrap();
+        retention_proof(&world, &id, &original, &witness, &witness_image);
+        let journal=world.database.read(|connection|connection.query_row("SELECT snapshot_json::text FROM relocation_consumers WHERE relocation_id=$1",[&prepared.relocation_id],|row|row.get::<_,String>(0)).map_err(DatabaseError::from)).unwrap();
+        assert!(!journal.contains("fixture-private-value-must-not-enter-receipts"));
+        if let Some(binding) = &mut binding {
+            binding.retarget(&world);
+        } else {
+            std::fs::rename(&world.old, &world.new).unwrap();
+        }
+        git(&world.new, &["worktree", "repair"]);
+        deployments
+            .control("stop", None, None, Some(&id), None, &world.caller)
+            .unwrap();
+        adapter.armed.store(true, Ordering::Release);
+        assert!(
+            deployments
+                .relocate_rebind(request(&prepared, RebindAction::Apply), &world.caller)
+                .is_err(),
+            "a lost native reply leaves a resumable prepared move"
+        );
+        let replacement_project = cleanup.projects.last().unwrap().clone();
+        let replacement = one(&replacement_project);
+        assert_ne!(original, replacement);
+        assert_eq!(
+            DockerCli::system()
+                .inspect(&replacement)
+                .unwrap()
+                .pointer("/State/Running")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        if restore {
+            std::fs::rename(&world.new, &world.old).unwrap();
+            git(&world.old, &["worktree", "repair"]);
+            deployments
+                .relocate_rebind(request(&prepared, RebindAction::Restore), &world.caller)
+                .unwrap();
+            assert!(
+                DockerCli::system()
+                    .compose_container_ids(&replacement_project)
+                    .unwrap()
+                    .is_empty()
+            );
+            world
+                .registry
+                .relocate_cancel(World::reference(&prepared), &world.caller)
+                .unwrap();
+            retention_proof(&world, &id, &original, &witness, &witness_image);
+            deployments
+                .control("start", None, None, Some(&id), None, &world.caller)
+                .unwrap();
+            assert_eq!(one(&original_project), original);
+            exec(
+                &original,
+                "test \"$(cat /layer-preserved)\" = valuable-container-layer; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data",
+            );
+            deployments
+                .control("stop", None, None, Some(&id), None, &world.caller)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(world.old.join("data/finite-runs")).unwrap(),
+                finite_runs,
+                "restore and start must not rerun completed finite work"
+            );
+        } else {
+            deployments
+                .relocate_rebind(request(&prepared, RebindAction::Apply), &world.caller)
+                .unwrap();
+            assert_eq!(
+                one(&replacement_project),
+                replacement,
+                "resume adopts the exact existing stopped replacement"
+            );
+            let native = DockerCli::system().inspect(&replacement).unwrap();
+            let named = PathBuf::from(
+                native["Mounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|mount| {
+                        mount["Type"].as_str() == Some("volume")
+                            && mount["Destination"].as_str() == Some("/var/lib/postgresql/data")
+                    })
+                    .unwrap()["Source"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .join("valuable");
+            let named_bytes = std::fs::read(&named).unwrap();
+            std::fs::write(&named, b"changed-after-rebind").unwrap();
+            let changed = world
+                .registry
+                .relocate_verify(World::reference(&prepared), &world.caller)
+                .unwrap_err();
+            std::fs::write(&named, &named_bytes).unwrap();
+            assert!(
+                changed.message.contains("payload changed"),
+                "verification must retain a fresh named-volume data proof"
+            );
+            world
+                .registry
+                .relocate_verify(World::reference(&prepared), &world.caller)
+                .unwrap();
+            std::fs::write(&named, b"changed-after-verification").unwrap();
+            let changed = world
+                .registry
+                .relocate_commit(World::reference(&prepared), &world.caller)
+                .unwrap_err();
+            std::fs::write(&named, &named_bytes).unwrap();
+            assert!(
+                changed.message.contains("payload changed"),
+                "commit must not rely on an earlier payload verification"
+            );
+            let committed = world
+                .registry
+                .relocate_commit(World::reference(&prepared), &world.caller)
+                .unwrap();
+            assert_eq!(committed.method, prepared.method);
+            retention_proof(&world, &id, &original, &witness, &witness_image);
+            let after = store.get(&id).unwrap().unwrap();
+            assert_eq!(
+                (
+                    after.current_generation,
+                    after.previous_generation,
+                    after.spec_fingerprint
+                ),
+                (
+                    prior.current_generation,
+                    prior.previous_generation,
+                    prior.spec_fingerprint
+                )
+            );
+            assert_eq!(
+                world
+                    .database
+                    .read(|connection| super::super::compose_rebind::metadata(connection, &id))
+                    .unwrap(),
+                metadata
+            );
+            deployments
+                .control("start", None, None, Some(&id), None, &world.caller)
+                .unwrap();
+            exec(
+                &replacement,
+                "test \"$(cat /layer-preserved)\" = valuable-container-layer; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data; test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts",
+            );
+            if let Some(binding) = &binding {
+                binding.assert_container(&world.new, &replacement);
+            }
+            assert_eq!(
+                store
+                    .compose_completions(&id, "stack", prior.current_generation.unwrap())
+                    .unwrap(),
+                finite_receipts,
+                "native execution IDs and timestamps remain the original successful receipts"
+            );
+            assert_eq!(
+                store.generation(&id, previous.number).unwrap().unwrap(),
+                previous,
+                "the actual previous immutable generation remains intact"
+            );
+            assert_eq!(
+                std::fs::read_to_string(previous.path.join("readonly/config")).unwrap(),
+                "read-only configuration\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(previous.path.join("data/valuable")).unwrap(),
+                "bind-data"
+            );
+            assert_eq!(
+                std::fs::read(world.new.join("data/finite-runs")).unwrap(),
+                finite_runs,
+                "rebind and start must not rerun finite work"
+            );
+            assert!(
+                !DockerCli::system().exec_ok(
+                    &replacement,
+                    &["touch".into(), "/readonly/not-allowed".into()],
+                    Duration::from_secs(30),
+                ),
+                "the read-only bind remains read-only"
+            );
+            deployments
+                .control("stop", None, None, Some(&id), None, &world.caller)
+                .unwrap();
+            assert_eq!(
+                DockerCli::system()
+                    .inspect(&original)
+                    .unwrap()
+                    .pointer("/State/Running")
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            let origin = store
+                .generation_origin(&id, previous.number)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                origin.path.to_str(),
+                world.new.to_str(),
+                "the persisted root origin must use the exact canonical registered spelling, including no invented trailing separator"
+            );
+            let origin_path = world
+                .registry
+                .current_origin_path(
+                    &world.registered.repository_id,
+                    &origin.worktree_id,
+                    &origin.path,
+                )
+                .unwrap_or_else(|error|{
+                    let current=world.database.read(|connection|connection.query_row("SELECT worktree_path FROM worktrees WHERE worktree_id=$1",[&origin.worktree_id],|row|row.get::<_,String>(0)).map_err(DatabaseError::from)).unwrap();
+                    let aliases=world.database.read(|connection|connection.query_row("SELECT count(*) FROM registry_path_aliases WHERE repository_id=$1 AND worktree_id=$2",(&world.registered.repository_id,&origin.worktree_id),|row|row.get::<_,u32>(0)).map_err(DatabaseError::from)).unwrap();
+                    panic!("retained origin registration failed: {error:?}; origin_primary={}; origin_old={}; origin_new={}; current_old={}; current_new={}; current_retained={}; aliases={aliases}",origin.worktree_id==world.registered.worktree_id,origin.path==world.old,origin.path==world.new,Path::new(&current)==world.old,Path::new(&current)==world.new,Path::new(&current)==previous.path);
+                });
+            assert_eq!(origin_path, world.new);
+            let origin_info =
+                resolve_worktree(&origin_path, Some((world.caller.uid, world.caller.gid)))
+                    .expect("retained origin native Git location must be repaired");
+            let origin_identity = world
+                .registry
+                .identity_for_info(&origin_info)
+                .expect("retained origin native registration must remain executable");
+            assert_eq!(
+                origin_identity,
+                (
+                    world.registered.repository_id.clone(),
+                    origin.worktree_id.clone()
+                )
+            );
+            let rolled = deployments
+                .rollback(None, None, Some(&id), &world.caller)
+                .unwrap();
+            assert_eq!(rolled.state, "running");
+            let rollback = one(&replacement_project);
+            exec(
+                &rollback,
+                "test \"$FIXTURE_PRIVATE\" = initial-public-fixture; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data",
+            );
+            deployments
+                .control("stop", None, None, Some(&id), None, &world.caller)
+                .unwrap();
+            let refused = deployments
+                .remove(None, None, Some(&id), true, &world.caller)
+                .unwrap_err();
+            assert!(refused.message.contains("exact recovery retirement"));
+            let removed = deployments
+                .remove(None, None, Some(&id), false, &world.caller)
+                .unwrap();
+            assert!(removed.removed && !removed.data_deleted);
+            assert!(
+                DockerCli::system()
+                    .compose_container_ids(&replacement_project)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                DockerCli::system().inspect(&original).is_ok(),
+                "ordinary removal retains the exact original recovery container"
+            );
+            assert_eq!(
+                std::fs::read(&named).unwrap(),
+                named_bytes,
+                "ordinary removal preserves persistent named-volume data"
+            );
+            let resources = world
+                .database
+                .read(|connection| super::super::compose_rebind::retained_resources(connection))
+                .unwrap();
+            assert!(resources.0.iter().any(|id| id == original.as_str()));
+            assert!(!resources.1.is_empty());
+            retention_proof(&world, &id, &original, &witness, &witness_image);
+        }
+        drop(cleanup);
+        drop(binding);
+    }
+}
+
+#[test]
+#[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
+fn real_compose_rebind_refuses_external_bind_and_conflicting_native_owner() {
+    for conflicting in [false, true] {
+        let world = World::new();
+        let external = world.old.with_file_name("external-data");
+        std::fs::create_dir(&external).unwrap();
+        own(&external);
+        write_owned(external.join("valuable"), "external data\n");
+        let (deployments, _adapter, cleanup, id) =
+            setup(&world, true, (!conflicting).then_some(external.as_path()));
+        if conflicting {
+            let mut value: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(world.old.join("compose.yaml")).unwrap(),
+            )
+            .unwrap();
+            value["services"]["worker"]["labels"]["devcoordinator2.repository"] =
+                serde_json::json!("unrelated-repository");
+            write_owned(world.old.join("compose.yaml"), value.to_string());
+        }
+        deployments
+            .apply(world.old.to_str(), Some("service"), None, &world.caller)
+            .unwrap();
+        deployments
+            .control("stop", None, None, Some(&id), None, &world.caller)
+            .unwrap();
+        let original = one(&cleanup.projects[0]);
+        let mut prepare = world.request.clone();
+        prepare.allow_stopped_compose_rebind = true;
+        let error = world
+            .registry
+            .relocate_prepare(prepare, &world.caller)
+            .unwrap_err();
+        assert!(if conflicting {
+            error.message.contains("owner")
+        } else {
+            error.message.contains("external")
+        });
+        assert_eq!(one(&cleanup.projects[0]), original);
+        assert_eq!(
+            std::fs::read_to_string(external.join("valuable")).unwrap(),
+            "external data\n"
+        );
+        assert!(!world.new.exists());
+        drop(cleanup);
+    }
+}
+
+pub(super) fn declare_copy_destination(world: &World, destination: &Path) {
+    world.database.transaction(|connection|{connection.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('p-relocation','compose-copy-destination','source','Copy fixture',$1)",[destination.to_string_lossy().into_owned()])?;Ok(())}).unwrap();
+}
+
+#[test]
+#[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
+fn real_cross_device_affected_compose_refuses_before_plan_or_copy_custody() {
+    let world = World::new();
+    let (deployments, _adapter, cleanup, id) = setup(&world, true, None);
+    deployments
+        .apply(world.old.to_str(), Some("service"), None, &world.caller)
+        .unwrap();
+    deployments
+        .control("stop", None, None, Some(&id), None, &world.caller)
+        .unwrap();
+    let destination = tempfile::tempdir_in("/dev/shm").unwrap();
+    own(destination.path());
+    declare_copy_destination(&world, destination.path());
+    assert_ne!(
+        std::fs::metadata(&world.old).unwrap().dev(),
+        std::fs::metadata(destination.path()).unwrap().dev()
+    );
+    let names = |path: &Path| {
+        let mut names = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = names(world._temporary.path());
+    let original = one(&cleanup.projects[0]);
+    let mut request = world.request.clone();
+    request.new_path = destination
+        .path()
+        .join("refused-compose-copy")
+        .to_string_lossy()
+        .into_owned();
+    request.allow_stopped_compose_rebind = true;
+    let error = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap_err();
+    assert!(
+        error.message.contains("affected Compose"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        names(world._temporary.path()),
+        before,
+        "unsupported transfers create no source custody or evidence paths"
+    );
+    assert!(
+        names(destination.path()).is_empty(),
+        "the copy destination remains untouched"
+    );
+    assert_eq!(one(&cleanup.projects[0]), original);
+    assert_eq!(
+        std::fs::read_to_string(world.old.join("data/valuable")).unwrap(),
+        "bind-data"
+    );
+    assert_eq!(
+        world
+            .database
+            .read(|connection| connection
+                .query_row("SELECT count(*) FROM repository_relocations", [], |row| row
+                    .get::<_, u32>(0))
+                .map_err(DatabaseError::from))
+            .unwrap(),
+        0
+    );
+    drop(cleanup);
+}
+
+#[test]
+#[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
+fn real_cross_device_idle_sibling_copy_keeps_unrelated_compose_running() {
+    let world = World::new();
+    let source = world.old.with_file_name("idle-copy-source");
+    let linked = world.add_linked(&source);
+    let (deployments, _adapter, cleanup, id) = setup(&world, true, None);
+    deployments
+        .apply(world.old.to_str(), Some("service"), None, &world.caller)
+        .unwrap();
+    let native = one(&cleanup.projects[0]);
+    let destination = tempfile::tempdir_in("/dev/shm").unwrap();
+    own(destination.path());
+    declare_copy_destination(&world, destination.path());
+    let target = destination.path().join("copied-idle-sibling");
+    let mut request = world.request.clone();
+    request.worktree_id = linked.worktree_id.clone();
+    request.old_path = source.to_string_lossy().into_owned();
+    request.new_path = target.to_string_lossy().into_owned();
+    request.allow_stopped_compose_rebind = true;
+    let prepared = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    assert_eq!(prepared.method, "verified_copy");
+    assert!(prepared.pending_deployments.is_empty());
+    world
+        .registry
+        .ensure_deployment_execution_available(
+            &world.registered.repository_id,
+            &world.registered.worktree_id,
+            &id,
+        )
+        .expect("an unrelated actual Compose consumer remains admitted while the sibling copies");
+    assert!(
+        Command::new("/usr/bin/cp")
+            .args(["-a", "--"])
+            .arg(&source)
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(&target, &["worktree", "repair"]);
+    git(
+        &world.old,
+        &["worktree", "repair", target.to_str().unwrap()],
+    );
+    world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert!(!source.exists());
+    assert_eq!(
+        world.observe(&target).unwrap(),
+        (linked.repository_id, linked.worktree_id)
+    );
+    assert_eq!(one(&cleanup.projects[0]), native);
+    assert_eq!(
+        DockerCli::system()
+            .inspect(&native)
+            .unwrap()
+            .pointer("/State/Running")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    exec(
+        &native,
+        "test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data",
+    );
+    deployments
+        .control("stop", None, None, Some(&id), None, &world.caller)
+        .unwrap();
+    drop(cleanup);
+}
