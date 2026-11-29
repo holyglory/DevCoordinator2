@@ -141,6 +141,72 @@ fn unbound_stop_preserves_unrecorded_native_process(
         "running",
         "stop must never touch a process without its recorded binding"
     );
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err(),
+        "relocation must also refuse an unrecorded native process outside the moving source"
+    );
+    systemd.stop_unit(&unit).unwrap();
+    let store = DeploymentStore::new(world.database.clone());
+    let failed_row = store.generations(id).unwrap().into_iter().next().unwrap();
+    let checkout_revision: u64 = world.database.read(|connection| {
+        connection.query_row(
+            "SELECT revision FROM project_checkouts WHERE project_id='p-relocation' AND worktree_id=$1",
+            [world.registered.worktree_id.clone()],
+            |row| row.get(0),
+        )
+        .map_err(DatabaseError::from)
+    }).unwrap();
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute("DELETE FROM generations WHERE deployment_id=$1", [id])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut absence_request = world.request.clone();
+    absence_request.idempotency_key = "unbound-process-absence-proof".into();
+    let prepared = world
+        .registry
+        .relocate_prepare(absence_request, &world.caller)
+        .expect("a stopped, unbound process with no current or rollback generation has a complete native-absence proof");
+    let cancelled = world
+        .registry
+        .relocate_cancel(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "DELETE FROM repository_relocations WHERE relocation_id=$1",
+                [&prepared.relocation_id],
+            )?;
+            connection.execute("UPDATE project_checkouts SET revision=$1 WHERE project_id='p-relocation' AND worktree_id=$2",(checkout_revision,&world.registered.worktree_id))?;
+            Ok(())
+        })
+        .unwrap();
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "INSERT INTO generations(deployment_id,number,commit_hash,dirty,path,fingerprint,created_at,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+                (
+                    &failed_row.deployment_id,
+                    failed_row.number,
+                    &failed_row.commit_hash,
+                    failed_row.dirty,
+                    failed_row.path.to_string_lossy().into_owned(),
+                    &failed_row.fingerprint,
+                    &failed_row.created_at,
+                    &failed_row.state,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -207,6 +273,29 @@ fn real_stopped_worktree_and_failed_unselected_deployment_preserve_saved_spec_an
     std::fs::set_permissions(&administrative, permissions).unwrap();
     assert!(result.is_err());
     assert!(store.generations(&failed).unwrap().is_empty());
+    // A later real failed build leaves a diagnostic generation row even though
+    // this component never acquired a generation or native runtime binding.
+    // This is the retained-row shape of the originally stopped live profile.
+    let failed_build = declaration.replace(
+        "[deployment.translations-preview]\n",
+        "[deployment.translations-preview]\nbuild=['/bin/false']\n",
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), failed_build);
+    assert!(
+        deployments
+            .apply(
+                world.old.to_str(),
+                Some("translations-preview"),
+                None,
+                &world.caller
+            )
+            .is_err()
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), &declaration);
+    let diagnostic = store.generations(&failed).unwrap();
+    assert_eq!(diagnostic.len(), 1);
+    assert_eq!(diagnostic[0].state, "failed");
+    assert!(!diagnostic[0].path.exists());
     for id in &ids {
         deployments
             .control("stop", None, None, Some(id), None, &world.caller)
@@ -396,7 +485,7 @@ fn real_stopped_worktree_and_failed_unselected_deployment_preserve_saved_spec_an
         .registry
         .relocate_prepare(copied, &world.caller)
         .unwrap_err();
-    assert!(error.message.contains("same-volume"));
+    assert!(error.message.contains("same-volume"), "{error:?}");
     assert_eq!(
         std::fs::read_dir(destination.path()).unwrap().count(),
         0,

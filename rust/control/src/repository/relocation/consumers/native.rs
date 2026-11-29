@@ -91,6 +91,8 @@ pub(super) fn verify(
     allow_compose_rebind: bool,
     expected_projects: &BTreeMap<String, String>,
     current_generation: Option<u32>,
+    input_context: Option<&DeploymentInputContext>,
+    allow_unbound_failed_process: bool,
 ) -> Result<(), DatabaseError> {
     let declared = specification.get("components").cloned().ok_or_else(|| {
         DatabaseError::Domain(blocked(
@@ -152,7 +154,30 @@ pub(super) fn verify(
             component.binding_kind.as_deref(),
             component.binding_identity.as_deref(),
         ) {
+            (None, None)
+                if generations.is_empty()
+                    && allow_unbound_failed_process
+                    && component.kind == "process"
+                    && component.generation.is_none() =>
+            {
+                let proof = super::unbound::prove(input_context, deployment, &component.name, uid)?;
+                component
+                    .runtime_fields
+                    .insert("unbound_process_absence".into(), proof.clone());
+                component.runtime_fingerprint = proof;
+            }
             (None, None) if generations.is_empty() => {}
+            (None, None)
+                if allow_unbound_failed_process
+                    && component.kind == "process"
+                    && component.generation.is_none() =>
+            {
+                let proof = super::unbound::prove(input_context, deployment, &component.name, uid)?;
+                component
+                    .runtime_fields
+                    .insert("unbound_process_absence".into(), proof.clone());
+                component.runtime_fingerprint = proof;
+            }
             (Some("unit"), Some(identity)) if component.kind == "process" => {
                 let generation = component.generation.ok_or_else(|| {
                     DatabaseError::Domain(blocked(

@@ -7,6 +7,16 @@ use crate::systemd::SystemdControl;
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_frozen_qa_reference_keeps_running_deployment_and_history_during_idle_move() {
+    frozen_qa_reference_journey(false);
+}
+
+#[test]
+#[ignore = "requires root driver; exact known historic process schema and frozen QA references"]
+fn real_historic_process_schema_keeps_frozen_qa_and_running_service_during_idle_move() {
+    frozen_qa_reference_journey(true);
+}
+
+fn frozen_qa_reference_journey(historic: bool) {
     let world = World::new();
     let idle = world.old.with_file_name("idle-qa-source");
     let linked = world.add_linked(&idle);
@@ -79,6 +89,21 @@ fn real_frozen_qa_reference_keeps_running_deployment_and_history_during_idle_mov
         .unwrap();
     wait_history(&data.join("history"), "one\ntwo\n");
     let store = DeploymentStore::new(world.database.clone());
+    if historic {
+        let row = store.get(&id).unwrap().unwrap();
+        let mut saved: serde_json::Value = serde_json::from_str(&row.spec_json).unwrap();
+        for component in saved["components"].as_array_mut().unwrap() {
+            super::legacy_process::historic(component);
+        }
+        world.database.transaction(|connection| {
+            connection.execute("UPDATE deployments SET spec_json=$1 WHERE deployment_id=$2",(saved.to_string(),&id))?;
+            for component in saved["components"].as_array().unwrap() {
+                let fp=DeploymentStore::fingerprint(component);
+                connection.execute("UPDATE components SET spec_fingerprint=$1 WHERE deployment_id=$2 AND name=$3",(&fp,&id,component["name"].as_str().unwrap()))?;
+            }
+            Ok(())
+        }).unwrap();
+    }
     let before = store.get(&id).unwrap().unwrap();
     let current = store
         .generation(&id, before.current_generation.unwrap())

@@ -180,6 +180,16 @@ own coordinated relocation; a parent receipt cannot rewrite its identity.
 Existing version-1 through version-4 receipts keep their original meaning.
 This submodule support does not permit cross-device copy retirement or a
 linked-checkout move whose submodule administration remains outside that move.
+
+New same-filesystem relocation receipts may preserve a stopped process profile
+that never acquired a native unit or generation, but only after a complete
+same-principal unit and slice inventory, an empty deployment cgroup, and a
+verified non-root deployment input context prove native absence. A failed
+diagnostic generation may be absent from disk while its saved history remains;
+that row is retained and never becomes an activation or Git identity. An
+unknown unit, foreign prefix, descendant, current or rollback generation,
+missing input, active reader, or ambiguous schema remains protected. Existing
+receipts keep their prior unloaded-unit behavior.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
 
