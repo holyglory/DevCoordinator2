@@ -211,6 +211,27 @@ existing Git and contained-submodule checks. Existing version-1 through
 version-5 receipts are unchanged; cross-device copies and bind retargets do
 not gain this special-file support.
 
+New version-8 receipts cover the separate case where the normal governed-log
+retention service already removed that exact terminal run. They bind the
+existing completed retention job, its nonempty removed-item receipts, original
+source path, permanent checkout ID and run ID. The job and item row identities,
+contents and matching retired artifact locators are rechecked during prepare,
+recovery, verification, commit and cancellation. Actual raw-run absence is
+observed without following links; an old receipt never excuses a reappeared,
+replaced or inaccessible path. Existing log-maintenance locks remain binding.
+
+This profile can preserve either the complete runtime triplet or an exact
+owner-matched debugger FIFO pair after its diagnostic socket has closed. Both
+the full socket name and the measured legacy 107-byte name must be absent
+within the selected source. A live listener retaining an unlinked name in
+any observed process or retained network namespace still blocks the move.
+All original terminal-run, PID/start-time, timestamp, inode, permission,
+hardlink, Git, process and mount guards remain. No pipe is removed or
+recreated, no test is started, and raw-log expiry alone grants no scratch
+cleanup permission. This remains a same-filesystem physical rename; copied
+transfers, bind retargets and unrelated special files keep their existing
+refusals. Version-6 receipts retain their original evidence encoding.
+
 For an existing directory bind mount, preparation can return
 `retarget_bind_mount`. The backing directory and its Git data stay on the
 same filesystem. The Coordinator verifies the current mount and its single

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 
+mod expired;
 mod inspect;
 pub(crate) use inspect::dump_current_namespace;
 
@@ -60,7 +61,7 @@ struct Evidence {
     entries: Vec<Entry>,
 }
 
-pub(super) struct Observation {
+pub(super) struct LiveObservation {
     evidence: Evidence,
     // O_PATH pins prevent an inode from being recycled during the proof.
     _pins: Vec<File>,
@@ -142,7 +143,7 @@ fn utc(value: &str) -> Result<i128, ProtocolError> {
         .map_err(|_| fail())
 }
 
-fn evidence(source: &Path, initial: bool) -> Result<Option<Observation>, ProtocolError> {
+fn evidence(source: &Path, initial: bool) -> Result<Option<LiveObservation>, ProtocolError> {
     let scratch_path = source.join(SCRATCH);
     if crate::storage::fs::absent(&scratch_path)? {
         return Ok(None);
@@ -357,7 +358,7 @@ fn evidence(source: &Path, initial: bool) -> Result<Option<Observation>, Protoco
         run_lease_identity: snapshot(&lease_stat),
         entries,
     };
-    Ok(Some(Observation {
+    Ok(Some(LiveObservation {
         evidence: data,
         _pins: pins,
     }))
@@ -382,7 +383,7 @@ pub(super) fn prepare(source: &Path) -> Result<bool, ProtocolError> {
     Ok(evidence(source, true)?.is_some())
 }
 
-impl Observation {
+impl LiveObservation {
     pub(super) fn capture(
         source: &Path,
         deadline: std::time::Instant,
@@ -421,4 +422,69 @@ impl Observation {
         }
         Ok(())
     }
+}
+
+pub(super) enum Observation {
+    Live(Box<LiveObservation>),
+    Expired(Box<expired::Observation>),
+}
+impl Observation {
+    pub(super) fn capture(
+        source: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ProtocolError> {
+        Ok(Self::Live(Box::new(LiveObservation::capture(
+            source, deadline,
+        )?)))
+    }
+    pub(super) fn capture_retained(
+        source: &Path,
+        proof: &crate::storage::evidence::expired_run::Proof,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ProtocolError> {
+        Ok(Self::Expired(Box::new(expired::Observation::capture(
+            source, proof, deadline,
+        )?)))
+    }
+    pub(super) fn allows(&self, path: &Path, metadata: &Stat) -> bool {
+        match self {
+            Self::Live(v) => v.allows(path, metadata),
+            Self::Expired(v) => v.allows(path, metadata),
+        }
+    }
+    pub(super) fn bind(&self, digest: &mut Sha256) -> Result<(), ProtocolError> {
+        match self {
+            Self::Live(v) => v.bind(digest),
+            Self::Expired(v) => v.bind(digest),
+        }
+    }
+    pub(super) fn unchanged(
+        &self,
+        source: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<(), ProtocolError> {
+        match self {
+            Self::Live(v) => v.unchanged(source, deadline),
+            Self::Expired(_) => Err(fail()),
+        }
+    }
+    pub(super) fn unchanged_retained(
+        &self,
+        source: &Path,
+        proof: &crate::storage::evidence::expired_run::Proof,
+        deadline: std::time::Instant,
+    ) -> Result<(), ProtocolError> {
+        match self {
+            Self::Expired(v) => v.unchanged(source, proof, deadline),
+            Self::Live(_) => Err(fail()),
+        }
+    }
+}
+
+pub(super) fn retained_run_candidate(source: &Path) -> Result<Option<String>, ProtocolError> {
+    expired::candidate(source)
+}
+
+pub(super) fn assert_retained_run_absent(source: &Path, run: &str) -> Result<(), ProtocolError> {
+    expired::assert_absent(source, run)
 }

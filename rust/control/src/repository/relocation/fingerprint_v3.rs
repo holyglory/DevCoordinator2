@@ -452,6 +452,140 @@ pub(super) fn fingerprint_terminal(
     fingerprint_version(source, repository_root, native, owner, 6)
 }
 
+pub(super) fn fingerprint_terminal_retained(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    proof: &crate::storage::evidence::expired_run::Proof,
+) -> Result<String, ProtocolError> {
+    fingerprint_version_retained(source, repository_root, native, owner, proof)
+}
+
+fn fingerprint_version_retained(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    proof: &crate::storage::evidence::expired_run::Proof,
+) -> Result<String, ProtocolError> {
+    let linked = !native.git_relative.is_empty();
+    let common = repository_root.join(".git");
+    let git_path = if linked {
+        let components: Vec<_> = Path::new(&native.git_relative).components().collect();
+        if components.len() != 2
+            || components[0] != std::path::Component::Normal(std::ffi::OsStr::new("worktrees"))
+            || !matches!(components[1], std::path::Component::Normal(_))
+        {
+            return Err(blocked("linked worktree private Git scope is invalid"));
+        }
+        common.join(&native.git_relative)
+    } else {
+        common
+    };
+    let source_directory = crate::storage::fs::open_directory(source)?;
+    let git_directory = crate::storage::fs::open_directory(&git_path)?;
+    let source_metadata = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source metadata unavailable"))?;
+    let git_metadata = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration metadata unavailable"))?;
+    let deadline = Instant::now() + REVIEW_TIME;
+    let terminal_ipc = super::terminal_ipc::Observation::capture_retained(source, proof, deadline)?;
+    let mut budget = Budget {
+        entries: 0,
+        names: 0,
+        bytes: 0,
+        deadline,
+        buffer: vec![0_u8; 1024 * 1024],
+    };
+    let submodules = if !linked {
+        submodules::Graph::capture(&source_directory, source, owner, &budget)?
+    } else {
+        submodules::Graph::default()
+    };
+    let head = linked
+        .then(|| checked_out_head(source, owner))
+        .transpose()?;
+    let mut digest = Sha256::new();
+    digest.update(b"dc2-inode-preserving-relocation-v8\0");
+    digest.update(if linked {
+        b"linked\0".as_slice()
+    } else {
+        b"full-root\0".as_slice()
+    });
+    hash_metadata(&mut digest, &source_metadata, true);
+    hash_metadata(&mut digest, &git_metadata, true);
+    terminal_ipc.bind(&mut digest)?;
+    walk(
+        &source_directory,
+        Path::new(""),
+        &Tree {
+            device: source_metadata.st_dev,
+            git: false,
+            repair_destination: linked.then_some(git_path.as_path()),
+            physical_root: source,
+            submodules: &submodules,
+            ordinary: false,
+            terminal_ipc: Some(&terminal_ipc),
+        },
+        &mut digest,
+        &mut budget,
+        0,
+        false,
+    )?;
+    digest.update(if linked {
+        b"\0git-private\0".as_slice()
+    } else {
+        b"\0git-common\0".as_slice()
+    });
+    walk(
+        &git_directory,
+        Path::new(""),
+        &Tree {
+            device: git_metadata.st_dev,
+            git: true,
+            repair_destination: linked.then_some(source.join(".git").as_path()),
+            physical_root: &git_path,
+            submodules: &submodules,
+            ordinary: false,
+            terminal_ipc: None,
+        },
+        &mut digest,
+        &mut budget,
+        0,
+        false,
+    )?;
+    if let Some(head) = head {
+        budget.check()?;
+        if checked_out_head(source, owner)? != head {
+            return Err(blocked(
+                "linked worktree checked-out HEAD changed during review",
+            ));
+        }
+        digest.update(b"\0checked-out-head\0");
+        digest.update((head.len() as u64).to_be_bytes());
+        digest.update(head);
+    }
+    if !linked
+        && submodules::Graph::capture(&source_directory, source, owner, &budget)? != submodules
+    {
+        return Err(blocked(
+            "contained submodule identity changed during review",
+        ));
+    }
+    let source_after = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source changed during review"))?;
+    let git_after = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration changed during review"))?;
+    if !same_snapshot(&source_metadata, &source_after) || !same_snapshot(&git_metadata, &git_after)
+    {
+        return Err(blocked("relocation roots changed during review"));
+    }
+    terminal_ipc.unchanged_retained(source, proof, deadline)?;
+    budget.check()?;
+    Ok(lower_hex(&digest.finalize()))
+}
+
 fn fingerprint_version(
     source: &Path,
     repository_root: &Path,
