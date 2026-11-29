@@ -906,6 +906,21 @@ fn copy_custody_admission(
     inactive_at(connection, receipt, native, physical_target)
 }
 
+// Complete native membership can take tens of seconds for hundreds of real
+// worktrees. Relocation already has a supported finite wait; keep this command
+// bounded separately from small Git probes, with the same output/row limits.
+const RELOCATION_GIT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn inventory_error(error: std::io::Error) -> ProtocolError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        blocked(
+            "complete Git worktree inventory reached its two-minute relocation deadline; no partial inventory was accepted",
+        )
+    } else {
+        blocked("complete Git worktree inventory is unavailable")
+    }
+}
+
 fn git_worktree_paths(
     root: &Path,
     uid: u32,
@@ -916,9 +931,9 @@ fn git_worktree_paths(
         root,
         Some((uid, gid)),
         &["worktree", "list", "--porcelain", "-z"],
-        GIT_TIMEOUT,
+        RELOCATION_GIT_INVENTORY_TIMEOUT,
     )
-    .map_err(|_| blocked("complete Git worktree inventory is unavailable"))?;
+    .map_err(inventory_error)?;
     if !output.status.success() {
         return Err(blocked("complete Git worktree inventory is unavailable"));
     }
@@ -981,9 +996,9 @@ fn verify_git_worktrees(
         root,
         Some((uid, gid)),
         &["worktree", "list", "--porcelain", "-z"],
-        GIT_TIMEOUT,
+        RELOCATION_GIT_INVENTORY_TIMEOUT,
     )
-    .map_err(|_| blocked("complete Git worktree inventory is unavailable"))?;
+    .map_err(inventory_error)?;
     if !output.status.success() || expected.len() > 4096 {
         return Err(blocked("complete Git worktree inventory is unavailable"));
     }

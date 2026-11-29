@@ -9,6 +9,7 @@ use std::process::Command;
 mod copied;
 mod deployment_journey;
 mod installer;
+mod inventory_budget;
 mod mounted;
 mod mounted_compose;
 
