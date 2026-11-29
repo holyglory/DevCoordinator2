@@ -32,7 +32,7 @@ pub mod tickets;
 pub mod work_context;
 
 pub const PROTOCOL_VERSION: u8 = 3;
-pub const DATABASE_SCHEMA_VERSION: u32 = 39;
+pub const DATABASE_SCHEMA_VERSION: u32 = 40;
 pub const MAX_REQUEST_BYTES: usize = 65_536;
 pub const MAX_RESPONSE_BYTES: usize = 262_144;
 pub const MAX_ERROR_DETAIL_BYTES: usize = 4_096;
@@ -1553,6 +1553,24 @@ mod tests {
             );
             assert_eq!(definition.response_timeout_seconds(), None);
         }
+        let old_request = serde_json::json!({"project_id":"p","repository_id":"r","worktree_id":"w","old_path":"/old","new_path":"/new","expected_checkout_revision":1,"idempotency_key":"legacy-exact-key","allow_stopped_compose_rebind":false});
+        let decoded: project::relocation::Prepare =
+            serde_json::from_value(old_request.clone()).unwrap();
+        assert!(decoded.module_member_moves.is_none());
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            old_request,
+            "an old exact idempotency request must not acquire a new serialized field"
+        );
+        let mut cohort = old_request;
+        cohort["module_member_moves"] = serde_json::json!([{"old_path":"/actual-module-working-tree","new_path":"/declared-target"}]);
+        let operation = operation("project.checkout.relocate.prepare").unwrap();
+        assert!((operation.validate_params)(&cohort).is_ok());
+        cohort["module_member_moves"][0]["admin_as_source"] = true.into();
+        assert!(
+            (operation.validate_params)(&cohort).is_err(),
+            "nested cohort move fields remain strict through CLI/MCP dispatch"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+pub(crate) mod cohort;
 pub mod installer;
 mod mounted;
 
@@ -204,7 +205,7 @@ fn native_identity(info: &WorktreeInfo) -> Result<NativeIdentity, ProtocolError>
 }
 
 fn pending(connection: &Connection, repository_id: &str) -> Result<bool, DatabaseError> {
-    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified'))",[repository_id],|row|row.get(0))?)
+    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified')) OR EXISTS(SELECT 1 FROM relocation_module_members g JOIN repository_relocations m USING(relocation_id) WHERE g.module_repository_id=$1 AND m.state IN('prepared','verified'))",[repository_id],|row|row.get(0))?)
 }
 
 /// Legacy plans fenced the whole repository. New linked plans reserve only the
@@ -214,7 +215,7 @@ fn pending_for(
     repository_id: &str,
     worktree_id: &str,
 ) -> Result<bool, DatabaseError> {
-    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified') AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3)) OR EXISTS(SELECT 1 FROM relocation_consumers c JOIN repository_relocations m USING(relocation_id) JOIN deployments d USING(deployment_id) WHERE d.repository_id=$1 AND d.worktree_id=$2 AND m.state IN('prepared','verified'))",(repository_id,worktree_id),|row|row.get(0))?)
+    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified') AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3)) OR EXISTS(SELECT 1 FROM relocation_consumers c JOIN repository_relocations m USING(relocation_id) JOIN deployments d USING(deployment_id) WHERE d.repository_id=$1 AND d.worktree_id=$2 AND m.state IN('prepared','verified')) OR EXISTS(SELECT 1 FROM relocation_module_members g JOIN repository_relocations m USING(relocation_id) WHERE g.module_repository_id=$1 AND m.state IN('prepared','verified'))",(repository_id,worktree_id),|row|row.get(0))?)
 }
 
 fn validate_native_bindings(
@@ -449,7 +450,7 @@ impl Registry {
         deployment_id: &str,
     ) -> Result<(), ProtocolError> {
         self.database.read(|connection| {
-            let pending:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE state IN ('prepared','verified') AND ((repository_id=$1 AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3)) OR coalesce(native_json->'consumers','[]'::jsonb) @> jsonb_build_array(jsonb_build_object('deployment_id',$3::text))))",(repository_id,worktree_id,deployment_id),|row| row.get(0))?;
+            let pending:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE state IN ('prepared','verified') AND ((repository_id=$1 AND (moves_repository_root OR worktree_id=$2 OR coalesce((native_json->>'fingerprint_version')::bigint,1)<3)) OR coalesce(native_json->'consumers','[]'::jsonb) @> jsonb_build_array(jsonb_build_object('deployment_id',$3::text)))) OR EXISTS(SELECT 1 FROM relocation_module_members g JOIN repository_relocations m USING(relocation_id) WHERE g.module_repository_id=$1 AND m.state IN('prepared','verified'))",(repository_id,worktree_id,deployment_id),|row| row.get(0))?;
             if pending {return Err(blocked("source relocation is pending for this deployment; stop remains available and execution must wait").into());}
             Ok(())
         }).map_err(db_error)
@@ -602,9 +603,37 @@ struct PreparedNative {
     allow_unapplied_draft: bool,
     #[serde(default)]
     deployment_inputs: Option<DeploymentInputContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module_group: Option<cohort::Plan>,
 }
 
 impl PreparedNative {
+    fn fingerprint(
+        &self,
+        source: &Path,
+        repository_root: &Path,
+        identity: &NativeIdentity,
+    ) -> Result<String, ProtocolError> {
+        if let Some(group) = &self.module_group {
+            if self.fingerprint_version != 7
+                || self.copied
+                || self.bind.is_some()
+                || !self.moves_repository_root
+            {
+                return Err(blocked("stored module cohort profile is inconsistent"));
+            }
+            fingerprint_v3::fingerprint_cohort(source, group, (self.owner_uid, self.owner_gid))
+        } else {
+            relocation_fingerprint(
+                source,
+                repository_root,
+                identity,
+                self.fingerprint_version,
+                (self.owner_uid, self.owner_gid),
+            )
+        }
+    }
+
     fn draft_policy(&self) -> consumers::DraftPolicy<'_> {
         consumers::DraftPolicy {
             enabled: self.allow_unapplied_draft,
@@ -665,10 +694,14 @@ fn safe_identifier(value: &str) -> bool {
 }
 
 fn load_relocation(connection: &Connection, id: &str) -> Result<StoredRelocation, DatabaseError> {
-    let (mut receipt,native):(api::Receipt,String)=connection.query_row("SELECT relocation_id,project_id,repository_id,worktree_id,old_path,new_path,fingerprint,state,checkout_revision,prepared_at,verified_at,committed_at,native_json FROM repository_relocations WHERE relocation_id=$1",[id],|row|Ok((api::Receipt{relocation_id:row.get(0)?,project_id:row.get(1)?,repository_id:row.get(2)?,worktree_id:row.get(3)?,old_path:row.get(4)?,new_path:row.get(5)?,fingerprint:row.get(6)?,method:String::new(),pending_deployments:Vec::new(),state:row.get(7)?,checkout_revision:row.get(8)?,prepared_at:row.get(9)?,verified_at:row.get(10)?,committed_at:row.get(11)?},row.get(12)?))).optional()?.ok_or_else(||DatabaseError::Domain(repository_not_found("relocation plan does not exist")))?;
+    let (mut receipt,native):(api::Receipt,String)=connection.query_row("SELECT relocation_id,project_id,repository_id,worktree_id,old_path,new_path,fingerprint,state,checkout_revision,prepared_at,verified_at,committed_at,native_json FROM repository_relocations WHERE relocation_id=$1",[id],|row|Ok((api::Receipt{relocation_id:row.get(0)?,project_id:row.get(1)?,repository_id:row.get(2)?,worktree_id:row.get(3)?,old_path:row.get(4)?,new_path:row.get(5)?,fingerprint:row.get(6)?,method:String::new(),pending_deployments:Vec::new(),module_members:Vec::new(),module_history:Vec::new(),state:row.get(7)?,checkout_revision:row.get(8)?,prepared_at:row.get(9)?,verified_at:row.get(10)?,committed_at:row.get(11)?},row.get(12)?))).optional()?.ok_or_else(||DatabaseError::Domain(repository_not_found("relocation plan does not exist")))?;
     let native: PreparedNative = serde_json::from_str(&native)
         .map_err(|_| DatabaseError::Domain(blocked("stored relocation identity is invalid")))?;
     receipt.method = native.method().into();
+    if let Some(group) = &native.module_group {
+        (receipt.module_members, receipt.module_history) =
+            group.receipt_members().map_err(DatabaseError::Domain)?;
+    }
     let mut query=connection.prepare("SELECT deployment_id FROM relocation_consumers WHERE relocation_id=$1 AND state<>'rebound' ORDER BY deployment_id")?;
     receipt.pending_deployments = query
         .query_map([id], |row| row.get::<_, String>(0))?
@@ -955,7 +988,25 @@ fn nested_registration_interest(
     worktree_id: &str,
     old: &Path,
     new: &Path,
+    module_group: Option<&cohort::Plan>,
 ) -> Result<(), DatabaseError> {
+    if let Some(group) = module_group {
+        let (repositories, worktrees) = group.permitted_nested_ids(connection)?;
+        let repositories = serde_json::to_string(&repositories).map_err(|_| {
+            DatabaseError::Domain(blocked("module native scope cannot be retained"))
+        })?;
+        let worktrees = serde_json::to_string(&worktrees).map_err(|_| {
+            DatabaseError::Domain(blocked("module native scope cannot be retained"))
+        })?;
+        let nested:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_id<>$1 AND repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(worktree_path,$2||'/')=1 OR strpos(worktree_path,$3||'/')=1) AND worktree_id NOT IN(SELECT jsonb_array_elements_text($4::jsonb)) UNION ALL SELECT 1 FROM repositories WHERE (strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1) AND repository_id NOT IN(SELECT jsonb_array_elements_text($5::jsonb)))",(worktree_id,path_text(old).map_err(DatabaseError::Domain)?,path_text(new).map_err(DatabaseError::Domain)?,worktrees,repositories),|row|row.get(0))?;
+        if nested {
+            return Err(blocked(
+                "an unapproved registered nested source is outside the closed module cohort",
+            )
+            .into());
+        }
+        return Ok(());
+    }
     let nested: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_id<>$1 AND repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(worktree_path,$2||'/')=1 OR strpos(worktree_path,$3||'/')=1) UNION ALL SELECT 1 FROM repositories WHERE strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1)",
         (worktree_id, old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned()),
@@ -979,6 +1030,9 @@ fn affected_paths(old: &Path, new: &Path, native: &PreparedNative) -> Vec<PathBu
             .iter()
             .map(|(path, _)| path.clone()),
     );
+    if let Some(group) = &native.module_group {
+        affected.extend(group.affected_paths());
+    }
     if native.fingerprint_version >= 3 && !native.moves_repository_root {
         affected.push(
             native
@@ -1008,12 +1062,17 @@ fn inactive_at(
     native: &PreparedNative,
     physical_target: &Path,
 ) -> Result<(), DatabaseError> {
+    if let Some(group) = &native.module_group {
+        group.assert_reservation(connection, &receipt.relocation_id, &receipt.project_id)?;
+        group.assert_idle(connection)?;
+    }
     if native.fingerprint_version >= 5 {
         nested_registration_interest(
             connection,
             &receipt.worktree_id,
             Path::new(&receipt.old_path),
             Path::new(&receipt.new_path),
+            native.module_group.as_ref(),
         )?;
     }
     let observed = consumers::collect_with_draft(
@@ -1303,7 +1362,26 @@ impl Registry {
         let terminal_runtime_ipc = !copied && bind.is_none() && terminal_ipc::prepare(&old)?;
         #[cfg(not(target_os = "linux"))]
         let terminal_runtime_ipc = false;
-        let fingerprint_version = if copied {
+        let module_group = if let Some(members) = &request.module_member_moves {
+            if copied || bind.is_some() || !moves_repository_root || terminal_runtime_ipc {
+                return Err(blocked(
+                    "a module cohort requires a physical full-owner same-device rename without bind, copy or terminal-IPC composition",
+                ));
+            }
+            let mut group = cohort::Plan::capture(&old, &new, members, (uid, gid))?;
+            self.database
+                .read(|connection| {
+                    group.validate_destinations(connection, &request.project_id)?;
+                    group.preview_identities(connection, &request.project_id)
+                })
+                .map_err(db_error)?;
+            Some(group)
+        } else {
+            None
+        };
+        let fingerprint_version = if module_group.is_some() {
+            7
+        } else if copied {
             4
         } else if terminal_runtime_ipc {
             6
@@ -1315,7 +1393,13 @@ impl Registry {
         if fingerprint_version >= 5 {
             self.database
                 .read(|connection| {
-                    nested_registration_interest(connection, &worktree_id, &old, &new)
+                    nested_registration_interest(
+                        connection,
+                        &worktree_id,
+                        &old,
+                        &new,
+                        module_group.as_ref(),
+                    )
                 })
                 .map_err(db_error)?;
         }
@@ -1476,6 +1560,13 @@ impl Registry {
             moves_repository_root,
         )?;
         affected.push(new.clone());
+        if let Some(group) = &module_group {
+            affected.extend(group.affected_paths());
+            group.assert_extra_activity(self)?;
+            self.database
+                .read(|connection| group.assert_idle(connection))
+                .map_err(db_error)?;
+        }
         if !moves_repository_root {
             affected.push(
                 info.repository_root
@@ -1502,6 +1593,7 @@ impl Registry {
             compose_rebind_journals: Vec::new(),
             allow_unapplied_draft: !copied,
             deployment_inputs: self.deployment_inputs.clone(),
+            module_group,
         };
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
         let fingerprint = if copied {
@@ -1510,13 +1602,7 @@ impl Registry {
             native.copy_proof = Some(proof);
             fingerprint
         } else {
-            relocation_fingerprint(
-                &old,
-                &native.repository_root,
-                &native.identity,
-                native.fingerprint_version,
-                (uid, gid),
-            )?
+            native.fingerprint(&old, &native.repository_root, &native.identity)?
         };
         let mut may_commit = false;
         let result = (|| {
@@ -1524,6 +1610,9 @@ impl Registry {
             copy_transfer::test_fault::after_prepare(self, &request, caller)?;
             // A full source walk can be long. Repeat live-use inspection after it,
             // outside the database write lane, before reserving the move.
+            if let Some(group) = &native.module_group {
+                group.assert_extra_activity(self)?;
+            }
             for path in std::iter::once(&old).chain(native.linked.iter().map(|(_, path, _)| path)) {
                 if self
                     .additional_archive_blockers
@@ -1541,14 +1630,15 @@ impl Registry {
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
-            if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new)?;}
+            if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new,native.module_group.as_ref())?;}
             inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind,native.draft_policy())?;
             let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
-            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
+            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),module_members:Vec::new(),module_history:Vec::new(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
             connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14)",crate::database::params![relocation_id,request.project_id,request.repository_id,request.worktree_id,request.old_path,request.new_path,native.moves_repository_root,request.idempotency_key,serde_json::to_string(&request).map_err(|_|DatabaseError::Domain(blocked("relocation request cannot be retained")))?,fingerprint,serde_json::to_string(&native).map_err(|_|DatabaseError::Domain(blocked("relocation identity cannot be retained")))?,revision+1,i64::from(caller.uid),now])?;
+            if let Some(group)=&native.module_group {group.reserve(connection,&relocation_id,&request.project_id,native.owner_uid,&now,&caller.actor())?;}
             for consumer in &native.consumers {
                 if consumer.components.iter().any(|component|component.compose_rebind_required) {
                     let journal=serde_json::json!({"schema":1,"phase":"awaiting_freeze","original":consumer,"bindings":[]});
@@ -1556,7 +1646,7 @@ impl Registry {
                 }
             }
             may_commit=true;
-            Ok(receipt)
+            if native.module_group.is_some() {Ok(load_relocation(connection,&receipt.relocation_id)?.receipt)} else {Ok(receipt)}
         }).map_err(db_error)
         })();
         #[cfg(test)]
@@ -1641,11 +1731,21 @@ impl Registry {
         }
         let old = Path::new(&receipt.old_path);
         let new = Path::new(&receipt.new_path);
+        if let Some(group) = &native.module_group {
+            group.require_bindings(cohort::Location::Moved)?;
+            group.assert_extra_activity(self)?;
+        }
         let affected = affected_paths(old, new, native);
         if native.fingerprint_version >= 5 {
             self.database
                 .read(|connection| {
-                    nested_registration_interest(connection, &receipt.worktree_id, old, new)
+                    nested_registration_interest(
+                        connection,
+                        &receipt.worktree_id,
+                        old,
+                        new,
+                        native.module_group.as_ref(),
+                    )
                 })
                 .map_err(db_error)?;
         }
@@ -1768,13 +1868,7 @@ impl Registry {
                 .map_err(db_error)?;
             copy_transfer::fingerprint(proof).to_owned()
         } else {
-            relocation_fingerprint(
-                new,
-                &expected_root,
-                &identity,
-                native.fingerprint_version,
-                (native.owner_uid, native.owner_gid),
-            )?
+            native.fingerprint(new, &expected_root, &identity)?
         };
         if fingerprint != receipt.fingerprint {
             return Err(blocked(
@@ -1806,6 +1900,9 @@ impl Registry {
                     "an active test or process appeared while relocation was being verified",
                 ));
             }
+        }
+        if let Some(group) = &native.module_group {
+            group.assert_extra_activity(self)?;
         }
         mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
         if check_consumers && native.allow_compose_rebind {
@@ -1897,6 +1994,7 @@ impl Registry {
         stored.native.target = Some(target);
         self.database.transaction(|connection|{
             inactive_native(connection,&stored.receipt,&stored.native)?;
+            if let Some(group)=&stored.native.module_group {group.observe_members(connection,&request.relocation_id,&stored.receipt.project_id,cohort::Location::Moved,&now)?;}
             connection.execute("UPDATE repository_relocations SET state='verified',verified_at=$1,native_json=$3 WHERE relocation_id=$2 AND state IN ('prepared','verified')",(&now,&request.relocation_id,encode_native(&stored.native)?))?;
             Ok(load_relocation(connection,&request.relocation_id)?.receipt)
         }).map_err(db_error)
@@ -1975,6 +2073,7 @@ impl Registry {
                 if changed!=1 {return Err(blocked("registered repository root changed before relocation commit").into());}
             }
             rebind_native(connection,receipt,&stored.native,&target)?;
+            if let Some(group)=&stored.native.module_group {group.commit_members(connection,&receipt.relocation_id,&receipt.project_id,&now,&caller.actor())?;}
             update_project_paths(connection,receipt,&now,&caller.actor())?;
             let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
             if let Some((source,target))=&copied_artifacts {crate::storage::relocate_copied_source_paths(connection,old,new,&receipt.relocation_id,now_ms,source,target)?;}
@@ -2042,7 +2141,20 @@ impl Registry {
                 false,
             )?;
         }
+        if let Some(group) = &stored.native.module_group {
+            group.require_bindings(cohort::Location::Original)?;
+            self.database
+                .read(|connection| {
+                    group.assert_reservation(
+                        connection,
+                        &stored.receipt.relocation_id,
+                        &stored.receipt.project_id,
+                    )
+                })
+                .map_err(db_error)?;
+        }
         let cancelled=self.database.transaction(|connection|{
+            if let Some(group)=&stored.native.module_group {group.observe_members(connection,&request.relocation_id,&stored.receipt.project_id,cohort::Location::Original,&timestamp().map_err(DatabaseError::Domain)?)?;}
             let journals=connection.prepare("SELECT snapshot_json::text FROM relocation_consumers WHERE relocation_id=$1 ORDER BY deployment_id")?.query_map([&request.relocation_id],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
             let mut native=stored.native.clone();native.compose_rebind_journals=journals.into_iter().map(|value|serde_json::from_str(&value).map_err(|_|DatabaseError::Domain(blocked("saved recovery journal is invalid")))).collect::<Result<Vec<_>,_>>()?;
             connection.execute("UPDATE repository_relocations SET native_json=$2 WHERE relocation_id=$1",(&request.relocation_id,encode_native(&native)?))?;

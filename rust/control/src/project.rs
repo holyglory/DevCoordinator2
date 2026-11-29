@@ -597,7 +597,7 @@ fn require_source_edit(
     }
 }
 fn ensure_not_relocating(c: &Connection, physical: &[String]) -> Result<(), DatabaseError> {
-    let pending=c.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id IN(SELECT jsonb_array_elements_text($1::jsonb)) AND state IN('prepared','verified'))",[json(&physical)?],|r|r.get::<_,bool>(0))?;
+    let pending=c.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id IN(SELECT jsonb_array_elements_text($1::jsonb)) AND state IN('prepared','verified')) OR EXISTS(SELECT 1 FROM relocation_module_members g JOIN repository_relocations m USING(relocation_id) WHERE g.module_repository_id IN(SELECT jsonb_array_elements_text($1::jsonb)) AND m.state IN('prepared','verified'))",[json(&physical)?],|r|r.get::<_,bool>(0))?;
     if pending {
         Err(ProtocolError::new(
             ErrorCode::ConfigurationConflict,
@@ -812,7 +812,7 @@ fn refresh_job_for_key(
     }
     load_job_optional(c, project, Some(&id), None)
 }
-fn empty_checkout(
+pub(crate) fn empty_checkout(
     id: &str,
     repository: &str,
     path: &str,

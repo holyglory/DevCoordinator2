@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
 pub(super) mod safety;
-mod tree;
+pub(super) mod tree;
 
 #[cfg(test)]
 pub(super) mod test_fault;

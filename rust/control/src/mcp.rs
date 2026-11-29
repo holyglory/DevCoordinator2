@@ -422,6 +422,26 @@ mod tests {
                 .get("properties")
                 .is_none_or(|value| value.as_object().is_some_and(Map::is_empty))
         );
+        let relocation = tools
+            .iter()
+            .find(|tool| tool.name == "project_checkout_relocate_prepare")
+            .unwrap();
+        assert!(
+            relocation.input_schema["properties"]
+                .get("module_member_moves")
+                .is_some()
+        );
+        let schema = McpAdapter::discovery(
+            "operation_schema",
+            &serde_json::json!({"operation":"project.checkout.relocate.prepare"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap()
+        .unwrap();
+        let body = serde_json::to_value(schema).unwrap();
+        assert!(body.to_string().contains("module_member_moves"));
     }
 
     #[test]

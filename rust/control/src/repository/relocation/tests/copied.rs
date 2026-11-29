@@ -1028,7 +1028,7 @@ fn real_copy_changed_destination_authority_preserves_complete_original_before_re
     }
 }
 
-fn attach_artifact(
+pub(super) fn attach_artifact(
     world: &mut World,
     path: &Path,
     id: &str,

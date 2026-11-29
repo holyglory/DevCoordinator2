@@ -180,7 +180,6 @@ pub(super) fn assert_unchanged(
 /// Select consumers of this physical move, rather than every deployment that
 /// happens to share its Git repository. A root move also changes the common Git
 /// store used by siblings, whereas a linked-worktree move does not.
-#[cfg(test)]
 pub(super) fn collect_for(
     connection: &Connection,
     repository_id: &str,
@@ -201,7 +200,7 @@ pub(super) fn collect_for(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_for_at(
+pub(super) fn collect_for_at(
     connection: &Connection,
     repository_id: &str,
     worktree_id: &str,

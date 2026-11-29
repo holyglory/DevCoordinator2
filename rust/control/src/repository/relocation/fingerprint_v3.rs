@@ -34,6 +34,7 @@ impl Budget {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Tree<'a> {
     device: u64,
     git: bool,
@@ -44,6 +45,7 @@ struct Tree<'a> {
     submodules: &'a submodules::Graph,
     ordinary: bool,
     terminal_ipc: Option<&'a super::terminal_ipc::Observation>,
+    cohort_repairs: Option<&'a std::collections::BTreeMap<PathBuf, super::cohort::Repair>>,
 }
 
 fn names(directory: &File, budget: &Budget) -> Result<Vec<OsString>, ProtocolError> {
@@ -193,6 +195,16 @@ fn walk(
     }
     let directory_before =
         unix::fstat(directory).map_err(|_| blocked("relocation directory metadata unavailable"))?;
+    let directory_attributes = tree
+        .cohort_repairs
+        .map(|_| super::copy_transfer::tree::attributes(directory, None))
+        .transpose()?;
+    if let Some(attributes) = &directory_attributes {
+        digest.update(
+            serde_json::to_vec(attributes)
+                .map_err(|_| blocked("module directory access metadata cannot be retained"))?,
+        );
+    }
     let entries = names(directory, budget)?;
     for name in &entries {
         budget.check()?;
@@ -226,9 +238,15 @@ fn walk(
             ));
         }
         let root_marker = !tree.ordinary && !tree.git && child == Path::new(".git");
-        let repair_pointer = tree
-            .repair_destination
-            .filter(|_| root_marker || (tree.git && child == Path::new("gitdir")));
+        let cohort_repair = tree
+            .cohort_repairs
+            .and_then(|repairs| repairs.get(&tree.physical_root.join(&child)));
+        let repair_pointer = cohort_repair
+            .map(|repair| repair.expected.as_path())
+            .or_else(|| {
+                tree.repair_destination
+                    .filter(|_| root_marker || (tree.git && child == Path::new("gitdir")))
+            });
         // Empty regular markers and directory-only skeletons are not Git
         // repositories or gitdir pointers. Retain their contents and metadata;
         // the recursive directory-only mode rejects files, links and specials
@@ -257,7 +275,23 @@ fn walk(
         hash_metadata(digest, &before, repair_pointer.is_none());
         if let Some(expected) = repair_pointer {
             digest.update(b"\0exact-git-repair-pointer\0");
-            validate_repair_pointer(directory, name, &before, tree, expected)?;
+            let repair_tree = if let Some(repair) = cohort_repair {
+                Tree {
+                    physical_root: &repair.base,
+                    git: !repair.gitfile,
+                    ..*tree
+                }
+            } else {
+                *tree
+            };
+            validate_repair_pointer(directory, name, &before, &repair_tree, expected)?;
+            if tree.cohort_repairs.is_some() {
+                let file = open_file(directory, name, &before)?;
+                digest.update(
+                    serde_json::to_vec(&super::copy_transfer::tree::attributes(&file, None)?)
+                        .map_err(|_| blocked("module repair access metadata cannot be retained"))?,
+                );
+            }
         } else if root_marker {
             if kind != FileType::Directory {
                 return Err(blocked("repository root Git directory changed"));
@@ -297,6 +331,15 @@ fn walk(
                 }
                 FileType::RegularFile => {
                     let mut file = open_file(directory, name, &before)?;
+                    let attributes = tree
+                        .cohort_repairs
+                        .map(|_| super::copy_transfer::tree::attributes(&file, None))
+                        .transpose()?;
+                    if let Some(attributes) = &attributes {
+                        digest.update(serde_json::to_vec(attributes).map_err(|_| {
+                            blocked("module file access metadata cannot be retained")
+                        })?);
+                    }
                     let expected = u64::try_from(before.st_size)
                         .map_err(|_| blocked("relocation source file size is invalid"))?;
                     if expected > MAX_BYTES.saturating_sub(budget.bytes) {
@@ -326,8 +369,25 @@ fn walk(
                     if read != expected || !same_snapshot(&before, &after) {
                         return Err(blocked("relocation source file changed during review"));
                     }
+                    if attributes.is_some()
+                        && attributes.as_ref()
+                            != Some(&super::copy_transfer::tree::attributes(&file, None)?)
+                    {
+                        return Err(blocked("module file access metadata changed during review"));
+                    }
                 }
                 FileType::Symlink => {
+                    if tree.cohort_repairs.is_some() {
+                        digest.update(
+                            serde_json::to_vec(&super::copy_transfer::tree::attributes(
+                                directory,
+                                Some((directory, name)),
+                            )?)
+                            .map_err(|_| {
+                                blocked("module symlink access metadata cannot be retained")
+                            })?,
+                        );
+                    }
                     let target = unix::readlinkat(directory, name, Vec::new())
                         .map_err(|_| blocked("relocation symlink changed"))?;
                     digest.update((target.as_bytes().len() as u64).to_be_bytes());
@@ -358,6 +418,14 @@ fn walk(
     if names(directory, budget)? != entries || !same_snapshot(&directory_before, &directory_after) {
         return Err(blocked(
             "relocation directory entries changed during review",
+        ));
+    }
+    if directory_attributes.is_some()
+        && directory_attributes.as_ref()
+            != Some(&super::copy_transfer::tree::attributes(directory, None)?)
+    {
+        return Err(blocked(
+            "module directory access metadata changed during review",
         ));
     }
     Ok(())
@@ -452,6 +520,141 @@ pub(super) fn fingerprint_terminal(
     fingerprint_version(source, repository_root, native, owner, 6)
 }
 
+pub(super) fn discover_module_group(
+    source: &Path,
+    owner: (u32, u32),
+) -> Result<Vec<super::cohort::DiscoveredModule>, ProtocolError> {
+    let source_directory = crate::storage::fs::open_directory(source)?;
+    let budget = Budget {
+        entries: 0,
+        names: 0,
+        bytes: 0,
+        deadline: Instant::now() + REVIEW_TIME,
+        buffer: Vec::new(),
+    };
+    let graph = submodules::Graph::capture_for_group(&source_directory, source, owner, &budget)?;
+    budget.check()?;
+    Ok(graph.discovered)
+}
+
+pub(super) fn fingerprint_cohort(
+    source: &Path,
+    plan: &super::cohort::Plan,
+    owner: (u32, u32),
+) -> Result<String, ProtocolError> {
+    let inputs = plan.hash_inputs(source)?;
+    let source_directory = crate::storage::fs::open_directory(&inputs.owner)?;
+    let git_path = inputs.owner.join(".git");
+    let git_directory = crate::storage::fs::open_directory(&git_path)?;
+    let source_before =
+        unix::fstat(&source_directory).map_err(|_| blocked("module owner metadata unavailable"))?;
+    let git_before = unix::fstat(&git_directory)
+        .map_err(|_| blocked("module owner Git metadata unavailable"))?;
+    let mut budget = Budget {
+        entries: 0,
+        names: 0,
+        bytes: 0,
+        deadline: Instant::now() + REVIEW_TIME,
+        buffer: vec![0; 1024 * 1024],
+    };
+    let graph = submodules::Graph::capture_for_group(&source_directory, source, owner, &budget)?;
+    plan.verify_discovered(source, &graph.discovered)?;
+    let mut digest = Sha256::new();
+    digest.update(b"dc2-inode-preserving-relocation-v7\0closed-module-cohort\0");
+    plan.bind_hash(&mut digest)?;
+    hash_metadata(&mut digest, &source_before, true);
+    hash_metadata(&mut digest, &git_before, true);
+    walk(
+        &source_directory,
+        Path::new(""),
+        &Tree {
+            device: source_before.st_dev,
+            git: false,
+            repair_destination: None,
+            physical_root: source,
+            submodules: &graph,
+            ordinary: false,
+            terminal_ipc: None,
+            cohort_repairs: Some(&inputs.repairs),
+        },
+        &mut digest,
+        &mut budget,
+        0,
+        false,
+    )?;
+    digest.update(b"\0owner-git-common\0");
+    walk(
+        &git_directory,
+        Path::new(""),
+        &Tree {
+            device: git_before.st_dev,
+            git: true,
+            repair_destination: None,
+            physical_root: &git_path,
+            submodules: &graph,
+            ordinary: false,
+            terminal_ipc: None,
+            cohort_repairs: Some(&inputs.repairs),
+        },
+        &mut digest,
+        &mut budget,
+        0,
+        false,
+    )?;
+    for path in &inputs.external {
+        budget.check()?;
+        let directory = crate::storage::fs::open_directory(path)?;
+        let before =
+            unix::fstat(&directory).map_err(|_| blocked("module external metadata unavailable"))?;
+        if before.st_dev != source_before.st_dev {
+            return Err(blocked(
+                "module external source crosses the owning filesystem",
+            ));
+        }
+        digest.update(b"\0external-module-working-tree\0");
+        hash_metadata(&mut digest, &before, true);
+        walk(
+            &directory,
+            Path::new(""),
+            &Tree {
+                device: before.st_dev,
+                git: false,
+                repair_destination: None,
+                physical_root: path,
+                submodules: &submodules::Graph::default(),
+                ordinary: false,
+                terminal_ipc: None,
+                cohort_repairs: Some(&inputs.repairs),
+            },
+            &mut digest,
+            &mut budget,
+            0,
+            false,
+        )?;
+        let after =
+            unix::fstat(&directory).map_err(|_| blocked("module external source changed"))?;
+        if !same_snapshot(&before, &after) {
+            return Err(blocked("module external root changed during review"));
+        }
+    }
+    let observed = submodules::Graph::capture_for_group(&source_directory, source, owner, &budget)?;
+    plan.verify_discovered(source, &observed.discovered)?;
+    if observed != graph {
+        return Err(blocked(
+            "module declaration or private identity changed during cohort fingerprint",
+        ));
+    }
+    let source_after =
+        unix::fstat(&source_directory).map_err(|_| blocked("module owner changed"))?;
+    let git_after =
+        unix::fstat(&git_directory).map_err(|_| blocked("module owner Git scope changed"))?;
+    if !same_snapshot(&source_before, &source_after) || !same_snapshot(&git_before, &git_after) {
+        return Err(blocked("module owner roots changed during review"));
+    }
+    budget.check()?;
+    Ok(lower_hex(&digest.finalize()))
+}
+
 fn fingerprint_version(
     source: &Path,
     repository_root: &Path,
@@ -531,6 +734,7 @@ fn fingerprint_version(
             submodules: &submodules,
             ordinary: false,
             terminal_ipc: terminal_ipc.as_ref(),
+            cohort_repairs: None,
         },
         &mut digest,
         &mut budget,
@@ -554,6 +758,7 @@ fn fingerprint_version(
             submodules: &submodules,
             ordinary: false,
             terminal_ipc: None,
+            cohort_repairs: None,
         },
         &mut digest,
         &mut budget,
@@ -649,6 +854,7 @@ pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
                     submodules: &submodules::Graph::default(),
                     ordinary: true,
                     terminal_ipc: None,
+                    cohort_repairs: None,
                 },
                 &mut digest,
                 &mut budget,
