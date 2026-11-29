@@ -580,6 +580,8 @@ impl Registry {
 pub(crate) struct DeploymentInputContext {
     deployments: PathBuf,
     secrets: PathBuf,
+    #[serde(default)]
+    unit_prefix: Option<String>,
 }
 
 impl DeploymentInputContext {
@@ -587,6 +589,7 @@ impl DeploymentInputContext {
         Self {
             deployments: config.deployments_dir(),
             secrets: config.secrets_dir(),
+            unit_prefix: Some(config.deploy_unit_prefix()),
         }
     }
 }
@@ -627,6 +630,8 @@ struct PreparedNative {
     test_input_references: Vec<consumers::TestReference>,
     #[serde(default)]
     retained_history: Vec<retained_history::History>,
+    #[serde(default)]
+    allow_unbound_failed_process: bool,
 }
 
 impl PreparedNative {
@@ -639,6 +644,7 @@ impl PreparedNative {
             expected_test_references: self
                 .scoped_configuration_inputs
                 .then_some(&self.test_input_references),
+            allow_unbound_failed_process: self.allow_unbound_failed_process,
         }
     }
 
@@ -1298,7 +1304,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1393,6 +1399,7 @@ impl Registry {
                         scoped_configuration: true,
                         test_references: Some(&test_input_references),
                         expected_test_references: None,
+                        allow_unbound_failed_process: true,
                     },
                 )
             })
@@ -1598,6 +1605,7 @@ impl Registry {
             scoped_configuration_inputs: !copied,
             test_input_references,
             retained_history,
+            allow_unbound_failed_process: !copied,
         };
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
         let fingerprint = if copied {

@@ -5,6 +5,7 @@ mod draft;
 mod inputs;
 mod native;
 mod scoped_inputs;
+mod unbound;
 
 pub(super) use scoped_inputs::TestReference;
 
@@ -15,6 +16,7 @@ pub(super) struct DraftPolicy<'a> {
     pub scoped_configuration: bool,
     pub test_references: Option<&'a std::sync::Mutex<Vec<TestReference>>>,
     pub expected_test_references: Option<&'a [TestReference]>,
+    pub allow_unbound_failed_process: bool,
 }
 
 pub(super) fn require_supported_transfer(
@@ -22,6 +24,19 @@ pub(super) fn require_supported_transfer(
     consumers: &[RelocationConsumer],
 ) -> Result<(), ProtocolError> {
     super::compose_rebind::require_supported_copy(copied, consumers)?;
+    if copied
+        && consumers.iter().any(|consumer| {
+            consumer.components.iter().any(|component| {
+                component
+                    .runtime_fields
+                    .contains_key("unbound_process_absence")
+            })
+        })
+    {
+        return Err(blocked(
+            "unbound failed-process history requires an inode-preserving same-volume relocation",
+        ));
+    }
     if copied
         && consumers
             .iter()
@@ -256,6 +271,29 @@ fn collect_for_at(
         let specification: serde_json::Value = serde_json::from_str(&spec_json).map_err(|_| {
             DatabaseError::Domain(blocked("saved deployment specification is invalid"))
         })?;
+        if draft_policy.allow_unbound_failed_process {
+            if specification
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                != Some(name.as_str())
+                || specification
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(source.as_str())
+            {
+                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
+            }
+            let components = specification.get("components").ok_or_else(|| {
+                DatabaseError::Domain(blocked(
+                    "saved deployment component specification is unavailable",
+                ))
+            })?;
+            crate::repository_config::decode_saved_components(components).map_err(|_| {
+                DatabaseError::Domain(blocked(
+                    "saved deployment component specification is invalid",
+                ))
+            })?;
+        }
         let mut query = connection.prepare("SELECT number,path,commit_hash,dirty,fingerprint,state FROM generations WHERE deployment_id=$1 ORDER BY number")?;
         let generations = query
             .query_map([&deployment_id], |row| {
@@ -371,6 +409,33 @@ fn collect_for_at(
         if !selected {
             continue;
         }
+        if draft_policy.allow_unbound_failed_process
+            && owner_repository == repository_id
+            && owner_worktree == worktree_id
+            && state == "stopped"
+        {
+            if specification
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                != Some(name.as_str())
+                || specification
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(source.as_str())
+            {
+                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
+            }
+            let components = specification.get("components").ok_or_else(|| {
+                DatabaseError::Domain(blocked(
+                    "saved deployment component specification is unavailable",
+                ))
+            })?;
+            crate::repository_config::decode_saved_components(components).map_err(|_| {
+                DatabaseError::Domain(blocked(
+                    "saved deployment component specification is invalid",
+                ))
+            })?;
+        }
         if state != "stopped" {
             return Err(blocked(
                 "deployment-bound relocation requires the affected deployment to be stopped",
@@ -436,6 +501,14 @@ fn collect_for_at(
             allow_compose_rebind,
             &projects,
             current_generation,
+            draft_policy.inputs,
+            draft_policy.allow_unbound_failed_process
+                && current_generation.is_none()
+                && previous_generation.is_none()
+                && input_generations.is_empty()
+                && generations
+                    .iter()
+                    .all(|generation| generation.5 == "failed"),
         )?;
         let mut record_fingerprint =
             digest(&serde_json::json!([name, uid, source_path, generations]));

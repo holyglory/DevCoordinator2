@@ -187,12 +187,12 @@ pub(super) fn configuration_inputs(
                 blocked("test-only reference has an ambiguous saved deployment identity").into(),
             );
         }
-        let components: Vec<crate::repository_config::ComponentSpec> =
-            serde_json::from_value(specification.get("components").cloned().ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "test-only reference has no saved component inventory",
-                ))
-            })?)
+        let raw_components = specification.get("components").ok_or_else(|| {
+            DatabaseError::Domain(blocked(
+                "test-only reference has no saved component inventory",
+            ))
+        })?;
+        let components = crate::repository_config::decode_saved_components(raw_components)
             .map_err(|_| {
                 DatabaseError::Domain(blocked(
                     "test-only reference has an unknown saved component schema",
@@ -204,10 +204,11 @@ pub(super) fn configuration_inputs(
             let raw = &specification["components"][index];
             if component.order != index
                 || !names.insert(&component.name)
-                || raw.as_object().is_none_or(|raw| {
-                    raw.keys()
-                        .any(|key| key != "allow_new_privileges" && known.get(key).is_none())
-                })
+                || (raw.get("compose_file").is_none()
+                    && raw.as_object().is_none_or(|raw| {
+                        raw.keys()
+                            .any(|key| key != "allow_new_privileges" && known.get(key).is_none())
+                    }))
             {
                 return Err(blocked(
                     "test-only reference has ambiguous saved component input ownership",
