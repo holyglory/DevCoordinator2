@@ -334,6 +334,7 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
                 false,
                 &snapshot,
                 false,
+                DraftPolicy::default(),
             ))
             .is_err(),
         "changed retained inputs must not partially update generation paths"
@@ -359,6 +360,7 @@ fn native_stopped_process_rebind_preserves_current_rollback_and_restarts() {
                 false,
                 &snapshot,
                 false,
+                DraftPolicy::default(),
             )?;
             connection.execute(
                 "UPDATE worktrees SET worktree_path=$1 WHERE worktree_id='w-idle'",

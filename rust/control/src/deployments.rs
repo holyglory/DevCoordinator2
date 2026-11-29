@@ -2215,6 +2215,52 @@ impl Deployments {
                 continue;
             }
             let Some(identity) = binding.binding_identity.as_deref() else {
+                if component.kind == ComponentKind::Process
+                    && binding.binding_kind.is_none()
+                    && binding.generation.is_none()
+                    && row.current_generation.is_none()
+                    && row.previous_generation.is_none()
+                {
+                    // An explicit stop also owns a process that failed before
+                    // receiving its first binding. Prove native absence; do
+                    // not relabel a live or foreign unrecorded process.
+                    let pattern = format!(
+                        "{}-{}-{}-g*.service",
+                        self.config.deploy_unit_prefix(),
+                        target.deployment_id,
+                        component.name
+                    );
+                    let units = self
+                        .systemd
+                        .list_matching_units(&pattern)
+                        .map_err(systemd_error)?;
+                    let slice =
+                        deployment_slice(&self.config.deploy_unit_prefix(), &target.deployment_id);
+                    let cgroup = self
+                        .systemd
+                        .control_group_path(&slice)
+                        .map_err(systemd_error)?;
+                    if !units.is_empty()
+                        || !self
+                            .systemd
+                            .prove_cgroup_empty(cgroup.as_deref(), Duration::ZERO)
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::DeploymentActionFailed,
+                            "unbound process still has native resources; preserve them and reconcile its exact binding",
+                        ));
+                    }
+                    self.store.set_component_runtime(
+                        &target.deployment_id,
+                        &component.name,
+                        ComponentRuntimePatch {
+                            desired_state: Some("stopped".into()),
+                            state: Some("stopped".into()),
+                            health: Some("none".into()),
+                            ..Default::default()
+                        },
+                    )?;
+                }
                 continue;
             };
             let kind = binding.binding_kind.as_deref().unwrap_or("");

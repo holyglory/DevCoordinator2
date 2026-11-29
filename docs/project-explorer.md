@@ -220,6 +220,28 @@ explicit reconciliation; static endpoint IP assignments also require their own
 network handoff. Cross-device support must provide a qualified copied
 target and payload proof to the rebind gate; it cannot skip inode checks.
 
+A stopped process deployment may keep an unapplied draft in its source tree.
+For an inode-preserving move, relocation records the saved applied recipe and
+generation separately from the valid draft and its inputs. The applied process
+bindings, selected and rollback data, saved environment identity/content, ports,
+grants and source bytes must remain unchanged. Migration does not apply the
+draft, start a stopped service or change its desired state. A later explicit
+start still uses the saved recipe; applying the draft remains a separate action.
+
+This proof also permits a stopped process profile with no selected generation
+and no native binding. An explicit owner stop can acknowledge a process that
+failed before receiving its first binding only after matching native units are
+absent and its deployment cgroup is empty. Failed diagnostics and history remain
+available. A live or unrecorded native unit is refused rather than stopped under
+an inferred identity.
+
+Unapplied-draft support is limited to same-volume process moves. Cross-device
+copying, missing or unknown required historical inputs, affected private runtime
+input locations, unsupported component kinds and absolute references to the old
+source keep the move refused. An unavailable historical saved specification is
+never reconstructed from the current draft. Earlier relocation receipts retain
+their original input contract.
+
 ## Authority and credentials
 
 Project ownership, branch descriptions, lifecycle, jobs and receipts live in

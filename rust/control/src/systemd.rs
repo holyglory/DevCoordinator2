@@ -336,7 +336,9 @@ impl SystemdControl for SystemdCli {
             SYSTEMCTL_TIMEOUT,
         )?;
         if !output.status.success() {
-            return Ok(Vec::new());
+            return Err(SystemdError::Operation(
+                "systemctl unit inventory is unavailable".into(),
+            ));
         }
         let text = String::from_utf8(output.stdout)
             .map_err(|_| SystemdError::Operation("systemctl list returned non-UTF-8".into()))?;
@@ -966,6 +968,9 @@ mod tests {
         let state = cli.process_state("one.service").expect("process state");
         assert_eq!(state.state, "running");
         assert_eq!(state.active_state, "active");
+        // An inventory failure must never establish absence for an owner stop.
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(cli.list_matching_units("*.service").is_err());
     }
 
     #[test]

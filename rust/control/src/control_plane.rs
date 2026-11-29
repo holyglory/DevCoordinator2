@@ -123,7 +123,8 @@ impl ControlPlane {
     ) -> Result<Self, ProtocolError> {
         let access = Access::new(&config, database.clone(), publisher)?;
         let events = EventService::new(database.clone())?;
-        let registry = Registry::with_archive_blockers(database.clone(), ActiveTestArchiveBlocker);
+        let registry = Registry::with_archive_blockers(database.clone(), ActiveTestArchiveBlocker)
+            .with_deployment_inputs(&config);
         let deployments = Deployments::with_clock(
             config.clone(),
             database.clone(),
