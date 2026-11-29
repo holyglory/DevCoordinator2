@@ -12,6 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub mod installer;
+mod mounted;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NativeIdentity {
@@ -569,6 +570,8 @@ struct PreparedNative {
     #[serde(default)]
     copied: bool,
     #[serde(default)]
+    bind: Option<mounted::Binding>,
+    #[serde(default)]
     copy_proof: Option<copy_transfer::Proof>,
     #[serde(default = "legacy_fingerprint_version")]
     fingerprint_version: u32,
@@ -732,6 +735,9 @@ fn inactive_resources(
 
 fn affected_paths(old: &Path, new: &Path, native: &PreparedNative) -> Vec<PathBuf> {
     let mut affected = vec![old.to_owned(), new.to_owned()];
+    if let Some(bind) = &native.bind {
+        affected.push(bind.backing().to_owned());
+    }
     affected.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
     affected.extend(
         native
@@ -967,12 +973,6 @@ impl Registry {
                 "relocation requires distinct exact paths and an absent destination",
             ));
         }
-        let copied = std::fs::metadata(&old)
-            .map_err(|_| blocked("source metadata unavailable"))?
-            .dev()
-            != std::fs::metadata(parent)
-                .map_err(|_| blocked("destination metadata unavailable"))?
-                .dev();
         let (root,uid,revision)=self.database.read(|connection|{
             let row=connection.query_row("SELECT r.root_path,r.registered_by_uid,c.revision FROM project_checkouts c JOIN worktrees w USING(worktree_id) JOIN repositories r ON r.repository_id=w.repository_id WHERE c.project_id=$1 AND c.worktree_id=$2 AND c.physical_repository_id=$3 AND w.repository_id=$3 AND c.absolute_path=$4 AND w.worktree_path=$4 AND r.archived_at IS NULL",(&request.project_id,&request.worktree_id,&request.repository_id,&request.old_path),|row|Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?,row.get::<_,u64>(2)?))).optional()?.ok_or_else(||DatabaseError::Domain(blocked("project checkout, physical repository and source path do not match")))?;
             if row.2!=request.expected_checkout_revision {return Err(blocked("checkout changed; refresh its revision before preparing relocation").into());}
@@ -1024,6 +1024,14 @@ impl Registry {
                 "an active test or process still uses this repository",
             ));
         }
+        let bind = mounted::Binding::capture(&old, &new)?;
+        let copied = bind.is_none()
+            && std::fs::metadata(&old)
+                .map_err(|_| blocked("source metadata unavailable"))?
+                .dev()
+                != std::fs::metadata(parent)
+                    .map_err(|_| blocked("destination metadata unavailable"))?
+                    .dev();
         let identity = native_identity(&info)?;
         let moves_repository_root = info.repository_root == old;
         let consumer_snapshots = self
@@ -1181,7 +1189,7 @@ impl Registry {
                     .join(&identity.git_relative),
             );
         }
-        crate::storage::ensure_relocation_inactive(&affected)?;
+        mounted::inactive(&affected, bind.as_ref(), &old, &new, false)?;
         let mut native = PreparedNative {
             identity,
             repository_root: info.repository_root.clone(),
@@ -1191,6 +1199,7 @@ impl Registry {
             linked: linked_native,
             installer_snapshots,
             copied,
+            bind,
             copy_proof: None,
             fingerprint_version: if copied { 4 } else { 3 },
             target: None,
@@ -1228,7 +1237,7 @@ impl Registry {
                     ));
                 }
             }
-            crate::storage::ensure_relocation_inactive(&affected)?;
+            mounted::inactive(&affected, native.bind.as_ref(), &old, &new, false)?;
             let now = timestamp()?;
             self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
@@ -1238,7 +1247,7 @@ impl Registry {
             consumers::assert_unchanged_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&native.consumers)?;
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
-            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:if copied {"verified_copy"}else{"rename"}.into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
+            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:if native.bind.is_some() {"retarget_bind_mount"} else if copied {"verified_copy"} else {"rename"}.into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
             connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14)",crate::database::params![relocation_id,request.project_id,request.repository_id,request.worktree_id,request.old_path,request.new_path,native.moves_repository_root,request.idempotency_key,serde_json::to_string(&request).map_err(|_|DatabaseError::Domain(blocked("relocation request cannot be retained")))?,fingerprint,serde_json::to_string(&native).map_err(|_|DatabaseError::Domain(blocked("relocation identity cannot be retained")))?,revision+1,i64::from(caller.uid),now])?;
             may_commit=true;
             Ok(receipt)
@@ -1302,7 +1311,7 @@ impl Registry {
         let old = Path::new(&receipt.old_path);
         let new = Path::new(&receipt.new_path);
         let affected = affected_paths(old, new, native);
-        crate::storage::ensure_relocation_inactive(&affected)?;
+        mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
         let old_absent = crate::storage::fs::absent(old)?;
         if !old_absent
             && (!native.copied
@@ -1460,7 +1469,7 @@ impl Registry {
                 ));
             }
         }
-        crate::storage::ensure_relocation_inactive(&affected)?;
+        mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
         self.database
             .read(|connection| inactive_native(connection, receipt, native))
             .map_err(db_error)?;
@@ -1637,6 +1646,13 @@ impl Registry {
             return Err(blocked(
                 "the original source no longer matches the prepared plan",
             ));
+        }
+        if let Some(bind) = &stored.native.bind {
+            bind.validate(
+                Path::new(&stored.receipt.old_path),
+                Path::new(&stored.receipt.new_path),
+                false,
+            )?;
         }
         let cancelled=self.database.transaction(|connection|{
             connection.execute("UPDATE repository_relocations SET state='cancelled' WHERE relocation_id=$1 AND state IN ('prepared','verified')",[&request.relocation_id])?;
