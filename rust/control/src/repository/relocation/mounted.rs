@@ -18,6 +18,17 @@ pub(super) struct Binding {
 // Mount IDs and propagation peer numbers can change when a bind is recreated.
 // Preserve the actual filesystem, directory and effective mount restrictions.
 fn mounted_directory(target: &Path) -> Result<(String, PathBuf, String), ProtocolError> {
+    use std::os::fd::AsRawFd;
+    // A service namespace can have more than one row for this path (e.g. a
+    // systemd automount plus its service-specific remount). Match the mount
+    // selected by an actual open directory handle, not the first textual row.
+    let directory = storage::fs::open_directory(target)?;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))
+        .map_err(|_| blocked("checkout mount identity is unavailable"))?;
+    let mount_id = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
+        .ok_or_else(|| blocked("checkout mount identity is unavailable"))?;
     let lines = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|_| blocked("checkout mount topology is unavailable"))?;
     let mut result = None;
@@ -30,7 +41,10 @@ fn mounted_directory(target: &Path) -> Result<(String, PathBuf, String), Protoco
         if parts.len() < 6 || fs.len() < 3 {
             return Err(blocked("checkout mount topology is incomplete"));
         }
-        if Path::new(&storage::fs::unescape_mount(parts[4])) != target || fs[0] == "autofs" {
+        if parts[0] != mount_id
+            || Path::new(&storage::fs::unescape_mount(parts[4])) != target
+            || fs[0] == "autofs"
+        {
             continue;
         }
         if result.is_some() || (!fs[1].starts_with("/dev/") && fs[0] != "tmpfs") {

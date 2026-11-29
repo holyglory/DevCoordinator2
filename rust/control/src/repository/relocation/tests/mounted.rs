@@ -73,6 +73,9 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
     std::fs::rename(&world.old, &backing).unwrap();
     std::fs::create_dir(&world.old).unwrap();
     mount_bind(&backing, &world.old);
+    // The daemon's mount namespace can carry an extra bind at the same
+    // logical target. The acquired handle identifies the active top layer.
+    mount_bind(&backing, &world.old);
     std::fs::write(&fstab, fstab_record(&world.old)).unwrap();
     mount_bind(&fstab, Path::new("/etc/fstab"));
     let original = std::fs::metadata(backing.join("tracked.txt"))
@@ -109,6 +112,11 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
     assert_eq!(in_use.unwrap_err().message, "active_process");
     let receipt = world.prepare();
     assert_eq!(receipt.method, "retarget_bind_mount");
+    assert_eq!(
+        world.prepare(),
+        receipt,
+        "a retry must return the same mount procedure"
+    );
     std::fs::create_dir(&world.new).unwrap();
     mount_bind(&backing, &world.new);
     // The old public mount and the original fstab still exist.
@@ -118,6 +126,7 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
             .relocate_verify(World::reference(&receipt), &world.caller)
             .is_err()
     );
+    detach(&world.old);
     detach(&world.old);
     std::fs::remove_dir(&world.old).unwrap();
     // A transient mount is not a persistent move, and a changed mount policy is not equivalent.
@@ -151,15 +160,17 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
     );
     std::fs::remove_dir(&backing).unwrap();
     std::fs::rename(&saved, &backing).unwrap();
-    world
+    let verified = world
         .registry
         .relocate_verify(World::reference(&receipt), &world.caller)
         .unwrap();
+    assert_eq!(verified.method, receipt.method);
     let done = world
         .registry
         .relocate_commit(World::reference(&receipt), &world.caller)
         .unwrap();
     assert_eq!(done.state, "committed");
+    assert_eq!(done.method, receipt.method);
     let moved = world
         .registry
         .register(&world.new, world.caller.uid, world.caller.gid)
