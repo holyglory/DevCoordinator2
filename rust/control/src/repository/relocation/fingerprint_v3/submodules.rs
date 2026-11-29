@@ -33,6 +33,7 @@ pub(super) struct Graph {
     administration: BTreeSet<PathBuf>,
     snapshots: BTreeMap<PathBuf, Snapshot>,
     heads: BTreeMap<PathBuf, Vec<u8>>,
+    pub(super) discovered: Vec<super::super::cohort::DiscoveredModule>,
 }
 
 struct Context<'a> {
@@ -40,6 +41,7 @@ struct Context<'a> {
     source: &'a Path,
     owner: (u32, u32),
     budget: &'a Budget,
+    discover_members: bool,
 }
 
 fn relative(bytes: &[u8]) -> Result<PathBuf, ProtocolError> {
@@ -91,12 +93,32 @@ impl Graph {
         owner: (u32, u32),
         budget: &Budget,
     ) -> Result<Self, ProtocolError> {
+        Self::capture_mode(root, source, owner, budget, false)
+    }
+
+    pub(super) fn capture_for_group(
+        root: &File,
+        source: &Path,
+        owner: (u32, u32),
+        budget: &Budget,
+    ) -> Result<Self, ProtocolError> {
+        Self::capture_mode(root, source, owner, budget, true)
+    }
+
+    fn capture_mode(
+        root: &File,
+        source: &Path,
+        owner: (u32, u32),
+        budget: &Budget,
+        discover_members: bool,
+    ) -> Result<Self, ProtocolError> {
         let mut graph = Self::default();
         let context = Context {
             root,
             source,
             owner,
             budget,
+            discover_members,
         };
         graph.visit(&context, Path::new(""), Path::new(".git"), 0)?;
         Ok(graph)
@@ -400,11 +422,27 @@ impl Graph {
             // Git versions can report a submodule's sole main worktree as its
             // private admin path; core.worktree and rev-parse above prove the
             // actual checkout. Any additional native worktree remains unsafe.
-            if paths.len() != 1
+            if paths.is_empty()
                 || (paths[0] != absolute.as_os_str().as_bytes()
                     && paths[0] != git_path.as_os_str().as_bytes())
             {
+                if !context.discover_members {
+                    return Err(blocked("a submodule has another native worktree interest"));
+                }
+                return Err(blocked(
+                    "submodule main membership does not name its verified working tree or administration",
+                ));
+            }
+            if !context.discover_members && paths.len() != 1 {
                 return Err(blocked("a submodule has another native worktree interest"));
+            }
+            if context.discover_members {
+                self.discovered
+                    .push(super::super::cohort::DiscoveredModule {
+                        worktree_relative: path.clone(),
+                        common_relative: private.clone(),
+                        membership_porcelain: worktrees,
+                    });
             }
             let head = checked_out_head(&absolute, owner)?;
             self.heads.insert(path.clone(), head);

@@ -16,6 +16,8 @@ mod mounted;
 mod mounted_compose;
 
 mod compose_journey;
+mod module_cohort;
+
 mod retained_history;
 mod scoped;
 mod scoped_inputs;
@@ -181,6 +183,7 @@ impl World {
             expected_checkout_revision: 1,
             idempotency_key: "move-source-v1".into(),
             allow_stopped_compose_rebind: false,
+            module_member_moves: None,
         };
         Self {
             _temporary: temporary,

@@ -263,6 +263,7 @@ fn native_shared_ancestor_claims_agree_with_storage_admission_and_preserve_real_
             expected_checkout_revision: revision,
             idempotency_key: format!("native-lock-{case}"),
             allow_stopped_compose_rebind: false,
+            module_member_moves: None,
         };
         let prepared = registry.relocate_prepare(request, &caller);
         if prepared.is_err() != expected {

@@ -198,6 +198,48 @@ Existing version-1 through version-4 receipts keep their original meaning.
 This submodule support does not permit cross-device copy retirement or a
 linked-checkout move whose submodule administration remains outside that move.
 
+An owner with external module working trees can explicitly prepare a closed
+version-7 group using `module_member_moves: [{old_path, new_path}, ...]`. Each
+pair names an actual external working tree. The daemon derives the tracked
+module graph, canonical working trees, contained common/private Git directories
+and every native member independently; the supplied pairs must cover every
+existing external member exactly once. An explicit empty list is valid only
+for a graph with retained historical members and no existing external tree.
+The common directory under `.git/modules` is administration, never a source
+checkout. Copy, retained-mount and terminal-IPC composition remain refused.
+
+The prepared receipt exposes `module_members` with permanent repository and
+worktree IDs, real canonical/external paths and their role. `module_history`
+retains absent members separately, including any prior registered ID. Missing
+members acquire no fabricated native directory identity. Actual and historical
+members appear in the owning project's checkout enumeration and history;
+ordinary refresh preserves those IDs and observes the real canonical module
+instead of Git's administrative main-list entry. Unmeasured storage stays
+unmeasured. Existing output IDs and native artifact associations follow only
+the exact verified paths; shared aliases, active leases and unknown/replaced
+artifacts remain protected.
+
+After prepare, the trusted operator durably records the exact receipt and
+endpoint native identities, moves external members by no-replace same-device
+rename, then moves the owner. Repair the owner and each canonical module with
+Git as the captured non-root source owner. Verify requires every actual member
+at its exact target with both Git pointers repaired, the complete historical
+absence set unchanged, and matching bytes, index, HEAD, native identities,
+mode/owner and ACL/extended attributes. One final transaction updates registry,
+project accounting and aliases for the complete group. Execution and refresh
+of affected module identities wait while that receipt is pending; unrelated
+sources retain their normal admission.
+
+An interrupted group never authorizes deletion. Before commit, replay the
+original request to read its durable state, return only captured inodes to
+their original absent endpoints, repair every original pointer, then cancel.
+An owner already returned to its old path does not excuse a member left moved
+or an unrepaired backlink. A committed group rolls forward. Changed parents,
+reused paths, new/foreign nested repositories, late consumers, mounts or leases
+retain the source and pending receipt for exact recovery. Requests without the
+optional group field and all existing version-1 through version-6 receipts
+retain their original serialized identities and fingerprint semantics.
+
 New same-filesystem relocation receipts may preserve a stopped process profile
 that never acquired a native unit or generation, but only after a complete
 same-principal unit and slice inventory, an empty deployment cgroup, and a

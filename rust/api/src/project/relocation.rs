@@ -3,6 +3,44 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// One explicitly selected real module working tree, never an administration
+/// directory. The owning checkout supplies the closed graph and project scope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleMemberMove {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+/// A live, natively identified module checkout participating in an owner move.
+/// Canonical module sources and their private common Git paths remain separate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleMember {
+    pub repository_id: String,
+    pub worktree_id: String,
+    pub module_relative_path: String,
+    pub git_common_relative_path: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub role: String,
+}
+
+/// Retained Git administration for an absent historical working-tree path.
+/// A metadata checkout ID never claims an unobserved native source identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleHistory {
+    pub repository_id: String,
+    pub checkout_id: String,
+    pub registered_worktree_id: Option<String>,
+    pub module_relative_path: String,
+    pub git_common_relative_path: String,
+    pub private_git_relative_path: String,
+    pub last_path: String,
+    pub recorded_head: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Prepare {
@@ -18,6 +56,10 @@ pub struct Prepare {
     /// callers keep the observation-only refusal for source-bound containers.
     #[serde(default)]
     pub allow_stopped_compose_rebind: bool,
+    /// Explicit version-7 owner/module closure. None retains the original
+    /// request bytes and semantics; an empty list can select retained history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_member_moves: Option<Vec<ModuleMemberMove>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +100,10 @@ pub struct Receipt {
     pub method: String,
     #[serde(default)]
     pub pending_deployments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_members: Vec<ModuleMember>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_history: Vec<ModuleHistory>,
     pub state: String,
     pub checkout_revision: u64,
     pub prepared_at: String,

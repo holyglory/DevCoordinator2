@@ -6,7 +6,7 @@ const INVENTORY: i64 = 50_491;
 const INTENTS: i64 = 3_101;
 const LIVE: i64 = 33_942;
 
-fn populate(world: &World) {
+pub(super) fn populate(world: &World) {
     let started = Instant::now();
     world.database.transaction(|connection|{
         connection.execute("INSERT INTO storage_jobs(job_id,kind,state,idempotency_key,request_sha256,actor,caller_uid,job_json,request_json,created_at_ms) VALUES('inventory-fixture-job','cleanup','running','fixture','fixture','fixture',1000,'{}','{}',0)",[])?;

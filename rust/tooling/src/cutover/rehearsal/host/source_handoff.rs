@@ -249,6 +249,7 @@ impl Fixture {
             expected_checkout_revision: revision,
             idempotency_key: "installer-source-handoff-fixture".into(),
             allow_stopped_compose_rebind: false,
+            module_member_moves: None,
         };
         let native_config = self.native_config()?;
         let database =

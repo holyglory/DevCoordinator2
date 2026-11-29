@@ -2,6 +2,12 @@
 use super::*;
 
 pub(super) fn modules(world: &World, count: usize) -> Vec<PathBuf> {
+    // Match the actual administrator cache producer. The basic relocation
+    // fixture's redacted public DTO cannot drive a stored Project API refresh.
+    world.database.transaction(|connection| {
+        connection.execute("UPDATE project_checkouts SET record_json=jsonb_set(record_json,'{absolute_path}',to_jsonb(absolute_path)) WHERE project_id='p-relocation' AND worktree_id=$1",[&world.registered.worktree_id])?;
+        Ok(())
+    }).unwrap();
     let origin = world.old.with_file_name("fixture-module-origin");
     std::fs::create_dir(&origin).unwrap();
     own(&origin);
@@ -54,6 +60,441 @@ pub(super) fn modules(world: &World, count: usize) -> Vec<PathBuf> {
         &["commit", "-qm", "seven real tracked submodules"],
     );
     modules
+}
+
+#[test]
+#[ignore = "root native Git/PostgreSQL metadata only; no mounts, namespaces or services"]
+fn real_group_metadata_names_actual_two_module_roots_and_six_dirty_members() {
+    let world = World::new();
+    let modules = modules(&world, 2);
+    let mut external = Vec::new();
+    for (module_index, module) in modules.iter().enumerate() {
+        for index in 0..if module_index == 0 { 5 } else { 1 } {
+            let path = world
+                .old
+                .with_file_name(format!("module-{module_index}-member-{index}"));
+            git(
+                module,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("member-{module_index}-{index}"),
+                    path.to_str().unwrap(),
+                ],
+            );
+            write_owned(path.join("payload.txt"), "valuable dirty module source\n");
+            for name in ["untracked-a", "untracked-b", "untracked-c"] {
+                write_owned(path.join(name), "valuable unpublished module data\n");
+            }
+            let metadata = std::fs::metadata(&path).unwrap();
+            external.push((path, metadata.dev(), metadata.ino()));
+        }
+    }
+    let discovered =
+        fingerprint_v3::discover_module_group(&world.old, (world.caller.uid, world.caller.gid))
+            .unwrap();
+    assert_eq!(discovered.len(), 2);
+    for (index, node) in discovered.iter().enumerate() {
+        assert_eq!(world.old.join(&node.worktree_relative), modules[index]);
+        assert!(node.common_relative.starts_with(".git/modules"));
+        assert_ne!(node.worktree_relative, node.common_relative);
+        assert_eq!(
+            cohort::memberships(&node.membership_porcelain)
+                .unwrap()
+                .len(),
+            if index == 0 { 6 } else { 2 }
+        );
+        assert_eq!(
+            node.membership_porcelain
+                .split(|byte| *byte == 0)
+                .filter(|entry| entry.starts_with(b"worktree "))
+                .count(),
+            if index == 0 { 6 } else { 2 }
+        );
+    }
+    let native = native_identity(
+        &resolve_worktree(&world.old, Some((world.caller.uid, world.caller.gid))).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        relocation_fingerprint(
+            &world.old,
+            &world.old,
+            &native,
+            5,
+            (world.caller.uid, world.caller.gid)
+        )
+        .unwrap_err()
+        .message
+        .contains("another native worktree"),
+        "v5 still refuses the unselected external graph"
+    );
+    let selected = external
+        .iter()
+        .map(|(path, _, _)| api::ModuleMemberMove {
+            old_path: path.to_string_lossy().into_owned(),
+            new_path: path
+                .with_file_name(format!(
+                    "moved-{}",
+                    path.file_name().unwrap().to_string_lossy()
+                ))
+                .to_string_lossy()
+                .into_owned(),
+        })
+        .collect::<Vec<_>>();
+    let plan = cohort::Plan::capture(
+        &world.old,
+        &world.new,
+        &selected,
+        (world.caller.uid, world.caller.gid),
+    )
+    .unwrap();
+    plan.require_bindings(cohort::Location::Original).unwrap();
+    let first = &selected[0];
+    std::fs::rename(&first.old_path, &first.new_path).unwrap();
+    git(&modules[0], &["worktree", "repair", &first.new_path]);
+    assert!(plan.require_location(cohort::Location::Original).is_err());
+    assert!(plan.require_location(cohort::Location::Moved).is_err());
+    std::fs::rename(&first.new_path, &first.old_path).unwrap();
+    plan.require_location(cohort::Location::Original).unwrap();
+    assert!(
+        plan.require_bindings(cohort::Location::Original).is_err(),
+        "an owner already at its old path does not excuse an unrepaired member backlink"
+    );
+    git(&modules[0], &["worktree", "repair", &first.old_path]);
+    plan.require_bindings(cohort::Location::Original).unwrap();
+    for (path, device, inode) in &external {
+        assert!(
+            resolve_worktree(path, Some((world.caller.uid, world.caller.gid)))
+                .unwrap_err()
+                .message
+                .contains("unsupported repository layout")
+        );
+        let metadata = std::fs::metadata(path).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), (*device, *inode));
+        assert_eq!(
+            std::fs::read(path.join("payload.txt")).unwrap(),
+            b"valuable dirty module source\n"
+        );
+        assert_eq!(
+            std::fs::read(path.join("untracked-c")).unwrap(),
+            b"valuable unpublished module data\n"
+        );
+    }
+    // Continue the accepted user journey through the public lifecycle. Native
+    // metadata discovery alone is never a group-move or accounting receipt.
+    let mut request = world.request.clone();
+    request.module_member_moves = Some(selected.clone());
+    let prepared = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap();
+    assert_eq!(prepared.module_members.len(), 8);
+    assert!(prepared.module_history.is_empty());
+    let expected_ids = prepared
+        .module_members
+        .iter()
+        .map(|member| {
+            (
+                member.old_path.clone(),
+                member.repository_id.clone(),
+                member.worktree_id.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let repeated = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    assert_eq!(
+        repeated, prepared,
+        "the first response and replay must expose identical member identities"
+    );
+    for member in &selected {
+        std::fs::rename(&member.old_path, &member.new_path).unwrap();
+    }
+    std::fs::rename(&world.old, &world.new).unwrap();
+    git(&world.new, &["worktree", "repair"]);
+    for module in &modules {
+        let moved = world.new.join(module.strip_prefix(&world.old).unwrap());
+        let mut repair = vec!["worktree", "repair"];
+        repair.extend(
+            selected
+                .iter()
+                .filter(|entry| {
+                    entry.old_path.contains(if module == &modules[0] {
+                        "module-0-member"
+                    } else {
+                        "module-1-member"
+                    })
+                })
+                .map(|entry| entry.new_path.as_str()),
+        );
+        git(&moved, &repair);
+    }
+    let verified = world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(verified.state, "verified");
+    let committed = world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(committed.state, "committed");
+    assert_eq!(committed.module_members, prepared.module_members);
+    assert!(!world.old.exists());
+    super::module_cohort::refresh_project(&world);
+    let projects =
+        crate::project::ProjectService::new(world.database.clone(), world.registry.clone());
+    let page = projects
+        .checkouts(
+            devcoordinator2_api::project::Page {
+                project_id: "p-relocation".into(),
+                limit: 50,
+                cursor: None,
+                query: None,
+                lifecycle: None,
+            },
+            &world.caller,
+        )
+        .unwrap();
+    for (old, repository, worktree) in expected_ids {
+        let member = committed
+            .module_members
+            .iter()
+            .find(|member| member.old_path == old)
+            .unwrap();
+        let row = page
+            .checkouts
+            .iter()
+            .find(|row| row.worktree_id == worktree)
+            .expect("each actual module member remains visible under its stable ID");
+        assert_eq!(row.absolute_path.as_deref(), Some(member.new_path.as_str()));
+        world.database.read(|connection| {
+            let path:String=connection.query_row("SELECT worktree_path FROM worktrees WHERE worktree_id=$1 AND repository_id=$2",(&worktree,&repository),|row|row.get(0))?;
+            assert_eq!(path,member.new_path);
+            let events:i64=connection.query_row("SELECT count(*) FROM project_events WHERE project_id='p-relocation' AND target_id=$1 AND kind IN('module.relocation_prepared','module.relocated')",[&worktree],|row|row.get(0))?;
+            assert_eq!(events,2);
+            Ok(())
+        }).unwrap();
+    }
+    for ((_, device, inode), member) in external.iter().zip(&selected) {
+        let path = Path::new(&member.new_path);
+        let metadata = std::fs::metadata(path).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), (*device, *inode));
+        assert_eq!(
+            std::fs::read(path.join("payload.txt")).unwrap(),
+            b"valuable dirty module source\n"
+        );
+        assert_eq!(
+            std::fs::read(path.join("untracked-c")).unwrap(),
+            b"valuable unpublished module data\n"
+        );
+        assert_eq!(
+            git(path, &["rev-parse", "--git-common-dir"]),
+            world
+                .new
+                .join(if member.old_path.contains("module-0-member") {
+                    ".git/modules/deps/module-0"
+                } else {
+                    ".git/modules/deps/module-1"
+                })
+                .to_string_lossy()
+        );
+    }
+}
+
+#[test]
+#[ignore = "root native Git/PostgreSQL metadata only; retained absent module membership"]
+fn real_group_metadata_retains_one_clean_external_and_three_absent_historical_members() {
+    let world = World::new();
+    let module = modules(&world, 1).remove(0);
+    let enclosing = world.old.with_file_name("registered-enclosing-source");
+    let enclosing_id = world.add_linked(&enclosing).worktree_id;
+    world.database.transaction(|connection|{connection.execute("UPDATE project_checkouts SET record_json=jsonb_set(record_json,'{absolute_path}',to_jsonb(absolute_path)) WHERE worktree_id=$1",[&enclosing_id])?;Ok(())}).unwrap();
+    let mut missing = Vec::new();
+    for index in 0..4 {
+        let path = if index == 0 {
+            enclosing.join("deps/module-0")
+        } else {
+            world
+                .old
+                .with_file_name(format!("historical-module-member-{index}"))
+        };
+        git(
+            &module,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("history-{index}"),
+                path.to_str().unwrap(),
+            ],
+        );
+        if index > 0 {
+            // Preserve the disposable checkout elsewhere without repairing its
+            // old backlink: the original path is now genuinely absent, while
+            // every local bit and native admin/history entry still exists.
+            let retained = path.with_file_name(format!("retained-fixture-history-{index}"));
+            std::fs::rename(&path, &retained).unwrap();
+            missing.push((path, retained));
+        }
+    }
+    let discovered =
+        fingerprint_v3::discover_module_group(&world.old, (world.caller.uid, world.caller.gid))
+            .unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(world.old.join(&discovered[0].worktree_relative), module);
+    let records = discovered[0]
+        .membership_porcelain
+        .split(|byte| *byte == 0)
+        .collect::<Vec<_>>();
+    let parsed = cohort::memberships(&discovered[0].membership_porcelain).unwrap();
+    assert_eq!(parsed.iter().filter(|member| member.prunable).count(), 3);
+    let external = enclosing.join("deps/module-0");
+    let selected = vec![api::ModuleMemberMove {
+        old_path: external.to_string_lossy().into_owned(),
+        new_path: external
+            .with_file_name("moved-clean-module-member")
+            .to_string_lossy()
+            .into_owned(),
+    }];
+    let plan = cohort::Plan::capture(
+        &world.old,
+        &world.new,
+        &selected,
+        (world.caller.uid, world.caller.gid),
+    )
+    .unwrap();
+    plan.require_bindings(cohort::Location::Original).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|entry| entry.starts_with(b"worktree "))
+            .count(),
+        5
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|entry| entry.starts_with(b"prunable "))
+            .count(),
+        3
+    );
+    for (path, retained) in &missing {
+        assert!(!path.exists() && retained.is_dir());
+        assert!(
+            std::fs::read(retained.join("payload.txt"))
+                .unwrap()
+                .starts_with(b"module tracked data")
+        );
+    }
+    let mut request = world.request.clone();
+    request.module_member_moves = Some(selected.clone());
+    let prepared = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    assert_eq!(prepared.module_members.len(), 2);
+    assert_eq!(prepared.module_history.len(), 3);
+    let history = prepared.module_history.clone();
+    let before_admins = history
+        .iter()
+        .map(|entry| {
+            let dir = world.old.join(&entry.private_git_relative_path);
+            (
+                entry.checkout_id.clone(),
+                directory_identity(&dir).unwrap(),
+                std::fs::read(dir.join("gitdir")).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    std::fs::rename(&selected[0].old_path, &selected[0].new_path).unwrap();
+    std::fs::rename(&world.old, &world.new).unwrap();
+    git(&world.new, &["worktree", "repair"]);
+    git(
+        &world.new.join("deps/module-0"),
+        &["worktree", "repair", &selected[0].new_path],
+    );
+    let reused = Path::new(&history[0].last_path);
+    std::fs::create_dir(reused).unwrap();
+    own(reused);
+    write_owned(
+        reused.join("valuable-replacement"),
+        "unrelated path reuse must survive\n",
+    );
+    let refusal = world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("historical module path was reused")
+    );
+    assert_eq!(
+        std::fs::read(reused.join("valuable-replacement")).unwrap(),
+        b"unrelated path reuse must survive\n"
+    );
+    std::fs::rename(
+        reused,
+        reused.with_file_name("separately-retained-replacement"),
+    )
+    .unwrap();
+    world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    let committed = world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(committed.module_history, history);
+    super::module_cohort::refresh_project(&world);
+    assert_eq!(
+        world
+            .registry
+            .register(&enclosing, world.caller.uid, world.caller.gid)
+            .unwrap()
+            .worktree_id,
+        enclosing_id,
+        "the real enclosing application source remains independently registered after its module is decoupled"
+    );
+    assert_eq!(
+        git(
+            &enclosing,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"]
+        ),
+        world.new.join(".git").to_string_lossy()
+    );
+    for (entry, (id, identity, pointer)) in history.iter().zip(&before_admins) {
+        assert_eq!(&entry.checkout_id, id);
+        let dir = world.new.join(&entry.private_git_relative_path);
+        assert_eq!(directory_identity(&dir).unwrap(), *identity);
+        assert_eq!(std::fs::read(dir.join("gitdir")).unwrap(), *pointer);
+        assert!(!Path::new(&entry.last_path).exists());
+        world.database.read(|connection|{
+            let row:(String,String,bool)=connection.query_row("SELECT absolute_path,registration_state,exists_on_disk FROM project_checkouts WHERE project_id='p-relocation' AND worktree_id=$1",[&entry.checkout_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+            assert_eq!(row,(entry.last_path.clone(),"unregistered".into(),false));
+            let made_up:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_id=$1)",[&entry.checkout_id],|row|row.get(0))?;
+            assert!(!made_up,"absent history never creates a native source binding");
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(
+        git(
+            &world.new.join("deps/module-0"),
+            &["worktree", "list", "--porcelain"]
+        )
+        .lines()
+        .filter(|line| line.starts_with("prunable"))
+        .count(),
+        3
+    );
 }
 
 #[test]
@@ -180,6 +621,69 @@ fn real_seven_contained_gitlinks_move_with_private_metadata_and_dirty_contents()
             .worktree_id,
         world.registered.worktree_id
     );
+}
+
+#[test]
+#[ignore = "root native Git/PostgreSQL; closed external-module graph reproduction only"]
+fn real_external_module_members_reproduce_registration_and_parent_refusals_without_losing_work() {
+    let world = World::new();
+    let contained = modules(&world, 2);
+    let mut external = Vec::new();
+    for (index, module) in [0, 0, 0, 0, 0, 1].into_iter().enumerate() {
+        let path = world
+            .old
+            .with_file_name(format!("external-module-member-{index}"));
+        git(
+            &contained[module],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        write_owned(
+            path.join("payload.txt"),
+            format!("valuable external dirty module data {index}\n"),
+        );
+        write_owned(
+            path.join("untracked.txt"),
+            format!("unpublished external module data {index}\n"),
+        );
+        let before = std::fs::metadata(path.join("payload.txt")).unwrap();
+        let result = world
+            .registry
+            .register(&path, world.caller.uid, world.caller.gid)
+            .unwrap_err();
+        assert!(
+            result.message.contains("unsupported repository layout"),
+            "{result:?}"
+        );
+        assert!(result.message.contains(".git/modules/"), "{result:?}");
+        external.push((path, before.dev(), before.ino(), index));
+    }
+    let parent = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(
+        parent.message.contains("another native worktree"),
+        "{parent:?}"
+    );
+    assert!(world.old.exists() && !world.new.exists());
+    for (path, dev, ino, index) in external {
+        let after = std::fs::metadata(path.join("payload.txt")).unwrap();
+        assert_eq!((after.dev(), after.ino()), (dev, ino));
+        assert_eq!(
+            std::fs::read_to_string(path.join("payload.txt")).unwrap(),
+            format!("valuable external dirty module data {index}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("untracked.txt")).unwrap(),
+            format!("unpublished external module data {index}\n")
+        );
+    }
 }
 
 #[test]

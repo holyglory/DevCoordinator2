@@ -18510,6 +18510,25 @@
       },
       "description": "Prepare one trusted local checkout relocation while preserving its identities.",
       "inputSchema": {
+        "$defs": {
+          "ModuleMemberMove": {
+            "additionalProperties": false,
+            "description": "One explicitly selected real module working tree, never an administration\ndirectory. The owning checkout supplies the closed graph and project scope.",
+            "properties": {
+              "new_path": {
+                "type": "string"
+              },
+              "old_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "old_path",
+              "new_path"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -18525,6 +18544,16 @@
           },
           "idempotency_key": {
             "type": "string"
+          },
+          "module_member_moves": {
+            "description": "Explicit version-7 owner/module closure. None retains the original\nrequest bytes and semantics; an empty list can select retained history.",
+            "items": {
+              "$ref": "#/$defs/ModuleMemberMove"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "new_path": {
             "type": "string"
@@ -18559,6 +18588,25 @@
       "mcpTools": [
         {
           "inputSchema": {
+            "$defs": {
+              "ModuleMemberMove": {
+                "additionalProperties": false,
+                "description": "One explicitly selected real module working tree, never an administration\ndirectory. The owning checkout supplies the closed graph and project scope.",
+                "properties": {
+                  "new_path": {
+                    "type": "string"
+                  },
+                  "old_path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "old_path",
+                  "new_path"
+                ],
+                "type": "object"
+              }
+            },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
@@ -18574,6 +18622,16 @@
               },
               "idempotency_key": {
                 "type": "string"
+              },
+              "module_member_moves": {
+                "description": "Explicit version-7 owner/module closure. None retains the original\nrequest bytes and semantics; an empty list can select retained history.",
+                "items": {
+                  "$ref": "#/$defs/ModuleMemberMove"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "new_path": {
                 "type": "string"
@@ -18610,6 +18668,90 @@
       ],
       "name": "project.checkout.relocate.prepare",
       "outputSchema": {
+        "$defs": {
+          "ModuleHistory": {
+            "additionalProperties": false,
+            "description": "Retained Git administration for an absent historical working-tree path.\nA metadata checkout ID never claims an unobserved native source identity.",
+            "properties": {
+              "checkout_id": {
+                "type": "string"
+              },
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "last_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "private_git_relative_path": {
+                "type": "string"
+              },
+              "recorded_head": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "registered_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "checkout_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "private_git_relative_path",
+              "last_path"
+            ],
+            "type": "object"
+          },
+          "ModuleMember": {
+            "additionalProperties": false,
+            "description": "A live, natively identified module checkout participating in an owner move.\nCanonical module sources and their private common Git paths remain separate.",
+            "properties": {
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "new_path": {
+                "type": "string"
+              },
+              "old_path": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "worktree_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "old_path",
+              "new_path",
+              "role"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -18631,6 +18773,18 @@
             "default": "",
             "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
+          },
+          "module_history": {
+            "items": {
+              "$ref": "#/$defs/ModuleHistory"
+            },
+            "type": "array"
+          },
+          "module_members": {
+            "items": {
+              "$ref": "#/$defs/ModuleMember"
+            },
+            "type": "array"
           },
           "new_path": {
             "type": "string"
@@ -18781,6 +18935,90 @@
       ],
       "name": "project.checkout.relocate.rebind",
       "outputSchema": {
+        "$defs": {
+          "ModuleHistory": {
+            "additionalProperties": false,
+            "description": "Retained Git administration for an absent historical working-tree path.\nA metadata checkout ID never claims an unobserved native source identity.",
+            "properties": {
+              "checkout_id": {
+                "type": "string"
+              },
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "last_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "private_git_relative_path": {
+                "type": "string"
+              },
+              "recorded_head": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "registered_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "checkout_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "private_git_relative_path",
+              "last_path"
+            ],
+            "type": "object"
+          },
+          "ModuleMember": {
+            "additionalProperties": false,
+            "description": "A live, natively identified module checkout participating in an owner move.\nCanonical module sources and their private common Git paths remain separate.",
+            "properties": {
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "new_path": {
+                "type": "string"
+              },
+              "old_path": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "worktree_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "old_path",
+              "new_path",
+              "role"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -18802,6 +19040,18 @@
             "default": "",
             "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
+          },
+          "module_history": {
+            "items": {
+              "$ref": "#/$defs/ModuleHistory"
+            },
+            "type": "array"
+          },
+          "module_members": {
+            "items": {
+              "$ref": "#/$defs/ModuleMember"
+            },
+            "type": "array"
           },
           "new_path": {
             "type": "string"
@@ -18924,6 +19174,90 @@
       ],
       "name": "project.checkout.relocate.verify",
       "outputSchema": {
+        "$defs": {
+          "ModuleHistory": {
+            "additionalProperties": false,
+            "description": "Retained Git administration for an absent historical working-tree path.\nA metadata checkout ID never claims an unobserved native source identity.",
+            "properties": {
+              "checkout_id": {
+                "type": "string"
+              },
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "last_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "private_git_relative_path": {
+                "type": "string"
+              },
+              "recorded_head": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "registered_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "checkout_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "private_git_relative_path",
+              "last_path"
+            ],
+            "type": "object"
+          },
+          "ModuleMember": {
+            "additionalProperties": false,
+            "description": "A live, natively identified module checkout participating in an owner move.\nCanonical module sources and their private common Git paths remain separate.",
+            "properties": {
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "new_path": {
+                "type": "string"
+              },
+              "old_path": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "worktree_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "old_path",
+              "new_path",
+              "role"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -18945,6 +19279,18 @@
             "default": "",
             "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
+          },
+          "module_history": {
+            "items": {
+              "$ref": "#/$defs/ModuleHistory"
+            },
+            "type": "array"
+          },
+          "module_members": {
+            "items": {
+              "$ref": "#/$defs/ModuleMember"
+            },
+            "type": "array"
           },
           "new_path": {
             "type": "string"
@@ -19067,6 +19413,90 @@
       ],
       "name": "project.checkout.relocate.commit",
       "outputSchema": {
+        "$defs": {
+          "ModuleHistory": {
+            "additionalProperties": false,
+            "description": "Retained Git administration for an absent historical working-tree path.\nA metadata checkout ID never claims an unobserved native source identity.",
+            "properties": {
+              "checkout_id": {
+                "type": "string"
+              },
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "last_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "private_git_relative_path": {
+                "type": "string"
+              },
+              "recorded_head": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "registered_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "checkout_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "private_git_relative_path",
+              "last_path"
+            ],
+            "type": "object"
+          },
+          "ModuleMember": {
+            "additionalProperties": false,
+            "description": "A live, natively identified module checkout participating in an owner move.\nCanonical module sources and their private common Git paths remain separate.",
+            "properties": {
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "new_path": {
+                "type": "string"
+              },
+              "old_path": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "worktree_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "old_path",
+              "new_path",
+              "role"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -19088,6 +19518,18 @@
             "default": "",
             "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
+          },
+          "module_history": {
+            "items": {
+              "$ref": "#/$defs/ModuleHistory"
+            },
+            "type": "array"
+          },
+          "module_members": {
+            "items": {
+              "$ref": "#/$defs/ModuleMember"
+            },
+            "type": "array"
           },
           "new_path": {
             "type": "string"
@@ -19210,6 +19652,90 @@
       ],
       "name": "project.checkout.relocate.cancel",
       "outputSchema": {
+        "$defs": {
+          "ModuleHistory": {
+            "additionalProperties": false,
+            "description": "Retained Git administration for an absent historical working-tree path.\nA metadata checkout ID never claims an unobserved native source identity.",
+            "properties": {
+              "checkout_id": {
+                "type": "string"
+              },
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "last_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "private_git_relative_path": {
+                "type": "string"
+              },
+              "recorded_head": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "registered_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "checkout_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "private_git_relative_path",
+              "last_path"
+            ],
+            "type": "object"
+          },
+          "ModuleMember": {
+            "additionalProperties": false,
+            "description": "A live, natively identified module checkout participating in an owner move.\nCanonical module sources and their private common Git paths remain separate.",
+            "properties": {
+              "git_common_relative_path": {
+                "type": "string"
+              },
+              "module_relative_path": {
+                "type": "string"
+              },
+              "new_path": {
+                "type": "string"
+              },
+              "old_path": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "worktree_id",
+              "module_relative_path",
+              "git_common_relative_path",
+              "old_path",
+              "new_path",
+              "role"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -19231,6 +19757,18 @@
             "default": "",
             "description": "Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.",
             "type": "string"
+          },
+          "module_history": {
+            "items": {
+              "$ref": "#/$defs/ModuleHistory"
+            },
+            "type": "array"
+          },
+          "module_members": {
+            "items": {
+              "$ref": "#/$defs/ModuleMember"
+            },
+            "type": "array"
           },
           "new_path": {
             "type": "string"

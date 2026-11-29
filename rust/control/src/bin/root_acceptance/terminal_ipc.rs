@@ -556,6 +556,20 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             &world.base.join("retained-state-before.json"),
             &json!(retained),
         )?;
+        let mut cohort_request = request.clone();
+        cohort_request["module_member_moves"] = json!([]);
+        refused(
+            world,
+            &cohort_request,
+            "without bind, copy or terminal-IPC composition",
+        )?;
+        ensure!(
+            retained_state(&source.join(".devcoordinator/test"))? == retained,
+            "refused module composition changed the retained test data"
+        );
+        world
+            .measurements
+            .insert("module_cohort_composition_refusals".into(), 1);
         let prepared =
             data(&world.call("project.checkout.relocate.prepare", request.clone())?)?.clone();
         let version:u32=world.authority()?.read(|connection|connection.query_row("SELECT (native_json->>'fingerprint_version')::integer FROM repository_relocations WHERE relocation_id=$1",[prepared["relocation_id"].as_str().unwrap()],|row|row.get(0)).map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;

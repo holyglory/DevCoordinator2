@@ -60,6 +60,7 @@ struct Physical {
     source: String,
     path: PathBuf,
     uid: u32,
+    module: Option<crate::repository::relocation::cohort::ProjectModule>,
 }
 #[derive(Debug, Clone, Default)]
 struct Worktree {
@@ -240,7 +241,8 @@ impl ProjectService {
         Ok(1)
     }
     fn physical(&self, project: &str, id: &str) -> Result<Physical, ProtocolError> {
-        let mut physical = self.database.read(|c|{ensure_not_relocating(c,&[id.to_owned()])?;c.query_row("SELECT r.repository_id,m.repository_id,r.root_path,r.registered_by_uid FROM project_repository_memberships m JOIN repositories r ON r.repository_id=m.physical_repository_id WHERE m.project_id=$1 AND m.physical_repository_id=$2",params![project,id],|r|Ok(Physical{id:r.get(0)?,source:r.get(1)?,path:PathBuf::from(r.get::<_,String>(2)?),uid:r.get(3)?})).optional()?.ok_or_else(not_found_db)}).map_err(database_error)?;
+        let mut physical = self.database.read(|c|{ensure_not_relocating(c,&[id.to_owned()])?;c.query_row("SELECT r.repository_id,m.repository_id,r.root_path,r.registered_by_uid FROM project_repository_memberships m JOIN repositories r ON r.repository_id=m.physical_repository_id WHERE m.project_id=$1 AND m.physical_repository_id=$2",params![project,id],|r|Ok(Physical{id:r.get(0)?,source:r.get(1)?,path:PathBuf::from(r.get::<_,String>(2)?),uid:r.get(3)?,module:None})).optional()?.ok_or_else(not_found_db)}).map_err(database_error)?;
+        physical.module = self.registry.project_module(id)?;
         physical.uid = crate::repository::relocation::verification_uid(
             &self.database,
             &physical.id,
@@ -259,7 +261,11 @@ impl ProjectService {
         // Registration verifies/binds the native identity, preserving existing
         // IDs. It also adopts a real primary checkout when only a linked one
         // had previously been registered. A reused path cannot bypass it.
-        let current = self.registry.register(&physical.path, physical.uid, gid)?;
+        let current = if let Some(module) = &physical.module {
+            module.checkout(&physical.path)?
+        } else {
+            self.registry.register(&physical.path, physical.uid, gid)?
+        };
         if current.repository_id != physical.id {
             return Err(ProtocolError::new(
                 ErrorCode::ConfigurationConflict,
@@ -274,11 +280,16 @@ impl ProjectService {
         physical: &Physical,
         budget: &mut Budget,
     ) -> Result<bool, ProtocolError> {
-        let worktrees = parse_worktrees(&git(
+        let mut worktrees = parse_worktrees(&git(
             physical,
             &["worktree", "list", "--porcelain", "-z"],
             budget,
         )?)?;
+        if let Some(module) = &physical.module {
+            for worktree in &mut worktrees {
+                module.canonicalize_main(&mut worktree.path)?;
+            }
+        }
         let refs = parse_refs(&git(
             physical,
             &[
@@ -318,7 +329,11 @@ impl ProjectService {
             }
             let registration = (|| {
                 verify_checkout_common(physical, Path::new(&worktree.path), budget)?;
-                let registered = registry.register(Path::new(&worktree.path), physical.uid, gid)?;
+                let registered = if let Some(module) = &physical.module {
+                    module.checkout(Path::new(&worktree.path))?
+                } else {
+                    registry.register(Path::new(&worktree.path), physical.uid, gid)?
+                };
                 if registered.repository_id != physical.id
                     || registered.worktree_path != worktree.path
                 {
@@ -436,7 +451,11 @@ impl ProjectService {
                 verify_checkout_common(physical, &path, budget)?;
                 let gid = crate::systemd::primary_gid(physical.uid)
                     .map_err(|_| denied("registered source owner is unavailable"))?;
-                let registered = self.registry.register(&path, physical.uid, gid)?;
+                let registered = if let Some(module) = &physical.module {
+                    module.checkout(&path)?
+                } else {
+                    self.registry.register(&path, physical.uid, gid)?
+                };
                 if registered.repository_id != physical.id
                     || registered.worktree_id != row.worktree_id
                 {
@@ -1421,7 +1440,11 @@ fn verify_checkout_common(
     let common = Path::new(common.strip_suffix('\n').unwrap_or(common));
     let observed = crate::storage::fs::identity(common)
         .map_err(|_| invalid("checkout Git identity is unavailable"))?;
-    let expected = crate::storage::fs::identity(&physical.path.join(".git"))
+    let common_path = physical.module.as_ref().map_or_else(
+        || physical.path.join(".git"),
+        |module| module.common.clone(),
+    );
+    let expected = crate::storage::fs::identity(&common_path)
         .map_err(|_| invalid("registered Git identity is unavailable"))?;
     if observed != expected {
         return Err(ProtocolError::new(
