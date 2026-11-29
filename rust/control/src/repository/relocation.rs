@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub mod installer;
 mod mounted;
+mod retained_history;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NativeIdentity {
@@ -624,6 +625,8 @@ struct PreparedNative {
     scoped_configuration_inputs: bool,
     #[serde(default)]
     test_input_references: Vec<consumers::TestReference>,
+    #[serde(default)]
+    retained_history: Vec<retained_history::History>,
 }
 
 impl PreparedNative {
@@ -1035,6 +1038,17 @@ fn inactive_at(
     native: &PreparedNative,
     physical_target: &Path,
 ) -> Result<(), DatabaseError> {
+    if !native.retained_history.is_empty()
+        && (native.fingerprint_version < 5
+            || !native.moves_repository_root
+            || native.copied
+            || native.bind.is_some())
+    {
+        return Err(blocked(
+            "retained checkout history requires its prepared same-filesystem parent rename",
+        )
+        .into());
+    }
     if native.fingerprint_version >= 5 {
         nested_registration_interest(
             connection,
@@ -1042,6 +1056,21 @@ fn inactive_at(
             Path::new(&receipt.old_path),
             Path::new(&receipt.new_path),
         )?;
+        if native.moves_repository_root && !native.copied && native.bind.is_none() {
+            retained_history::unchanged(
+                connection,
+                retained_history::Context {
+                    project: &receipt.project_id,
+                    repository: &receipt.repository_id,
+                    worktree: &receipt.worktree_id,
+                    old: Path::new(&receipt.old_path),
+                    new: Path::new(&receipt.new_path),
+                    physical: physical_target,
+                    owner: native.owner_uid,
+                },
+                &native.retained_history,
+            )?;
+        }
     }
     let observed = consumers::collect_with_draft(
         connection,
@@ -1380,11 +1409,15 @@ impl Registry {
             ));
         }
         let linked=self.database.read(|connection|{let mut query=connection.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id<>$2 ORDER BY worktree_id")?;Ok(query.query_map((&request.repository_id,&request.worktree_id),|row|Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?)}).map_err(db_error)?;
-        for (_, path) in linked.iter().filter(|(_, path)| path.starts_with(&old)) {
-            if !crate::storage::fs::absent(path)? {
-                return Err(blocked(
-                    "nested registered checkouts require separate relocation plans",
-                ));
+        let supports_retained_history =
+            moves_repository_root && !copied && bind.is_none() && fingerprint_version >= 5;
+        if !supports_retained_history {
+            for (_, path) in linked.iter().filter(|(_, path)| path.starts_with(&old)) {
+                if !crate::storage::fs::absent(path)? {
+                    return Err(blocked(
+                        "nested registered checkouts require separate relocation plans",
+                    ));
+                }
             }
         }
         let mut linked_native = Vec::new();
@@ -1395,6 +1428,27 @@ impl Registry {
             git_worktree_paths(&info.repository_root, uid, gid, true)?
         } else {
             vec![old.clone()]
+        };
+        let retained_history = if supports_retained_history {
+            self.database
+                .read(|connection| {
+                    retained_history::collect(
+                        connection,
+                        retained_history::Context {
+                            project: &request.project_id,
+                            repository: &repository_id,
+                            worktree: &worktree_id,
+                            old: &old,
+                            new: &new,
+                            physical: &old,
+                            owner: uid,
+                        },
+                        Some(&paths),
+                    )
+                })
+                .map_err(db_error)?
+        } else {
+            Vec::new()
         };
         for path in paths.into_iter().filter(|path| path != &old) {
             if self.installer_relocation && self.installer_snapshot_paths.contains(&path) {
@@ -1543,6 +1597,7 @@ impl Registry {
             deployment_inputs: self.deployment_inputs.clone(),
             scoped_configuration_inputs: !copied,
             test_input_references,
+            retained_history,
         };
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
         let fingerprint = if copied {
@@ -1583,6 +1638,7 @@ impl Registry {
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
             if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new)?;}
+            if supports_retained_history {retained_history::unchanged(connection,retained_history::Context{project:&request.project_id,repository:&repository_id,worktree:&worktree_id,old:&old,new:&new,physical:&old,owner:uid},&native.retained_history)?;}
             inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind,native.draft_policy())?;
             let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
@@ -2017,6 +2073,7 @@ impl Registry {
             }
             rebind_native(connection,receipt,&stored.native,&target)?;
             update_project_paths(connection,receipt,&now,&caller.actor())?;
+            retained_history::commit(connection,receipt,&stored.native.retained_history,stored.native.owner_uid,&now,&caller.actor())?;
             let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
             if let Some((source,target))=&copied_artifacts {crate::storage::relocate_copied_source_paths(connection,old,new,&receipt.relocation_id,now_ms,source,target)?;}
             else {crate::storage::relocate_source_paths(connection,old,new,&receipt.relocation_id,now_ms)?;}

@@ -183,6 +183,21 @@ linked-checkout move whose submodule administration remains outside that move.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
 
+New parent-rename receipts can preserve a previously uninspected historical
+checkout record whose folder contains only verified terminal governed-test data.
+The folder must be absent from complete Git membership and have no native Git
+identity, active owner/task, deployment reference, separate project root or
+unresolved private Git administration. The move preserves its original ID,
+uninspected status, complete bytes, modes and inodes, and records its path alias
+in the same transaction as the parent. It does not turn that record into a
+current Git checkout. Live readers, sockets, pipes, links, mounts, changed data
+and ambiguous or missing receipts remain protected. This narrow classification
+supports up to 64 MiB and 16,384 ordinary entries; larger data remains intact
+and refused. It applies only to an inode-preserving parent rename, with no new
+cross-device retirement or bind-retarget permission. Existing receipts cannot
+acquire the new history proof after preparation; unrelated external historical
+paths stay unchanged.
+
 Saved process profiles from the earlier component schema remain readable when
 they have the exact known process fields and an unused `compose_file: null`.
 The reader supplies only the neutral Compose option defaults introduced after
