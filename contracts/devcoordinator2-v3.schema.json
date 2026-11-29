@@ -2514,7 +2514,7 @@
           }
         ]
       },
-      "description": "Refresh one existing source worktree without granting ownership or deleting data.",
+      "description": "Refresh one existing source worktree or adopted rebuildable directory without granting ownership or deleting data.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
