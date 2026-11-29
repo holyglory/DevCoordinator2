@@ -183,6 +183,69 @@ fn real_seven_contained_gitlinks_move_with_private_metadata_and_dirty_contents()
 }
 
 #[test]
+#[ignore = "root native Git/PostgreSQL; closed external-module graph reproduction only"]
+fn real_external_module_members_reproduce_registration_and_parent_refusals_without_losing_work() {
+    let world = World::new();
+    let contained = modules(&world, 2);
+    let mut external = Vec::new();
+    for (index, module) in [0, 0, 0, 0, 0, 1].into_iter().enumerate() {
+        let path = world
+            .old
+            .with_file_name(format!("external-module-member-{index}"));
+        git(
+            &contained[module],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        write_owned(
+            path.join("payload.txt"),
+            format!("valuable external dirty module data {index}\n"),
+        );
+        write_owned(
+            path.join("untracked.txt"),
+            format!("unpublished external module data {index}\n"),
+        );
+        let before = std::fs::metadata(path.join("payload.txt")).unwrap();
+        let result = world
+            .registry
+            .register(&path, world.caller.uid, world.caller.gid)
+            .unwrap_err();
+        assert!(
+            result.message.contains("unsupported repository layout"),
+            "{result:?}"
+        );
+        assert!(result.message.contains(".git/modules/"), "{result:?}");
+        external.push((path, before.dev(), before.ino(), index));
+    }
+    let parent = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(
+        parent.message.contains("another native worktree"),
+        "{parent:?}"
+    );
+    assert!(world.old.exists() && !world.new.exists());
+    for (path, dev, ino, index) in external {
+        let after = std::fs::metadata(path.join("payload.txt")).unwrap();
+        assert_eq!((after.dev(), after.ino()), (dev, ino));
+        assert_eq!(
+            std::fs::read_to_string(path.join("payload.txt")).unwrap(),
+            format!("valuable external dirty module data {index}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("untracked.txt")).unwrap(),
+            format!("unpublished external module data {index}\n")
+        );
+    }
+}
+
+#[test]
 #[ignore = "root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_contained_recursive_gitlinks_preserve_their_private_graph() {
     let world = World::new();
