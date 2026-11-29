@@ -558,6 +558,45 @@ fn read_entries(path: &Path) -> Result<Vec<MountEntry>, ProtocolError> {
     Ok(entries)
 }
 
+/// Prove a single persistent local bind at an exact path. Hash only the
+/// record's path-independent policy. Unrelated fstab entries stay private.
+pub(crate) fn persistent_checkout_bind(
+    target: &Path,
+) -> Result<Option<(PathBuf, String)>, ProtocolError> {
+    let bytes = checked_read(Path::new("/etc/fstab"), 1024 * 1024, |m| {
+        m.uid() == 0 && m.mode() & 0o022 == 0
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| blocked("fstab_encoding_invalid"))?;
+    let mut matched = None;
+    for line in text.lines() {
+        let fields: Vec<_> = line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        if fields.len() < 2 || Path::new(&fs::unescape_mount(fields[1])) != target {
+            continue;
+        }
+        if matched.is_some()
+            || !(4..=6).contains(&fields.len())
+            || fields[2] != "none"
+            || !fields[3].split(',').any(|part| part == "bind")
+            || fields[3]
+                .split(',')
+                .any(|part| matches!(part, "rbind" | "move" | "remount"))
+        {
+            return Err(blocked("checkout_requires_one_persistent_local_bind"));
+        }
+        let source = PathBuf::from(fs::unescape_mount(fields[0]));
+        if !source.is_absolute() {
+            return Err(blocked("checkout_bind_source_is_not_absolute"));
+        }
+        matched = Some((source, hash(fields[2..].join(" ").as_bytes())));
+    }
+    Ok(matched)
+}
+
 pub(super) fn request_path(
     dir: &Path,
     job: &str,
@@ -613,6 +652,16 @@ fn verify_installed_helper(
     Ok(())
 }
 pub(super) fn private_read(path: &Path, max: u64, private: bool) -> Result<Vec<u8>, ProtocolError> {
+    checked_read(path, max, |m| {
+        !private || (m.uid() == 0 && m.mode() & 0o077 == 0)
+    })
+}
+
+fn checked_read(
+    path: &Path,
+    max: u64,
+    permitted: impl FnOnce(&std::fs::Metadata) -> bool,
+) -> Result<Vec<u8>, ProtocolError> {
     let parent = fs::open_directory(
         path.parent()
             .ok_or_else(|| blocked("private_path_invalid"))?,
@@ -629,7 +678,7 @@ pub(super) fn private_read(path: &Path, max: u64, private: bool) -> Result<Vec<u
     let m = file
         .metadata()
         .map_err(|_| unavailable("private_metadata_unavailable"))?;
-    if !m.is_file() || m.len() > max || (private && (m.uid() != 0 || m.mode() & 0o077 != 0)) {
+    if !m.is_file() || m.len() > max || !permitted(&m) {
         return Err(blocked("private_record_invalid"));
     }
     let mut bytes = Vec::new();
@@ -639,6 +688,13 @@ pub(super) fn private_read(path: &Path, max: u64, private: bool) -> Result<Vec<u
         .map_err(|_| unavailable("private_read_failed"))?;
     if bytes.len() as u64 > max {
         return Err(blocked("private_record_too_large"));
+    }
+    let after = file
+        .metadata()
+        .map_err(|_| unavailable("private_record_unavailable"))?;
+    if m.len() != after.len() || m.ctime() != after.ctime() || m.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(blocked("private_record_changed"));
     }
     Ok(bytes)
 }

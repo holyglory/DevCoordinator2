@@ -22,6 +22,10 @@ pub(crate) struct RelocationComponent {
     pub runtime_fingerprint: String,
     #[serde(default)]
     pub spec_fingerprint: String,
+    #[serde(default)]
+    pub compose_rebind_required: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runtime_fields: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,9 +84,45 @@ pub(super) fn assert_supported(
         ));
     }
     if observed != expected {
-        return Err(blocked(
-            "deployment ownership changed after relocation preparation",
-        ));
+        let mut changed = std::collections::BTreeSet::new();
+        for (current, prior) in observed.iter().zip(expected) {
+            let current = serde_json::to_value(current).unwrap();
+            let prior = serde_json::to_value(prior).unwrap();
+            for key in current.as_object().unwrap().keys() {
+                if current[key] != prior[key] {
+                    changed.insert(key.clone());
+                }
+            }
+        }
+        for (current, prior) in observed
+            .iter()
+            .zip(expected)
+            .flat_map(|(current, prior)| current.components.iter().zip(&prior.components))
+        {
+            if current.runtime_fields != prior.runtime_fields {
+                for key in current
+                    .runtime_fields
+                    .keys()
+                    .chain(prior.runtime_fields.keys())
+                {
+                    if current.runtime_fields.get(key) != prior.runtime_fields.get(key) {
+                        changed.insert(format!("native/{key}"));
+                    }
+                }
+            }
+            if current.compose_rebind_required != prior.compose_rebind_required {
+                changed.insert("compose_rebind_required".into());
+            }
+        }
+        return Err(
+            blocked("deployment ownership changed after relocation preparation").with_detail(
+                format!(
+                    "changed_fields={changed:?}; observed_count={}; expected_count={}",
+                    observed.len(),
+                    expected.len()
+                ),
+            ),
+        );
     }
     Ok(())
 }
@@ -116,6 +156,7 @@ pub(super) fn assert_unchanged(
 /// Select consumers of this physical move, rather than every deployment that
 /// happens to share its Git repository. A root move also changes the common Git
 /// store used by siblings, whereas a linked-worktree move does not.
+#[cfg(test)]
 pub(super) fn collect_for(
     connection: &Connection,
     repository_id: &str,
@@ -130,6 +171,7 @@ pub(super) fn collect_for(
         old,
         moves_repository_root,
         None,
+        false,
     )
 }
 
@@ -140,6 +182,7 @@ fn collect_for_at(
     old: &Path,
     moves_repository_root: bool,
     relocated: Option<&Path>,
+    allow_compose_rebind: bool,
 ) -> Result<Vec<RelocationConsumer>, DatabaseError> {
     let mut query = connection.prepare("SELECT d.deployment_id,d.repository_id,d.worktree_id,d.state,d.source,d.current_generation,d.previous_generation,d.spec_fingerprint,d.spec_json,w.worktree_path,d.name,d.created_by_uid FROM deployments d JOIN worktrees w USING(worktree_id) WHERE d.state<>'removed' OR d.current_generation IS NOT NULL OR d.previous_generation IS NOT NULL OR EXISTS(SELECT 1 FROM generations g WHERE g.deployment_id=d.deployment_id) ORDER BY d.deployment_id")?;
     let rows = query
@@ -207,6 +250,21 @@ fn collect_for_at(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut components = recorded_components(connection, &deployment_id)?;
+        let projects = components
+            .iter()
+            .filter(|component| component.kind == "compose")
+            .map(|component| {
+                let binding =
+                    super::compose_rebind::binding(connection, &deployment_id, &component.name)?;
+                Ok((
+                    component.name.clone(),
+                    binding.map_or_else(
+                        || crate::docker::compose_project(&deployment_id, &component.name),
+                        |binding| binding.project,
+                    ),
+                ))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>, DatabaseError>>()?;
         let selected = (owner_repository == repository_id
             && (owner_worktree == worktree_id || moves_repository_root))
             || path_bound(&source_path, old)
@@ -287,6 +345,9 @@ fn collect_for_at(
             old,
             relocated,
             &mut components,
+            allow_compose_rebind,
+            &projects,
+            current_generation,
         )?;
         let record_fingerprint = digest(&serde_json::json!([name, uid, source_path, generations]));
         consumers.push(RelocationConsumer {
@@ -312,6 +373,37 @@ fn collect_for_at(
     Ok(consumers)
 }
 
+pub(super) fn collect_for_rebind(
+    connection: &Connection,
+    repository: &str,
+    worktree: &str,
+    old: &Path,
+    root: bool,
+    relocated: Option<&Path>,
+) -> Result<Vec<RelocationConsumer>, DatabaseError> {
+    collect_for_at(connection, repository, worktree, old, root, relocated, true)
+}
+
+pub(super) fn collect_mode(
+    connection: &Connection,
+    repository: &str,
+    worktree: &str,
+    old: &Path,
+    root: bool,
+    relocated: Option<&Path>,
+    allow_rebind: bool,
+) -> Result<Vec<RelocationConsumer>, DatabaseError> {
+    collect_for_at(
+        connection,
+        repository,
+        worktree,
+        old,
+        root,
+        relocated,
+        allow_rebind,
+    )
+}
+
 fn recorded_components(
     connection: &Connection,
     deployment_id: &str,
@@ -330,11 +422,14 @@ fn recorded_components(
                 container_ids: Vec::new(),
                 runtime_fingerprint: String::new(),
                 spec_fingerprint: row.get(7)?,
+                compose_rebind_required: false,
+                runtime_fields: std::collections::BTreeMap::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+#[cfg(test)]
 pub(super) fn assert_unchanged_for(
     connection: &Connection,
     repository_id: &str,
@@ -356,32 +451,14 @@ pub(super) fn assert_unchanged_for(
     Ok(())
 }
 
-pub(super) fn collect_relocated_for(
-    connection: &Connection,
-    repository_id: &str,
-    worktree_id: &str,
-    old: &Path,
-    new: &Path,
-    moves_repository_root: bool,
-) -> Result<Vec<RelocationConsumer>, DatabaseError> {
-    collect_for_at(
-        connection,
-        repository_id,
-        worktree_id,
-        old,
-        moves_repository_root,
-        Some(new),
-    )
-}
-
-fn path_bound(path: &Path, old: &Path) -> bool {
+pub(super) fn path_bound(path: &Path, old: &Path) -> bool {
     path.starts_with(old)
         || path
             .canonicalize()
             .is_ok_and(|physical| physical.starts_with(old))
 }
 
-fn text_bound(value: &str, old: &Path) -> bool {
+pub(super) fn text_bound(value: &str, old: &Path) -> bool {
     let Some(old) = old.to_str() else {
         return true;
     };
@@ -397,7 +474,7 @@ fn text_bound(value: &str, old: &Path) -> bool {
     }) || (value.starts_with('/') && path_bound(Path::new(value), Path::new(old)))
 }
 
-fn value_bound(value: &serde_json::Value, old: &Path) -> bool {
+pub(super) fn value_bound(value: &serde_json::Value, old: &Path) -> bool {
     match value {
         serde_json::Value::String(value) => text_bound(value, old),
         serde_json::Value::Array(values) => values.iter().any(|value| value_bound(value, old)),
@@ -413,18 +490,23 @@ fn digest(value: &serde_json::Value) -> String {
         .collect()
 }
 
-fn relocated_path(path: &Path, old: &Path, relocated: Option<&Path>) -> PathBuf {
+pub(crate) fn relocated_path(path: &Path, old: &Path, relocated: Option<&Path>) -> PathBuf {
     relocated
         .and_then(|new| {
-            path.strip_prefix(old)
-                .ok()
-                .map(|relative| new.join(relative))
+            path.strip_prefix(old).ok().map(|relative| {
+                if relative.as_os_str().is_empty() {
+                    new.to_path_buf()
+                } else {
+                    new.join(relative)
+                }
+            })
         })
         .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Revalidate the stopped runtime and retained content before changing durable
 /// path receipts. The enclosing relocation transaction owns atomic publication.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_stopped(
     connection: &Connection,
     repository_id: &str,
@@ -433,6 +515,7 @@ pub(super) fn rebind_stopped(
     new: &Path,
     moves_repository_root: bool,
     expected: &[RelocationConsumer],
+    allow_rebind: bool,
 ) -> Result<(), DatabaseError> {
     let observed = collect_for_at(
         connection,
@@ -441,6 +524,7 @@ pub(super) fn rebind_stopped(
         old,
         moves_repository_root,
         Some(new),
+        allow_rebind,
     )?;
     assert_supported(&observed, expected).map_err(DatabaseError::Domain)?;
     for consumer in expected {

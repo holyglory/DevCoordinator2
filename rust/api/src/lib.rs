@@ -875,6 +875,7 @@ operation_catalog! {
     ProjectCheckoutArtifactAdopt, "project.checkout.artifact.adopt", "Bind one observed build artifact to a checkout with revision and identity proof.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_adopt"], project::artifacts::Adopt, project::artifacts::Association;
     ProjectCheckoutArtifactDetach, "project.checkout.artifact.detach", "Detach one explicit checkout artifact ownership link.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_detach"], project::artifacts::Detach, project::artifacts::Association;
     ProjectCheckoutRelocatePrepare, "project.checkout.relocate.prepare", "Prepare one trusted local checkout relocation while preserving its identities.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_prepare"], project::relocation::Prepare, project::relocation::Receipt, Finite;
+    ProjectCheckoutRelocateRebind, "project.checkout.relocate.rebind", "Freeze, recreate or restore exact stopped Compose bindings for one prepared source move.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_rebind"], project::relocation::Rebind, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt, Finite;
@@ -1517,6 +1518,7 @@ mod tests {
     fn relocation_operations_wait_for_the_bounded_fingerprint_review() {
         for name in [
             "project.checkout.relocate.prepare",
+            "project.checkout.relocate.rebind",
             "project.checkout.relocate.verify",
             "project.checkout.relocate.commit",
             "project.checkout.relocate.cancel",

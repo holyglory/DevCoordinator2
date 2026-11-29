@@ -40,6 +40,7 @@ struct Tree<'a> {
     // Git's move/repair. Their destinations and metadata remain validated.
     repair_destination: Option<&'a Path>,
     physical_root: &'a Path,
+    ordinary: bool,
 }
 
 fn names(directory: &File, budget: &Budget) -> Result<Vec<OsString>, ProtocolError> {
@@ -200,7 +201,7 @@ fn walk(
             ));
         }
         let child = relative.join(name);
-        if tree.git && name.as_bytes().ends_with(b".lock") {
+        if tree.git && !tree.ordinary && name.as_bytes().ends_with(b".lock") {
             return Err(blocked("a Git lock still uses this repository"));
         }
         let before = unix::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -216,7 +217,7 @@ fn walk(
                 "nested Git repositories require separate reviewed relocation",
             ));
         }
-        let root_marker = !tree.git && child == Path::new(".git");
+        let root_marker = !tree.ordinary && !tree.git && child == Path::new(".git");
         let repair_pointer = tree
             .repair_destination
             .filter(|_| root_marker || (tree.git && child == Path::new("gitdir")));
@@ -227,6 +228,7 @@ fn walk(
         // uv places exactly such a sentinel in its sdists-v9 cache. Retain and
         // hash it like any other file; unknown nonempty markers stay blocked.
         if !root_marker
+            && !tree.ordinary
             && name == ".git"
             && kind != FileType::Directory
             && !crate::storage::fs::inert_empty_git_marker(
@@ -281,7 +283,7 @@ fn walk(
                         digest,
                         budget,
                         depth + 1,
-                        directory_only || (!tree.git && name == ".git"),
+                        directory_only || (!tree.ordinary && !tree.git && name == ".git"),
                     )?;
                 }
                 FileType::RegularFile => {
@@ -460,6 +462,7 @@ pub(super) fn fingerprint(
             git: false,
             repair_destination: linked.then_some(git_path.as_path()),
             physical_root: source,
+            ordinary: false,
         },
         &mut digest,
         &mut budget,
@@ -480,6 +483,7 @@ pub(super) fn fingerprint(
             git: true,
             repair_destination: linked.then_some(source_marker.as_path()),
             physical_root: &git_path,
+            ordinary: false,
         },
         &mut digest,
         &mut budget,
@@ -504,6 +508,112 @@ pub(super) fn fingerprint(
     if !same_snapshot(&source_metadata, &source_after) || !same_snapshot(&git_metadata, &git_after)
     {
         return Err(blocked("relocation roots changed during review"));
+    }
+    budget.check()?;
+    Ok(lower_hex(&digest.finalize()))
+}
+
+/// Complete, path-independent content and inode proof for one preserved bind
+/// payload. Ordinary files named `.git` or `*.lock` have no Git meaning here.
+pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| blocked("bind payload has no physical parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| blocked("bind payload path is invalid"))?
+        .to_os_string();
+    let parent = crate::storage::fs::open_directory(parent)?;
+    let before = unix::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| blocked("bind payload is unavailable"))?;
+    let mut digest = Sha256::new();
+    digest.update(b"dc2-preserved-bind-payload-v1\0");
+    hash_metadata(&mut digest, &before, true);
+    let mut budget = Budget {
+        entries: 0,
+        names: 0,
+        bytes: 0,
+        deadline: Instant::now() + REVIEW_TIME,
+        buffer: vec![0; 1024 * 1024],
+    };
+    match FileType::from_raw_mode(before.st_mode) {
+        FileType::Directory => {
+            let file = File::from(
+                unix::openat2(
+                    &parent,
+                    &name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    unix::ResolveFlags::BENEATH
+                        | unix::ResolveFlags::NO_SYMLINKS
+                        | unix::ResolveFlags::NO_XDEV,
+                )
+                .map_err(|_| blocked("bind payload directory changed or crosses a mount"))?,
+            );
+            if !same_snapshot(
+                &before,
+                &unix::fstat(&file).map_err(|_| blocked("bind payload metadata is unavailable"))?,
+            ) {
+                return Err(blocked("bind payload identity changed"));
+            }
+            walk(
+                &file,
+                Path::new(""),
+                &Tree {
+                    device: before.st_dev,
+                    git: false,
+                    repair_destination: None,
+                    physical_root: path,
+                    ordinary: true,
+                },
+                &mut digest,
+                &mut budget,
+                0,
+                false,
+            )?;
+        }
+        FileType::RegularFile => {
+            let mut file = open_file(&parent, &name, &before)?;
+            let expected = u64::try_from(before.st_size)
+                .map_err(|_| blocked("bind payload size is invalid"))?;
+            if expected > MAX_BYTES {
+                return Err(blocked("bind payload exceeds the streaming review bound"));
+            }
+            digest.update(expected.to_be_bytes());
+            let mut read = 0_u64;
+            loop {
+                budget.check()?;
+                let count = file
+                    .read(&mut budget.buffer)
+                    .map_err(|_| blocked("bind payload cannot be read"))?;
+                if count == 0 {
+                    break;
+                }
+                read += count as u64;
+                if read > expected {
+                    return Err(blocked("bind payload changed"));
+                }
+                digest.update(&budget.buffer[..count]);
+            }
+            if read != expected
+                || !same_snapshot(
+                    &before,
+                    &unix::fstat(&file).map_err(|_| blocked("bind payload metadata changed"))?,
+                )
+            {
+                return Err(blocked("bind payload changed"));
+            }
+        }
+        _ => {
+            return Err(blocked(
+                "bind source must be an exact regular file or directory without symlinks or special files",
+            ));
+        }
+    }
+    let after = unix::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| blocked("bind payload disappeared"))?;
+    if !same_snapshot(&before, &after) {
+        return Err(blocked("bind payload changed during review"));
     }
     budget.check()?;
     Ok(lower_hex(&digest.finalize()))

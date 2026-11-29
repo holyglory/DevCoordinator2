@@ -157,6 +157,69 @@ retry, so a successfully committed plan cannot lose its recovery proof.
 
 The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
+For an existing directory bind mount, preparation can return
+`retarget_bind_mount`. The backing directory and its Git data stay on the
+same filesystem. The Coordinator verifies the current mount and its single
+root-owned fstab declaration, the physical backing directory, endpoint parents,
+mount options and the absence of active users or other mounted aliases.
+
+Use a coordinated host maintenance window to retarget that exact existing
+bind from the old path to the new project path. Preserve its source and
+options, take a private copy of its original configuration, and change only
+the target field. For a systemd automount, stop the old automount and mount
+units, reload the generated units, and start the new ones. Inspect the old
+mountpoint after unmounting; remove it with an empty-directory operation
+only. Repair Git's worktree pointers with the repository's non-root owner.
+Verify the move and commit the same relocation receipt. Before commit, an
+interrupted change can be reversed by restoring the exact previous declaration,
+mount, and Git links and then cancelling the receipt. The backing directory
+remains intact throughout.
+
+For an owned stopped Compose stack with relative bind sources, explicitly set
+`allow_stopped_compose_rebind: true` on prepare. Keep the returned relocation ID
+and fingerprint for every subsequent call. The supported same-filesystem path is:
+
+1. Stop the affected deployments through their normal deployment operation.
+2. Prepare the exact move with the Compose rebind opt-in.
+3. Call `project.checkout.relocate.rebind` with `action: "freeze"` before moving
+   files. This proves the recorded native configuration, ports, grants, finite
+   execution receipts and payloads, then retains private local layer snapshots
+   and immutable private Compose recipes. It does not run a service or a job.
+4. Move/repair the source, then call the same operation with `action: "apply"`.
+   It retains the original stopped containers and creates stopped replacements,
+   pinned to the saved image/layer and existing volume/network identities.
+5. Verify and commit the relocation, then start through the normal deployment
+   operation. A completed finite job keeps its original execution receipt and
+   is not rerun by the rebind or ordinary start.
+
+Replaying an interrupted `apply` verifies and adopts only exact existing
+replacements. To undo a pending move, return the original physical source to its
+prepared old location and repair Git, call `action: "restore"`, then cancel.
+Restore preserves original containers and retains a local snapshot before
+retiring any unstarted replacement; it refuses a replacement that has been run.
+Pending stop remains available through the exact saved native container IDs,
+even while the old configuration path is absent.
+
+Expanded private environment values stay in mode-0600 files under the existing
+private runtime tree. Normal results and authority journals retain identities
+and hashes. Original recovery containers and layer snapshots remain retained
+after commit; rebinding never deletes their data or named volumes. They require
+separate exact-target retirement after their data is no longer needed.
+`deployment.remove` without data deletion can retire the live replacement while
+retaining that recovery data. An explicitly data-deleting removal is refused
+while this exact recovery obligation remains; completing recovery retirement
+and reviewing the persistent volume targets is its prerequisite.
+
+The first path supports one native container per declared service, project-owned
+local volumes/networks, exact Docker built-in `none`/`bridge` networking, and
+exclusive anonymous volumes declared by the immutable image. It refuses active
+or conflicting ownership, outside bind sources, scaled services, device or
+container-shared namespaces, and Compose secrets/config mount types requiring
+another preservation contract. Changed volume/network declarations require
+explicit reconciliation; static endpoint IP assignments also require their own
+network handoff. Cross-device support must provide a qualified copied
+target and payload proof to the rebind gate; it cannot skip inode checks.
+
 ## Authority and credentials
 
 Project ownership, branch descriptions, lifecycle, jobs and receipts live in

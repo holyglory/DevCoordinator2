@@ -81,6 +81,92 @@ impl DeploymentFiles {
         Ok(self.deployments_root.join(deployment_id))
     }
 
+    /// Immutable root-private expanded recipe. A retry may reuse identical
+    /// bytes; a different payload never overwrites the saved recovery input.
+    pub(crate) fn source_rebind_file(
+        &self,
+        deployment: &str,
+        relocation: &str,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<PathBuf, DeploymentFileError> {
+        validate_deployment_id(deployment)?;
+        if relocation.is_empty()
+            || !relocation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            || payload.len() > 2 * 1024 * 1024
+        {
+            return Err(DeploymentFileError::Invalid(
+                "invalid private source-rebind recipe".into(),
+            ));
+        }
+        let secrets = open_directory_path(&self.secrets_root, true, 0o700)?.ok_or_else(|| {
+            DeploymentFileError::Invalid("private runtime root is unavailable".into())
+        })?;
+        let root = open_child_directory(&secrets, "source-rebind", true, 0o700)?.unwrap();
+        let group = open_child_directory(&root, relocation, true, 0o700)?.unwrap();
+        let directory = open_child_directory(&group, deployment, true, 0o700)?.unwrap();
+        unix_fs::fchmod(&root, Mode::from_raw_mode(0o700))
+            .map_err(|error| io_error("protect source-rebind directory", error))?;
+        unix_fs::fchmod(&directory, Mode::from_raw_mode(0o700))
+            .map_err(|error| io_error("protect source-rebind directory", error))?;
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        match unix_fs::openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let mut file = File::from(fd);
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| DeploymentFileError::Io(error.to_string()))?;
+                use std::os::unix::fs::MetadataExt;
+                if !metadata.is_file()
+                    || metadata.uid() != uid
+                    || metadata.mode() & 0o077 != 0
+                    || metadata.len() > 2 * 1024 * 1024
+                {
+                    return Err(DeploymentFileError::Invalid(
+                        "private recovery recipe metadata changed".into(),
+                    ));
+                }
+                let mut prior = Vec::new();
+                file.read_to_end(&mut prior)
+                    .map_err(|error| DeploymentFileError::Io(error.to_string()))?;
+                if prior != payload {
+                    return Err(DeploymentFileError::Invalid(
+                        "private recovery recipe changed; retain it and prepare a new relocation"
+                            .into(),
+                    ));
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => atomic_write(
+                &directory,
+                name,
+                payload,
+                0o600,
+                uid,
+                gid,
+                self.random.as_ref(),
+            )?,
+            Err(error) => return Err(io_error("open private source-rebind recipe", error)),
+        }
+        Ok(self
+            .secrets_root
+            .join("source-rebind")
+            .join(relocation)
+            .join(deployment)
+            .join(name))
+    }
+
     pub fn generation_path(
         &self,
         deployment_id: &str,
