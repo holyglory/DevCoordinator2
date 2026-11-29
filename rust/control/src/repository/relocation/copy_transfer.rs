@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
-mod safety;
+pub(super) mod safety;
 mod tree;
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Real contained gitlinks use ordinary private Git metadata under .git/modules.
 use super::*;
 
-fn modules(world: &World, count: usize) -> Vec<PathBuf> {
+pub(super) fn modules(world: &World, count: usize) -> Vec<PathBuf> {
     let origin = world.old.with_file_name("fixture-module-origin");
     std::fs::create_dir(&origin).unwrap();
     own(&origin);
@@ -275,6 +275,55 @@ fn real_contained_gitlink_mount_is_never_exempted() {
     );
     assert!(result.is_err());
     assert!(world.old.exists() && !world.new.exists());
+
+    // A whole-checkout bind retarget also retains its original v3 contract.
+    // Its source data never physically moves, so v5 must not admit this graph.
+    let mounted = World::new();
+    modules(&mounted, 1);
+    let backing = mounted.old.with_file_name("submodule-bind-backing");
+    let fstab = mounted.old.with_file_name("submodule-bind-fstab");
+    std::fs::rename(&mounted.old, &backing).unwrap();
+    std::fs::create_dir(&mounted.old).unwrap();
+    std::fs::write(
+        &fstab,
+        format!(
+            "{} {} none bind,nofail 0 0\n",
+            backing.display(),
+            mounted.old.display()
+        ),
+    )
+    .unwrap();
+    for (source, target) in [
+        (&backing, mounted.old.as_path()),
+        (&fstab, Path::new("/etc/fstab")),
+    ] {
+        assert!(
+            Command::new("/usr/bin/mount")
+                .arg("--bind")
+                .arg(source)
+                .arg(target)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let refused = mounted
+        .registry
+        .relocate_prepare(mounted.request.clone(), &mounted.caller);
+    for target in [&mounted.old, &PathBuf::from("/etc/fstab")] {
+        assert!(
+            Command::new("/usr/bin/umount")
+                .arg(target)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::remove_dir(&mounted.old).unwrap();
+    std::fs::rename(&backing, &mounted.old).unwrap();
+    let refused = refused.unwrap_err();
+    assert!(refused.message.contains("nested Git"), "{refused:?}");
+    assert!(mounted.old.exists() && !mounted.new.exists());
 }
 
 #[test]
