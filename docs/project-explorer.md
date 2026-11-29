@@ -157,6 +157,12 @@ retry, so a successfully committed plan cannot lose its recovery proof.
 
 The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
+Relocation waits up to two minutes for Git's complete native worktree inventory.
+This observation can take tens of seconds in a repository with hundreds of
+checkouts. Use the supported finite-operation wait. The inventory still has
+its one-MiB output and 4096-worktree bounds; a timeout, failed command or excess
+output refuses the move without accepting partial membership.
+
 A same-filesystem rename of the complete repository can include real tracked
 submodules. New version-5 receipts require an unambiguous stage-zero gitlink,
 its tracked `.gitmodules` declaration, and a relative `.git` file pointing to
