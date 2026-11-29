@@ -156,7 +156,10 @@ fn plan(world: &World, old: &Path, new: &Path, label: &str) -> serde_json::Value
     let info = resolve_worktree(old, Some((world.caller.uid, world.caller.gid))).unwrap();
     let native = native_identity(&info).unwrap();
     let admin = world.old.join(".git").join(native.git_relative);
-    let scope=serde_json::json!([{"path":old,"include_ancestors":true},{"path":new,"include_ancestors":true},{"path":admin,"include_ancestors":false}]).to_string();
+    let scope = serde_json::to_string(
+        &storage_scopes(&[old.to_owned(), new.to_owned(), admin], false).unwrap(),
+    )
+    .unwrap();
     let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     let sql = format!("EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) {STORAGE_INTEREST_QUERY}");
     let raw = world
@@ -566,4 +569,37 @@ fn real_storage_interest_prefilter_preserves_every_existing_protection() {
             );
         }
     }
+}
+
+#[test]
+fn storage_refusal_diagnostics_never_forward_paths_or_untrusted_record_data() {
+    for raw in [
+        None,
+        Some(""),
+        Some("not-json"),
+        Some(
+            r#"{"artifact_id":"/private/source","job_id":"secret/value","interest":"/private/job","record_json":{"password":"do-not-disclose"}}"#,
+        ),
+    ] {
+        let error = storage_interest_refusal(raw);
+        assert!(error.message.contains("resource lease"));
+        let diagnostic: serde_json::Value = serde_json::from_str(&error.detail).unwrap();
+        assert_eq!(
+            diagnostic,
+            serde_json::json!({"artifact_id":null,"job_id":null,"interest":"unavailable"})
+        );
+        assert!(
+            !error.detail.contains("private")
+                && !error.detail.contains("password")
+                && !error.detail.contains("disclose")
+        );
+    }
+    let error = storage_interest_refusal(Some(
+        r#"{"artifact_id":"sa123","job_id":"sj456","interest":"shared_lock","locator":"/private/source"}"#,
+    ));
+    let diagnostic: serde_json::Value = serde_json::from_str(&error.detail).unwrap();
+    assert_eq!(
+        diagnostic,
+        serde_json::json!({"artifact_id":"sa123","job_id":"sj456","interest":"shared_lock"})
+    );
 }
