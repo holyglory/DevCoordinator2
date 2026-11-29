@@ -730,6 +730,25 @@ fn inactive_resources(
     Ok(())
 }
 
+// A parent-only receipt cannot rewrite another checkout's recorded identity.
+// Keep such nested interests intact until they have an explicit shared move.
+fn nested_registration_interest(
+    connection: &Connection,
+    worktree_id: &str,
+    old: &Path,
+    new: &Path,
+) -> Result<(), DatabaseError> {
+    let nested: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_id<>$1 AND repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(worktree_path,$2||'/')=1 OR strpos(worktree_path,$3||'/')=1) UNION ALL SELECT 1 FROM repositories WHERE strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1)",
+        (worktree_id, old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned()),
+        |row|row.get(0),
+    )?;
+    if nested {
+        return Err(blocked("a registered nested checkout requires its own coordinated identity-preserving relocation").into());
+    }
+    Ok(())
+}
+
 fn affected_paths(old: &Path, new: &Path, native: &PreparedNative) -> Vec<PathBuf> {
     let mut affected = vec![old.to_owned(), new.to_owned()];
     affected.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
@@ -768,6 +787,14 @@ fn inactive_at(
     native: &PreparedNative,
     physical_target: &Path,
 ) -> Result<(), DatabaseError> {
+    if native.fingerprint_version >= 5 {
+        nested_registration_interest(
+            connection,
+            &receipt.worktree_id,
+            Path::new(&receipt.old_path),
+            Path::new(&receipt.new_path),
+        )?;
+    }
     let observed = consumers::collect_relocated_for(
         connection,
         &receipt.repository_id,
@@ -981,6 +1008,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
+            if !copied {nested_registration_interest(connection,&request.worktree_id,&old,&new)?;}
             inactive_for(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1192,7 +1220,13 @@ impl Registry {
             installer_snapshots,
             copied,
             copy_proof: None,
-            fingerprint_version: if copied { 4 } else { 3 },
+            fingerprint_version: if copied {
+                4
+            } else if moves_repository_root {
+                5
+            } else {
+                3
+            },
             target: None,
             consumers: consumer_snapshots,
         };
@@ -1234,6 +1268,7 @@ impl Registry {
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
+            if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new)?;}
             inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected)?;
             consumers::assert_unchanged_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&native.consumers)?;
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
@@ -1302,6 +1337,13 @@ impl Registry {
         let old = Path::new(&receipt.old_path);
         let new = Path::new(&receipt.new_path);
         let affected = affected_paths(old, new, native);
+        if native.fingerprint_version >= 5 {
+            self.database
+                .read(|connection| {
+                    nested_registration_interest(connection, &receipt.worktree_id, old, new)
+                })
+                .map_err(db_error)?;
+        }
         crate::storage::ensure_relocation_inactive(&affected)?;
         let old_absent = crate::storage::fs::absent(old)?;
         if !old_absent
@@ -1820,6 +1862,14 @@ fn relocation_fingerprint(
 ) -> Result<String, ProtocolError> {
     if version == 3 {
         return fingerprint_v3::fingerprint(source, repository_root, native, execution_owner);
+    }
+    if version == 5 {
+        return fingerprint_v3::fingerprint_contained(
+            source,
+            repository_root,
+            native,
+            execution_owner,
+        );
     }
     if version > 3 {
         return Err(blocked(

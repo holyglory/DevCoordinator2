@@ -11,6 +11,7 @@ mod deployment_journey;
 mod installer;
 
 mod scoped;
+mod submodules;
 
 fn caller() -> Caller {
     assert_eq!(

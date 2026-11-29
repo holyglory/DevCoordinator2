@@ -7,6 +7,7 @@ use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use std::fs::File;
 
 mod packaged_marker;
+mod submodules;
 
 const MAX_ENTRIES: u64 = 1_000_000;
 const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
@@ -40,6 +41,7 @@ struct Tree<'a> {
     // Git's move/repair. Their destinations and metadata remain validated.
     repair_destination: Option<&'a Path>,
     physical_root: &'a Path,
+    submodules: &'a submodules::Graph,
 }
 
 fn names(directory: &File, budget: &Budget) -> Result<Vec<OsString>, ProtocolError> {
@@ -211,6 +213,11 @@ fn walk(
             ));
         }
         let kind = FileType::from_raw_mode(before.st_mode);
+        if tree.git && kind == FileType::Symlink && tree.submodules.administration(&child) {
+            return Err(blocked(
+                "submodule Git administration contains an external alias",
+            ));
+        }
         if directory_only && kind != FileType::Directory {
             return Err(blocked(
                 "nested Git repositories require separate reviewed relocation",
@@ -234,6 +241,7 @@ fn walk(
                 before.st_mode,
                 u64::try_from(before.st_size).unwrap_or(u64::MAX),
             )
+            && !(!tree.git && kind == FileType::RegularFile && tree.submodules.marker(&child))
             && !packaged_marker::verified(directory, &before, tree, &child, budget)?
         {
             return Err(blocked(
@@ -413,6 +421,25 @@ pub(super) fn fingerprint(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
+    fingerprint_version(source, repository_root, native, owner, 3)
+}
+
+pub(super) fn fingerprint_contained(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+) -> Result<String, ProtocolError> {
+    fingerprint_version(source, repository_root, native, owner, 5)
+}
+
+fn fingerprint_version(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    version: u32,
+) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
     let git_path = if linked {
@@ -440,11 +467,20 @@ pub(super) fn fingerprint(
         deadline: Instant::now() + REVIEW_TIME,
         buffer: vec![0_u8; 1024 * 1024],
     };
+    let submodules = if version == 5 && !linked {
+        submodules::Graph::capture(&source_directory, source, owner, &budget)?
+    } else {
+        submodules::Graph::default()
+    };
     let head = linked
         .then(|| checked_out_head(source, owner))
         .transpose()?;
     let mut digest = Sha256::new();
-    digest.update(b"dc2-inode-preserving-relocation-v3\0");
+    digest.update(if version == 5 {
+        b"dc2-inode-preserving-relocation-v5\0".as_slice()
+    } else {
+        b"dc2-inode-preserving-relocation-v3\0".as_slice()
+    });
     digest.update(if linked {
         b"linked\0".as_slice()
     } else {
@@ -460,6 +496,7 @@ pub(super) fn fingerprint(
             git: false,
             repair_destination: linked.then_some(git_path.as_path()),
             physical_root: source,
+            submodules: &submodules,
         },
         &mut digest,
         &mut budget,
@@ -480,6 +517,7 @@ pub(super) fn fingerprint(
             git: true,
             repair_destination: linked.then_some(source_marker.as_path()),
             physical_root: &git_path,
+            submodules: &submodules,
         },
         &mut digest,
         &mut budget,
@@ -496,6 +534,14 @@ pub(super) fn fingerprint(
         digest.update(b"\0checked-out-head\0");
         digest.update((head.len() as u64).to_be_bytes());
         digest.update(head);
+    }
+    if version == 5
+        && !linked
+        && submodules::Graph::capture(&source_directory, source, owner, &budget)? != submodules
+    {
+        return Err(blocked(
+            "contained submodule identity changed during review",
+        ));
     }
     let source_after = unix::fstat(&source_directory)
         .map_err(|_| blocked("relocation source changed during review"))?;
