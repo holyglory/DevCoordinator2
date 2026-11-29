@@ -120,6 +120,62 @@ struct Mount {
     target: PathBuf,
 }
 
+/// An existing checkout bind can be retargeted only when every namespace
+/// exposes its backing data through the declared binding or the backing path.
+/// This includes bindings of individual files under the checkout.
+pub(in super::super) fn check_checkout_mount_aliases(
+    device: &str,
+    root: &Path,
+    backing: &Path,
+    active: &Path,
+) -> Result<(), ProtocolError> {
+    let mut inspected = BTreeSet::new();
+    for process in
+        std::fs::read_dir("/proc").map_err(|_| fail("mount namespace inventory unavailable"))?
+    {
+        let process = process.map_err(|_| fail("mount namespace inventory incomplete"))?;
+        if process
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_none()
+        {
+            continue;
+        }
+        let directory = process.path();
+        let ns = match std::fs::metadata(directory.join("ns/mnt")) {
+            Ok(m) => (m.dev(), m.ino()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(fail("mount namespace identity could not be inspected")),
+        };
+        if inspected.contains(&ns) {
+            continue;
+        }
+        let Some(content) = read(&directory.join("mountinfo"))? else {
+            continue;
+        };
+        for mount in mounts(&content)?.iter().filter(|m| m.device == device) {
+            if let Ok(relative) = root.strip_prefix(&mount.root) {
+                let observed = mount.target.join(relative);
+                if observed != backing && observed != active {
+                    return Err(fail(
+                        "another mount namespace or alias still exposes this checkout",
+                    ));
+                }
+            } else if mount.root.starts_with(root) {
+                return Err(fail("a bind mount still exposes part of this checkout"));
+            }
+        }
+        inspected.insert(ns);
+    }
+    Ok(())
+}
+
 fn mounts(content: &str) -> Result<Vec<Mount>, ProtocolError> {
     content
         .lines()

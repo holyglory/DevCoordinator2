@@ -88,6 +88,9 @@ pub(super) fn verify(
     old: &Path,
     relocated: Option<&Path>,
     components: &mut [RelocationComponent],
+    allow_compose_rebind: bool,
+    expected_projects: &BTreeMap<String, String>,
+    current_generation: Option<u32>,
 ) -> Result<(), DatabaseError> {
     let declared = specification.get("components").cloned().ok_or_else(|| {
         DatabaseError::Domain(blocked(
@@ -290,7 +293,7 @@ pub(super) fn verify(
                 component.runtime_fingerprint = digest(&info);
             }
             (Some("compose"), Some(project)) => {
-                if project != crate::docker::compose_project(deployment, &component.name) {
+                if expected_projects.get(&component.name).map(String::as_str) != Some(project) {
                     return Err(blocked(
                         "deployment Compose project differs from its recorded identity",
                     )
@@ -316,9 +319,62 @@ pub(super) fn verify(
                             "deployment Compose container identity is unavailable",
                         ))
                     })?;
-                    verify_container_identity(
-                        &info, &identity, deployment, repository, worktree, component,
-                    )?;
+                    if allow_compose_rebind {
+                        let mut generation = component
+                            .generation
+                            .filter(|value| *value > 0)
+                            .or(current_generation)
+                            .ok_or_else(|| {
+                                DatabaseError::Domain(blocked(
+                                    "Compose generation identity is missing",
+                                ))
+                            })?;
+                        let native_root = info
+                            .pointer("/Config/Labels/com.docker.compose.project.working_dir")
+                            .and_then(serde_json::Value::as_str)
+                            .map(Path::new);
+                        if let Some(recorded) = info
+                            .pointer("/Config/Labels/devcoordinator2.generation")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .filter(|number| {
+                                generations.iter().any(|(candidate, path)| {
+                                    candidate == number && Some(path.as_path()) == native_root
+                                })
+                            })
+                        {
+                            generation = recorded;
+                        }
+                        let root = generations
+                            .iter()
+                            .find(|(_, path)| Some(path.as_path()) == native_root)
+                            .or_else(|| {
+                                generations.iter().find(|(number, _)| *number == generation)
+                            })
+                            .map(|(_, path)| path)
+                            .ok_or_else(|| {
+                                DatabaseError::Domain(blocked(
+                                    "Compose generation source is missing",
+                                ))
+                            })?;
+                        super::super::compose_rebind::owned_compose(
+                            &info,
+                            identity.as_str(),
+                            deployment,
+                            repository,
+                            worktree,
+                            &component.name,
+                            generation,
+                            project,
+                            root,
+                            &spec.compose_files,
+                        )
+                        .map_err(DatabaseError::Domain)?;
+                    } else {
+                        verify_container_identity(
+                            &info, &identity, deployment, repository, worktree, component,
+                        )?;
+                    }
                     if info
                         .pointer("/Config/Labels/com.docker.compose.project")
                         .and_then(serde_json::Value::as_str)
@@ -329,10 +385,35 @@ pub(super) fn verify(
                         )
                         .into());
                     }
-                    if value_bound(&info, old) {
+                    if value_bound(&info, old) && !allow_compose_rebind {
                         return Err(blocked("deployment Compose container still binds the old source path; recreate its binding before relocation").into());
                     }
-                    fingerprints.push(digest(&info));
+                    if value_bound(&info, old) {
+                        super::super::compose_rebind::classify(&info, old, generations)
+                            .map_err(DatabaseError::Domain)?;
+                        component.compose_rebind_required = true;
+                    }
+                    let mut proof = info.clone();
+                    if allow_compose_rebind {
+                        // Docker constructs Mounts from an unordered native
+                        // map. Preserve every mount field while hashing its
+                        // set in a deterministic order; list iteration order
+                        // is not part of a stopped container's identity.
+                        if let Some(mounts) = proof
+                            .get_mut("Mounts")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
+                            mounts.sort_by_key(serde_json::Value::to_string);
+                        }
+                        if let Some(fields) = proof.as_object() {
+                            for (key, value) in fields {
+                                component
+                                    .runtime_fields
+                                    .insert(format!("{}/{key}", fingerprints.len()), digest(value));
+                            }
+                        }
+                    }
+                    fingerprints.push(digest(&proof));
                     component.container_ids.push(identity.to_string());
                 }
                 component.runtime_fingerprint = digest(&serde_json::json!(fingerprints));

@@ -244,7 +244,11 @@ fn relocate_source_paths_with(
         let mut changed = false;
         let remap = |path: &mut std::path::PathBuf| {
             if let Ok(relative) = path.strip_prefix(old) {
-                *path = new.join(relative);
+                *path = if relative.as_os_str().is_empty() {
+                    new.to_path_buf()
+                } else {
+                    new.join(relative)
+                };
                 true
             } else {
                 false

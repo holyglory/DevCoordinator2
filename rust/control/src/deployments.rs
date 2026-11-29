@@ -1,6 +1,7 @@
 //! Deployment resolution, truthful status, observed control, and route changes.
 mod recovery;
 mod routing_recovery;
+pub(crate) mod source_rebind;
 mod wait;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1683,6 +1684,22 @@ impl Deployments {
             &target.worktree_id,
             &target.deployment_id,
         )?;
+        if delete_data
+            && self
+                .database
+                .read(|connection| {
+                    crate::repository::relocation::compose_rebind::retains_deployment(
+                        connection,
+                        &target.deployment_id,
+                    )
+                })
+                .map_err(database_error)?
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfigurationConflict,
+                "source-rebind recovery data is still retained; exact recovery retirement is required before a data-deleting deployment removal",
+            ));
+        }
         let row = target
             .row
             .clone()
@@ -3719,9 +3736,9 @@ impl Deployments {
                 Ok(("container".into(), identity.to_string()))
             }
             ComponentKind::Compose => {
-                let project = compose_project(&target.deployment_id, &component.name);
                 let context =
                     self.compose_context(target, component, generation_path, generation)?;
+                let project = context.project.clone();
                 let mut log = self
                     .files
                     .open_log_append(
@@ -4128,12 +4145,16 @@ impl Deployments {
                 .environment_path(&target.deployment_id, &component.name, generation)
                 .map_err(file_apply_error)?,
         );
-        Ok(ComposeContext {
-            project: compose_project(&target.deployment_id, &component.name),
-            files,
-            cwd: generation_path.to_owned(),
-            env_files,
-        })
+        self.rebound_compose_context(
+            target,
+            component,
+            ComposeContext {
+                project: compose_project(&target.deployment_id, &component.name),
+                files,
+                cwd: generation_path.to_owned(),
+                env_files,
+            },
+        )
     }
 
     fn prove_health(
@@ -4518,14 +4539,49 @@ impl Deployments {
                 let Some(specification) = specification else {
                     return Ok(());
                 };
-                let context =
-                    self.compose_context(target, specification, generation_path, generation)?;
-                self.docker.compose_stop(&context).map_err(runtime_error)?;
+                let pending = self
+                    .database
+                    .read(|connection| {
+                        crate::repository::relocation::compose_rebind::pending_stop_ids(
+                            connection,
+                            &target.deployment_id,
+                            &specification.name,
+                            identity,
+                        )
+                    })
+                    .map_err(database_error)?;
+                let project = if let Some(ids) = pending {
+                    let expected = ids.into_iter().collect::<BTreeSet<_>>();
+                    let actual = self
+                        .docker
+                        .compose_container_ids(identity)
+                        .map_err(runtime_error)?
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<BTreeSet<_>>();
+                    if expected != actual {
+                        return Err(ProtocolError::new(
+                            ErrorCode::ConfigurationConflict,
+                            "pending Compose stop inventory changed; preserve unrecognized containers",
+                        ));
+                    }
+                    for id in expected {
+                        self.docker
+                            .stop_container(&ExactContainerId::parse(id).map_err(runtime_error)?)
+                            .map_err(runtime_error)?;
+                    }
+                    identity.to_owned()
+                } else {
+                    let context =
+                        self.compose_context(target, specification, generation_path, generation)?;
+                    self.docker.compose_stop(&context).map_err(runtime_error)?;
+                    context.project
+                };
                 if specification.is_finite_workload() {
                     let state = self
                         .docker
                         .compose_state(
-                            &context.project,
+                            &project,
                             &specification.services,
                             &specification.finite_services,
                             &BTreeSet::new(),

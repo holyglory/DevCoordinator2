@@ -9,7 +9,10 @@ use std::process::Command;
 mod copied;
 mod deployment_journey;
 mod installer;
+mod mounted;
+mod mounted_compose;
 
+mod compose_journey;
 mod scoped;
 mod storage_inventory;
 
@@ -171,6 +174,7 @@ impl World {
             new_path: new.to_string_lossy().into_owned(),
             expected_checkout_revision: 1,
             idempotency_key: "move-source-v1".into(),
+            allow_stopped_compose_rebind: false,
         };
         Self {
             _temporary: temporary,
