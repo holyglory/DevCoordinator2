@@ -375,6 +375,20 @@ enum JourneyDocsCommand {
 
 #[derive(Debug, Subcommand)]
 enum InstallCommand {
+    /// Review the current runtime against an independently rebuilt private release.
+    ActiveRuntimePlan {
+        #[arg(long)]
+        rebuilt_manifest: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+    },
+    /// Reconcile only the protected runtime manifest using the exact reviewed plan.
+    ActiveRuntimeApply {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        plan_digest: String,
+    },
     /// Reconnect the edge to the exact installed daemon's verified source commit.
     RepairEdgeSource {
         #[arg(long, default_value = "/etc/devcoordinator2/install-manifest.json")]
@@ -2093,6 +2107,14 @@ fn audit_archive_stamp() -> Result<String, String> {
 fn run_install(command: InstallCommand) -> ExitCode {
     use devcoordinator2_tooling::install::{self, HostRunner};
     let result = match command {
+        InstallCommand::ActiveRuntimePlan {
+            rebuilt_manifest,
+            plan,
+        } => install::active_runtime::host_config(rebuilt_manifest)
+            .and_then(|config| install::active_runtime::plan(&config, &plan, &HostRunner)),
+        InstallCommand::ActiveRuntimeApply { plan, plan_digest } => {
+            install::active_runtime::apply(&plan, &plan_digest, &HostRunner)
+        }
         InstallCommand::TlsRenewalConfigure { lineage } => {
             devcoordinator2_tooling::edge_tls::configure(&lineage, SOURCE_COMMIT, &HostRunner)
                 .and_then(|receipt| {

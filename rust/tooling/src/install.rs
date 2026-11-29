@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 #[path = "install/edge_source.rs"]
 pub mod edge_source;
+pub mod active_runtime;
 #[path = "install/postgres.rs"]
 pub mod postgres;
 
