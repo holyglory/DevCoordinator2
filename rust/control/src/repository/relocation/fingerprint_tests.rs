@@ -368,6 +368,16 @@ fn v3_pins_the_whole_target_tree_and_full_root_git_state() {
 fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
     use std::os::unix::net::UnixListener;
     let fixture = Fixture::new();
+    fs::write(
+        fixture.root.join(".devcoordinator"),
+        b"ordinary source file\n",
+    )
+    .unwrap();
+    for version in [3, 5] {
+        fixture.fingerprint(&fixture.root, version).unwrap();
+    }
+    assert!(!super::terminal_ipc::prepare(&fixture.root).unwrap());
+    fs::remove_file(fixture.root.join(".devcoordinator")).unwrap();
     let nested = fixture.root.join("nested");
     fs::create_dir(&nested).unwrap();
     for text in [
@@ -406,29 +416,46 @@ fn v3_does_not_skip_nested_repositories_or_observed_special_files() {
     fs::remove_file(nested.join(".git")).unwrap();
     let scratch = fixture.root.join(".devcoordinator/test/current/scratch");
     fs::create_dir_all(&scratch).unwrap();
-    let socket = scratch.join("diagnostic.socket");
+    let socket = scratch.join("dotnet-diagnostic-123-456-socket");
     let listener = UnixListener::bind(&socket).unwrap();
-    assert!(
-        fixture
-            .fingerprint(&fixture.root, 3)
-            .unwrap_err()
-            .message
-            .contains("special file")
-    );
+    for version in [3, 5] {
+        assert!(
+            fixture
+                .fingerprint(&fixture.root, version)
+                .unwrap_err()
+                .message
+                .contains("special file")
+        );
+    }
     drop(listener);
     fs::remove_file(socket).unwrap();
-    let pipe =
-        std::ffi::CString::new(scratch.join("diagnostic.pipe").as_os_str().as_bytes()).unwrap();
+    let pipe = std::ffi::CString::new(
+        scratch
+            .join("clr-debug-pipe-123-456-in")
+            .as_os_str()
+            .as_bytes(),
+    )
+    .unwrap();
     // SAFETY: the fixture path is NUL-free and mkfifo only creates this exact
     // disposable entry. The descriptor walker must refuse it without opening.
     assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-    assert!(
-        fixture
-            .fingerprint(&fixture.root, 3)
-            .unwrap_err()
-            .message
-            .contains("special file")
-    );
+    for version in [3, 5] {
+        assert!(
+            fixture
+                .fingerprint(&fixture.root, version)
+                .unwrap_err()
+                .message
+                .contains("special file")
+        );
+    }
+    fs::remove_file(scratch.join("clr-debug-pipe-123-456-in")).unwrap();
+    fs::remove_dir(&scratch).unwrap();
+    fs::create_dir(fixture.root.join("ordinary-scratch")).unwrap();
+    std::os::unix::fs::symlink("../../../ordinary-scratch", &scratch).unwrap();
+    for version in [3, 5] {
+        fixture.fingerprint(&fixture.root, version).unwrap();
+    }
+    assert!(!super::terminal_ipc::prepare(&fixture.root).unwrap());
 }
 
 #[test]

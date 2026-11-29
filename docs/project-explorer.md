@@ -157,6 +157,12 @@ retry, so a successfully committed plan cannot lose its recovery proof.
 
 The copy operation uses generation-bearing file handles, full process and mount inspection, and readable ACLs and extended attributes. Run it from the trusted local host. A missing prerequisite keeps the original or the verified copy available for recovery.
 
+Relocation waits up to two minutes for Git's complete native worktree inventory.
+This observation can take tens of seconds in a repository with hundreds of
+checkouts. Use the supported finite-operation wait. The inventory still has
+its one-MiB output and 4096-worktree bounds; a timeout, failed command or excess
+output refuses the move without accepting partial membership.
+
 A same-filesystem rename of the complete repository can include real tracked
 submodules. New version-5 receipts require an unambiguous stage-zero gitlink,
 its tracked `.gitmodules` declaration, and a relative `.git` file pointing to
@@ -176,6 +182,26 @@ This submodule support does not permit cross-device copy retirement or a
 linked-checkout move whose submodule administration remains outside that move.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
+
+A physical same-filesystem rename can preserve stale Linux .NET diagnostic
+sockets and debugger FIFOs in the exact `.devcoordinator/test/current/scratch`
+directory. New version-6 receipts require a consistent terminal governed run,
+its original plan, report and history, and complete owner-matched PID/start-tick
+triplets. Log finalization must be closed and the existing run lease must be
+idle; the producer must have exited. Inspection checks open descriptors,
+deleted aliases, mounts and UNIX socket filesystem identities across process
+and retained network namespaces. An unavailable observation blocks the move.
+Legacy socket names truncated at the 107-byte Linux pathname boundary must
+match the full FIFO names and the original plan's source path exactly.
+
+The move preserves these entries, their native identities and every retained
+run file. It neither starts a replacement test nor deletes scratch. Verification
+repeats the live-use checks and rejects replaced endpoints. Ordinary pipes,
+sockets, devices, unknown names, active producers, extra links, changed owners
+and unverified run evidence retain their refusal. Version 6 also retains the
+existing Git and contained-submodule checks. Existing version-1 through
+version-5 receipts are unchanged; cross-device copies and bind retargets do
+not gain this special-file support.
 
 For an existing directory bind mount, preparation can return
 `retarget_bind_mount`. The backing directory and its Git data stay on the
