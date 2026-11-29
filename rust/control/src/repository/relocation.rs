@@ -632,6 +632,8 @@ struct PreparedNative {
     retained_history: Vec<retained_history::History>,
     #[serde(default)]
     allow_unbound_failed_process: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_receipt: Option<crate::storage::evidence::expired_run::Proof>,
 }
 
 impl PreparedNative {
@@ -737,7 +739,45 @@ fn existing_request(
             blocked("relocation idempotency key already names a different exact move").into(),
         );
     }
-    Ok(Some(load_relocation(connection, &id)?.receipt))
+    let existing = load_relocation(connection, &id)?;
+    if matches!(existing.receipt.state.as_str(), "prepared" | "verified") {
+        retained_authority(connection, &existing.receipt, &existing.native)?;
+        if let Some(proof) = &existing.native.retention_receipt {
+            let old = Path::new(&existing.receipt.old_path);
+            let source = if crate::storage::fs::absent(old).map_err(DatabaseError::Domain)? {
+                Path::new(&existing.receipt.new_path)
+            } else {
+                old
+            };
+            terminal_ipc::assert_retained_run_absent(source, &proof.run_id)
+                .map_err(DatabaseError::Domain)?;
+        }
+    }
+    Ok(Some(existing.receipt))
+}
+
+fn retained_authority(
+    connection: &Connection,
+    receipt: &api::Receipt,
+    native: &PreparedNative,
+) -> Result<(), DatabaseError> {
+    if (native.fingerprint_version == 8) != native.retention_receipt.is_some() {
+        return Err(blocked("stored retained terminal run profile is inconsistent").into());
+    }
+    if let Some(proof) = &native.retention_receipt {
+        if native.copied
+            || native.bind.is_some()
+            || proof.repository_id != receipt.repository_id
+            || proof.worktree_id != receipt.worktree_id
+            || proof.original_root != Path::new(&receipt.old_path)
+        {
+            return Err(
+                blocked("retained terminal run identity differs from the relocation").into(),
+            );
+        }
+        crate::storage::evidence::expired_run::unchanged(connection, proof)?;
+    }
+    Ok(())
 }
 
 fn inactive(connection: &Connection, repository_id: &str) -> Result<(), DatabaseError> {
@@ -1031,6 +1071,7 @@ fn inactive_native(
     receipt: &api::Receipt,
     native: &PreparedNative,
 ) -> Result<(), DatabaseError> {
+    retained_authority(connection, receipt, native)?;
     if native.fingerprint_version < 3 {
         inactive(connection, &receipt.repository_id)?;
         return consumers::assert_unchanged(connection, &receipt.repository_id, &native.consumers);
@@ -1362,11 +1403,24 @@ impl Registry {
         // directory can preserve contained submodule administration. A bind
         // retarget and a cross-device copy retain their established proofs.
         #[cfg(target_os = "linux")]
-        let terminal_runtime_ipc = !copied && bind.is_none() && terminal_ipc::prepare(&old)?;
+        let retention_candidate = if !copied && bind.is_none() {
+            terminal_ipc::retained_run_candidate(&old)?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let retention_candidate: Option<String> = None;
+        #[cfg(target_os = "linux")]
+        let terminal_runtime_ipc = !copied
+            && bind.is_none()
+            && retention_candidate.is_none()
+            && terminal_ipc::prepare(&old)?;
         #[cfg(not(target_os = "linux"))]
         let terminal_runtime_ipc = false;
         let fingerprint_version = if copied {
             4
+        } else if retention_candidate.is_some() {
+            8
         } else if terminal_runtime_ipc {
             6
         } else if moves_repository_root && bind.is_none() {
@@ -1606,13 +1660,40 @@ impl Registry {
             test_input_references,
             retained_history,
             allow_unbound_failed_process: !copied,
+            retention_receipt: None,
         };
+        if let Some(run_id) = retention_candidate.as_deref() {
+            native.retention_receipt = Some(
+                self.database
+                    .read(|connection| {
+                        crate::storage::evidence::expired_run::capture(
+                            connection,
+                            &repository_id,
+                            &worktree_id,
+                            &old,
+                            run_id,
+                        )
+                    })
+                    .map_err(db_error)?,
+            );
+        }
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
         let fingerprint = if copied {
             let proof = copy_transfer::prepare(&old, &new, &native, &relocation_id)?;
             let fingerprint = copy_transfer::fingerprint(&proof).to_owned();
             native.copy_proof = Some(proof);
             fingerprint
+        } else if fingerprint_version == 8 {
+            fingerprint_v3::fingerprint_terminal_retained(
+                &old,
+                &native.repository_root,
+                &native.identity,
+                (uid, gid),
+                native
+                    .retention_receipt
+                    .as_ref()
+                    .ok_or_else(|| blocked("retired terminal run proof is missing"))?,
+            )?
         } else {
             relocation_fingerprint(
                 &old,
@@ -1650,6 +1731,10 @@ impl Registry {
             inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind,native.draft_policy())?;
             let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
+            if let Some(proof)=&native.retention_receipt {
+                crate::storage::evidence::expired_run::unchanged(connection,proof)?;
+                terminal_ipc::assert_retained_run_absent(&old,&proof.run_id).map_err(DatabaseError::Domain)?;
+            }
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
             let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
@@ -1731,6 +1816,13 @@ impl Registry {
         if receipt.state == "cancelled" {
             return Err(blocked("relocation was cancelled"));
         }
+        if let Some(proof) = &native.retention_receipt {
+            self.database
+                .read(|connection| {
+                    crate::storage::evidence::expired_run::unchanged(connection, proof)
+                })
+                .map_err(db_error)?;
+        }
         // Old persisted copy plans must not reach the former destructive path.
         // A root inode and a previous hash do not pin the surviving contents
         // while an interrupted recursive source removal is recovered.
@@ -1739,7 +1831,7 @@ impl Registry {
                 "cross-filesystem relocation is unavailable; preserve both source and copy until a content-pinned recovery workflow is implemented",
             ));
         }
-        if native.fingerprint_version == 6 && (native.copied || native.bind.is_some()) {
+        if matches!(native.fingerprint_version, 6 | 8) && (native.copied || native.bind.is_some()) {
             return Err(blocked(
                 "terminal runtime IPC can be preserved only by a physical same-filesystem rename",
             ));
@@ -1872,6 +1964,17 @@ impl Registry {
                 })
                 .map_err(db_error)?;
             copy_transfer::fingerprint(proof).to_owned()
+        } else if native.fingerprint_version == 8 {
+            fingerprint_v3::fingerprint_terminal_retained(
+                new,
+                &expected_root,
+                &identity,
+                (native.owner_uid, native.owner_gid),
+                native
+                    .retention_receipt
+                    .as_ref()
+                    .ok_or_else(|| blocked("retired terminal run proof is missing"))?,
+            )?
         } else {
             relocation_fingerprint(
                 new,
@@ -2148,7 +2251,33 @@ impl Registry {
                 false,
             )?;
         }
+        if let Some(proof) = &stored.native.retention_receipt {
+            self.database
+                .read(|connection| {
+                    crate::storage::evidence::expired_run::unchanged(connection, proof)
+                })
+                .map_err(db_error)?;
+        }
+        if stored.native.fingerprint_version == 8 {
+            let observed = fingerprint_v3::fingerprint_terminal_retained(
+                Path::new(&stored.receipt.old_path),
+                &stored.native.repository_root,
+                &stored.native.identity,
+                (stored.native.owner_uid, stored.native.owner_gid),
+                stored
+                    .native
+                    .retention_receipt
+                    .as_ref()
+                    .ok_or_else(|| blocked("retired terminal proof missing"))?,
+            )?;
+            if observed != stored.receipt.fingerprint {
+                return Err(blocked(
+                    "restored terminal run differs from its prepared proof",
+                ));
+            }
+        }
         let cancelled=self.database.transaction(|connection|{
+            retained_authority(connection,&stored.receipt,&stored.native)?;
             let journals=connection.prepare("SELECT snapshot_json::text FROM relocation_consumers WHERE relocation_id=$1 ORDER BY deployment_id")?.query_map([&request.relocation_id],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
             let mut native=stored.native.clone();native.compose_rebind_journals=journals.into_iter().map(|value|serde_json::from_str(&value).map_err(|_|DatabaseError::Domain(blocked("saved recovery journal is invalid")))).collect::<Result<Vec<_>,_>>()?;
             connection.execute("UPDATE repository_relocations SET native_json=$2 WHERE relocation_id=$1",(&request.relocation_id,encode_native(&native)?))?;
@@ -2669,3 +2798,32 @@ pub(crate) fn preserved_payload_fingerprint(_: &Path) -> Result<String, Protocol
 
 #[cfg(all(test, target_os = "linux"))]
 mod fingerprint_tests;
+
+// Other Unix clients keep their existing unavailable-native-relocation
+// behavior. The new retained-run profile cannot introduce Linux-only symbol
+// references into those builds.
+#[cfg(not(target_os = "linux"))]
+mod terminal_ipc {
+    use super::*;
+    pub(super) fn assert_retained_run_absent(_: &Path, _: &str) -> Result<(), ProtocolError> {
+        Err(blocked(
+            "retained terminal IPC is unavailable on this platform",
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod fingerprint_v3 {
+    use super::*;
+    pub(super) fn fingerprint_terminal_retained(
+        _: &Path,
+        _: &Path,
+        _: &NativeIdentity,
+        _: (u32, u32),
+        _: &crate::storage::evidence::expired_run::Proof,
+    ) -> Result<String, ProtocolError> {
+        Err(blocked(
+            "retained terminal IPC is unavailable on this platform",
+        ))
+    }
+}
