@@ -134,6 +134,8 @@ macro_rules! ensure {
 mod database_lifecycle;
 #[path = "root_acceptance/deployment_diagnostics.rs"]
 mod deployment_diagnostics;
+#[path = "root_acceptance/directory_revalidation.rs"]
+mod directory_revalidation;
 #[path = "root_acceptance/request_responsiveness.rs"]
 mod request_responsiveness;
 #[path = "root_acceptance/storage.rs"]
@@ -7381,6 +7383,10 @@ fn cases() -> Vec<Case> {
         (
             "storage_automatic_policy_boundaries",
             storage_cases::automatic_policy_boundaries,
+        ),
+        (
+            "exact_owned_directory_revalidation_preserves_native_safety",
+            directory_revalidation::run,
         ),
         (
             "storage_real_files_and_protection",
