@@ -9,6 +9,7 @@ use std::process::Command;
 mod copied;
 mod deployment_journey;
 mod installer;
+mod mounted;
 
 mod scoped;
 
