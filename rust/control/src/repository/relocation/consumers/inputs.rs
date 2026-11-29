@@ -211,6 +211,12 @@ pub(super) fn verify(
     {
         return Err(blocked("saved deployment specification does not match its identity").into());
     }
+    let saved =
+        crate::repository_config::normalized_saved_specification(specification).map_err(|_| {
+            DatabaseError::Domain(blocked(
+                "saved deployment component specification is invalid",
+            ))
+        })?;
     let mut snapshots = Vec::new();
     let mut draft = None;
     let mut retained_current = None;
@@ -228,7 +234,7 @@ pub(super) fn verify(
             );
         }
         let canonical = declared.canonical(source_kind);
-        if root == source && canonical != *specification {
+        if root == source && canonical != saved {
             if !allow_draft {
                 return Err(blocked("deployment source configuration changed since apply; reconcile it before relocation").into());
             }
@@ -266,7 +272,7 @@ pub(super) fn verify(
     if let Some(draft) = draft {
         if retained_current
             .as_ref()
-            .is_some_and(|current| current != specification)
+            .is_some_and(|current| current != &saved)
         {
             return Err(blocked(
                 "retained applied configuration differs from its saved specification",

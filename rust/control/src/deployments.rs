@@ -5587,7 +5587,7 @@ fn stored_deployment_specification(row: &DeploymentRow) -> Result<DeploymentSpec
         build: Vec<String>,
         ttl_seconds: Option<u64>,
         public: bool,
-        components: Vec<ComponentSpec>,
+        components: serde_json::Value,
     }
     let saved: SavedSpec = serde_json::from_str(&row.spec_json).map_err(|_| {
         ProtocolError::new(
@@ -5612,7 +5612,14 @@ fn stored_deployment_specification(row: &DeploymentRow) -> Result<DeploymentSpec
         build: saved.build,
         ttl_seconds: saved.ttl_seconds,
         public: saved.public,
-        components: saved.components,
+        components: crate::repository_config::decode_saved_components(&saved.components).map_err(
+            |_| {
+                ProtocolError::new(
+                    ErrorCode::DeploymentActionFailed,
+                    "saved deployment specification is unavailable; preserve its exact historical inputs",
+                )
+            },
+        )?,
     })
 }
 
