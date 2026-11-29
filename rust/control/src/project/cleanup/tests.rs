@@ -432,7 +432,51 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
     let destination = fixture.checkout.join("public-translations");
     copy_translation_fixture(&source, &destination);
-    git(&fixture.checkout, &["add", "--", "public-translations"]);
+    for (path, contents) in [
+        (
+            ".npmrc",
+            "\nauto-install-peers=true\n\nstrict-peer-dependencies=false\n\n",
+        ),
+        (
+            "frontend/src/app/messages/page.tsx",
+            "export default function Page() { return <main>Messages</main>; }",
+        ),
+        (
+            "frontend/src/app/messages/[id]/page.tsx",
+            "export default function Page() { return <main>Message</main>; }",
+        ),
+        (
+            "frontend/src/app/messages/messages.css",
+            "main { display: block; }",
+        ),
+        (
+            "retirement/previous/frontend/messages/en/home.json",
+            r#"{"title":"Home"}"#,
+        ),
+        (
+            "retirement/2026-09-06-implementation/frontend/messages/en/admin.json",
+            r#"{"title":"Administration"}"#,
+        ),
+        (
+            "retirement/2026-09-06-implementation/frontend/app/[lang]/(public)/account/messages/page.tsx",
+            "export default function Page() { return <main>Account messages</main>; }",
+        ),
+    ] {
+        let path = fixture.checkout.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    git(
+        &fixture.checkout,
+        &[
+            "add",
+            "--",
+            "public-translations",
+            "frontend",
+            "retirement",
+            ".npmrc",
+        ],
+    );
     git(
         &fixture.checkout,
         &["commit", "-qm", "public translation source"],
@@ -551,6 +595,50 @@ fn copy_translation_fixture(source: &Path, destination: &Path) {
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_plan() {
+    // A committed public route can be clean when planned and still acquire
+    // private working bytes without changing its masked index or status.
+    {
+        let masked = CheckoutFixture::new();
+        let relative = "frontend/src/app/messages/page.tsx";
+        let route = masked.checkout.join(relative);
+        fs::create_dir_all(route.parent().unwrap()).unwrap();
+        fs::write(&route, "export default function Page() { return null; }\n").unwrap();
+        git(&masked.checkout, &["add", "--", relative]);
+        git(
+            &masked.checkout,
+            &["commit", "-qm", "public route before review"],
+        );
+        git(&masked.checkout, &["push", "-q", "origin", "feature"]);
+        git(
+            &masked.checkout,
+            &["update-index", "--skip-worktree", "--", relative],
+        );
+        let plan = masked.plan();
+        assert!(plan.ready && !plan.requires_approval, "{:?}", plan.targets);
+        let status = git(&masked.checkout, &["status", "--porcelain=v1"]);
+        assert!(status.is_empty());
+        let index = PathBuf::from(git(
+            &masked.checkout,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        ));
+        let index_before = crate::storage::fs::checkout_index_fingerprint(&index).unwrap();
+        let private = "fixture private working data after the clean plan\n";
+        fs::write(&route, private).unwrap();
+        assert_eq!(git(&masked.checkout, &["status", "--porcelain=v1"]), status);
+        assert_eq!(
+            crate::storage::fs::checkout_index_fingerprint(&index).unwrap(),
+            index_before
+        );
+        masked.assert_rejected(masked.start(&plan, None));
+        assert_eq!(fs::read_to_string(&route).unwrap(), private);
+        let fresh = masked.plan();
+        assert!(
+            fresh.targets[0]
+                .protections
+                .iter()
+                .any(|reason| reason == "protected_source_or_credentials")
+        );
+    }
     for (count, minimum) in [(64, 64 * 1024), (1024, 1024 * 1024)] {
         let large = CheckoutFixture::new();
         let (retained, bytes) = ignored_listing_fixture(&large, count);
@@ -757,6 +845,16 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
         "credentials",
         "auth-credentials",
         "tracked-auth-credentials",
+        "tracked-private-messages",
+        "untracked-file-in-message-route",
+        "masked-message-route-change",
+        "credential-in-npm-config",
+        "extra-npm-configuration",
+        "masked-npm-config",
+        "nested-npm-config",
+        "comment-in-npm-config",
+        "interpolated-npm-config",
+        "duplicate-npm-config",
         "nested",
         "primary",
         "locked",
@@ -782,6 +880,82 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                         &["commit", "-qm", "tracked credential fixture"],
                     );
                     git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                }
+            }
+            "credential-in-npm-config"
+            | "extra-npm-configuration"
+            | "masked-npm-config"
+            | "nested-npm-config"
+            | "comment-in-npm-config"
+            | "interpolated-npm-config"
+            | "duplicate-npm-config" => {
+                let public = "auto-install-peers=true\nstrict-peer-dependencies=false\n";
+                let credential =
+                    "//registry.example.invalid/:_authToken=fixture-secret-never-returned\n";
+                let extra = match scope {
+                    "credential-in-npm-config" => credential,
+                    "extra-npm-configuration" => "other-setting=true\n",
+                    "comment-in-npm-config" => "# fixture-secret-never-returned\n",
+                    "duplicate-npm-config" => "auto-install-peers=true\n",
+                    _ => "",
+                };
+                let relative = if scope == "nested-npm-config" {
+                    "frontend/.npmrc"
+                } else {
+                    ".npmrc"
+                };
+                let path = fixture.checkout.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let contents = if scope == "interpolated-npm-config" {
+                    public.replace("auto-install-peers=true", "auto-install-peers=${TOKEN}")
+                } else {
+                    format!("{public}{extra}")
+                };
+                fs::write(&path, contents).unwrap();
+                git(&fixture.checkout, &["add", "--", relative]);
+                git(
+                    &fixture.checkout,
+                    &["commit", "-qm", "package manager setting fixture"],
+                );
+                git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                if scope == "masked-npm-config" {
+                    git(
+                        &fixture.checkout,
+                        &["update-index", "--skip-worktree", "--", ".npmrc"],
+                    );
+                    fs::write(path, format!("{public}{credential}")).unwrap();
+                }
+            }
+            "tracked-private-messages"
+            | "untracked-file-in-message-route"
+            | "masked-message-route-change" => {
+                let path = if scope == "tracked-private-messages" {
+                    "private/messages/inbox.json"
+                } else {
+                    "frontend/src/app/messages/page.tsx"
+                };
+                let file = fixture.checkout.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, "tracked fixture").unwrap();
+                git(&fixture.checkout, &["add", "--", path]);
+                git(
+                    &fixture.checkout,
+                    &["commit", "-qm", "tracked messages fixture"],
+                );
+                git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                if scope == "untracked-file-in-message-route" {
+                    fs::write(
+                        file.with_file_name("inbox.json"),
+                        "fixture-secret-never-returned",
+                    )
+                    .unwrap();
+                }
+                if scope == "masked-message-route-change" {
+                    git(
+                        &fixture.checkout,
+                        &["update-index", "--skip-worktree", "--", path],
+                    );
+                    fs::write(file, "fixture-secret-never-returned").unwrap();
                 }
             }
             "nested" => {

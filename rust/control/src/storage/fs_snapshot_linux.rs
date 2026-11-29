@@ -1,6 +1,7 @@
 //! Content-bound checkout review using the same nofollow directory handles as
 //! removal. File bytes are hashed locally and never become plan content.
 use super::*;
+use crate::storage::checkout_sources::{SourceFile, SourceScope};
 use crate::storage::fs;
 use sha2::{Digest, Sha256};
 
@@ -214,6 +215,7 @@ struct SnapshotFile {
     parent: File,
     name: OsString,
     before: std::fs::Metadata,
+    source: Option<(SourceFile, Sha256, u64)>,
 }
 
 /// Resumable content proof: read a bounded number of bytes, then make a
@@ -236,9 +238,14 @@ pub struct CheckoutSnapshotCursor {
     measurement: super::Measurement,
     seen: HashSet<(u64, u64)>,
     completed: bool,
+    sources: SourceScope,
 }
 impl CheckoutSnapshotCursor {
     pub fn new(path: &Path) -> Result<Self, ProtocolError> {
+        Self::with_sources(path, SourceScope::default())
+    }
+
+    pub(crate) fn with_sources(path: &Path, sources: SourceScope) -> Result<Self, ProtocolError> {
         let root = open_directory(path)?;
         let metadata = root
             .metadata()
@@ -283,6 +290,7 @@ impl CheckoutSnapshotCursor {
             },
             seen: HashSet::from([root_identity]),
             completed: false,
+            sources,
         })
     }
     pub fn progress(&self) -> (u64, u64, u64) {
@@ -313,6 +321,10 @@ impl CheckoutSnapshotCursor {
                     .map_err(|_| unavailable("checkout_file_unreadable"))?;
                 if count > 0 {
                     self.content.update(&buffer[..count]);
+                    if let Some((_, digest, length)) = &mut pending.source {
+                        digest.update(&buffer[..count]);
+                        *length = length.saturating_add(count as u64);
+                    }
                     self.bytes = self.bytes.saturating_add(count as u64);
                     bytes += count;
                     continue;
@@ -321,6 +333,11 @@ impl CheckoutSnapshotCursor {
                     .map_err(|_| blocked("checkout_contents_changed"))?;
                 if !same_file(&pending.before, &after) {
                     return Err(blocked("checkout_contents_changed"));
+                }
+                if let Some((proof, digest, length)) = &pending.source
+                    && !proof.matches(pending.before.mode(), *length, &digest.clone().finalize())
+                {
+                    self.protected = true;
                 }
                 self.file = None;
                 continue;
@@ -411,7 +428,13 @@ impl CheckoutSnapshotCursor {
                     if inert { &frame.relative } else { &relative },
                     inert || kind == unix::FileType::Directory,
                 );
-            if protected {
+            let source = self.sources.file(&relative);
+            let source_allowed = match kind {
+                unix::FileType::Directory => self.sources.directory(&relative),
+                unix::FileType::RegularFile => source.is_some() && stat.st_nlink == 1,
+                _ => false,
+            };
+            if protected && !source_allowed {
                 self.protected = true;
                 continue;
             }
@@ -474,6 +497,7 @@ impl CheckoutSnapshotCursor {
                         parent,
                         name,
                         before,
+                        source: source.cloned().map(|proof| (proof, Sha256::new(), 0)),
                     });
                 }
                 unix::FileType::RegularFile => {}
@@ -509,7 +533,7 @@ fn proof_metadata(digest: &mut Sha256, relative: &Path, stat: &unix::Stat) {
     digest.update(stat.st_ctime.to_be_bytes());
     digest.update(stat.st_ctime_nsec.to_be_bytes());
 }
-fn same_file(before: &std::fs::Metadata, after: &unix::Stat) -> bool {
+pub(super) fn same_file(before: &std::fs::Metadata, after: &unix::Stat) -> bool {
     (
         before.dev(),
         before.ino(),
@@ -531,7 +555,14 @@ fn same_file(before: &std::fs::Metadata, after: &unix::Stat) -> bool {
     )
 }
 pub fn checkout_snapshot(path: &Path) -> Result<CheckoutSnapshot, ProtocolError> {
-    let mut cursor = CheckoutSnapshotCursor::new(path)?;
+    checkout_snapshot_with_sources(path, SourceScope::default())
+}
+
+pub(crate) fn checkout_snapshot_with_sources(
+    path: &Path,
+    sources: SourceScope,
+) -> Result<CheckoutSnapshot, ProtocolError> {
+    let mut cursor = CheckoutSnapshotCursor::with_sources(path, sources)?;
     loop {
         if let Some(result) =
             cursor.step(256, 4 * 1024 * 1024, std::time::Duration::from_millis(25))?

@@ -1,4 +1,5 @@
 //! One authority for discovery, safety, policy, manual and automatic cleanup.
+mod checkout_sources;
 pub(crate) mod evidence;
 pub mod fs;
 pub(crate) mod lifecycle;

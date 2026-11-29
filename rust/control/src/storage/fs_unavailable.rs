@@ -34,6 +34,12 @@ impl CheckoutSnapshotCursor {
     pub fn new(_: &Path) -> Result<Self, ProtocolError> {
         unsupported()
     }
+    pub(crate) fn with_sources(
+        _: &Path,
+        _: crate::storage::checkout_sources::SourceScope,
+    ) -> Result<Self, ProtocolError> {
+        unsupported()
+    }
     pub fn progress(&self) -> (u64, u64, u64) {
         (0, 0, 0)
     }
@@ -47,6 +53,19 @@ impl CheckoutSnapshotCursor {
     }
 }
 pub fn checkout_snapshot(_: &Path) -> Result<CheckoutSnapshot, ProtocolError> {
+    unsupported()
+}
+pub(crate) fn checkout_snapshot_with_sources(
+    _: &Path,
+    _: crate::storage::checkout_sources::SourceScope,
+) -> Result<CheckoutSnapshot, ProtocolError> {
+    unsupported()
+}
+pub(crate) fn remove_checkout_tree(
+    _: &Path,
+    _: (u64, u64),
+    _: &crate::storage::checkout_sources::SourceScope,
+) -> Result<(), ProtocolError> {
     unsupported()
 }
 pub fn checkout_index_fingerprint(_: &Path) -> Result<Option<String>, ProtocolError> {
