@@ -327,9 +327,10 @@ pub(super) fn verify(
                         continue;
                     }
                     Err(_) => {
-                        return Err(
-                            blocked("deployment container runtime identity is unavailable").into(),
-                        );
+                        return Err(blocked(
+                            "deployment container runtime identity is unavailable",
+                        )
+                        .into());
                     }
                 };
                 if !(allow_compose_rebind && component.state != "running") {
