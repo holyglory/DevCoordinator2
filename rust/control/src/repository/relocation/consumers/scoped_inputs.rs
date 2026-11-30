@@ -249,7 +249,19 @@ pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {
     let path = root
         .join(".devcoordinator/test/logs/runs")
         .join(&summary.run_id);
-    let run = crate::storage::fs::open_directory(&path).map_err(|_| fail())?;
+    let run = match crate::storage::fs::open_directory(&path) {
+        Ok(run) => run,
+        Err(error)
+            if error.code == devcoordinator2_api::ErrorCode::StorageBlocked
+                && error.message == "directory_identity_unavailable" =>
+        {
+            if crate::storage::fs::absent(&path.join("finalization.pending")).map_err(|_| fail())? {
+                return Ok(());
+            }
+            return Err(fail());
+        }
+        Err(_) => return Err(fail()),
+    };
     let finalization_pending = match rustix::fs::statat(
         &run,
         "finalization.pending",
@@ -370,6 +382,16 @@ mod tests {
         let log_path = terminal_run(&root, "t20261130T000000Z-no-lease");
         std::fs::remove_file(log_path.join("finalization.pending")).unwrap();
         std::fs::remove_file(log_path.join("active.lock")).unwrap();
+
+        quiet_test_input(&root).unwrap();
+    }
+
+    #[test]
+    fn quiet_test_input_accepts_terminal_summary_without_log_run_directory() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let log_path = terminal_run(&root, "t20261130T000000Z-no-log-run");
+        std::fs::remove_dir_all(log_path).unwrap();
 
         quiet_test_input(&root).unwrap();
     }
