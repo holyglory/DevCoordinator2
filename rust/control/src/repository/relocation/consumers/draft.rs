@@ -15,11 +15,15 @@ pub(super) fn applied_inputs(
     required_inputs: &[(u32, PathBuf)],
     components: &[RelocationComponent],
     old: &Path,
+    allow_stopped_rebind: bool,
 ) -> Result<String, DatabaseError> {
     if components.is_empty()
-        || components
-            .iter()
-            .any(|component| component.kind != "process")
+        || components.iter().any(|component| {
+            component.kind != "process"
+                && !(allow_stopped_rebind
+                    && component.kind == "postgres"
+                    && component.state == "stopped")
+        })
     {
         return Err(blocked(
             "unapplied draft relocation currently requires exact stopped process components",
