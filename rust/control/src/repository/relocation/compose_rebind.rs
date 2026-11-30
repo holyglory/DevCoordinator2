@@ -223,10 +223,23 @@ pub(crate) fn owned_compose(
         .iter()
         .map(|file| root.join(file))
         .collect::<std::collections::BTreeSet<_>>();
+    let working_directories = files
+        .iter()
+        .filter_map(|file| Path::new(file).parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| root.join(parent))
+        .collect::<std::collections::BTreeSet<_>>();
+    let actual_working_directory = labels
+        .get("com.docker.compose.project.working_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let working_directory_matches = actual_working_directory.as_deref().is_some_and(|actual| {
+        actual == root || (working_directories.len() == 1 && working_directories.contains(actual))
+    });
     let hash = labels["com.docker.compose.config-hash"]
         .as_str()
         .unwrap_or("");
-    if labels["com.docker.compose.project.working_dir"].as_str() != root.to_str()
+    if !working_directory_matches
         || actual != expected
         || expected.is_empty()
         || hash.len() != 64
@@ -240,6 +253,40 @@ pub(crate) fn owned_compose(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_compose_accepts_a_shared_config_subdirectory() {
+        let root = Path::new("/tmp/skydive-smtp");
+        let info = serde_json::json!({
+            "Id": "container-id",
+            "State": {"Running": false, "Paused": false, "Restarting": false},
+            "Config": {"Labels": {
+                "com.docker.compose.project": "compose-project",
+                "com.docker.compose.project.config_files": "/tmp/skydive-smtp/deploy/compose.yml",
+                "com.docker.compose.project.working_dir": "/tmp/skydive-smtp/deploy",
+                "com.docker.compose.config-hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "com.docker.compose.service": "smtp"
+            }}
+        });
+        owned_compose(
+            &info,
+            "container-id",
+            "deployment-id",
+            "repository-id",
+            "worktree-id",
+            "smtp",
+            11,
+            "compose-project",
+            root,
+            &["deploy/compose.yml".to_owned()],
+        )
+        .unwrap();
+    }
 }
 
 /// Admit only typed host bind sources inside this move or a recorded retained
