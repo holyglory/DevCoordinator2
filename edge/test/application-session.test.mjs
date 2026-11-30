@@ -31,6 +31,10 @@ before(async () => {
       res.writeHead(401, { 'content-type': 'application/json', 'set-cookie': ['kaizen_session=; Path=/; Max-Age=0', 'dc2_session=overwrite; Path=/', 'dc_flow=overwrite; Path=/'] });
       return res.end('{"message":"The name or password is incorrect."}');
     }
+    if (req.url === '/auth/google/start' || req.url === '/auth/google/callback' || req.url === '/auth/sign-out') {
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'kaizen_session=application-owned; Path=/' });
+      return res.end(JSON.stringify({ applicationRoute: req.url }));
+    }
     if (req.url === '/forbidden') { res.writeHead(403, { 'content-type': 'application/json' }); return res.end('{"message":"Permission required."}'); }
     if (req.headers.cookie?.includes('kaizen_session=valid')) {
       res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"name":"founder"}');
@@ -85,6 +89,16 @@ test('PWA static assets bypass the edge redirect while application routes stay p
   const protectedResponse = await request('/api/auth/me', { edgeCookie: '' });
   assert.equal(protectedResponse.status, 302);
   assert.match(protectedResponse.headers.location, /^\/auth\/login/);
+});
+
+test('public application authentication routes reach the application', async () => {
+  for (const route of ['/auth/google/start', '/auth/google/callback', '/auth/sign-out']) {
+    const response = await request(route, { host: 'public.example.test', edgeCookie: '' });
+    assert.equal(response.status, 200, `${route}: ${response.body}`);
+    assert.deepEqual(JSON.parse(response.body), { applicationRoute: route });
+    assert.equal(response.headers.location, undefined);
+    assert.deepEqual(response.headers['set-cookie'], ['kaizen_session=application-owned; Path=/']);
+  }
 });
 
 test('invalid application sign-in keeps its error and only application cookies', async () => {
