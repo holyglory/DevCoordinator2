@@ -112,7 +112,7 @@ pub(super) fn configuration_inputs(
                     }
                 }
             }
-            Err(_) if raw_bound => {
+            Err(_) if raw_bound && !allow_stopped_rebind => {
                 return Err(blocked(
                     "deployment input ownership cannot be established from its declaration",
                 )
