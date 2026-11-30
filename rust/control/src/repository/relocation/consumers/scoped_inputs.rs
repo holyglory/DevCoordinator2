@@ -250,14 +250,6 @@ pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {
         .join(".devcoordinator/test/logs/runs")
         .join(&summary.run_id);
     let run = crate::storage::fs::open_directory(&path).map_err(|_| fail())?;
-    match rustix::fs::statat(
-        &run,
-        "finalization.pending",
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    ) {
-        Err(rustix::io::Errno::NOENT) => {}
-        _ => return Err(fail()),
-    }
     let lease = rustix::fs::openat(
         &run,
         "active.lock",
@@ -279,5 +271,117 @@ pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {
     }
     rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| fail())?;
+    // A terminal run can publish its summary before the private log cleanup
+    // completes. Once the run lease is demonstrably free, finish that cleanup
+    // through the TestRunStore before admitting a source move. The run data
+    // remains intact and a held lease still refuses the move above.
+    match rustix::fs::statat(
+        &run,
+        "finalization.pending",
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Err(rustix::io::Errno::NOENT) => {}
+        Ok(_) => crate::test_state::TestRunStore
+            .finish_log_finalization(root, &summary.run_id)
+            .map_err(|_| fail())?,
+        Err(_) => return Err(fail()),
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_state::{TestRunStore, initial_summary, terminal_status};
+    use devcoordinator2_api::results::TestStatus;
+    use devcoordinator2_executor_protocol::{ProofKind, ValidationTier};
+    use tempfile::tempdir;
+
+    fn terminal_run(root: &Path, run_id: &str) -> PathBuf {
+        let store = TestRunStore;
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let prepared = store.prepare(root, run_id, uid, gid).unwrap();
+        let mut summary = initial_summary(
+            run_id,
+            "all",
+            "2026-11-30T00:00:00Z",
+            uid,
+            "codex",
+            ProofKind::Complete,
+            Vec::new(),
+            None,
+            ValidationTier::Development,
+        );
+        terminal_status(
+            &mut summary,
+            TestStatus::Passed,
+            "2026-11-30T00:00:01Z".into(),
+            1.0,
+            Some(0),
+            None,
+        );
+        store
+            .write_summary(&prepared.current, &summary, uid, gid)
+            .unwrap();
+        prepared.log_path
+    }
+
+    #[test]
+    fn quiet_test_input_finishes_stale_terminal_finalization_after_free_lease() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let log_path = terminal_run(&root, "t20261130T000000Z-stale");
+        let pending = log_path.join("finalization.pending");
+        let retained_log = log_path.join("executor/stdout.log");
+        std::fs::write(&retained_log, b"retained evidence\n").unwrap();
+        assert!(pending.exists());
+
+        quiet_test_input(&root).unwrap();
+
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read(retained_log).unwrap(), b"retained evidence\n");
+    }
+
+    #[test]
+    fn quiet_test_input_keeps_pending_marker_when_terminal_lease_is_held() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let log_path = terminal_run(&root, "t20261130T000000Z-held");
+        let pending = log_path.join("finalization.pending");
+        let lease = std::fs::File::open(log_path.join("active.lock")).unwrap();
+        rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        assert!(quiet_test_input(&root).is_err());
+        assert!(pending.exists());
+    }
+
+    #[test]
+    fn quiet_test_input_rejects_running_summary_even_with_free_lease() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let store = TestRunStore;
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let prepared = store
+            .prepare(&root, "t20261130T000000Z-running", uid, gid)
+            .unwrap();
+        let summary = initial_summary(
+            "t20261130T000000Z-running",
+            "all",
+            "2026-11-30T00:00:00Z",
+            uid,
+            "codex",
+            ProofKind::Complete,
+            Vec::new(),
+            None,
+            ValidationTier::Development,
+        );
+        store
+            .write_summary(&prepared.current, &summary, uid, gid)
+            .unwrap();
+
+        assert!(quiet_test_input(&root).is_err());
+        assert!(prepared.log_path.join("finalization.pending").exists());
+    }
 }
