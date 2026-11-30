@@ -44,6 +44,7 @@ pub(super) fn configuration_inputs(
     source_kind: &str,
     old: &Path,
     relocated: Option<&Path>,
+    allow_stopped_rebind: bool,
 ) -> Result<ConfigurationInputs, DatabaseError> {
     let mut application_bound = false;
     let mut test_roots = Vec::new();
@@ -167,7 +168,7 @@ pub(super) fn configuration_inputs(
             test_roots.push(root);
         }
     }
-    if !test_roots.is_empty() && missing_required {
+    if !test_roots.is_empty() && missing_required && !allow_stopped_rebind {
         return Err(blocked(
             "test-only reference has missing applied or rollback deployment inputs",
         )
