@@ -217,6 +217,7 @@ pub(super) fn verify(
     allow_draft: bool,
     current: Option<u32>,
     scoped_configuration: bool,
+    allow_stopped_rebind: bool,
 ) -> Result<VerifiedInputs, DatabaseError> {
     if specification
         .get("name")
@@ -281,17 +282,19 @@ pub(super) fn verify(
                 && relative == Path::new(".devcoordinator.toml")
                 && scoped_bound(&bytes, &root, old)
             {
-                let view = crate::repository_config::deployment_input_view(
+                match crate::repository_config::deployment_input_view(
                     &relocated_path(&root, old, relocated),
                     &bytes,
                     name,
-                )
-                .map_err(|_| {
-                    DatabaseError::Domain(blocked(
-                        "retained deployment input ownership is unavailable",
-                    ))
-                })?;
-                super::scoped_inputs::application_bound(&view, &root, old)
+                ) {
+                    Ok(view) => super::scoped_inputs::application_bound(&view, &root, old),
+                    Err(_) if allow_stopped_rebind => false,
+                    Err(_) => {
+                        return Err(DatabaseError::Domain(blocked(
+                            "retained deployment input ownership is unavailable",
+                        )));
+                    }
+                }
             } else if scoped_configuration {
                 scoped_bound(&bytes, &root, old)
                     || scoped_bound(&bytes, logical.parent().unwrap(), old)
