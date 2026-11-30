@@ -250,7 +250,16 @@ pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {
         .join(".devcoordinator/test/logs/runs")
         .join(&summary.run_id);
     let run = crate::storage::fs::open_directory(&path).map_err(|_| fail())?;
-    let lease = rustix::fs::openat(
+    let finalization_pending = match rustix::fs::statat(
+        &run,
+        "finalization.pending",
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Err(rustix::io::Errno::NOENT) => false,
+        Ok(_) => true,
+        Err(_) => return Err(fail()),
+    };
+    let lease = match rustix::fs::openat(
         &run,
         "active.lock",
         rustix::fs::OFlags::RDONLY
@@ -260,7 +269,11 @@ pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {
         rustix::fs::Mode::empty(),
     )
     .map(std::fs::File::from)
-    .map_err(|_| fail())?;
+    {
+        Ok(lease) => lease,
+        Err(rustix::io::Errno::NOENT) if !finalization_pending => return Ok(()),
+        Err(_) => return Err(fail()),
+    };
     let metadata = lease.metadata().map_err(|_| fail())?;
     if !metadata.is_file()
         || metadata.len() != 0
@@ -275,16 +288,10 @@ pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {
     // completes. Once the run lease is demonstrably free, finish that cleanup
     // through the TestRunStore before admitting a source move. The run data
     // remains intact and a held lease still refuses the move above.
-    match rustix::fs::statat(
-        &run,
-        "finalization.pending",
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    ) {
-        Err(rustix::io::Errno::NOENT) => {}
-        Ok(_) => crate::test_state::TestRunStore
+    if finalization_pending {
+        crate::test_state::TestRunStore
             .finish_log_finalization(root, &summary.run_id)
-            .map_err(|_| fail())?,
-        Err(_) => return Err(fail()),
+            .map_err(|_| fail())?;
     }
     Ok(())
 }
@@ -354,6 +361,17 @@ mod tests {
 
         assert!(quiet_test_input(&root).is_err());
         assert!(pending.exists());
+    }
+
+    #[test]
+    fn quiet_test_input_accepts_terminal_run_without_lease_or_pending_marker() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let log_path = terminal_run(&root, "t20261130T000000Z-no-lease");
+        std::fs::remove_file(log_path.join("finalization.pending")).unwrap();
+        std::fs::remove_file(log_path.join("active.lock")).unwrap();
+
+        quiet_test_input(&root).unwrap();
     }
 
     #[test]
