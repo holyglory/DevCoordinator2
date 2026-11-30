@@ -317,16 +317,28 @@ pub(super) fn verify(
                 let identity = ExactContainerId::parse(identity.to_owned()).map_err(|_| {
                     DatabaseError::Domain(blocked("deployment container identity is invalid"))
                 })?;
-                let info = crate::docker::DockerCli::system()
-                    .inspect(&identity)
-                    .map_err(|_| {
-                        DatabaseError::Domain(blocked(
-                            "deployment container runtime identity is unavailable",
-                        ))
-                    })?;
-                verify_container_identity(
-                    &info, &identity, deployment, repository, worktree, component,
-                )?;
+                let info = match crate::docker::DockerCli::system().inspect(&identity) {
+                    Ok(info) => info,
+                    Err(_) if allow_compose_rebind && component.state != "running" => {
+                        component.compose_rebind_required = true;
+                        component.runtime_fingerprint = digest(&serde_json::json!({
+                            "missing_stopped_container": identity.to_string()
+                        }));
+                        continue;
+                    }
+                    Err(_) => {
+                        return Err(
+                            blocked("deployment container runtime identity is unavailable").into(),
+                        );
+                    }
+                };
+                if !(allow_compose_rebind && component.state != "running") {
+                    verify_container_identity(
+                        &info, &identity, deployment, repository, worktree, component,
+                    )?;
+                } else {
+                    component.compose_rebind_required = true;
+                }
                 if value_bound(&info, old) {
                     return Err(blocked("deployment container still binds the old source path; recreate its binding before relocation").into());
                 }
