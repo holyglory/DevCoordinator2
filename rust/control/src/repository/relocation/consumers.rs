@@ -487,6 +487,7 @@ pub(super) fn collect_for_at(
             draft_policy.enabled,
             current_generation,
             draft_policy.scoped_configuration,
+            allow_compose_rebind,
         )?;
         native::verify(
             &deployment_id,
