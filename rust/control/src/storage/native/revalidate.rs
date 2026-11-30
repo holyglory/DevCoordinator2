@@ -5,7 +5,10 @@ use crate::storage::{
     model::{Context, Locator, Record},
 };
 use devcoordinator2_api::{ProtocolError, storage as api};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default)]
 pub struct ReobserveCursor {
@@ -57,6 +60,135 @@ pub(super) fn adopted_generated(record: &Record, context: &Context) -> bool {
                 && configured.root.kind == record.artifact.kind
                 && configured.root.repository_id == record.artifact.repository_id
         })
+}
+
+fn regular_input(path: &Path) -> Result<(), ProtocolError> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| blocked("repository_dependency_scope_unverified"))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    if metadata.len() > 1_048_576 {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    Ok(())
+}
+
+fn repository_dependency_baseline(
+    record: &Record,
+    path: &Path,
+    root: &Path,
+    git: Option<&Path>,
+    context: &Context,
+) -> Result<String, ProtocolError> {
+    if record.artifact.kind != api::Kind::DependencyCache
+        || record.artifact.effect != api::Effect::Rebuildable
+        || record.discovered_effect != api::Effect::Rebuildable
+        || record.artifact.ownership != "cleanup_owned"
+        || !record.disposal_approved
+        || record.artifact.group_id.is_some()
+        || path.file_name().and_then(|name| name.to_str()) != Some("node_modules")
+    {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    let main = git.ok_or_else(|| blocked("repository_dependency_scope_unverified"))?;
+    let root_text = root
+        .to_str()
+        .ok_or_else(|| blocked("repository_dependency_scope_unverified"))?;
+    let repository = context
+        .repositories
+        .iter()
+        .find(|repository| {
+            repository.root == *main
+                && record.artifact.repository_id.as_ref() == Some(&repository.id)
+        })
+        .ok_or_else(|| blocked("repository_dependency_scope_unverified"))?;
+    if !context
+        .worktrees
+        .iter()
+        .any(|(id, checkout)| id == &repository.id && checkout == root)
+        || !path.starts_with(root)
+        || record.private_aliases.iter().any(|alias| alias != path)
+    {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    let membership = git_worktree_bytes(main, context)?;
+    if !membership.split(|byte| *byte == 0).any(|field| {
+        field
+            .strip_prefix(b"worktree ")
+            .and_then(|value| std::str::from_utf8(value).ok())
+            == Some(root_text)
+    }) {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    let common = |checkout: &Path| -> Result<PathBuf, ProtocolError> {
+        let bytes = git_bytes(
+            checkout,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            context,
+        )?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| blocked("repository_dependency_scope_unverified"))?;
+        let common = Path::new(text.trim_end_matches('\n'));
+        if !common.is_absolute() {
+            return Err(blocked("repository_dependency_scope_unverified"));
+        }
+        Ok(common.to_owned())
+    };
+    if fs::identity(&common(root)?)? != fs::identity(&common(main)?)? {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    let package_root = path
+        .parent()
+        .ok_or_else(|| blocked("repository_dependency_scope_unverified"))?;
+    let package = package_root.join("package.json");
+    regular_input(&package)?;
+    let lock_name = if package_root.join("package-lock.json").is_file() {
+        "package-lock.json"
+    } else if package_root.join("pnpm-lock.yaml").is_file() {
+        "pnpm-lock.yaml"
+    } else {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    };
+    let lock = package_root.join(lock_name);
+    regular_input(&lock)?;
+    let marker = if path.join(".package-lock.json").is_file() {
+        path.join(".package-lock.json")
+    } else if path.join(".modules.yaml").is_file() {
+        path.join(".modules.yaml")
+    } else {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    };
+    regular_input(&marker)?;
+    let relative = |file: &Path| -> Result<String, ProtocolError> {
+        file.strip_prefix(root)
+            .map_err(|_| blocked("repository_dependency_scope_unverified"))?
+            .to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| blocked("repository_dependency_scope_unverified"))
+    };
+    let package_relative = relative(&package)?;
+    let lock_relative = relative(&lock)?;
+    let tracked_package = git_bytes(root, &["ls-files", "-z", "--", &package_relative], context)?;
+    let tracked_lock = git_bytes(root, &["ls-files", "-z", "--", &lock_relative], context)?;
+    if tracked_package.is_empty() || tracked_lock.is_empty() {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    let package_hash = git_bytes(root, &["hash-object", "--", &package_relative], context)?;
+    let lock_hash = git_bytes(root, &["hash-object", "--", &lock_relative], context)?;
+    let marker_identity = fs::identity(path)?;
+    Ok(hash(
+        json(&(
+            root,
+            record.artifact.repository_id.as_ref(),
+            marker_identity,
+            package_relative,
+            package_hash,
+            lock_relative,
+            lock_hash,
+        ))?
+        .as_bytes(),
+    ))
 }
 
 impl ReobserveCursor {
@@ -150,6 +282,11 @@ impl HostBackend {
             let main = git.ok_or_else(|| blocked("git_owner_unknown"))?;
             self.revalidation_membership(record, path, main, context)?;
             return self.worktree_baseline(path, main, context);
+        }
+        if record.artifact.kind == api::Kind::DependencyCache
+            && path.file_name().and_then(|name| name.to_str()) == Some("node_modules")
+        {
+            return repository_dependency_baseline(record, path, root, git, context);
         }
         // A disposal annotation alone cannot invent a directory scope. Bind
         // this exact child to its still-registered physical root and owner.

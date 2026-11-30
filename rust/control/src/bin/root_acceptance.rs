@@ -7427,6 +7427,10 @@ fn cases() -> Vec<Case> {
             directory_revalidation::internal_hardlinks,
         ),
         (
+            "repository_owned_node_dependencies_revalidate_and_cleanup",
+            directory_revalidation::repository_dependencies,
+        ),
+        (
             "storage_real_files_and_protection",
             storage_cases::real_files_and_protection,
         ),

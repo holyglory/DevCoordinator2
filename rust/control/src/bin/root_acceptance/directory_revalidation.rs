@@ -320,6 +320,13 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
 
 #[path = "directory_revalidation/hardlinks.rs"]
 mod hardlinks;
+
+#[path = "directory_revalidation/repository_dependencies.rs"]
+mod repository_dependencies;
 pub(super) fn internal_hardlinks(world: &mut World) -> Result<(), String> {
     hardlinks::run(world)
+}
+
+pub(super) fn repository_dependencies(world: &mut World) -> Result<(), String> {
+    repository_dependencies::run(world)
 }
