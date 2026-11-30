@@ -29,7 +29,9 @@ values and diagnostics remain escaped data and never enter catalogs.
   change and every 5 s.
 - Hosts: `<label>.<base domain>` routes to the published port; the console
   host (`console.<base domain>` by default) serves `/auth/*`, `/healthz`,
-  the Console (Phase 7), and the `/api/v3/<operation>` bridge.
+  the Console (Phase 7), and the `/api/v3/<operation>` bridge. A deployment
+  host keeps its own route namespace, including application-owned `/auth/*`
+  sign-in, provider callback, and sign-out paths.
 - Authorization per request: `auth: public` routes proxy without sign-in;
   authenticated routes require a session whose identity is an owner or
   holds any grant for that exact `deployment_id`. Revocation is effective on
@@ -38,8 +40,8 @@ values and diagnostics remain escaped data and never enter catalogs.
   authenticated deployment route when the request is a direct loopback
   request carrying `X-DevCoordinator2-Agent: 1`; this does not apply to the
   Console API or to requests with forwarding or cross-origin browser headers.
-- Sign-in: `/auth/start` → identity provider → `/auth/callback` on the
-  console host; the edge then asks the daemon to admit the identity
+- Sign-in on the Console host: `/auth/start` → identity provider →
+  `/auth/callback`; the edge then asks the daemon to admit the identity
   (`user.accept_invitation`, trusted only because the edge's Unix uid is the
   configured `DEVCOORDINATOR2_EDGE_UID`). A session is issued regardless;
   what it may reach is decided by the route document and the daemon.

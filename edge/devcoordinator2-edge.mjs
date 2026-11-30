@@ -336,8 +336,13 @@ export async function createEdge(config, { log = console } = {}) {
       if (url.pathname === '/requests' || url.pathname === '/requests/') req.url = '/tickets-public.html';
       return consoleStatic.handle(req,res);
     }
-    if (url.pathname.startsWith('/auth/')) return handleAuth(req, res, url, host);
-    if (host === config.consoleHost) return handleConsole(req, res, url);
+    // The Console owns authentication on its own host. Deployment hosts are
+    // matched below and may expose application-owned authentication routes,
+    // including provider callbacks and sign-out paths under /auth/.
+    if (host === config.consoleHost) {
+      if (url.pathname.startsWith('/auth/')) return handleAuth(req, res, url, host);
+      return handleConsole(req, res, url);
+    }
     const doc = store.current();
     const route = doc.routes.find((r) => r.domain === host);
     if (!route) return writePage(res, pages.forRequest(req).renderNotFound({ host }));
