@@ -355,6 +355,7 @@ pub(super) fn collect_for_at(
                 &source,
                 old,
                 relocated,
+                allow_compose_rebind,
             )?)
         } else {
             None
