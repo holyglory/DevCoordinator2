@@ -51,9 +51,7 @@ impl Plan {
                         record.artifact.kind,
                         devcoordinator2_api::storage::Kind::BuildOutput
                             | devcoordinator2_api::storage::Kind::DependencyCache
-                    )
-                    && record.artifact.effect == devcoordinator2_api::storage::Effect::Unknown
-                    && record.discovered_effect == devcoordinator2_api::storage::Effect::Unknown;
+                    );
                 if crate::storage::fs::absent(&path).map_err(DatabaseError::Domain)? {
                     if stale_candidate {
                         continue;
