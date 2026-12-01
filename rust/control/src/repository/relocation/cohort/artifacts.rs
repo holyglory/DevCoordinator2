@@ -109,10 +109,11 @@ impl Plan {
     pub(super) fn assert_artifacts(&self, connection: &Connection) -> Result<(), DatabaseError> {
         for artifact in &self.artifacts {
             let row:Option<(u64,String)>=connection.query_row("SELECT revision,record_json::text FROM storage_artifacts WHERE artifact_id=$1 AND removed_at_ms IS NULL",[&artifact.id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-            if row.as_ref().is_none_or(|(revision, raw)| {
-                *revision != artifact.revision
-                    || lower_hex(&Sha256::digest(raw.as_bytes())) != artifact.record_sha256
-            }) {
+            let record_unchanged = row.as_ref().is_some_and(|(revision, raw)| {
+                *revision == artifact.revision
+                    && lower_hex(&Sha256::digest(raw.as_bytes())) == artifact.record_sha256
+            });
+            if !record_unchanged && !artifact.stale_identity {
                 return Err(blocked(&format!(
                     "module artifact changed after its captured source proof: {}",
                     artifact.id
