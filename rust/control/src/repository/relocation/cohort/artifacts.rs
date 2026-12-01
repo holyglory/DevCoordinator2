@@ -34,7 +34,6 @@ impl Plan {
                 else {
                     return Err(blocked("module artifact locator is not a directory").into());
                 };
-                let directory = Directory::capture(&path).map_err(DatabaseError::Domain)?;
                 let mut query=connection.prepare("SELECT association_id,revision,bound_device,bound_inode FROM project_checkout_artifacts WHERE artifact_id=$1 AND active ORDER BY association_id")?;
                 let associations = query
                     .query_map([&id], |row| {
@@ -46,8 +45,7 @@ impl Plan {
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                let stale_identity = (directory.device, directory.inode) != (device, inode)
-                    && associations.is_empty()
+                let stale_candidate = associations.is_empty()
                     && !record.artifact.protected
                     && matches!(
                         record.artifact.kind,
@@ -56,6 +54,19 @@ impl Plan {
                     )
                     && record.artifact.effect == devcoordinator2_api::storage::Effect::Unknown
                     && record.discovered_effect == devcoordinator2_api::storage::Effect::Unknown;
+                if crate::storage::fs::absent(&path).map_err(DatabaseError::Domain)? {
+                    if stale_candidate {
+                        continue;
+                    }
+                    return Err(blocked(&format!(
+                        "module artifact directory is absent: {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                let directory = Directory::capture(&path).map_err(DatabaseError::Domain)?;
+                let stale_identity =
+                    (directory.device, directory.inode) != (device, inode) && stale_candidate;
                 if (directory.device, directory.inode) != (device, inode) && !stale_identity {
                     return Err(blocked(
                         "module artifact native identity was replaced; preserve the registered original association",
