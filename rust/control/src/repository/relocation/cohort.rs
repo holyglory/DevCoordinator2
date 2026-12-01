@@ -235,6 +235,8 @@ struct Artifact {
     new: PathBuf,
     directory: Directory,
     associations: Vec<(String, u64, String, String)>,
+    #[serde(default)]
+    stale_identity: bool,
 }
 
 fn inventory_error() -> ProtocolError {
