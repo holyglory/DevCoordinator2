@@ -2299,10 +2299,11 @@ impl Registry {
                 if changed!=1 {return Err(blocked("registered repository root changed before relocation commit").into());}
             }
             rebind_native(connection,receipt,&stored.native,&target)?;
+            let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
+            if let Some(group)=&stored.native.module_group { group.repair_stale_artifacts(connection, now_ms)?; }
             if let Some(group)=&stored.native.module_group {group.commit_members(connection,&receipt.relocation_id,&receipt.project_id,&now,&caller.actor())?;}
             update_project_paths(connection,receipt,&now,&caller.actor())?;
             retained_history::commit(connection,receipt,&stored.native.retained_history,stored.native.owner_uid,&now,&caller.actor())?;
-            let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
             if let Some((source,target))=&copied_artifacts {crate::storage::relocate_copied_source_paths(connection,old,new,&receipt.relocation_id,now_ms,source,target)?;}
             else {crate::storage::relocate_source_paths(connection,old,new,&receipt.relocation_id,now_ms)?;}
             connection.execute("INSERT INTO registry_path_aliases(old_path,repository_id,worktree_id,new_path,relocation_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",(&receipt.old_path,&receipt.repository_id,&receipt.worktree_id,&receipt.new_path,&receipt.relocation_id,&now))?;

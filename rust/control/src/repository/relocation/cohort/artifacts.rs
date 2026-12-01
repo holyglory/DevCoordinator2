@@ -35,9 +35,6 @@ impl Plan {
                     return Err(blocked("module artifact locator is not a directory").into());
                 };
                 let directory = Directory::capture(&path).map_err(DatabaseError::Domain)?;
-                if (directory.device, directory.inode) != (device, inode) {
-                    return Err(blocked("module artifact native identity was replaced; preserve the registered original association").into());
-                }
                 let mut query=connection.prepare("SELECT association_id,revision,bound_device,bound_inode FROM project_checkout_artifacts WHERE artifact_id=$1 AND active ORDER BY association_id")?;
                 let associations = query
                     .query_map([&id], |row| {
@@ -49,6 +46,22 @@ impl Plan {
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
+                let stale_identity = (directory.device, directory.inode) != (device, inode)
+                    && associations.is_empty()
+                    && !record.artifact.protected
+                    && matches!(
+                        record.artifact.kind,
+                        devcoordinator2_api::storage::Kind::BuildOutput
+                            | devcoordinator2_api::storage::Kind::DependencyCache
+                    )
+                    && record.artifact.effect == devcoordinator2_api::storage::Effect::Unknown
+                    && record.discovered_effect == devcoordinator2_api::storage::Effect::Unknown;
+                if (directory.device, directory.inode) != (device, inode) && !stale_identity {
+                    return Err(blocked(
+                        "module artifact native identity was replaced; preserve the registered original association",
+                    )
+                    .into());
+                }
                 if associations
                     .iter()
                     .any(|(_, _, d, i)| d != &device.to_string() || i != &inode.to_string())
@@ -69,6 +82,7 @@ impl Plan {
                     old: path,
                     directory,
                     associations,
+                    stale_identity,
                 });
             }
         }
@@ -108,6 +122,73 @@ impl Plan {
                 .directory
                 .unchanged(physical)
                 .map_err(DatabaseError::Domain)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::repository::relocation) fn repair_stale_artifacts(
+        &self,
+        connection: &Connection,
+        now_ms: u64,
+    ) -> Result<(), DatabaseError> {
+        for artifact in self
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.stale_identity)
+        {
+            let row: Option<(u64, String)> = connection
+                .query_row(
+                    "SELECT revision,record_json::text FROM storage_artifacts WHERE artifact_id=$1 AND removed_at_ms IS NULL",
+                    [&artifact.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((revision, raw)) = row else {
+                return Err(blocked("stale module artifact disappeared before commit").into());
+            };
+            if revision != artifact.revision
+                || lower_hex(&Sha256::digest(raw.as_bytes())) != artifact.record_sha256
+            {
+                return Err(
+                    blocked("module artifact changed after its captured source proof").into(),
+                );
+            }
+            let mut record: crate::storage::model::Record = serde_json::from_str(&raw)
+                .map_err(|_| DatabaseError::Domain(blocked("module artifact record is invalid")))?;
+            let crate::storage::model::Locator::Directory { device, inode, .. } =
+                &mut record.locator
+            else {
+                return Err(blocked("module artifact locator is not a directory").into());
+            };
+            *device = artifact.directory.device;
+            *inode = artifact.directory.inode;
+            record.resource_key = format!("fs:{}:{}", device, inode);
+            record.artifact.filesystem_id = Some(format!("fs-{}", device));
+            record.artifact.verified_at_ms = None;
+            record.artifact.deletable = false;
+            record.artifact.automatic_eligible = false;
+            record
+                .blockers
+                .push("source_relocated_revalidation_required".into());
+            record.blockers.sort();
+            record.blockers.dedup();
+            record.artifact.revision = revision
+                .checked_add(1)
+                .ok_or_else(|| DatabaseError::Domain(blocked("storage_revision_exhausted")))?;
+            record.update_sequence = record.update_sequence.saturating_add(1);
+            record.fingerprint = crate::storage::hash(
+                crate::storage::json(&record.locator)
+                    .map_err(DatabaseError::Domain)?
+                    .as_bytes(),
+            );
+            let encoded = crate::storage::json(&record).map_err(DatabaseError::Domain)?;
+            let updated = connection.execute(
+                "UPDATE storage_artifacts SET record_json=$1,revision=$2,updated_at_ms=$3 WHERE artifact_id=$4 AND revision=$5",
+                crate::database::params![encoded, record.artifact.revision as i64, now_ms as i64, artifact.id, revision as i64],
+            )?;
+            if updated != 1 {
+                return Err(blocked("stale module artifact changed during commit").into());
+            }
         }
         Ok(())
     }
