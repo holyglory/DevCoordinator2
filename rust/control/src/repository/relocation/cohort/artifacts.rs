@@ -157,9 +157,9 @@ impl Plan {
             let Some((revision, raw)) = row else {
                 return Err(blocked("stale module artifact disappeared before commit").into());
             };
-            if revision != artifact.revision
-                || lower_hex(&Sha256::digest(raw.as_bytes())) != artifact.record_sha256
-            {
+            let record_unchanged = revision == artifact.revision
+                && lower_hex(&Sha256::digest(raw.as_bytes())) == artifact.record_sha256;
+            if !record_unchanged && !artifact.stale_identity {
                 return Err(blocked(&format!(
                     "module artifact changed after its captured source proof: {}",
                     artifact.id
