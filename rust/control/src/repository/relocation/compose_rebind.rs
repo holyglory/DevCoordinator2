@@ -429,15 +429,8 @@ impl Registry {
             ));
         }
         let info = resolve_worktree(old, Some((native.owner_uid, native.owner_gid)))?;
-        if native_identity(&info)? != native.identity
-            || relocation_fingerprint(
-                old,
-                &native.repository_root,
-                &native.identity,
-                native.fingerprint_version,
-                (native.owner_uid, native.owner_gid),
-            )? != stored.receipt.fingerprint
-        {
+        let fingerprint = native.fingerprint(old, &native.repository_root, &native.identity)?;
+        if native_identity(&info)? != native.identity || fingerprint != stored.receipt.fingerprint {
             return Err(blocked(
                 "the original source no longer matches its prepared content and identity",
             ));
