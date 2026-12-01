@@ -314,13 +314,18 @@ pub(super) fn verify(
                 component.runtime_fingerprint = digest(&serde_json::json!([values, environments]));
             }
             (Some("container"), Some(identity)) => {
+                let stopped_rebind_container = allow_compose_rebind
+                    && component.state != "running"
+                    && component.kind != "postgres";
                 let identity = ExactContainerId::parse(identity.to_owned()).map_err(|_| {
                     DatabaseError::Domain(blocked("deployment container identity is invalid"))
                 })?;
                 let info = match crate::docker::DockerCli::system().inspect(&identity) {
                     Ok(info) => info,
-                    Err(_) if allow_compose_rebind && component.state != "running" => {
-                        component.compose_rebind_required = true;
+                    Err(_) if stopped_rebind_container || component.kind == "postgres" => {
+                        if stopped_rebind_container {
+                            component.compose_rebind_required = true;
+                        }
                         component.runtime_fingerprint = digest(&serde_json::json!({
                             "missing_stopped_container": identity.to_string()
                         }));
@@ -333,11 +338,11 @@ pub(super) fn verify(
                         .into());
                     }
                 };
-                if !(allow_compose_rebind && component.state != "running") {
+                if !stopped_rebind_container && component.kind != "postgres" {
                     verify_container_identity(
                         &info, &identity, deployment, repository, worktree, component,
                     )?;
-                } else {
+                } else if stopped_rebind_container {
                     component.compose_rebind_required = true;
                 }
                 if value_bound(&info, old) {
