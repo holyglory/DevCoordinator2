@@ -13,7 +13,10 @@ const MAX_ENTRIES: u64 = 1_000_000;
 const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
-const REVIEW_TIME: Duration = Duration::from_secs(30 * 60);
+// Large, already-authorized cohorts can contain thousands of generated
+// artifacts. Keep the review bounded while allowing the native walk and
+// database proof to finish on a busy shared host.
+const REVIEW_TIME: Duration = Duration::from_secs(2 * 60 * 60);
 // The new legacy-history classification is deliberately bounded separately
 // from complete checkout preservation. Larger retained datasets remain intact
 // and require their own reviewed history move; no directory is skipped.
@@ -32,7 +35,7 @@ impl Budget {
     fn check(&self) -> Result<(), ProtocolError> {
         if Instant::now() >= self.deadline {
             return Err(blocked(
-                "relocation fingerprint reached its thirty-minute review deadline; no new proof was accepted",
+                "relocation fingerprint reached its two-hour review deadline; no new proof was accepted",
             ));
         }
         Ok(())
