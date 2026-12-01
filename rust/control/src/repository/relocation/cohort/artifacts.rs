@@ -113,9 +113,11 @@ impl Plan {
                 *revision != artifact.revision
                     || lower_hex(&Sha256::digest(raw.as_bytes())) != artifact.record_sha256
             }) {
-                return Err(
-                    blocked("module artifact changed after its captured source proof").into(),
-                );
+                return Err(blocked(&format!(
+                    "module artifact changed after its captured source proof: {}",
+                    artifact.id
+                ))
+                .into());
             }
             let rows=connection.prepare("SELECT association_id,revision,bound_device,bound_inode FROM project_checkout_artifacts WHERE artifact_id=$1 AND active ORDER BY association_id")?.query_map([&artifact.id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
             if rows != artifact.associations {
@@ -158,9 +160,11 @@ impl Plan {
             if revision != artifact.revision
                 || lower_hex(&Sha256::digest(raw.as_bytes())) != artifact.record_sha256
             {
-                return Err(
-                    blocked("module artifact changed after its captured source proof").into(),
-                );
+                return Err(blocked(&format!(
+                    "module artifact changed after its captured source proof: {}",
+                    artifact.id
+                ))
+                .into());
             }
             let mut record: crate::storage::model::Record = serde_json::from_str(&raw)
                 .map_err(|_| DatabaseError::Domain(blocked("module artifact record is invalid")))?;
@@ -196,7 +200,11 @@ impl Plan {
                 crate::database::params![encoded, record.artifact.revision as i64, now_ms as i64, artifact.id, revision as i64],
             )?;
             if updated != 1 {
-                return Err(blocked("stale module artifact changed during commit").into());
+                return Err(blocked(&format!(
+                    "stale module artifact changed during commit: {}",
+                    artifact.id
+                ))
+                .into());
             }
         }
         Ok(())
