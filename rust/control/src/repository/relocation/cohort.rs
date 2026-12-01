@@ -55,9 +55,10 @@ struct Directory {
 impl Directory {
     fn capture(path: &Path) -> Result<Self, ProtocolError> {
         if path.canonicalize().ok().as_deref() != Some(path) {
-            return Err(blocked(
-                "module cohort requires exact physical directories without aliases",
-            ));
+            return Err(blocked(&format!(
+                "module cohort requires exact physical directories without aliases: {}",
+                path.display()
+            )));
         }
         let directory = crate::storage::fs::open_directory(path)?;
         let metadata = directory
