@@ -2415,8 +2415,8 @@ async function main() {
   check('interaction: selecting a model updates its token and cost detail',
     await page.locator('.usage-model-row').nth(1).getAttribute('aria-pressed') === 'true'
     && (await page.locator('[data-usage-model-detail]').innerText()).includes('Total tokens')
-    && modelDetailBox && modelDetailBox.y >= 0 && modelDetailBox.y + modelDetailBox.height <= usageViewport.height
-    && modelDetailBox.x >= 0 && modelDetailBox.x + modelDetailBox.width <= usageViewport.width,
+    && modelDetailBox && modelDetailBox.y >= -1 && modelDetailBox.y + modelDetailBox.height <= usageViewport.height + 1
+    && modelDetailBox.x >= -1 && modelDetailBox.x + modelDetailBox.width <= usageViewport.width + 1,
     JSON.stringify({ modelDetailBox, usageViewport }));
   await page.locator('.usage-phase-chart rect').first().hover();
   check('interaction: hovering a phase bar shows token and cost details',

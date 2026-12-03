@@ -324,7 +324,13 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   await openProjectView(page,'tests');
   await page.locator('.test-result').first().waitFor();
   if (viewport.width <= 760) {
-    verify('narrow layout puts results before the repository drawer', !await page.locator('#project-rail').isVisible() && (await page.locator('.test-result').first().boundingBox()).y < 330);
+    // Paging re-renders the list. Read the laid-out row in the same frame
+    // that proves it is visible, including when a page has just arrived.
+    const firstResultY = await page.waitForFunction(() => {
+      const bounds = document.querySelector('.test-result')?.getBoundingClientRect();
+      return bounds?.height ? {y:bounds.y} : null;
+    }).then(result => result.jsonValue());
+    verify('narrow layout puts results before the project drawer', !await page.locator('#project-rail').isVisible() && firstResultY.y < 330);
     await page.click('[data-project-toggle]');
     verify('repository drawer focuses search', await page.locator('[data-project-search]:focus').count() === 1);
     verify('open phone drawer keeps background controls inactive', await page.locator('#project-rail').getAttribute('aria-modal') === 'true' && await page.locator('#project-rail').getAttribute('role') === 'dialog' && await page.locator('.workspace-content').evaluate(element => element.inert));
