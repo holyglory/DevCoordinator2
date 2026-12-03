@@ -1265,19 +1265,50 @@ The linked Coordinator UI outcome `p7ccc884f14da8f25` records the private eviden
 | Shared-surface audit receipt, `audit-receipt.json` | `2c23bc8e8659457f780d6a405e3eb04d78e6f78cb0ac4cfc28073e1a85e67247` |
 
 **final result: blocked**. The shared server needs a verified recovery path before it can serve the candidate. Once it does, repeat the rendered comparison on that server, verify the installed source and obtain the qualified delivery receipt.
-## Unified project shell navigation — 2026-12-02
+## Unified project shell navigation
 
-The selected Product Design continuation is option 2 for the Console project
-shell. Coordinator retains the single light desktop window as sketch
-`sa0f8f5fdf2bdd167` in the `console-project-shell` collection, SHA-256
+The owner selected option 2, the light desktop Sketches collection with a
+searchable Projects rail and a shared project directory. Coordinator retains the
+original as sketch `sa0f8f5fdf2bdd167`, SHA-256
 `77ab5629de4f05976bda19000418e43fc6271c7619056610db448d8487f2ec89`.
-The target shows a persistent Projects rail, a project directory grouped by
-Source, Work, Delivery, Quality, Design, and Knowledge, and a reachable
-Sketches destination inside the selected project.
 
-The implementation keeps host-wide destinations in the Console menu and resolves
-project features through `#/projects/<project_id>?view=<view>`. Legacy exact links
-remain supported. Formal browser verification, the manual screenshot receipt,
-the Product Design audit, and live source identity checks are still required for
-the final handoff. Preliminary evidence belongs under the Coordinator run and
-the navigation verification evidence directory, not this summary.
+On 2026-12-03 the shared HTTPS Console served review commit
+`1b60581ef8ced3c094eb75b0fd23393539315a41`. Two fresh formal runs covered the
+empty collection and expanded search filters at 390, 760, 1050, 1440 and 1487
+pixels in light and dark themes. All 20 checks passed, and the separate manual
+review accepted every viewport and full-page screenshot pair. The largest
+content paint over those local shared-server visits was 276 ms.
+
+### Product Design audit
+
+1. Open Projects. The searchable rail and the project chooser displayed authorized projects.
+2. Select a project. Its name appeared above Overview and its row was highlighted in the rail.
+3. Open Copies. The active Source link changed and the same project stayed selected.
+4. Choose Design → Sketches. The gallery opened directly. Its search and Details controls appeared above the empty collection message.
+5. Open Details. Current selection, Legacy archive, State and Theme were readable. Escape closed the filters and returned focus to Details.
+6. Switch to a project with published sketches. The title and highlighted rail row changed, Sketches stayed active, and the new collection contained cards.
+7. Go back and reload. The first project's empty gallery and selected link returned.
+8. Open Project views on a phone. Overview and all six groups fit in the viewport. Sketches remained identified by its underline and current-page state.
+9. Open Projects on the phone. The drawer took keyboard focus at Find project and exposed the selected project.
+
+At the artwork's 1487 × 1058 viewport, the rendered rail was 247 pixels wide.
+The project directory began at y=146, the search row at y=404 and the empty
+message at y=466. The header, active indicators and group order matched the
+reference. Real project names and collection counts came from the shared
+Console. The selected reference depicts the light desktop state. Dark and
+compact states were reviewed against the same navigation behavior. Account
+identity and private record content were masked in retained captures.
+
+The audit found one P3 difference. The desktop Console brand and menu button
+are slightly smaller than in the artwork. Both remain legible and operable.
+There were no P0, P1 or P2 findings. Earlier testing found two issues that were
+corrected before this comparison. Links now stay readable when the pane is
+narrow and outgoing project controls become inert while a new project loads.
+
+The light formal run is `formal-web-ui-mx783w84-93625f2f`. The dark formal
+run is `formal-web-ui-mx7842qc-420101ad`. Their manual receipts and all nine
+journey captures are retained in the same project evidence bundle. The
+desktop comparison image SHA-256 is
+`8d053cbcb89224e3953fb23057f5bb4c056dbe9c481ba181ecd92a37d3b4e275`.
+
+final result: passed

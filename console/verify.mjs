@@ -944,12 +944,6 @@ async function startFakeDaemon(dir) {
         }
         if (scenario.workspacePaging && req.params.after_repository_id) {
           if (!mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
-          if (scenario.projectContextPagingFixture) {
-            return reply({ ok: true, data: {
-              repositories: [{ repository_id: 'r-later', root_path: '/repo-later', display_name: 'later-repo', registered_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-01T00:00:00Z', archived_at: null, archived_by_uid: null, archive_note: null, merged_into_repository_id: null, worktrees: [] }],
-              next_repository_id: null,
-            } });
-          }
           return reply({ ok: true, data: { repositories: [], next_repository_id: null } });
         }
         if (scenario.workspaceLongList) {

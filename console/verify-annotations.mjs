@@ -1,13 +1,14 @@
 import path from 'node:path';
+import { isolateScenario } from './verify-workspace.mjs';
 
 export async function verifyAnnotations({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
   const verify = (name, success, detail = '') => check(`Annotations ${theme} ${viewport.width}: ${name}`, success, detail);
-  daemon.setScenario(scenario);
+  await isolateScenario(page, daemon, scenario);
   await page.addInitScript((selectedTheme) => localStorage.setItem('dc2-theme', selectedTheme), theme);
   await page.goto(`${baseUrl}#/plan/r0123456789abcdef`);
   await page.locator('.plan-context').waitFor();
   daemon.setEvidenceImage(await page.screenshot({ type: 'png' }), viewport.width, viewport.height);
-  await page.goto(`${baseUrl}#/tests/t20260101T000100Z-def456`);
+  await page.goto(`${baseUrl}#/tests/t20260101T000100Z-def456?worktree=w2&image=${'1'.repeat(64)}`);
   await page.locator('#evidence-image:not([hidden])').waitFor();
   await page.screenshot({ path: path.join(output, `annotation-arrival-${theme}-${viewport.width}.png`), mask: [page.locator('#who-email')] });
   await page.screenshot({ path: path.join(output, `annotation-arrival-${theme}-${viewport.width}-full.png`), fullPage: true, mask: [page.locator('#who-email')] });

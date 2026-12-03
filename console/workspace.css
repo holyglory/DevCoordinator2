@@ -411,8 +411,11 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 .project-context { margin-inline-end: 22px; padding: 19px 0 30px 26px; border-bottom: 1px solid var(--line); }
 .project-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; min-width: 0; }
 .project-title { min-width: 0; font-size: 28px; line-height: 1.35; font-weight: 650; letter-spacing: -.035em; overflow-wrap: anywhere; }
-.evidence-shell .project-title { max-inline-size: 100%; }
+.evidence-shell .project-title { max-inline-size: calc(100% - 54px); }
 .evidence-shell .project-title a { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container project-pane (min-width:850px) {
+  .evidence-shell .project-directory { margin-top: 15px; }
+}
 .project-title:empty { display: none; }
 .project-context:has(.project-title:empty) { display:none; }
 .project-repository-picker { margin-inline-start: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; max-width: 100%; }
@@ -481,6 +484,7 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
   [data-project-shell] .mockup-gallery .mockup-heading h1, [data-project-shell] .mockup-gallery .mockup-heading h1>a { font-size: 22px; }
 }
 @container project-pane (max-width:849px) {
+  .evidence-shell .project-title { flex: 1 1 8rem; }
   [data-project-directory-toggle] { display: inline-flex; }
   .project-context { display: block; padding: 12px 0 10px; margin-inline: 14px; }
   .project-title { font-size: 20px; }
@@ -496,6 +500,18 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
   .project-group-label { margin: 0; font-size: 11px; }
   .project-directory.is-open .project-feature-group { padding-block: 6px; border-bottom: 1px solid var(--line); }
   .project-directory.is-open .project-feature-group:last-child { border-bottom: 0; }
+}
+/* The evidence viewer stacks its journey controls below 1050px of content.
+   On shorter screens, leave room for the capture and show the current group. */
+@media (max-height:900px) {
+  @container project-pane (min-width:850px) and (max-width:1049px) {
+    .evidence-shell [data-project-directory-toggle] { display: inline-flex; margin-inline-start: auto; }
+    .evidence-shell .project-title { flex: 1 1 12rem; }
+    .evidence-shell .project-directory:not(.is-open) { display: block; margin-top: 8px; }
+    .evidence-shell .project-directory:not(.is-open) .project-feature-group:not(.is-current) { display: none; }
+    .evidence-shell .project-directory:not(.is-open) .is-current { display: flex; align-items: center; gap: 14px; padding: 0; border: 0; }
+    .evidence-shell .project-directory:not(.is-open) .project-group-label { margin: 0; }
+  }
 }
 @media(max-width:600px) {
   .top .host-menu-label, .top .host-menu-chevron { display: none; }
