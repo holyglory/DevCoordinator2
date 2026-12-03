@@ -419,7 +419,7 @@ window.DevCoordinatorProjectShell = (() => {
         projects = []; query = ''; cursor = ''; loading = false; loaded = false; issue = ''; search.value = '';
       }
       scope = { repository: next.repositoryId, branch: next.params?.get('branch'), checkout: next.params?.get('checkout') };
-      title.innerHTML = next.project ? `<a href="${esc(nav.projectHref(next.projectId, 'overview'))}">${esc(next.project.name)}</a>` : '';
+      title.innerHTML = next.project ? `<a href="${esc(nav.projectHref(next.projectId, 'overview'))}" title="${esc(next.project.name)}">${esc(next.project.name)}</a>` : '';
       directory.hidden = !next.project;
       directoryToggle.hidden = !next.project;
       const rows = next.repositories || [];

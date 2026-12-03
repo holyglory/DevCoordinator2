@@ -529,8 +529,8 @@ async function startFakeDaemon(dir) {
     findings: finding ? [{ severity: 'warning', rule: finding }] : [],
     screenshots: { viewport: evidenceImage(imageId), full_page: evidenceImage(`${imageId.slice(0, 63)}f`, 'full-page') },
   });
-  const evidenceResult = () => ({
-    repository_id: REPO, worktree_id: 'w1', run_id: TEST_RUN, status: 'available',
+  const evidenceResult = (repositoryId, worktreeId, runId) => ({
+    repository_id:repositoryId, worktree_id:worktreeId, run_id:runId, status:'available',
     bundles: [{ formal_run_id: 'formal-web-ui-fixture', generated_at: new Date().toISOString(),
       browser: 'playwright-managed-browser', check: 'formal-ui', phase: 'check', case: null,
       coverage: { checked_pages: 4, planned_pages: 4, failed: false, readiness_eligible: false },
@@ -808,18 +808,25 @@ async function startFakeDaemon(dir) {
       } });
       if (cmd === 'test.evidence.lookup') {
         if (scenario.identity !== 'owner@example.test') return reply({ ok: false, error: { code: 'permission_denied', message: 'Administrator access is required.', detail: '' } });
-        if (scenario.duplicateEvidenceRun && req.params.run_id === TEST_RUN && !req.params.worktree_id && req.params.image_id === '2'.repeat(64)) {
+        if (scenario.duplicateEvidenceRun && req.params.run_id === TEST_RUN && !req.params.worktree_id && (!req.params.image_id || req.params.image_id === '2'.repeat(64))) {
           return reply({ok:false, error:{code:'invalid_argument', message:'More than one registered worktree contains this screenshot. Open the run from its repository in Tests.', detail:''}});
         }
         const retained = req.params.run_id === 't20251101T000000Z-abcd12';
         const earlier = scenario.earlierEvidence && req.params.run_id === 't20251231T000000Z-abc111';
         if (scenario.empty || !retained && !earlier && req.params.run_id !== TEST_RUN || req.params.image_id && !/^[1-8]{64}$/.test(req.params.image_id)) return reply({ ok: false, error: { code: 'test_evidence_expired', message: 'The selected visual evidence is unavailable or has expired.', detail: '' } });
-        return reply({ ok: true, data: {
-          context: { repository_id: earlier ? REPO : 'r2', worktree_id: earlier ? 'w1' : 'w2', worktree_path: earlier ? '/srv/repos/repo-one' : `/srv/repos/${LONG}`, display_name: earlier ? 'repo-one' : LONG, run_id: req.params.run_id, test: retained ? 'retained-visual-review' : earlier ? 'browser-journeys' : 'ui-release', started_at: '2025-11-01T00:00:00Z' },
-          evidence: { ...evidenceResult(), run_id: req.params.run_id },
-        } });
+        const primary = earlier || (scenario.duplicateEvidenceRun && req.params.worktree_id === 'w1');
+        const context = {
+          repository_id: primary ? REPO : 'r2', worktree_id: primary ? 'w1' : 'w2',
+          worktree_path: primary ? '/srv/repos/repo-one' : `/srv/repos/${LONG}`, display_name: primary ? 'repo-one' : LONG,
+          run_id:req.params.run_id, test:retained ? 'retained-visual-review' : earlier ? 'browser-journeys' : 'ui-release', started_at:'2025-11-01T00:00:00Z',
+        };
+        return reply({ok:true, data:{context, evidence:evidenceResult(context.repository_id, context.worktree_id, context.run_id)}});
       }
-      if (cmd === 'test.evidence.get') return reply({ ok: true, data: evidenceResult() });
+      if (cmd === 'test.evidence.get') {
+        const owner = fixtures(scenario)['test.list'].runs.find(row => row.worktree_path === req.params.path);
+        return reply(owner ? {ok:true, data:evidenceResult(owner.repository_id, owner.worktree_id, req.params.run_id)}
+          : {ok:false, error:{code:'test_evidence_not_found', message:'The requested checkout is unavailable', detail:''}});
+      }
       if (cmd === 'test.evidence.image') {
         const start = req.params.offset || 0;
         const end = Math.min(mutable.evidenceImage.length, start + (req.params.max_bytes || 184320));
@@ -1634,6 +1641,7 @@ async function main() {
     const source = page.locator(sourceSelector);
     const target = page.locator(targetSelector);
     await source.scrollIntoViewIfNeeded();
+    await target.scrollIntoViewIfNeeded();
     const sourceBox = await source.boundingBox();
     const targetBox = await target.boundingBox();
     const start = { x: sourceBox.x + sourceBox.width / 2,
@@ -1698,7 +1706,7 @@ async function main() {
   try {
     await page.waitForSelector('.deployment-record');
   } catch (error) {
-    throw new Error(`Deployment list did not open: ${JSON.stringify({ document: await documentEvidence(page), calls: relevantCalls(daemon.calls) })}`, {cause:error});
+    throw new Error(`Deployment list did not open: ${JSON.stringify({ hash:new URL(page.url()).hash, heading:await page.locator('main h1').first().innerText(), document:await documentEvidence(page), operations:daemon.calls.slice(-15).map(call => call.operation) })}`, {cause:error});
   }
   check('deployments: the selected repository shows every deployment without duplicate aspect summaries',
     await page.locator('.deployment-record').count() === 2 && await page.locator('.deployment-repository-summary').count() === 0);
@@ -2838,6 +2846,7 @@ async function main() {
   await page.fill('#estimate-form [name=estimated_loc]', '240');
   await page.click('#estimate-form button[type=submit]');
   await waitForSettledCall(daemon, page, 'task.update');
+  await page.locator(`[data-task-row="${P_UNSIZED}"]`).filter({hasText:/~240 lines/}).waitFor();
   check('interaction: adding an estimate persists it and moves the task onto the measured scale',
     daemon.calls.some((call) => call.operation === 'task.update' && call.params.task_id === P_UNSIZED && call.params.estimated_loc === 240)
     && /~240 lines/.test(await page.innerText(`[data-task-row="${P_UNSIZED}"]`))
@@ -3037,6 +3046,7 @@ async function main() {
   daemon.calls.length = 0;
   await page.fill('#decision-search [name=q]', 'export');
   await page.click('#decision-search button[type=submit]');
+  await waitForSettledCall(daemon, page, call => call.operation === 'decision.search' && call.params.repository_id === REPO && call.params.query === 'export');
   await page.waitForSelector('text=REPO-EXPORT-FILES');
   check('interaction: search calls decision.search with the typed query',
     daemon.calls.some((c) => c.operation === 'decision.search' && c.params.query === 'export' && c.params.aspect === 'ui'));

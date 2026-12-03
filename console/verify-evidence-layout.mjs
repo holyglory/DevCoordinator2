@@ -127,4 +127,9 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   await page.goto(`${baseUrl}#/tests/${run}?image=${'2'.repeat(64)}`);
   await page.getByText(/More than one registered worktree contains this screenshot/, {exact:false}).last().waitFor();
   verify('a screenshot present in two checkouts asks users to select the exact run', await page.locator('#evidence-canvas').count() === 0);
+  await page.goto(`${baseUrl}#/tests/${run}?worktree=w1&image=${'2'.repeat(64)}`);
+  await page.locator('#evidence-image:not([hidden])').waitFor();
+  verify('a worktree-qualified link opens the requested copy of the shared screenshot',
+    new URL(page.url()).hash.startsWith('#/projects/project-repo-one?') && new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('worktree') === 'w1'
+    && daemon.calls.some(call => call.operation === 'test.evidence.image' && call.params.run_id === run && call.params.image_id === '2'.repeat(64) && call.params.path === '/srv/repos/repo-one'));
 }

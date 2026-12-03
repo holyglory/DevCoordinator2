@@ -411,6 +411,8 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 .project-context { margin-inline-end: 22px; padding: 19px 0 30px 26px; border-bottom: 1px solid var(--line); }
 .project-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; min-width: 0; }
 .project-title { min-width: 0; font-size: 28px; line-height: 1.35; font-weight: 650; letter-spacing: -.035em; overflow-wrap: anywhere; }
+.evidence-shell .project-title { max-inline-size: 100%; }
+.evidence-shell .project-title a { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-title:empty { display: none; }
 .project-context:has(.project-title:empty) { display:none; }
 .project-repository-picker { margin-inline-start: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; max-width: 100%; }

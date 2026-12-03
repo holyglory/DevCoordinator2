@@ -364,11 +364,31 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       assert.match(await fs.readFile(path.join(fixture.primary,'unsaved-notes.txt'),'utf8'),/must survive/);
     },page);
   }
-  for (const theme of ['light','dark']) for(const width of [390,760,1050,1440,1487]) await check(`Project explorer ${theme} ${width}: visible tree and no horizontal page overflow`,async()=>{
+  for (const theme of ['light','dark']) for(const width of [390,760,927,1050,1440,1487]) await check(`Project explorer ${theme} ${width}: visible tree and no horizontal page overflow`,async()=>{
     await page.setViewportSize({width,height:width===1487?1058:900});await page.emulateMedia({colorScheme:theme});
     await page.goto(`${route}?view=copies`);await branch().waitFor();await branch().click();
     await page.evaluate(theme=>{document.documentElement.dataset.theme=theme;localStorage.setItem('dc2-theme',theme);},theme);
     assert.ok(await page.locator('.pe-remote').isVisible());assert.ok(await page.locator('.pe-local').isVisible());
+    if (width === 927) {
+      const toggle = page.locator('[data-project-directory-toggle]');
+      await toggle.click();
+      await page.locator('[data-project-view="sketches"]').waitFor({state:'visible'});
+      const splitWords = await page.locator('#project-directory').evaluate(directory => {
+        const words = [];
+        const walker = document.createTreeWalker(directory,NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          for (const match of walker.currentNode.textContent.matchAll(/\S+/g)) {
+            const range = document.createRange();
+            range.setStart(walker.currentNode,match.index);
+            range.setEnd(walker.currentNode,match.index + match[0].length);
+            if (range.getClientRects().length > 1) words.push(match[0]);
+          }
+        }
+        return words;
+      });
+      assert.deepEqual(splitWords,[],'the compact project directory must keep each word intact');
+      await toggle.click();
+    }
     const size=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth}));assert.ok(size.scroll<=size.width+1,JSON.stringify(size));
     await page.screenshot({path:path.join(out,`explorer-${theme}-${width}.png`),fullPage:true,mask:[page.locator('#who-email')]});
   },page);
