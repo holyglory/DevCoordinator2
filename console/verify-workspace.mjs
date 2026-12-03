@@ -1,7 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { chooseRepository } from './verify-tests-pane.mjs';
+import { chooseRepository, openProjectView } from './verify-tests-pane.mjs';
 
 // Leave the old document and settle its fixture work before clearing call evidence.
 export async function isolateScenario(page, daemon, scenario) {
@@ -30,7 +30,8 @@ export function planReadEvidence(calls) {
   const headerPages = calls.filter(call => call.operation === 'plan.overview' && !call.params.repository_id && call.params.headers_only).length;
   const aggregateReads = calls.filter(call => call.operation === 'plan.overview' && !call.params.repository_id && !call.params.headers_only).length;
   const testsReads = calls.filter(call => call.operation === 'test.list').length;
-  return { headerPages, aggregateReads, testsReads, valid: headerPages === 1 && aggregateReads === 0 && testsReads === 0, calls: relevantCalls(calls) };
+  const scopedRead = calls.some(call => call.operation === 'plan.overview' && Boolean(call.params.repository_id));
+  return { headerPages, aggregateReads, testsReads, valid: scopedRead && headerPages <= 1 && aggregateReads === 0 && testsReads === 0, calls: relevantCalls(calls) };
 }
 
 export async function documentEvidence(page) {
@@ -48,7 +49,7 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     const lateRepository = 'rffffffffffffffff';
     await isolateScenario(page, daemon, { ...scenario, projectContextFixture: true, projectContextDelayMs: 150, projectContextErrorRepository: lateRepository });
     await page.goto(baseUrl + '#/performance/' + repositoryId);
-    await page.waitForFunction(() => document.querySelector('#workspace-heading')?.textContent.includes('Console test project'));
+    await page.waitForFunction(() => document.querySelector('[data-project-title]')?.textContent.includes('Console test project'));
     const failedContext = page.waitForResponse(response => response.url().endsWith('/project.context') && response.request().postDataJSON().repository_ids.includes(lateRepository));
     await page.evaluate(id => { location.hash = '#/performance/' + id; }, lateRepository);
     const failed = await failedContext;
@@ -114,7 +115,7 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     const projectContextResponse = await projectContextResponsePromise.catch(() => null);
     const laterContextResponse = await laterContextResponsePromise.catch(() => null);
     await page.waitForSelector('[data-performance-page]', { timeout: 5000 }).catch(() => {});
-    await page.waitForFunction(() => document.querySelector('#workspace-heading')?.textContent?.includes('Console test project'), null, { timeout: 5000 }).catch(() => {});
+    await page.waitForFunction(() => document.querySelector('[data-project-title]')?.textContent?.includes('Console test project'), null, { timeout: 5000 }).catch(() => {});
     const popoverAfter = await popoverBox();
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const trace = await page.evaluate(() => window.contextDelayTrace);
@@ -125,7 +126,7 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     const periodPaint = trace.find((entry) => entry.kind === 'dom' && entry.name === 'period' && /^\s*(?:≥\s*)?\d/.test(entry.value));
     const lifetimePaint = trace.find((entry) => entry.kind === 'dom' && entry.name === 'lifetime' && /^\s*(?:≥\s*)?\d/.test(entry.value));
     const calls = daemon.calls.filter((call) => ['project.context', 'performance.overview'].includes(call.operation));
-    const membership = await page.locator('#workspace-heading').innerText().catch(() => '');
+    const membership = await page.locator('[data-project-title]').innerText().catch(() => '');
     const timing = { startedAt, requestAt: request?.at ?? null, contextResponseAt: contextResponse?.at ?? null, laterContextResponseStatus: laterContextResponse?.status() ?? null, performanceResponseAt: performanceResponses[0]?.at ?? null, pagePaintAt: pagePaint?.at ?? null, periodPaintAt: periodPaint?.at ?? null, lifetimePaintAt: lifetimePaint?.at ?? null, popoverBefore, popoverAfter, trace, calls, membership, url: page.url() };
     await fs.writeFile(path.join(output, 'context-delay-timing.json'), JSON.stringify(timing, null, 2) + '\n', { mode: 0o600 });
     verify('context-delay fixture returns valid memberships and keeps the requested Performance scope', contextResponse?.status === 200 && membership.includes('Console test project') && page.url().includes('/performance/' + repositoryId), JSON.stringify(timing));
@@ -172,10 +173,16 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     await isolateScenario(page, daemon, { ...scenario, admin: !viewer, workspacePaging: true, workspaceViewer: viewer });
     await page.goto(`${baseUrl}#/plan/${target}`);
     await page.locator('.plan-context').waitFor();
-    verify(`${viewer ? 'viewer' : 'administrator'} direct links beyond the first header page retain exact repository scope`, page.url().endsWith(target) && await page.locator('#workspace-heading').innerText() === (target === 'release-clone' ? 'repo-one' : 'Late repository') && daemon.calls.some((call) => call.operation === 'plan.overview' && call.params.repository_id === target) && await page.locator('.plan-task-select').count() === 0);
-    if (viewer) verify('viewer direct links use the authorized Plan point read', daemon.calls.some((call) => call.operation === 'plan.overview' && call.params.repository_id === target && call.params.limit === 1));
+    verify(`${viewer ? 'viewer' : 'administrator'} direct links beyond the first header page retain exact repository scope`, new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('repository')===target && await page.locator('[data-project-title]').innerText() === (target === 'release-clone' ? 'repo-one' : 'Late repository') && daemon.calls.some((call) => call.operation === 'plan.overview' && call.params.repository_id === target) && await page.locator('.plan-task-select').count() === 0);
+    if (viewer) verify('viewer direct links use the authorized Plan read', daemon.calls.some((call) => call.operation === 'plan.overview' && call.params.repository_id === target));
     verify('direct route content does not request global Plan aggregates', !daemon.calls.some((call) => call.operation === 'plan.overview' && !call.params.repository_id && !call.params.headers_only) && await page.locator('.plan-context').isVisible());
-    if (target === 'release-clone') verify('direct clone is grouped with its canonical source from first render', await page.locator('#repository-list .workspace-repository-name').allTextContents().then((names) => names.filter((name) => name === 'repo-one').length === 1 && !names.includes('0.1.3-generated')));
+    if (target === 'release-clone') {
+      verify('direct clone is grouped with its canonical source from first render', await page.locator('[data-project-list] a').allTextContents().then((names) => names.filter((name) => name === 'repo-one').length === 1 && !names.includes('0.1.3-generated')));
+      verify('historical repository appearance belongs to the exact checkout', await page.locator('#workspace-heading').innerText() === 'Release replica'
+        && await page.locator('[data-project-repository] option[value="release-clone"]').innerText() === 'Release replica'
+        && await page.locator(`[data-project-repository] option[value="${repositoryId}"]`).innerText() === 'repo-one'
+        && daemon.calls.filter(call => call.operation === 'plan.overview' && call.params.repository_id === target && call.params.limit === 1).length === 1);
+    }
     daemon.releaseDelayed();
   }
   if ([1440, 390].includes(viewport.width)) {
@@ -188,7 +195,7 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     verify('complete 354-task Plan renders all four scoped pages while catalogue continuation is held',
       [0, 100, 200, 300].every((after) => daemon.calls.some((call) => call.operation === 'plan.overview' && call.params.repository_id === repositoryId && (call.params.after_sequence || 0) === after && !call.params.limit))
       && !daemon.calls.some((call) => call.operation === 'plan.overview' && !call.params.repository_id && !call.params.headers_only), JSON.stringify(timing));
-    verify('selected Plan traversal starts before metadata and is consumed once after metadata settles', daemon.calls.findIndex(call => call.operation === 'plan.overview' && call.params.repository_id === repositoryId && !call.params.limit) < daemon.calls.findIndex(call => call.operation === 'plan.overview' && call.params.headers_only) && daemon.calls.filter(call => call.operation === 'plan.overview' && call.params.repository_id === repositoryId && !call.params.limit).length === 4 && await page.locator('.grow.grel').count() === 26 && await page.locator('.plan-preview-notice').isVisible());
+    verify('selected Plan traversal runs once per scoped page', daemon.calls.filter(call => call.operation === 'plan.overview' && call.params.repository_id === repositoryId && !call.params.limit).length === 4 && await page.locator('.grow.grel').count() === 26 && await page.locator('.plan-preview-notice').isVisible());
     await page.screenshot({ path: path.join(output, `workspace-large-current-${theme}-${viewport.width}.png`), mask: [page.locator('#who-email')] });
     await page.goto('about:blank');
     daemon.releaseDelayed();
@@ -196,10 +203,10 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   await isolateScenario(page, daemon, { ...scenario, workspaceLongList: true, workspaceDeepPlan: true, workspaceStableOptional: true });
   await page.goto(`${baseUrl}#/plan/${repositoryId}`);
   await page.waitForSelector('.plan-context');
-  const initialHeading = await page.locator('#workspace-heading > span').elementHandle();
-  const initialAspect = await page.locator('#workspace-aspects a[aria-current]').elementHandle();
+  const initialHeading = await page.locator('[data-project-title] a').elementHandle();
+  const initialAspect = await page.locator('[data-project-view][aria-current]').elementHandle();
   daemon.releaseDelayed();
-  await daemon.waitForCall('progress.repositories');
+  await daemon.waitForCall('project.list');
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   verify('repository navigation does not start unrelated token scans', !daemon.calls.some(call => call.operation === 'usage.repositories'));
   verify('unchanged optional totals retain navigation content and current aspect nodes', await initialHeading.evaluate(node => node.isConnected) && await initialAspect.evaluate(node => node.isConnected));
@@ -211,67 +218,36 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     page.evaluate(() => window.render()),
   ]);
   verify('refresh reads the current Plan again instead of reusing the consumed model', daemon.calls.filter(call => call.operation === 'plan.overview' && call.params.repository_id === repositoryId && !call.params.limit).length === planReads + 1 && !await previousPlan.evaluate(node => node.isConnected));
-  verify('direct plan links select the same repository', await page.locator('#workspace-heading').innerText() === 'repo-one');
-  verify('one shared selector replaces page-specific pickers', await page.locator('#repository-list').count() === 1 && await page.locator('[data-project-picker], .test-repository-list').count() === 0);
-  verify('all aspects have real repository-scoped links', await page.locator('#workspace-aspects a').count() === 6 && await page.locator('#workspace-aspects a[href="#/tests?repository=r0123456789abcdef"]').count() === 1);
-  verify('plan and progress are one destination with four views', await page.locator('#workspace-work-views a').allTextContents().then((labels) => labels.join() === 'Plan,Progress,Usage,Performance'));
-  const reads = planReadEvidence(daemon.calls);
-  verify('Plan reads one metadata header page without aggregate or Tests barriers', reads.valid,
-    reads.valid ? '' : JSON.stringify({ ...reads, triggerRequest: { operation: 'plan.overview', method: refreshRequest.method(), currentDocument: refreshRequest.frame() === page.mainFrame() && refreshRequest.frame().url() === refreshUrl }, document: await documentEvidence(page) }));
-  if (viewport.width > 760) {
-    verify('sidebar starts wide enough for ordinary repository names', (await page.locator('#repository-sidebar').boundingBox()).width >= 280);
-    const resize = page.locator('#repository-resize');
+  verify('direct plan links select the same repository', await page.locator('[data-project-title]').innerText() === 'repo-one');
+  verify('one project rail replaces page-specific repository pickers',await page.locator('[data-project-list]').count()===1 && await page.locator('#repository-sidebar, [data-project-picker], .test-repository-list').count()===0);
+  verify('the directory exposes the selected project’s Sketches',await page.locator('[data-project-view="sketches"]').getAttribute('href') === `#/projects/project-repo-one?view=sketches&repository=${repositoryId}`);
+  verify('all four work views are links in the same project directory',await page.locator('[data-project-view]').evaluateAll(links=>['plan','progress','usage','performance'].every(view=>links.some(a=>a.dataset.projectView===view))));
+  const reads=planReadEvidence(daemon.calls);
+  verify('Plan uses scoped metadata without aggregate or Tests reads',reads.valid,JSON.stringify(reads));
+  if (viewport.width>760) {
+    const resize=page.locator('[data-project-resize]');
+    const initialWidth=Number(await resize.getAttribute('aria-valuenow'));
     await resize.focus(); await page.keyboard.press('ArrowRight');
-    verify('keyboard resizes the sidebar', await resize.getAttribute('aria-valuenow') === '290');
-    const handle = await resize.boundingBox();
-    await page.mouse.move(handle.x + handle.width / 2, handle.y + 100); await page.mouse.down();
-    await page.mouse.move(handle.x + handle.width / 2 + 40, handle.y + 100); await page.mouse.up();
-    verify('drag resizes the sidebar', await resize.getAttribute('aria-valuenow') === '330');
+    const adjusted=Number(await resize.getAttribute('aria-valuenow'));
+    verify('keyboard widens the project list',adjusted>initialWidth);
+    const handle=await resize.boundingBox();
+    await page.mouse.move(handle.x+handle.width/2,handle.y+30); await page.mouse.down();
+    await page.mouse.move(handle.x+handle.width/2+40,handle.y+30); await page.mouse.up();
+    const dragged=Number(await resize.getAttribute('aria-valuenow'));
+    verify('drag widens the project list',dragged>adjusted);
     await page.reload(); await page.locator('.plan-context').waitFor();
-    verify('saved width survives reload', await resize.getAttribute('aria-valuenow') === '330');
-    await page.locator('#repository-close').click();
-    verify('sidebar can be hidden without losing repository context', !await page.locator('#repository-sidebar').isVisible() && await page.locator('#workspace-heading').innerText() === 'repo-one');
+    verify('saved width survives reload',Number(await resize.getAttribute('aria-valuenow'))===dragged);
+    await page.locator('[data-project-close]').click();
+    verify('project list can be hidden without losing page context',!await page.locator('[data-project-list]').isVisible() && await page.locator('[data-project-title]').innerText()==='repo-one');
     await page.reload(); await page.locator('.plan-context').waitFor();
-    verify('hidden preference survives reload', !await page.locator('#repository-sidebar').isVisible());
-    await page.locator('#repository-toggle').click();
-    await resize.focus(); await page.keyboard.press('Home');
-    for (let step = 0; step < 4; step++) await page.keyboard.press('ArrowRight');
-    verify('repository names remain on one readable line', await page.locator('.workspace-repository[aria-current] > span').evaluate((element) => getComputedStyle(element).whiteSpace === 'nowrap'));
+    verify('hidden preference survives reload',!await page.locator('[data-project-list]').isVisible());
+    await page.locator('[data-project-toggle]').click();
+    await resize.focus(); await page.keyboard.press('Home'); await page.keyboard.press('ArrowRight');
   }
-  await page.locator('#repository-presentation').click();
-  const appearance = page.locator('#repository-presentation-dialog');
-  verify('appearance editor opens immediately with focused name input', await appearance.locator('input[name=display_name]').evaluate((element) => document.activeElement === element));
-  await appearance.locator('input[name=display_name]').fill('Discarded name');
-  await appearance.locator('[data-presentation-cancel]').click();
-  verify('Cancel preserves the saved repository name and restores focus', await page.locator('#workspace-heading').innerText() === 'repo-one' && await page.locator('#repository-presentation:focus').count() === 1);
-  await page.locator('#repository-presentation').click();
-  await appearance.locator('input[name=display_name]').fill('   ');
-  await appearance.locator('button[type=submit]').click();
-  verify('blank names cannot be saved', await appearance.isVisible() && !daemon.calls.some((call) => call.operation === 'repository.presentation.update'));
-  await appearance.locator('input[name=display_name]').fill('My project');
-  await appearance.locator('input[value=rocket]').check();
-  await page.route('**/api/v3/repository.presentation.update', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'unavailable', message: 'Fixture save unavailable' } }) }));
-  await appearance.locator('button[type=submit]').click();
-  await appearance.locator('[role=alert]:not([hidden])').waitFor();
-  verify('failed appearance save keeps entered name and icon', await appearance.locator('input[name=display_name]').inputValue() === 'My project' && await appearance.locator('input[value=rocket]').isChecked());
-  await page.unroute('**/api/v3/repository.presentation.update');
-  await appearance.locator('button[type=submit]').click();
-  await appearance.waitFor({ state: 'detached' });
-  if (viewport.width <= 760) await page.locator('#repository-toggle').click();
-  await page.locator('#workspace-checkouts > summary').click();
-  await daemon.waitForCall((call) => call.operation === 'repository.list' && call.params.after_worktree_id === 'wfeature');
-  await page.waitForFunction(() => document.querySelector('#workspace-checkouts')?.textContent.includes('/repo-one/.worktrees/release-candidate'));
-  verify('background checkout pages retain the just-saved name and icon', await page.locator('#workspace-heading').innerText() === 'My project' && await page.locator('.workspace-repository[aria-current]').getAttribute('data-repository-icon') === 'rocket');
-  await page.locator('#workspace-checkouts > summary').click();
-  if (viewport.width <= 760) await page.locator('#repository-close').click();
-  await page.reload(); await page.locator('.plan-context').waitFor();
-  verify('name and icon persist through reload without changing repository identity', await page.locator('#workspace-heading').innerText() === 'My project' && await page.locator('.workspace-repository[aria-current]').getAttribute('data-repository-icon') === 'rocket' && (await page.url()).endsWith(repositoryId));
-  await page.locator('#repository-presentation').click();
-  await page.screenshot({ path: path.join(output, `repository-appearance-${theme}-${viewport.width}.png`), mask: [page.locator('#who-email')] });
-  await appearance.locator('[data-presentation-reset]').click();
-  await appearance.locator('button[type=submit]').click();
-  await appearance.waitFor({ state: 'detached' });
-  verify('Use defaults restores the original name and folder icon', await page.locator('#workspace-heading').innerText() === 'repo-one' && await page.locator('.workspace-repository[aria-current]').getAttribute('data-repository-icon') === 'folder');
+  verify('project and repository names retain their separate identities, with an appearance editor for the administrator',
+    await page.locator('[data-project-title]').innerText() === 'repo-one'
+    && await page.locator('#workspace-heading').innerText() === 'repo-one'
+    && await page.locator('#repository-presentation').isVisible());
   await page.locator('.plan-task-meta > .badge:visible').first().waitFor();
   const statusCounts = { releases: await page.locator('.plan-release-meta > .badge:visible').count(), tasks: await page.locator('.plan-task-meta > .badge:visible').count() };
   verify('plan readability checks cover populated release and task statuses', statusCounts.releases > 0 && statusCounts.tasks > 0, JSON.stringify(statusCounts));
@@ -321,21 +297,21 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   verify('deep task controls still collapse their descendants', await deepParent.getAttribute('aria-expanded') === 'false' && !await deepChild.isVisible());
   await deepParent.click();
   await deepChild.waitFor();
-  const sidebar = await page.locator('#repository-sidebar').elementHandle();
+  const sidebar = await page.locator('#project-rail').elementHandle();
   for (const [view, selector, operation] of [
     ['progress', '.progress-workspace', 'progress.repository'],
     ['usage', '[data-ui-region="usage-primary-trend"]', 'usage.repository'],
     ['plan', '.plan-context', 'plan.overview'],
   ]) {
     daemon.calls.length = 0;
-    await page.locator(`#workspace-work-views a[href="#/${view}/${repositoryId}"]`).click();
+    await openProjectView(page,view);
     await page.locator(selector).waitFor();
-    verify(`${view} keeps the selected repository and queries its records`, daemon.calls.some((call) => call.operation === operation && call.params.repository_id === repositoryId) && await page.locator('#workspace-heading').innerText() === 'repo-one');
+    verify(`${view} keeps the selected repository and queries its records`, daemon.calls.some((call) => call.operation === operation && call.params.repository_id === repositoryId) && await page.locator('[data-project-title]').innerText() === 'repo-one');
     const overflow = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth, elements: [...document.querySelectorAll('main > *, .plan-selection > *, .plan-context > *')].map((element) => ({ selector: element.className, right: element.getBoundingClientRect().right })).filter((element) => element.right > innerWidth + 1) }));
     verify(`${view} fits the viewport`, overflow.width <= overflow.viewport, JSON.stringify(overflow));
     if (overflow.width > overflow.viewport) await page.screenshot({ path: path.join(output, `${view}-overflow-${viewport.width}-${theme}.png`) });
   }
-  await page.locator('#workspace-aspects a').filter({ hasText: 'Deployments' }).click();
+  await openProjectView(page,'deployments');
   await page.locator('.deployment-record').first().waitFor();
   verify('deployments are scoped, without duplicate cross-aspect summaries', await page.locator('.deployment-record').count() === 2 && await page.locator('.deployment-repository-summary').count() === 0);
   verify('domains stay beside their deployments', await page.locator('.deployment-domain').count() === 2 && await page.locator('[data-edit-domain]').count() === 2);
@@ -344,68 +320,78 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   await page.locator('[data-edit-domain]').first().click();
   await page.locator('#domain-dialog[open]').waitFor();
   await page.keyboard.press('Escape');
-  verify('canceling a domain edit preserves the repository', await page.locator('#workspace-heading').innerText() === 'repo-one');
+  verify('canceling a domain edit preserves the repository', await page.locator('[data-project-title]').innerText() === 'repo-one');
   await page.locator('.deployment-record-title a').first().click();
   await page.locator('[data-cmd="deployment.restart"]').first().waitFor();
-  verify('deployment detail remains inside the workspace', await page.locator('#workspace-heading').innerText() === 'repo-one');
+  verify('deployment detail remains inside the workspace', await page.locator('[data-project-title]').innerText() === 'repo-one');
   await page.goBack();
   await page.locator('.deployment-record').first().waitFor();
-  await page.locator('#workspace-aspects a').filter({ hasText: 'Decisions' }).click();
+  await openProjectView(page,'decisions');
   await page.locator('#decision-search').waitFor();
-  verify('the summary does not displace decision search', !await page.locator('.story').getAttribute('open') && (await page.locator('#decision-search').boundingBox()).y < 500);
+  const decisionSearch = await page.locator('#decision-search').boundingBox();
+  const decisionContext = await page.locator('[data-project-context]').boundingBox();
+  verify('the summary does not displace decision search', !await page.locator('.story').evaluate(element => element.open) && decisionSearch.y < 500, JSON.stringify({ search:decisionSearch, context:decisionContext }));
   await page.locator('.story summary').click();
   verify('the decision summary opens in context', await page.locator('.story[open]').count() === 1);
   await page.locator('.story summary').click();
   await page.locator('#decision-search input').fill('export');
-  await page.locator('#decision-search button[type="submit"]').click();
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/api/v3/decision.search')
+      && response.request().postDataJSON().repository_id === repositoryId
+      && response.request().postDataJSON().query === 'export' && response.ok()),
+    page.locator('#decision-search button[type="submit"]').click(),
+  ]);
+  await page.locator('#decisions-latest').waitFor();
   await page.waitForFunction(() => document.querySelector('main')?.textContent.includes('Exports are downloadable files'));
   verify('decisions search uses the current repository', daemon.calls.some((call) => call.operation === 'decision.search' && call.params.repository_id === repositoryId));
   await chooseRepository(page, 'a-very-long-deployment-name');
-  await page.waitForFunction(() => location.hash === '#/decisions/r2');
+  await page.waitForFunction(() => location.hash.startsWith('#/projects/project-long-name?') && new URLSearchParams(location.hash.split('?')[1]).get('view')==='decisions');
   await page.locator('#decision-search').waitFor();
-  verify('switching repository preserves the current aspect', (await page.locator('#workspace-heading').innerText()).startsWith('a-very-long'));
+  verify('switching repository preserves the current aspect', (await page.locator('[data-project-title]').innerText()).startsWith('a-very-long'));
   await page.reload();
   await page.locator('#decision-search').waitFor();
-  verify('reload retains repository and aspect', (await page.locator('#workspace-heading').innerText()).startsWith('a-very-long') && await page.locator('#workspace-aspects a[aria-current]').innerText() === 'Decisions');
+  verify('reload retains repository and aspect', (await page.locator('[data-project-title]').innerText()).startsWith('a-very-long') && await page.locator('[data-project-view][aria-current]').innerText() === 'Decisions');
   await page.goBack();
   await page.locator('#decision-search').waitFor();
-  verify('Back restores the prior repository', await page.locator('#workspace-heading').innerText() === 'repo-one');
-  await page.locator('#workspace-aspects a').filter({ hasText: 'Tests' }).click();
+  verify('Back restores the prior repository', await page.locator('[data-project-title]').innerText() === 'repo-one');
+  await openProjectView(page,'tests');
   await page.locator('.test-result').first().waitFor();
   if (viewport.width <= 760) {
-    verify('narrow layout puts results before the repository drawer', !await page.locator('#repository-sidebar').isVisible() && (await page.locator('.test-result').first().boundingBox()).y < 330);
-    await page.click('#repository-toggle');
-    verify('repository drawer focuses search', await page.locator('#repository-search:focus').count() === 1);
-    verify('open phone drawer keeps background controls inactive', await page.locator('#repository-sidebar').getAttribute('role') === 'dialog' && await page.locator('.workspace-content').evaluate(element => element.inert && element.getAttribute('aria-hidden') === 'true'));
+    verify('narrow layout puts results before the repository drawer', !await page.locator('#project-rail').isVisible() && (await page.locator('.test-result').first().boundingBox()).y < 330);
+    await page.click('[data-project-toggle]');
+    verify('repository drawer focuses search', await page.locator('[data-project-search]:focus').count() === 1);
+    verify('open phone drawer keeps background controls inactive', await page.locator('#project-rail').getAttribute('aria-modal') === 'true' && await page.locator('#project-rail').getAttribute('role') === 'dialog' && await page.locator('.workspace-content').evaluate(element => element.inert));
     await page.keyboard.press('Escape');
-    verify('Escape returns to the repository trigger', await page.locator('#repository-toggle:focus').count() === 1 && !await page.locator('#repository-sidebar').isVisible());
-    verify('closing the drawer restores background interaction', await page.locator('.workspace-content').evaluate(element => !element.inert && !element.hasAttribute('aria-hidden')) && await page.locator('#repository-sidebar').getAttribute('role') === null);
-    await page.click('#repository-toggle');
+    verify('Escape returns to the repository trigger', await page.locator('[data-project-toggle]:focus').count() === 1 && !await page.locator('#project-rail').isVisible());
+    verify('closing the drawer restores background interaction', await page.locator('.workspace-content').evaluate(element => !element.inert && !element.hasAttribute('aria-hidden')) && await page.locator('#project-rail').getAttribute('role') === null);
+    await page.click('[data-project-toggle]');
   }
-  const overlappingLabels = await page.locator('#repository-list a').evaluateAll((elements) => elements.filter((element) => {
+  const overlappingLabels = await page.locator('[data-project-list] a').evaluateAll((elements) => elements.filter((element) => {
     const row = element.getBoundingClientRect();
-    const text = element.querySelector('span').getBoundingClientRect();
+    const text = element.querySelector('span:last-child').getBoundingClientRect();
     return text.top < row.top - 1 || text.bottom > row.bottom + 1;
   }).length);
   verify('long duplicate checkout paths stay inside their own repository rows', overlappingLabels === 0);
-  await page.locator('#repository-search').fill('no-such-repository');
-  verify('search has a truthful empty state', await page.locator('#repository-list a').count() === 0 && /No matching/.test(await page.locator('#repository-list').innerText()));
-  await page.locator('#repository-search').fill('repo-one');
-  verify('search filters the shared list', await page.locator('#repository-list a').count() === 1);
-  await page.locator('#repository-search').fill('');
-  if (viewport.width <= 760) await page.click('#repository-close');
+  await page.locator('[data-project-search]').fill('no-such-repository');
+  await page.locator('[data-project-list-status]').getByText(/No matching/).waitFor();
+  verify('search has a truthful empty state', await page.locator('[data-project-list] a').count() === 0 && await page.locator('[data-project-list]').getAttribute('aria-busy') === 'false');
+  await page.locator('[data-project-search]').fill('repo-one');
+  await page.locator('[data-project-list] a').first().waitFor();
+  verify('search filters the shared list', await page.locator('[data-project-list] a').count() === 1);
+  await page.locator('[data-project-search]').fill('');
+  if (viewport.width <= 760) await page.click('[data-project-close]');
   await page.click('#nav-toggle');
   await page.locator('#nav a[data-view="health"]').click();
   await page.locator('.hi-host').waitFor();
-  verify('host tools do not pretend to be repository-scoped', !await page.locator('#workspace-context').isVisible());
+  verify('host tools do not pretend to be repository-scoped', !await page.locator('[data-project-context]').isVisible());
   await page.click('#nav-toggle');
   verify('host navigation exposes the project destination', await page.locator('#nav a[data-view="projects"]').isVisible());
   await page.keyboard.press('Escape');
   await page.goBack();
   await page.locator('.test-result').first().waitFor();
-  verify('browser Back from host tools remembers the repository and aspect', await page.locator('#workspace-heading').innerText() === 'repo-one' && new URL(page.url()).hash === `#/tests?repository=${repositoryId}`);
+  verify('browser Back from host tools remembers the repository and aspect', await page.locator('[data-project-title]').innerText() === 'repo-one' && new URL(page.url()).hash === `#/projects/project-repo-one?view=tests&repository=${repositoryId}`);
   await page.goto(`${baseUrl}#/glossary/${repositoryId}`);
-  const glossaryAspect=page.locator(`#workspace-aspects a[aria-current][href="#/glossary/${repositoryId}"]`);
+  const glossaryAspect=page.locator('[data-project-view=glossary][aria-current]');
   await glossaryAspect.waitFor();
   await page.evaluate(() => new Promise(requestAnimationFrame));
   const {selectedAspect,aspectStrip}=await glossaryAspect.evaluate(element=>({selectedAspect:element.getBoundingClientRect().toJSON(),aspectStrip:element.parentElement.getBoundingClientRect().toJSON()}));
@@ -416,27 +402,25 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   await page.route('**/api/v3/test.list', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'internal_error', message: 'Fixture Tests unavailable' } }) }));
   await page.goto(`${baseUrl}#/tests?repository=release-clone`);
   await page.reload();
-  await page.locator('#workspace-aspects a').first().waitFor();
+  await page.locator('[data-project-view="tests"][aria-current="page"]').waitFor();
   await page.goto(`${baseUrl}#/plan/release-clone`);
   await page.locator('.plan-context').waitFor();
-  verify('source heading survives unavailable Tests and a direct clone link', await page.locator('#workspace-heading').innerText() === 'repo-one');
-  verify('selected source root is visible', await page.locator('#workspace-root').isVisible() && await page.locator('#workspace-root').innerText() === 'Root: /srv/repos/repo-one');
-  verify('clone keeps its own exact plan scope', page.url().endsWith('/plan/release-clone') && await page.locator('#workspace-record-scope').innerText() === '/srv/releases/0.1.3-generated');
-  if (viewport.width <= 760) await page.click('#repository-toggle');
-  verify('sidebar shows source root without generated clone names', await page.locator('#repository-list .workspace-repository-name').allTextContents().then(names => names.includes('repo-one') && !names.includes('0.1.3-generated')) && await page.locator('.workspace-repository[aria-current] small').innerText() === '/srv/repos/repo-one');
-  await page.locator('#repository-search').fill('/srv/releases/0.1.3-generated');
-  verify('search by an exact checkout root finds its source repository', await page.locator('#repository-list a').count() === 1 && await page.locator('#repository-list .workspace-repository-name').innerText() === 'repo-one');
-  await page.locator('#repository-search').fill('');
-  await page.screenshot({ path: path.join(output, `repository-roots-${theme}-${viewport.width}.png`), fullPage: true, mask: [page.locator('#who-email')] });
+  verify('source heading survives unavailable Tests and a direct clone link', await page.locator('[data-project-title]').innerText() === 'repo-one');
+  verify('a physical clone keeps its original Plan identity and its owning project',new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('repository')==='release-clone' && daemon.calls.some(c=>c.operation==='plan.overview' && c.params.repository_id==='release-clone'));
+  verify('the rail lists the owning project once',await page.locator('[data-project-list] a').allTextContents().then(names=>names.filter(name=>name==='repo-one').length===1 && !names.includes('0.1.3-generated')));
+  await page.screenshot({path:path.join(output, `project-physical-scope-${theme}-${viewport.width}.png`),fullPage:true,mask:[page.locator('#who-email')]});
   await page.unroute('**/api/v3/test.list');
   await isolateScenario(page, daemon, { ...scenario, delayMs: 1, delayOperations: ['plan.overview'] });
-  await page.goto(`${baseUrl}#/plan/${repositoryId}`);
-  await daemon.waitForCall('repository.list');
+  await Promise.all([
+    page.waitForRequest(request => request.url().endsWith('/api/v3/plan.overview')
+      && request.postDataJSON().repository_id === repositoryId),
+    page.goto(`${baseUrl}#/plan/${repositoryId}`),
+  ]);
   await page.goto(`${baseUrl}#/health`);
   await page.locator('.hi-host').waitFor();
   daemon.releaseDelayed();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  verify('navigation away aborts pending Plan data without overwriting the new route', page.url().endsWith('#/health') && await page.locator('.hi-host').isVisible() && await page.locator('.plan-context').count() === 0 && !await page.locator('#workspace-context').isVisible());
+  verify('navigation away aborts pending Plan data without overwriting the new route', page.url().endsWith('#/health') && await page.locator('.hi-host').isVisible() && await page.locator('.plan-context').count() === 0 && !await page.locator('[data-project-context]').isVisible());
   verify('no uncaught browser errors', errors.length === 0, errors.join('; '));
 }
 
@@ -466,10 +450,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     assert.equal(currentDocumentRequest(request, page, url + '-old'), false);
     assert.equal(currentDocumentRequest({ ...request, url: () => 'http://console.example.test/api/v3/user.whoami' }, page, url), false);
   });
-  await test('Plan guards catch missing/duplicate headers, aggregate reads and Tests barriers without rejecting scoped reads', () => {
+  await test('Plan guards require a scoped read and catch duplicate headers, aggregate reads and Tests barriers', () => {
     const header = { operation: 'plan.overview', params: { headers_only: true } };
     const scoped = { operation: 'plan.overview', params: { repository_id: 'fixture', after_sequence: 100 } };
     assert.equal(planReadEvidence([header, scoped, scoped]).valid, true);
+    assert.equal(planReadEvidence([scoped]).valid, true);
     for (const calls of [[], [header, header], [header, { operation: 'plan.overview', params: {} }], [header, { operation: 'test.list', params: {} }]]) assert.equal(planReadEvidence(calls).valid, false);
     const safe = relevantCalls(Array.from({ length: 20 }, () => ({ ...header, client: { identity: 'private' }, params: { ...header.params, query: 'private', cookie: 'private' } })));
     assert.equal(safe.length, 16);

@@ -254,7 +254,7 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   await page.reload();
   await page.locator('[data-performance-history] tbody tr').first().waitFor();
   await page.waitForFunction(() => document.querySelector('[data-performance-lifetime]')?.textContent.includes('32'));
-  verify('performance is a repository work view', await page.locator('#workspace-work-views a[aria-current]').innerText() === 'Performance');
+  verify('Performance is active inside the selected project’s Work group', await page.locator('[data-project-view="performance"][aria-current="page"]').innerText() === 'Performance' && new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('repository') === REPO);
   verify('overall and period totals are distinct', (await page.locator('[data-performance-lifetime]').innerText()).includes('32') && (await page.locator('[data-performance-period-total]').innerText()).includes('6.4'));
   await page.locator('[data-performance-period-total] .performance-token-detail-button').click();
   verify('period total opens measured token breakdown', await page.locator('[data-performance-period-total] .performance-token-popover').isVisible() && (await page.locator('[data-performance-period-total] .performance-token-popover').innerText()).includes('Cached input'));

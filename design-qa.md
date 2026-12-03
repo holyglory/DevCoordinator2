@@ -1265,3 +1265,19 @@ The linked Coordinator UI outcome `p7ccc884f14da8f25` records the private eviden
 | Shared-surface audit receipt, `audit-receipt.json` | `2c23bc8e8659457f780d6a405e3eb04d78e6f78cb0ac4cfc28073e1a85e67247` |
 
 **final result: blocked**. The shared server needs a verified recovery path before it can serve the candidate. Once it does, repeat the rendered comparison on that server, verify the installed source and obtain the qualified delivery receipt.
+## Unified project shell navigation — 2026-12-02
+
+The selected Product Design continuation is option 2 for the Console project
+shell. Coordinator retains the single light desktop window as sketch
+`sa0f8f5fdf2bdd167` in the `console-project-shell` collection, SHA-256
+`77ab5629de4f05976bda19000418e43fc6271c7619056610db448d8487f2ec89`.
+The target shows a persistent Projects rail, a project directory grouped by
+Source, Work, Delivery, Quality, Design, and Knowledge, and a reachable
+Sketches destination inside the selected project.
+
+The implementation keeps host-wide destinations in the Console menu and resolves
+project features through `#/projects/<project_id>?view=<view>`. Legacy exact links
+remain supported. Formal browser verification, the manual screenshot receipt,
+the Product Design audit, and live source identity checks are still required for
+the final handoff. Preliminary evidence belongs under the Coordinator run and
+the navigation verification evidence directory, not this summary.

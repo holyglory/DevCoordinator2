@@ -115,7 +115,7 @@ export async function verifyLocalization({ page, daemon, check, baseUrl, output,
   await page.locator('#plan-tooltip:not([hidden])').waitFor();
   await page.evaluate(() => window.DevCoordinatorI18n.setLocale('fr'));
   verify('focused task tooltip and cached estimate change language without replacing the task bar', await taskBar.evaluate(node => node === document.activeElement) && (await page.locator('#plan-tooltip').innerText()).includes('[fr]') && (await estimate.innerText()).includes('[fr]'));
-  await page.goto(`${baseUrl}#/deployments`);
+  await page.goto(`${baseUrl}#/deployments?repository=r0123456789abcdef`);
   const firstDeployment = page.locator('.deployment-record').first();
   await firstDeployment.waitFor();
   await firstDeployment.evaluate(node => { node.dataset.identityProof = 'retained'; });

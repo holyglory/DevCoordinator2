@@ -44,7 +44,7 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   const pending = page.waitForRequest((request) => request.url().endsWith('/api/v3/test.list') && request.postDataJSON()?.after_worktree_id === 'w1');
   await page.reload(); await page.locator('.test-result').waitFor(); await pending;
   const cancelled = page.waitForEvent('requestfailed', { predicate: (request) => request.url().endsWith('/api/v3/test.list') && request.postDataJSON()?.after_worktree_id === 'w1' }).then(() => true, () => false);
-  await page.locator('#workspace-aspects a[href="#/plan/r0123456789abcdef"]').click();
+  await openProjectView(page,'plan');
   const requestCancelled = await cancelled; await page.locator('.plan-context').waitFor();
   daemon.releaseDelayed();
   verify('navigation cancels the pending page and retains the destination', requestCancelled && await page.locator('.tests-workspace').count() === 0 && await page.locator('.plan-context').isVisible());
@@ -53,7 +53,11 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   await page.locator('.test-result').waitFor();
   verify('Tests uses the shared repository workspace', await page.locator('.workspace-tests-heading h1').innerText() === 'Tests' && await page.locator('.test-repository-list, [data-project-picker]').count() === 0);
   verify('the selected repository is not repeated over results', !/repo-one|Latest results|Latest test runs|Repositories/.test(await page.locator('#test-runs-collection').innerText()));
-  verify('results begin in the initial viewport', (await page.locator('.test-result-summary').first().boundingBox()).y < 330);
+  const firstResult = await page.locator('.test-result-summary').first().boundingBox();
+  const context = await page.locator('[data-project-context]').boundingBox();
+  verify('results follow the project directory and the first summary fits in the initial viewport',
+    firstResult.y < context.y + context.height + 160 && firstResult.y + firstResult.height <= viewport.height,
+    JSON.stringify({ firstResult, context, height: viewport.height }));
   verify('no overflow', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.locator('.test-detail summary').first().click();
   verify('queued checks show waiting without a false executing duration', /waiting/i.test(await page.locator('.test-check').first().innerText()) && !/running|executing|process time/i.test(await page.locator('.test-check').first().innerText()));
@@ -75,12 +79,21 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   verify('thumbnails stay small', dimensions.width <= 112 && dimensions.height <= 76);
   await page.locator('.test-thumbnail').nth(1).click();
   await page.locator('[data-gallery-image]:visible').waitFor();
-  verify('preview is focused and links to the exact image', await page.locator('.test-image-preview:focus-within').count() === 1 && (await page.locator('.test-image-preview a').getAttribute('href')).includes(`?image=${'2'.repeat(64)}`));
+  const currentImage = async () => {
+    const target = await page.locator('[data-gallery-footer] a').getAttribute('href');
+    const [path, query] = target.split('?');
+    const params = new URLSearchParams(query);
+    if (path !== '#/projects/project-repo-one' || params.get('view') !== 'tests'
+      || params.get('repository') !== 'r0123456789abcdef' || params.get('evidence') !== 't20251231T000000Z-abc111'
+      || params.get('worktree') !== 'w1') return null;
+    return params.get('image');
+  };
+  verify('preview is focused and links to the exact image', await page.locator('.test-image-preview:focus-within').count() === 1 && await currentImage() === '2'.repeat(64));
   verify('gallery includes every viewport and full-page screenshot', await page.locator('[data-gallery-index]').count() === 8);
   await page.getByRole('button', { name: 'Next screenshot', exact: true }).click();
-  verify('next advances to the next exact image', (await page.locator('[data-gallery-footer] a').getAttribute('href')).includes(`?image=${'2'.repeat(63)}f`));
+  verify('next advances to the next exact image', await currentImage() === '2'.repeat(63) + 'f');
   await page.getByRole('button', { name: 'Previous screenshot', exact: true }).click();
-  verify('previous returns to the selected image', (await page.locator('[data-gallery-footer] a').getAttribute('href')).includes(`?image=${'2'.repeat(64)}`));
+  verify('previous returns to the selected image', await currentImage() === '2'.repeat(64));
   await page.keyboard.press('End');
   await page.locator('[data-gallery-image]:visible').waitFor();
   verify('keyboard navigation reaches the last thumbnail', await page.locator('[data-gallery-index="7"]').getAttribute('aria-pressed') === 'true');
@@ -88,7 +101,7 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   await page.keyboard.press('ArrowRight');
   verify('navigation wraps without closing the gallery', await page.locator('[data-gallery-index="0"]').getAttribute('aria-pressed') === 'true');
   await page.locator('[data-gallery-index="2"]').click();
-  verify('thumbnail selection updates the viewer link', (await page.locator('[data-gallery-footer] a').getAttribute('href')).includes(`?image=${'2'.repeat(64)}`));
+  verify('thumbnail selection updates the viewer link', await currentImage() === '2'.repeat(64));
   await page.keyboard.press('Escape');
   verify('closing preview returns to the thumbnail', await page.locator('.test-thumbnail:focus').count() === 1 && await page.locator('.test-image-preview').count() === 0);
   await page.locator('.test-thumbnail').nth(1).click();
@@ -104,7 +117,7 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   verify('repository switching selects only its test results', await page.locator('.test-result').count() === 1);
   await page.reload();
   await page.waitForSelector('.test-result');
-  verify('repository selection survives reload', !/repo-one/.test(await page.locator('#workspace-heading').innerText()));
+  verify('repository selection survives reload', !/repo-one/.test(await page.locator('[data-project-title]').innerText()));
   await page.click('#test-run-open');
   await page.locator('#test-run-form [name=tier]').selectOption('development');
   const priorTime = await page.locator('.test-result time').getAttribute('datetime');
@@ -222,13 +235,30 @@ export async function revealTestRows(page) {
 }
 
 export async function revealTestSettings(page) {
-  if (await page.locator('#nav-toggle').getAttribute('aria-expanded') !== 'true') await page.click('#nav-toggle');
+  const [path, query] = new URL(page.url()).hash.split('?');
+  const view = new URLSearchParams(query).get('view');
+  if (path === '#/tests' || (path.startsWith('#/projects/') && view === 'tests')) {
+    const settings = page.locator('details.test-settings');
+    await settings.waitFor();
+    if (!await settings.evaluate(element => element.open)) await settings.locator('summary').click();
+  } else if (path !== '#/admin') {
+    await page.locator('#nav-toggle').click();
+    await page.locator('#nav-admin').click();
+  }
   await page.locator('#test-capacity-open').waitFor();
 }
 
 export async function chooseRepository(page, name) {
-  await page.locator('#repository-list a').first().waitFor({ state: 'attached' });
-  if (await page.locator('#repository-toggle').isVisible() && await page.locator('#repository-toggle').getAttribute('aria-expanded') !== 'true') await page.click('#repository-toggle');
-  await page.locator('#repository-list a').filter({ hasText: name }).click();
-  await page.waitForFunction((name) => document.querySelector('#workspace-heading')?.textContent.includes(name), name);
+  const link=page.locator('[data-project-list] a').filter({hasText:name}).first();
+  await link.waitFor({state:'attached'});
+  if (!await link.isVisible()) await page.locator('[data-project-toggle]').click();
+  await link.click();
+  await page.waitForFunction(value=>document.querySelector('[data-project-title]')?.textContent.includes(value),name);
+}
+
+export async function openProjectView(page, view) {
+  const link=page.locator(`[data-project-view="${view}"]`);
+  await link.waitFor({state:'attached'});
+  if(!await link.isVisible()) await page.locator('[data-project-directory-toggle]').click();
+  await link.click();
 }

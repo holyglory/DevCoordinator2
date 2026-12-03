@@ -38,7 +38,7 @@ export async function verifyLiveProjects({root,out,base,request,check,checks}) {
     const errors=[];page.on('pageerror',error=>errors.push(error.name));
     const route=`${base.href}#/projects/${projectId}?view=copies&branch=${branchId}`;
     await page.goto(route);await page.locator(`[data-pe-branch="${branchId}"]`).waitFor();
-    check('Live project title is visible',await page.locator('[data-pe-title]').innerText()===project.project.name);
+    check('Live project title is visible',await page.locator('[data-project-title]').innerText()===project.project.name);
     check('Both real inventory trees are visible',await page.locator('.pe-tree-panel').count()===2);
     check('Selected branch intent is read from stored data',(await page.locator('[data-pe-inspector]').innerText()).includes(branch.branch_name));
     await page.locator('[data-pe-edit]').click();
@@ -50,7 +50,7 @@ export async function verifyLiveProjects({root,out,base,request,check,checks}) {
     await page.locator('[data-pe-show-commits]').check();await page.locator('.pe-commit').first().waitFor();
     check('Selected live branch exposes commit history',await page.locator('.pe-commit').count()>0);
     for(const view of ['overview','storage','history']) {
-      await page.locator(`[data-pe-view=${view}]`).click();await page.locator(`.pe-${view}`).waitFor();
+      await page.locator(`[data-project-view=${view}]`).click();await page.locator(`.pe-${view}`).waitFor();
       check(`${view} has real visible content`,(await page.locator(`.pe-${view}`).innerText()).length>0);
     }
     await page.goto(route);await page.locator(`[data-pe-branch="${branchId}"]`).waitFor();

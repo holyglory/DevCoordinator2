@@ -15,16 +15,12 @@ window.DevCoordinatorTests = (() => {
     return [...groups.values()].sort((left, right) => timestamp(right.runs[0]) - timestamp(left.runs[0]) || left.name.localeCompare(right.name));
   }
 
-  async function render({ main, initialPage, listParams, capacity, retention, api, apiPage, esc, badge, durationMs, bytes, signal, openLogs, openFiles, openCapacity, openRetention, bindSettings, repository = null }) {
+  async function render({ main, initialPage, listParams, capacity, retention, api, apiPage, esc, badge, durationMs, bytes, signal, openLogs, openFiles, openCapacity, openRetention, bindSettings, repository }) {
     let runs = initialPage.runs;
     const inspected = new Map();
     const pending = [...(initialPage.next_worktree_id ? [{ ...listParams[0], after_worktree_id: initialPage.next_worktree_id }] : []), ...listParams.slice(1)];
     const scopes = new Set(listParams.map((params) => params.repository_id));
     let loadPromise, pageError, pageObserver, refreshPosition = 0, activePosition = 0;
-    let groups = groupRuns(runs);
-    let selected;
-    try { selected = sessionStorage.getItem('dc2-tests-repository'); } catch {}
-    if (!groups.some((group) => group.key === selected)) selected = groups[0]?.key;
     const cache = new Map();
     const urls = new Set();
     let observer;
@@ -47,8 +43,7 @@ window.DevCoordinatorTests = (() => {
       const returned = new Map(page.runs.filter((run) => belongsToPage(run, range)).map((run) => [run.worktree_id, run]));
       const byWorktree = new Map(runs.filter((run) => !belongsToPage(run, range) || returned.has(run.worktree_id)).map((run) => [run.worktree_id, run]));
       for (const [id, run] of returned) byWorktree.set(id, run);
-      runs = [...byWorktree.values()]; groups = groupRuns(runs);
-      if (!current()) selected = groups[0]?.key;
+      runs = [...byWorktree.values()];
     };
     const armRefresh = () => { if (!signal.aborted && !refreshTimer && (runs.some((run) => activeStates.has(run.status)) || query('#test-run-form'))) refreshTimer = setTimeout(() => { refreshTimer = null; void refresh(); }, 2000); };
     async function loadMore() {
@@ -62,7 +57,6 @@ window.DevCoordinatorTests = (() => {
           if (page.next_worktree_id) pending.unshift({ ...params, after_worktree_id: page.next_worktree_id });
           recordInspection(params, page);
           mergePage(page, params);
-          paintNavigation();
         } catch (error) {
           if (!signal.aborted) { pending.unshift(params); pageError = error; }
         } finally {
@@ -80,17 +74,27 @@ window.DevCoordinatorTests = (() => {
       if (result.superseded_run_id) replacementNotices.set(run.worktree_path, `Previous run ${result.superseded_run_id} was cancelled by this start.`);
       else replacementNotices.delete(run.worktree_path);
       for (const article of main.querySelectorAll('[data-test-run-id]')) {
-        const displayed = runs.find((item) => item.run_id === article.dataset.testRunId);
+        const displayed = runs.find(item => item.run_id === article.dataset.testRunId && item.worktree_id === article.dataset.testWorktree);
         if (displayed?.worktree_path === run.worktree_path) window.DevCoordinatorI18n.bind(article.querySelector('.test-replacement-notice'), () => (replacementNotices.get(run.worktree_path) || ''));
       }
     };
-    const current = () => repository ? { name: repository.name, runs: runs.filter((run) => repository.ids.includes(run.repository_id)).sort((left, right) => timestamp(right) - timestamp(left) || left.run_id.localeCompare(right.run_id)) } : groups.find((group) => group.key === selected);
+    const current = () => ({
+      name: repository.name,
+      runs: runs.filter(run => repository.ids.includes(run.repository_id))
+        .sort((left, right) => timestamp(right) - timestamp(left) || left.run_id.localeCompare(right.run_id)),
+    });
     const query = (selector) => main.querySelector(selector);
     const readable = (name) => {
       const label = String(name || 'Test').replace(/[-_]+/g, ' ').replace(/\bmacos\b/gi, 'macOS').replace(/\bui\b/g, 'UI');
       return label.startsWith('macOS') ? label : label.charAt(0).toUpperCase() + label.slice(1);
     };
-    const viewerUrl = (run, image) => `#/tests/${encodeURIComponent(run.run_id)}?${new URLSearchParams({ ...(image ? { image: image.image_id } : {}), ...(run.worktree_id ? { worktree: run.worktree_id } : {}) })}`;
+    const viewerUrl = (run, image) => window.DevCoordinatorNavigation.featureHref('tests', run.repository_id, {
+      evidence: run.run_id, worktree: run.worktree_id, image: image?.image_id,
+    });
+    const rowSelector = (runId, worktreeId) => `[data-test-run-id="${CSS.escape(runId)}"]${worktreeId ? `[data-test-worktree="${CSS.escape(worktreeId)}"]` : ''}`;
+    const params = window.DevCoordinatorNavigation.parse().params;
+    let linkedRun = params.get('run');
+    const linkedWorktree = params.get('worktree');
     const duration = (run) => durationMs(run.duration_seconds == null ? null : run.duration_seconds * 1000);
     const time = (run) => Number.isFinite(Date.parse(run.started_at)) ? new Date(run.started_at).toLocaleString(window.DevCoordinatorI18n.locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Time unavailable';
     const availableFiles = (run) => window.DevCoordinatorArtifacts.bundles(run);
@@ -129,10 +133,10 @@ window.DevCoordinatorTests = (() => {
     function row(run) {
       const visual = evidenceRun(run);
       const files = availableFiles(run);
-      return `<article class="test-result" data-test-run-id="${esc(run.run_id)}">
+      return `<article class="test-result" data-test-run-id="${esc(run.run_id)}" data-test-worktree="${esc(run.worktree_id)}">
         <div class="test-result-summary"><span class="test-status-icon ${run.status === 'failed' ? 'bad' : ''}"><span class="ti ti-${run.status === 'passed' ? 'circle-check' : run.status === 'failed' ? 'circle-x' : 'refresh'}" aria-hidden="true"></span></span><div class="test-result-name"><h2>${esc(runLabel(run))}</h2><div class="test-run-time"><time datetime="${esc(run.started_at)}" title="${esc(run.started_at)}">${window.DevCoordinatorI18n.computedMarkup(() => time(run))}</time>${run.duration_seconds == null ? '' : `<span>· ${window.DevCoordinatorI18n.computedMarkup(() => duration(run))}</span>`}${selectionLabel(run) ? `<span>${window.DevCoordinatorI18n.computedMarkup(() => selectionLabel(run))}</span>` : ''}</div></div>${badge(run.status)}</div>
         ${visual || files.length ? `<div class="test-previews" data-preview-run="${esc(run.run_id)}" aria-label="Screenshots for ${esc(runLabel(run))}"><span class="muted"><span data-i18n="tests.loading_screenshots_e06f72">Loading screenshots…</span></span></div>` : ''}
-        <div class="test-result-actions"><button type="button" class="test-text-action" data-test-logs><span data-i18n="tests.logs_ea2100">Logs</span></button>${files.length || run.checks_truncated ? "<button type=\"button\" class=\"test-text-action\" data-test-artifacts><span data-i18n=\"tests.files_abc7e9\">Files</span></button>" : ''}<button type="button" class="test-text-action ${activeStates.has(run.status) ? 'test-stop' : ''}" data-test-start>${activeStates.has(run.status) ? window.DevCoordinatorI18n.markup("tests.stop_run_b7ec68") : window.DevCoordinatorI18n.markup("tests.run_again_3e310b")}</button><details class="test-detail" data-disclosure="${esc(run.run_id)}"><summary aria-label="Details for ${esc(runLabel(run))}"><span data-i18n="tests.details_45989d">Details</span></summary><div class="test-detail-content"><div data-test-checks>${checkRows(run.checks || [])}</div>${phaseTimes(run)}<dl class="test-technical"><dt><span data-i18n="tests.checkout_99e71f">Checkout</span></dt><dd>${esc(run.worktree_path)}</dd><dt><span data-i18n="tests.validation_68e1ca">Validation</span></dt><dd>${run.requested_tier ? esc(run.requested_tier) : window.DevCoordinatorI18n.markup("tests.not_recorded_b37c78")}</dd><dt><span data-i18n="tests.exit_code_ccc6eb">Exit code</span></dt><dd>${run.exit_code ?? '—'}</dd><dt><span data-i18n="tests.output_errors_878776">Output / errors</span></dt><dd>${window.DevCoordinatorI18n.computedMarkup(() => bytes(run.stdout_bytes_observed))} / ${window.DevCoordinatorI18n.computedMarkup(() => bytes(run.stderr_bytes_observed))}</dd></dl>${!files.length && !run.checks_truncated ? "<button type=\"button\" class=\"test-text-action\" data-test-artifacts><span data-i18n=\"tests.earlier_files_0fd1b6\">Earlier files</span></button>" : ''}</div></details></div><div class="test-action-error" role="status">${esc(reportIssue(run.report_issue))}</div>
+        <div class="test-result-actions"><button type="button" class="test-text-action" data-test-logs><span data-i18n="tests.logs_ea2100">Logs</span></button>${files.length || run.checks_truncated ? "<button type=\"button\" class=\"test-text-action\" data-test-artifacts><span data-i18n=\"tests.files_abc7e9\">Files</span></button>" : ''}<button type="button" class="test-text-action ${activeStates.has(run.status) ? 'test-stop' : ''}" data-test-start>${activeStates.has(run.status) ? window.DevCoordinatorI18n.markup("tests.stop_run_b7ec68") : window.DevCoordinatorI18n.markup("tests.run_again_3e310b")}</button><details class="test-detail" data-disclosure="${esc(run.worktree_id + '/' + run.run_id)}"><summary aria-label="Details for ${esc(runLabel(run))}"><span data-i18n="tests.details_45989d">Details</span></summary><div class="test-detail-content"><div data-test-checks>${checkRows(run.checks || [])}</div>${phaseTimes(run)}<dl class="test-technical"><dt><span data-i18n="tests.checkout_99e71f">Checkout</span></dt><dd>${esc(run.worktree_path)}</dd><dt><span data-i18n="tests.validation_68e1ca">Validation</span></dt><dd>${run.requested_tier ? esc(run.requested_tier) : window.DevCoordinatorI18n.markup("tests.not_recorded_b37c78")}</dd><dt><span data-i18n="tests.exit_code_ccc6eb">Exit code</span></dt><dd>${run.exit_code ?? '—'}</dd><dt><span data-i18n="tests.output_errors_878776">Output / errors</span></dt><dd>${window.DevCoordinatorI18n.computedMarkup(() => bytes(run.stdout_bytes_observed))} / ${window.DevCoordinatorI18n.computedMarkup(() => bytes(run.stderr_bytes_observed))}</dd></dl>${!files.length && !run.checks_truncated ? "<button type=\"button\" class=\"test-text-action\" data-test-artifacts><span data-i18n=\"tests.earlier_files_0fd1b6\">Earlier files</span></button>" : ''}</div></details></div><div class="test-action-error" role="status">${esc(reportIssue(run.report_issue))}</div>
         <p class="test-replacement-notice" role="status">${esc(replacementNotices.get(run.worktree_path) || '')}</p>
       </article>`;
     }
@@ -188,7 +192,8 @@ window.DevCoordinatorTests = (() => {
       previewDialog = dialog;
       dialog.className = 'test-image-preview';
       window.DevCoordinatorI18n.text(dialog, "tests.screenshot_gallery_7bd298", {}, "aria-label");
-      const rowId = opener.closest('[data-test-run-id]')?.dataset.testRunId;
+      const origin = opener.closest('[data-test-run-id]').dataset;
+      const selector = rowSelector(origin.testRunId, origin.testWorktree);
       const thumbnailIndex = [...opener.parentElement.querySelectorAll('.test-thumbnail')].indexOf(opener);
       dialog.innerHTML = `<div class="dialog-head"><div><span data-gallery-title></span><small data-gallery-count aria-live="polite"></small>${run.earlier ? `<small class="test-preview-provenance">Earlier run · ${window.DevCoordinatorI18n.computedMarkup(() => time(run))}</small>` : ''}</div><button type="button" class="dialog-close" aria-label="Close screenshot preview" data-i18n-attrs='{"aria-label":"tests.close_screenshot_preview_e49000"}'><span class="ti ti-x" aria-hidden="true"></span></button></div><div class="test-gallery-stage"><button type="button" class="test-gallery-arrow" data-gallery-previous aria-label="Previous screenshot"${images.length === 1 ? ' disabled' : ''} data-i18n-attrs='{"aria-label":"tests.previous_screenshot_af9be1"}'><span class="ti ti-chevron-left" aria-hidden="true"></span></button><div class="test-gallery-image"><img data-gallery-image data-ui-continuation-anchor alt=""><div class="test-gallery-message" role="status"></div></div><button type="button" class="test-gallery-arrow" data-gallery-next aria-label="Next screenshot"${images.length === 1 ? ' disabled' : ''} data-i18n-attrs='{"aria-label":"tests.next_screenshot_fd250f"}'><span class="ti ti-chevron-right" aria-hidden="true"></span></button></div><nav class="test-gallery-thumbnails" aria-label="Screenshots" data-i18n-attrs='{"aria-label":"tests.screenshots_067348"}'>${images.map((image, position) => `<button type="button" data-gallery-index="${position}" aria-label="Screenshot ${position + 1}: ${esc(image.label)}" aria-pressed="false"><img alt="" width="96" height="64"><span>${esc(image.label)}</span></button>`).join('')}</nav><footer data-gallery-footer></footer>`;
       const rail = dialog.querySelector('.test-gallery-thumbnails');
@@ -204,7 +209,7 @@ window.DevCoordinatorTests = (() => {
         generation += 1;
         railObserver.disconnect();
         dialog.close(); dialog.remove(); if (previewDialog === dialog) previewDialog = null;
-        const restored = opener.isConnected ? opener : thumbnailIndex < 0 ? query(`[data-test-run-id="${CSS.escape(rowId || '')}"] .test-preview-more`) : query(`[data-test-run-id="${CSS.escape(rowId || '')}"]`)?.querySelectorAll('.test-thumbnail')[thumbnailIndex];
+        const restored = opener.isConnected ? opener : thumbnailIndex < 0 ? query(`${selector} .test-preview-more`) : query(selector)?.querySelectorAll('.test-thumbnail')[thumbnailIndex];
         restored?.focus({ preventScroll: true });
       };
       const show = async (position) => {
@@ -222,7 +227,7 @@ window.DevCoordinatorTests = (() => {
         thumbnails.forEach((button, position) => button.setAttribute('aria-pressed', String(position === index)));
         thumbnails[index].scrollIntoView({ block: 'nearest', inline: 'nearest' });
         const footer = dialog.querySelector('[data-gallery-footer]');
-        footer.innerHTML = image.native ? "<button type=\"button\" class=\"btn\" data-open-file><span data-i18n=\"tests.open_file_4190c0\">Open file</span></button>" : `<a class="btn" href="${viewerUrl(run, image)}"><span data-i18n="tests.open_in_viewer_comment_ad9420">Open in viewer / comment</span></a>`;
+        footer.innerHTML = image.native ? "<button type=\"button\" class=\"btn\" data-open-file><span data-i18n=\"tests.open_file_4190c0\">Open file</span></button>" : `<a class="btn" href="${esc(viewerUrl(run, image))}"><span data-i18n="tests.open_in_viewer_comment_ad9420">Open in viewer / comment</span></a>`;
         footer.querySelector('[data-open-file]')?.addEventListener('click', () => { close(); openFiles(run, opener, image); });
         try {
           const url = await ensureImage(result, image);
@@ -321,7 +326,7 @@ window.DevCoordinatorTests = (() => {
       const collection = query('#test-runs-collection');
       const form = query('#test-run-form');
       const focusedField = form?.contains(document.activeElement) ? document.activeElement : null;
-      const focusedRow = document.activeElement.closest('[data-test-run-id]')?.dataset.testRunId;
+      const focusedRow = document.activeElement.closest('[data-test-run-id]')?.dataset;
       const focusedAction = ['data-test-logs', 'data-test-start', 'data-test-artifacts'].find((attribute) => document.activeElement.hasAttribute(attribute));
       const open = new Set([...collection.querySelectorAll('details[open]')].map((details) => details.dataset.disclosure));
       const scroll = { top: scrollY, left: scrollX };
@@ -330,11 +335,16 @@ window.DevCoordinatorTests = (() => {
       collection.dataset.state = group?.runs.length || !hasMore() ? 'ready' : 'loading';
       collection.setAttribute('aria-busy', String(!!loadPromise));
       collection.innerHTML = group?.runs.length ? `<div class="test-results">${group.runs.map(row).join('')}</div>` : hasMore() ? `<p class="muted" role="status">${window.DevCoordinatorI18n.markup('common.loading_more_results_d16d8b')}</p>` : "<p class=\"muted\"><span data-i18n=\"tests.no_test_runs_yet_3c5be5\">No test runs yet.</span></p>";
-      if (pageError) window.DevCoordinatorI18n.bind(query('#test-live-status'), () => window.DevCoordinatorI18n.t('tests.updates_paused_value1_11b351', { value1: pageError.message }));
+      if (repository.error) {
+        const status = query('#test-live-status');
+        status.innerHTML = `<span>${esc(repository.error.message)}</span> <button class="btn btn-small" type="button">${window.DevCoordinatorI18n.markup('common.retry_942087')}</button>`;
+        status.querySelector('button').addEventListener('click', () => window.render());
+        if (!group.runs.length) collection.replaceChildren();
+      } else if (pageError) window.DevCoordinatorI18n.bind(query('#test-live-status'), () => window.DevCoordinatorI18n.t('tests.updates_paused_value1_11b351', { value1: pageError.message }));
       if (form) { collection.prepend(form); focusedField?.focus({ preventScroll: true }); }
       query('#test-run-open').disabled = !group?.runs.some((run) => !activeStates.has(run.status));
       for (const article of collection.querySelectorAll('.test-result')) {
-        const run = group.runs.find((item) => item.run_id === article.dataset.testRunId);
+        const run = group.runs.find(item => item.run_id === article.dataset.testRunId && item.worktree_id === article.dataset.testWorktree);
         for (const button of article.querySelectorAll('[data-test-logs], [data-test-artifacts]')) button.dataset.runId = run.run_id;
         article.querySelector('[data-test-logs]').addEventListener('click', (event) => openLogs(run, event.currentTarget));
         for (const button of article.querySelectorAll('[data-test-artifacts]')) button.addEventListener('click', () => openFiles(run, button));
@@ -351,12 +361,13 @@ window.DevCoordinatorTests = (() => {
           } catch (error) { if (!signal.aborted && details.isConnected) window.DevCoordinatorI18n.bind(article.querySelector('.test-action-error'), () => error.message); }
           finally { delete details.dataset.loading; }
         });
-        details.open = open.has(run.run_id);
+        details.open = open.has(details.dataset.disclosure);
       }
       observer = new IntersectionObserver((entries) => {
         for (const entry of entries) if (entry.isIntersecting) {
           observer.unobserve(entry.target);
-          const run = group.runs.find((item) => item.run_id === entry.target.dataset.previewRun);
+          const worktree = entry.target.closest('[data-test-worktree]').dataset.testWorktree;
+          const run = group.runs.find(item => item.run_id === entry.target.dataset.previewRun && item.worktree_id === worktree);
           populatePreviews(entry.target, run);
         }
       }, { rootMargin: '160px' });
@@ -365,24 +376,22 @@ window.DevCoordinatorTests = (() => {
         pageObserver = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) { pageObserver.disconnect(); void loadMore(); } }, { rootMargin: '160px' });
         pageObserver.observe(collection.querySelector('.test-result:last-child') || collection.firstElementChild);
       }
-      if (focusedRow && focusedAction) query(`[data-test-run-id="${CSS.escape(focusedRow)}"] [${focusedAction}]`)?.focus({ preventScroll: true });
+      if (focusedRow && focusedAction) query(`${rowSelector(focusedRow.testRunId, focusedRow.testWorktree)} [${focusedAction}]`)?.focus({ preventScroll: true });
       window.scrollTo(scroll);
-    }
-
-    function paintNavigation() {
-      const navigation = query('.test-repository-list');
-      if (!navigation) return;
-      const names = groups.map((group) => group.name);
-      navigation.innerHTML = groups.map((group) => `<button type="button" class="test-repository" data-repository-key="${esc(group.key)}" aria-pressed="${group.key === selected}">${esc(group.name)}${names.filter((name) => name === group.name).length > 1 ? `<small>${esc(group.runs[0].display_name === group.name ? group.runs[0].worktree_path : group.runs[0].display_name)}</small>` : ''}</button>`).join('');
-      for (const button of navigation.querySelectorAll('button')) button.addEventListener('click', () => {
-        selected = button.dataset.repositoryKey;
-        try { sessionStorage.setItem('dc2-tests-repository', selected); } catch {}
-        query('#test-run-form')?.remove();
-        for (const choice of navigation.querySelectorAll('button')) choice.setAttribute('aria-pressed', String(choice === button));
-        paintRows();
-        query('#test-runs-collection').focus({ preventScroll: true });
-        window.scrollTo({ top: 0, left: 0 });
-      });
+      if (linkedRun) {
+        const row = query(rowSelector(linkedRun, linkedWorktree));
+        if (row) {
+          linkedRun = null;
+          row.querySelector('details').open = true;
+          row.querySelector('[data-test-logs]').focus({ preventScroll: true });
+          row.scrollIntoView({ block: 'center' });
+        } else if (!hasMore() && !repository.error) {
+          linkedRun = null;
+          window.DevCoordinatorI18n.text(query('#test-live-status'), 'tests.the_linked_run_is_no_longer_available_in_retaine_a39a19');
+        } else if (pending.length && !loadPromise && !pageError) {
+          queueMicrotask(() => { if (!signal.aborted) void loadMore(); });
+        }
+      }
     }
 
     function runForm(opener) {
@@ -390,7 +399,7 @@ window.DevCoordinatorTests = (() => {
       const choices = current()?.runs.filter((run) => !activeStates.has(run.status)) || [];
       const form = document.createElement('form');
       form.id = 'test-run-form';
-      form.innerHTML = `<label class="f"><span data-i18n="tests.test_532eaa">Test</span><select name="run">${choices.map((run) => `<option value="${esc(run.run_id)}">${esc(runLabel(run))} · ${esc(time(run))}</option>`).join('')}</select></label><label class="f"><span data-i18n="tests.validation_68e1ca">Validation</span><select name="tier"><option value="release" data-i18n="tests.release_e020e3">Release</option><option value="pre-merge" data-i18n="tests.pre_merge_175f55">Pre-merge</option><option value="development" data-i18n="tests.development_21b6a7">Development</option></select></label><div class="test-run-form-actions"><button type="submit" class="btn btn-primary"><span data-i18n="tests.run_00d60e">Run</span></button><button class="test-text-action" type="button" data-cancel><span data-i18n="tests.cancel_19766e">Cancel</span></button></div><p role="status"></p>`;
+      form.innerHTML = `<label class="f"><span data-i18n="tests.test_532eaa">Test</span><select name="run">${choices.map((run) => `<option value="${esc(run.run_id)}" data-worktree="${esc(run.worktree_id)}">${esc(runLabel(run))} · ${esc(time(run))}</option>`).join('')}</select></label><label class="f"><span data-i18n="tests.validation_68e1ca">Validation</span><select name="tier"><option value="release" data-i18n="tests.release_e020e3">Release</option><option value="pre-merge" data-i18n="tests.pre_merge_175f55">Pre-merge</option><option value="development" data-i18n="tests.development_21b6a7">Development</option></select></label><div class="test-run-form-actions"><button type="submit" class="btn btn-primary"><span data-i18n="tests.run_00d60e">Run</span></button><button class="test-text-action" type="button" data-cancel><span data-i18n="tests.cancel_19766e">Cancel</span></button></div><p role="status"></p>`;
       form.querySelector('[data-cancel]').addEventListener('click', () => { form.remove(); opener.focus(); });
       form.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); form.remove(); opener.focus(); } });
       form.addEventListener('submit', async (event) => {
@@ -398,7 +407,8 @@ window.DevCoordinatorTests = (() => {
         event.submitter.disabled = true;
         try {
           const fields = new FormData(form);
-          const run = choices.find((choice) => choice.run_id === fields.get('run'));
+          const worktree = form.elements.run.selectedOptions[0].dataset.worktree;
+          const run = choices.find(choice => choice.run_id === fields.get('run') && choice.worktree_id === worktree);
           const result = await api('test.start', { path: run.worktree_path, ...runTargets(run), tier: fields.get('tier') }, false);
           recordReplacement(run, result);
           form.remove(); opener.focus();
@@ -427,7 +437,6 @@ window.DevCoordinatorTests = (() => {
               if (signal.aborted) return;
               runs = runs.map((run) => run.worktree_id === selectedRun.worktree_id ? { ...run, ...summary,
                 ...(run.run_id !== summary.run_id ? { visual_evidence: null, earlier_visual_evidence: null } : {}) } : run);
-              groups = groupRuns(runs);
             } catch (error) { failure = error; }
           }
           if (signal.aborted) return;
@@ -443,9 +452,9 @@ window.DevCoordinatorTests = (() => {
             scope.after = next.next_worktree_id && (scope.complete || next.next_worktree_id < scope.frontier) ? next.next_worktree_id : undefined;
           } catch (error) { failure ||= error; }
           if (signal.aborted) return;
-          if (JSON.stringify(runs) !== before) { paintNavigation(); paintRows(); }
+          if (JSON.stringify(runs) !== before) paintRows();
           if (failure) throw failure;
-          if (!pageError) query('#test-live-status').textContent = '';
+          if (!pageError && !repository.error) query('#test-live-status').textContent = '';
         } catch (error) {
           if (!signal.aborted) window.DevCoordinatorI18n.bind(query('#test-live-status'), () => window.DevCoordinatorI18n.t("tests.updates_paused_value1_11b351", {value1: error.message}));
         } finally {
@@ -456,18 +465,18 @@ window.DevCoordinatorTests = (() => {
       return refreshPromise;
     }
 
-    main.innerHTML = repository ? `<section class="tests-workspace"><header class="workspace-tests-heading"><h1><span data-i18n="tests.tests_e5c9d7">Tests</span></h1><button class="btn" type="button" id="test-run-open"><span data-i18n="tests.run_tests_3f6d6b">Run tests</span></button></header><span id="test-live-status" role="status"></span><section id="test-runs-collection" tabindex="-1"></section></section>` : `<section class="tests-workspace"><aside class="tests-sidebar"><header><h1><a href="#/tests" class="destination-link"><span data-i18n="tests.tests_e5c9d7">Tests</span></a></h1><details class="test-settings"><summary class="test-settings-toggle" aria-label="Test settings" data-i18n-attrs='{"aria-label":"tests.test_settings_1db6e5"}'><span class="ti ti-settings" aria-hidden="true"></span></summary><div class="test-settings-menu"><button class="btn" type="button" id="test-log-retention-open"><span data-i18n="tests.log_retention_46c385">Log retention</span></button><button class="btn" type="button" id="test-capacity-open"><span data-i18n="tests.capacity_ae65d0">Capacity</span></button></div></details></header><nav class="test-repository-list" aria-label="Repositories" data-i18n-attrs='{"aria-label":"tests.repositories_1e32af"}'></nav><button class="btn" type="button" id="test-run-open"><span data-i18n="tests.run_tests_3f6d6b">Run tests</span></button><span id="test-live-status" role="status"></span></aside><section id="test-runs-collection" tabindex="-1"></section></section>`;
-    paintNavigation(); paintRows(); bindSettings();
+    const home = window.DevCoordinatorNavigation.featureHref('tests', listParams[0].repository_id);
+    main.innerHTML = `<section class="tests-workspace"><header class="workspace-tests-heading">
+      <h1><a class="destination-link" href="${esc(home)}"><span data-i18n="tests.tests_e5c9d7">Tests</span></a></h1>
+      <div class="actions"><button class="btn" type="button" id="test-run-open"><span data-i18n="tests.run_tests_3f6d6b">Run tests</span></button>
+      <details class="test-settings"><summary class="test-settings-toggle" aria-label="Test settings" data-i18n-attrs='{"aria-label":"tests.test_settings_1db6e5"}'><span class="ti ti-settings" aria-hidden="true"></span></summary>
+        <div class="test-settings-menu"><button class="btn" type="button" id="test-capacity-open"><span data-i18n="tests.test_capacity_408011">Test capacity</span></button><button class="btn" type="button" id="test-log-retention-open"><span data-i18n="tests.log_retention_46c385">Log retention</span></button></div>
+      </details></div></header><span id="test-live-status" role="status"></span><section id="test-runs-collection" tabindex="-1"></section></section>`;
+    paintRows(); bindSettings();
     const unsubscribe = repository?.subscribe?.(() => {
       for (const id of repository.ids) if (!scopes.has(id)) { scopes.add(id); pending.push({ repository_id: id, limit: 20 }); }
       paintRows();
     });
-    const linkedRun = new URLSearchParams(location.hash.split('?')[1] || '').get('run');
-    if (linkedRun) {
-      const row = query('[data-test-run-id="' + CSS.escape(linkedRun) + '"]');
-      if (row) { row.querySelector('details').open = true; row.querySelector('[data-test-logs]').focus({ preventScroll: true }); row.scrollIntoView({ block: 'center' }); }
-      else window.DevCoordinatorI18n.text(query('#test-live-status'), "tests.the_linked_run_is_no_longer_available_in_retaine_a39a19");
-    }
     query('#test-run-open').addEventListener('click', (event) => runForm(event.currentTarget));
     query('#test-capacity-open')?.addEventListener('click', (event) => openCapacity(capacity, event.currentTarget));
     query('#test-log-retention-open')?.addEventListener('click', (event) => openRetention(retention, event.currentTarget));

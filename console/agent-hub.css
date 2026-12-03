@@ -814,85 +814,7 @@
   color: var(--muted);
   margin: 8px 0;
 }
-/* The selected desktop composition keeps the existing Console destinations
-   visible beside the guided flow. The narrow Console menu remains unchanged. */
 @media (min-width: 1101px) {
-  body:has(.agent-hub-page) .top #nav,
-  body:has(.agent-hub-page) .top:not(.nav-open) #nav {
-    display: flex;
-    position: fixed;
-    inset: 64px auto 0 0;
-    width: 216px;
-    max-width: none;
-    max-height: none;
-    overflow-y: auto;
-    flex-direction: column;
-    gap: 6px;
-    padding: 22px 10px;
-    border: 0;
-    border-right: 1px solid var(--line);
-    border-radius: 0;
-    box-shadow: none;
-    background: var(--bg);
-    color: var(--fg);
-  }
-  body:has(.agent-hub-page) .top .nav-toggle {
-    display: none;
-  }
-  body:has(.agent-hub-page) .top #nav a {
-    display: flex;
-    align-items: center;
-    min-height: 44px;
-    gap: 12px;
-    padding: 10px 12px;
-    font-size: 14px;
-    color: inherit;
-    white-space: normal;
-  }
-  body:has(.agent-hub-page) .top #nav a.active {
-    color: #0450d8;
-    background: #e7efff;
-    box-shadow: none;
-    font-weight: 650;
-  }
-  body:has(.agent-hub-page) .top #nav a::before {
-    content: "";
-    width: 21px;
-    height: 21px;
-    flex: 0 0 21px;
-    background: currentColor;
-    mask: var(--hub-nav-icon, url("/icons/tabler/folder.svg")) center / contain
-      no-repeat;
-    -webkit-mask: var(--hub-nav-icon, url("/icons/tabler/folder.svg")) center /
-      contain no-repeat;
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="agent-hub"] {
-    --hub-nav-icon: url("/icons/tabler/message-plus.svg");
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="health"] {
-    --hub-nav-icon: url("/icons/tabler/circle-check.svg");
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="storage"] {
-    --hub-nav-icon: url("/icons/tabler/database.svg");
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="bugs"] {
-    --hub-nav-icon: url("/icons/tabler/alert-triangle.svg");
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="requests"] {
-    --hub-nav-icon: url("/icons/tabler/message-plus.svg");
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="sketches"] {
-    --hub-nav-icon: url("/icons/tabler/photo.svg");
-  }
-  body:has(.agent-hub-page) .top #nav a[data-view="admin"],
-  body:has(.agent-hub-page) .top #nav a[data-view="agent-settings"],
-  body:has(.agent-hub-page) .top #nav a[data-view="test-capacity"],
-  body:has(.agent-hub-page) .top #nav a[data-view="test-retention"] {
-    --hub-nav-icon: url("/icons/tabler/settings.svg");
-  }
-  body:has(.agent-hub-page) .repository-workspace {
-    margin-left: 216px;
-  }
   .main.agent-hub-page {
     max-width: none;
     padding: 0;
@@ -935,20 +857,7 @@
   .agent-hub-page .hub-key-button {
     margin-top: 8px;
   }
-  body:has(.agent-hub-page) .top #nav {
-    --bg: #f7f9fc;
-    --fg: #28313e;
-    --line: #dce2e9;
-  }
-  :root[data-theme="dark"] body:has(.agent-hub-page) .top #nav {
-    --bg: #152029;
-    --fg: #e9eef0;
-    --line: #363e45;
-  }
-  :root[data-theme="dark"] body:has(.agent-hub-page) .top #nav a.active {
-    color: #a6c6ff;
-    background: #203858;
-  }
+
 }
 .hub-shell {
   --hub-selection: #e8efff;

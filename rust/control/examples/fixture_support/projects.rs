@@ -1,7 +1,10 @@
 //! Real Git and authority fixture for the Project Explorer browser journey.
 use devcoordinator2_api::ClientKind;
 use devcoordinator2_control::{
-    access::Caller, control_plane::ControlPlane, daemon::OperationExecutor, database::Database,
+    access::Caller,
+    control_plane::ControlPlane,
+    daemon::OperationExecutor,
+    database::{Database, OptionalExtension},
 };
 use serde_json::{Value, json};
 use std::{
@@ -357,25 +360,36 @@ pub fn seed(
         json!({"project_id":project_id,"repository_id":registered.repository_id,"feature_worktree_id":feature_record.worktree_id,"primary":primary,"feature":feature,"build":build,"refresh_job":job,"safe_worktree_id":safe_record.worktree_id,"dirty_worktree_id":dirty_record.worktree_id,"safe":safe,"dirty":dirty,"native":unsafe{libc::geteuid()}==0}),
     )
 }
-pub fn run_jobs(plane: &ControlPlane) -> Result<(), Box<dyn std::error::Error>> {
+// The fixture bridge serves requests serially. Advance one maintenance unit on
+// each event wait so a previous page's refresh cannot monopolize new reads.
+pub fn advance_jobs(plane: &ControlPlane) -> Result<(), Box<dyn std::error::Error>> {
     use devcoordinator2_control::maintenance::{Budget, JobStatus};
+    let mut budget = Budget::new(std::time::Duration::from_secs(5), 256, 262144);
+    let result = plane.project().refresh_step(&mut budget);
+    if let JobStatus::Failed { .. } = result.status {
+        return Err("fixture project refresh failed".into());
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        let review = plane.database().read(|connection| {
+            Ok(connection.query_row(
+                "SELECT job_id FROM storage_jobs WHERE kind='checkout_review' AND state IN('queued','running') ORDER BY created_at_ms,job_id LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            ).optional()?)
+        })?;
+        if let Some(review) = review {
+            plane
+                .storage()
+                .execute_checkout_review_for_fixture(&review)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_jobs(plane: &ControlPlane) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     for _ in 0..256 {
-        let mut budget = Budget::new(std::time::Duration::from_secs(5), 256, 262144);
-        let result = plane.project().refresh_step(&mut budget);
-        if let JobStatus::Failed { .. } = result.status {
-            return Err("fixture project refresh failed".into());
-        }
-        let reviews=plane.database().read(|connection|{
-            Ok(connection.prepare("SELECT job_id FROM storage_jobs WHERE kind='checkout_review' AND state IN('queued','running') ORDER BY created_at_ms LIMIT 32")?.query_map([],|row|row.get::<_,String>(0))?.collect::<devcoordinator2_control::database::Result<Vec<_>>>()?)
-        })?;
-        if unsafe { libc::geteuid() } != 0 {
-            for review in reviews {
-                plane
-                    .storage()
-                    .execute_checkout_review_for_fixture(&review)?;
-            }
-        }
+        advance_jobs(plane)?;
         let pending = plane.database().read(|connection| {
             Ok(connection.query_row(
                 "SELECT count(*) FROM project_jobs WHERE state IN('queued','running')",

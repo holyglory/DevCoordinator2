@@ -5,14 +5,119 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { explorerFormalConfig } from './project-explorer-formal.mjs';
+import { explorerFormalConfig, projectNavigationFormalConfig } from './project-explorer-formal.mjs';
 import { hasFreshGithubObservation } from './verify-live-projects.mjs';
 const execute = promisify(execFile);
+
+const atlas = { project: 'project-atlas', repository: 'r1111111111111111' };
+const beacon = { project: 'project-beacon', repository: 'r2222222222222222' };
+
+async function assertProjectRoute(page, destination, view, expected = {}) {
+  // A hash navigation can leave the old gallery in the outlet while the new
+  // project membership is resolving. Wait for the final scoped identity.
+  await page.waitForFunction(({project,view,expected}) => {
+    const [path,search] = location.hash.split('?');
+    const params = new URLSearchParams(search);
+    return path === `#/projects/${project}` && params.get('view') === view
+      && Object.entries(expected).every(([key,value]) => params.get(key) === value);
+  }, {project:destination.project,view,expected});
+}
+
+async function selectFeature(page, view) {
+  const link = page.locator(`[data-project-view="${view}"]`);
+  await link.waitFor({state:'attached'});
+  if (!await link.isVisible()) await page.locator('[data-project-directory-toggle]').click();
+  await link.click();
+}
+
+async function verifyProjectNavigation({page,browser,base,cookieFor,check}) {
+  await page.setViewportSize({width:1487,height:1058});
+  await check('Choose a project, open Sketches directly, switch projects, and return to the exact collection', async () => {
+    await page.goto(`${base}#/projects`);
+    await page.locator('main [data-choose-project]').filter({hasText:'Atlas'}).click();
+    await page.locator('.pe-overview').waitFor();
+    await assertProjectRoute(page, atlas, 'overview');
+    const rail = await page.locator('[data-project-list]').elementHandle();
+    const features = await page.locator('[data-project-view]').evaluateAll(links => links.map(link => link.dataset.projectView));
+    assert.deepEqual(features, ['overview','copies','branches','storage','history','plan','progress','usage','performance','deployments','tests','sketches','decisions','glossary']);
+    const sketchFeature = page.locator('[data-project-view="sketches"]');
+    assert.equal(await sketchFeature.isVisible(), true);
+    const read = page.waitForRequest(request => request.url().endsWith('/design.sketch.list'));
+    await sketchFeature.click();
+    assert.equal((await read).postDataJSON().repository_id, atlas.repository);
+    const empty = page.locator('[data-collection] .notice');
+    await empty.waitFor();
+    assert.match(await empty.innerText(), /No sketches/);
+    await assertProjectRoute(page, atlas, 'sketches', {repository:atlas.repository});
+    assert.equal(await page.locator('#repository-sidebar:visible, .pe-projects:visible').count(),0);
+    const search=page.locator('.mockup-search input[type="search"], .mockup-search input[name=q]').first();
+    await search.fill('Atlas only');
+    await search.press('Enter');
+    await page.waitForURL(url => new URLSearchParams(url.hash.split('?')[1]).get('q') === 'Atlas only');
+    const beaconRead=page.waitForResponse(response=>response.url().endsWith('/design.sketch.list') && response.request().postDataJSON().repository_id===beacon.repository);
+    await page.locator('[data-project-list] a').filter({hasText:'Beacon'}).click();
+    await beaconRead;
+    await empty.waitFor();
+    await assertProjectRoute(page, beacon, 'sketches', {repository:beacon.repository,q:null,sketch:null,surface:null});
+    assert.equal(await page.locator('[data-project-title]').innerText(),'Beacon');
+    assert.equal(await rail.evaluate(node => node.isConnected), true, 'the persistent project rail survives feature and project changes');
+    await page.reload();
+    await empty.waitFor();
+    await assertProjectRoute(page, beacon, 'sketches', {repository:beacon.repository});
+    await page.goBack();
+    await page.locator('.mockup-search').waitFor();
+    await assertProjectRoute(page, atlas, 'sketches', {repository:atlas.repository,q:'Atlas only'});
+  }, page);
+  await check('Bare feature bookmarks request an explicit project despite remembered context', async () => {
+    await page.goto(`${base}#/sketches/${atlas.repository}`);
+    await page.locator('[data-collection]').waitFor();
+    await assertProjectRoute(page, atlas, 'sketches', {repository:atlas.repository});
+    await page.goto(`${base}#/sketches`);
+    const link=page.locator('main [data-choose-project]').filter({hasText:'Beacon'});
+    await link.waitFor();
+    assert.equal(new URL(page.url()).hash,'#/projects?view=sketches');
+    assert.equal(await page.locator('.mockup-gallery').count(),0);
+    await link.click();
+    await page.locator('[data-collection]').waitFor();
+    await assertProjectRoute(page, beacon, 'sketches', {repository:beacon.repository});
+    await page.locator('#nav-toggle').click();
+    assert.equal(await page.locator('#nav a[data-view=sketches], #nav [data-view=test-capacity], #nav [data-view=test-retention], #nav [data-view=agent-settings]').count(),0);
+    assert.match(await page.locator('#nav-storage').innerText(),/Host storage/i);
+    await page.locator('#nav a[data-view=admin]').click();
+    await page.locator('main h1').filter({hasText:'Administration'}).waitFor();
+    assert.equal(await page.locator('[data-project-list]:visible, [data-project-view]:visible').count(),0);
+  }, page);
+  await check('An explicitly mismatched repository cannot open its Sketches under another project', async () => {
+    const reads=[];
+    const observe=req=>{if(/\/design\.sketch\.(?:list|search)$/.test(req.url())) reads.push(req.postDataJSON().repository_id);};
+    page.on('request',observe);
+    try {
+      await page.goto(`${base}#/projects/${atlas.project}?view=sketches&repository=${beacon.repository}`);
+      await page.locator('main > .notice, main [role=alert]:visible, main [data-choose-repository]').first().waitFor();
+      assert.equal(await page.locator('.mockup-gallery:visible').count(),0);
+      assert.deepEqual(reads,[]);
+    } finally { page.off('request',observe); }
+  },page);
+  await check('A viewer sees authorized projects and cannot choose administrator-only destinations', async () => {
+    const context=await browser.newContext({viewport:{width:1440,height:900}});
+    try {
+      await context.addCookies([cookieFor('viewer@example.test')]);
+      const p=await context.newPage();
+      await p.goto(`${base}#/plan/${atlas.repository}`);
+      await p.locator('.plan-context').waitFor();
+      await p.locator('[data-project-list] a').filter({hasText:'Atlas'}).waitFor();
+      await assertProjectRoute(p,atlas,'plan',{repository:atlas.repository});
+      assert.equal(await p.locator('[data-project-list] a').filter({hasText:'Beacon'}).count(),0);
+      assert.equal(await p.locator('[data-project-view="sketches"], [data-project-view="performance"]').count(),0);
+    } finally { await context.close(); }
+  });
+}
 
 export async function verifyProjects({page,browser,base,call,request,check,cookieFor,out,root,temporary}) {
   page.setDefaultTimeout(8000);
   const fixture=await call('fixture.projects.context');
   const id=fixture.project_id, route=`${base}#/projects/${encodeURIComponent(id)}`;
+  await verifyProjectNavigation({page,browser,base,cookieFor,check});
   const branch=()=>page.locator('[data-pe-branch]').filter({hasText:'codex/clock-divider-drag'});
   await check('Live handoff requires a recent complete GitHub observation independent of local availability',async()=>{
     const now=Date.now(),last_success=new Date(now).toISOString();
@@ -32,7 +137,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   await check('Explorer renders real branches and copy relationships',async()=>{
     await page.goto(route); await branch().waitFor();
     await branch().click();
-    assert.match(await page.locator('[data-pe-title]').innerText(),/HDL Ripper/);
+    assert.match(await page.locator('[data-project-title]').innerText(),/HDL Ripper/);
     assert.equal(await page.locator('.pe-tree-panel').count(),2);
     assert.ok(await page.locator('.pe-copy.linked').count()>=1);
     assert.match(await page.locator('[data-pe-inspector]').innerText(),/Dragging preserves connections/);
@@ -44,19 +149,21 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     // artifact location; deployment references must never invent paths.
     const copyIds=await page.locator('.pe-copy').evaluateAll(rows=>rows.map(row=>row.dataset.peCopy));
     assert.ok(copyIds.every(copyId=>state.checkouts.some(c=>c.worktree_id===copyId)));
-    await page.locator('.pe-project[aria-current=page]').waitFor();
+    await page.locator('[data-project-list] a[aria-current=page]').waitFor();
   },page);
   await check('Projects connect host navigation to the existing Plan',async()=>{
-    await page.locator('[data-pe-context-links] a[href^="#/plan/"]').click();
+    await selectFeature(page,'plan');
     await page.locator('.plan-context').waitFor();
-    assert.match(await page.locator('#workspace-heading').innerText(),/HDL Ripper/);
+    assert.match(await page.locator('[data-project-title]').innerText(),/HDL Ripper/);
+    await assertProjectRoute(page,{project:id},'plan',{repository:fixture.repository_id});
     await page.locator('#nav-toggle').click();
     await page.locator('#nav a[data-view=health]').click();
     await page.locator('#nav-toggle').click();
     await page.locator('#nav a[data-view=projects]').click();
-    await page.locator(`.pe-project-index a[href="#/projects/${id}?view=copies"]`).click();
+    await page.locator('main [data-choose-project]').filter({hasText:'HDL Ripper'}).click();
+    await selectFeature(page,'copies');
     await branch().waitFor();await branch().click();
-    assert.match(await page.locator('[data-pe-title]').innerText(),/HDL Ripper/);
+    assert.match(await page.locator('[data-project-title]').innerText(),/HDL Ripper/);
   },page);
   await check('Branch metadata editing persists and reloads',async()=>{
     await page.locator('[data-pe-edit]').click();
@@ -114,7 +221,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     await page.locator('[data-pe-branch]').filter({hasText:'waveform-export'}).waitFor();
   },page);
   await check('Source and build space keeps missing values explicit',async()=>{
-    await page.locator('[data-pe-view=storage]').click();
+    await selectFeature(page,'storage');
     await page.locator('.pe-storage').waitFor();
     assert.match(await page.locator('.pe-storage').innerText(),/Not measured/);
     const data=await call('project.status',{project_id:id});
@@ -134,7 +241,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     } finally {await page.setViewportSize({width:1440,height:900});}
   },page);
   await check('Project history records actual metadata changes',async()=>{
-    await page.locator('[data-pe-view=history]').click();
+    await selectFeature(page,'history');
     await page.locator('.pe-history li').first().waitFor();
     const history=await call('project.history',{project_id:id,limit:50});assert.ok(history.events.length>0);
   },page);
@@ -190,7 +297,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     try {
       for(const width of [430,760]) {
         await page.setViewportSize({width,height:1058});
-        await page.goto(`${route}?checkout=${primary.worktree_id}`);const remove=page.locator('[data-pe-remove]');await remove.waitFor();await remove.scrollIntoViewIfNeeded();
+        await page.goto(`${route}?checkout=${primary.worktree_id}`);const explorer=page.locator(`[data-project-explorer][data-pe-checkout="${primary.worktree_id}"]`);await explorer.waitFor();await explorer.locator(`[data-pe-copy="${primary.worktree_id}"].selected`).waitFor();await explorer.locator('[data-pe-inspector][aria-busy="false"]').waitFor();const remove=explorer.locator('[data-pe-remove]');await remove.waitFor();await page.evaluate(() => document.querySelector('[data-pe-inspector]')?.scrollIntoView({ block: 'center' }));
         const before=await page.evaluate(()=>({x:scrollX,y:scrollY}));
         await remove.click();
         const dialog=page.locator('.pe-removal-dialog[data-removal-result]');await dialog.waitFor({timeout:30000});
@@ -203,12 +310,16 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   await check('Reloading a pending review restores exactly one dialog and one job',async()=>{
     const data=await call('project.status',{project_id:id});const primary=data.checkouts.find(c=>c.role==='primary'&&c.absolute_path===fixture.primary);
     let release;const held=new Promise(resolve=>{release=resolve;});
-    const holdEvents=async request=>{await held;await request.continue().catch(()=>{});};
+    const holdEvents=async route=>{
+      const filters = route.request().postDataJSON().filters;
+      if (filters.some(filter => filter.filter_id === 'project-removal-review')) await held;
+      await route.continue().catch(()=>{});
+    };
     await page.route('**/api/v3/event.wait',holdEvents);
     try {
-      await page.goto(`${route}?checkout=${primary.worktree_id}`);await page.locator('[data-pe-remove]').waitFor();
+      await page.goto(`${route}?checkout=${primary.worktree_id}`);const explorer=page.locator(`[data-project-explorer][data-pe-checkout="${primary.worktree_id}"]`);await explorer.waitFor();await explorer.locator(`[data-pe-copy="${primary.worktree_id}"].selected`).waitFor();await explorer.locator('[data-pe-inspector][aria-busy="false"]').waitFor();await explorer.locator('[data-pe-remove]').waitFor();await page.waitForFunction(() => !document.querySelector('[data-pe-remove]')?.disabled);
       const requested=page.waitForResponse(response=>response.url().endsWith('/api/v3/project.checkout.remove.plan'));
-      await page.locator('[data-pe-remove]').click();const queued=await (await requested).json();assert.equal(queued.ok,true);
+      await explorer.locator('[data-pe-remove]').click();const queued=await (await requested).json();assert.equal(queued.ok,true);
       await page.waitForFunction(jobId=>Object.keys(sessionStorage).some(key=>key.startsWith('dc2-project-review:')&&JSON.parse(sessionStorage.getItem(key)).job_id===jobId),queued.data.job.job_id);
       await page.reload();await page.locator('.pe-removal-dialog[open]').waitFor();
       assert.equal(await page.locator('.pe-removal-dialog').count(),1);release();
@@ -261,20 +372,67 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     const size=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth}));assert.ok(size.scroll<=size.width+1,JSON.stringify(size));
     await page.screenshot({path:path.join(out,`explorer-${theme}-${width}.png`),fullPage:true,mask:[page.locator('#who-email')]});
   },page);
+  await check('Returning to a bare Copies bookmark retires the previous selection before loading',async()=>{
+    await page.goto(route + '?view=copies');
+    await assertProjectRoute(page,{project:id},'copies',{branch:null,checkout:null});
+    await branch().click();
+    const selected = await branch().getAttribute('data-pe-branch');
+    await assertProjectRoute(page,{project:id},'copies',{branch:selected});
+    await page.locator('[data-pe-refresh]:enabled').waitFor();
+    const previous = await branch().elementHandle();
+    const operation = '**/api/v3/project.status';
+    let resume, notifyStarted;
+    const hold = new Promise(resolve => { resume = resolve; });
+    const started = new Promise(resolve => { notifyStarted = resolve; });
+    const inFlight = [];
+    const pauseStatus = route => {
+      notifyStarted();
+      const reading = hold.then(() => route.continue()).catch(error => {
+        if (!/already handled|Request.*aborted/i.test(error.message)) throw error;
+      });
+      inFlight.push(reading);
+      return reading;
+    };
+    await page.route(operation, pauseStatus);
+    try {
+      const reading = page.waitForRequest(request => request.url().endsWith('/project.status') && request.postDataJSON().project_id === id);
+      await page.evaluate(hash => { location.hash = hash; },new URL(route).hash);
+      await reading;
+      await started;
+      assert.ok(await previous.evaluate(node => !node.isConnected || Boolean(node.closest('[inert]'))), 'previous branch still accepts input while the bookmark loads');
+    } finally {
+      resume();
+      await Promise.all(inFlight);
+      await page.unroute(operation, pauseStatus);
+      await previous.dispose();
+    }
+    await assertProjectRoute(page,{project:id},'copies',{branch:null,checkout:null});
+    await branch().waitFor();
+  },page);
   await check('Keyboard tree navigation keeps selection accessible',async()=>{
-    await page.setViewportSize({width:1440,height:1024});await page.goto(route);await branch().waitFor();
+    await page.setViewportSize({width:1440,height:1024});
+    await assertProjectRoute(page,{project:id},'copies',{branch:null,checkout:null});
     for(const selector of ['.pe-remote','.pe-local']) {
-      await page.locator(`${selector} [role=treeitem]`).first().focus();
-      for(const key of ['ArrowDown','End','Home']) {
+      const tree = page.locator(`${selector} [role=tree]`);
+      const nodes = tree.getByRole('treeitem');
+      const count = await nodes.count();
+      assert.ok(count > 1, `expected navigable rows in ${selector}`);
+      await nodes.first().focus();
+      for(const [key, index] of [['ArrowDown',1],['End',count-1],['Home',0]]) {
+        const expected = await nodes.nth(index).getAttribute('data-node');
         await page.keyboard.press(key);
-        const focused=page.locator(`${selector} [role=treeitem]:focus`);assert.equal(await focused.count(),1);
-        const bounds=await focused.evaluate(node=>({row:node.getBoundingClientRect().toJSON(),pane:node.closest('[role=tree]').getBoundingClientRect().toJSON()}));
+        const bounds = await tree.evaluate(tree => {
+          const node = document.activeElement;
+          return tree.contains(node) ? { focused:node.dataset.node, row:node.getBoundingClientRect().toJSON(), pane:tree.getBoundingClientRect().toJSON() } : null;
+        });
+        assert.equal(bounds?.focused,expected,`${key} should focus ${expected}`);
         assert.ok(bounds.row.top>=bounds.pane.top-1&&bounds.row.bottom<=bounds.pane.bottom+1,JSON.stringify({selector,key,...bounds}));
       }
     }
   },page);
   await check('Phone editing reaches Save and Cancel without losing the entered metadata',async()=>{
-    await page.setViewportSize({width:390,height:664});await page.goto(route);await branch().waitFor();await branch().click();
+    await page.setViewportSize({width:390,height:664});await page.goto(route);await assertProjectRoute(page,{project:id},'copies',{branch:null,checkout:null});await branch().click();
+    await page.locator('[data-pe-inspector][aria-busy="false"]').waitFor();
     await page.locator('[data-pe-edit]').click();
     const owner=page.locator('[data-pe-editor] [name=owner]');await owner.fill('Phone editor verification');
     const save=page.locator('[data-pe-editor] [type=submit]');await save.focus();await save.click({trial:true});await save.click();
@@ -287,8 +445,12 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     await page.locator('[data-pe-inspector]').getByText('Phone editor verification',{exact:true}).waitFor();
     assert.equal(await page.locator('[data-pe-inspector]').getByText('Discard this phone draft',{exact:true}).count(),0);
   },page);
-  if(process.env.PROJECT_EXPLORER_FORMAL_BINARY) await check('Project explorer fresh formal light and dark coverage',async()=>{
-    const binary=process.env.PROJECT_EXPLORER_FORMAL_BINARY;const pw=process.env.CONSOLE_VERIFY_PLAYWRIGHT||'/opt/holyskills-validation-runtime';
+  const suites = [
+    { name:'explorer',binary:process.env.PROJECT_EXPLORER_FORMAL_BINARY,build:explorerFormalConfig,projectId:id },
+    { name:'navigation',binary:process.env.PROJECT_SHELL_FORMAL_BINARY,build:projectNavigationFormalConfig,projectId:atlas.project,repositoryId:atlas.repository },
+  ];
+  for (const suite of suites.filter(entry=>entry.binary)) await check(`Project ${suite.name} fresh formal light and dark coverage`,async()=>{
+    const binary=suite.binary;const pw=process.env.CONSOLE_VERIFY_PLAYWRIGHT||'/opt/holyskills-validation-runtime';
     const status=await call('project.status',{project_id:id});const branchId=status.branches.find(b=>b.branch_name==='codex/clock-divider-drag').branch_id;
     const index=await page.request.get(base);assert.equal(index.status(),200);
     assert.ok((await index.body()).equals(await fs.readFile(path.join(root,'console/index.html'))));
@@ -296,7 +458,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     assert.ok(sourceBinding.expected,'Served Console must expose its source identity');
     const failures=[];
     for(const theme of ['light','dark']) {
-      const config=explorerFormalConfig({root,base,projectId:id,branchId,theme,playwrightModuleDir:path.join(pw,'node_modules'),cookie:`dc2_session=${cookieFor('owner@example.test').value}`,sourceBinding});
+      const config=suite.build({root,base,projectId:suite.projectId,repositoryId:suite.repositoryId,branchId,theme,playwrightModuleDir:path.join(pw,'node_modules'),cookie:`dc2_session=${cookieFor('owner@example.test').value}`,sourceBinding});
       const files=config.targets[0].reviewInputs.map(input=>input.path);
       const css=await fs.readFile(path.join(root,'console/project-explorer.css'),'utf8');
       for(const match of css.matchAll(/url\('\/(icons\/tabler\/[^']+)'\)/g))files.push(`console/${match[1]}`);
@@ -307,9 +469,9 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
         assert.equal(response.status(),200,file);assert.ok(bytes.equals(await fs.readFile(path.join(root,file))),file);
         observed.push({path:file,sha256:createHash('sha256').update(bytes).digest('hex')});
       }
-      await fs.writeFile(path.join(out,`served-ui-inputs-${theme}.json`),JSON.stringify({sourceBinding,files:observed},null,2));
-      const configFile=path.join(temporary,`projects-formal-${theme}.json`);await fs.writeFile(configFile,JSON.stringify(config),{mode:0o600});
-      const dir=path.join(out,`formal-${theme}`);await fs.mkdir(dir,{recursive:true});
+      await fs.writeFile(path.join(out,`served-ui-inputs-${suite.name}-${theme}.json`),JSON.stringify({sourceBinding,files:observed},null,2));
+      const configFile=path.join(temporary,`projects-formal-${suite.name}-${theme}.json`);await fs.writeFile(configFile,JSON.stringify(config),{mode:0o600});
+      const dir=path.join(out,suite.name==='explorer'?`formal-${theme}`:`formal-navigation-${theme}`);await fs.mkdir(dir,{recursive:true});
       let result;try{result=await execute(binary,['formal-ui','verify','--config',configFile,'--json-out',path.join(dir,'report.json'),'--markdown-out',path.join(dir,'report.md'),'--screenshot-dir',path.join(dir,'screenshots')],{cwd:root,maxBuffer:1024*1024});}catch(error){await fs.writeFile(path.join(dir,'receipt.json'),error.stdout||'');await fs.writeFile(path.join(dir,'failure.log'),error.stderr||error.message);failures.push(theme);continue;}
       await fs.writeFile(path.join(dir,'receipt.json'),result.stdout);const receipt=JSON.parse(result.stdout);if(receipt.formal?.result!=='passed')failures.push(theme);
     }
