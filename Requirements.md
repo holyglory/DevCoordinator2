@@ -472,16 +472,16 @@ not contradict them.
 
 ## Console navigation (REQ-CONSOLE)
 
-- **REQ-CONSOLE-01** (2026-08-30, done): The global Console header remains one
-  row at every supported width. Primary destinations remain ordinary links;
-  at 1240 px and below those same links move into an accessible custom DOM
-  hamburger menu with truthful expanded state, keyboard dismissal, and focus
-  restoration instead of wrapping the shell.
-- **REQ-CONSOLE-02** (2026-08-30, done): Every destination heading is a real
-  link back to that destination's collection. Repository-scoped Plan,
-  Progress, Decisions, and Codex Usage details show the current project beside a compact
-  button that opens a custom DOM menu of every visible project, supports arrow
-  keys and Escape, and navigates through real same-destination project links.
+- **REQ-CONSOLE-01** (2026-08-30, amended 2026-12-02, done): The global Console
+  header remains one row at every supported width. Host destinations remain
+  ordinary links and move into the accessible Console menu at compact widths,
+  with truthful expanded state, keyboard dismissal, and focus restoration.
+- **REQ-CONSOLE-02** (2026-08-30, amended 2026-12-02, done): Projects is the
+  single project chooser. A persistent searchable project rail and a project
+  directory expose Overview, Copies, Branches, Storage, History, Plan,
+  Progress, Codex Usage, Performance, Deployments, Tests, Sketches, Decisions,
+  and Project glossary without a second repository picker. Every feature link
+  retains its owning project and exact repository or record parameters.
 - **REQ-CONSOLE-03** (2026-08-30, done): Health leads with one aligned host
   capacity group and a separate compact operational-status group before
   incidents, history, and repository attribution. Unhealthy cards keep their
@@ -518,6 +518,22 @@ not contradict them.
   statuses and messages without invented interpretation. Repeated readable file
   names remain distinguishable, malformed or incomplete data has an honest
   preview-unavailable state, and original downloads remain byte-identical.
+
+- **REQ-CONSOLE-06** (2026-12-02, done): Canonical project routes use
+  `#/projects/<project_id>?view=<view>`. Legacy Plan, Test, Deployment, Glossary,
+  and Agent Settings links resolve to the canonical project or global destination
+  after verifying exact record ownership. An authorized repository without
+  project membership remains addressable without being assigned to another
+  project. A denied or unknown identity never widens scope.
+- **REQ-CONSOLE-07** (2026-12-02, done): Changing project, repository, view, or
+  exact record scope immediately makes the previous page inert and shows a
+  loading state. The new page becomes actionable only after membership,
+  permission, and record resolution complete. Aborted reads cannot repopulate
+  controls from the previous scope.
+- **REQ-CONSOLE-08** (2026-12-02, done): All project feature links and the
+  project directory use the same grouped navigation model. Sketches is reachable
+  from the project directory, while host-wide Storage, Health, Bugs, Feature
+  requests, Agent hub, Shared glossary, and Administration remain global.
 
 ## Public access (REQ-ACCESS, P5)
 

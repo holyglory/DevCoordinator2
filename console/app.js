@@ -4,6 +4,7 @@
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const main = $('#main');
+const navigation = window.DevCoordinatorNavigation;
 const state = {
   who: null,
   healthRange: '24h',
@@ -124,84 +125,6 @@ function pageHeading(label, href, current = '', trailing = '') {
   return `<h1 class="page-heading">${destinationLink(label, href)}${current ? `<span class="context-slash" aria-hidden="true">/</span><strong>${esc(current)}</strong>` : ''}${trailing}</h1>`;
 }
 
-function normalizedProjects(projects) {
-  const byId = new Map();
-  for (const project of projects || []) {
-    const id = project.repository_id;
-    const label = project.display_name;
-    if (typeof id === 'string' && id && typeof label === 'string' && label && !byId.has(id)) {
-      byId.set(id, { repository_id: id, display_name: label });
-    }
-  }
-  return [...byId.values()].sort((left, right) => left.display_name.localeCompare(right.display_name));
-}
-
-function projectPicker(projects, currentId, hrefFor, pickerId) {
-  if (workspace.active) return '';
-  const options = normalizedProjects(projects);
-  const current = options.find((project) => project.repository_id === currentId)
-    || { repository_id: currentId, display_name: 'Current project' };
-  const menuId = `${pickerId}-project-menu`;
-  return `<span class="project-picker" data-project-picker>
-    <strong class="project-picker-current">${esc(current.display_name)}</strong>
-    <button type="button" class="project-picker-toggle" aria-label="Choose project. Current project: ${esc(current.display_name)}" aria-haspopup="menu" aria-controls="${esc(menuId)}" aria-expanded="false" data-project-picker-toggle>${planIcon('chevron-down')}</button>
-    <span class="project-picker-menu" id="${esc(menuId)}" role="menu" aria-label="Projects" data-project-picker-menu hidden data-i18n-attrs='{"aria-label":"common.projects_04e2a9"}'>
-      ${options.map((project) => `<a role="menuitem" href="${esc(hrefFor(project.repository_id))}"${project.repository_id === currentId ? ' aria-current="page"' : ''}>${esc(project.display_name)}${project.repository_id === currentId ? "<span class=\"project-picker-selected\"><span data-i18n=\"common.current_e0d1b6\">Current</span></span>" : ''}</a>`).join('')}
-    </span>
-  </span>`;
-}
-
-let closeActiveProjectPicker = null;
-function bindProjectPicker(root = main) {
-  root.querySelectorAll('[data-project-picker]').forEach((picker) => {
-    const toggle = $('[data-project-picker-toggle]', picker);
-    const menu = $('[data-project-picker-menu]', picker);
-    if (!toggle || !menu) return;
-    const items = () => [...menu.querySelectorAll('[role="menuitem"]')];
-    const close = (restoreFocus = false) => {
-      menu.hidden = true;
-      toggle.setAttribute('aria-expanded', 'false');
-      picker.classList.remove('open');
-      document.removeEventListener('pointerdown', outside, true);
-      if (closeActiveProjectPicker === close) closeActiveProjectPicker = null;
-      if (restoreFocus) toggle.focus();
-    };
-    const outside = (event) => { if (!picker.contains(event.target)) close(false); };
-    const open = () => {
-      closeActiveProjectPicker?.(false);
-      menu.hidden = false;
-      toggle.setAttribute('aria-expanded', 'true');
-      picker.classList.add('open');
-      closeActiveProjectPicker = close;
-      document.addEventListener('pointerdown', outside, true);
-      requestAnimationFrame(() => (menu.querySelector('[aria-current="page"]') || items()[0])?.focus());
-    };
-    toggle.addEventListener('click', () => menu.hidden ? open() : close(true));
-    toggle.addEventListener('keydown', (event) => {
-      if (!menu.hidden || !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
-      event.preventDefault(); open();
-      requestAnimationFrame(() => {
-        const links = items();
-        links[event.key === 'ArrowUp' ? links.length - 1 : 0]?.focus();
-      });
-    });
-    menu.addEventListener('click', (event) => {
-      if (event.target.closest('[role="menuitem"]')) close(false);
-    });
-    picker.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !menu.hidden) {
-        event.preventDefault(); close(true); return;
-      }
-      if (menu.hidden || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const links = items(); const selected = links.indexOf(document.activeElement);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? links.length - 1
-        : event.key === 'ArrowDown' ? (selected + 1 + links.length) % links.length
-          : (selected - 1 + links.length) % links.length;
-      links[next]?.focus();
-    });
-  });
-}
 function spark(values, width = 90, height = 20) {
   if (!values || values.length < 2) return '<span class="muted">—</span>';
   const max = Math.max(...values, 1e-9); const step = width / (values.length - 1);
@@ -344,19 +267,20 @@ function stateBlock(kind, text) {
   return `<div class="notice muted">${window.DevCoordinatorI18n.computedMarkup(value)}</div>`;
 }
 function currentDestinationHeading() {
-  const [, view, arg] = (location.hash || '#/projects').split('?')[0].slice(1).split('/');
-  const destinations = {
-    projects: ['Projects', '#/projects'],
-    deployments: ['Deployments', '#/deployments'], plan: ['Plan', '#/plan'],
-    progress: ['Progress', '#/progress'], usage: ['Codex Usage', '#/usage'], performance: ['Performance', '#/performance'],
-    decisions: ['Decisions', '#/decisions'], sketches: ['Sketches', '#/sketches'],
-    glossary: ['Glossary', '#/glossary'],
-    tests: ['Tests', '#/tests'], health: ['Health', '#/health'], storage: ['Storage', '#/storage'],
-    bugs: ['Bugs', '#/bugs'], admin: ['Administration', '#/admin'], 'agent-settings': ['Agent Settings', '#/agent-settings'], requests: ['Feature requests', '#/requests'],
-    'agent-hub': ['Agent hub', '#/agent-hub'],
-  };
-  const destination = destinations[view] || destinations.deployments;
-  return pageHeading(destination[0], destination[1], view === 'health' && arg === 'containers' ? 'Containers' : '');
+  const route = navigation.parse();
+  let label = navigation.labels[route.view];
+  let target;
+  if (route.kind === 'global') {
+    const key = route.view === 'glossary' ? 'glossary-shared' : route.view;
+    const host = navigation.hostDestinations.find(destination => destination.view === key);
+    if (host) { label = host.label; target = host.href; }
+  } else if (route.kind === 'project') {
+    target = navigation.projectHref(route.projectId, route.view, route.repositoryId ? { repository: route.repositoryId } : {});
+  } else if (route.kind === 'legacy' && route.repositoryId) {
+    target = navigation.featureHref(route.view, route.repositoryId);
+  }
+  if (!target || !label) { label = 'common.projects_04e2a9'; target = navigation.chooserHref(route.view); }
+  return `<h1 class="page-heading"><a class="destination-link" href="${esc(target)}">${window.DevCoordinatorI18n.markup(label)}</a></h1>`;
 }
 function guard(fn) {
   return async (...args) => {
@@ -490,7 +414,7 @@ function deploymentRecord(deployment, admin) {
     || deployment.health === 'unhealthy' ? 'attention' : deployment.state === 'applying' ? 'applying' : 'normal';
   return `<article class="deployment-record ${stateKind}" data-deployment-id="${esc(deployment.deployment_id)}">
     <div class="deployment-record-identity">
-      <div class="deployment-record-title"><a href="#/deployments/${esc(deployment.deployment_id)}"><strong>${esc(deployment.name)}@${esc(deployment.source)}</strong></a></div>
+      <div class="deployment-record-title"><a href="${esc(navigation.featureHref('deployments', deployment.repository_id, { deployment: deployment.deployment_id }))}"><strong>${esc(deployment.name)}@${esc(deployment.source)}</strong></a></div>
       <span class="muted mono">${esc(deployment.deployment_id)}</span>
     </div>
     <div class="deployment-record-status" aria-label="Deployment status" data-i18n-attrs='{"aria-label":"deployments.deployment_status_a62786"}'>${badge(deployment.state)} ${health} ${deployment.observed_only ? badge('observed') : ''}</div>
@@ -571,8 +495,7 @@ async function hydratePendingDeploymentUsage(groups, usageRows) {
       if (error.code === 'stale') return;
       result = { error };
     }
-    const [, view] = (location.hash || '#/deployments').slice(1).split('/');
-    if (view !== 'deployments') return;
+    if (navigation.parse().view !== 'deployments') return;
     const section = main.querySelector(`.deployment-repository[data-repository-id="${CSS.escape(group.repositoryId)}"]`);
     const card = section?.querySelector('[data-summary="usage"]');
     if (!card) continue;
@@ -658,15 +581,15 @@ function repositoryDashboardSection(group, sources, decisions, admin, index) {
   else if (decisionResult?.error?.code === 'permission_denied') decisionValue = 'Access required';
   else if (decisionResult?.error && decisionResult.error.code !== 'repository_not_found') decisionValue = 'Decisions unavailable';
 
-  const planHref = repositoryId ? `#/plan/${repositoryId}` : '';
-  const progressHref = repositoryId && canOperate ? `#/progress/${repositoryId}` : '';
-  const usageHref = repositoryId && canOperate ? `#/usage/${repositoryId}` : '';
-  const decisionsHref = repositoryId ? `#/decisions/${repositoryId}` : '';
+  const planHref = repositoryId ? navigation.featureHref('plan', repositoryId) : '';
+  const progressHref = repositoryId && canOperate ? navigation.featureHref('progress', repositoryId) : '';
+  const usageHref = repositoryId && canOperate ? navigation.featureHref('usage', repositoryId) : '';
+  const decisionsHref = repositoryId ? navigation.featureHref('decisions', repositoryId) : '';
   const summary = [
     deploymentSummaryItem({ label: 'Plan', value: planValue, href: planHref, link: 'Open Plan', repositoryName }),
     deploymentSummaryItem({ label: 'Progress', value: progressValue, href: progressHref, link: 'Open Progress', repositoryName }),
     deploymentSummaryItem({ label: 'Usage · 24h', summaryKey: 'usage', value: usageDisplay.value, note: usageDisplay.note, href: usageHref, link: 'Open Codex Usage', repositoryName, live: true, busy: usagePending }),
-    deploymentSummaryItem({ label: 'Tests', value: testValue, note: testNote, facts: testFacts, kind: testKind, href: canReadTests ? '#/tests' : '', link: `Open Tests (${repositoryName})`, repositoryName }),
+    deploymentSummaryItem({ label: 'Tests', value: testValue, note: testNote, facts: testFacts, kind: testKind, href: canReadTests && repositoryId ? navigation.featureHref('tests', repositoryId) : '', link: `Open Tests (${repositoryName})`, repositoryName }),
     deploymentSummaryItem({ label: 'Health', value: healthValue, facts: healthFacts, kind: healthKind, href: '#/health', link: `Open Health (${repositoryName})`, repositoryName }),
     deploymentSummaryItem({ label: 'Latest decision', value: decisionValue, note: decisionNote, href: decisionsHref, link: `Open Decisions (${repositoryName})`, repositoryName }),
   ].join('');
@@ -719,11 +642,13 @@ function bindDeploymentCollapsibles(root) {
 }
 
 const viewDeployments = guard(async () => {
-  main.innerHTML = `<section class="deployments-dashboard">${pageHeading('Deployments', '#/deployments')}${skeleton(8)}</section>`;
+  main.innerHTML = `<section class="deployments-dashboard">${pageHeading('Deployments', navigation.featureHref('deployments', workspace.repositoryId))}${skeleton(8)}</section>`;
   if (workspace.active) {
+    const signal = viewAbort.signal;
     const result = await api('deployment.list', {});
-    const deployments = result.deployments.filter(workspace.matches);
-    main.innerHTML = `<section class="deployments-dashboard">${pageHeading('Deployments', '#/deployments')}${deployments.length ? `<div class="deployment-records">${deployments.map((deployment) => deploymentRecord(deployment, state.who?.administrator)).join('')}</div>` : stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_deployments_have_been_applied_for_this_reposi_720c5a"))}</section>`;
+    const deployments = await workspace.filterDeployments(result.deployments, signal);
+    if (signal.aborted) return;
+    main.innerHTML = `<section class="deployments-dashboard">${pageHeading('Deployments', navigation.featureHref('deployments', workspace.repositoryId))}${deployments.length ? `<div class="deployment-records">${deployments.map((deployment) => deploymentRecord(deployment, state.who?.administrator)).join('')}</div>` : stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_deployments_have_been_applied_for_this_reposi_720c5a"))}</section>`;
     bind(main);
     bindDomainButtons(main, deployments);
     return;
@@ -737,7 +662,7 @@ const viewDeployments = guard(async () => {
     optionalDashboardRead('health.repositories', {}),
   ]);
   const { deployments } = deploymentResult;
-  if (!deployments.length) { main.innerHTML = `${pageHeading('Deployments', '#/deployments')}${stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_deployments_have_been_applied_yet_f5fd2a"))}`; return; }
+  if (!deployments.length) { main.innerHTML = `${pageHeading('Deployments', navigation.featureHref('deployments', workspace.repositoryId))}${stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_deployments_have_been_applied_yet_f5fd2a"))}`; return; }
   const admin = state.who?.administrator;
   const groups = new Map();
   for (const d of deployments) {
@@ -759,7 +684,7 @@ const viewDeployments = guard(async () => {
     healthResult,
   };
   const decisions = new Map(decisionEntries);
-  main.innerHTML = `<section class="deployments-dashboard">${pageHeading('Deployments', '#/deployments')}<div class="deployment-repositories">${orderedGroups.map((group, index) => repositoryDashboardSection(group, sources, decisions, admin, index)).join('')}</div></section>`;
+  main.innerHTML = `<section class="deployments-dashboard">${pageHeading('Deployments', navigation.featureHref('deployments', workspace.repositoryId))}<div class="deployment-repositories">${orderedGroups.map((group, index) => repositoryDashboardSection(group, sources, decisions, admin, index)).join('')}</div></section>`;
   bind(main);
   bindDeploymentCollapsibles(main);
   bindDomainButtons(main, deployments);
@@ -816,8 +741,10 @@ function bindDomainButtons(root, deployments) {
 }
 
 const viewDeployment = guard(async (id) => {
-  main.innerHTML = `${pageHeading('Deployments', '#/deployments')}${skeleton()}`;
-  const d = await api('deployment.status', { deployment_id: id });
+  main.innerHTML = `${pageHeading('Deployments', navigation.featureHref('deployments', workspace.repositoryId))}${skeleton()}`;
+  const signal = viewAbort.signal;
+  const d = workspace.deployment?.deployment_id === id ? workspace.deployment : await api('deployment.status', { deployment_id: id });
+  if (signal.aborted) return;
   const admin = state.who?.administrator;
   const obs = !!d.observed_only;
   const controllable = (c) => (obs ? c.binding?.kind === 'observed-container' : (c.owned && c.independent_control));
@@ -836,7 +763,7 @@ const viewDeployment = guard(async (id) => {
       <td class="actions">${service.independent ? lifecycleButtons(id, `${c.name}/${service.name}`, 'btn btn-small', d.state) : ''}</td></tr>`);
     return [componentRow, ...serviceRows];
   }).join('');
-  main.innerHTML = `${pageHeading('Deployments', '#/deployments', `${d.name}@${d.source}`, ` ${badge(d.state)} ${d.health && d.health !== d.state ? badge(d.health) : ''}`)}
+  main.innerHTML = `${pageHeading('Deployments', navigation.featureHref('deployments', workspace.repositoryId), `${d.name}@${d.source}`, ` ${badge(d.state)} ${d.health && d.health !== d.state ? badge(d.health) : ''}`)}
     <p class="muted">${d.repository_name ? `<span data-i18n="deployments.repositoryLabel"></span>: <strong>${esc(d.repository_name)}</strong> ` : ''}<span class="mono">${esc(d.repository_id || '')}</span></p>
     <div class="grid"><div class="tile"><div class="k"><span data-i18n="deployments.domain_79fa33">Domain</span> ${admin ? "<button class=\"btn btn-small\" id=\"edit-domain\"><span data-i18n=\"deployments.edit_262121\">edit</span></button>" : ''}</div><div class="v">${d.domain ? esc(d.domain) : '—'}</div>${d.public ? "<div class=\"muted\"><span data-i18n=\"deployments.public_no_sign_in_014496\">public (no sign-in)</span></div>" : ''}</div><div class="tile"><div class="k"><span data-i18n="deployments.route_port_2c38fa">Route port</span></div><div class="v">${d.route_port ?? '—'}</div></div><div class="tile"><div class="k"><span data-i18n="deployments.generation_40536d">Generation</span></div><div class="v">${d.current_generation ?? '—'}${d.previous_generation ? ` <span class="muted">${window.DevCoordinatorI18n.markup("deployments.prev_value1_8d66fe", {value1: d.previous_generation})}</span>` : ''}</div></div><div class="tile"><div class="k"><span data-i18n="deployments.expires_f6725f">Expires</span></div><div class="v">${(d.ttl_expires_at ? esc(d.ttl_expires_at) : window.DevCoordinatorI18n.markup("deployments.never_6497e4"))}</div></div></div>
     ${obs ? "<p class=\"notice muted\"><span data-i18n=\"deployments.imported_from_the_live_host_start_stop_restart_a_cd3182\">Imported from the live host. Start, stop, restart, and logs act on the exact recorded containers. Configuration changes (apply, rollback, remove) require adopting the stack through repository configuration.</span></p>" : ''}
@@ -916,9 +843,9 @@ function openTestCapacityDialog(capacity, opener) {
       <div class="dialog-actions"><button class="btn" type="button" id="test-capacity-cancel"><span data-i18n="tests.cancel_19766e">Cancel</span></button>${capacity.cap == null ? '' : "<button class=\"btn\" type=\"button\" id=\"test-capacity-clear\"><span data-i18n=\"tests.clear_maximum_c51f6c\">Clear maximum</span></button>"}<button class="btn btn-primary" type="submit"><span data-i18n="tests.save_maximum_edd496">Save maximum</span></button></div>
     </form>`;
   document.body.appendChild(dlg);
-  const close = () => { dlg.close(); dlg.remove(); restoreTestSettingsFocus('test-capacity-open'); };
+  const close = () => { dlg.close(); dlg.remove(); clearAdminTestSettings(); restoreTestSettingsFocus('test-capacity-open'); };
   const saveAndReturn = async () => {
-    dlg.close(); dlg.remove(); await render(); restoreTestSettingsFocus('test-capacity-open');
+    dlg.close(); dlg.remove(); clearAdminTestSettings(); await render(); restoreTestSettingsFocus('test-capacity-open');
   };
   $('.dialog-close', dlg).addEventListener('click', close);
   $('#test-capacity-cancel', dlg).addEventListener('click', close);
@@ -941,6 +868,7 @@ function openTestCapacityDialog(capacity, opener) {
   });
   dlg.showModal();
   requestAnimationFrame(() => $('#test-capacity-form [name=cap]', dlg)?.focus());
+  return dlg;
 }
 
 function logSelector(entry) {
@@ -1282,7 +1210,7 @@ function openTestLogRetentionDialog(retention, opener) {
       <div class="dialog-actions"><button class="btn" type="button" data-retention-cancel><span data-i18n="tests.cancel_19766e">Cancel</span></button><button class="btn btn-primary" type="submit"><span data-i18n="tests.save_and_clean_eligible_logs_2fa65b">Save and clean eligible logs</span></button></div>
     </form>`;
   document.body.appendChild(dlg);
-  const close = () => { dlg.close(); dlg.remove(); restoreTestSettingsFocus('test-log-retention-open'); };
+  const close = () => { dlg.close(); dlg.remove(); clearAdminTestSettings(); restoreTestSettingsFocus('test-log-retention-open'); };
   $('.dialog-close', dlg).addEventListener('click', close);
   $('[data-retention-cancel]', dlg).addEventListener('click', close);
   dlg.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
@@ -1294,10 +1222,11 @@ function openTestLogRetentionDialog(retention, opener) {
     }
     const button = event.submitter; await act(button, 'test.log.retention.set',
       { max_age_seconds: seconds, case_depth: depth }, async () => {
-        dlg.close(); dlg.remove(); await render(); restoreTestSettingsFocus('test-log-retention-open');
+        dlg.close(); dlg.remove(); clearAdminTestSettings(); await render(); restoreTestSettingsFocus('test-log-retention-open');
       });
   });
   dlg.showModal(); requestAnimationFrame(() => $('[name=max_age_hours]', dlg)?.focus());
+  return dlg;
 }
 
 const EVIDENCE_TOOLS = [
@@ -1345,7 +1274,7 @@ function rememberEvidenceDraft() {
 }
 
 function activateEvidenceDraft(imageId) {
-  const key = `${state.evidenceRunId}:${imageId || ''}`;
+  const key = JSON.stringify([state.evidenceSource, state.evidenceData?.repository_id, state.evidenceRun?.worktree_id, state.evidenceRunId, imageId]);
   if (state.evidenceDraftKey === key) return;
   rememberEvidenceDraft();
   const draft = state.evidenceDrafts.get(key);
@@ -1646,7 +1575,7 @@ function renderEvidenceInspector(run, step, cell, screenshot) {
   }
   const comments = selected.comments.map((comment) => `<article class="evidence-comment" data-comment="${esc(comment.comment_id)}"><header><strong>${esc(comment.author)}</strong><small>${window.DevCoordinatorI18n.computedMarkup(() => ago(comment.created_at))}</small></header><p>${esc(comment.body)}</p>${comment.can_edit && !comment.deleted ? `<div class="actions"><button class="btn btn-small" type="button" data-evidence-edit-comment="${esc(comment.comment_id)}"><span data-i18n="evidence.edit_464c4f">Edit</span></button></div>` : ''}</article>`).join('');
   const threadActions = ['sketch', 'sketch-set'].includes(state.evidenceSource) ? '' : `<form id="evidence-feedback-reply"><label class="f"><span data-i18n="evidence.reply_c253f4">Reply</span><textarea name="body" rows="3" maxlength="2000" required></textarea></label><button class="btn" type="submit"><span data-i18n="evidence.reply_c253f4">Reply</span></button></form><div class="evidence-thread-actions"><button class="btn" type="button" data-evidence-state="${selected.state === 'resolved' ? 'open' : 'resolved'}">${(selected.state === 'resolved' ? window.DevCoordinatorI18n.markup("evidence.reopen_a886d1") : window.DevCoordinatorI18n.markup("evidence.resolve_c8f193"))}</button>${selected.can_delete ? "<button class=\"btn btn-danger\" type=\"button\" data-evidence-delete><span data-i18n=\"evidence.delete_annotation_674a79\">Delete annotation</span></button>" : ''}</div>`;
-  const thread = `<section class="evidence-inspector-section evidence-thread"><div class="evidence-thread-head"><h2><span data-i18n="evidence.discussion_5eb6cf">Discussion</span></h2><button class="btn btn-small" type="button" data-evidence-feedback-back><span data-i18n="evidence.all_annotations_9decdd">All annotations</span></button></div><div class="evidence-thread-state">${badge(selected.state, selected.state === 'resolved' ? 'ok' : 'warn')}${selected.task_id ? `<a href="#/plan/${esc(state.evidenceData.repository_id)}" data-evidence-open-task="${esc(selected.task_id)}"><span data-i18n="evidence.open_plan_task_4019fe">Open Plan task →</span></a>` : ''}</div>${comments}${threadActions}</section>`;
+  const thread = `<section class="evidence-inspector-section evidence-thread"><div class="evidence-thread-head"><h2><span data-i18n="evidence.discussion_5eb6cf">Discussion</span></h2><button class="btn btn-small" type="button" data-evidence-feedback-back><span data-i18n="evidence.all_annotations_9decdd">All annotations</span></button></div><div class="evidence-thread-state">${badge(selected.state, selected.state === 'resolved' ? 'ok' : 'warn')}${selected.task_id ? `<a href="${esc(navigation.featureHref('plan', state.evidenceData.repository_id, { task: selected.task_id }))}" data-evidence-open-task="${esc(selected.task_id)}"><span data-i18n="evidence.open_plan_task_4019fe">Open Plan task →</span></a>` : ''}</div>${comments}${threadActions}</section>`;
   return `${capture}${sketchSetComment}${automatic}${threadList}${thread}`;
 
 }
@@ -2201,10 +2130,11 @@ function renderEvidenceCurrent(step, cell) {
 function evidenceWorkspace(run, data) {
   const openFeedback = (data.feedback || []).filter((item) => item.state === 'open').length;
   const sketchEvidence = ['sketch', 'sketch-set'].includes(state.evidenceSource);
-  const home = sketchEvidence ? '#/sketches' : '#/tests';
+  const home = sketchEvidence ? navigation.featureHref('sketches', state.sketchRepositoryId)
+    : navigation.featureHref('tests', run.repository_id || data.repository_id);
   const label = window.DevCoordinatorI18n.t(sketchEvidence ? "sketches.sketches_a56d78" : "common.destination_tests");
-  const breadcrumb = `<a class="destination-link" href="${home}">${label}</a><span>/</span>${workspace.active ? '' : `<strong>${esc(run.display_name)}</strong><span>/</span>`}`;
-  const close = state.evidenceSource === 'sketch-set' ? `<a class="btn btn-small sketch-set-close" href="#/sketches/${esc(state.sketchRepositoryId)}">${window.DevCoordinatorI18n.markup("evidence.closeReview")}</a>` : '';
+  const breadcrumb = `<a class="destination-link" href="${esc(home)}">${label}</a><span>/</span>${workspace.active ? '' : `<strong>${esc(run.display_name)}</strong><span>/</span>`}`;
+  const close = state.evidenceSource === 'sketch-set' ? `<a class="btn btn-small sketch-set-close" href="${esc(home)}">${window.DevCoordinatorI18n.markup("evidence.closeReview")}</a>` : '';
   const setMeta = state.evidenceSource === 'sketch-set' ? window.DevCoordinatorI18n.markup("evidence.selectionSummary", {selected: state.sketchSetGroup?.sketches.filter((item) => item.decision === 'keep').length || 0, total: state.sketchSetGroup?.sketches.length || 0}) : `<span class="mono">${esc(run.run_id)}</span>${run.isEarlierEvidence ? badge('Earlier visual run') : `${badge(run.status)}<span class="evidence-run-meta">${window.DevCoordinatorI18n.computedMarkup(() => testTierLabel(run.requested_tier))}</span><span class="evidence-run-meta">${(run.readiness_eligible ? window.DevCoordinatorI18n.markup("evidence.release_proof_17fa7c") : window.DevCoordinatorI18n.markup("evidence.diagnostic_only_3425ba"))}</span>`}<span class="evidence-run-meta">${window.DevCoordinatorI18n.computedMarkup(() => ago(run.started_at))}</span>`;
   return `<section class="evidence-page${state.evidenceSource === 'sketch-set' ? ' sketch-set-evidence-page' : ''}" data-ui-region="test-evidence-primary">
     <header class="evidence-page-head"><div><h1 class="evidence-breadcrumb">${breadcrumb}<strong>${(run.test ? esc(run.test) : window.DevCoordinatorI18n.markup("evidence.test_run_fe9e2f"))}</strong></h1><div class="evidence-run-line">${setMeta}</div></div><div class="evidence-review-state"><span><span data-i18n="evidence.review_status_a410d7">Review status</span></span><span class="badge ${openFeedback ? 'warn' : 'ok'}">${openFeedback ? window.DevCoordinatorI18n.markup("evidence.changesRequested", {count:openFeedback}) : window.DevCoordinatorI18n.markup("evidence.noChangesRequested")}</span>${close}</div></header>
@@ -2355,9 +2285,6 @@ function bindEvidenceInspector() {
       redrawEvidenceCanvas(); updateEvidencePageStatus(); toast(() => window.DevCoordinatorI18n.t("common.annotation_deleted_792946"), 'ok');
     }
   });
-  $('[data-evidence-open-task]', main)?.addEventListener('click', (event) => {
-    state.planRequestedTaskId = event.currentTarget.dataset.evidenceOpenTask;
-  });
   updateEvidenceToolbar();
 }
 
@@ -2464,13 +2391,16 @@ function refreshEvidenceSelection() {
     const query = new URLSearchParams(location.hash.split('?')[1] || '');
     query.set('image', screenshot.image_id);
     if (state.evidenceRun.worktree_id) query.set('worktree', state.evidenceRun.worktree_id);
-    const prefix = ['sketch', 'sketch-set'].includes(state.evidenceSource) ? `#/sketches/${state.sketchRepositoryId}` : `#/tests/${state.evidenceRunId}`;
+    const sketch = ['sketch', 'sketch-set'].includes(state.evidenceSource);
+    if (!sketch) query.set('evidence', state.evidenceRunId);
     if (state.evidenceSource === 'sketch') query.set('sketch', state.evidenceRunId);
     if (state.evidenceSource === 'sketch-set') {
       query.set('set', state.sketchSetGroup?.key || '');
       query.set('sketch', state.evidenceRun.run_id);
     }
-    window.history.replaceState(null, '', `${prefix}?${query}`);
+    const href = sketch ? navigation.featureHref('sketches', state.sketchRepositoryId, query)
+      : navigation.featureHref('tests', state.evidenceRun.repository_id || state.evidenceData.repository_id, query);
+    window.history.replaceState(window.history.state, '', href);
   }
   $('#evidence-step-list', main).innerHTML = renderEvidenceRail();
   $('#evidence-current', main).innerHTML = renderEvidenceCurrent(step, cell);
@@ -2527,28 +2457,34 @@ async function loadAllTestEvidence(api, operation, params, first) {
 
 async function viewTestEvidence(reference) {
   const [runId, queryString] = reference.split('?');
-  const requestedImage = new URLSearchParams(queryString || '').get('image');
-  const requestedWorktree = new URLSearchParams(queryString || '').get('worktree');
-  main.innerHTML = `${pageHeading('Tests', '#/tests')}${skeleton()}`;
+  const params = new URLSearchParams(queryString || '');
+  const requestedImage = params.get('image');
+  const requestedWorktree = params.get('worktree');
+  const signal = viewAbort.signal;
+  main.innerHTML = `${pageHeading('Tests', navigation.featureHref('tests', workspace.repositoryId))}${skeleton()}`;
   let retained = workspace.retainedEvidence;
-  const { runs } = retained ? { runs: [] } : await api('test.list', {});
-  const owner = (runs || []).find((item) => (item.run_id === runId || item.earlier_visual_evidence?.run_id === runId) && (!requestedWorktree || item.worktree_id === requestedWorktree));
+  const owner = workspace.evidenceRun;
   let run = owner?.run_id === runId ? owner : owner ? {
     worktree_id: owner.worktree_id, worktree_path: owner.worktree_path,
     repository_id: owner.repository_id, display_name: owner.display_name,
     ...owner.earlier_visual_evidence, isEarlierEvidence: true,
   } : null;
   if (!run) {
-    retained ||= await api('test.evidence.lookup', { run_id: runId, image_id: requestedImage || undefined, worktree_id: new URLSearchParams(queryString || '').get('worktree') || undefined });
+    retained ||= await api('test.evidence.lookup', { run_id: runId, image_id: requestedImage || undefined, worktree_id: requestedWorktree || undefined });
     run = { ...retained.context, isEarlierEvidence: true };
   }
-  if (state.evidenceRunId !== runId) resetEvidenceImages();
+  if (run.repository_id !== workspace.repositoryId || run.run_id !== runId || (requestedWorktree && run.worktree_id !== requestedWorktree)) {
+    throw new ApiError('test_evidence_not_found', window.DevCoordinatorI18n.t('common.no_visual_evidence_is_available_for_this_run_it__4f1873'));
+  }
   const operation = retained?.evidence ? 'test.evidence.lookup' : 'test.evidence.get';
   const request = retained?.evidence
     ? { run_id: runId, image_id: requestedImage || undefined, worktree_id: requestedWorktree || undefined, offset: 0, limit: 32 }
     : { path: run.worktree_path, run_id: run.run_id, offset: 0, limit: 32 };
   const first = retained?.evidence || await api(operation, request);
   const data = await loadAllTestEvidence(api, operation, request, first.evidence || first);
+  if (signal.aborted) return;
+  if (state.evidenceSource !== 'test' || state.evidenceRunId !== runId || state.evidenceRun?.worktree_id !== run.worktree_id) resetEvidenceImages();
+  state.evidenceSource = 'test'; state.sketchDetail = null;
   state.evidenceRunId = runId; state.evidenceRun = run; state.evidenceData = data;
   state.evidenceSteps = evidenceSteps(data);
   if (requestedImage) {
@@ -2558,15 +2494,22 @@ async function viewTestEvidence(reference) {
       if (kind) { found = true; state.evidenceStepKey = step.key; state.evidenceViewport = cell.viewport?.name; state.evidenceScreenshotKind = kind; }
     }
     if (!found) {
-      main.innerHTML = `${pageHeading('Tests', '#/tests', run.display_name)}${stateBlock('empty', () => window.DevCoordinatorI18n.t("common.this_screenshot_is_not_available_for_this_run_4a0278"))}`;
+      main.innerHTML = `${pageHeading('Tests', navigation.featureHref('tests', workspace.repositoryId), run.display_name)}${stateBlock('empty', () => window.DevCoordinatorI18n.t("common.this_screenshot_is_not_available_for_this_run_4a0278"))}`;
       return;
     }
   }
   if (!state.evidenceSteps.length) {
-    main.innerHTML = `${pageHeading('Tests', '#/tests', run.display_name)}${stateBlock('empty', () => (data.issues?.length ? window.DevCoordinatorI18n.t("common.visual_evidence_was_invalid_and_could_not_be_ope_8db452") : window.DevCoordinatorI18n.t("common.this_run_did_not_publish_visual_journey_evidence_8370da")))}`; return;
+    main.innerHTML = `${pageHeading('Tests', navigation.featureHref('tests', workspace.repositoryId), run.display_name)}${stateBlock('empty', () => (data.issues?.length ? window.DevCoordinatorI18n.t("common.visual_evidence_was_invalid_and_could_not_be_ope_8db452") : window.DevCoordinatorI18n.t("common.this_run_did_not_publish_visual_journey_evidence_8370da")))}`; return;
   }
   if (!state.evidenceSteps.some((step) => step.key === state.evidenceStepKey)) state.evidenceStepKey = state.evidenceSteps[0].key;
   main.innerHTML = evidenceWorkspace(run, data); refreshEvidenceSelection(); setupEvidenceLayout();
+}
+
+function clearAdminTestSettings() {
+  const { view, params } = navigation.parse();
+  if (view === 'admin' && ['capacity', 'retention'].includes(params.get('settings'))) {
+    history.replaceState(history.state, '', '#/admin');
+  }
 }
 
 function restoreTestSettingsFocus(id) {
@@ -2592,11 +2535,14 @@ function bindTestPopovers() {
 
 const viewTests = guard(async (runId = null, settings = null) => {
   if (runId) return viewTestEvidence(runId);
-  main.innerHTML = `${pageHeading('Tests', '#/tests')}${skeleton()}`;
-  const repository = workspace.active ? { name: workspace.current()?.name,
+  main.innerHTML = `${pageHeading('Tests', navigation.featureHref('tests', workspace.repositoryId))}${skeleton()}`;
+  const repository = { name: workspace.current()?.name,
     get ids() { return [...new Set([workspace.repositoryId, ...(workspace.current()?.records.map((record) => record.repository_id) || [])].filter(Boolean))]; },
-    get complete() { return workspace.catalogueComplete; }, subscribe: workspace.subscribe } : null;
-  const listParams = (repository?.ids.length ? repository.ids : [null]).map((id) => ({ ...(id ? { repository_id: id } : {}), limit: 20 }));
+    get complete() { return workspace.catalogueComplete; },
+    get error() { return workspace.catalogueError; },
+    subscribe: workspace.subscribe,
+  };
+  const listParams = repository.ids.map(id => ({ repository_id: id, limit: 20 }));
   const [initialPage, capacity, retention] = await Promise.all([apiPage('test.list', listParams[0]), api('test.capacity.get', {}), api('test.log.retention.get', {})]);
   await window.DevCoordinatorTests.render({
     main, initialPage, listParams, capacity, retention, api, apiPage, esc, badge, durationMs, bytes, signal: viewAbort.signal, repository,
@@ -2730,8 +2676,7 @@ function sketchRoute(repositoryId, setName = null, sketchId = null) {
   const query = new URLSearchParams();
   if (setName) query.set('set', setName);
   if (sketchId) query.set('sketch', sketchId);
-  const suffix = query.toString() ? `?${query.toString()}` : '';
-  return `#/sketches/${encodeURIComponent(repositoryId)}${suffix}`;
+  return navigation.featureHref('sketches', repositoryId, query);
 }
 
 function sketchGallerySketch(sketchId) {
@@ -3023,10 +2968,10 @@ const viewSketches = guard(async (repositoryId, sketchId = null, setName = null)
     });
   }
   if (sketchId && setName) {
-    main.innerHTML = `${pageHeading('Sketches', '#/sketches', window.DevCoordinatorI18n.t("shell.loading_ba3bbb"))}<div class="sketch-set-list">${skeleton(6)}</div>`;
+    main.innerHTML = `${pageHeading('Sketches', navigation.featureHref('sketches', workspace.repositoryId), window.DevCoordinatorI18n.t("shell.loading_ba3bbb"))}<div class="sketch-set-list">${skeleton(6)}</div>`;
     const result = await listAllSketches(repositoryId, setName);
     const group = sketchSetGroups(result.sketches).find((item) => item.key === setName);
-    if (!group) { main.innerHTML = `${pageHeading('Sketches', '#/sketches')}${stateBlock('empty', window.DevCoordinatorI18n.t("evidence.sketchSetUnavailable"))}`; return; }
+    if (!group) { main.innerHTML = `${pageHeading('Sketches', navigation.featureHref('sketches', workspace.repositoryId))}${stateBlock('empty', window.DevCoordinatorI18n.t("evidence.sketchSetUnavailable"))}`; return; }
     return viewSketchSetEvidence(repositoryId, group, sketchId);
   }
   if (sketchId && !setName) {
@@ -3037,7 +2982,7 @@ const viewSketches = guard(async (repositoryId, sketchId = null, setName = null)
     main.innerHTML = evidenceWorkspace(state.evidenceRun, state.evidenceData); refreshEvidenceSelection(); setupEvidenceLayout(); return;
   }
   state.evidenceSource = 'test'; state.sketchDrawerSet = setName; state.sketchDrawerSketchId = sketchId;
-  main.innerHTML = `${pageHeading('Sketches', '#/sketches', 'Loading')}<div class="sketch-set-list">${skeleton(6)}</div>`;
+  main.innerHTML = `${pageHeading('Sketches', navigation.featureHref('sketches', workspace.repositoryId), 'Loading')}<div class="sketch-set-list">${skeleton(6)}</div>`;
   const result = await listSketchPage(repositoryId);
   state.sketchGalleryOffset = result.sketches.length;
   state.sketchGalleryHasMore = Boolean(result.has_more);
@@ -3609,47 +3554,21 @@ function toolOutcomeRows(data) {
   return `<div class="usage-outcomes">${rows.map((row) => `<div><span><i class="usage-outcome-${esc(row.outcome)}" aria-hidden="true"></i>${esc(row.outcome[0].toUpperCase() + row.outcome.slice(1))}</span><strong>${window.DevCoordinatorI18n.formatted('number', row.count)}</strong><span>${total ? `${((row.count / total) * 100).toFixed(1)}%` : '—'}</span></div>`).join('')}<div class="usage-outcome-total"><span><span data-i18n="usage.total_c9b3c3">Total</span></span><strong>${window.DevCoordinatorI18n.formatted('number', total)}</strong><span>${total ? '100%' : '—'}</span></div></div>`;
 }
 
-const viewCodexUsageRepositories = guard(async (waitForRefresh = false) => {
-  const identity = usageViewIdentity();
-  const loading = currentUsageLoadingController();
-  const loadingKey = 'usage.repositories';
-  if (!waitForRefresh) main.innerHTML = `${pageHeading('Codex Usage', '#/usage')}${window.DevCoordinatorUsageLoading.markup()}${skeleton(5)}`;
-  loading.begin(loadingKey);
-  const result = await api('usage.repositories', { range: state.codexUsageRange, ...(waitForRefresh ? { wait_for_refresh: true } : {}) }).catch(error => { loading.finish(loadingKey); throw error; });
-  if (identity !== usageViewIdentity()) return;
-  const restore = usageRefreshContext(waitForRefresh);
-  const rows = result.repositories || [];
-  loading.update(loadingKey, rows.map(row => row.coverage));
-  const measured = (row) => ['complete', 'partial'].includes(row.coverage.state)
-    || Number(row.coverage.contributing_collectors || 0) > 0;
-  const collectionCoverage = rows.find((row) => row.coverage?.snapshot)?.coverage;
-  main.innerHTML = `<section data-ui-region="codex-usage-repositories"><div class="usage-collection-head">${pageHeading('Codex Usage', '#/usage')}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div>${usageRebuildProgress(collectionCoverage)}${rows.length ? `<div class="tablewrap usage-collection-tablewrap"><table class="usage-collection-table"><thead><tr><th><span data-i18n="usage.repository_13d6ff">Repository</span></th><th><span data-i18n="usage.total_tokens_e7601c">Total tokens</span></th><th>API-equivalent estimate</th><th><span data-i18n="usage.model_requests_888826">Model requests</span></th><th><span data-i18n="usage.tool_calls_da5122">Tool calls</span></th><th><span data-i18n="usage.execution_time_1069e2">Execution time</span></th><th><span data-i18n="usage.data_included_217858">Data included</span></th></tr></thead><tbody>${rows.map((row) => `<tr><td data-label="Repository" data-i18n-attrs='{"data-label":"usage.repository_13d6ff"}'><a href="#/usage/${esc(row.repository_id)}"><strong>${esc(row.display_name)}</strong></a></td><td data-label="Total tokens" data-i18n-attrs='{"data-label":"usage.total_tokens_e7601c"}'>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })}</td><td data-label="API-equivalent estimate"><strong>${esc(costAmount(row.cost))}</strong></td><td data-label="Model requests" data-i18n-attrs='{"data-label":"usage.model_requests_888826"}'>${measured(row) && row.model_requests != null ? Number(row.model_requests).toLocaleString(window.DevCoordinatorI18n.locale) : '—'}</td><td data-label="Tool calls" data-i18n-attrs='{"data-label":"usage.tool_calls_da5122"}'>${measured(row) && row.tool_calls != null ? Number(row.tool_calls).toLocaleString(window.DevCoordinatorI18n.locale) : '—'}</td><td data-label="Execution time" data-i18n-attrs='{"data-label":"usage.execution_time_1069e2"}'>${measured(row) && row.execution_wall_ms != null ? esc(durationMs(row.execution_wall_ms)) : '—'}</td><td data-label="Data included" data-i18n-attrs='{"data-label":"usage.data_included_217858"}'>${coverageMark(row.coverage, true)}</td></tr>`).join('')}</tbody></table></div>` : stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_repositories_are_available_for_codex_usage_an_1d8f6d"))}</section>`;
-  bindSeg(main, 'codex-range', (range) => {
-    state.codexUsageRange = range;
-    render().then(() => $(`[data-codex-range="${range}"]`, main)?.focus());
-  });
-  restore();
-  continueUsageRefresh(rows.map((row) => row.coverage), () => viewCodexUsageRepositories(true), waitForRefresh);
-});
-
 const viewCodexUsage = guard(async (repositoryId, waitForRefresh = false) => {
   const identity = usageViewIdentity();
   const loading = currentUsageLoadingController();
   const loadingKey = `usage.repository:${repositoryId}`;
-  if (!waitForRefresh) main.innerHTML = `<div class="usage-loading">${pageHeading('Codex Usage', '#/usage')}${window.DevCoordinatorUsageLoading.markup()}${skeleton(8)}</div>`;
+  if (!waitForRefresh) main.innerHTML = `<div class="usage-loading">${pageHeading('Codex Usage', navigation.featureHref('usage', workspace.repositoryId))}${window.DevCoordinatorUsageLoading.markup()}${skeleton(8)}</div>`;
   loading.begin(loadingKey);
-  const [data, projectList, repositoryList] = await Promise.all([
+  const [data, repositoryList] = await Promise.all([
     api('usage.repository', { repository_id: repositoryId, range: state.codexUsageRange, ...usageWorktreeRequest(repositoryId), ...(waitForRefresh ? { wait_for_refresh: true } : {}) }).catch(error => { loading.finish(loadingKey); throw error; }),
-    workspace.active ? {} : api('plan.overview', {}),
-    api('repository.list', { repository_id: repositoryId }),
+    api('repository.list', { repository_id: repositoryId }).catch(error => {
+      if (error.code === 'permission_denied') return { repositories: [] };
+      throw error;
+    }),
   ]);
   loading.update(loadingKey, data.coverage);
-  const projects = [...(projectList.repositories || []), {
-    repository_id: repositoryId, display_name: data.display_name,
-  }];
-  const canonicalProject = (projectList.repositories || []).find((row) => row.repository_id === repositoryId);
-  const canonicalName = workspace.active ? (workspace.current()?.name || data.display_name) : (canonicalProject?.repository_source?.name || data.display_name);
-  const scope = usageWorktreeScope(repositoryId, repositoryList, canonicalName);
+  const scope = usageWorktreeScope(repositoryId, repositoryList, workspace.current()?.name || data.display_name);
   if (scope && data.worktree_scope) {
     const reported = new Map((data.worktree_scope.worktrees || []).map((row) => [row.worktree_id, row]));
     scope.worktrees = scope.worktrees.map((row) => ({ ...row, available: reported.get(row.worktree_id)?.available }));
@@ -3658,14 +3577,13 @@ const viewCodexUsage = guard(async (repositoryId, waitForRefresh = false) => {
   if (identity !== usageViewIdentity()) return;
   const restore = usageRefreshContext(waitForRefresh);
   main.innerHTML = `<section class="usage-dashboard" data-ui-region="codex-usage-dashboard">
-    <div class="usage-context"><div class="usage-title"><span class="usage-repo-mark" aria-hidden="true">${planIcon('focus-centered')}</span><h1>${destinationLink('Codex Usage', '#/usage')}</h1><span class="usage-slash" aria-hidden="true">/</span>${projectPicker(projects, repositoryId, (id) => `#/usage/${id}`, 'usage')}</div><div class="usage-range"><div class="usage-range-tools">${usageWorktreeScopeMarkup(scope)}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div></div><div class="usage-coverage">${coverageHint(data.coverage)}${window.DevCoordinatorUsageLoading.markup()}<span class="muted">${data.coverage.snapshot ? esc(usageSnapshotText(data.coverage)) : `Data current ${data.coverage.freshest_at_ms ? ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '—'}`}</span>${usageRebuildProgress(data.coverage)}</div></div>
+    <div class="usage-context"><div class="usage-title"><span class="usage-repo-mark" aria-hidden="true">${planIcon('focus-centered')}</span><h1>${destinationLink('Codex Usage', navigation.featureHref('usage', workspace.repositoryId))}</h1></div><div class="usage-range"><div class="usage-range-tools">${usageWorktreeScopeMarkup(scope)}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div></div><div class="usage-coverage">${coverageHint(data.coverage)}${window.DevCoordinatorUsageLoading.markup()}<span class="muted">${data.coverage.snapshot ? esc(usageSnapshotText(data.coverage)) : `Data current ${data.coverage.freshest_at_ms ? ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '—'}`}</span>${usageRebuildProgress(data.coverage)}</div></div>
     ${usageWorktreeUnavailable(scope)}
     ${scope?.unavailable ? '' : `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${usageMetric('Total tokens', compactNumber(data.totals.total_tokens), 'Provider-reported')}${usageMetric('API-equivalent estimate', costAmount(data.totals.cost), costBasis(data.totals.cost))}${usageMetric('Model requests', compactNumber(data.totals.model_requests))}${usageMetric('Cache efficiency', data.totals.input_tokens > 0 && data.totals.cached_input_tokens != null && data.totals.cached_input_tokens >= 0 && data.totals.cached_input_tokens <= data.totals.input_tokens ? `${((data.totals.cached_input_tokens / data.totals.input_tokens) * 100).toFixed(1)}%` : '—', 'Cached input / input tokens')}</div>`}
     ${scope?.unavailable ? '' : `<div class="usage-trend-row"><section class="usage-primary" data-ui-region="usage-primary-trend"><div class="usage-section-title"><h2><span data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</span></h2></div>${phaseLegend()}${usagePhaseChart(data.series, data.totals.cost)}</section>${modelCostPulse(data)}</div>
     ${outcomeCostPulse(data)}
     <div class="usage-lower"><section><h2><span data-i18n="usage.activity_breakdown_7ebc89">Activity breakdown</span></h2>${activityRows(data)}</section><section><h2><span data-i18n="usage.time_breakdown_ca0aca">Time breakdown</span> <span class="muted"><span data-i18n="usage.separate_not_added_together_6dbbe5">(separate, not added together)</span></span></h2>${timeRails(data)}</section><section><h2><span data-i18n="usage.tool_outcomes_3a7a68">Tool outcomes</span></h2>${toolOutcomeRows(data)}</section></div>`}
   </section>`;
-  bindProjectPicker(main);
   bindCoverageHint(main);
   bindUsageWorktreeScope(main, repositoryId, scope);
   bindUsageModelLedger(main, data);
@@ -3952,7 +3870,7 @@ function progressReleaseWork(data, repositoryId) {
       ? () => window.DevCoordinatorI18n.t('progress.estimateMissing') : () => window.DevCoordinatorI18n.t('progress.estimatedLines', { count: task.estimated_loc });
     return `<button type="button" class="progress-work-row${selected ? ' selected' : ''}" data-progress-task="${esc(task.task_id)}" aria-pressed="${selected}"><span class="progress-work-title"><strong>${esc(task.title)}</strong><small>${planBadge(task.status)} <span>${window.DevCoordinatorI18n.computedMarkup(estimate)}</span>${task.reopened ? ` ${badge('reopened', 'warn')}` : ''}${task.elaboration_needed ? ` ${badge('elaboration needed', 'warn')}` : ''}</small></span><span class="ti ti-chevron-right" aria-hidden="true"></span></button>`;
   }).join('');
-  return `<section class="progress-release-work" data-ui-region="progress-release-work"><div class="progress-section-heading"><div><h2>${window.DevCoordinatorI18n.markup(title)}</h2><span><span data-i18n="progress.shown_in_plan_order_2e6d9e">Shown in Plan order</span></span></div></div><div class="progress-work-column-label"><span data-i18n="progress.task_4bc74b">Task</span></div>${body}<footer>${window.DevCoordinatorI18n.markup("progress.openTasksShown", { shown: rows.length, total: data.release_work.length })} <a href="#/plan/${esc(repositoryId)}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></footer></section>`;
+  return `<section class="progress-release-work" data-ui-region="progress-release-work"><div class="progress-section-heading"><div><h2>${window.DevCoordinatorI18n.markup(title)}</h2><span><span data-i18n="progress.shown_in_plan_order_2e6d9e">Shown in Plan order</span></span></div></div><div class="progress-work-column-label"><span data-i18n="progress.task_4bc74b">Task</span></div>${body}<footer>${window.DevCoordinatorI18n.markup("progress.openTasksShown", { shown: rows.length, total: data.release_work.length })} <a href="${esc(navigation.featureHref('plan', repositoryId))}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></footer></section>`;
 }
 
 function progressComparison(data) {
@@ -3971,17 +3889,16 @@ function progressExactTable(data) {
   return `<details class="progress-exact"><summary><span data-i18n="progress.exact_values_and_counting_method_d3025e">Exact values and counting method</span></summary><div class="tablewrap"><table><thead><tr><th><span data-i18n="progress.utc_bucket_fbd8d9">UTC bucket</span></th><th><span data-i18n="progress.tasks_done_56a9a5">Tasks done</span></th><th><span data-i18n="progress.tasks_created_df2f3a">Tasks created</span></th><th><span data-i18n="progress.planned_lines_done_bbbaf4">Planned lines done</span></th><th><span data-i18n="progress.planned_lines_added_ef2d7c">Planned lines added</span></th><th><span data-i18n="progress.tests_e5c9d7">Tests</span></th><th><span data-i18n="progress.pass_rate_dec029">Pass rate</span></th><th><span data-i18n="progress.total_tokens_e7601c">Total tokens</span></th><th><span data-i18n="progress.token_data_fffeb5">Token data</span></th></tr></thead><tbody>${data.series.map((point) => `<tr><td>${window.DevCoordinatorI18n.computedMarkup(() => utcBucket(point.bucket_start_ms, true))}</td><td>${point.tasks_completed}</td><td>${point.tasks_created}</td><td>${window.DevCoordinatorI18n.formatted('number', Number(point.planned_lines_completed))}</td><td>${window.DevCoordinatorI18n.formatted('number', Number(point.planned_lines_added))}</td><td>${point.test_runs}</td><td>${point.test_pass_rate == null ? '—' : progressPercent(point.test_pass_rate)}</td><td>${point.total_tokens == null ? '—' : Number(point.total_tokens).toLocaleString(window.DevCoordinatorI18n.locale)}</td><td>${window.DevCoordinatorI18n.computedMarkup(() => bucketDataStatus(point.token_coverage))}</td></tr>`).join('')}</tbody></table></div><p>${window.DevCoordinatorI18n.markup("progress.countingSemantics")}</p></details>`;
 }
 
-function renderProgressDashboard(data, projects, repositoryId) {
+function renderProgressDashboard(data, repositoryId) {
   const visibleWork = data.release_work.slice(0, 5);
   if (!visibleWork.some((task) => task.task_id === state.progressSelectedTaskId)) {
     state.progressSelectedTaskId = visibleWork[0]?.task_id || null;
   }
   const selected = data.release_work.find((task) => task.task_id === state.progressSelectedTaskId) || null;
   const periodLabels = { hour: 'Hour', day: 'Day', week: 'Week' };
-  const context = `<header class="progress-context" data-ui-region="progress-context"><div class="progress-identity"><h1>${destinationLink('Progress', '#/progress')}</h1><span aria-hidden="true">/</span>${projectPicker(projects, repositoryId, (id) => `#/progress/${id}`, 'progress')}</div><output class="progress-window">${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.start_ms))} – ${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.end_ms, true))} · UTC</output><div class="progress-period">${seg(['hour', 'day', 'week'], state.progressPeriod, 'progress-period', (period) => periodLabels[period])}</div><div class="progress-actions"><button class="btn btn-primary" type="button" data-progress-open-task${selected ? '' : ' disabled'}><span data-i18n="progress.open_selected_in_plan_a6478f">Open selected in plan</span></button><a href="#/plan/${esc(repositoryId)}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></div></header>`;
+  const context = `<header class="progress-context" data-ui-region="progress-context"><div class="progress-identity"><h1>${destinationLink('Progress', navigation.featureHref('progress', repositoryId))}</h1></div><output class="progress-window">${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.start_ms))} – ${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.end_ms, true))} · UTC</output><div class="progress-period">${seg(['hour', 'day', 'week'], state.progressPeriod, 'progress-period', (period) => periodLabels[period])}</div><div class="progress-actions"><button class="btn btn-primary" type="button" data-progress-open-task${selected ? '' : ' disabled'}><span data-i18n="progress.open_selected_in_plan_a6478f">Open selected in plan</span></button><a href="${esc(navigation.featureHref('plan', repositoryId))}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></div></header>`;
   const workspace = `<div class="progress-workspace" data-ui-region="progress-primary"><section class="progress-pulse"><div class="progress-section-heading"><div><h2><span data-i18n="progress.daily_progress_87dd95">Daily progress</span></h2><span>${window.DevCoordinatorI18n.markup("progress.aligned_" + state.progressPeriod)}</span></div></div>${progressPulseChart(data)}</section>${progressReleaseWork(data, repositoryId)}</div>`;
   main.innerHTML = `<section class="progress-dashboard">${context}${progressForecastStrip(data)}${workspace}${progressComparison(data)}${progressExactTable(data)}</section>`;
-  bindProjectPicker(main);
   bindProgressPointValues(main);
   bindSeg(main, 'progress-period', (period) => { state.progressPeriod = period; viewProgress(repositoryId).then(() => $(`[data-progress-period="${period}"]`, main)?.focus()); });
   main.querySelectorAll('[data-progress-task]').forEach((button) => button.addEventListener('click', () => {
@@ -3996,16 +3913,9 @@ function renderProgressDashboard(data, projects, repositoryId) {
   }));
   $('[data-progress-open-task]', main)?.addEventListener('click', () => {
     if (!state.progressSelectedTaskId) return;
-    state.planRequestedTaskId = state.progressSelectedTaskId;
-    location.hash = `#/plan/${repositoryId}`;
+    location.hash = navigation.featureHref('plan', repositoryId, { task: state.progressSelectedTaskId });
   });
 }
-
-const viewProgressRepositories = guard(async () => {
-  main.innerHTML = `${pageHeading('Progress', '#/progress')}${skeleton(5)}`;
-  const { repositories } = await api('progress.repositories', {});
-  main.innerHTML = `<section data-ui-region="progress-repositories">${pageHeading('Progress', '#/progress')}${repositories.length ? `<div class="tablewrap"><table><thead><tr><th><span data-i18n="progress.repository_13d6ff">Repository</span></th><th><span data-i18n="progress.next_release_a90ad0">Next release</span></th><th><span data-i18n="progress.plan_progress_bfa53d">Plan progress</span></th><th><span data-i18n="progress.open_tasks_87cfa1">Open tasks</span></th><th></th></tr></thead><tbody>${repositories.map((row) => `<tr><td><a href="#/progress/${esc(row.repository_id)}"><strong>${esc(row.display_name)}</strong></a></td><td>${row.next_release ? `${esc(row.next_release.name)} ${planBadge(row.next_release.status)}` : "<span class=\"muted\"><span data-i18n=\"progress.no_release_planned_4f4fea\">No release planned</span></span>"}</td><td>${row.planned_lines_total ? `${meter(row.planned_lines_done / row.planned_lines_total)}<span class="muted">${window.DevCoordinatorI18n.computedMarkup(() => locN(row.planned_lines_done))} of ${window.DevCoordinatorI18n.computedMarkup(() => locN(row.planned_lines_total))} planned lines done</span>` : "<span class=\"muted\"><span data-i18n=\"progress.nothing_sized_yet_534954\">Nothing sized yet</span></span>"}</td><td>${row.open_tasks}</td><td><a class="btn btn-small" href="#/progress/${esc(row.repository_id)}"><span data-i18n="progress.view_progress_c2e39c">View progress</span></a></td></tr>`).join('')}</tbody></table></div>` : stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_repositories_are_available_for_progress_analy_994af5"))}</section>`;
-});
 
 const viewProgress = guard(async (repositoryId, waitForRefresh = false) => {
   const identity = usageViewIdentity();
@@ -4013,15 +3923,11 @@ const viewProgress = guard(async (repositoryId, waitForRefresh = false) => {
     state.progressRepositoryId = repositoryId;
     state.progressSelectedTaskId = null;
   }
-  if (!waitForRefresh) main.innerHTML = `<div class="progress-loading">${pageHeading('Progress', '#/progress')}${skeleton(8)}</div>`;
-  const [data, list] = await Promise.all([
-    api('progress.repository', { repository_id: repositoryId, period: state.progressPeriod, ...(waitForRefresh ? { wait_for_refresh: true } : {}) }),
-    api('progress.repositories', {}),
-  ]);
-  const projects = [...(list.repositories || []), { repository_id: repositoryId, display_name: data.display_name }];
+  if (!waitForRefresh) main.innerHTML = `<div class="progress-loading">${pageHeading('Progress', navigation.featureHref('progress', workspace.repositoryId))}${skeleton(8)}</div>`;
+  const data = await api('progress.repository', { repository_id: repositoryId, period: state.progressPeriod, ...(waitForRefresh ? { wait_for_refresh: true } : {}) });
   if (identity !== usageViewIdentity()) return;
   const restore = usageRefreshContext(waitForRefresh);
-  renderProgressDashboard(data, projects, repositoryId);
+  renderProgressDashboard(data, repositoryId);
   restore();
   continueUsageRefresh([data.coverage.tokens], () => viewProgress(repositoryId, true), waitForRefresh);
 });
@@ -4046,12 +3952,18 @@ function adminRole(role) {
   return role === 'access' ? window.DevCoordinatorI18n.t('admin.roleAccess') : ['viewer', 'operator', 'administrator'].includes(role) ? window.DevCoordinatorI18n.t('common.status_' + role) : role;
 }
 
-const viewAdmin = guard(async () => {
+const viewAdmin = guard(async (settings = null) => {
+  const signal = viewAbort.signal;
   main.innerHTML = `${pageHeading('Administration', '#/admin')}${skeleton(6)}`;
   const [users, deployments, telegram] = await Promise.all([api('user.list', {}), api('deployment.list', {}), api('telegram.list', {})]);
   const depOptions = deployments.deployments.map((d) => `<option value="${esc(d.deployment_id)}">${esc(d.name)}@${esc(d.source)}</option>`).join('');
   const roleOptions = users.roles.map((r) => `<option value="${esc(r)}" data-i18n="${r === 'access' ? 'admin.roleAccess' : 'common.status_' + esc(r)}">${esc(r)}</option>`).join('');
   main.innerHTML = `${pageHeading('Administration', '#/admin')}
+    <nav class="actions" aria-label="Administration" data-i18n-attrs='{"aria-label":"common.destination_admin"}'>
+      <a class="btn" id="test-capacity-open" href="#/admin?settings=capacity"><span data-i18n="shell.test_capacity_408011">Test capacity</span></a>
+      <a class="btn" id="test-log-retention-open" href="#/admin?settings=retention"><span data-i18n="shell.log_retention_46c385">Log retention</span></a>
+      <a class="btn" href="#/admin?settings=agents"><span data-i18n="common.agent_settings">Agent Settings</span></a>
+    </nav>
     <h2><span data-i18n="admin.users_6b0cc9">Users</span></h2>${users.users.length ? `<div class="tablewrap"><table><thead><tr><th><span data-i18n="admin.e_mail_2550d9">E-mail</span></th><th><span data-i18n="admin.administrator_e7d3e7">Administrator</span></th><th><span data-i18n="admin.grants_b3e1c9">Grants</span></th><th><span data-i18n="admin.last_seen_21fd79">Last seen</span></th><th></th></tr></thead><tbody>${users.users.map((u) => `<tr><td class="wrap mono">${esc(u.email)}</td><td>${u.administrator ? badge('administrator', 'ok') : ''}</td><td class="wrap">${u.grants.map((g) => `<span class="badge">${window.DevCoordinatorI18n.computedMarkup(() => adminRole(g.role))}</span> <span class="mono">${esc(g.deployment_id)}</span> <button class="btn btn-small" data-cmd="grant.remove" data-args='${esc(JSON.stringify({ email: u.email, deployment_id: g.deployment_id }))}' ${window.DevCoordinatorI18n.computedAttribute("aria-label", () => window.DevCoordinatorI18n.t("admin.removeGrant", {role: adminRole(g.role), email: u.email}))}><span data-i18n="admin.remove_grant_8c57bf">Remove grant</span></button>`).join('<br>') || "<span class=\"muted\"><span data-i18n=\"admin.none_140bed\">none</span></span>"}</td><td>${window.DevCoordinatorI18n.computedMarkup(() => ago(u.last_seen_at))}</td><td><button class="btn btn-small btn-danger" data-cmd="user.remove" data-args='${esc(JSON.stringify({ email: u.email }))}' ${window.DevCoordinatorI18n.computedAttribute("aria-label", () => window.DevCoordinatorI18n.t("admin.removeUser", {email: u.email}))}><span data-i18n="admin.remove_user_84a18f">Remove user</span></button></td></tr>`).join('')}</tbody></table></div>` : stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_users_5bf761"))}
     <form class="inline" id="grant-form"><label class="f"><span data-i18n="admin.e_mail_39e074">e-mail</span><input name="email" required></label><label class="f"><span data-i18n="admin.deployment_aee50b">deployment</span><select name="deployment_id" required>${depOptions}</select></label><label class="f"><span data-i18n="admin.role_4b168d">role</span><select name="role">${roleOptions}</select></label><button class="btn" type="submit"><span data-i18n="admin.set_grant_35d1bf">Set grant</span></button></form>
     <h2><span data-i18n="admin.invitations_14210e">Invitations</span></h2>${users.invitations.length ? `<div class="tablewrap"><table><thead><tr><th><span data-i18n="admin.e_mail_2550d9">E-mail</span></th><th><span data-i18n="admin.administrator_e7d3e7">Administrator</span></th><th><span data-i18n="admin.grants_b3e1c9">Grants</span></th><th><span data-i18n="admin.expires_f6725f">Expires</span></th><th></th></tr></thead><tbody>${users.invitations.map((i) => `<tr><td class="mono wrap">${esc(i.email)}</td><td>${i.administrator ? window.DevCoordinatorI18n.markup("admin.yes_8a7988") : ''}</td><td class="wrap mono">${window.DevCoordinatorI18n.computedMarkup(() => i.grants.map((g) => `${adminRole(g.role)}:${g.deployment_id}`).join(' ') || '—')}</td><td>${esc(i.expires_at)}</td><td><button class="btn btn-small" data-cmd="user.remove" data-args='${esc(JSON.stringify({ email: i.email }))}'><span data-i18n="admin.revoke_777ac4">revoke</span></button></td></tr>`).join('')}</tbody></table></div>` : "<p class=\"muted\"><span data-i18n=\"admin.no_outstanding_invitations_2642d9\">No outstanding invitations.</span></p>"}
@@ -4069,8 +3981,23 @@ const viewAdmin = guard(async () => {
   submit('#sub-form', 'telegram.subscribe', (fd) => ({ chat_id: Number(fd.get('chat_id')), scope: fd.get('scope') }));
   try {
     const [ping, edge] = await Promise.all([api('ping', {}), fetch('/healthz').then((r) => r.json())]);
+    if (signal.aborted) return;
     $('#server').innerHTML = `daemon ${esc(ping.daemon_version)} · schema ${ping.schema_version} · route document generation ${edge.route_generation} (${esc(edge.source)})`;
-  } catch (e) { window.DevCoordinatorI18n.bind($('#server'), () => e.message); }
+  } catch (e) {
+    if (signal.aborted) return;
+    window.DevCoordinatorI18n.bind($('#server'), () => e.message);
+  }
+  if (settings === 'capacity' || settings === 'retention') {
+    const capacity = settings === 'capacity';
+    const [, value] = await Promise.all([
+      window.DevCoordinatorI18n.ensure('tests'),
+      api(capacity ? 'test.capacity.get' : 'test.log.retention.get', {}),
+    ]);
+    if (signal.aborted) return;
+    const opener = $(capacity ? '#test-capacity-open' : '#test-log-retention-open', main);
+    const dialog = capacity ? openTestCapacityDialog(value, opener) : openTestLogRetentionDialog(value, opener);
+    signal.addEventListener('abort', () => dialog.remove(), { once: true });
+  }
 });
 
 // --- Agent routing settings -----------------------------------------------
@@ -4101,7 +4028,7 @@ const viewAgentSettings = guard(async () => {
   const repositories = overview.repositories || []; const [freshText, freshKind] = agentFreshText(settings.capabilities);
   const repoOptions = repositories.map((repo) => `<option value="${esc(repo.repository_id)}"${repo.repository_id === repositoryId ? ' selected' : ''}>${esc(repo.display_name)}</option>`).join('');
   const rows = settings.roles.filter((role) => !role.retired).map((role) => { const rule = settings.rules.find((candidate) => candidate.role_id === role.role_id) || { role_id: role.role_id, action: 'never_spawn', model: null, effort: null, inherited: false, stale: false }; const options = agentRuleOptions(rule, settings.capabilities); const stale = rule.action === 'never_spawn' ? '' : rule.stale ? `<span class="agent-status warn agent-row-status">${agentText('stale_target')}</span>` : '<span class="agent-row-status" aria-hidden="true"></span>'; return `<tr data-agent-role="${esc(role.role_id)}"><td data-label="${agentText('role')}"><strong>${esc(role.title)}</strong><small class="muted mono">${esc(role.role_id)}</small></td><td data-label="${agentText('action')}"><select aria-label="${agentText('action')} — ${esc(role.title)}" data-agent-action>${options.action}</select></td><td data-label="${agentText('model')}"><select aria-label="${agentText('model')} — ${esc(role.title)}" data-agent-model${options.disabled}>${options.models}</select></td><td data-label="${agentText('effort')}"><select aria-label="${agentText('effort')} — ${esc(role.title)}" data-agent-effort${options.disabled}>${options.efforts}</select></td><td data-label="${agentText('capability_status')}">${stale}</td><td data-label="${agentText('source')}">${rule.inherited ? `<span class="muted">${agentText('global_default')}</span>` : `<span class="muted">${agentText('this_scope')}</span>`}</td></tr>`; }).join('');
-  main.innerHTML = `<section class="agent-settings-page"><header class="agent-settings-heading"><div><p class="eyebrow">${agentText('administration').toUpperCase()}</p><h1><a class="destination-link" href="#/agent-settings">${agentText('settings')}</a></h1><p class="muted">${agentText('configure_routing')}</p></div><span class="agent-admin-badge">${agentText('administrator_only')}</span></header><section class="agent-settings-controls"><div class="agent-control-group"><span class="agent-control-label">${agentText('scope')}</span><div class="seg" role="tablist"><button type="button" class="${scope === 'global' ? 'active' : ''}" data-agent-scope="global">${agentText('global_defaults')}</button><button type="button" class="${scope === 'repository' ? 'active' : ''}" data-agent-scope="repository">${agentText('repository_override')}</button></div>${scope === 'repository' ? `<select id="agent-repository" aria-label="${agentText('repository')}">${repoOptions}</select>` : `<small class="muted">${agentText('applied_to_all_repositories')}</small>`}</div><div class="agent-control-group"><label class="agent-control-label" for="agent-harness">${agentText('harness')}</label><select id="agent-harness">${AGENT_HARNESSES.map((harness) => `<option value="${harness}"${state.agentHarness === harness ? ' selected' : ''}>${harness[0].toUpperCase() + harness.slice(1)}</option>`).join('')}</select></div><div class="agent-capability"><span class="agent-control-label">${agentText('capabilities_reported')}</span><strong class="agent-status ${freshKind}">${freshText}</strong><small class="muted">${settings.capabilities.reported_at_ms ? agentText('updated', { value: new Date(settings.capabilities.reported_at_ms).toLocaleString() }) : agentText('no_capabilities')}</small></div><button class="btn" type="button" id="agent-manage-roles">${agentText('manage_roles')}</button></section><section class="agent-matrix"><div class="agent-matrix-heading"><div><h2>${agentText('work_role_configuration')}</h2><p class="muted">${agentText('choose_spawn_target')}</p></div><span class="muted">${agentText('revision', { value: settings.revision })}</span></div><div class="tablewrap"><table class="agent-role-table"><thead><tr><th>${agentText('role')}</th><th>${agentText('action')}</th><th>${agentText('model')}</th><th>${agentText('effort')}</th><th>${agentText('capability_status')}</th><th>${agentText('source')}</th></tr></thead><tbody>${rows}</tbody></table></div></section><section class="agent-settings-footer"><p class="muted">${agentText('inheritance_note')}</p><div><button class="btn" type="button" id="agent-reset">${agentText('reset_to_defaults')}</button><button class="btn btn-primary" type="button" id="agent-save">${agentText('save_changes')}</button></div></section></section>`;
+  main.innerHTML = `<section class="agent-settings-page"><header class="agent-settings-heading"><div><p class="eyebrow">${agentText('administration').toUpperCase()}</p><h1><a class="destination-link" href="#/admin">${agentText('settings')}</a></h1><p class="muted">${agentText('configure_routing')}</p></div><span class="agent-admin-badge">${agentText('administrator_only')}</span></header><section class="agent-settings-controls"><div class="agent-control-group"><span class="agent-control-label">${agentText('scope')}</span><div class="seg" role="tablist"><button type="button" class="${scope === 'global' ? 'active' : ''}" data-agent-scope="global">${agentText('global_defaults')}</button><button type="button" class="${scope === 'repository' ? 'active' : ''}" data-agent-scope="repository">${agentText('repository_override')}</button></div>${scope === 'repository' ? `<select id="agent-repository" aria-label="${agentText('repository')}">${repoOptions}</select>` : `<small class="muted">${agentText('applied_to_all_repositories')}</small>`}</div><div class="agent-control-group"><label class="agent-control-label" for="agent-harness">${agentText('harness')}</label><select id="agent-harness">${AGENT_HARNESSES.map((harness) => `<option value="${harness}"${state.agentHarness === harness ? ' selected' : ''}>${harness[0].toUpperCase() + harness.slice(1)}</option>`).join('')}</select></div><div class="agent-capability"><span class="agent-control-label">${agentText('capabilities_reported')}</span><strong class="agent-status ${freshKind}">${freshText}</strong><small class="muted">${settings.capabilities.reported_at_ms ? agentText('updated', { value: new Date(settings.capabilities.reported_at_ms).toLocaleString() }) : agentText('no_capabilities')}</small></div><button class="btn" type="button" id="agent-manage-roles">${agentText('manage_roles')}</button></section><section class="agent-matrix"><div class="agent-matrix-heading"><div><h2>${agentText('work_role_configuration')}</h2><p class="muted">${agentText('choose_spawn_target')}</p></div><span class="muted">${agentText('revision', { value: settings.revision })}</span></div><div class="tablewrap"><table class="agent-role-table"><thead><tr><th>${agentText('role')}</th><th>${agentText('action')}</th><th>${agentText('model')}</th><th>${agentText('effort')}</th><th>${agentText('capability_status')}</th><th>${agentText('source')}</th></tr></thead><tbody>${rows}</tbody></table></div></section><section class="agent-settings-footer"><p class="muted">${agentText('inheritance_note')}</p><div><button class="btn" type="button" id="agent-reset">${agentText('reset_to_defaults')}</button><button class="btn btn-primary" type="button" id="agent-save">${agentText('save_changes')}</button></div></section></section>`;
   main.querySelectorAll('[data-agent-role]').forEach((row) => { syncAgentPair(row, settings.capabilities); $('[data-agent-model]', row)?.addEventListener('change', () => syncAgentPair(row, settings.capabilities)); });
   bindSeg(main, 'agent-scope', (next) => { state.agentScope = next; if (next === 'repository' && !state.agentRepositoryId) state.agentRepositoryId = repositories[0]?.repository_id || null; render(); });
   $('#agent-repository', main)?.addEventListener('change', (event) => { state.agentRepositoryId = event.target.value; render(); }); $('#agent-harness', main)?.addEventListener('change', (event) => { state.agentHarness = event.target.value; render(); }); $('#agent-reset', main)?.addEventListener('click', () => render()); $('#agent-manage-roles', main)?.addEventListener('click', () => openAgentRolesDialog(settings.roles, settings.roles_revision));
@@ -4137,20 +4064,6 @@ function planElaborationButton(task, context = '') {
   const explanation = window.DevCoordinatorI18n.t(key, {title:task.title});
   return `<button class="btn btn-small plan-elaborate ${esc(context)}" type="button" data-elaborate-task="${esc(task.task_id)}" data-ui-continuation-anchor aria-label="${esc(explanation)}" title="${esc(explanation)}" data-i18n-attrs='${esc(JSON.stringify({'aria-label':key,title:key}))}' data-i18n-args='${esc(JSON.stringify({title:task.title}))}'${requested ? ' aria-disabled="true"' : ''}>${planIcon('message-plus')}<span class="plan-elaborate-label">${window.DevCoordinatorI18n.markup(requested ? 'plan.requested_2d9e28' : 'plan.elaborateLabel')}</span></button>`;
 }
-
-const viewPlanPicker = guard(async (kind) => {
-  const title = kind === 'decisions' ? 'Decisions' : 'Plan';
-  const href = kind === 'decisions' ? '#/decisions' : '#/plan';
-  main.innerHTML = `${pageHeading(title, href)}${skeleton()}`;
-  const { repositories } = await api('plan.overview', {});
-  if (!repositories.length) { main.innerHTML = `${pageHeading(title, href)}${stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_repositories_visible_to_you_40cf12"))}`; return; }
-  main.innerHTML = `${pageHeading(title, href)}<p class="muted"><span data-i18n="plan.pick_a_repository_046ba6">Pick a repository.</span></p><div class="tablewrap"><table><thead><tr><th><span data-i18n="plan.repository_13d6ff">Repository</span></th><th><span data-i18n="plan.now_building_f780a4">Now building</span></th><th><span data-i18n="plan.progress_466482">Progress</span></th><th><span data-i18n="plan.open_tasks_87cfa1">Open tasks</span></th><th></th></tr></thead><tbody>${repositories.map((r) => `<tr>
-    <td class="wrap"><a href="#/${kind}/${esc(r.repository_id)}"><strong>${esc(r.display_name)}</strong></a></td>
-    <td class="wrap">${r.current_release ? `${esc(r.current_release.name)} ${planBadge(r.current_release.status)}` : "<span class=\"muted\"><span data-i18n=\"plan.no_releases_planned_yet_11b10b\">no releases planned yet</span></span>"}${r.preview_requested ? ` ${badge('preview requested', 'warn')}` : ''}${r.elaboration_request_count ? ` ${badge(`${r.elaboration_request_count} need explanation`, 'warn')}` : ''}</td>
-    <td>${r.loc_total ? `${meter(r.loc_done / r.loc_total)}<span class="muted">done ${window.DevCoordinatorI18n.computedMarkup(() => locN(r.loc_done))} of ${window.DevCoordinatorI18n.computedMarkup(() => locN(r.loc_total))} lines</span>` : "<span class=\"muted\"><span data-i18n=\"plan.nothing_sized_yet_8fb780\">nothing sized yet</span></span>"}</td>
-    <td>${r.open_tasks}</td>
-    <td class="actions"><a class="btn btn-small" href="#/plan/${esc(r.repository_id)}"><span data-i18n="plan.plan_64879f">plan</span></a><a class="btn btn-small" href="#/decisions/${esc(r.repository_id)}"><span data-i18n="plan.decisions_3183d3">decisions</span></a></td></tr>`).join('')}</tbody></table></div>`;
-});
 
 // Layout is pure: leaf tasks advance a global lines-of-code cursor, parents
 // span their descendants, releases group in sequence, backlog trails.
@@ -4302,14 +4215,8 @@ const viewPlan = guard(async (repoId, prefetchedModel) => {
     state.planSelectedTaskId = requestedTaskId;
     state.planSelectionCollapsed = false;
   }
-  main.innerHTML = `<div class="plan-loading">${pageHeading('Plan', '#/plan')}${skeleton(6)}</div>`;
-  const [model, projectList] = await Promise.all([
-    prefetchedModel || api('plan.overview', { repository_id: repoId }),
-    workspace.active ? {} : api('plan.overview', {}),
-  ]);
-  const projects = [...(projectList.repositories || []), {
-    repository_id: repoId, display_name: model.display_name,
-  }];
+  main.innerHTML = `<div class="plan-loading">${pageHeading('Plan', navigation.featureHref('plan', workspace.repositoryId))}${skeleton(6)}</div>`;
+  const model = await (prefetchedModel || api('plan.overview', { repository_id: repoId }));
   const admin = !!state.who?.administrator;
   if (state.planVisibilitySeededRepositoryId !== repoId) {
     seedPlanCollapsedDoneParents(model.releases, model.tasks, state.collapsed);
@@ -4453,9 +4360,9 @@ const viewPlan = guard(async (repoId, prefetchedModel) => {
   const selectionTray = planSelectionTray(selectedRow, releaseById, admin);
 
   const contextHeader = `<section class="plan-context" data-ui-region="plan-context">
-    <div class="plan-identity"><h1>${destinationLink('Plan', '#/plan')}</h1><span class="plan-slash" aria-hidden="true">/</span>${projectPicker(projects, repoId, (id) => `#/plan/${id}`, 'plan')}</div>
+    <div class="plan-identity"><h1>${destinationLink('Plan', navigation.featureHref('plan', workspace.repositoryId))}</h1></div>
     <div class="plan-total-progress"><div><strong>${window.DevCoordinatorI18n.computedMarkup(() => locN(doneLoc))}</strong><span> <span data-i18n="plan.lines_done_e590ac">lines done</span></span></div><progress max="${Math.max(total, 1)}" value="${doneLoc}"></progress><div><strong>${window.DevCoordinatorI18n.computedMarkup(() => locN(total))}</strong><span> <span data-i18n="plan.lines_planned_38bf57">lines planned</span></span>${unsizedCount ? `<small>${window.DevCoordinatorI18n.markup("plan.unestimatedJobs", {count:unsizedCount})}</small>` : ''}</div></div>
-    <div class="plan-context-actions"><a href="#/decisions/${esc(repoId)}"><span data-i18n="plan.decisions_7c5ca9">Decisions →</span></a>${admin ? `<button class="btn" type="button" data-plan-feedback>${planIcon('message-plus')}Ask for a change</button>` : ''}${requestControl}</div>
+    <div class="plan-context-actions"><a href="${esc(navigation.featureHref('decisions', repoId))}"><span data-i18n="plan.decisions_7c5ca9">Decisions →</span></a>${admin ? `<button class="btn" type="button" data-plan-feedback>${planIcon('message-plus')}Ask for a change</button>` : ''}${requestControl}</div>
   </section>`;
 
   main.innerHTML = `${contextHeader}${requestNotice}${elaborationNotice}
@@ -4464,7 +4371,6 @@ const viewPlan = guard(async (repoId, prefetchedModel) => {
     ${selectionTray}
     <div class="plan-tooltip" id="plan-tooltip" role="tooltip" hidden></div>`;
   bind(main);
-  bindProjectPicker(main);
   bindMoveButtons(main, model);
   bindPlanWorkspace(main, model, { groups, rows, total, unsizedCount, sizedShare, releaseById, admin, explicitVisibleTaskIds: state.planExplicitVisibleTaskIds });
   $('[data-plan-feedback]', main)?.addEventListener('click', () => openFeedbackDialog(repoId));
@@ -5055,19 +4961,13 @@ function bindGanttDrag(root, model) {
 const ASPECTS = ['all', 'ui', 'architecture', 'algorithms', 'business_logic', 'data', 'testing', 'deployment', 'security', 'performance', 'process', 'other'];
 const paragraphs = (text) => String(text).split(/\n+/).filter(Boolean).map((p) => `<p>${esc(p)}</p>`).join('');
 const viewDecisions = guard(async (repoId) => {
-  main.innerHTML = `${pageHeading('Decisions', '#/decisions')}${skeleton(5)}`;
+  main.innerHTML = `${pageHeading('Decisions', navigation.featureHref('decisions', workspace.repositoryId))}${skeleton(5)}`;
   const aspect = state.decisionAspect !== 'all' ? { aspect: state.decisionAspect } : {};
   const searching = !!state.decisionQuery;
   const resultRequest = searching
     ? api('decision.search', { repository_id: repoId, query: state.decisionQuery, n: state.decisionLimit, ...aspect })
     : api('decision.tail', { repository_id: repoId, n: state.decisionLimit, ...aspect, ...(state.decisionBefore ? { before_seq: state.decisionBefore } : {}) });
-  const [result, projectList] = await Promise.all([
-    resultRequest,
-    workspace.active ? {} : api('plan.overview', {}),
-  ]);
-  const projects = [...(projectList.repositories || []), {
-    repository_id: repoId, display_name: result.display_name || 'Current project',
-  }];
+  const result = await resultRequest;
   const entries = searching ? result.decisions : [...result.decisions].reverse();
   const card = (d) => {
     const head = `<strong>${esc(d.title)}</strong> ${badge(d.aspect.replace('_', ' '))}${d.ref ? ` <span class="muted mono">${esc(d.ref)}</span>` : ''} <span class="muted">${window.DevCoordinatorI18n.computedMarkup(() => ago(d.created_at))}</span>`;
@@ -5079,13 +4979,12 @@ const viewDecisions = guard(async (repoId) => {
   const emptyText = searching ? 'Nothing found for that search.'
     : state.decisionAspect !== 'all' ? `No ${state.decisionAspect.replace('_', ' ')} decisions yet.`
       : 'No decisions yet. The agent records its choices here as it works.';
-  main.innerHTML = `<div class="repository-context"><h1>${destinationLink('Decisions', '#/decisions')}</h1><span class="context-slash" aria-hidden="true">/</span>${projectPicker(projects, repoId, (id) => `#/decisions/${id}`, 'decisions')}</div>
+  main.innerHTML = `<div class="repository-context"><h1>${destinationLink('Decisions', navigation.featureHref('decisions', workspace.repositoryId))}</h1></div>
     ${story}
     <form class="inline" id="decision-search"><label class="f"><span data-i18n="decisions.search_every_decision_6cd538">search every decision</span><input name="q" value="${esc(state.decisionQuery)}" placeholder="e.g. why exports are files" data-i18n-attrs='{"placeholder":"decisions.e_g_why_exports_are_files_e163cf"}'></label><button class="btn" type="submit"><span data-i18n="decisions.search_49c266">Search</span></button>${searching || state.decisionBefore ? "<button class=\"btn\" type=\"button\" id=\"decisions-latest\"><span data-i18n=\"decisions.show_latest_3bf9ac\">Show latest</span></button>" : ''}</form>
     <div class="segwrap">${seg(ASPECTS, state.decisionAspect, 'decision-aspect', (o) => o.replace('_', ' '))}</div>
     ${entries.length ? entries.map(card).join('') : stateBlock('empty', emptyText)}
     ${!searching && result.has_more ? "<p><button class=\"btn\" id=\"decisions-older\"><span data-i18n=\"decisions.show_older_decisions_7fa06a\">Show older decisions</span></button></p>" : ''}`;
-  bindProjectPicker(main);
   bindSeg(main, 'decision-aspect', (a) => { state.decisionAspect = a; state.decisionBefore = null; render(); });
   $('#decision-search').addEventListener('submit', (ev) => {
     ev.preventDefault();
@@ -5103,7 +5002,27 @@ const viewDecisions = guard(async (repoId) => {
 // --- Router ----------------------------------------------------------------
 const languageReady = import("./i18n.mjs").then(({ i18n }) => i18n.ready);
 const performancePage = window.DevCoordinatorPerformance.create({ api, esc, compactNumber, durationMs, coverageText, identity: () => state.who });
-const workspace = window.DevCoordinatorWorkspace.create({ api, apiPage, esc, identity: () => state.who });
+const workspace = window.DevCoordinatorWorkspace.create({apiPage, identity: () => state.who});
+const projectShell = window.DevCoordinatorProjectShell.create({api:apiPage, esc, identity:() => state.who});
+let committedHash;
+const contextHeader = document.querySelector('[data-project-context]');
+
+function beginRouteTransition(event) {
+  // Explorer selection updates history in place. Following even an equivalent
+  // bookmark disposes its event handlers and must retire the old buttons.
+  if (event?.type !== 'hashchange' && committedHash === location.hash && !main.querySelector('[data-project-explorer]')) return;
+  main.inert = true;
+  contextHeader.inert = true;
+  main.setAttribute('aria-busy', 'true');
+  main.innerHTML = `${currentDestinationHeading()}${skeleton(4)}`;
+}
+
+function settleRoute() {
+  committedHash = location.hash;
+  main.inert = false;
+  contextHeader.inert = false;
+  main.removeAttribute('aria-busy');
+}
 window.addEventListener('resize', () => {
   const composer = $('#evidence-composer', main);
   if (!composer || composer.hidden) return;
@@ -5119,39 +5038,49 @@ const viewAgentHub = guard(async (signal) => {
   });
 });
 
-async function render() {
-  await languageReady;
-  await window.DevCoordinatorI18n.route();
-  closeGlossaryDialog?.();
-  closeActiveProjectPicker?.(false);
-  document.body.classList.remove('sketch-drawer-open');
+async function render(event) {
   viewAbort?.abort();
+  beginRouteTransition(event);
   viewAbort = new AbortController();
   const signal = viewAbort.signal;
-  const [, requestedView, requestedRepository] = (location.hash || '').split('?')[0].split('/');
-  const preparedPerformance = requestedView === 'performance' ? performancePage.prepare(requestedRepository, signal) : null;
+  const parsed = navigation.parse();
+  await languageReady;
+  await window.DevCoordinatorI18n.route(parsed);
+  if (signal.aborted) return;
+  closeGlossaryDialog?.();
+  document.body.classList.remove('sketch-drawer-open');
+  const preparedPerformance = parsed.view === 'performance' && parsed.kind === 'legacy'
+    ? performancePage.prepare(parsed.repositoryId, signal) : null;
   let route;
-  try { route = await workspace.resolve(signal); }
-  catch (error) {
+  try {
+    route = await workspace.resolve(signal, parsed);
+    if (signal.aborted) return;
+  } catch (error) {
     if (signal.aborted || error.code === 'stale' || error.code === 'unauthenticated') return;
-    if (['test_evidence_expired', 'test_evidence_not_found'].includes(error.code)) {
-      main.innerHTML = currentDestinationHeading() + stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_visual_evidence_is_available_for_this_run_it__4f1873"));
-      return;
-    }
-    main.innerHTML = currentDestinationHeading() + stateBlock(error.code === 'permission_denied' ? 'denied' : 'error', () => error.message);
+    settleRoute();
+    projectShell.show({kind:'unassigned', view:parsed.view}, signal);
+    document.body.classList.remove('plan-shell', 'evidence-shell');
+    main.className = 'main';
+    const empty = ['test_evidence_expired', 'test_evidence_not_found'].includes(error.code);
+    const kind = empty ? 'empty' : error.code === 'permission_denied' ? 'denied' : 'error';
+    const emptyMessage = parsed.view === 'tests' && parsed.params.has('image')
+      ? 'common.this_screenshot_is_not_available_for_this_run_4a0278' : 'common.no_visual_evidence_is_available_for_this_run_it__4f1873';
+    main.innerHTML = currentDestinationHeading() + stateBlock(kind, () => empty
+      ? window.DevCoordinatorI18n.t(emptyMessage) : error.message)
+      + `<a href="#/projects">${window.DevCoordinatorI18n.markup('common.projects_04e2a9')}</a>`;
     return;
   }
-  if (!route || signal.aborted) return;
-  const { view, arg } = route;
+  const {view, arg} = route;
+  settleRoute();
+  const source = route.kind === 'project' && navigation.sourceViews.has(view);
   main.classList.toggle('plan-page', view === 'plan' && !!arg);
   main.classList.toggle('glossary-page', view === 'glossary');
   main.classList.toggle('usage-page', view === 'usage' && !!arg);
   main.classList.toggle('progress-page', view === 'progress' && !!arg);
   main.classList.toggle('performance-page', view === 'performance');
   main.classList.toggle('health-page', view === 'health');
-  main.classList.toggle('storage-page', view === 'storage');
-  main.classList.toggle('project-explorer-page', view === 'projects');
-  document.body.classList.toggle('project-explorer-shell', view === 'projects');
+  main.classList.toggle('storage-page', route.kind === 'global' && view === 'storage');
+  main.classList.toggle('project-explorer-page', source);
   main.classList.toggle('tickets-page', view === 'requests');
   main.classList.toggle('agent-hub-page', view === 'agent-hub');
   if (view !== 'requests') main.classList.remove('ticket-selected');
@@ -5171,31 +5100,43 @@ async function render() {
     state.evidenceSteps = []; state.evidenceRun = null;
     state.evidenceSource = 'test'; state.sketchDetail = null;
   }
-  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === view));
   setBanner('');
-  if (route.empty && view !== 'agent-settings') {
-    main.innerHTML = currentDestinationHeading() + stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_repositories_visible_to_you_40cf12"));
+  projectShell.show(route, signal);
+  if (route.kind === 'chooser' || route.needsRepository) return;
+  if (route.kind === 'unassigned') {
+    const repository = route.repository;
+    const repositoryName = repository?.presentation?.display_name || repository?.name || route.repositoryId;
+    main.innerHTML = currentDestinationHeading() + (repository
+      ? `<section data-unassigned-repository class="repository-context"><h2>${esc(repositoryName)}</h2><p class="muted mono">${esc(route.repositoryId)}</p><p>${window.DevCoordinatorI18n.markup('shell.unassignedProject')}</p></section>`
+      : stateBlock('empty', () => window.DevCoordinatorI18n.t('shell.unassignedProject')))
+      + `<a href="${esc(navigation.chooserHref(view))}">${window.DevCoordinatorI18n.markup('common.projects_04e2a9')}</a>`;
     return;
   }
+  if (source) return window.DevCoordinatorProjectExplorer.mount(main, {
+    api:apiPage, signal, projectId:route.projectId, identity:state.who,
+    status:route.status, onSelection: selection => projectShell.updateSourceSelection(selection),
+  });
   if (view === 'deployments') return arg ? viewDeployment(arg) : viewDeployments();
-  if (view === 'plan' && new URLSearchParams(location.hash.split('?')[1] || '').has('task')) state.planRequestedTaskId = new URLSearchParams(location.hash.split('?')[1]).get('task');
-  if (view === 'plan') return arg ? viewPlan(arg, route.planModel) : viewPlanPicker('plan');
-  if (view === 'progress') return arg ? viewProgress(arg) : viewProgressRepositories();
-  if (view === 'performance') return performancePage.render(main, arg, signal, preparedPerformance);
-  if (view === 'usage') return arg ? viewCodexUsage(arg) : viewCodexUsageRepositories();
-  if (view === 'decisions' && new URLSearchParams(location.hash.split('?')[1] || '').has('q')) state.decisionQuery = new URLSearchParams(location.hash.split('?')[1]).get('q');
-  if (view === 'decisions') return arg ? viewDecisions(arg) : viewPlanPicker('decisions');
+  if (view === 'plan') {
+    if (route.params.has('task')) state.planRequestedTaskId = route.params.get('task');
+    return viewPlan(arg);
+  }
+  if (view === 'progress') return viewProgress(arg);
+  if (view === 'performance') return performancePage.render(main,arg,signal,preparedPerformance);
+  if (view === 'usage') return viewCodexUsage(arg);
+  if (view === 'decisions') {
+    if (route.params.has('q')) state.decisionQuery = route.params.get('q');
+    return viewDecisions(arg);
+  }
   if (view === 'glossary') return viewGlossary();
-  if (view === 'tests') return viewTests(arg || null, route.settings);
-  if (view === 'sketches') return viewSketches(arg, sketchQuery.get('sketch'), sketchQuery.get('set'));
+  if (view === 'tests') return viewTests(arg || null);
+  if (view === 'sketches') return viewSketches(arg, route.params.get('sketch'), route.params.get('set'));
   if (view === 'health') return viewHealth(arg);
   if (view === 'storage') return storagePage.show(main, state.who?.administrator, signal);
-  if (view === 'projects') return window.DevCoordinatorProjectExplorer.mount(main, { api: apiPage, signal, projectId: arg || null, identity: state.who });
   if (view === 'bugs') return viewBugs();
   if (view === 'requests') return window.DevCoordinatorTickets.mount(main, {api:(operation,params)=>api(operation,params,false),administrator:state.who?.administrator,signal});
   if (view === 'agent-hub') return viewAgentHub(signal);
-  if (view === 'admin') return viewAdmin();
-  if (view === 'agent-settings') return viewAgentSettings();
+  if (view === 'admin') return route.params.get('settings') === 'agents' ? viewAgentSettings() : viewAdmin(route.params.get('settings'));
   location.hash = '#/projects';
   return undefined;
 }
@@ -5203,8 +5144,6 @@ window.render = render;
 window.addEventListener('hashchange', render);
 setupTopNavigation();
 {
-  const [, initialView] = (location.hash || '#/projects').slice(1).split('/');
-  document.querySelectorAll('#nav a').forEach((anchor) => anchor.classList.toggle('active', anchor.dataset.view === initialView));
   main.innerHTML = `${currentDestinationHeading()}${skeleton()}`;
 }
 (async () => {
@@ -5212,9 +5151,6 @@ setupTopNavigation();
   try {
     state.who = await api('user.whoami', {});
     window.DevCoordinatorI18n.bind($('#who-email'), () => (state.who.identity || window.DevCoordinatorI18n.t("common.local_25bf8e")));
-    $('#nav-admin').hidden = !state.who.administrator;
-    $('#nav-storage').hidden = !state.who.administrator;
-    $('#nav-agent-settings').hidden = !state.who.administrator;
   } catch (e) { if (e.code !== 'unauthenticated') setBanner(() => window.DevCoordinatorI18n.t("common.cannot_reach_the_coordinator_value1_7f685b", {value1: e.message})); }
   render();
 })();

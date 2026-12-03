@@ -12,7 +12,6 @@ window.DevCoordinatorProjectExplorer = (() => {
   const h = (key, params) => i18n().markup(`projects.${key}`, params);
   const icon = name => `<span class="pe-icon pe-icon-${name}" aria-hidden="true"></span>`;
   const short = sha => sha ? String(sha).slice(0, 8) : t('unknown');
-  const href = (id, view = 'copies', branch = '', checkout = '') => `#/projects${id ? `/${encodeURIComponent(id)}` : ''}${id ? `?${new URLSearchParams({ view, ...(branch ? { branch } : {}), ...(checkout ? { checkout } : {}) })}` : ''}`;
   const size = value => {
     if (value == null || !Number.isFinite(Number(value))) return t('notMeasured');
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let n = Number(value), k = 0;
@@ -22,24 +21,28 @@ window.DevCoordinatorProjectExplorer = (() => {
   const date = value => value && Number.isFinite(Date.parse(value)) ? i18n().date(value, { dateStyle: 'medium', timeStyle: 'short' }) : t('notObserved');
   const external = url => { try { const parsed = new URL(url); return parsed.protocol === 'https:' && !parsed.username && !parsed.password ? parsed.href : null; } catch { return null; } };
   const knownStates = new Set('unknown planned active paused parked blocked ready merged abandoned retired removed missing dirty primary deployed current rollback retained cleanup_pending failed completed complete queued refreshing idle fresh stale unavailable unverified local remote succeeded unreviewed'.split(' '));
-  const stateLabel = value => knownStates.has(value || 'unknown') ? t(`state_${value || 'unknown'}`) : String(value).replaceAll('_', ' ');
+  function stateLabel(value) {
+    if (value === 'never') return t('notRefreshed');
+    return knownStates.has(value || 'unknown') ? t(`state_${value || 'unknown'}`) : String(value).replaceAll('_', ' ');
+  }
   const status = value => `<span class="pe-state pe-state-${/^[a-z_]+$/.test(value || '') ? value : 'unknown'}"><span aria-hidden="true"></span>${escape(stateLabel(value))}</span>`;
   const knownReasons = new Set('current_deployment active_worktree dirty_worktree canonical_checkout unreviewed_ignored_files unique_worktree_commits active_lease credential_unavailable github_auth_failed remote_unavailable github_rate_limited process_inventory_incomplete process_inventory_unavailable ignored_files_unverified checkout_status_unverified clone_has_linked_worktrees unpreserved_local_history'.split(' '));
   const reasonText = reason => knownReasons.has(reason) ? t(`reason_${reason}`) : String(reason).replaceAll('_', ' ');
   const lifecycleLabel = item => item.immutable_generation ? (item.deployment_references || []).find(r => ['current', 'rollback'].includes(r.kind))?.kind || item.lifecycle : item.lifecycle;
 
-  async function mount(root, { api, signal, projectId, identity }) {
+  async function mount(root, { api, signal, projectId, identity, status: initialStatus, onSelection }) {
     mounts.get(root)?.dispose();
     const session = { dispose() {} };
     mounts.set(root, session);
     await i18n().ensure('projects');
     if (signal.aborted || mounts.get(root) !== session) return;
     const query = new URLSearchParams(location.hash.split('?')[1] || '');
+    let explicitSelection = query.has('branch') || query.has('checkout');
     const s = {
-      projectId, view: ['overview', 'copies', 'branches', 'storage', 'history'].includes(query.get('view')) ? query.get('view') : 'copies',
-      data: null, projects: [], projectCursor: null, branchId: query.get('branch') || '', checkoutId: query.get('checkout') || '',
+      projectId, view: ['overview', 'copies', 'branches', 'storage', 'history'].includes(query.get('view')) ? query.get('view') : 'overview',
+      data: null, branchId: query.get('branch') || '', checkoutId: query.get('checkout') || '',
       open: new Set(), collapsed: new Set(), commits: new Map(), detailReads: new Map(), showCommits: false, query: '', edit: null,
-      error: '', refreshing: false, retireKeys: new Map(), pageRequest: 0, read: 0, queryRead: 0, disposed: false, observer: null,
+      error: '', refreshing: false, retireKeys: new Map(), read: 0, queryRead: 0, disposed: false, observer: null,
     };
     const alive = () => !signal.aborted && !s.disposed && root.isConnected && mounts.get(root) === session;
     const cacheKey = `${identity?.email || 'local'}:${identity?.administrator ? 'admin' : 'member'}:${projectId}`;
@@ -51,12 +54,40 @@ window.DevCoordinatorProjectExplorer = (() => {
     const reviewPending = readPending(pendingReviewKey);
     const removalPending = readPending(pendingRemovalKey);
     const dialogs = new Set();
+    const inspectorParts = new WeakMap();
     const selectedBranch = () => s.data?.branches.find(b => b.branch_id === s.branchId);
     const selectedCopy = () => s.data?.checkouts.find(c => c.worktree_id === s.checkoutId);
     const repository = id => s.data?.repositories.find(r => r.repository_id === id);
     const permissions = id => repository(id)?.permissions || s.data?.permissions || {};
     const itemPermissions = item => item.worktree_id && item.permissions ? item.permissions : permissions(item.repository_id);
-    const route = () => history.replaceState(history.state, '', href(s.projectId, s.view, s.branchId, s.checkoutId));
+    function sourceSelection() {
+      const repositoryId = (selectedCopy() || selectedBranch())?.repository_id;
+      return {
+        repository: query.get('repository') || (explicitSelection && repositoryId) || '',
+        branch: explicitSelection ? s.branchId : '',
+        checkout: explicitSelection ? s.checkoutId : '',
+      };
+    }
+    function selectSource(view = s.view) {
+      explicitSelection = true;
+      query.delete('repository');
+      const selection = sourceSelection();
+      const params = new URLSearchParams();
+      for (const [name, value] of Object.entries(selection)) {
+        if (value) params.set(name, value);
+      }
+      const target = window.DevCoordinatorNavigation.projectHref(s.projectId, view, params);
+      if (view !== s.view) {
+        location.hash = target;
+        return;
+      }
+      const explorer = root.querySelector('[data-project-explorer]');
+      if (explorer) {
+        explorer.dataset.peCheckout = selection.checkout || '';
+      }
+      history.replaceState(history.state, '', target);
+      onSelection?.(selection);
+    }
     const fault = error => { if (!alive() || error?.code === 'stale' || error?.name === 'AbortError') return; s.error = error?.message || t('requestFailed'); paintState(); };
     const key = purpose => `explorer-${purpose}-${crypto.randomUUID()}`;
     const action = async fn => { try { return await fn(); } catch (error) { fault(error); return null; } };
@@ -68,49 +99,41 @@ window.DevCoordinatorProjectExplorer = (() => {
       requestAnimationFrame(() => { restore(); requestAnimationFrame(restore); });
     };
 
-    root.innerHTML = `<section class="pe-shell" data-project-explorer data-ui-region="project-explorer">
-      <aside class="pe-projects" aria-label="${escape(t('projectList'))}"><header><h2>${icon('folder')}${h('projects')}</h2><button class="pe-icon-button pe-rail-close" type="button" data-pe-close-rail aria-label="${escape(t('closeProjects'))}">${icon('x')}</button></header><nav data-pe-project-list></nav><button class="btn btn-small" data-pe-more-projects hidden>${h('moreProjects')}</button></aside>
-      <div class="pe-content"><header class="pe-heading"><button class="pe-icon-button pe-rail-open" type="button" data-pe-open-rail aria-label="${escape(t('projectList'))}">${icon('menu-2')}</button><h1 data-pe-title tabindex="-1">${h('projects')}</h1><div data-pe-context-links class="pe-context-links"></div></header>
-        <nav class="pe-tabs" data-pe-tabs aria-label="${escape(t('projectViews'))}"></nav>
+    root.innerHTML = `<section class="pe-content" data-project-explorer data-ui-region="project-explorer">
+        <h1 class="pe-view-title"><a class="destination-link" href="${escape(window.DevCoordinatorNavigation.projectHref(projectId, s.view))}">${i18n().markup(window.DevCoordinatorNavigation.labels[s.view])}</a></h1>
         <div class="pe-toolbar" data-pe-toolbar hidden><form data-pe-search class="pe-search">${icon('search')}<input type="search" name="query" placeholder="${escape(t('searchPlaceholder'))}" aria-label="${escape(t('searchPlaceholder'))}" autocomplete="off"><button class="pe-icon-button" type="submit" aria-label="${escape(t('search'))}">${icon('arrow-right')}</button></form><button class="btn" data-pe-refresh type="button">${icon('refresh')}${h('refresh')}</button><span data-pe-freshness class="pe-freshness" role="status"></span><label class="pe-commits-toggle"><input type="checkbox" data-pe-show-commits><span>${h('showCommits')}</span></label></div>
         <div data-pe-error class="pe-error" role="alert" hidden></div><div data-pe-job class="pe-job" role="status" hidden></div><div data-pe-body class="pe-body"><p class="pe-empty">${h('loadingProjects')}</p></div>
-        <section data-pe-inspector class="pe-inspector" aria-label="${escape(t('selectionDetails'))}" hidden></section>
-      </div></section>`;
+        <section data-pe-inspector class="pe-inspector" aria-label="${escape(t('selectionDetails'))}" hidden>
+          <header><span data-pe-item-icon aria-hidden="true"></span><h2></h2><span data-pe-item-state></span><div class="pe-inspector-links"></div><div class="pe-inspector-actions"><span data-pe-action="edit"></span><span data-pe-action="remove"></span><span data-pe-action="retire"></span><span data-pe-action="copy-path"></span></div></header>
+          <dl class="pe-detail-fields"></dl>
+          <details class="pe-facts"><summary>${h('localAndGitDetails')}</summary><div data-pe-facts-body></div></details>
+        </section>
+      </section>`;
+    const explorer = root.querySelector('[data-project-explorer]');
+    if (explorer) {
+      explorer.dataset.peProjectId = projectId;
+      explorer.dataset.peView = s.view;
+      explorer.dataset.peCheckout = s.checkoutId;
+    }
     const find = name => root.querySelector(`[data-pe-${name}]`);
-    const shell = root.querySelector('.pe-shell');
-    function closeRail() { shell.classList.remove('pe-rail-visible'); find('open-rail').setAttribute('aria-expanded', 'false'); }
-    find('open-rail').addEventListener('click', () => { shell.classList.add('pe-rail-visible'); find('open-rail').setAttribute('aria-expanded', 'true'); find('project-list').querySelector('a')?.focus(); });
-    find('close-rail').addEventListener('click', () => { closeRail(); find('open-rail').focus(); });
-    const railEscape = event => { if (event.key === 'Escape') closeRail(); };
-    root.addEventListener('keydown', railEscape);
-    find('project-list').addEventListener('click', closeRail);
     find('refresh').addEventListener('click', () => action(refresh));
-    find('more-projects').addEventListener('click', () => action(() => loadProjects(true)));
     find('search').addEventListener('submit', event => { event.preventDefault(); void action(() => search(new FormData(event.currentTarget).get('query').trim())); });
     find('search').querySelector('input').addEventListener('search', event => { if (!event.target.value) void action(() => search('')); });
     find('show-commits').addEventListener('change', event => { s.showCommits = event.target.checked; if (s.showCommits && s.branchId) s.open.add(s.branchId); paintBody(); if (s.showCommits && selectedBranch()) void loadCommits(selectedBranch()); });
     root.addEventListener('keydown', treeKeyboard);
     root.addEventListener('click', onClick);
-    session.dispose = () => { s.disposed = true; s.observer?.disconnect(); s.disconnectLinks?.(); root.removeEventListener('click', onClick); root.removeEventListener('keydown', treeKeyboard); root.removeEventListener('keydown', railEscape); dialogs.forEach(dialog => dialog.remove()); };
+    session.dispose = () => {
+      s.disposed = true;
+      s.observer?.disconnect();
+      s.disconnectLinks?.();
+      root.removeEventListener('click', onClick);
+      root.removeEventListener('keydown', treeKeyboard);
+      dialogs.forEach(dialog => dialog.remove());
+    };
     signal.addEventListener('abort', session.dispose, { once: true });
-    function paintProjects() {
-      // The collection endpoint and a project-scoped response can both carry
-      // the current project. Merge by identity before rendering so the rail
-      // never shows the same project twice while the background reads settle.
-      const projectsById = new Map();
-      for (const project of s.projects) {
-        if (project?.project_id) projectsById.set(project.project_id, project);
-      }
-      if (s.data?.project?.project_id && !projectsById.has(s.data.project.project_id)) {
-        projectsById.set(s.data.project.project_id, { project_id: s.data.project.project_id, name: s.data.project.name });
-      }
-      const projects = [...projectsById.values()];
-      find('project-list').innerHTML = projects.map(p => `<a class="pe-project" href="${href(p.project_id)}"${p.project_id === s.projectId ? ' aria-current="page"' : ''}>${icon('folder')}<span>${escape(p.name)}</span></a>`).join('') || `<p class="pe-muted">${h('noProjects')}</p>`;
-      find('more-projects').hidden = !s.projectCursor;
-    }
     function paintState() {
       const box = find('error'); box.hidden = !s.error;
-      box.replaceChildren(); if (s.error) { const text = document.createElement('span'); text.textContent = s.error; const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-small'; retry.textContent = t('retry'); retry.addEventListener('click', () => action(() => s.projectId ? loadStatus() : loadProjects())); box.append(text, retry); }
+      box.replaceChildren(); if (s.error) { const text = document.createElement('span'); text.textContent = s.error; const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-small'; retry.textContent = t('retry'); retry.addEventListener('click', () => action(loadStatus)); box.append(text, retry); }
       find('refresh').disabled = s.refreshing;
       find('refresh').setAttribute('aria-busy', String(s.refreshing));
       if (s.data) {
@@ -122,14 +145,9 @@ window.DevCoordinatorProjectExplorer = (() => {
     function paint() {
       if (!alive()) return;
       const data = s.data;
-      paintProjects();
       find('toolbar').hidden = !data;
       find('show-commits').closest('label').hidden = !['copies', 'branches'].includes(s.view);
       find('search').hidden = !['copies', 'branches', 'storage'].includes(s.view);
-      find('title').textContent = data?.project.name || t('projects');
-      find('tabs').innerHTML = data ? ['overview', 'copies', 'branches', 'storage', 'history'].map(view => `<a href="${href(s.projectId, view, s.branchId, s.checkoutId)}" data-pe-view="${view}"${s.view === view ? ' aria-current="page"' : ''}>${h(view)}</a>`).join('') : '';
-      const repo = data?.repositories.find(r => r.repository_id === selectedBranch()?.repository_id) || data?.repositories[0];
-      find('context-links').innerHTML = repo ? [['plan', 'plan'], ['tests', 'tests'], ['deployments', 'deployments']].map(([view, label]) => `<a href="${view === 'plan' ? `#/plan/${encodeURIComponent(repo.repository_id)}` : `#/${view}?repository=${encodeURIComponent(repo.repository_id)}`}">${h(label)}</a>`).join('') : '';
       paintState(); paintBody(); paintInspector();
     }
     function paintBody() {
@@ -137,13 +155,13 @@ window.DevCoordinatorProjectExplorer = (() => {
       const body = find('body');
       const focused = document.activeElement?.dataset?.node;
       if (!s.data) {
-        body.innerHTML = `<div class="pe-project-index"><h2>${h('chooseProject')}</h2>${s.projects.map(p => `<a href="${href(p.project_id)}">${icon('folder')}<strong>${escape(p.name)}</strong><span>${h('repositoryCount', { count: p.repository_count })}</span><span>${escape(size(p.local_bytes))}</span></a>`).join('') || `<p>${h('noProjects')}</p>`}</div>`;
+        body.innerHTML = s.error ? '' : `<p class="pe-empty">${h('loadingProjects')}</p>`;
         return;
       }
       if (s.view === 'history') { paintHistory(body); return; }
       if (s.view === 'storage') { paintStorage(body); return; }
       if (s.view === 'overview') {
-        body.innerHTML = `<section class="pe-overview"><h2>${h('projectSources')}</h2>${s.data.repositories.map(r => `<article><div><h3>${escape(r.name)}</h3>${external(r.github_url) ? `<a href="${escape(external(r.github_url))}" target="_blank" rel="noopener noreferrer">${escape(r.github_url)}${icon('external-link')}</a>` : `<p class="pe-muted">${h('githubNotConfigured')}</p>`}</div><span>${escape(r.default_branch || t('notRecorded'))}</span><span>${escape(r.error ? reasonText(r.error) : t('state_' + r.refresh_state))}</span></article>`).join('')}<h2>${h('projectRoots')}</h2>${s.data.roots.map(r => `<p class="pe-root-description">${icon('folder')}<strong>${escape(r.label)}</strong><span>${escape(r.absolute_path || r.relative_path)}</span></p>`).join('')}<div class="pe-overview-footer"><span>${h('measuredLocalSpace')} <strong>${escape(size(s.data.storage.allocated_bytes))}</strong></span><span>${h('unmeasuredCount', { count: s.data.storage.unmeasured_count })}</span></div></section>`;
+        body.innerHTML = `<section class="pe-overview"><h2>${h('projectSources')}</h2>${s.data.repositories.map(r => `<article><div><h3>${escape(r.name)}</h3>${external(r.github_url) ? `<a href="${escape(external(r.github_url))}" target="_blank" rel="noopener noreferrer">${escape(r.github_url)}${icon('external-link')}</a>` : `<p class="pe-muted">${h('githubNotConfigured')}</p>`}</div><span>${escape(r.default_branch || t('notRecorded'))}</span><span>${escape(r.error ? reasonText(r.error) : stateLabel(r.refresh_state))}</span></article>`).join('')}<h2>${h('projectRoots')}</h2>${s.data.roots.map(r => `<p class="pe-root-description">${icon('folder')}<strong>${escape(r.label)}</strong><span>${escape(r.absolute_path || r.relative_path)}</span></p>`).join('')}<div class="pe-overview-footer"><span>${h('measuredLocalSpace')} <strong>${escape(size(s.data.storage.allocated_bytes))}</strong></span><span>${h('unmeasuredCount', { count: s.data.storage.unmeasured_count })}</span></div></section>`;
         return;
       }
       const markup = `<div class="pe-trees${s.view === 'branches' ? ' pe-branches-view' : ''}" data-pe-trees>
@@ -242,7 +260,7 @@ window.DevCoordinatorProjectExplorer = (() => {
       }).join('');
     }
     function paintInspector() {
-      if (s.edit) return;
+      if (!alive() || s.edit) return;
       const panel = find('inspector');
       const item = selectedCopy() || selectedBranch();
       panel.hidden = !item || !['copies', 'branches'].includes(s.view);
@@ -251,12 +269,31 @@ window.DevCoordinatorProjectExplorer = (() => {
       panel.setAttribute('aria-busy', String(Boolean(item.details_omitted)));
       if (item.details_omitted) void action(() => loadSelectionDetails(item, isCopy));
       const title = isCopy ? item.relative_path : item.branch_name;
-      const taskLink = item.task_id ? `#/plan/${encodeURIComponent(item.repository_id)}?task=${encodeURIComponent(item.task_id)}` : null;
+      const taskLink = item.task_id ? window.DevCoordinatorNavigation.featureHref('plan', item.repository_id, { task: item.task_id }) : null;
       const pr = !isCopy && item.pr?.url ? external(item.pr.url) : null;
-      const markup = `<header>${icon(isCopy ? 'database' : 'git-branch')}<h2>${escape(title)}</h2>${status(lifecycleLabel(item))}<div class="pe-inspector-links">${item.owner ? `<span>${h('owner')} <strong>${escape(item.owner)}</strong></span>` : ''}${taskLink ? `<a href="${taskLink}">${h('linkedOutcome')}${icon('external-link')}</a>` : ''}${pr ? `<a href="${escape(pr)}" target="_blank" rel="noopener noreferrer">PR #${escape(item.pr.number)}${icon('external-link')}</a>` : ''}</div><div class="pe-inspector-actions">${rights.edit ? `<button class="btn btn-primary" type="button" data-pe-edit>${icon('pencil')}${h('editDetails')}</button>` : ''}${rights.cleanup && (isCopy || item.worktree_ids.length) ? `<button class="btn" type="button" data-pe-remove>${icon('trash')}${h('reviewRemoval')}</button>` : ''}${!isCopy && rights.admin && item.merge_proof ? `<button class="btn" type="button" data-pe-retire${!item.cleanup_receipt || !item.pr || !item.head ? ` disabled title="${escape(t('completeLocalCleanupFirst'))}"` : ''}>${h('retireBranch')}</button>` : ''}${isCopy && item.absolute_path ? `<button class="pe-icon-button" type="button" data-pe-copy-path aria-label="${escape(t('copyAbsolutePath'))}">${icon('copy')}</button>` : ''}</div></header>
-        <dl class="pe-detail-fields"><div><dt>${h('intent')}</dt><dd>${escape(item.intent || t('notRecorded'))}</dd></div><div><dt>${h('outcome')}</dt><dd>${escape(item.outcome || t('notRecorded'))}</dd></div>${item.next_action ? `<div><dt>${h('nextAction')}</dt><dd>${escape(item.next_action)}</dd></div>` : ''}</dl>
-        <details class="pe-facts"><summary>${h('localAndGitDetails')}</summary><dl><div><dt>${h('head')}</dt><dd><code>${escape(item.head || t('unknown'))}</code></dd></div><div><dt>${h('sourceSpace')}</dt><dd>${escape(size(item.source_bytes))}</dd></div><div><dt>${h('buildSpace')}</dt><dd>${escape(size(item.build_bytes))}</dd></div>${isCopy && item.deployment_references?.length ? `<div><dt>${h('deployments')}</dt><dd>${item.deployment_references.map(ref => `<a href="#/deployments/${encodeURIComponent(ref.deployment_id)}">${escape(ref.name)}</a> · ${escape(ref.kind.replaceAll('_', ' '))}${ref.generation == null ? '' : ` #${ref.generation}`}`).join('<br>')}</dd></div>` : ''}${!isCopy && item.merge_proof ? `<div><dt>${h('integration')}</dt><dd>${escape(item.merge_proof.kind)} · ${escape(item.merge_proof.merged_into)}</dd></div>` : ''}</dl>${isCopy && item.protection_reasons.length ? `<p>${item.protection_reasons.map(reason => escape(reasonText(reason))).join(' · ')}</p>` : ''}</details>`;
-      if (s.inspectorMarkup !== markup) { panel.innerHTML = markup; s.inspectorMarkup = markup; }
+      const itemKey = isCopy ? item.worktree_id : item.branch_id;
+      if (panel.dataset.peInspectorItem !== itemKey) {
+        panel.querySelector('.pe-facts').open = false;
+        panel.dataset.peInspectorItem = itemKey;
+      }
+      // A fresh inventory or point read may change one part of the selection.
+      // Keep other controls attached while the user is interacting with them.
+      function updatePart(selector, html) {
+        const part = panel.querySelector(selector);
+        if (inspectorParts.get(part) === html) return;
+        part.innerHTML = html;
+        inspectorParts.set(part, html);
+      }
+      panel.querySelector('[data-pe-item-icon]').className = 'pe-icon pe-icon-' + (isCopy ? 'database' : 'git-branch');
+      updatePart('h2', escape(title));
+      updatePart('[data-pe-item-state]', status(lifecycleLabel(item)));
+      updatePart('.pe-inspector-links', `${item.owner ? `<span>${h('owner')} <strong>${escape(item.owner)}</strong></span>` : ''}${taskLink ? `<a href="${escape(taskLink)}">${h('linkedOutcome')}${icon('external-link')}</a>` : ''}${pr ? `<a href="${escape(pr)}" target="_blank" rel="noopener noreferrer">PR #${escape(item.pr.number)}${icon('external-link')}</a>` : ''}`);
+      updatePart('[data-pe-action="edit"]', rights.edit ? `<button class="btn btn-primary" type="button" data-pe-edit>${icon('pencil')}${h('editDetails')}</button>` : '');
+      updatePart('[data-pe-action="remove"]', rights.cleanup && (isCopy || item.worktree_ids.length) ? `<button class="btn" type="button" data-pe-remove>${icon('trash')}${h('reviewRemoval')}</button>` : '');
+      updatePart('[data-pe-action="retire"]', !isCopy && rights.admin && item.merge_proof ? `<button class="btn" type="button" data-pe-retire${!item.cleanup_receipt || !item.pr || !item.head ? ` disabled title="${escape(t('completeLocalCleanupFirst'))}"` : ''}>${h('retireBranch')}</button>` : '');
+      updatePart('[data-pe-action="copy-path"]', isCopy && item.absolute_path ? `<button class="pe-icon-button" type="button" data-pe-copy-path aria-label="${escape(t('copyAbsolutePath'))}">${icon('copy')}</button>` : '');
+      updatePart('.pe-detail-fields', `<div><dt>${h('intent')}</dt><dd>${escape(item.intent || t('notRecorded'))}</dd></div><div><dt>${h('outcome')}</dt><dd>${escape(item.outcome || t('notRecorded'))}</dd></div>${item.next_action ? `<div><dt>${h('nextAction')}</dt><dd>${escape(item.next_action)}</dd></div>` : ''}`);
+      updatePart('[data-pe-facts-body]', `<dl><div><dt>${h('head')}</dt><dd><code>${escape(item.head || t('unknown'))}</code></dd></div><div><dt>${h('sourceSpace')}</dt><dd>${escape(size(item.source_bytes))}</dd></div><div><dt>${h('buildSpace')}</dt><dd>${escape(size(item.build_bytes))}</dd></div>${isCopy && item.deployment_references?.length ? `<div><dt>${h('deployments')}</dt><dd>${item.deployment_references.map(ref => `<a href="${escape(window.DevCoordinatorNavigation.projectHref(s.projectId, 'deployments', { deployment: ref.deployment_id }))}">${escape(ref.name)}</a> · ${escape(ref.kind.replaceAll('_', ' '))}${ref.generation == null ? '' : ` #${ref.generation}`}`).join('<br>')}</dd></div>` : ''}${!isCopy && item.merge_proof ? `<div><dt>${h('integration')}</dt><dd>${escape(item.merge_proof.kind)} · ${escape(item.merge_proof.merged_into)}</dd></div>` : ''}</dl>${isCopy && item.protection_reasons.length ? `<p>${item.protection_reasons.map(reason => escape(reasonText(reason))).join(' · ')}</p>` : ''}`);
       if (s.removalJob && !finalJobs.has(s.removalJob.job.state)) panel.querySelector('[data-pe-remove]')?.setAttribute('disabled', '');
     }
     async function loadSelectionDetails(item, isCopy) {
@@ -321,21 +358,16 @@ window.DevCoordinatorProjectExplorer = (() => {
       }
       if (next) { event.preventDefault(); nodes.forEach(n => n.tabIndex = -1); next.tabIndex = 0; next.focus(); }
     }
-    async function loadProjects(more = false) {
-      const data = await api('project.list', { limit: 50, ...(more ? { after_project_id: s.projectCursor } : {}) });
-      if (!alive()) return;
-      s.projects = more ? [...s.projects, ...data.projects] : data.projects; s.projectCursor = data.next_project_id;
-      paintProjects(); if (!s.projectId) paintBody();
-    }
-    async function loadStatus() {
+    async function loadStatus(preloaded) {
       const read = ++s.read;
       let data;
-      try { data = await api('project.status', { project_id: s.projectId }); }
+      try { data = preloaded || await api('project.status', { project_id: s.projectId }); }
       catch (error) {
         if (alive() && ['permission_denied', 'repository_not_found'].includes(error.code)) { snapshots.delete(cacheKey); s.data = null; paint(); }
         throw error;
       }
       if (!alive() || s.read !== read) return;
+      data = { ...data, branches: [...data.branches], checkouts: [...data.checkouts] };
       const points = await Promise.allSettled([
         s.branchId && !data.branches.some(b => b.branch_id === s.branchId) ? api('project.branch.get', { project_id: s.projectId, branch_id: s.branchId }) : Promise.resolve(null),
         s.checkoutId && !data.checkouts.some(c => c.worktree_id === s.checkoutId) ? api('project.checkout.get', { project_id: s.projectId, worktree_id: s.checkoutId }) : Promise.resolve(null),
@@ -347,11 +379,16 @@ window.DevCoordinatorProjectExplorer = (() => {
       for (const branch of data.branches) {
         if (s.commits.has(branch.branch_id) && s.commits.get(branch.branch_id).head !== branch.head) s.commits.delete(branch.branch_id);
       }
-      if (s.branchId && !data.branches.some(b => b.branch_id === s.branchId)) {
-        // Keep deep-link selections while later inventory pages load.
-        if (!data.next_branch_cursor) s.branchId = '';
+      if (explicitSelection) {
+        const failed = points.find(result => result.status === 'rejected');
+        if (failed) {
+          paint();
+          throw failed.reason;
+        }
+        onSelection?.(sourceSelection());
+      } else if (!s.branchId && !s.checkoutId) {
+        s.branchId = data.branches.find(b => b.lifecycle === 'active' || b.lifecycle === 'ready')?.branch_id || data.branches[0]?.branch_id || '';
       }
-      if (!s.branchId && !s.checkoutId) s.branchId = data.branches.find(b => b.lifecycle === 'active' || b.lifecycle === 'ready')?.branch_id || data.branches[0]?.branch_id || '';
       if (s.query) await search(s.query); else paint();
       if (s.view === 'history') await historyPage();
       if (s.showCommits && s.open.has(s.branchId)) void loadCommits(selectedBranch());
@@ -401,7 +438,7 @@ window.DevCoordinatorProjectExplorer = (() => {
         const job = await api('project.refresh', { project_id: s.projectId, include_remote: true, idempotency_key: key('refresh') }, false);
         if (!alive()) return;
         await watch(job);
-        await loadStatus();
+        if (alive()) await loadStatus();
       } finally { s.refreshing = false; if (alive()) paintState(); }
     }
     async function watch(job) {
@@ -425,13 +462,21 @@ window.DevCoordinatorProjectExplorer = (() => {
       let item = selectedCopy() || selectedBranch(); if (!item || !itemPermissions(item).edit) return;
       const isCopy = Boolean(item.worktree_id), selectedId = item[isCopy ? 'worktree_id' : 'branch_id'];
       if (item.details_omitted) item = await api(`project.${isCopy ? 'checkout' : 'branch'}.get`, { project_id: s.projectId, [isCopy ? 'worktree_id' : 'branch_id']: selectedId });
-      if (!alive() || selectedId !== (isCopy ? s.checkoutId : s.branchId)) return;
+      if (!alive() || s.edit || selectedId !== (isCopy ? s.checkoutId : s.branchId)) return;
       const panel = document.createElement('dialog');
       panel.className = 'pe-metadata-dialog';
       panel.setAttribute('aria-label', t('editDetails'));
       panel.innerHTML = `<form data-pe-editor class="pe-editor" data-ui-region="metadata-editor"><header><h2>${h('editDetails')}</h2><span>${escape(isCopy ? item.relative_path : item.branch_name)}</span></header><div class="pe-edit-fields">${['intent', 'outcome', 'owner', 'task_id', 'next_action'].map(field => `<label>${h({ task_id: 'taskId', next_action: 'nextAction' }[field] || field)}${['intent', 'outcome', 'next_action'].includes(field) ? `<textarea name="${field}" rows="2" maxlength="2000">${escape(item[field] || '')}</textarea>` : `<input name="${field}" maxlength="200" value="${escape(item[field] || '')}">`}</label>`).join('')}<label>${h('lifecycle')}<select name="lifecycle"${isCopy && item.immutable_generation ? ' disabled' : ''}>${[...new Set([item.lifecycle, ...editableStates])].map(value => `<option value="${escape(value)}"${value === item.lifecycle ? ' selected' : ''}${!editableStates.includes(value) ? ' disabled' : ''}>${escape(stateLabel(value))}</option>`).join('')}</select></label>${isCopy ? `<label>${h('role')}<select name="role"${item.immutable_generation || ['primary', 'deployment'].includes(item.role) ? ' disabled' : ''}>${[...new Set([item.role, 'worktree', 'clone', 'scratch'])].map(value => `<option value="${value}"${value === item.role ? ' selected' : ''}>${escape(t('role_' + value))}</option>`).join('')}</select></label>` : ''}</div><p data-pe-edit-error role="alert" hidden></p><footer><button class="btn" data-pe-cancel-edit type="button">${h('cancel')}</button><button class="btn btn-primary" type="submit">${h('saveChanges')}</button></footer></form>`;
       root.append(panel); dialogs.add(panel); s.edit = { item, isCopy };
-      const close = () => { s.edit = null; panel.close(); panel.remove(); paintInspector(); find('inspector').querySelector('[data-pe-edit]')?.focus({preventScroll:true}); };
+      const close = () => {
+        s.edit = null;
+        panel.close();
+        panel.remove();
+        dialogs.delete(panel);
+        if (!alive()) return;
+        paintInspector();
+        find('inspector').querySelector('[data-pe-edit]')?.focus({preventScroll:true});
+      };
       panel.addEventListener('cancel', event => { event.preventDefault(); close(); });
       panel.showModal(); panel.querySelector('textarea').focus({ preventScroll: true });
       bindOutcomePicker(panel.querySelector('form'), item);
@@ -453,7 +498,8 @@ window.DevCoordinatorProjectExplorer = (() => {
             if (changedFields.some(k => (latest[k] ?? null) !== (item[k] ?? null))) throw failure;
             await api(`${operation}.update`, { ...payload, expected_revision: latest.revision }, false);
           }
-          close(); await loadStatus(); find('inspector').querySelector('[data-pe-edit]')?.focus({preventScroll:true});
+          close();
+          if (alive()) await loadStatus();
         }
         catch (error) { if (alive()) { const message = form.querySelector('[data-pe-edit-error]'); message.hidden = false; message.textContent = error.message; form.querySelector('[type=submit]').disabled = false; } }
       });
@@ -494,10 +540,9 @@ window.DevCoordinatorProjectExplorer = (() => {
     async function onClick(event) {
       if (!alive()) return;
       const button = event.target.closest('button,a'); if (!button || !root.contains(button)) return;
-      if (button.dataset.peView) { event.preventDefault(); s.view = button.dataset.peView; s.edit = null; route(); paint(); if (s.view === 'history') await action(() => historyPage()); }
       if (button.dataset.peDisclose) { const id = button.dataset.peDisclose; s.collapsed.has(id) ? s.collapsed.delete(id) : s.collapsed.add(id); paintBody(); }
-      if (button.dataset.peBranch) { const id = button.dataset.peBranch; if (s.showCommits) { if (s.branchId === id && s.open.has(id)) s.open.delete(id); else s.open.add(id); } s.branchId = id; s.checkoutId = ''; s.edit = null; route(); paintBody(); paintInspector(); if (s.showCommits && s.open.has(id)) await loadCommits(selectedBranch()); }
-      if (button.dataset.peCopy || button.dataset.peStorageCopy) { s.checkoutId = button.dataset.peCopy || button.dataset.peStorageCopy; const copy = selectedCopy(); s.branchId = copy?.branch_id || ''; if (button.dataset.peStorageCopy) s.view = 'copies'; s.edit = null; route(); paint(); }
+      if (button.dataset.peBranch) { const id = button.dataset.peBranch; if (s.showCommits) { if (s.branchId === id && s.open.has(id)) s.open.delete(id); else s.open.add(id); } s.branchId = id; s.checkoutId = ''; s.edit = null; selectSource(); paintBody(); paintInspector(); if (s.showCommits && s.open.has(id)) await loadCommits(selectedBranch()); }
+      if (button.dataset.peCopy || button.dataset.peStorageCopy) { s.checkoutId = button.dataset.peCopy || button.dataset.peStorageCopy; const copy = selectedCopy(); s.branchId = copy?.branch_id || ''; s.edit = null; selectSource(button.dataset.peStorageCopy ? 'copies' : s.view); if (!button.dataset.peStorageCopy) paint(); }
       if (button.hasAttribute('data-pe-edit')) await action(editDetails);
       if (button.dataset.peMore) { button.disabled = true; await action(() => more(button.dataset.peMore)); if (button.isConnected) button.disabled = false; }
       if (button.dataset.peMoreCommits || button.dataset.peRetryCommits) { const id = button.dataset.peMoreCommits || button.dataset.peRetryCommits; await loadCommits(s.data.branches.find(b => b.branch_id === id), Boolean(button.dataset.peMoreCommits)); }
@@ -527,13 +572,21 @@ window.DevCoordinatorProjectExplorer = (() => {
         const targets = await Promise.all(ids.map(worktree_id => api('project.checkout.get', {project_id:s.projectId,worktree_id})));
         if (!alive() || !view.dialog.isConnected) return;
         request = { project_id: s.projectId, expected_project_revision: s.data.revision, targets: targets.map(c => ({ worktree_id: c.worktree_id, expected_revision: c.revision })), idempotency_key: key('review') };
+        view.pendingReference = request.idempotency_key;
         try { sessionStorage.setItem(pendingReviewKey, JSON.stringify({ project_id: s.projectId, request })); } catch {}
         const review = await api('project.checkout.remove.plan', request, false);
+        if (view.cancelled) {
+          if (!finalJobs.has(review.job.state)) await api('project.checkout.remove.plan.cancel', { project_id: s.projectId, job_id: review.job.job_id }, false);
+          clearPendingReview(request.idempotency_key);
+          return;
+        }
         rememberReview(review, ids);
         if (alive()) await watchReview(review, view);
       } catch (error) {
         if (request && error.code && error.code !== 'stale') clearPendingReview(request.idempotency_key);
         reviewError(view, error.message);
+      } finally {
+        view.finished = true;
       }
     }
     function openRemovalReview(targets = []) {
@@ -544,7 +597,8 @@ window.DevCoordinatorProjectExplorer = (() => {
       root.append(dialog); dialogs.add(dialog);
       const view = { dialog, cancelled: false, finished: false, review: null, documentScroll: { x: window.scrollX, y: window.scrollY } };
       const close = () => {
-        view.cancelled = true; dialog.close(); dialog.remove();
+        view.cancelled = true; dialog.close(); dialog.remove(); dialogs.delete(dialog);
+        if (view.pendingReference) clearPendingReview(view.pendingReference);
         find('inspector').querySelector('[data-pe-remove]')?.focus({ preventScroll: true });
         if (view.review && !finalJobs.has(view.review.job.state)) void action(async () => {
           view.review = await api('project.checkout.remove.plan.cancel', { project_id: s.projectId, job_id: view.review.job.job_id }, false);
@@ -558,6 +612,7 @@ window.DevCoordinatorProjectExplorer = (() => {
       return view;
     }
     function rememberReview(review, ids = []) {
+      if (s.reviewView) s.reviewView.pendingReference = review.job.job_id;
       try { sessionStorage.setItem(pendingReviewKey, JSON.stringify({ project_id: s.projectId, job_id: review.job.job_id, worktree_ids: ids })); } catch {}
     }
     function clearPendingReview(reference) {
@@ -637,27 +692,23 @@ window.DevCoordinatorProjectExplorer = (() => {
       const job = await api('project.branch.retire', { project_id: s.projectId, branch_id: branch.branch_id, expected_revision: branch.revision, expected_head: branch.head, cleanup_job_id: branch.cleanup_receipt.job_id, worktree_id: branch.cleanup_receipt.worktree_id, pull_request_number: branch.pr.number, integration_branch: branch.merge_proof?.merged_into || null, idempotency_key: s.retireKeys.get(intent) }, false);
       await watch(job); await loadStatus();
     }
-    const projectsRead = action(loadProjects);
-    if (s.projectId) {
-      if (snapshots.has(cacheKey)) { s.data = snapshots.get(cacheKey); paint(); }
-      await action(loadStatus);
-      if (alive() && s.data && !s.reviewView && reviewPending?.project_id === s.projectId && (reviewPending.job_id || reviewPending.request)) {
-        const ids = reviewPending.worktree_ids || reviewPending.request?.targets.map(c => c.worktree_id) || [];
-        const view = openRemovalReview(ids.map(id => s.data?.checkouts.find(c => c.worktree_id === id)).filter(Boolean));
-        void action(async () => {
-          try {
-            const review = reviewPending.job_id ? await api('project.checkout.remove.plan.status', { project_id: s.projectId, job_id: reviewPending.job_id }) : await api('project.checkout.remove.plan', reviewPending.request, false);
-            rememberReview(review, ids); await watchReview(review, view);
-          } catch (error) { reviewError(view, error.message); }
-        });
-      }
-      const pending = removalPending;
-      if (alive() && pending?.project_id === s.projectId && typeof pending.job_id === 'string') {
-        void action(async () => { const job = await api('project.checkout.remove.job', pending); await watchRemoval(job); await loadStatus(); });
-      }
-      if (alive() && s.data) void action(refresh);
-    } else paint();
-    await projectsRead;
+    if (!initialStatus && snapshots.has(cacheKey)) { s.data = snapshots.get(cacheKey); paint(); }
+    await action(() => loadStatus(initialStatus));
+    if (alive() && s.data && !s.reviewView && reviewPending?.project_id === s.projectId && (reviewPending.job_id || reviewPending.request)) {
+      const ids = reviewPending.worktree_ids || reviewPending.request?.targets.map(c => c.worktree_id) || [];
+      const view = openRemovalReview(ids.map(id => s.data?.checkouts.find(c => c.worktree_id === id)).filter(Boolean));
+      void action(async () => {
+        try {
+          const review = reviewPending.job_id ? await api('project.checkout.remove.plan.status', { project_id: s.projectId, job_id: reviewPending.job_id }) : await api('project.checkout.remove.plan', reviewPending.request, false);
+          rememberReview(review, ids); await watchReview(review, view);
+        } catch (error) { reviewError(view, error.message); }
+      });
+    }
+    const pending = removalPending;
+    if (alive() && pending?.project_id === s.projectId && typeof pending.job_id === 'string') {
+      void action(async () => { const job = await api('project.checkout.remove.job', pending); await watchRemoval(job); await loadStatus(); });
+    }
+    if (alive() && s.data) void action(refresh);
   }
-  return { mount, href };
+  return { mount };
 })();

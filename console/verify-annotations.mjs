@@ -1,28 +1,29 @@
 import path from 'node:path';
+import { isolateScenario } from './verify-workspace.mjs';
 
 export async function verifyAnnotations({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
   const verify = (name, success, detail = '') => check(`Annotations ${theme} ${viewport.width}: ${name}`, success, detail);
-  daemon.setScenario(scenario);
+  await isolateScenario(page, daemon, scenario);
   await page.addInitScript((selectedTheme) => localStorage.setItem('dc2-theme', selectedTheme), theme);
   await page.goto(`${baseUrl}#/plan/r0123456789abcdef`);
   await page.locator('.plan-context').waitFor();
   daemon.setEvidenceImage(await page.screenshot({ type: 'png' }), viewport.width, viewport.height);
-  await page.goto(`${baseUrl}#/tests/t20260101T000100Z-def456`);
+  await page.goto(`${baseUrl}#/tests/t20260101T000100Z-def456?worktree=w2&image=${'1'.repeat(64)}`);
   await page.locator('#evidence-image:not([hidden])').waitFor();
   await page.screenshot({ path: path.join(output, `annotation-arrival-${theme}-${viewport.width}.png`), mask: [page.locator('#who-email')] });
   await page.screenshot({ path: path.join(output, `annotation-arrival-${theme}-${viewport.width}-full.png`), fullPage: true, mask: [page.locator('#who-email')] });
   const initialView = await page.evaluate(() => {
     const image = document.querySelector('#evidence-scroll').getBoundingClientRect();
-    const name = document.querySelector('#workspace-heading > span');
+    const name = document.querySelector('[data-project-title] a');
     return {
       visibleImage: Math.max(0, Math.min(innerHeight, image.bottom) - Math.max(0, image.top)) / innerHeight,
       nameHeight: name.getBoundingClientRect().height,
       nameLineHeight: parseFloat(getComputedStyle(name).lineHeight),
-      fullNameAvailable: name.parentElement.title === name.textContent,
+      fullNameAvailable: name.scrollWidth <= name.clientWidth + 1 || name.title === name.textContent || name.parentElement.title === name.textContent,
     };
   });
-  verify('long repository names keep the screenshot visible on arrival', initialView.visibleImage >= 0.2, JSON.stringify(initialView));
-  verify('repository heading stays compact with its full name available', initialView.nameHeight <= initialView.nameLineHeight + 1 && initialView.fullNameAvailable, JSON.stringify(initialView));
+  verify('long project names keep the screenshot visible on arrival', initialView.visibleImage >= 0.2, JSON.stringify(initialView));
+  verify('project heading stays compact with its full name available', initialView.nameHeight <= initialView.nameLineHeight + 1 && initialView.fullNameAvailable, JSON.stringify(initialView));
   const canvas = page.locator('#evidence-canvas');
   const composer = page.locator('#evidence-composer');
   const body = page.locator('#evidence-feedback-create textarea');
@@ -142,7 +143,7 @@ export async function verifyAnnotations({ page, daemon, check, scenario, baseUrl
   await page.locator('[data-evidence-delete]').click();
   await page.waitForFunction(() => !document.querySelector('.evidence-thread'));
   verify('Delete removes only the fixture’s saved annotation', daemon.calls.some((call) => call.operation === 'test.evidence.feedback.delete'));
-  await page.goto(`${baseUrl}#/tests/t20260101T000100Z-def456?image=unavailable-image`);
+  await page.goto(`${baseUrl}#/tests/t20260101T000100Z-def456?image=${'f'.repeat(64)}`);
   await page.getByText('This screenshot is not available for this run.').waitFor();
   verify('an unavailable image link never silently opens a different screenshot', await page.locator('#evidence-canvas').count() === 0);
 }

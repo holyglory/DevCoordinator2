@@ -34,7 +34,7 @@
     function incidentDetail(i) {
       const dismissed = i.status === 'dismissed';
       const action = i.deployment_id
-        ? `<a class="btn btn-primary" href="#/deployments/${encodeURIComponent(i.deployment_id)}">${safe('open_deployment','Open deployment')} ${icon('arrow-right')}</a>`
+        ? `<a class="btn btn-primary" href="${esc(window.DevCoordinatorNavigation.featureHref('deployments', i.repository_id, { deployment: i.deployment_id }))}">${safe('open_deployment','Open deployment')} ${icon('arrow-right')}</a>`
         : `<button class="btn btn-primary" type="button" data-hi-resources="${i.alert_key === 'host/disk' ? 'storage_bytes' : i.alert_key === 'host/memory' ? 'memory_bytes' : 'cpu_percent'}">${i.alert_key === 'host/disk' ? tr('review_storage','Review storage') : tr('view_resource_use','View resource use')} ${icon('arrow-right')}</button>`;
       const section = (symbol, title, text) => `<section class="hi-answer">${icon(symbol)}<div><h3>${title}</h3><p>${esc(text)}</p></div></section>`;
       return `<section class="hi-detail" id="hi-selected-detail" tabindex="-1" aria-label="${esc(tr('incident_explanation','Incident explanation'))}" data-ui-region="incident-detail">
@@ -46,7 +46,7 @@
         <div class="hi-incident-actions">${action}<button class="btn" type="button" data-hi-disposition="${dismissed ? 'escalated' : 'dismissed'}"${dismissed && !i.condition_active ? ' disabled data-i18n-attrs=\'{"title":"health.occurrence_recovered"}\'' : ''}>${dismissed ? tr('restore','Restore') : tr('dismiss','Dismiss')}</button></div>
         <div class="hi-action-result" role="status" aria-live="polite"></div>
         ${!i.condition_active ? `<p class="hi-recovered">${safe('condition_recovered','The observed condition has recovered.')}</p>` : ''}
-        <details class="hi-technical"><summary>${i.deployment_id ? tr('details_logs','Details & logs') : tr('details','Details')}</summary><dl><div><dt>${safe('detected','Detected')}</dt><dd>${esc(date(i.opened_at))}</dd></div><div><dt>${safe('last_observed','Last observed')}</dt><dd>${esc(date(i.last_seen_at))}</dd></div><div><dt>${safe('response_recorded','Response recorded')}</dt><dd>${esc(date(i.updated_at))}</dd></div>${i.component ? `<div><dt>${safe('component','Component')}</dt><dd>${esc(i.component)}</dd></div>` : ''}</dl>${i.deployment_id ? `<a href="#/deployments/${encodeURIComponent(i.deployment_id)}">${safe('open_component_logs','Open component logs')}</a>` : ''}</details>
+        <details class="hi-technical"><summary>${i.deployment_id ? tr('details_logs','Details & logs') : tr('details','Details')}</summary><dl><div><dt>${safe('detected','Detected')}</dt><dd>${esc(date(i.opened_at))}</dd></div><div><dt>${safe('last_observed','Last observed')}</dt><dd>${esc(date(i.last_seen_at))}</dd></div><div><dt>${safe('response_recorded','Response recorded')}</dt><dd>${esc(date(i.updated_at))}</dd></div>${i.component ? `<div><dt>${safe('component','Component')}</dt><dd>${esc(i.component)}</dd></div>` : ''}</dl>${i.deployment_id ? `<a href="${esc(window.DevCoordinatorNavigation.featureHref('deployments', i.repository_id, { deployment: i.deployment_id }))}">${safe('open_component_logs','Open component logs')}</a>` : ''}</details>
       </section>`;
     }
 
@@ -192,7 +192,7 @@
       return [...groups.values()].map(group => {
         group.sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
         const d=group[0];
-        return `<li><a href="#/deployments/${encodeURIComponent(d.deployment_id)}">${group.length>1?tr('latest','Latest '):''}${esc(d.name)}</a>${badge(`${window.DevCoordinatorI18n.number(group.length)} ${stateLabel(d.state)}`)}<span class="muted">${esc(d.source)}</span></li>`;
+        return `<li><a href="${esc(window.DevCoordinatorNavigation.featureHref('deployments', d.repository_id || row.repository_id, { deployment: d.deployment_id }))}">${group.length>1?tr('latest','Latest '):''}${esc(d.name)}</a>${badge(`${window.DevCoordinatorI18n.number(group.length)} ${stateLabel(d.state)}`)}<span class="muted">${esc(d.source)}</span></li>`;
       }).join('');
     }
     function drawRepositories() {

@@ -8,55 +8,66 @@ fakes success, and no view carries fixture numbers.
 
 ## Navigation shell
 
-One shared workspace owns repository selection across the Console. Its left
-sidebar provides search and a checkout disclosure. Drag its right edge or focus
-the separator and use arrow keys to resize it; Home/End select the limits and
-Enter hides it. The header button restores the list. Width and visibility are
-remembered in this browser. Ordinary names stay on one line, with full names in
-tooltips when a long name needs truncation. Below 761 px, the same list
-opens as a keyboard-accessible drawer without displacing the requested content.
-Repository aspects are ordinary hash links: **Plan & progress**, **Deployments**,
-**Tests**, **Decisions**, and **Glossary**. Plan, Progress, and Usage are views
-within Plan & progress, not independent repository pickers. On phones, aspect
-links wrap so the selected destination remains visible without sideways scrolling.
-Multiline checkout paths retain their own row height in long repository lists.
-Each repository shows its root beneath the name and in the selected header.
-The Plan repository index supplies roots and verified Git source identity even
-when no test results exist or the Tests request fails. Matching source clones
-share a name and keep their exact checkout links; folder names and nesting alone
-never combine repositories. Unavailable ancestry retains the registered root.
-Checkout context below the root uses a relative path when it is inside that root;
-the checkout disclosure retains every full path and exact record link.
-Plan and Decisions reuse the shared repository selection without rereading the
-index for a hidden picker. Tests load when opened, or as a fallback if the Plan
-index is unavailable, so ordinary repository navigation does not wait for them.
-Administrators can use the pencil beside the selected repository name to choose
-a Console-only name and icon. Save persists these in repository presentation
-metadata; Cancel leaves the saved appearance unchanged, and Use defaults restores
-the original name and folder icon on Save. Repository IDs, Git names, checkout
-paths, record ownership, and access grants do not change.
-Repository selection
-is encoded in the URL and remembered for unscoped legacy links; Back, forward,
-and reload preserve the exact context. Deployment and screenshot deep links
-select their owning repository. Unknown explicit identities never silently
-switch to another repository.
+Console navigation has one host layer and one project layer. The host menu
+contains Projects, Health, Storage, Bugs, Feature requests, Agent hub, the shared
+glossary, and Administration. These destinations are global and never inherit a
+project or repository identity.
 
-The header's Console menu holds host-wide Health, Bugs, Agent hub, Shared glossary,
-Test capacity, Log retention, and authorized Administration. These tools do not
-pretend to be scoped to the current repository. Returning to Repositories
-restores the remembered selection. Menus close on outside click, activation,
-or Escape and restore focus after keyboard dismissal.
+Projects opens a searchable list in the left rail. Select a project to open its
+Overview. Its directory links directly to each permitted feature. From any
+project page on desktop, Sketches is one click away. On compact screens, open
+**Project views** and choose **Sketches**. The project list becomes a keyboard
+accessible drawer there. On desktop its width and collapsed state persist.
 
-The shared catalogue combines authorized planning, usage, progress, deployment,
-and test indexes. Only verified origin keys combine separate checkout records.
-Temporary governed-test repositories nested below a registered checkout's
-`.devcoordinator/test/current/scratch` directory are shown under that owning
-project while their exact repository and worktree identities remain available
-in the checkout disclosure.
-The checkout disclosure preserves access to separate plans and decision records;
-test and deployment actions always use their original exact identifiers.
-This is presentation grouping, not a database ownership merge
-(DC2-2026-09-07-SHARED-REPOSITORY-WORKSPACE).
+```mermaid
+flowchart LR
+    Console --> Projects
+    Console --> Host["Health · Storage · Bugs · Feature requests · Agent hub · Shared glossary · Administration"]
+    Projects -->|choose a project| Directory["Selected project"]
+    Directory --> Overview
+    Directory --> Source["Source · Copies, Branches, Project storage, History"]
+    Directory --> Work["Work · Plan, Progress, Codex Usage, Performance"]
+    Directory --> Delivery["Delivery · Deployments"]
+    Directory --> Quality["Quality · Tests"]
+    Directory --> Design["Design · Sketches"]
+    Directory --> Knowledge["Knowledge · Decisions, Project glossary"]
+    Quality -->|open a run| Evidence["Test evidence"]
+    Delivery -->|open a deployment| Detail["Deployment details"]
+    Design -->|open a set| Sketch["Sketch history and annotations"]
+```
+
+The rail and directory stay available on project pages and record details.
+Choosing another project in the rail retains the feature and clears the previous
+project's record selection. A feature that needs a repository uses the selected
+source, the project's sole primary source, or its only source. When the choice
+is ambiguous, select a repository to continue.
+
+Project URLs use `#/projects/<project_id>?view=<view>`. Optional `repository`,
+`branch`, `checkout`, and exact record parameters stay in that URL, so Back,
+forward, reload, and copied links preserve the selected scope. Existing links such
+as `#/plan/<repository_id>`, `#/tests/<run_id>`, and
+`#/deployments/<deployment_id>` remain accepted. The resolver validates the exact
+record and its project membership before rendering. If a repository is visible
+but is not assigned to a project, its exact identity remains available with a
+project chooser link. A denied or unknown identity never selects a different
+project.
+
+Cross-project and cross-record navigation replaces the old page with an inert
+loading state while membership is resolved. This prevents actions from being
+issued against the previous project. Permission checks are repeated by the
+feature operation, and each feature receives the project and repository identity
+that the resolver verified.
+
+Administrators can open the selected repository's Console-only name and icon from
+the project context. Save persists repository presentation metadata, Cancel leaves
+the saved appearance unchanged, and Use defaults restores the original name and
+folder icon on Save. Repository IDs, Git names, checkout paths, record ownership,
+and access grants do not change.
+
+The shared project status supplies source, branch, checkout, storage, and history
+data. Tests and deployments may refer to a physical checkout, so the resolver
+retains the exact physical record while displaying it under its explicitly
+configured project. Matching names or nested paths alone never combine projects.
 
 ## Shared visual language
 
@@ -173,7 +184,7 @@ the earlier caching policy, so a normal refresh can load the redesigned code.
    newest-first with aspect badge, optional stable ref, and age; superseded
    decisions collapse and dim; "Show older decisions" pages the permanent
    history.
-5. **Tests** — the shared sidebar retains repository selection. The
+5. **Tests** opens from Quality in the project directory. The
    selected repository's results appear immediately, newest first,
    without repeating its name. Matching verified Git origins group independent
    release clones under the source repository name, including bounded,
@@ -283,7 +294,7 @@ the earlier caching policy, so a normal refresh can load the redesigned code.
    deployment/test, caller and client, CPU/memory/layer size, creation
    time, TTL; removal is offered only for orphaned-managed and managed-test
    containers (unmanaged ones say "decide manually").
-7. **Codex Usage** — an operator/administrator view within Plan & progress,
+7. **Codex Usage** — an operator/administrator view under Work,
    scoped to the selected repository, with combined 24h totals and a
    plain-language **Data included** status. A neutral
    status means setup is not connected everywhere; amber means measured data is
@@ -339,7 +350,7 @@ the workspace and returns to the same story.
 `CONSOLE_VERIFY_SKETCHES_ONLY=1 node console/verify-glossary.mjs` exercises
 publication, multi-option selection, search, context edits, rejection,
 restoration, authorization, stale-write rejection, and restart persistence
-through the real control plane and SQLite. Add `SKETCH_FORMAL=1` for the full
+through the real control plane and PostgreSQL. Add `SKETCH_FORMAL=1` for the full
 declared theme and viewport matrix, retained geometry measurements, and formal
 receipts. Browser fixtures are isolated from the installed Coordinator.
 
@@ -438,7 +449,7 @@ These are focused development passes; final validation must reference its own
 exact source candidate and retained report, not an earlier pass count.
 
 The Health acceptance journey uses `CONSOLE_VERIFY_HEALTH_ONLY=1` with the
-real SQLite-backed Console fixture. It checks explicit escalation, development
+real PostgreSQL-backed Console fixture. It checks explicit escalation, development
 and agent-handled exclusions, persistent dismissal, recurrence, access denial,
 failure recovery, and repository grouping. `HEALTH_FORMAL=1` additionally checks
 collapsed and expanded states at 390, 760, 761, and 1440 pixels in both themes.
@@ -456,7 +467,7 @@ intermediate widths, and desktop layouts with the shared sidebar present.
 
 ## Repository Performance
 
-Administrators open **Plan & progress → Performance** for the selected repository. The page keeps all recorded token usage, the chosen overview period (7 days by default, 30/90 days or custom UTC dates), and the total review count visible. The two distribution charts show recorded work activities and current Plan item kinds. Exact values are available without relying on color. The outcome table includes activity composition and explicit unattributed work; missing measurements are not zeroes.
+Administrators open **Work → Performance** for the selected repository. The page keeps all recorded token usage, the chosen overview period (7 days by default, 30/90 days or custom UTC dates), and the total review count visible. The two distribution charts show recorded work activities and current Plan item kinds. Exact values are available without relying on color. The outcome table includes activity composition and explicit unattributed work; missing measurements are not zeroes.
 
 Review history lists the latest revision of each review, newest first, independently of the overview range. Open a review to switch the charts to its exact window and workstream, with repository totals retained above. The reader shows the full hypothesis, alternatives, decision, rationale, observations, quality evidence and before/after measurements. Revision history opens any immutable prior revision. Return to overview restores the original dates. On narrow screens the reader follows the selected row and receives focus.
 
@@ -473,7 +484,7 @@ instance key for remote agents and manage public access. [Agent hub guide](agent
 
 ## Agent Settings
 
-Administrators can open **Agent Settings** from the global header. The page
+Administrators can open **Administration → Agent Settings** from the Console menu. The page
 selects global defaults or one repository override, chooses Codex, Claude,
 Cursor, Antigravity, or Other, shows capability freshness, and edits each work
 role's action, model, effort, inheritance source, and stale-target state. Save

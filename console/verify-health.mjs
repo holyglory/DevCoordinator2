@@ -144,7 +144,9 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
       const detail=page.locator('#hi-selected-detail');
       assert.equal(await detail.locator('.hi-answer').count(),4);
       for(const text of Object.values(response))assert.ok((await detail.innerText()).includes(text));
-      assert.equal(await detail.getByRole('link',{name:'Open deployment',exact:false}).getAttribute('href'),'#/deployments/d1111111111111111');
+      const deploymentHref = await detail.getByRole('link',{name:'Open deployment',exact:false}).getAttribute('href');
+      assert.match(deploymentHref, /^#\/deployments\/d1111111111111111\?/);
+      assert.equal(new URLSearchParams(deploymentHref.split('?')[1]).get('repository'), 'r1111111111111111');
       const layout=await page.evaluate(()=>{
         const d=document.querySelector('#hi-selected-detail');const row=d.closest('[data-hi-row]');
         return{inline:!!row,detailWidth:d.getBoundingClientRect().width,overflow:document.documentElement.scrollWidth-innerWidth,tiny:[...d.querySelectorAll('button,.btn')].some(e=>e.getBoundingClientRect().height<43)};

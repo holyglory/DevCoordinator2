@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -32,6 +33,7 @@ let browser;
 let edge;
 let socketServer;
 let bridge;
+let databaseOwner;
 let temporary;
 let nativeTemporary;
 let fixtureOffline = false;
@@ -43,6 +45,7 @@ function request(operation, params = {}, identity = 'owner@example.test') {
     const data = healthReadFixture(operation);
     if (data) return Promise.resolve({protocol:3,id,ok:true,data});
   }
+  if (!bridge?.stdin.writable) return Promise.reject(new Error('Fixture backend is unavailable'));
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
     bridge.stdin.write(`${JSON.stringify({ protocol: 3, id, operation, params, client: { kind: identity ? 'edge' : 'other', ...(identity ? { identity } : {}) } })}\n`);
@@ -71,30 +74,78 @@ async function check(name, run, page) {
   }
 }
 
+async function stopFixture(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const stopped = once(child, 'close');
+  child.stdin.end();
+  const [code, signal] = await stopped;
+  assert.equal(code, 0, `Fixture process stopped unexpectedly (${signal ?? code})`);
+}
+
 async function main() {
   await fs.mkdir(out, { recursive: true });
   temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-glossary-browser-'));
   const fixture = process.env.GLOSSARY_FIXTURE_BINARY || path.join(root, 'target/debug/examples/glossary_console_fixture');
   const projectsNative = process.env.CONSOLE_VERIFY_PROJECTS_NATIVE === '1';
+  const bridgeArgs = [path.join(temporary, 'authority')];
   if (projectsNative) {
     assert.equal(process.env.CONSOLE_VERIFY_PROJECTS_ONLY, '1');
     assert.ok(process.getuid() > 0, 'The browser must remain under the nonroot execution account');
     nativeTemporary = await fs.mkdtemp(path.join(process.env.CONSOLE_VERIFY_NATIVE_TEMP_ROOT || os.tmpdir(), 'pe-ui-'));
     await fs.writeFile(path.join(nativeTemporary, 'project-console-fixture.marker'), 'project-console-fixture-v1\n', {mode:0o600,flag:'wx'});
+  } else if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY) {
+    bridgeArgs.push('projects');
+  } else if (process.env.CONSOLE_VERIFY_HEALTH_ONLY) {
+    bridgeArgs.push('health');
+  } else if (process.env.CONSOLE_VERIFY_SKETCHES_ONLY) {
+    const databaseRoot = path.join(temporary, 'postgres-owner');
+    databaseOwner = spawn(fixture, [databaseRoot, 'postgres-owner'], {
+      env: { ...process.env, DEVCOORDINATOR2_TEST_POSTGRES_ROOT: path.join(databaseRoot, 'postgres') },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    databaseOwner.stderr.on('data', (bytes) => fs.appendFile(path.join(out, 'postgres-owner.stderr.log'), bytes));
+    await new Promise((resolve, reject) => {
+      const output = readline.createInterface({ input: databaseOwner.stdout });
+      databaseOwner.once('error', reject);
+      output.once('close', () => reject(new Error('Fixture database owner exited before it was ready')));
+      output.once('line', (line) => {
+        if (line === 'ready') resolve();
+        else reject(new Error('Unexpected fixture database owner response'));
+        output.close();
+      });
+    });
+    bridgeArgs.push('sketches', 'retained-postgres');
+  } else if (process.env.CONSOLE_VERIFY_AGENT_HUB_ONLY) {
+    bridgeArgs.push('agent-hub');
   }
   const startBridge = () => {
-  bridge = projectsNative ? spawn('/usr/bin/sudo', ['-n', '/usr/bin/env', `DEVCOORDINATOR2_PROJECT_CONSOLE_TEST_ROOT=${nativeTemporary}`, `DEVCOORDINATOR2_TEST_POSTGRES_UID=${process.getuid()}`, `DEVCOORDINATOR2_TEST_POSTGRES_GID=${process.getgid()}`, `TMPDIR=${path.join(nativeTemporary,'tmp')}`, `DEVCOORDINATOR2_TEST_POSTGRES_ROOT=${path.join(nativeTemporary,'postgres')}`, fixture, nativeTemporary, 'projects-native'], {stdio:['pipe','pipe','pipe']}) : spawn(fixture, [path.join(temporary, 'authority'), ...(process.env.CONSOLE_VERIFY_PROJECTS_ONLY ? ['projects'] : process.env.CONSOLE_VERIFY_HEALTH_ONLY ? ['health'] : process.env.CONSOLE_VERIFY_SKETCHES_ONLY ? ['sketches'] : process.env.CONSOLE_VERIFY_AGENT_HUB_ONLY ? ['agent-hub'] : [])], { stdio: ['pipe', 'pipe', 'pipe'] });
-  bridge.stderr.on('data', (bytes) => fs.appendFile(path.join(out, 'backend.stderr.log'), bytes));
-  bridge.on('exit', (code) => { for (const callback of pending.values()) callback.reject(new Error(`Fixture exited with ${code}`)); pending.clear(); });
-  readline.createInterface({ input: bridge.stdout }).on('line', (line) => {
-    const result = JSON.parse(line); const callback = pending.get(result.id);
-    pending.delete(result.id); callback?.resolve(result);
-  });
+    const options = { stdio: ['pipe', 'pipe', 'pipe'] };
+    bridge = projectsNative ? spawn('/usr/bin/sudo', [
+      '-n', '/usr/bin/env', `DEVCOORDINATOR2_PROJECT_CONSOLE_TEST_ROOT=${nativeTemporary}`,
+      `DEVCOORDINATOR2_TEST_POSTGRES_UID=${process.getuid()}`, `DEVCOORDINATOR2_TEST_POSTGRES_GID=${process.getgid()}`,
+      `TMPDIR=${path.join(nativeTemporary, 'tmp')}`, `DEVCOORDINATOR2_TEST_POSTGRES_ROOT=${path.join(nativeTemporary, 'postgres')}`,
+      fixture, nativeTemporary, 'projects-native',
+    ], options) : spawn(fixture, bridgeArgs, options);
+    const rejectPending = (error) => {
+      for (const callback of pending.values()) callback.reject(error);
+      pending.clear();
+    };
+    bridge.stderr.on('data', (bytes) => fs.appendFile(path.join(out, 'backend.stderr.log'), bytes));
+    bridge.stdin.on('error', rejectPending);
+    bridge.once('error', rejectPending);
+    bridge.once('close', (code, signal) => rejectPending(new Error(`Fixture exited (${signal ?? code})`)));
+    readline.createInterface({ input: bridge.stdout }).on('line', (line) => {
+      const result = JSON.parse(line); const callback = pending.get(result.id);
+      pending.delete(result.id); callback?.resolve(result);
+    });
   };
   startBridge();
   const restart = async () => {
-    const exited = new Promise(resolve => bridge.once('exit', resolve));
-    bridge.stdin.end(); await exited; startBridge(); await call('ping');
+    const previousPid = bridge.pid;
+    await stopFixture(bridge);
+    startBridge();
+    await call('ping');
+    assert.notEqual(bridge.pid, previousPid, 'Restart launches a new fixture backend process');
   };
   await call('ping');
   const socketPath = path.join(temporary, 'bridge.sock');
@@ -174,7 +225,7 @@ async function main() {
       assert.equal(collection.repositories.find((repository) => repository.repository_id === otherProject).presentation, undefined);
       await page.reload();
       await page.waitForFunction(() => document.querySelector('#workspace-heading')?.textContent === 'Fieldwork');
-      assert.equal(await page.locator('.workspace-repository[aria-current]').getAttribute('data-repository-icon'), 'plane');
+      assert.equal(await page.locator('#repository-presentation').isVisible(), true);
     }, page);
     await check('Repository appearance preserves filtered reads and administrator write permissions', async () => {
       const collection = await call('plan.overview', {}, 'viewer@example.test');
@@ -438,14 +489,14 @@ async function main() {
 
   await check('Shared repository navigation and guidance removal save real project state', async () => {
     await go(); await page.locator('#nav-toggle').click();
-    await page.locator('#nav a[href="#/plan"]').click();
-    await page.locator(`#repository-list a[href="#/plan/${project}"]`).click();
-    await page.locator(`#workspace-aspects a[href="#/glossary/${project}"]`).click();
+    await page.locator('#nav a[data-view=projects]').click();
+    await page.locator('main [data-choose-project]').filter({hasText:'Atlas'}).click();
+    await page.locator('[data-project-view=glossary]').click();
     await page.locator('#glossary-adopt').waitFor();
-    assert.equal(new URL(page.url()).hash, `#/glossary/${project}`);
+    assert.equal(new URL(page.url()).hash, `#/projects/project-atlas?view=glossary&repository=${project}`);
     assert.equal(await page.locator('[data-project-picker]').count(), 0);
     await page.locator('main h1 a').click();
-    assert.equal(new URL(page.url()).hash, `#/glossary/${project}`);
+    assert.equal(new URL(page.url()).hash, `#/projects/project-atlas?view=glossary&repository=${project}`);
     await page.getByRole('button', { name: 'Guidance and languages', exact: true }).click();
     await page.getByRole('button', { name: 'Add guideline', exact: true }).click();
     await page.locator('.glossary-guideline-editor [name=key]').fill('Temporary guideline');
@@ -517,9 +568,15 @@ async function main() {
 try { await main(); }
 catch (error) { await fs.mkdir(out, { recursive: true }); await fs.writeFile(path.join(out, 'setup-error.log'), error.stack || String(error)); console.error(JSON.stringify({ setup_failed: true, evidence: path.join(out, 'setup-error.log') })); process.exitCode = 2; }
 finally {
-  await browser?.close(); await edge?.close();
-  if (socketServer?.listening) await new Promise((resolve) => socketServer.close(resolve));
-  if (bridge && bridge.exitCode == null) { bridge.stdin.end(); await new Promise((resolve) => bridge.once('exit', resolve)); }
-  if (temporary) await fs.rm(temporary, { recursive: true, force: true });
-  if (nativeTemporary) await fs.rm(nativeTemporary, { recursive: true, force: true });
+  try {
+    await browser?.close(); await edge?.close();
+    if (socketServer?.listening) await new Promise((resolve) => socketServer.close(resolve));
+  } finally {
+    try { await stopFixture(bridge); }
+    finally {
+      await stopFixture(databaseOwner);
+      if (temporary) await fs.rm(temporary, { recursive: true, force: true });
+      if (nativeTemporary) await fs.rm(nativeTemporary, { recursive: true, force: true });
+    }
+  }
 }

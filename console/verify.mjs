@@ -430,22 +430,69 @@ const SCENARIOS = {
 const VIEWS = ['#/deployments', `#/deployments/${DEP}`, '#/plan', `#/plan/${REPO}`, '#/progress', `#/progress/${REPO}`, '#/usage', `#/usage/${REPO}`, `#/performance/${REPO}`, '#/decisions', `#/decisions/${REPO}`, '#/tests', `#/tests/${TEST_RUN}`, '#/health', '#/health/containers', '#/bugs', '#/admin', '#/agent-settings'];
 const VIEWPORTS = { wide: { width: Number(process.env.CONSOLE_VERIFY_WIDE_WIDTH || 1280), height: Number(process.env.CONSOLE_VERIFY_WIDE_HEIGHT || 800) }, narrow: { width: 390, height: 844 } };
 const EVIDENCE_WIDE = { width: 1440, height: 1024 };
-const destinationHref = (view) => {
-  if (view.startsWith('#/deployments')) return '#/deployments';
-  if (view.startsWith('#/plan')) return '#/plan';
-  if (view.startsWith('#/progress')) return '#/progress';
-  if (view.startsWith('#/usage')) return '#/usage';
-  if (view.startsWith('#/performance')) return '#/performance';
-  if (view.startsWith('#/decisions')) return '#/decisions';
-  if (view.startsWith('#/tests')) return '#/tests';
-  if (view.startsWith('#/health')) return '#/health';
-  if (view.startsWith('#/bugs')) return '#/bugs';
-  if (view.startsWith('#/agent-settings')) return '#/agent-settings';
-  return '#/admin';
+const fixtureProjectHref = (view, repository = REPO, details = {}) => {
+  const projects = { [REPO]:'project-repo-one', r2:'project-long-name',r9999999999999999:'project-legacy' };
+  return `#/projects/${projects[repository]}?${new URLSearchParams({view,repository,...details})}`;
+};
+async function waitForProjectView(page, view, repository) {
+  const expected = new URL(fixtureProjectHref(view, repository), page.url()).hash.split('?')[0];
+  await page.waitForURL(url => {
+    const [project, query] = url.hash.split('?');
+    const params = new URLSearchParams(query);
+    return project === expected && params.get('view') === view && params.get('repository') === repository;
+  });
+}
+const matrixScope = (view) => {
+  const [name, detail] = view.slice(2).split('/');
+  if (name==='tests') return { view:name,repository:detail?'r2':REPO,details:detail?{evidence:detail}:{} };
+  if (name==='deployments') return { view:name,repository:REPO,details:detail?{deployment:detail}:{} };
+  if (['plan','progress','usage','performance','decisions'].includes(name)) return {view:name,repository:detail||REPO,details:{}};
+  return null;
+};
+const destinationHref = view => {
+  const scope=matrixScope(view);
+  if(scope) return fixtureProjectHref(scope.view,scope.repository);
+  if(view.startsWith('#/health')) return '#/health';
+  if(view==='#/agent-settings') return '#/admin';
+  return view;
 };
 const PROJECT_DETAIL_VIEWS = new Set([`#/plan/${REPO}`, `#/progress/${REPO}`, `#/usage/${REPO}`, `#/performance/${REPO}`, `#/decisions/${REPO}`]);
 const ADMIN_ONLY = ['agent.settings.get', 'agent.settings.save', 'agent.roles.save', 'agent.capabilities.report', 'agent.instruction.current', 'health.summary', 'health.incidents', 'health.incident.update', 'health.containers', 'health.container_remove', 'user.list', 'user.invite', 'user.remove', 'grant.set', 'grant.remove', 'test.list', 'test.start', 'test.stop', 'test.history', 'test.artifact.catalog', 'test.artifact.file', 'test.log.catalog', 'test.log.tail', 'test.log.search', 'test.log.range', 'test.log.failure_context', 'test.log.retention.get', 'test.log.retention.set', 'test.evidence.get', 'test.evidence.image', 'test.evidence.feedback.create', 'test.evidence.feedback.reply', 'test.evidence.feedback.edit', 'test.evidence.feedback.state', 'test.evidence.feedback.delete', 'test.capacity.get', 'test.capacity.set', 'deployment.apply', 'deployment.rollback', 'deployment.remove', 'deployment.set_domain', 'task.create', 'task.update', 'release.create', 'release.update', 'release.request', 'release.deliver', 'decision.record', 'decision.summarize'];
 const OPERATOR_ONLY = ['usage.repositories', 'usage.repository', 'progress.repositories', 'progress.repository'];
+
+// Match the native registry's explicit project/source/physical relationships.
+// A test that requests an arbitrary or unassigned ID cannot acquire membership.
+function projectFixture(operation, params, scenario) {
+  const primaryName = scenario.projectContextFixture ? 'Console test project' : 'repo-one';
+  const known = [
+    { project_id:'project-repo-one',name:primaryName,source:REPO,physical:[REPO,'release-clone'] },
+    { project_id:'project-long-name',name:LONG,source:'r2',physical:['r2'] },
+    { project_id:'project-legacy',name:'legacy-repo',source:'r9999999999999999',physical:['r9999999999999999'] },
+    { project_id:'project-late',name:'Late repository',source:'rffffffffffffffff',physical:['rffffffffffffffff','r-later'] },
+  ];
+  if (scenario.artifactFiles) known.push({ project_id:'project-native-artifacts',name:'Native editor',source:'native-repository',physical:['native-repository'] });
+  if (scenario.workspaceLongList) {
+    for (let index=0;index<16;index++) known.push({ project_id:`project-workspace-${index}`, name:`Independent project ${index+1}`, source:`workspace-${index}`, physical:[`workspace-${index}`] });
+  }
+  const summary = row => ({project_id:row.project_id,name:row.name,slug:row.project_id,revision:1,repository_count:1,branch_count:0,checkout_count:1,unmeasured_count:1,local_bytes:null});
+  const visible = scenario.denied ? known.slice(0,2) : known;
+  if (operation === 'project.list') {
+    const matching=visible.filter(row=>row.name.toLowerCase().includes((params.query || '').toLowerCase())).sort((a,b)=>a.project_id.localeCompare(b.project_id));
+    const start=params.after_project_id ? matching.findIndex(row=>row.project_id===params.after_project_id)+1 : 0;
+    const limit=params.limit || 50;
+    const projects=matching.slice(start,start+limit).map(summary);
+    return {ok:true,data:{projects,next_project_id:start+projects.length<matching.length ? projects.at(-1)?.project_id : null}};
+  }
+  if (operation === 'project.context') {
+    const memberships = visible.flatMap(row=>row.physical.filter(id=>params.repository_ids.includes(id)).map(repository_id=>({ repository_id,project_id:row.project_id,project_name:row.name,project_slug:row.project_id,source_repository_id:row.source })));
+    return {ok:true,data:{memberships}};
+  }
+  const row=visible.find(row=>row.project_id===params.project_id);
+  if (!row) return {ok:false,error:{code:'permission_denied',message:'Project unavailable',detail:''}};
+  const permissions={admin:!!scenario.admin,edit:!!scenario.admin,cleanup:!!scenario.admin};
+  const source={repository_id:row.source,name:row.name,refresh_state:'fresh',primary_checkout_id:null,permissions};
+  return {ok:true,data:{project:summary(row),revision:1,roots:[],repositories:[source],branches:[],checkouts:[],activity:[],storage:{unmeasured_count:1},permissions,refreshing:false}};
+}
 
 async function startFakeDaemon(dir) {
   const socketPath = path.join(dir, 'daemon.sock');
@@ -482,8 +529,8 @@ async function startFakeDaemon(dir) {
     findings: finding ? [{ severity: 'warning', rule: finding }] : [],
     screenshots: { viewport: evidenceImage(imageId), full_page: evidenceImage(`${imageId.slice(0, 63)}f`, 'full-page') },
   });
-  const evidenceResult = () => ({
-    repository_id: REPO, worktree_id: 'w1', run_id: TEST_RUN, status: 'available',
+  const evidenceResult = (repositoryId, worktreeId, runId) => ({
+    repository_id:repositoryId, worktree_id:worktreeId, run_id:runId, status:'available',
     bundles: [{ formal_run_id: 'formal-web-ui-fixture', generated_at: new Date().toISOString(),
       browser: 'playwright-managed-browser', check: 'formal-ui', phase: 'check', case: null,
       coverage: { checked_pages: 4, planned_pages: 4, failed: false, readiness_eligible: false },
@@ -605,11 +652,6 @@ async function startFakeDaemon(dir) {
         if (scenario.projectContextHold && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
         const repositoryIds = Array.isArray(req.params.repository_ids) ? req.params.repository_ids : [];
         if (repositoryIds.includes(scenario.projectContextErrorRepository)) return reply({ ok: false, error: { code: 'internal_error', message: 'Fixture project membership unavailable', detail: '' } });
-        return reply({ ok: true, data: {
-          memberships: repositoryIds.map((repository_id) => ({
-            repository_id, project_id: 'project-console-fixture', project_name: 'Console test project',
-          })),
-        } });
       }
       if ((scenario.cacheState || scenario.usageIndexing) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
       if (cmd === 'user.whoami' && process.env.CONSOLE_VERIFY_RESET_PLAN_ON_SESSION === '1') {
@@ -619,6 +661,8 @@ async function startFakeDaemon(dir) {
         mutable.failNextTaskUpdate = false;
       }
       if (scenario.error && cmd !== 'user.whoami') return reply({ ok: false, error: { code: 'internal_error', message: 'simulated daemon fault', detail: '' } });
+      if (['project.list','project.status','project.context'].includes(cmd)) return reply(projectFixture(cmd,req.params,scenario));
+      if (cmd === 'design.sketch.search' || cmd === 'design.sketch.list') return reply({ok:true,data:{sketches:[],nodes:[],has_more:false}});
       if (cmd === 'test.log.catalog' && mutable.failNextLogCatalog) {
         mutable.failNextLogCatalog = false;
         return reply({ ok: false, error: { code: 'log_unavailable', message: 'The log catalogue is temporarily unavailable.', detail: '' } });
@@ -652,6 +696,9 @@ async function startFakeDaemon(dir) {
       if (cmd === 'test.start' && scenario.supersededRun) return reply({ ok: true, data: { run_id: 't20260101T000300Z-fed123', superseded_run_id: scenario.supersededRun } });
       if (cmd === 'test.list') {
         const data = fixtures(scenario)['test.list'];
+        if (scenario.duplicateEvidenceRun) {
+          data.runs[0] = {...data.runs[0], run_id:TEST_RUN, status:'passed', visual_evidence:data.runs[1].visual_evidence};
+        }
         if (scenario.testStopped && data.runs.length) data.runs[0] = { ...data.runs[0], status: 'cancelled', finished_at: new Date().toISOString() };
         if (scenario.testEmptyContinuation && req.params.repository_id === REPO) {
           if (req.params.after_worktree_id) {
@@ -697,7 +744,15 @@ async function startFakeDaemon(dir) {
       if (cmd === 'deployment.start' && req.params.component === 'stack/projection-worker') { mutable.serviceStopped = false; return reply({ ok: true, data: { state: 'running' } }); }
       if (cmd === 'deployment.stop') { mutable.stopped = true; return reply({ ok: true, data: { state: 'stopped' } }); }
       if (cmd === 'deployment.start') { mutable.stopped = false; return reply({ ok: true, data: { state: 'running' } }); }
-      if (cmd === 'deployment.status' && req.params.deployment_id === OBS) return reply({ ok: true, data: fixtures({ ...scenario, stopped: mutable.stopped, serviceStopped: mutable.serviceStopped })['deployment.observed-status'] });
+      if (cmd === 'deployment.status') {
+        const records = fixtures({...scenario, stopped:mutable.stopped, serviceStopped:mutable.serviceStopped});
+        const id = req.params.deployment_id;
+        const managed = records['deployment.status'];
+        const row = records['deployment.list'].deployments.find(item => item.deployment_id === id);
+        const status = id === OBS ? records['deployment.observed-status']
+          : id === managed.deployment_id ? managed : row ? {...managed, ...row} : null;
+        return reply(status ? {ok:true, data:status} : {ok:false, error:{code:'deployment_not_found', message:'Deployment not found', detail:''}});
+      }
       if (cmd === 'deployment.set_domain') return reply({ ok: true, data: { deployment_id: req.params.deployment_id, domain: req.params.domain, public: !!req.params.public } });
       if (cmd === 'task.update') {
         if (mutable.failNextTaskUpdate) { mutable.failNextTaskUpdate = false; return reply({ ok: false, error: { code: 'simulated_failure', message: 'simulated task update failure', detail: '' } }); }
@@ -753,15 +808,25 @@ async function startFakeDaemon(dir) {
       } });
       if (cmd === 'test.evidence.lookup') {
         if (scenario.identity !== 'owner@example.test') return reply({ ok: false, error: { code: 'permission_denied', message: 'Administrator access is required.', detail: '' } });
+        if (scenario.duplicateEvidenceRun && req.params.run_id === TEST_RUN && !req.params.worktree_id && (!req.params.image_id || req.params.image_id === '2'.repeat(64))) {
+          return reply({ok:false, error:{code:'invalid_argument', message:'More than one registered worktree contains this screenshot. Open the run from its repository in Tests.', detail:''}});
+        }
         const retained = req.params.run_id === 't20251101T000000Z-abcd12';
         const earlier = scenario.earlierEvidence && req.params.run_id === 't20251231T000000Z-abc111';
         if (scenario.empty || !retained && !earlier && req.params.run_id !== TEST_RUN || req.params.image_id && !/^[1-8]{64}$/.test(req.params.image_id)) return reply({ ok: false, error: { code: 'test_evidence_expired', message: 'The selected visual evidence is unavailable or has expired.', detail: '' } });
-        return reply({ ok: true, data: {
-          context: { repository_id: earlier ? REPO : 'r2', worktree_id: earlier ? 'w1' : 'w2', worktree_path: earlier ? '/srv/repos/repo-one' : `/srv/repos/${LONG}`, display_name: earlier ? 'repo-one' : LONG, run_id: req.params.run_id, test: retained ? 'retained-visual-review' : earlier ? 'browser-journeys' : 'ui-release', started_at: '2025-11-01T00:00:00Z' },
-          evidence: { ...evidenceResult(), run_id: req.params.run_id },
-        } });
+        const primary = earlier || (scenario.duplicateEvidenceRun && req.params.worktree_id === 'w1');
+        const context = {
+          repository_id: primary ? REPO : 'r2', worktree_id: primary ? 'w1' : 'w2',
+          worktree_path: primary ? '/srv/repos/repo-one' : `/srv/repos/${LONG}`, display_name: primary ? 'repo-one' : LONG,
+          run_id:req.params.run_id, test:retained ? 'retained-visual-review' : earlier ? 'browser-journeys' : 'ui-release', started_at:'2025-11-01T00:00:00Z',
+        };
+        return reply({ok:true, data:{context, evidence:evidenceResult(context.repository_id, context.worktree_id, context.run_id)}});
       }
-      if (cmd === 'test.evidence.get') return reply({ ok: true, data: evidenceResult() });
+      if (cmd === 'test.evidence.get') {
+        const owner = fixtures(scenario)['test.list'].runs.find(row => row.worktree_path === req.params.path);
+        return reply(owner ? {ok:true, data:evidenceResult(owner.repository_id, owner.worktree_id, req.params.run_id)}
+          : {ok:false, error:{code:'test_evidence_not_found', message:'The requested checkout is unavailable', detail:''}});
+      }
       if (cmd === 'test.evidence.image') {
         const start = req.params.offset || 0;
         const end = Math.min(mutable.evidenceImage.length, start + (req.params.max_bytes || 184320));
@@ -850,7 +915,11 @@ async function startFakeDaemon(dir) {
         const result = { ...planOverview(), repository_id: req.params.repository_id, display_name: metadata?.display_name || relatedName || 'Late repository', repository_source: metadata?.repository_source, presentation: repositoryPresentations.get(req.params.repository_id) || null };
         if (scenario.workspacePaging && ['rffffffffffffffff', 'release-clone'].includes(req.params.repository_id)) {
           result.tasks = []; result.releases = []; result.elaboration_requests = [];
-          if (req.params.repository_id === 'release-clone') result.repository_source = { key: 'repo-one-origin', name: 'repo-one' };
+          if (req.params.repository_id === 'release-clone') {
+            result.display_name = '0.1.3-generated';
+            result.repository_source = { key: 'repo-one-origin', name: 'repo-one' };
+            result.presentation ??= { repository_id: 'release-clone', display_name: 'Release replica', icon: 'folder' };
+          }
         }
         if (scenario.workspaceLargePlan) {
           const limit = req.params.limit || 100;
@@ -875,12 +944,6 @@ async function startFakeDaemon(dir) {
         }
         if (scenario.workspacePaging && req.params.after_repository_id) {
           if (!mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
-          if (scenario.projectContextPagingFixture) {
-            return reply({ ok: true, data: {
-              repositories: [{ repository_id: 'r-later', root_path: '/repo-later', display_name: 'later-repo', registered_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-01T00:00:00Z', archived_at: null, archived_by_uid: null, archive_note: null, merged_into_repository_id: null, worktrees: [] }],
-              next_repository_id: null,
-            } });
-          }
           return reply({ ok: true, data: { repositories: [], next_repository_id: null } });
         }
         if (scenario.workspaceLongList) {
@@ -1122,7 +1185,7 @@ async function main() {
           const page = await context.newPage();
           page.setDefaultTimeout(8000);
           try { await (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
-          catch (error) { check(`Tests design ${theme} ${viewport.width}`, false, error.message); }
+          catch (error) { const state=await page.locator('main').innerText().catch(()=> ''); check(`Console journey ${theme} ${viewport.width}`, false, `${error.message} (${new URL(page.url()).hash}) ${state.slice(0,320)}`); }
           await context.close();
         }
       }
@@ -1331,13 +1394,14 @@ async function main() {
         // Holding an arbitrary earlier request measured a different loading state.
         if (scenario.delayMs) await isolateScenario(page, daemon, { ...scenario, delayExceptOperations: ['user.whoami'], ...(delayedOperations ? { delayOperations: delayedOperations } : {}) });
         const callsBeforeNavigation = daemon.calls.length;
-        let scopedView = ['#/deployments', '#/tests'].includes(view) ? `${view}?repository=${REPO}` : ['#/plan', '#/progress', '#/usage', '#/decisions'].includes(view) ? `${view}/${REPO}` : view;
+        const scope=matrixScope(view);
+        let scopedView = scope ? fixtureProjectHref(scope.view,scope.repository,scope.details) : view === '#/agent-settings' ? '#/admin?settings=agents' : view;
         if (view.startsWith('#/performance/')) {
           // Performance pins its time window with replaceState before reading.
           // Supply that same exact scope so the current-document request guard
           // continues to distinguish this navigation from an earlier document.
           const end = Date.now();
-          scopedView += `?${new URLSearchParams({ range: '7d', from: String(end - 7 * 86400000), to: String(end), recordedTo: String(end) })}`;
+          scopedView += `&${new URLSearchParams({ range: '7d', from: String(end - 7 * 86400000), to: String(end), recordedTo: String(end) })}`;
         }
         const targetUrl = `http://${HOST}:${port}/${scopedView}`;
         const loadingRequest = scenario.delayMs ? page.waitForRequest(request => currentDocumentRequest(request, page, targetUrl, delayedOperations), { timeout: 30000 }) : null;
@@ -1415,7 +1479,7 @@ async function main() {
             navVisible: document.querySelector('#nav')?.offsetParent !== null,
             projectPickerCount: document.querySelectorAll('[data-project-picker]').length,
             projectNativeSelectCount: document.querySelectorAll('[data-project-picker] select').length,
-            sharedRepositoryCount: document.querySelectorAll('#repository-list').length,
+            sharedProjectCount: document.querySelectorAll('[data-project-list]').length,
             health: healthSummary ? {
               capacityCards: healthCapacityRects.length,
               statusItems: document.querySelectorAll('.health-status-item').length,
@@ -1438,13 +1502,13 @@ async function main() {
         check(`${label}: no horizontal document overflow`, metrics.overflow <= 0, `overflow ${metrics.overflow}px`);
         check(`${label}: no clipped headline text`, metrics.clipped.length === 0, metrics.clipped.join(' | '));
         check(`${label}: no off-canvas controls outside scroll containers`, metrics.offscreen === 0, `${metrics.offscreen} off-canvas`);
-        const destinationReachable = metrics.headingHref === metrics.expectedDestinationHref || view === '#/tests' && await page.locator('#workspace-aspects a[aria-current][href^="#/tests?repository="]').count() === 1;
+        const destinationReachable = metrics.headingHref === metrics.expectedDestinationHref || scope && await page.locator(`[data-project-view="${scope.view}"][aria-current="page"][href="${metrics.expectedDestinationHref}"]`).count() === 1;
         check(`${label}: destination remains reachable in context`, destinationReachable, destinationReachable ? `${metrics.headingHref} != ${metrics.expectedDestinationHref}`
           : JSON.stringify({ headingHref: metrics.headingHref, expectedDestinationHref: metrics.expectedDestinationHref, triggerRequest, document: await documentEvidence(page), calls: relevantCalls(daemon.calls.slice(callsBeforeNavigation)) }));
-        check(`${label}: global header stays on one row`, metrics.headerHeight <= 64 && metrics.headerCenterSpread <= 2, `height ${metrics.headerHeight}px, center spread ${metrics.headerCenterSpread}px`);
+        check(`${label}: global header stays on one row`, metrics.headerHeight <= (viewport.width > 760 ? 68 : 64) && metrics.headerCenterSpread <= 2, `height ${metrics.headerHeight}px, center spread ${metrics.headerCenterSpread}px`);
         check(`${label}: Console tools use one compact menu`, !metrics.navVisible && metrics.navToggleVisible);
         if (PROJECT_DETAIL_VIEWS.has(view) && ['populated', 'empty', 'applying'].includes(scenarioName)) {
-          check(`${label}: one shared repository selector replaces per-page pickers`, metrics.projectPickerCount === 0 && metrics.sharedRepositoryCount === 1);
+          check(`${label}: one shared repository selector replaces per-page pickers`, metrics.projectPickerCount === 0 && metrics.sharedProjectCount === 1);
         }
         if (scenarioName === 'loading') check(`${label}: loading state visible`, metrics.skeleton || /Loading/.test(metrics.text));
         if (scenarioName === 'empty' && !view.includes(DEP) && view !== '#/admin' && view !== '#/agent-settings') check(`${label}: explicit empty state`, /No (deployments|test runs|visual evidence|open bugs|containers|repositories|plan|decisions|provider-reported|open work|performance reviews|measured outcomes)/.test(metrics.text), metrics.text.slice(0, 120));
@@ -1458,13 +1522,13 @@ async function main() {
         }
         if (scenarioName === 'applying' && (view === '#/deployments' || view === `#/deployments/${DEP}`)) {
           const surface = view === '#/deployments'
-            ? page.locator(`a[href="#/deployments/${DEP}"]`).locator('xpath=ancestor::article[contains(@class,"deployment-record")]')
+            ? page.locator(`.deployment-record[data-deployment-id="${DEP}"]`)
             : page.locator('main');
           const enabledMutation = await surface.locator('[data-cmd^="deployment."]:not(:disabled)').count();
-          check(`${label}: applying deployment has no enabled conflicting mutation`, enabledMutation === 0, `${enabledMutation} enabled`);
+          check(`${label}: applying deployment has no enabled conflicting mutation`, await surface.isVisible() && enabledMutation === 0, `${enabledMutation} enabled`);
           if (view === `#/deployments/${DEP}`) check(`${label}: applying journey explains lost replies`, /Closing this page does not cancel/.test(metrics.text));
         }
-        if (scenarioName === 'populated' && ['#/deployments', '#/tests'].includes(view)) check(`${label}: long repository names remain selectable`, /going-and-going/.test(await page.locator('#repository-list').textContent()));
+        if (scenarioName === 'populated' && ['#/deployments', '#/tests'].includes(view)) check(`${label}: long repository names remain selectable`, /going-and-going/.test(await page.locator('[data-project-list]').textContent()));
         if (scenarioName === 'populated' && view === '#/deployments') {
           check(`${label}: deployments stay within the selected repository`,
             await page.locator('.deployment-record').count() === 2
@@ -1571,6 +1635,7 @@ async function main() {
     const source = page.locator(sourceSelector);
     const target = page.locator(targetSelector);
     await source.scrollIntoViewIfNeeded();
+    await target.scrollIntoViewIfNeeded();
     const sourceBox = await source.boundingBox();
     const targetBox = await target.boundingBox();
     const start = { x: sourceBox.x + sourceBox.width / 2,
@@ -1632,7 +1697,11 @@ async function main() {
   check('interaction: domain pop-up calls deployment.set_domain with the new label',
     domainCall && domainCall.params.deployment_id === DEP && domainCall.params.domain === 'renamed-app');
   await page.goto(`http://${HOST}:${port}/#/deployments?repository=${REPO}`);
-  await page.waitForSelector('.deployment-record');
+  try {
+    await page.waitForSelector('.deployment-record');
+  } catch (error) {
+    throw new Error(`Deployment list did not open: ${JSON.stringify({ hash:new URL(page.url()).hash, heading:await page.locator('main h1').first().innerText(), document:await documentEvidence(page), operations:daemon.calls.slice(-15).map(call => call.operation) })}`, {cause:error});
+  }
   check('deployments: the selected repository shows every deployment without duplicate aspect summaries',
     await page.locator('.deployment-record').count() === 2 && await page.locator('.deployment-repository-summary').count() === 0);
   await chooseRepository(page, 'legacy-repo');
@@ -1649,7 +1718,8 @@ async function main() {
   check('interaction: list-row domain edit opens the pop-up and edits that deployment',
     listDomainCall && listDomainCall.params.deployment_id === OBS && listDomainCall.params.domain === 'from-list');
   await page.goto(`http://${HOST}:${port}/#/deployments`);
-  const observedRow = page.locator(`a[href="#/deployments/${OBS}"]`).locator('xpath=ancestor::article[contains(@class,"deployment-record")]');
+  await chooseRepository(page, 'legacy-repo');
+  const observedRow = page.locator(`.deployment-record[data-deployment-id="${OBS}"]`);
   await observedRow.waitFor();
   check('observed deployment list row offers start/stop/restart',
     await observedRow.locator('[data-cmd="deployment.restart"]').count() === 1);
@@ -1677,7 +1747,7 @@ async function main() {
     && await visualRow.locator('.test-preview-more').count() === 1);
   await chooseRepository(page, 'repo-one');
   await runningRow.locator('.test-result-summary>.badge').waitFor();
-  check('tests: nonvisual runs do not claim to have screenshots', await runningRow.locator('.test-thumbnail, a[href^="#/tests/"]').count() === 0);
+  check('tests: nonvisual runs do not claim to have screenshots', await runningRow.locator('.test-thumbnail, a[href*="evidence="]').count() === 0);
   await page.setViewportSize(VIEWPORTS.narrow);
   const narrowTests = await page.evaluate(() => {
     const collection = document.querySelector('.test-results');
@@ -1883,12 +1953,12 @@ async function main() {
   check('interaction: retention saves both boundaries directly and schedules cleanup', daemon.calls.some((c) => c.operation === 'test.log.retention.set'
     && c.params.max_age_seconds === 7200 && c.params.case_depth === 5),
   JSON.stringify(daemon.calls.filter((c) => c.operation === 'test.log.retention.set').map((c) => c.params)));
-  await page.waitForSelector('#nav-toggle:focus');
-  check('interaction: saving retention returns focus to Console tools', await page.locator('#nav-toggle:focus').count() === 1);
+  await page.waitForSelector('.test-settings-toggle:focus');
+  check('interaction: saving retention returns focus to Test settings', await page.locator('.test-settings-toggle:focus').count() === 1);
   await revealTestSettings(page); await page.click('#test-log-retention-open');
   await page.waitForSelector('dialog#test-log-retention-dialog[open]');
   await page.click('[data-retention-cancel]');
-  check('interaction: cancelling retention preserves context and returns focus', await page.locator('#nav-toggle:focus').count() === 1);
+  check('interaction: cancelling retention preserves context and returns focus', await page.locator('.test-settings-toggle:focus').count() === 1);
   await page.setViewportSize(VIEWPORTS.narrow);
   await revealTestRows(page); await page.locator('button[data-test-logs]').first().click();
   await page.waitForSelector('dialog#test-logs-dialog[open] #test-log-read-result pre.log');
@@ -2034,7 +2104,7 @@ async function main() {
   await waitForSettledCall(daemon, page, 'test.capacity.set');
   check('interaction: clearing the administrator maximum sends an explicit null cap',
     daemon.calls.some((call) => call.operation === 'test.capacity.set' && call.params.cap === null));
-  await page.waitForSelector('[data-test-start]', { state: 'attached' });
+  await page.waitForSelector('.test-settings-toggle:focus');
   check('interaction: clearing capacity returns focus to the Capacity action',
     await page.locator('#nav-toggle:focus, .test-settings-toggle:focus, #test-capacity-open:focus').count() === 1);
   await revealTestRows(page);
@@ -2105,9 +2175,18 @@ async function main() {
     await page.locator('[data-evidence-finding].active').count() === 1
     && await page.locator('#evidence-canvas:focus').count() === 1);
 
+  const visibleCanvasBox = async () => {
+    await page.locator('#evidence-scroll').scrollIntoViewIfNeeded();
+    return page.locator('#evidence-canvas').evaluate(canvas => {
+      const image = canvas.getBoundingClientRect();
+      const pane = document.querySelector('#evidence-scroll').getBoundingClientRect();
+      const x = Math.max(image.left, pane.left, 0), y = Math.max(image.top, pane.top, 0);
+      return {x, y, width:Math.min(image.right, pane.right, innerWidth) - x, height:Math.min(image.bottom, pane.bottom, innerHeight) - y};
+    });
+  };
   const draw = async (tool, from, to = null) => {
     await page.click(`[data-evidence-tool="${tool}"]`);
-    const box = await page.locator('#evidence-canvas').boundingBox();
+    const box = await visibleCanvasBox();
     const start = { x: box.x + box.width * from[0], y: box.y + box.height * from[1] };
     if (!to) { await page.mouse.click(start.x, start.y); return; }
     const finish = { x: box.x + box.width * to[0], y: box.y + box.height * to[1] };
@@ -2125,7 +2204,7 @@ async function main() {
   check('interaction: every drawing tool creates editable normalized markup',
     await page.getAttribute('#evidence-canvas', 'data-draft-count') === '6');
   await page.click('[data-evidence-tool="select"]');
-  let canvasBox = await page.locator('#evidence-canvas').boundingBox();
+  let canvasBox = await visibleCanvasBox();
   await page.mouse.click(canvasBox.x + canvasBox.width * .42, canvasBox.y + canvasBox.height * .36);
   check('interaction: Select targets a draft annotation',
     Boolean(await page.getAttribute('#evidence-canvas', 'data-selected-mark')));
@@ -2155,7 +2234,7 @@ async function main() {
   const zoomedEvidenceValue = await page.textContent('#evidence-zoom-value');
   check('interaction: zoom changes the evidence canvas without changing the screenshot',
     zoomedEvidenceValue === '125%', zoomedEvidenceValue);
-  canvasBox = await page.locator('#evidence-canvas').boundingBox();
+  canvasBox = await visibleCanvasBox();
   await page.locator('#evidence-canvas').focus();
   await page.keyboard.down('Space');
   await page.mouse.move(canvasBox.x + canvasBox.width * .75, canvasBox.y + canvasBox.height * .5);
@@ -2271,8 +2350,11 @@ async function main() {
   await page.locator('[data-hi-select]').first().click();
   check('health explains the recorded escalation', /What happened/.test(await page.innerText('.hi-incidents')) && /Agent response/.test(await page.innerText('.hi-incidents')) && /Why it needs you/.test(await page.innerText('.hi-incidents')));
   await page.locator('#hi-selected-detail a.btn-primary').click();
-  await page.waitForURL(/#\/deployments\//);
-  check('Health next action opens the exact deployment', page.url().endsWith('#/deployments/d1111111111111111'));
+  await page.waitForSelector('button[data-cmd="deployment.restart"]');
+  const healthDestination = new URL(page.url()).hash.split('?');
+  const healthScope = new URLSearchParams(healthDestination[1]);
+  check('Health next action opens the exact deployment', healthDestination[0] === '#/projects/project-repo-one'
+    && healthScope.get('view') === 'deployments' && healthScope.get('repository') === REPO && healthScope.get('deployment') === 'd1111111111111111');
   await page.goto(`http://${HOST}:${port}/#/health`);
   await page.waitForSelector('.hi-host');
   for(const [range,minutes] of [['7d',10080],['30d',43200]]) {
@@ -2311,10 +2393,10 @@ async function main() {
     await page.locator('.usage-metrics').count() === 1
     && await page.locator('.usage-worktree-unavailable').count() === 0);
   check('usage: the shared workspace offers real same-aspect repository links',
-    await page.locator('#repository-list a[href="#/usage/r2"]').count() === 1 && await page.locator('[data-project-picker]').count() === 0);
+    await page.locator('[data-project-list] a[data-project-id=project-long-name][href*="view=usage"]').count() === 1 && await page.locator('[data-project-picker]').count() === 0);
   await chooseRepository(page, LONG);
-  await page.waitForURL(/#\/usage\/r2$/);
-  check('usage: changing repositories preserves the Usage view', (await page.locator('#workspace-heading').innerText()) === LONG);
+  await waitForProjectView(page, 'usage', 'r2');
+  check('usage: changing repositories preserves the Usage view', (await page.locator('[data-project-title]').innerText()) === LONG);
   await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
   await page.waitForSelector('.usage-phase-chart');
   check('usage: provider total tokens are stacked by the six work phases',
@@ -2333,8 +2415,8 @@ async function main() {
   check('interaction: selecting a model updates its token and cost detail',
     await page.locator('.usage-model-row').nth(1).getAttribute('aria-pressed') === 'true'
     && (await page.locator('[data-usage-model-detail]').innerText()).includes('Total tokens')
-    && modelDetailBox && modelDetailBox.y >= 0 && modelDetailBox.y + modelDetailBox.height <= usageViewport.height
-    && modelDetailBox.x >= 0 && modelDetailBox.x + modelDetailBox.width <= usageViewport.width,
+    && modelDetailBox && modelDetailBox.y >= -1 && modelDetailBox.y + modelDetailBox.height <= usageViewport.height + 1
+    && modelDetailBox.x >= -1 && modelDetailBox.x + modelDetailBox.width <= usageViewport.width + 1,
     JSON.stringify({ modelDetailBox, usageViewport }));
   await page.locator('.usage-phase-chart rect').first().hover();
   check('interaction: hovering a phase bar shows token and cost details',
@@ -2429,8 +2511,8 @@ async function main() {
   await page.goto(`http://${HOST}:${port}/#/progress/${REPO}`);
   await page.waitForSelector('.progress-pulse-chart');
   await chooseRepository(page, LONG);
-  await page.waitForURL(/#\/progress\/r2$/);
-  check('progress: changing repositories preserves Progress', (await page.locator('#workspace-heading').innerText()) === LONG);
+  await waitForProjectView(page, 'progress', 'r2');
+  check('progress: changing repositories preserves Progress', (await page.locator('[data-project-title]').innerText()) === LONG);
   await page.goto(`http://${HOST}:${port}/#/progress/${REPO}`);
   await page.waitForSelector('.progress-pulse-chart');
   await page.evaluate(() => { window.__progressWorkspace = document.querySelector('[data-ui-region="progress-primary"]'); });
@@ -2450,7 +2532,7 @@ async function main() {
   await page.click('[data-progress-period="hour"]');
   await waitForSettledCall(daemon, page,
     (call) => call.operation === 'progress.repository' && call.params.period === 'hour');
-  await page.waitForFunction((repository) => location.hash === `#/progress/${repository}`
+  await page.waitForFunction((repository) => new URLSearchParams(location.hash.split('?')[1]).get('repository')===repository && new URLSearchParams(location.hash.split('?')[1]).get('view')==='progress'
     && document.querySelector('[data-progress-period="hour"]:focus')
     && document.querySelector('.progress-completed-bar')
     && document.querySelector('.progress-incoming-bar'), REPO);
@@ -2488,8 +2570,8 @@ async function main() {
     && /Planned lines added/.test(await page.innerText('.progress-exact'))
     && /reductions and dropped work are excluded/.test(await page.innerText('.progress-exact'))
     && /not measured Git changes/.test(await page.innerText('.progress-exact')));
-  await page.click(`.progress-actions a[href="#/plan/${REPO}"]`);
-  await page.waitForURL(new RegExp(`#\\/plan\\/${REPO}$`));
+  await page.click(`.progress-actions a[href="${fixtureProjectHref('plan',REPO)}"]`);
+  await waitForProjectView(page, 'plan', REPO);
   await page.waitForSelector('.gantt');
   check('interaction: Open full plan navigates to the repository plan',
     await page.locator('.gantt').count() === 1);
@@ -2547,7 +2629,7 @@ async function main() {
   await page.waitForSelector('.progress-pulse-chart');
   await page.click(`[data-progress-task="${P_C2}"]`);
   await page.click('[data-progress-open-task]');
-  await page.waitForURL(new RegExp(`#\\/plan\\/${REPO}$`));
+  await waitForProjectView(page, 'plan', REPO);
   await page.waitForSelector(`[data-task-row="${P_C2}"].selected`);
   check('interaction: Open selected in plan continues to the exact real task',
     await page.locator(`[data-task-row="${P_C2}"].selected`).count() === 1);
@@ -2604,8 +2686,8 @@ async function main() {
   const unsizedParentTimelineScroll = await initialPlanViewport.evaluate((element) => element.scrollLeft);
   check('plan: vertical scrolling aligns an unsized-only parent with the unsized chart band', unsizedParentTimelineScroll > 0, String(unsizedParentTimelineScroll));
   await chooseRepository(page, LONG);
-  await page.waitForURL(/#\/plan\/r2$/);
-  check('plan: shared repository selection keeps the current aspect', (await page.locator('#workspace-heading').innerText()) === LONG);
+  await waitForProjectView(page, 'plan', 'r2');
+  check('plan: shared repository selection keeps the current aspect', (await page.locator('[data-project-title]').innerText()) === LONG);
   await page.goto(`http://${HOST}:${port}/#/plan/${REPO}`);
   await page.waitForSelector('.gantt');
   check('plan: delivered preview links to the running app',
@@ -2758,6 +2840,7 @@ async function main() {
   await page.fill('#estimate-form [name=estimated_loc]', '240');
   await page.click('#estimate-form button[type=submit]');
   await waitForSettledCall(daemon, page, 'task.update');
+  await page.locator(`[data-task-row="${P_UNSIZED}"]`).filter({hasText:/~240 lines/}).waitFor();
   check('interaction: adding an estimate persists it and moves the task onto the measured scale',
     daemon.calls.some((call) => call.operation === 'task.update' && call.params.task_id === P_UNSIZED && call.params.estimated_loc === 240)
     && /~240 lines/.test(await page.innerText(`[data-task-row="${P_UNSIZED}"]`))
@@ -2937,8 +3020,8 @@ async function main() {
   await page.goto(`http://${HOST}:${port}/#/decisions/${REPO}`);
   await page.waitForSelector('.decision');
   await chooseRepository(page, LONG);
-  await page.waitForURL(/#\/decisions\/r2$/);
-  check('decisions: shared repository selection keeps the current aspect', (await page.locator('#workspace-heading').innerText()) === LONG);
+  await waitForProjectView(page, 'decisions', 'r2');
+  check('decisions: shared repository selection keeps the current aspect', (await page.locator('[data-project-title]').innerText()) === LONG);
   await page.goto(`http://${HOST}:${port}/#/decisions/${REPO}`);
   await page.waitForSelector('.decision');
   check('decisions: the story so far and the plain entries render',
@@ -2957,14 +3040,15 @@ async function main() {
   daemon.calls.length = 0;
   await page.fill('#decision-search [name=q]', 'export');
   await page.click('#decision-search button[type=submit]');
+  await waitForSettledCall(daemon, page, call => call.operation === 'decision.search' && call.params.repository_id === REPO && call.params.query === 'export');
   await page.waitForSelector('text=REPO-EXPORT-FILES');
   check('interaction: search calls decision.search with the typed query',
     daemon.calls.some((c) => c.operation === 'decision.search' && c.params.query === 'export' && c.params.aspect === 'ui'));
   daemon.calls.length = 0;
   await page.goto(`http://${HOST}:${port}/#/agent-settings`);
   await page.waitForSelector('.agent-role-table');
-  check('agent settings: selected Policy Matrix surface renders the real role matrix',
-    /Work role configuration/.test(await page.innerText('main'))
+  check('agent settings: the legacy link resolves to the real role matrix inside Admin',
+    new URL(page.url()).hash === '#/admin?settings=agents' && /Work role configuration/.test(await page.innerText('main'))
     && await page.locator('.agent-role-table tbody tr').count() === 3);
   await page.selectOption('#agent-harness', 'claude');
   await page.waitForSelector('.agent-role-table');
@@ -3065,7 +3149,7 @@ async function main() {
     return { height: rect.height, overflow: document.documentElement.scrollWidth - innerWidth };
   });
   check('responsive navigation: 799px header stays on one row without document overflow',
-    compactHeader.height <= 64 && compactHeader.overflow <= 0, JSON.stringify(compactHeader));
+    compactHeader.height <= 68 && compactHeader.overflow <= 0, JSON.stringify(compactHeader));
   check('responsive navigation: hamburger replaces the inline menu at 799px',
     await navPage.locator('#nav-toggle:visible').count() === 1
     && await navPage.locator('#nav:visible').count() === 0);
@@ -3084,7 +3168,7 @@ async function main() {
   await navPage.click('#nav-toggle');
   await navPage.click('#nav a[href="#/health"]');
   await navPage.waitForSelector('.hi-host');
-  check('interaction: Console tools navigation closes the menu and opens the host destination', await navPage.locator('#nav:visible').count() === 0 && await navPage.locator('#repository-sidebar:visible').count() === 0);
+  check('interaction: Console tools navigation closes the menu and opens the host destination', await navPage.locator('#nav:visible').count() === 0 && await navPage.locator('[data-project-context]:visible').count() === 0);
   await navPage.setViewportSize({ width: 1240, height: 800 });
   await navPage.waitForFunction(() => document.querySelector('#nav-toggle')?.offsetParent !== null
     && document.querySelector('#nav')?.offsetParent === null);

@@ -2,7 +2,7 @@
 // Auth cookies are supplied only in memory by the isolated acceptance harness.
 export function explorerFormalConfig({root,base,projectId,branchId,theme,playwrightModuleDir,cookie,sourceBinding}) {
   const views={copies:'.pe-trees',branches:'.pe-trees',overview:'.pe-overview',storage:'.pe-storage',history:'.pe-history'};
-  const geometry=(primary,heading='[data-pe-title]',identifier='.pe-branch.selected .pe-node-name')=>[
+  const geometry=(primary,heading='[data-project-title]',identifier='.pe-branch.selected .pe-node-name')=>[
     {id:'content-width',kind:'primary-content-width',selector:primary,minWidth:290},
     {id:'heading',kind:'readable-heading',selector:heading},
     {id:'identity',kind:'readable-canonical-identifier',selector:identifier},
@@ -14,10 +14,10 @@ export function explorerFormalConfig({root,base,projectId,branchId,theme,playwri
   const targets=Object.entries(views).map(([view,selector])=>({
     name:`project-${view}-${theme}`,url:`${base}#/projects/${encodeURIComponent(projectId)}?view=${view}&branch=${encodeURIComponent(branchId)}`,theme,authProfile:'administrator',sourceBinding,
     journeys:[{id:'explore',name:'Understand project branches, copies, lifecycle and space',frequencyPercent:85,risk:'normal',rationale:'Most visits inspect current project work.'},{id:'edit',name:'Edit branch intent and outcome',frequencyPercent:10,risk:'normal',rationale:'Operators maintain branch meaning.'},{id:'remove',name:'Review local removal and data loss',frequencyPercent:5,risk:'high',rationale:'Removal must describe exact effects before execution.'}],
-    primaryJourney:'explore',regions:[{name:'Project content',selector,role:'primary-content',journey:'explore'},{name:'Project navigation',selector:'.pe-heading',role:'supporting'}],
-    reviewInputs:[{path:'console/project-explorer.js',kind:'ui-code'},{path:'console/project-explorer.css',kind:'style'},{path:'console/app.js',kind:'ui-code'},{path:'console/app.css',kind:'style'},{path:'console/bootstrap.mjs',kind:'ui-code'},{path:'console/workspace.js',kind:'ui-code'},{path:'console/workspace.css',kind:'style'},{path:'console/index.html',kind:'ui-code'},{path:'console/design-system.css',kind:'tokens'},{path:'console/theme.js',kind:'ui-code'},{path:'console/i18n.mjs',kind:'ui-code'},{path:'console/i18n.css',kind:'style'},{path:'console/locales/en/projects.json',kind:'ui-code'},{path:'console/icons/tabler',kind:'asset'}],
+    primaryJourney:'explore',regions:[{name:'Project content',selector,role:'primary-content',journey:'explore'},{name:'Project navigation',selector:'[data-project-title]',role:'supporting'}],
+    reviewInputs:[{path:'console/project-explorer.js',kind:'ui-code'},{path:'console/project-explorer.css',kind:'style'},{path:'console/app.js',kind:'ui-code'},{path:'console/app.css',kind:'style'},{path:'console/bootstrap.mjs',kind:'ui-code'},{path:'console/workspace.js',kind:'ui-code'},{path:'console/navigation.js',kind:'ui-code'},{path:'console/project-shell.js',kind:'ui-code'},{path:'console/workspace.css',kind:'style'},{path:'console/index.html',kind:'ui-code'},{path:'console/design-system.css',kind:'tokens'},{path:'console/theme.js',kind:'ui-code'},{path:'console/i18n.mjs',kind:'ui-code'},{path:'console/i18n.css',kind:'style'},{path:'console/locales/en/projects.json',kind:'ui-code'},{path:'console/icons/tabler',kind:'asset'}],
     waitFor:{selector,renderFrames:2,timeoutMs:8000},
-    geometryAssertions:geometry(selector,'[data-pe-title]',view==='copies'||view==='branches'?'.pe-branch.selected .pe-node-name':'[data-pe-title]'),
+    geometryAssertions:geometry(selector,'[data-project-title]',view==='copies'||view==='branches'?'.pe-branch.selected .pe-node-name':'[data-project-title]'),
     screenshotMasks:[{selector:'#who-email',reason:'Signed-in account is private.'}],
     states:[],
   }));
@@ -32,4 +32,44 @@ export function explorerFormalConfig({root,base,projectId,branchId,theme,playwri
   const requiredCoverage=targets.flatMap(target=>['base',...target.states.map(s=>s.name)].flatMap(state=>viewports.map(viewport=>({target:target.name,state,viewport:viewport.name}))));
   const fixtureDataShapes=targets.flatMap(target=>['base',...target.states.map(s=>s.name)].map(state=>({id:`${target.name}-${state}`,revision:'project-explorer-v1',target:target.name,route:'/',state,conditionalDom:state==='edit'?['.pe-metadata-dialog']:state==='remove'?['.pe-removal-dialog']:state==='commits'?['.pe-commit']:[target.regions[0].selector],layoutEffect:'Real project API data includes two repositories, observed branches, dirty primary and linked feature checkout. Optional commit and exact removal/editor states use their actual handlers.'})));
   return {repoRoot:root,playwrightModuleDir,cookies:[cookie],authProfiles:[{name:'administrator',url:targets[0].url,actions:[{action:'focus',selector:'[data-pe-search] input'}],waitFor:{selector:'[data-pe-inspector]',renderFrames:2,timeoutMs:8000}}],targets,viewports,requiredCoverage,fixtureDataShapes,maxPageCount:128};
+}
+
+// The same selected Sketches state can be checked against a fixture project or
+// a real project with an empty collection on the shared Console preview.
+export function projectNavigationFormalConfig({root,base,projectId,repositoryId,theme,playwrightModuleDir,cookie,sourceBinding}) {
+  const url = `${base}#/projects/${encodeURIComponent(projectId)}?${new URLSearchParams({view:'sketches',repository:repositoryId})}`;
+  const name = `project-sketches-${theme}`;
+  const viewports = [390,760,1050,1440,1487].map(width => ({
+    name:`w${width}`,width,height:width===390?844:width===1487?1058:900,colorScheme:theme,
+  }));
+  const inputs = ['index.html','bootstrap.mjs','app.js','workspace.js','navigation.js','project-shell.js','sketches.js','i18n.mjs','locales/en/shell.json','locales/en/sketches.json'];
+  const target = {
+    name,url,theme,sourceBinding,
+    journeys:[{id:'project-sketches',name:'Open Sketches for the selected project',frequencyPercent:100,risk:'normal',rationale:'The project identity and its Sketches collection must agree.'}],
+    primaryJourney:'project-sketches',
+    regions:[{name:'Sketches collection',selector:'.mockup-gallery',role:'primary-content',journey:'project-sketches'},
+      {name:'Selected project',selector:'[data-project-title]',role:'supporting'}],
+    reviewInputs:[...inputs.map(file => ({path:`console/${file}`,kind:'ui-code'})),
+      ...['app.css','workspace.css','project-explorer.css','sketches.css','i18n.css'].map(file => ({path:`console/${file}`,kind:'style'})),
+      {path:'console/design-system.css',kind:'tokens'},{path:'console/theme.js',kind:'ui-code'},{path:'console/icons/tabler',kind:'asset'}],
+    screenshotMasks:[{selector:'#who-email',reason:'The account identity is private.'}],
+    waitFor:{selector:'[data-collection] .notice',renderFrames:2,timeoutMs:10000},
+    geometryAssertions:[{id:'project-title',kind:'readable-canonical-identifier',selector:'[data-project-title]'},
+      {id:'heading',kind:'readable-heading',selector:'.mockup-gallery h1'},
+      {id:'project-word-wrap',kind:'no-character-wrapping',selector:'[data-project-title]'},
+      {id:'collection-arrives',kind:'initial-viewport-placement',selector:'.mockup-gallery'},
+      {id:'gallery-width',kind:'primary-content-width',selector:'.mockup-gallery',minWidth:280},
+      {id:'search-clipping',kind:'clipping',selector:'.mockup-search'},
+      {id:'document-width',kind:'document-horizontal-overflow',selector:'html'}],
+    states:[{name:'search-filters',actions:[{action:'click',selector:'[data-search] summary'}],
+      waitFor:{selector:'.mockup-filters',renderFrames:2},
+      continuation:{kind:'in-page',anchor:'.mockup-filters input',focusWithin:'.mockup-filters',maxScrollDelta:8}}],
+  };
+  const states=['base','search-filters'];
+  return {repoRoot:root,playwrightModuleDir,...(cookie?{cookies:[cookie]}:{}),targets:[target],viewports,
+    requiredCoverage:states.flatMap(state=>viewports.map(({name:viewport,width})=>({target:name,state,viewport,width}))),
+    fixtureDataShapes:states.map(state=>({id:`${name}-${state}`,revision:'project-shell-v1',target:name,route:new URL(base).pathname,state,
+      conditionalDom:['[data-project-view="sketches"][aria-current="page"]','[data-collection] .notice',...(state==='search-filters'?['.mockup-filters']:[])],
+      layoutEffect:'One selected project and its genuinely empty Sketches collection exercise the selected navigation layout.'})),
+    maxPageCount:states.length*viewports.length};
 }

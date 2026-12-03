@@ -4,14 +4,23 @@ const glossaryState = { scope: null, query: '', language: '', status: '', origin
 let closeGlossaryDialog = null;
 
 function glossaryRoute() {
-  const [route, query = ''] = location.hash.split('?');
-  const [, , scope = 'shared', conceptId = ''] = route.split('/');
-  const rawRevision = new URLSearchParams(query).get('revision');
-  return { scope, conceptId, revision: rawRevision && /^\d+$/.test(rawRevision) ? Number(rawRevision) : null };
+  const route = window.DevCoordinatorNavigation.parse();
+  const rawRevision = route.params.get('revision');
+  return {
+    scope: route.kind === 'global' ? 'shared' : route.repositoryId,
+    conceptId: route.params.get('concept') || (route.kind === 'global' ? route.arg : '') || '',
+    revision: rawRevision && /^\d+$/.test(rawRevision) ? Number(rawRevision) : null,
+  };
 }
 
 function glossaryHref(scope = 'shared', conceptId = '', revision = null) {
-  return `#/glossary/${encodeURIComponent(scope)}${conceptId ? `/${encodeURIComponent(conceptId)}` : ''}${revision == null ? '' : `?revision=${revision}`}`;
+  const query = new URLSearchParams();
+  if (revision != null) query.set('revision', revision);
+  if (scope === 'shared') {
+    return `#/glossary/shared${conceptId ? `/${encodeURIComponent(conceptId)}` : ''}${query.size ? `?${query}` : ''}`;
+  }
+  if (conceptId) query.set('concept', conceptId);
+  return window.DevCoordinatorNavigation.featureHref('glossary', scope, query);
 }
 
 function glossaryParams(scope) { return scope === 'shared' ? {} : { repository_id: scope }; }
@@ -71,7 +80,6 @@ async function viewGlossary() {
       $('#glossary-next')?.addEventListener('click', () => { glossaryState.offsets.push(glossaryState.offset); glossaryState.offset = result.next_offset; render(); });
       $('#glossary-previous')?.addEventListener('click', () => { glossaryState.offset = glossaryState.offsets.pop() || 0; render(); });
     }
-    bindProjectPicker(main);
     $('#glossary-guidance').addEventListener('click', (event) => glossaryGuidance(profile, editable, event.currentTarget));
     $('#glossary-history').addEventListener('click', (event) => glossaryHistory(profile, route.conceptId, event.currentTarget));
     $('#glossary-projects')?.addEventListener('click', (event) => glossaryImpact(event.currentTarget));

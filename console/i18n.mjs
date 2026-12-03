@@ -1,3 +1,4 @@
+import './navigation.js';
 import { createCatalog, negotiateLocale, recentLocales, browserLocales, matchLocale, localeCookie, intlLocales, intlFormatter } from './i18n-core.mjs';
 const read = async file => {
   const response = await fetch(`/locales/${file}`, { cache: 'no-cache' });
@@ -251,8 +252,17 @@ function setupMenu() {
     else paintMenu();
   });
 }
-const routes = { projects: ['projects'], plan: ['plan'], progress: ['progress'], performance: ['performance'], usage: ['usage'], deployments: ['deployments'], tests: ['tests', 'evidence', 'artifacts'], sketches: ['sketches', 'evidence'], glossary: ['glossary'], health: ['health'], bugs: ['bugs'], admin: ['admin'], 'agent-hub': ['agent-hub'] };
-i18n.route = async () => i18n.ensure(...(routes[location.hash.slice(2).split(/[/?]/)[0]] || ['plan']));
+const routes = {
+  plan: ['plan'], progress: ['progress'], performance: ['performance'], usage: ['usage'],
+  deployments: ['deployments'], tests: ['tests', 'evidence', 'artifacts'], sketches: ['sketches', 'evidence'],
+  decisions: ['decisions'], glossary: ['glossary'], health: ['health'], bugs: ['bugs'], admin: ['admin'],
+  'agent-hub': ['agent-hub'], storage: ['storage'], requests: ['tickets'],
+};
+i18n.route = async (route = window.DevCoordinatorNavigation.parse()) => {
+  const project = ['project', 'chooser', 'legacy'].includes(route.kind);
+  const fragments = project && window.DevCoordinatorNavigation.sourceViews.has(route.view) ? [] : routes[route.view] || [];
+  return i18n.ensure(...(project ? ['projects'] : []), ...fragments);
+};
 i18n.ready = (async () => {
   manifest = await read('manifest.json'); catalog = createCatalog(manifest, read);
   await i18n.setLocale(matchLocale(preference, manifest.locales));

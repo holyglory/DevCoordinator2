@@ -20,6 +20,14 @@ parents on demand. **Overview** shows source ownership and configured folders.
 **Storage** separates source, build and shared Git space. **History** retains
 metadata changes and lifecycle events after local paths have been removed.
 
+The project directory above the Explorer also links to Plan, Progress, Codex
+Usage, Performance, Deployments, Tests, Sketches, Decisions, and Project
+glossary. These views use the same project and optional repository context as the
+Explorer. Host-wide Storage, Health, Bugs, Feature requests, Agent hub, Shared
+glossary, and Administration stay in the Console menu. A copied legacy link is
+resolved into this project context when its exact repository or record is
+authorized.
+
 Select a branch or copy to inspect its intent, outcome, owner, next action,
 linked outcome and lifecycle. Operators can edit these details within their
 existing repository access. Conflicting edits preserve the draft instead of

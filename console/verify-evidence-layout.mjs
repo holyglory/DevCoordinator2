@@ -98,7 +98,7 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   verify('keyboard focus stays in the expanded viewer', await page.locator('.evidence-page').evaluate(element => element.contains(document.activeElement)));
   await page.keyboard.press('Escape'); await settled();
   await page.evaluate(() => { delete document.fullscreenEnabled; });
-  verify('fallback exit restores background interaction', await page.locator('#workspace-heading').evaluate(element => !element.closest('[inert]')) && await fullButton.getAttribute('aria-pressed') === 'false');
+  verify('fallback exit restores background interaction', await page.locator('[data-project-title]').evaluate(element => !element.closest('[inert]')) && await fullButton.getAttribute('aria-pressed') === 'false');
   const toolbar = await page.locator('.evidence-toolbar').evaluate(element => ({ overflow: element.scrollWidth - element.clientWidth, compact: element.classList.contains('evidence-toolbar-compact'), rows: new Set([...element.children].map(child => { const rect = child.getBoundingClientRect(); return Math.round((rect.top + rect.bottom) / 2); })).size }));
   verify('toolbar labels collapse before controls need extra rows', toolbar.overflow <= 1 && (toolbar.rows === 1 || toolbar.compact), JSON.stringify(toolbar));
   daemon.setScenario(scenario);
@@ -106,7 +106,30 @@ export async function verifyEvidenceLayout({ page, daemon, check, scenario, base
   await page.locator('.evidence-breadcrumb').filter({ hasText: 'retained-visual-review' }).waitFor();
   await page.locator('#evidence-image:not([hidden])').waitFor();
   verify('retained links resolve outside the latest-runs collection', await page.locator('.evidence-breadcrumb').innerText().then(text => text.includes('retained-visual-review')));
-  verify('retained lookup preserves repository context and the exact image', await page.locator('#workspace-heading').innerText().then(text => text.includes('a-very-long-deployment')) && page.url().includes('image=' + '1'.repeat(64)));
+  verify('retained lookup preserves repository context and the exact image', await page.locator('[data-project-title]').innerText().then(text => text.includes('a-very-long-deployment')) && page.url().includes('image=' + '1'.repeat(64)));
   await page.reload(); await page.locator('#evidence-image:not([hidden])').waitFor();
   verify('retained screenshot links survive reload', await page.locator('.evidence-layout').isVisible());
+
+  const run = 't20260101T000100Z-def456';
+  const imageId = '1'.repeat(64);
+  await page.goto('about:blank');
+  await daemon.drain();
+  daemon.setScenario({...scenario, duplicateEvidenceRun:true});
+  await page.goto(`${baseUrl}#/tests/${run}?image=${imageId}`);
+  await page.locator('#evidence-image:not([hidden])').waitFor();
+  const [project, query] = new URL(page.url()).hash.split('?');
+  const resolved = new URLSearchParams(query);
+  const expectedPath = '/srv/repos/' + await page.locator('[data-project-title]').innerText();
+  verify('a shared run ID opens the checkout that owns the requested image', project === '#/projects/project-long-name'
+    && resolved.get('repository') === 'r2' && resolved.get('evidence') === run && resolved.get('image') === imageId
+    && daemon.calls.some(call => call.operation === 'test.evidence.lookup' && call.params.run_id === run && call.params.image_id === imageId && !call.params.worktree_id)
+    && daemon.calls.some(call => call.operation === 'test.evidence.image' && call.params.run_id === run && call.params.image_id === imageId && call.params.path === expectedPath));
+  await page.goto(`${baseUrl}#/tests/${run}?image=${'2'.repeat(64)}`);
+  await page.getByText(/More than one registered worktree contains this screenshot/, {exact:false}).last().waitFor();
+  verify('a screenshot present in two checkouts asks users to select the exact run', await page.locator('#evidence-canvas').count() === 0);
+  await page.goto(`${baseUrl}#/tests/${run}?worktree=w1&image=${'2'.repeat(64)}`);
+  await page.locator('#evidence-image:not([hidden])').waitFor();
+  verify('a worktree-qualified link opens the requested copy of the shared screenshot',
+    new URL(page.url()).hash.startsWith('#/projects/project-repo-one?') && new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('worktree') === 'w1'
+    && daemon.calls.some(call => call.operation === 'test.evidence.image' && call.params.run_id === run && call.params.image_id === '2'.repeat(64) && call.params.path === '/srv/repos/repo-one'));
 }

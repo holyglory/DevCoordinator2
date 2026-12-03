@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use devcoordinator2_api::{ClientKind, RequestEnvelope};
@@ -8,12 +10,44 @@ use devcoordinator2_control::access::{Caller, RouteAccessSection};
 use devcoordinator2_control::config::Config;
 use devcoordinator2_control::control_plane::ControlPlane;
 use devcoordinator2_control::daemon::OperationExecutor;
-use devcoordinator2_control::database::Database;
+use devcoordinator2_control::database::{Database, DatabaseConfig};
+use devcoordinator2_control::persistence::fixture::FixtureCluster;
 use devcoordinator2_control::platform::HostClock;
 use serde_json::json;
 
 #[path = "fixture_support/projects.rs"]
 mod projects_fixture;
+
+const POSTGRES_OWNER: &str = "postgres-owner";
+const CONNECTION_FILE: &str = "connection.json";
+
+fn start_postgres() -> Result<(FixtureCluster, DatabaseConfig), Box<dyn std::error::Error>> {
+    let cluster = FixtureCluster::start()?;
+    let config = cluster.create_database("console_fixture")?;
+    Ok((cluster, config))
+}
+
+fn own_postgres(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir(root)?;
+    let (cluster, config) = start_postgres()?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join(CONNECTION_FILE))?;
+    serde_json::to_writer(
+        file,
+        &json!({"schema":1,"connection":config.url,"data_directory":config.data_directory}),
+    )?;
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "ready")?;
+    output.flush()?;
+
+    // The browser driver closes this pipe after its last backend process exits.
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+    cluster.stop()?;
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(
@@ -21,6 +55,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("an unused external fixture directory is required")?,
     );
+    if std::env::args().nth(2).as_deref() == Some(POSTGRES_OWNER) {
+        return own_postgres(&root);
+    }
     let tickets = std::env::args().nth(2).as_deref() == Some("tickets");
     let agent_hub = std::env::args().nth(2).as_deref() == Some("agent-hub");
     let projects_native = std::env::args().nth(2).as_deref() == Some("projects-native");
@@ -40,12 +77,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         root.join("glossary-fixture.marker"),
         "isolated glossary acceptance fixture",
     )?;
-    let database = Database::open(root.join("authority-postgres-fixture"))?;
+    // Keep ownership out of the database handles held by control-plane services.
+    let (database_config, cluster) =
+        if sketches && std::env::args().nth(3).as_deref() == Some("retained-postgres") {
+            let connection = root.with_file_name(POSTGRES_OWNER).join(CONNECTION_FILE);
+            (DatabaseConfig::from_file(&connection)?, None)
+        } else {
+            let (cluster, config) = start_postgres()?;
+            (config, Some(cluster))
+        };
+    let database = Database::connect(&database_config)?;
     let health = std::env::args().nth(2).as_deref() == Some("health");
     database.transaction(|connection| {
         if connection.query_row("SELECT COUNT(*) FROM users", [], |row| row.get::<_, i64>(0))? > 0 { return Ok(()); }
         for (identity, name) in [("r1111111111111111", "Vocabulary project"), ("r2222222222222222", "Other project")] {
             connection.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES($1,$2,$3,'now',1000,'now')", devcoordinator2_control::database::params![identity, format!("/fixture/{identity}"), name])?;
+        }
+        // A repository and a user-facing project have independent identities. These two
+        // private projects also exercise project switching and restricted project lists.
+        for (project, name, slug, repository) in [
+            ("project-atlas", "Atlas", "atlas", "r1111111111111111"),
+            ("project-beacon", "Beacon", "beacon", "r2222222222222222"),
+        ] {
+            connection.execute("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by) VALUES($1,$2,$3,'now','now','fixture')", devcoordinator2_control::database::params![project, name, slug])?;
+            connection.execute("INSERT INTO project_sources(project_id,repository_id,name) VALUES($1,$2,$3)", devcoordinator2_control::database::params![project, repository, name])?;
+            connection.execute("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES($1,$2,$2)", devcoordinator2_control::database::params![project, repository])?;
         }
         connection.execute("INSERT INTO worktrees VALUES('w1111111111111111','r1111111111111111','/fixture/project','now','now')", [])?;
         connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,created_at,created_by_uid,client,updated_at) VALUES('d1111111111111111','r1111111111111111','w1111111111111111','fixture','permanent','fixture','{}','stopped','now',1000,'other','now')", [])?;
@@ -183,11 +239,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             identity: request.client.identity,
         };
         if agent_hub && request.operation == "fixture.hub.reopen" {
-            // Reconnect the real authority pool while retaining the fixture
-            // cluster owner. A process restart would intentionally destroy
-            // this RAII-owned PostgreSQL cluster rather than test durability.
-            let reopened =
-                Database::connect(&database.fixture().ok_or("fixture owner required")?.config)?;
+            // Reconnect the real authority pool while keeping its PostgreSQL cluster running.
+            let reopened = Database::connect(&database_config)?;
             plane = ControlPlane::with_adapters(
                 config.clone(),
                 reopened,
@@ -233,7 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if projects && request.operation == "event.wait" {
-            projects_fixture::run_jobs(&plane)?;
+            projects_fixture::advance_jobs(&plane)?;
             writeln!(
                 output,
                 "{}",
@@ -274,5 +327,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(native_runtime);
     drop(plane);
     database.close()?;
+    if let Some(cluster) = cluster {
+        cluster.stop()?;
+    }
     Ok(())
 }
