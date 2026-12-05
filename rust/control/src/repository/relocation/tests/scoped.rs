@@ -96,6 +96,8 @@ fn linked_request(world: &World, old: &Path, new: &Path) -> api::Prepare {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_git_idle_linked_move_keeps_busy_and_missing_siblings_available() {
+    #[cfg(target_os = "linux")]
+    verify_continuous_linked_source_move();
     let world = World::new();
     let old = world.old.with_file_name("idle");
     let new = world.old.with_file_name("idle-moved");
@@ -181,6 +183,53 @@ fn real_git_idle_linked_move_keeps_busy_and_missing_siblings_available() {
             Ok(())
         })
         .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn verify_continuous_linked_source_move() {
+    let world = World::new();
+    let old = world.old.with_file_name("client-linked");
+    let new = world.old.with_file_name("client-moved");
+    let mut request = linked_request(&world, &old, &new);
+    let administration = PathBuf::from(git(&old, &["rev-parse", "--absolute-git-dir"]));
+    let (process, reader) = reader_in(&world, &old, Vec::new());
+    request.additional_cwd_readers = vec![reader];
+    let prepared = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap();
+    let original = old.metadata().unwrap().ino();
+    std::os::unix::fs::symlink(&new, &new).unwrap();
+    std::os::unix::fs::lchown(&new, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &old,
+        rustix::fs::CWD,
+        &new,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .unwrap();
+    write_owned(
+        administration.join("gitdir"),
+        format!("{}/.git\n", new.display()),
+    );
+    let reference = World::reference(&prepared);
+    world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    let client = std::fs::read_link(format!("/proc/{}/cwd", process.0.id())).unwrap();
+    assert_eq!(client, new);
+    assert_eq!(old.canonicalize().unwrap(), new);
+    assert_eq!(new.metadata().unwrap().ino(), original);
+    assert_eq!(
+        world.observe(&new).unwrap(),
+        (request.repository_id, request.worktree_id)
+    );
 }
 
 #[test]

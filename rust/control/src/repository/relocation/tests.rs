@@ -526,17 +526,66 @@ fn real_git_prepare_refuses_a_process_in_the_source_then_recovers() {
 }
 
 #[cfg(target_os = "linux")]
+struct ReaderChild(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for ReaderChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reader_in(
+    world: &World,
+    source: &Path,
+    watches: Vec<PathBuf>,
+) -> (ReaderChild, api::CheckoutCwdReader) {
+    use std::os::unix::process::CommandExt;
+    let child = ReaderChild(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .current_dir(source)
+            .uid(world.caller.uid)
+            .gid(world.caller.gid)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start_ticks = status
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    (
+        child,
+        api::CheckoutCwdReader {
+            checkout: source.to_owned(),
+            reader: api::RetainedCwdReader {
+                pid,
+                start_ticks,
+                boot_id,
+                watched_paths: watches,
+            },
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn verify_cwd_reader_with_native_watch() {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let mut world = World::new();
     let watched = world.old.join(".claude");
     std::fs::create_dir(&watched).unwrap();
@@ -548,36 +597,11 @@ fn verify_cwd_reader_with_native_watch() {
     let wd =
         unsafe { libc::inotify_add_watch(watch.as_raw_fd(), pathname.as_ptr(), libc::IN_CREATE) };
     assert!(wd >= 0);
-    let child = Child(
-        Command::new("/usr/bin/sleep")
-            .arg("300")
-            .current_dir(&world.old)
-            .uid(world.caller.uid)
-            .gid(world.caller.gid)
-            .spawn()
-            .unwrap(),
-    );
-    let pid = child.0.id();
-    let procdir = PathBuf::from(format!("/proc/{pid}"));
-    let ticks = std::fs::read_to_string(procdir.join("stat"))
-        .unwrap()
-        .rsplit_once(')')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    let mut reader = api::RetainedCwdReader {
-        pid,
-        start_ticks: ticks + 1,
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap()
-            .trim()
-            .into(),
-        watched_paths: vec![watched.clone()],
-    };
+    let (child, selected) = reader_in(&world, &world.old, vec![watched.clone()]);
+    let procdir = PathBuf::from(format!("/proc/{}", child.0.id()));
+    let mut reader = selected.reader;
+    let ticks = reader.start_ticks;
+    reader.start_ticks += 1;
     world.request.retained_cwd_reader = Some(reader.clone());
     assert!(
         world
@@ -602,7 +626,7 @@ fn verify_cwd_reader_with_native_watch() {
             unsafe { libc::fcntl(open.as_raw_fd(), libc::F_SETFD, 0) },
             0
         );
-        let other = Child(
+        let other = ReaderChild(
             Command::new("/usr/bin/sleep")
                 .arg("300")
                 .current_dir("/")
@@ -620,37 +644,7 @@ fn verify_cwd_reader_with_native_watch() {
         drop(other);
     }
     // A second exact cwd-only reader is accepted only when its boot/PID identity is present.
-    let second = Child(
-        Command::new("/usr/bin/sleep")
-            .arg("300")
-            .current_dir(&world.old)
-            .uid(world.caller.uid)
-            .gid(world.caller.gid)
-            .spawn()
-            .unwrap(),
-    );
-    let proc = PathBuf::from(format!("/proc/{}", second.0.id()));
-    let rec = api::CheckoutCwdReader {
-        checkout: world.old.clone(),
-        reader: api::RetainedCwdReader {
-            pid: second.0.id(),
-            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .unwrap()
-                .trim()
-                .into(),
-            start_ticks: std::fs::read_to_string(proc.join("stat"))
-                .unwrap()
-                .rsplit_once(')')
-                .unwrap()
-                .1
-                .split_whitespace()
-                .nth(19)
-                .unwrap()
-                .parse()
-                .unwrap(),
-            watched_paths: vec![watched.clone()],
-        },
-    };
+    let (_second, rec) = reader_in(&world, &world.old, vec![watched.clone()]);
     assert_eq!(
         world
             .registry
