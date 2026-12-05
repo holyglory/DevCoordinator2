@@ -135,6 +135,15 @@ with the returned relocation ID and fingerprint. If a move is interrupted,
 replay the exact prepare request to read its current receipt before taking
 another action.
 
+For a registered historical directory whose Git marker is already missing, include
+`retained_project_directory` with the observed device and inode in the prepare
+request. The directory must belong to the registered account and share a filesystem
+with its destination. The receipt includes `retained_data_requires_old_path`. When
+it is true, keep the old pathname as the same owner's direct symlink to the new
+directory. This preserves existing absolute references and embedded archived Git
+material. Verify and commit the transfer to update the original checkout record.
+Its files remain project data and its Git identity stays absent.
+
 An idle linked checkout can move while a sibling checkout is in use. The
 Coordinator checks the selected files, private Git metadata, checked-out commit,
 leases, processes, mounts and deployment references. Moving a primary also
