@@ -30,6 +30,7 @@ fn snapshot(m: &Stat) -> Snapshot {
 
 #[derive(Default, Eq, PartialEq)]
 pub(super) struct Graph {
+    pub(super) manifest: Option<super::manifest_git::Verified>,
     pub(super) private: Option<linked::PrivateModule>,
     markers: BTreeSet<PathBuf>,
     administration: BTreeSet<PathBuf>,

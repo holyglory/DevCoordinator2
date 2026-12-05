@@ -3,6 +3,17 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Immutable Git metadata captured as an input of an identified completed test.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedGitInputManifest {
+    pub run_id: String,
+    pub manifest: std::path::PathBuf,
+    pub manifest_sha256: String,
+    /// Relative directories whose sole child is the immutable .git payload.
+    pub inputs: Vec<std::path::PathBuf>,
+}
+
 /// One explicitly selected real module working tree, never an administration
 /// directory. The owning checkout supplies the closed graph and project scope.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -87,6 +98,9 @@ pub struct Prepare {
     /// A closed set of terminal test repositories to preserve during a linked rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_git_fixtures: Option<TerminalGitFixtures>,
+    /// A closed, in-run Git metadata payload whose every file is in its immutable source-check manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_git_input_manifest: Option<RetainedGitInputManifest>,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

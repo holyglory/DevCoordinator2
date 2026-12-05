@@ -386,6 +386,7 @@ fn real_git_unowned_source_cannot_borrow_a_project_checkout_binding() {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_git_linked_verification_still_rejects_target_content_head_and_index_changes() {
+    verify_manifest_bound_git_payload();
     for mutation in ["content", "head", "index"] {
         let world = World::new();
         let old = world.old.with_file_name("idle");
@@ -436,6 +437,125 @@ fn real_git_linked_verification_still_rejects_target_content_head_and_index_chan
             })
             .unwrap();
     }
+}
+
+fn verify_manifest_bound_git_payload() {
+    let world = World::new();
+    let old = world.old.with_file_name("manifest-worktree");
+    let new = world.old.with_file_name("manifest-moved");
+    let mut request = linked_request(&world, &old, &new);
+    let run = "t20261123T223631Z-b79348";
+    let at = |delta| {
+        (time::OffsetDateTime::now_utc() + time::Duration::seconds(delta))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let started = at(-1);
+    let input = PathBuf::from(".runtime").join(run).join("input");
+    let admin = input.join(".git");
+    let manifest = input.parent().unwrap().join("input-manifest.json");
+    for relative in [
+        PathBuf::from(".runtime"),
+        input.parent().unwrap().to_path_buf(),
+        input.clone(),
+        admin.clone(),
+        PathBuf::from(".devcoordinator"),
+        PathBuf::from(".devcoordinator/test"),
+    ] {
+        std::fs::create_dir(old.join(&relative)).unwrap();
+        own(&old.join(relative));
+    }
+    let head = b"ref: refs/heads/main\n";
+    let config = b"[core]\n repositoryformatversion = 0\n bare = false\n";
+    let mut files = std::collections::BTreeMap::new();
+    for (name, contents) in [("HEAD", head.as_slice()), ("config", config.as_slice())] {
+        let path = old.join(&admin).join(name);
+        write_owned(&path, contents);
+        files.insert(name,serde_json::json!({"path":path,"bytes":contents.len(),"sha256":lower_hex(&Sha256::digest(contents))}));
+    }
+    let manifest_bytes =
+        serde_json::to_vec(&serde_json::json!({"schema_version":1,"component_files":files}))
+            .unwrap();
+    write_owned(old.join(&manifest), &manifest_bytes);
+    let history = serde_json::json!({"schema":2,"runs":[{"run_id":run,"test":"read-inputs","status":"passed","started_at":started,"finished_at":at(0),"duration_seconds":1.0,"exit_code":0}]});
+    write_owned(
+        old.join(".devcoordinator/test/history.json"),
+        serde_json::to_vec(&history).unwrap(),
+    );
+    assert_eq!(
+        crate::test_state::TestRunStore
+            .read_history(&old)
+            .unwrap()
+            .len(),
+        1
+    );
+    let error = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(error.message.contains("nested Git"), "{error:?}");
+    request.retained_git_input_manifest = Some(api::RetainedGitInputManifest {
+        run_id: run.into(),
+        manifest: manifest.clone(),
+        manifest_sha256: lower_hex(&Sha256::digest(&manifest_bytes)),
+        inputs: vec![input],
+    });
+    let error = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(error.message.contains("terminal-run payload"), "{error:?}");
+    let evidence = serde_json::json!({"schema":2,"runs":[{"run_id":run,"test":"read-inputs","proof":"complete","status":"passed","source_digest":"0".repeat(64),"config_digest":"1".repeat(64),"requested_tier":"development","readiness_eligible":false,"selection":["collect-inputs"],"checks":[{"name":"collect-inputs","status":"passed","duration_seconds":0.1,"exit":{"code":0,"signal":null},"artifacts":[],"streams":[]}]}]});
+    write_owned(
+        old.join(".devcoordinator/test/evidence.json"),
+        serde_json::to_vec(&evidence).unwrap(),
+    );
+    let config_path = old.join(&admin).join("config");
+    let modified = config
+        .iter()
+        .map(|b| if *b == b'0' { b'1' } else { *b })
+        .collect::<Vec<_>>();
+    write_owned(&config_path, &modified);
+    assert!(
+        world
+            .registry
+            .relocate_prepare(request.clone(), &world.caller)
+            .is_err()
+    );
+    write_owned(&config_path, config);
+    let extra = old.join(&admin).join("unreviewed");
+    write_owned(&extra, "additional data");
+    assert!(
+        world
+            .registry
+            .relocate_prepare(request.clone(), &world.caller)
+            .is_err()
+    );
+    std::fs::remove_file(extra).unwrap();
+    let prepared = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    let reference = World::reference(&prepared);
+    git(
+        &world.old,
+        &[
+            "worktree",
+            "move",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+        ],
+    );
+    world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    assert_eq!(std::fs::read(new.join(manifest)).unwrap(), manifest_bytes);
+    assert_eq!(std::fs::read(new.join(&admin).join("HEAD")).unwrap(), head);
 }
 
 #[test]

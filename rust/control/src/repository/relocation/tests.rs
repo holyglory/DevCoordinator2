@@ -188,6 +188,7 @@ impl World {
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
             terminal_git_fixtures: None,
+            retained_git_input_manifest: None,
             module_member_moves: None,
         };
         Self {
