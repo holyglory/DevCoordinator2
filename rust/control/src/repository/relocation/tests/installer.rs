@@ -203,7 +203,11 @@ fn offline_handoff_requires_daemon_quiescence_and_online_canonical_move_stays_bl
     world.registry.canonical_source_root = world.new.clone();
     let mut returning = world.request.clone();
     returning.old_path = world.new.to_string_lossy().into_owned();
-    returning.new_path = world.old.to_string_lossy().into_owned();
+    returning.new_path = world
+        .old
+        .with_file_name("forbidden-second-move")
+        .to_string_lossy()
+        .into_owned();
     returning.expected_checkout_revision = committed.checkout_revision;
     returning.idempotency_key = "online-canonical-return".into();
     assert!(
