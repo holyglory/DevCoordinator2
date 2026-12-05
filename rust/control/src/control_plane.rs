@@ -1371,6 +1371,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.tests.stop(&params.path, params.reason, caller)
             };
     TestHistory => self.tests.history(params, caller);
+    TestLogFinalizationReconcile => self.tests.reconcile_log_finalization(params);
     TestList => {
                 let mut result = self.tests.list_current_page(params)?;
                 self.test_evidence.enrich_list(&mut result);

@@ -2060,6 +2060,16 @@
       },
       "responseTimeoutSeconds": 20
     },
+    "test.log.finalization.reconcile": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "test.log.range": {
       "passiveWait": false,
       "policy": {
