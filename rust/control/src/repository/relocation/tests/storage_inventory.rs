@@ -157,7 +157,7 @@ fn plan(world: &World, old: &Path, new: &Path, label: &str) -> serde_json::Value
     let native = native_identity(&info).unwrap();
     let admin = world.old.join(".git").join(native.git_relative);
     let scope = serde_json::to_string(
-        &storage_scopes(&[old.to_owned(), new.to_owned(), admin], false).unwrap(),
+        &storage_scopes(&[old.to_owned(), new.to_owned(), admin], false, None).unwrap(),
     )
     .unwrap();
     let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;

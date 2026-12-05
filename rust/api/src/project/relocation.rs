@@ -64,6 +64,9 @@ pub struct Prepare {
     /// linked checkout's own private worktree directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_private_submodule: Option<String>,
+    /// Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_external_environment_reads: bool,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

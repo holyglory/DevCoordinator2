@@ -185,6 +185,7 @@ impl World {
             allow_stopped_compose_rebind: false,
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
+            preserve_external_environment_reads: false,
             module_member_moves: None,
         };
         Self {

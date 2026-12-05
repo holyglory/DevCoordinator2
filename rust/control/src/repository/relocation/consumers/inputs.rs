@@ -236,6 +236,7 @@ pub(super) fn verify(
     current: Option<u32>,
     scoped_configuration: bool,
     allow_stopped_rebind: bool,
+    external_reads: Option<&super::external_reads::Reads>,
 ) -> Result<VerifiedInputs, DatabaseError> {
     if specification
         .get("name")
@@ -305,7 +306,10 @@ pub(super) fn verify(
                     &bytes,
                     name,
                 ) {
-                    Ok(view) => super::scoped_inputs::application_bound(&view, &root, old),
+                    Ok(view) => match external_reads {
+                        Some(reads) => reads.application_bound(&view, &root, old),
+                        None => super::scoped_inputs::application_bound(&view, &root, old),
+                    },
                     Err(_) if allow_stopped_rebind => false,
                     Err(_) => {
                         return Err(DatabaseError::Domain(blocked(

@@ -2,6 +2,7 @@
 use super::*;
 
 mod draft;
+mod external_reads;
 mod inputs;
 mod native;
 mod scoped_inputs;
@@ -17,6 +18,7 @@ pub(super) struct DraftPolicy<'a> {
     pub test_references: Option<&'a std::sync::Mutex<Vec<TestReference>>>,
     pub expected_test_references: Option<&'a [TestReference]>,
     pub allow_unbound_failed_process: bool,
+    pub preserve_external_environment_reads: bool,
 }
 
 pub(super) fn require_supported_transfer(
@@ -40,7 +42,7 @@ pub(super) fn require_supported_transfer(
     if copied
         && consumers
             .iter()
-            .any(|consumer| matches!(consumer.snapshot_version, 2 | 3))
+            .any(|consumer| matches!(consumer.snapshot_version, 2 | 3 | 4))
     {
         return Err(blocked(
             "retained deployment inputs require an inode-preserving same-volume relocation",
@@ -122,7 +124,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2 | 3))
+        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2 | 3 | 4))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
@@ -427,9 +429,39 @@ pub(super) fn collect_for_at(
             )
             .into());
         }
-        if value_bound(&specification, old) {
-            return Err(blocked("deployment specification still contains an old source path; update and reapply it before relocation").into());
-        }
+        let external_reads = if value_bound(&specification, old) {
+            if !draft_policy.preserve_external_environment_reads {
+                return Err(blocked("deployment specification still contains an old source path; update and reapply it before relocation").into());
+            }
+            if owner_repository == repository_id
+                || path_bound(&source_path, old)
+                || generation_paths.iter().any(|(_, p)| path_bound(p, old))
+                || generation_origins
+                    .iter()
+                    .any(|(_, id, p)| id == worktree_id || path_bound(p, old))
+            {
+                return Err(blocked("retained external reads must belong to a separate repository and independent generation source").into());
+            }
+            if components
+                .iter()
+                .any(|c| c.state != "stopped" || c.desired_state != "stopped")
+            {
+                return Err(
+                    blocked("every affected external read component must be stopped").into(),
+                );
+            }
+            let serving=connection.query_row("SELECT EXISTS(SELECT 1 FROM domain_routes WHERE deployment_id=$1 AND port IS NOT NULL)",[&deployment_id],|row|row.get::<_,bool>(0))?;
+            if serving {
+                return Err(blocked("a retained external environment read requires all affected routes to be offline").into());
+            }
+            Some(external_reads::Reads::capture(
+                &specification,
+                old,
+                relocated,
+            )?)
+        } else {
+            None
+        };
         for number in [current_generation, previous_generation]
             .into_iter()
             .flatten()
@@ -473,6 +505,7 @@ pub(super) fn collect_for_at(
             current_generation,
             draft_policy.scoped_configuration,
             allow_compose_rebind,
+            external_reads.as_ref(),
         );
         let (input, inactive_history) = match normal_inputs {
             Ok(inputs) => (inputs, false),
@@ -582,6 +615,17 @@ pub(super) fn collect_for_at(
             let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
             record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
         }
+        if let Some(reads) = external_reads.as_ref() {
+            if components.iter().any(|c| c.compose_rebind_required) {
+                return Err(blocked(
+                    "retained external reads cannot change a native component binding",
+                )
+                .into());
+            }
+            let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
+            input_fingerprint = digest(&serde_json::json!([input_fingerprint, reads]));
+            record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
+        }
         if inactive_history {
             let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
             record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
@@ -599,7 +643,9 @@ pub(super) fn collect_for_at(
             state,
             source,
             generation_origins,
-            snapshot_version: if inactive_history {
+            snapshot_version: if external_reads.is_some() {
+                4
+            } else if inactive_history {
                 3
             } else if input.unapplied_draft {
                 2

@@ -641,6 +641,8 @@ struct PreparedNative {
     preserve_idle_test_fifos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_private_submodule: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_external_environment_reads: bool,
 }
 
 impl PreparedNative {
@@ -693,6 +695,25 @@ impl PreparedNative {
         }
     }
 
+    fn verify_previous_read_alias(&self, old: &Path, new: &Path) -> Result<String, ProtocolError> {
+        let alias = std::fs::symlink_metadata(old)
+            .map_err(|_| blocked("the exact previous source read locator is missing"))?;
+        if !alias.is_symlink()
+            || alias.uid() != self.owner_uid
+            || std::fs::read_link(old).ok().as_deref() != Some(new)
+            || new.canonicalize().ok().as_deref() != Some(new)
+            || self.copied
+            || self.bind.is_some()
+            || !self.moves_repository_root
+            || !self.consumers.iter().any(|c| c.snapshot_version == 4)
+        {
+            return Err(blocked(
+                "the old source read locator must be the same owner's direct symlink to the exact new repository",
+            ));
+        }
+        Ok(format!("fs:{}:{}", alias.dev(), alias.ino()))
+    }
+
     fn draft_policy(&self) -> consumers::DraftPolicy<'_> {
         consumers::DraftPolicy {
             enabled: self.allow_unapplied_draft,
@@ -703,6 +724,7 @@ impl PreparedNative {
                 .scoped_configuration_inputs
                 .then_some(&self.test_input_references),
             allow_unbound_failed_process: self.allow_unbound_failed_process,
+            preserve_external_environment_reads: self.preserve_external_environment_reads,
         }
     }
 
@@ -955,6 +977,7 @@ SELECT EXISTS(SELECT 1 FROM observation),
 fn storage_scopes(
     paths: &[PathBuf],
     moves_repository_root: bool,
+    alias: Option<(&Path, String)>,
 ) -> Result<Vec<serde_json::Value>, DatabaseError> {
     fn key(
         observed: &mut std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -977,6 +1000,11 @@ fn storage_scopes(
     // Directory lineage only, never a tree scan. Large registered sibling sets
     // share these parents; inspect each unique path once inside this guard.
     let mut observed = std::collections::BTreeMap::new();
+    // Both endpoints and both ancestor lineages are still checked. The old
+    // locator now names a pinned symlink inode and the new path names the original directory.
+    if let Some((path, key)) = alias {
+        observed.insert(path.to_owned(), Some(key));
+    }
     paths
         .iter()
         .enumerate()
@@ -1038,6 +1066,22 @@ fn inactive_resources(
     moves_repository_root: bool,
     paths: &[PathBuf],
 ) -> Result<(), DatabaseError> {
+    inactive_resources_with_read_alias(
+        connection,
+        repository_id,
+        moves_repository_root,
+        paths,
+        None,
+    )
+}
+
+fn inactive_resources_with_read_alias(
+    connection: &Connection,
+    repository_id: &str,
+    moves_repository_root: bool,
+    paths: &[PathBuf],
+    alias: Option<(&Path, String)>,
+) -> Result<(), DatabaseError> {
     let project_job:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM project_jobs j JOIN project_repository_memberships m USING(project_id) WHERE m.physical_repository_id=$1 AND j.state IN ('queued','running'))",[repository_id],|row|row.get(0))?;
     if project_job {
         return Err(
@@ -1046,7 +1090,7 @@ fn inactive_resources(
     }
     // A source-use lease on another checkout does not own this checkout's
     // private Git directory. Exact metadata leases and broad mutation locks do.
-    let scoped_paths = storage_scopes(paths, moves_repository_root)?;
+    let scoped_paths = storage_scopes(paths, moves_repository_root, alias)?;
     let paths = serde_json::to_string(&scoped_paths)
         .map_err(|_| DatabaseError::Domain(blocked("relocation paths cannot be retained")))?;
     let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
@@ -1198,15 +1242,22 @@ fn inactive_at(
         native.draft_policy(),
     )?;
     consumers::assert_supported(&observed, &native.consumers).map_err(DatabaseError::Domain)?;
-    inactive_resources(
+    let old = Path::new(&receipt.old_path);
+    let new = Path::new(&receipt.new_path);
+    let alias = (native.preserve_external_environment_reads && physical_target == new)
+        .then(|| {
+            native
+                .verify_previous_read_alias(old, new)
+                .map(|key| (old, key))
+        })
+        .transpose()
+        .map_err(DatabaseError::Domain)?;
+    inactive_resources_with_read_alias(
         connection,
         &receipt.repository_id,
         native.moves_repository_root,
-        &affected_paths(
-            Path::new(&receipt.old_path),
-            Path::new(&receipt.new_path),
-            native,
-        ),
+        &affected_paths(old, new, native),
+        alias,
     )
 }
 
@@ -1413,7 +1464,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1500,6 +1551,19 @@ impl Registry {
                 "a private module requires its own linked checkout and a same-volume rename",
             ));
         }
+        if request.preserve_external_environment_reads
+            && (copied
+                || bind.is_some()
+                || !moves_repository_root
+                || request.linked_private_submodule.is_some()
+                || request.module_member_moves.is_some()
+                || retention_candidate.is_some()
+                || terminal_runtime_ipc)
+        {
+            return Err(blocked(
+                "a previous external-read locator requires an independent same-volume repository move",
+            ));
+        }
         let module_group = if let Some(members) = &request.module_member_moves {
             if copied
                 || bind.is_some()
@@ -1569,6 +1633,8 @@ impl Registry {
                         test_references: Some(&test_input_references),
                         expected_test_references: None,
                         allow_unbound_failed_process: true,
+                        preserve_external_environment_reads: request
+                            .preserve_external_environment_reads,
                     },
                 )
             })
@@ -1576,6 +1642,16 @@ impl Registry {
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
         consumers::require_supported_transfer(copied, &consumer_snapshots)?;
+        if request.preserve_external_environment_reads
+            && !consumer_snapshots
+                .iter()
+                .any(|snapshot| snapshot.snapshot_version == 4)
+        {
+            return Err(blocked(
+                "a previous read locator needs a stopped deployment with verified external environment paths",
+            ));
+        }
+
         let test_input_references = test_input_references
             .into_inner()
             .map_err(|_| blocked("test input snapshot is unavailable"))?;
@@ -1789,6 +1865,7 @@ impl Registry {
             retention_receipt: None,
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
             linked_private_submodule: request.linked_private_submodule.clone(),
+            preserve_external_environment_reads: request.preserve_external_environment_reads,
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
@@ -1987,8 +2064,9 @@ impl Registry {
                 .map_err(db_error)?;
         }
         mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
-        let old_absent = crate::storage::fs::absent(old)?;
-        if !old_absent
+        if native.preserve_external_environment_reads {
+            native.verify_previous_read_alias(old, new)?;
+        } else if !crate::storage::fs::absent(old)?
             && (!native.copied
                 || native
                     .copy_proof
@@ -2301,7 +2379,12 @@ impl Registry {
             None
         };
         let now = timestamp()?;
-        if !crate::storage::fs::absent(Path::new(&stored.receipt.old_path))? {
+        if stored.native.preserve_external_environment_reads {
+            stored.native.verify_previous_read_alias(
+                Path::new(&stored.receipt.old_path),
+                Path::new(&stored.receipt.new_path),
+            )?;
+        } else if !crate::storage::fs::absent(Path::new(&stored.receipt.old_path))? {
             return Err(blocked("old source removal could not be verified"));
         }
         let receipt = &stored.receipt;
@@ -2322,6 +2405,7 @@ impl Registry {
                 let changed=connection.execute("UPDATE repositories SET root_path=$1 WHERE repository_id=$2 AND root_path=$3",(&receipt.new_path,&receipt.repository_id,&receipt.old_path))?;
                 if changed!=1 {return Err(blocked("registered repository root changed before relocation commit").into());}
             }
+            if stored.native.preserve_external_environment_reads {stored.native.verify_previous_read_alias(Path::new(&receipt.old_path),Path::new(&receipt.new_path)).map_err(DatabaseError::Domain)?;}
             rebind_native(connection,receipt,&stored.native,&target)?;
             let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
             if let Some(group)=&stored.native.module_group { group.repair_stale_artifacts(connection, now_ms)?; }
