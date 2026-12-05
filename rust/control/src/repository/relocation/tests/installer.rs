@@ -115,6 +115,17 @@ fn installer_pin_preserves_unregistered_role_and_refuses_same_path_same_commit_r
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn offline_handoff_requires_daemon_quiescence_and_online_canonical_move_stays_blocked() {
     let mut world = World::new();
+    let linked = world.old.with_file_name("stationary-agent-checkout");
+    world.add_linked(&linked);
+    let linked_head = git(&linked, &["rev-parse", "HEAD"]);
+    let (client, reader) = reader_in(&world, &linked, Vec::new());
+    world.request.additional_cwd_readers = vec![reader];
+    let ordinary = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller)
+        .unwrap_err();
+    assert_eq!(ordinary.code, ErrorCode::ConfigurationConflict);
+    assert!(ordinary.message.contains("selected live reader"));
     world.registry.canonical_source_root = world.old.clone();
     let error = world
         .registry
@@ -149,7 +160,17 @@ fn offline_handoff_requires_daemon_quiescence_and_online_canonical_move_stays_bl
         (world.caller.uid, world.caller.gid)
     );
     proof.verify_original(&world.old).unwrap();
-    std::fs::rename(&world.old, &world.new).unwrap();
+    std::os::unix::fs::symlink(&world.new, &world.new).unwrap();
+    std::os::unix::fs::lchown(&world.new, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &world.old,
+        rustix::fs::CWD,
+        &world.new,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .unwrap();
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), linked_head);
     git(&world.new, &["worktree", "repair"]);
     offline
         .verify(World::reference(&prepared), &world.caller)
@@ -158,6 +179,11 @@ fn offline_handoff_requires_daemon_quiescence_and_online_canonical_move_stays_bl
         .commit(World::reference(&prepared), &world.caller)
         .unwrap();
     assert_eq!(committed.state, "committed");
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{}/cwd", client.0.id())).unwrap(),
+        linked
+    );
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), linked_head);
     assert_eq!(
         world
             .registry

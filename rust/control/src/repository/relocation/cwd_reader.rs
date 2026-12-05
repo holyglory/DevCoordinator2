@@ -303,9 +303,9 @@ impl Readers {
                 proof,
             });
         }
-        if members.iter().all(|m| m.stationary.is_some()) {
-            return Err(invalid());
-        }
+        // A fenced installer may move the common Git directory when the
+        // only remaining clients use registered stationary worktrees. Their
+        // Git markers still need continuous access to the original source.
         Ok(Some(Self::Members { members }))
     }
     fn current<'a>(

@@ -498,6 +498,10 @@ impl Fixture {
         report
             .checks
             .push("canonical_native_cwd_readers_survive_failed_handoff_and_exact_rollback".into());
+        // The source clients finish normally. An agent in the linked checkout
+        // still needs its Git administration through the canonical move.
+        retained.drain(..2);
+        request.relocation.additional_cwd_readers.drain(..2);
         let mut success = self.layout.clone();
         success.transaction_dir = self.input.work_root.join("cutover/source-handoff-success");
         success.source_handoff = Some(request);
@@ -613,7 +617,31 @@ impl Fixture {
                     .into(),
             );
         }
-        require_reader_locations(&retained, [&new, &new, &linked])?;
+        require_reader_locations(&retained, [linked.as_path()])?;
+        let stationary = data(client_as(
+            &helper,
+            &self.layout.socket_path,
+            self.input.caller_uid,
+            self.input.caller_gid,
+            &envelope(
+                3,
+                OperationId::RepositoryRegister,
+                serde_json::json!({"path":linked}),
+            ),
+        )?)?;
+        if stationary["repository_id"] != repository
+            || stationary["worktree_id"] != linked_id
+            || std::fs::read(linked.join("dirty-survives.txt"))
+                .ok()
+                .as_deref()
+                != Some(dirty_value.as_slice())
+        {
+            return Err("stationary source reader lost its Git identity or dirty work".into());
+        }
+        report.checks.push(
+            "stationary_linked_checkout_reader_keeps_original_working_directory_and_git_access"
+                .into(),
+        );
         if std::fs::read_link(&old).ok().as_deref() != Some(new.as_path())
             || std::fs::canonicalize(&old).ok().as_deref() != Some(new.as_path())
             || !new.is_dir()
@@ -747,7 +775,10 @@ fn live_reader(
         },
     ))
 }
-fn require_reader_locations(children: &[LiveReader], paths: [&Path; 3]) -> Result<(), String> {
+fn require_reader_locations<const N: usize>(
+    children: &[LiveReader],
+    paths: [&Path; N],
+) -> Result<(), String> {
     if children.len() != paths.len()
         || children.iter().zip(paths).any(|(child, path)| {
             std::fs::read_link(format!("/proc/{}/cwd", child.0.id()))
