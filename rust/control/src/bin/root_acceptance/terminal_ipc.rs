@@ -248,6 +248,14 @@ pub(super) fn expired_long_pairs(world: &mut World) -> Result<(), String> {
     journey(world, "expired_long_pairs")
 }
 
+pub(super) fn expired_current_prefix(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_current_prefix")
+}
+
+pub(super) fn expired_scratch_prefix(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_scratch_prefix")
+}
+
 pub(super) fn expired_replaced(world: &mut World) -> Result<(), String> {
     journey(world, "expired_replaced")
 }
@@ -349,13 +357,22 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     fs::set_permissions(short.path(), fs::Permissions::from_mode(0o711))
         .map_err(|e| e.to_string())?;
-    let padding = (if profile == "expired_long_pairs" {
-        80usize
-    } else {
-        31usize
-    })
-    .saturating_sub(short.path().as_os_str().as_encoded_bytes().len() + 1)
-    .max(1);
+    let fifo_only = matches!(
+        profile,
+        "expired_pairs"
+            | "expired_long_pairs"
+            | "expired_current_prefix"
+            | "expired_scratch_prefix"
+    );
+    let source_bytes = match profile {
+        "expired_current_prefix" => 107 - "/.devcoordinator/test/current/".len(),
+        "expired_scratch_prefix" => 107 - "/.devcoordinator/test/current/scratch".len(),
+        "expired_long_pairs" => 80,
+        _ => 31,
+    };
+    let padding = source_bytes
+        .saturating_sub(short.path().as_os_str().as_encoded_bytes().len() + 1)
+        .max(1);
     let source = short.path().join("s".repeat(padding));
     if outcome == "failed" {
         let common = short.path().join("common");
@@ -403,7 +420,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         let mut command = vec![
             world.harness.fixture.to_string_lossy().into_owned(),
             "terminal-dotnet-ipc".into(),
-            if matches!(profile, "expired_pairs" | "expired_long_pairs") {
+            if fifo_only {
                 format!("{outcome}-fifo-only")
             } else {
                 outcome.into()
@@ -488,12 +505,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             .map(|e| e.path())
             .collect::<Vec<_>>();
         ensure!(
-            endpoint_paths.len()
-                == if matches!(profile, "expired_pairs" | "expired_long_pairs") {
-                    2
-                } else {
-                    3
-                },
+            endpoint_paths.len() == if fifo_only { 2 } else { 3 },
             "fixture did not create its real runtime triplet"
         );
         let copy = data(&world.call(
@@ -731,11 +743,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         );
         world.measurements.insert(
             "preserved_runtime_endpoints".into(),
-            if matches!(profile, "expired_pairs" | "expired_long_pairs") {
-                2
-            } else {
-                3
-            },
+            if fifo_only { 2 } else { 3 },
         );
         Ok(())
     })();
