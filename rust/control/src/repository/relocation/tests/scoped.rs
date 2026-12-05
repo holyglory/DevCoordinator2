@@ -346,6 +346,7 @@ fn real_git_registered_legacy_source_moves_to_declared_destination_without_widen
         )
     );
     assert!(!world.old.exists());
+    previous_external_reads();
 }
 
 #[test]
@@ -565,4 +566,101 @@ fn real_git_rechecks_native_use_after_prepare_and_commit_fingerprints() {
                 .unwrap();
         }
     }
+}
+
+fn previous_external_reads() {
+    let mut world = World::new();
+    let app = world.old.with_file_name("app");
+    let media = world.old.with_file_name("media");
+    let sub = media.join("objects");
+    for directory in [&app, &media, &sub] {
+        std::fs::create_dir(directory).unwrap();
+        own(directory);
+    }
+    write_owned(sub.join("fixture"), "durable original\n");
+    std::os::unix::fs::symlink(&media, world.old.join("media")).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    let config = format!(
+        "schema=2\n[deployment.service]\nsource='worktree'\ncomponents=['web']\n[deployment.service.component.web]\ntype='docker'\nimage='fixture:local'\n[deployment.service.component.web.env]\nMEDIA='{}'\n",
+        world.old.join("media/objects").display()
+    );
+    write_owned(app.join(".devcoordinator.toml"), &config);
+    git(&app, &["add", ".devcoordinator.toml"]);
+    git(&app, &["commit", "-qm", "foreign stopped application"]);
+    let registered = world
+        .registry
+        .register(&app, world.caller.uid, world.caller.gid)
+        .unwrap();
+    assert_ne!(registered.repository_id, world.registered.repository_id);
+    assert_ne!(registered.worktree_id, world.registered.worktree_id);
+    let spec = crate::repository_config::load_deployment_spec(&app, "service").unwrap();
+    let saved = spec.canonical("worktree").to_string();
+    let fp = crate::deployment_state::DeploymentStore::component_fingerprint(&spec.components[0]);
+    world.database.transaction(|c|{
+        c.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,created_at,created_by_uid,client,updated_at) VALUES('d-external-reads',$1,$2,'service','worktree','f',$3,'stopped','t',$4,'fixture','t')",(&registered.repository_id,&registered.worktree_id,&saved,world.caller.uid))?;
+        c.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,updated_at) VALUES('d-external-reads','web','docker',0,$1,'stopped','stopped','unknown','t')",[fp])?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    world.request.preserve_external_environment_reads = true;
+    let prepared = world.prepare();
+    let reference = World::reference(&prepared);
+    std::fs::rename(&world.old, &world.new).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    let wrong = world.old.with_file_name("wrong");
+    std::fs::create_dir(&wrong).unwrap();
+    let alias = |target: &Path| {
+        std::os::unix::fs::symlink(target, &world.old).unwrap();
+        std::os::unix::fs::lchown(&world.old, Some(world.caller.uid), Some(world.caller.gid))
+            .unwrap();
+    };
+    alias(&wrong);
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    std::fs::remove_file(&world.old).unwrap();
+    alias(&world.new);
+    std::fs::rename(&sub, media.join("retained-original")).unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    own(&sub);
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    std::fs::remove_dir(&sub).unwrap();
+    std::fs::rename(media.join("retained-original"), &sub).unwrap();
+    world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    let result = world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    assert_eq!(result.state, "committed");
+    assert_eq!(
+        std::fs::read_to_string(world.old.join("media/objects/fixture")).unwrap(),
+        "durable original\n"
+    );
+    let after=world.database.read(|c|c.query_row("SELECT state,spec_json::text FROM deployments WHERE deployment_id='d-external-reads'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(DatabaseError::from)).unwrap();
+    assert_eq!(after.0, "stopped");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&after.1).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap()
+    );
 }

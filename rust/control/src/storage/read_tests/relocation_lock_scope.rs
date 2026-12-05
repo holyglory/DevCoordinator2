@@ -265,6 +265,7 @@ fn native_shared_ancestor_claims_agree_with_storage_admission_and_preserve_real_
             allow_stopped_compose_rebind: false,
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
+            preserve_external_environment_reads: false,
             module_member_moves: None,
         };
         let prepared = registry.relocate_prepare(request, &caller);
