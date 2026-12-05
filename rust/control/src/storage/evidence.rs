@@ -320,12 +320,36 @@ pub(crate) fn run_is_protected(
     worktree: &Path,
     run_id: &str,
 ) -> Result<bool, ProtocolError> {
+    database
+        .read(|connection| run_is_protected_on(connection, worktree, run_id))
+        .map_err(db_error)
+}
+
+fn run_is_protected_on(
+    c: &crate::database::Connection,
+    worktree: &Path,
+    run: &str,
+) -> Result<bool, DatabaseError> {
     let path = worktree.to_string_lossy().into_owned();
-    let run = run_id.to_owned();
     let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
-    let (invalid_record,artifact,lease,delivery,invalid_review,review,feedback,invalid_delivery)=database.read(move|c|{
+    let (
+        invalid_record,
+        artifact,
+        lease,
+        delivery,
+        invalid_review,
+        review,
+        feedback,
+        invalid_delivery,
+    ) = {
         use crate::database::OptionalExtension;
-        let owner=c.query_row("SELECT worktree_id FROM worktrees WHERE worktree_path=$1",[&path],|r|r.get::<_,String>(0)).optional()?;
+        let owner = c
+            .query_row(
+                "SELECT worktree_id FROM worktrees WHERE worktree_path=$1",
+                [&path],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
         c.query_row("WITH invalid_delivery AS MATERIALIZED(SELECT source_rowid FROM dc2_delivery_protection_heads WHERE worktree_id IS NULL OR run_id IS NULL OR checked_at_ms IS NULL ORDER BY source_rowid,scope_kind,owner_id,target LIMIT 1),invalid_review AS MATERIALIZED(SELECT repository_id,workstream_key,ordinal FROM dc2_active_review_runs WHERE valid=0 ORDER BY repository_id,workstream_key,ordinal LIMIT 1) SELECT
           EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=$2 AND (jsonb_typeof(a.record_json#>'{artifact,protected}') IS DISTINCT FROM 'boolean' OR a.record_json#>>'{locator,type}' IS DISTINCT FROM 'evidence' OR octet_length(a.record_json::text)>262144)),
           EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=$2 AND a.record_json#>'{artifact,protected}'='true'::jsonb),
@@ -336,15 +360,15 @@ pub(crate) fn run_is_protected(
           EXISTS(SELECT 1 FROM visual_feedback f JOIN tasks t ON t.task_id=f.task_id WHERE f.worktree_id=$3 AND f.run_id=$2 AND f.deleted_at IS NULL AND t.status NOT IN ('done','dropped')),
           EXISTS(SELECT 1 FROM invalid_delivery)",
           crate::database::params![path,run,owner,now],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?))).map_err(DatabaseError::from)
-    }).map_err(db_error)?;
+    }?;
     if invalid_record {
-        return Err(unavailable("stored_evidence_record_invalid"));
+        return Err(unavailable("stored_evidence_record_invalid").into());
     }
     if invalid_review {
-        return Err(unavailable("review_evidence_reference_unverified"));
+        return Err(unavailable("review_evidence_reference_unverified").into());
     }
     if invalid_delivery {
-        return Err(unavailable("delivery_evidence_reference_unverified"));
+        return Err(unavailable("delivery_evidence_reference_unverified").into());
     }
     Ok(artifact || lease || delivery || review || feedback)
 }
@@ -368,6 +392,16 @@ pub(crate) fn record_run_expired(
             if count>64||bytes>262144{return Err(DatabaseError::Domain(unavailable("retention_receipt_metadata_too_large")));}
             if let Some(id)=id{rows.push((id,value.ok_or_else(||DatabaseError::Domain(unavailable("retention_receipt_metadata_invalid")))?));}
         }
+        if c.query_row("SELECT 1 FROM storage_jobs WHERE job_id=$1",[&job_id],|_|Ok(())).optional()?.is_some(){
+            if !rows.is_empty() {
+                let (repo,wt) = c.query_row("SELECT repository_id,worktree_id FROM worktrees WHERE worktree_path=$1",[&path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                expired_run::reconcile(c,&repo,&wt,&root,&run)?;
+                if c.query_row("SELECT EXISTS(SELECT 1 FROM storage_artifacts WHERE kind='evidence' AND removed_at_ms IS NULL AND record_json#>>'{locator,worktree}'=$1 AND record_json#>>'{locator,run_id}'=$2)",(&path,&run),|r|r.get::<_,bool>(0))? {
+                    return Err(DatabaseError::Domain(unavailable("retention_receipt_metadata_invalid")));
+                }
+            }
+            return Ok(());
+        }
         let mut identities=Vec::new();
         for (id,value) in rows{
             let mut record:Record=parse(&value).map_err(DatabaseError::Domain)?;
@@ -375,7 +409,7 @@ pub(crate) fn record_run_expired(
             record.artifact.removed_at_ms=Some(now);record.artifact.deletable=false;record.artifact.automatic_eligible=false;record.artifact.revision+=1;record.update_sequence=super::next_sequence(c)?;
             c.execute("UPDATE storage_artifacts SET removed_at_ms=$1,revision=$2,record_json=$3,updated_at_ms=$1 WHERE artifact_id=$4",crate::database::params![now,record.artifact.revision,super::json(&record).map_err(DatabaseError::Domain)?,id])?;identities.push(id);
         }
-        if c.query_row("SELECT 1 FROM storage_jobs WHERE job_id=$1",[&job_id],|_|Ok(())).optional()?.is_some(){return Ok(());}
+
         if identities.is_empty(){let locator=Locator::Evidence{worktree:root,run_id:run,leaf:"run".into()};identities.push(super::stable_id("sa",super::json(&locator).map_err(DatabaseError::Domain)?.as_bytes()));}
         let receipts=identities.into_iter().map(|artifact_id|devcoordinator2_api::storage::ItemReceipt{artifact_id,status:"removed".into(),code:None,measured_bytes_before:None,removed_at_ms:Some(now),space_change:None}).collect::<Vec<_>>();
         let job=devcoordinator2_api::storage::Job{job_id:job_id.clone(),kind:"retention".into(),state:devcoordinator2_api::storage::JobState::Completed,created_at_ms:now,started_at_ms:None,completed_at_ms:Some(now),actor:"retention".into(),plan_id:None,unmeasured_items:receipts.len() as u32,receipts,reclaimed_bytes:0,error_code:None};

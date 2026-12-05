@@ -220,6 +220,63 @@ pub(super) fn before_prepare(
     Ok(())
 }
 
+/// Reproduce an imported observation that still lists an actually expired
+/// run. Keep the real job and item records written by the retention owner.
+pub(super) fn replay_observation(
+    world: &World,
+    request: &Value,
+    run: &Path,
+) -> Result<(i64, String, u64), String> {
+    let database = world.authority()?;
+    let job: Value = serde_json::from_slice(
+        &fs::read(world.base.join("real-terminal-log-retention-job.json"))
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let aid = job["receipts"][0]["artifact_id"]
+        .as_str()
+        .ok_or("original item missing")?;
+    let stamp = job["completed_at_ms"]
+        .as_u64()
+        .ok_or("original completion missing")?;
+    let rowid=database.transaction(|c|{
+        c.query_row("UPDATE storage_artifacts SET removed_at_ms=NULL, record_json=jsonb_set(record_json,'{artifact,removed_at_ms}','null'::jsonb) WHERE artifact_id=$1 AND removed_at_ms=$2 RETURNING rowid",
+            (aid,stamp),|r|r.get::<_,i64>(0)).map_err(devcoordinator2_control::database::DatabaseError::from)
+    }).map_err(|e|e.to_string())?;
+    let mut created = Vec::new();
+    let mut path = run.to_owned();
+    while !path.exists() {
+        created.push(path.clone());
+        path = path.parent().ok_or("missing run parent")?.to_owned();
+    }
+    let previous = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    for p in created.iter().rev() {
+        fs::create_dir(p).map_err(|e| e.to_string())?;
+    }
+    let refused = refused_operation(world, "project.checkout.relocate.prepare", request);
+    remove_owned_reappearance_directories(&created)?;
+    same_mtime(&path, &previous)?;
+    refused?;
+    let unmarked=database.read(|c|c.query_row("SELECT removed_at_ms IS NULL FROM storage_artifacts WHERE rowid=$1 AND artifact_id=$2",(rowid,aid),|r|r.get::<_,bool>(0)).map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;
+    ensure!(unmarked, "a reappeared run acquired a removal stamp");
+    Ok((rowid, aid.to_owned(), stamp))
+}
+
+pub(super) fn assert_original_removal(
+    world: &World,
+    rowid: i64,
+    aid: &str,
+    stamp: u64,
+) -> Result<(), String> {
+    let database = world.authority()?;
+    let restored=database.read(|c|c.query_row("SELECT removed_at_ms, (record_json#>>'{artifact,removed_at_ms}')::bigint FROM storage_artifacts WHERE rowid=$1 AND artifact_id=$2",(rowid,aid),|r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?))).map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;
+    ensure!(
+        restored == (stamp, stamp),
+        "reconciliation did not retain the original retirement timestamp"
+    );
+    Ok(())
+}
+
 pub(super) fn after_move(
     world: &mut World,
     request: &Value,
