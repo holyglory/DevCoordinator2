@@ -295,6 +295,23 @@ Every content row carries one-based line numbers and zero-based byte offsets.
 `cursor_stale` or `log_expired`. Returned text is explicitly untrusted test
 output.
 
+## test.scratch.retention.retire_aged
+
+Repository administrators can select up to 128 positively identified old test
+output files in one terminal `.devcoordinator/test/current/scratch` directory.
+Supply the registered checkout path, the checkout and scratch device/inode pairs,
+the exact run ID and current `summary.json` SHA-256, an age cutoff, and each
+selected file's relative path, native device/inode, size, modification time and
+change time as decimal strings of nanoseconds since the Unix epoch. Both the terminal finish and the
+file modification must precede the stricter requested or configured retention
+cutoff.
+
+The operation checks test admission, live use, and retained run protections.
+It preserves current metadata, other scratch files, nested source repositories,
+links and younger files. Each requested file has a separate result and logical
+bytes retired. If a raced replacement cannot be returned to its original name,
+the result identifies its private recovery directory beneath `.devcoordinator/test`.
+
 ## test.log.retention.get | test.log.retention.set
 
 `get` takes no arguments. `set` requires positive `max_age_seconds` and

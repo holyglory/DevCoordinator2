@@ -18527,6 +18527,105 @@
               "new_path"
             ],
             "type": "object"
+          },
+          "RetainedCwdReader": {
+            "additionalProperties": false,
+            "description": "The exact local process and its complete set of inotify watch paths.",
+            "properties": {
+              "boot_id": {
+                "type": "string"
+              },
+              "pid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_ticks": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "watched_paths": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "pid",
+              "start_ticks",
+              "boot_id",
+              "watched_paths"
+            ],
+            "type": "object"
+          },
+          "RetainedGitInputManifest": {
+            "additionalProperties": false,
+            "description": "Immutable Git metadata captured as an input of an identified completed test.",
+            "properties": {
+              "inputs": {
+                "description": "Relative directories whose sole child is the immutable .git payload.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "manifest": {
+                "type": "string"
+              },
+              "manifest_sha256": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "manifest",
+              "manifest_sha256",
+              "inputs"
+            ],
+            "type": "object"
+          },
+          "TerminalGitFixture": {
+            "additionalProperties": false,
+            "description": "A named local Git fixture created in a governed check's scratch directory.\nBoth locations are relative to the run's scratch root.",
+            "properties": {
+              "origin": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "TerminalGitFixtures": {
+            "additionalProperties": false,
+            "properties": {
+              "repositories": {
+                "items": {
+                  "$ref": "#/$defs/TerminalGitFixture"
+                },
+                "type": "array"
+              },
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "repositories"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -18568,8 +18667,16 @@
           "old_path": {
             "type": "string"
           },
+          "preserve_external_environment_reads": {
+            "description": "Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.",
+            "type": "boolean"
+          },
           "preserve_idle_test_fifos": {
             "description": "Preserve only birth-time-pinned, idle debugger FIFOs in a terminal run\nafter the retention owner has removed its raw logs.",
+            "type": "boolean"
+          },
+          "preserve_inactive_finite_compose": {
+            "description": "Preserve a never-applied finite Compose study and its exact, inactive native objects through the old path.",
             "type": "boolean"
           },
           "project_id": {
@@ -18578,6 +18685,39 @@
           "repository_id": {
             "description": "The registered physical repository identity.",
             "type": "string"
+          },
+          "retained_cwd_reader": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RetainedCwdReader"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pin a local same-owner reader whose only source uses are its cwd and enumerated inode watches."
+          },
+          "retained_git_input_manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RetainedGitInputManifest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A closed, in-run Git metadata payload whose every file is in its immutable source-check manifest."
+          },
+          "terminal_git_fixtures": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TerminalGitFixtures"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A closed set of terminal test repositories to preserve during a linked rename."
           },
           "worktree_id": {
             "type": "string"
@@ -18614,6 +18754,105 @@
                 "required": [
                   "old_path",
                   "new_path"
+                ],
+                "type": "object"
+              },
+              "RetainedCwdReader": {
+                "additionalProperties": false,
+                "description": "The exact local process and its complete set of inotify watch paths.",
+                "properties": {
+                  "boot_id": {
+                    "type": "string"
+                  },
+                  "pid": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "start_ticks": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "watched_paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "pid",
+                  "start_ticks",
+                  "boot_id",
+                  "watched_paths"
+                ],
+                "type": "object"
+              },
+              "RetainedGitInputManifest": {
+                "additionalProperties": false,
+                "description": "Immutable Git metadata captured as an input of an identified completed test.",
+                "properties": {
+                  "inputs": {
+                    "description": "Relative directories whose sole child is the immutable .git payload.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "manifest": {
+                    "type": "string"
+                  },
+                  "manifest_sha256": {
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "run_id",
+                  "manifest",
+                  "manifest_sha256",
+                  "inputs"
+                ],
+                "type": "object"
+              },
+              "TerminalGitFixture": {
+                "additionalProperties": false,
+                "description": "A named local Git fixture created in a governed check's scratch directory.\nBoth locations are relative to the run's scratch root.",
+                "properties": {
+                  "origin": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              },
+              "TerminalGitFixtures": {
+                "additionalProperties": false,
+                "properties": {
+                  "repositories": {
+                    "items": {
+                      "$ref": "#/$defs/TerminalGitFixture"
+                    },
+                    "type": "array"
+                  },
+                  "run_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "run_id",
+                  "repositories"
                 ],
                 "type": "object"
               }
@@ -18657,8 +18896,16 @@
               "old_path": {
                 "type": "string"
               },
+              "preserve_external_environment_reads": {
+                "description": "Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.",
+                "type": "boolean"
+              },
               "preserve_idle_test_fifos": {
                 "description": "Preserve only birth-time-pinned, idle debugger FIFOs in a terminal run\nafter the retention owner has removed its raw logs.",
+                "type": "boolean"
+              },
+              "preserve_inactive_finite_compose": {
+                "description": "Preserve a never-applied finite Compose study and its exact, inactive native objects through the old path.",
                 "type": "boolean"
               },
               "project_id": {
@@ -18667,6 +18914,39 @@
               "repository_id": {
                 "description": "The registered physical repository identity.",
                 "type": "string"
+              },
+              "retained_cwd_reader": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RetainedCwdReader"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Pin a local same-owner reader whose only source uses are its cwd and enumerated inode watches."
+              },
+              "retained_git_input_manifest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RetainedGitInputManifest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A closed, in-run Git metadata payload whose every file is in its immutable source-check manifest."
+              },
+              "terminal_git_fixtures": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TerminalGitFixtures"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A closed set of terminal test repositories to preserve during a linked rename."
               },
               "worktree_id": {
                 "type": "string"
@@ -29437,6 +29717,334 @@
           "runs"
         ],
         "title": "AgedTestLogPayloads",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call test.scratch.retention.retire_aged"
+          }
+        ]
+      },
+      "description": "Retire exact verified old test output files from one terminal current scratch directory.",
+      "inputSchema": {
+        "$defs": {
+          "AgedCurrentScratchFile": {
+            "additionalProperties": false,
+            "properties": {
+              "changed_at_ns": {
+                "pattern": "^[0-9]{1,20}$",
+                "type": "string"
+              },
+              "device": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inode": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "modified_at_ns": {
+                "description": "Decimal integer string so JSON clients preserve nanosecond precision.",
+                "pattern": "^[0-9]{1,20}$",
+                "type": "string"
+              },
+              "relative_path": {
+                "description": "A positively identified output relative to the selected run's scratch directory.",
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "relative_path",
+              "device",
+              "inode",
+              "size",
+              "modified_at_ns",
+              "changed_at_ns"
+            ],
+            "type": "object"
+          },
+          "ScratchDirectoryIdentity": {
+            "additionalProperties": false,
+            "properties": {
+              "device": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inode": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "device",
+              "inode"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/AgedCurrentScratchFile"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "type": "array"
+          },
+          "finished_before_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "scratch": {
+            "$ref": "#/$defs/ScratchDirectoryIdentity"
+          },
+          "summary_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "worktree": {
+            "$ref": "#/$defs/ScratchDirectoryIdentity"
+          }
+        },
+        "required": [
+          "path",
+          "run_id",
+          "worktree",
+          "scratch",
+          "summary_sha256",
+          "finished_before_ms",
+          "files"
+        ],
+        "title": "RetireAgedCurrentScratch",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "AgedCurrentScratchFile": {
+                "additionalProperties": false,
+                "properties": {
+                  "changed_at_ns": {
+                    "pattern": "^[0-9]{1,20}$",
+                    "type": "string"
+                  },
+                  "device": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inode": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "modified_at_ns": {
+                    "description": "Decimal integer string so JSON clients preserve nanosecond precision.",
+                    "pattern": "^[0-9]{1,20}$",
+                    "type": "string"
+                  },
+                  "relative_path": {
+                    "description": "A positively identified output relative to the selected run's scratch directory.",
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "size": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "relative_path",
+                  "device",
+                  "inode",
+                  "size",
+                  "modified_at_ns",
+                  "changed_at_ns"
+                ],
+                "type": "object"
+              },
+              "ScratchDirectoryIdentity": {
+                "additionalProperties": false,
+                "properties": {
+                  "device": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inode": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "device",
+                  "inode"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/AgedCurrentScratchFile"
+                },
+                "maxItems": 128,
+                "minItems": 1,
+                "type": "array"
+              },
+              "finished_before_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "scratch": {
+                "$ref": "#/$defs/ScratchDirectoryIdentity"
+              },
+              "summary_sha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "worktree": {
+                "$ref": "#/$defs/ScratchDirectoryIdentity"
+              }
+            },
+            "required": [
+              "path",
+              "run_id",
+              "worktree",
+              "scratch",
+              "summary_sha256",
+              "finished_before_ms",
+              "files"
+            ],
+            "title": "RetireAgedCurrentScratch",
+            "type": "object"
+          },
+          "name": "test_scratch_retire_aged",
+          "transform": "identity"
+        }
+      ],
+      "name": "test.scratch.retention.retire_aged",
+      "outputSchema": {
+        "$defs": {
+          "AgedCurrentScratchFile": {
+            "additionalProperties": false,
+            "properties": {
+              "relative_path": {
+                "type": "string"
+              },
+              "retired_bytes": {
+                "description": "Logical bytes of the exact selected regular file when retired.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "$ref": "#/$defs/AgedCurrentScratchStatus"
+              }
+            },
+            "required": [
+              "relative_path",
+              "status",
+              "retired_bytes"
+            ],
+            "type": "object"
+          },
+          "AgedCurrentScratchStatus": {
+            "enum": [
+              "retired",
+              "missing",
+              "active",
+              "protected",
+              "too_recent",
+              "unsupported",
+              "unverified"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/AgedCurrentScratchFile"
+            },
+            "type": "array"
+          },
+          "recovery_directory": {
+            "description": "A private directory relative to the test state, retained if a replacement needs recovery.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "worktree_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worktree_id",
+          "run_id",
+          "files"
+        ],
+        "title": "AgedCurrentScratch",
         "type": "object"
       },
       "policy": {

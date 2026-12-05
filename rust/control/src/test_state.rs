@@ -20,6 +20,8 @@ use rustix::fs::{self as unix_fs, AtFlags, Dir, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
+pub(crate) mod current_scratch;
+
 pub const PLAN_FILE: &str = "check-plan.json";
 pub const REPORT_FILE: &str = "check-report.json";
 pub const SUMMARY_FILE: &str = "summary.json";
@@ -1788,6 +1790,15 @@ fn atomic_bytes(
 }
 
 fn read_json<T: DeserializeOwned>(parent: &File, name: &str) -> Result<Option<T>, TestStateError> {
+    read_json_bytes(parent, name)?
+        .map(|payload| {
+            serde_json::from_slice(&payload)
+                .map_err(|error| TestStateError::Json(error.to_string()))
+        })
+        .transpose()
+}
+
+fn read_json_bytes(parent: &File, name: &str) -> Result<Option<Vec<u8>>, TestStateError> {
     validate_atom(name)?;
     let descriptor = match unix_fs::openat(
         parent,
@@ -1817,9 +1828,7 @@ fn read_json<T: DeserializeOwned>(parent: &File, name: &str) -> Result<Option<T>
             "governed-test JSON exceeds the 2 MiB limit".into(),
         ));
     }
-    serde_json::from_slice(&payload)
-        .map(Some)
-        .map_err(|error| TestStateError::Json(error.to_string()))
+    Ok(Some(payload))
 }
 
 fn remove_child_if_present(parent: &File, name: &str) -> Result<(), TestStateError> {

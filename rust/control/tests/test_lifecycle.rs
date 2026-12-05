@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -971,11 +971,25 @@ impl LifecycleWorld {
     }
 
     fn with_docker_clock(docker: Arc<dyn DockerControl>, clock: Arc<dyn Clock>) -> Self {
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        Self::with_docker_clock_as(docker, clock, uid, gid)
+    }
+
+    fn with_docker_clock_as(
+        docker: Arc<dyn DockerControl>,
+        clock: Arc<dyn Clock>,
+        uid: u32,
+        gid: u32,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_ne!(uid, 0, "lifecycle fixture requires non-root caller");
         let temporary = tempdir().unwrap();
         let worktree = temporary.path().join("repository");
         std::fs::create_dir(&worktree).unwrap();
         assert!(
-            std::process::Command::new("git")
+            std::process::Command::new("/usr/bin/git")
                 .args(["init", "--quiet"])
                 .current_dir(&worktree)
                 .env_clear()
@@ -985,6 +999,18 @@ impl LifecycleWorld {
                 .unwrap()
                 .success()
         );
+        if rustix::process::getuid().as_raw() == 0 {
+            std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o711))
+                .unwrap();
+            assert!(
+                std::process::Command::new("/usr/bin/chown")
+                    .args(["-R", &format!("{uid}:{gid}")])
+                    .arg(&worktree)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         std::fs::write(
             worktree.join(".devcoordinator.toml"),
             r#"
@@ -1060,8 +1086,8 @@ command=["true"]
         let caller = Caller {
             via_edge: false,
             pid: 1,
-            uid: rustix::process::getuid().as_raw(),
-            gid: rustix::process::getgid().as_raw(),
+            uid,
+            gid,
             client_kind: devcoordinator2_api::ClientKind::Codex,
             model: None,
             effort: None,
@@ -1069,7 +1095,6 @@ command=["true"]
             work: None,
             identity: None,
         };
-        assert_ne!(caller.uid, 0, "lifecycle fixture requires non-root caller");
         Self {
             capacity,
             database,
@@ -1703,6 +1728,205 @@ fn interrupted_executor_retains_a_retry_receipt_without_rewriting_its_report() {
         assert_eq!(completed.proof, ApiProofKind::Retry);
         assert!(!completed.readiness_eligible);
     }
+}
+
+#[test]
+#[ignore = "requires root process visibility and an explicit non-root PostgreSQL fixture identity"]
+fn retire_old_terminal_current_scratch_keeps_source_younger_and_replaced_files() {
+    use devcoordinator2_api::params::{
+        AgedCurrentScratchFile, RetireAgedCurrentScratch, ScratchDirectoryIdentity,
+    };
+    use devcoordinator2_api::results::AgedCurrentScratchStatus as Status;
+    use devcoordinator2_executor_core::RunLogLease;
+    use std::os::unix::fs::MetadataExt;
+
+    assert_eq!(rustix::process::getuid().as_raw(), 0);
+    let uid = std::env::var("DEVCOORDINATOR2_TEST_POSTGRES_UID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let gid = std::env::var("DEVCOORDINATOR2_TEST_POSTGRES_GID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    struct RetentionClock;
+    impl Clock for RetentionClock {
+        fn now_utc(&self) -> OffsetDateTime {
+            datetime!(2026-09-10 00:00 UTC)
+        }
+    }
+    let world = LifecycleWorld::with_docker_clock_as(
+        Arc::new(FixtureDocker),
+        Arc::new(RetentionClock),
+        uid,
+        gid,
+    );
+    let registered = Registry::new(world.database.clone())
+        .register(&world.worktree, uid, gid)
+        .unwrap();
+    let store = TestRunStore;
+    let run_id = "t20260904T000000Z-scratch";
+    let prepared = store.prepare(&world.worktree, run_id, uid, gid).unwrap();
+    let mut summary = initial_summary(
+        run_id,
+        "all",
+        "2026-09-04T00:00:00Z",
+        uid,
+        "codex",
+        ProofKind::Complete,
+        Vec::new(),
+        None,
+        ValidationTier::Release,
+    );
+    devcoordinator2_control::test_state::terminal_status(
+        &mut summary,
+        TestStatus::Passed,
+        "2026-09-04T00:00:05Z".into(),
+        5.0,
+        Some(0),
+        None,
+    );
+    store
+        .write_summary(&prepared.current, &summary, uid, gid)
+        .unwrap();
+    let summary_path = prepared.current_path.join("summary.json");
+    let summary_bytes = std::fs::read(&summary_path).unwrap();
+    let scratch = prepared.current_path.join("scratch");
+    let check = scratch.join("unit");
+    std::fs::create_dir(&check).unwrap();
+    std::os::unix::fs::chown(&check, Some(uid), Some(gid)).unwrap();
+    let write = |name: &str, month_day: OffsetDateTime| {
+        let path = check.join(name);
+        let file = std::fs::File::create_new(&path).unwrap();
+        (&file).write_all(b"fixture evidence").unwrap();
+        std::os::unix::fs::chown(&path, Some(uid), Some(gid)).unwrap();
+        let stamp = std::time::UNIX_EPOCH
+            + Duration::from_secs(month_day.unix_timestamp().try_into().unwrap());
+        file.set_times(std::fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+        path
+    };
+    let old = datetime!(2026-09-04 00:00 UTC);
+    let old_output = write("old.log", old);
+    let source = write("source.rs", old);
+    let unselected = write("unselected.png", old);
+    let replaced = write("replaced.log", old);
+    let younger = write("younger.log", datetime!(2026-09-05 00:00 UTC));
+    let link = check.join("aliased.png");
+    std::os::unix::fs::symlink(&unselected, &link).unwrap();
+    let directory_identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).unwrap();
+        ScratchDirectoryIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    };
+    let select = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        let ns = |sec: i64, ns: i64| u64::try_from(sec * 1_000_000_000 + ns).unwrap();
+        AgedCurrentScratchFile {
+            relative_path: path
+                .strip_prefix(&scratch)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified_at_ns: ns(metadata.mtime(), metadata.mtime_nsec()).to_string(),
+            changed_at_ns: ns(metadata.ctime(), metadata.ctime_nsec()).to_string(),
+        }
+    };
+    let request = RetireAgedCurrentScratch {
+        path: world.worktree.to_string_lossy().into_owned(),
+        run_id: run_id.into(),
+        worktree: directory_identity(&world.worktree),
+        scratch: directory_identity(&scratch),
+        summary_sha256: lower_hex(&Sha256::digest(&summary_bytes)),
+        finished_before_ms: u64::try_from(datetime!(2026-09-05 00:00 UTC).unix_timestamp())
+            .unwrap()
+            * 1000,
+        files: [&old_output, &younger, &source, &replaced, &link]
+            .map(|path| select(path))
+            .to_vec(),
+    };
+    let copied = check.join("prior.log");
+    std::fs::rename(&replaced, &copied).unwrap();
+    write("replaced.log", old);
+    let run = |selection| {
+        world
+            .lifecycle
+            .retire_aged_current_scratch(selection)
+            .unwrap()
+    };
+    let lease = RunLogLease::acquire(&prepared.log_path, run_id).unwrap();
+    assert!(
+        run(request.clone())
+            .files
+            .iter()
+            .all(|file| file.status == Status::Active)
+    );
+    drop(lease);
+    store.remove_log_run(&world.worktree, run_id).unwrap();
+    let protected = serde_json::json!({"artifact":{"protected":true},"locator":{
+        "type":"evidence", "worktree":world.worktree, "run_id":run_id, "leaf":"run",
+    }});
+    world.database.transaction(|connection| {
+        connection.execute(
+            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+             VALUES('sa-pinned-scratch-run',$1,'evidence',1,$2,1)",
+            devcoordinator2_control::database::params![registered.repository_id, protected.to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        run(request.clone())
+            .files
+            .iter()
+            .all(|file| file.status == Status::Protected)
+    );
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "DELETE FROM storage_artifacts WHERE artifact_id='sa-pinned-scratch-run'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut changed_summary = request.clone();
+    changed_summary.summary_sha256 = "f".repeat(64);
+    assert!(
+        run(changed_summary)
+            .files
+            .iter()
+            .all(|file| file.status == Status::Unverified)
+    );
+    let result = run(request.clone());
+    assert_eq!(result.worktree_id, registered.worktree_id);
+    assert_eq!(result.recovery_directory, None);
+    assert_eq!(
+        result
+            .files
+            .iter()
+            .map(|file| file.status)
+            .collect::<Vec<_>>(),
+        [
+            Status::Retired,
+            Status::TooRecent,
+            Status::Unsupported,
+            Status::Unverified,
+            Status::Unsupported
+        ]
+    );
+    assert_eq!(result.files[0].retired_bytes, 16);
+    assert!(!old_output.exists());
+    for retained in [younger, source, replaced, unselected, link, copied] {
+        assert_eq!(std::fs::read(retained).unwrap(), b"fixture evidence");
+    }
+    assert_eq!(std::fs::read(summary_path).unwrap(), summary_bytes);
+    assert_eq!(run(request).files[0].status, Status::Missing);
 }
 
 #[test]
