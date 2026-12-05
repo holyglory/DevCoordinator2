@@ -89,6 +89,7 @@ pub(super) fn verify(
     relocated: Option<&Path>,
     components: &mut [RelocationComponent],
     allow_compose_rebind: bool,
+    inactive_history: bool,
     expected_projects: &BTreeMap<String, String>,
     current_generation: Option<u32>,
     input_context: Option<&DeploymentInputContext>,
@@ -365,6 +366,26 @@ pub(super) fn verify(
                     ))
                 })?;
                 identities.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+                if inactive_history {
+                    if !identities.is_empty()
+                        || !docker
+                            .compose_runtime_absent(deployment, &component.name, project)
+                            .map_err(|_| {
+                                DatabaseError::Domain(blocked(
+                                    "inactive deployment resource inventory is unavailable",
+                                ))
+                            })?
+                    {
+                        return Err(blocked("inactive deployment resources reappeared; retain their exact runtime binding").into());
+                    }
+                    component.runtime_fingerprint = digest(&serde_json::json!([
+                        "absent_compose",
+                        deployment,
+                        &component.name,
+                        project
+                    ]));
+                    continue;
+                }
                 if identities.is_empty() {
                     return Err(blocked(
                         "deployment Compose runtime has no verified retained containers",

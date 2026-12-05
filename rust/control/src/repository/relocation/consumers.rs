@@ -40,10 +40,10 @@ pub(super) fn require_supported_transfer(
     if copied
         && consumers
             .iter()
-            .any(|consumer| consumer.snapshot_version == 2)
+            .any(|consumer| matches!(consumer.snapshot_version, 2 | 3))
     {
         return Err(blocked(
-            "unapplied deployment drafts require an inode-preserving same-volume relocation",
+            "retained deployment inputs require an inode-preserving same-volume relocation",
         ));
     }
     Ok(())
@@ -122,7 +122,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2))
+        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2 | 3))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
@@ -476,7 +476,7 @@ pub(super) fn collect_for_at(
             }
             input_generations.push((*number, path.clone()));
         }
-        let input = inputs::verify(
+        let normal_inputs = inputs::verify(
             &source_path,
             &input_generations,
             &specification,
@@ -488,7 +488,55 @@ pub(super) fn collect_for_at(
             current_generation,
             draft_policy.scoped_configuration,
             allow_compose_rebind,
-        )?;
+        );
+        let (input, inactive_history) = match normal_inputs {
+            Ok(inputs) => (inputs, false),
+            Err(error) if allow_compose_rebind => {
+                let current_matches = current_generation.is_none_or(|current| {
+                    generations.iter().any(|generation| {
+                        generation.0 == current && generation.4 == spec_fingerprint
+                    })
+                });
+                let exact_worktree = source == "worktree"
+                    && source_path == old
+                    && input_generations
+                        .iter()
+                        .all(|(_, path)| *path == source_path);
+                let compose_only = !components.is_empty()
+                    && components.iter().all(|component| {
+                        component.kind == "compose"
+                            && component.binding_kind.as_deref() == Some("compose")
+                            && component.binding_identity.is_some()
+                    });
+                if !exact_worktree
+                    || !compose_only
+                    || !current_matches
+                    || previous_generation.is_some()
+                    || configuration_bound
+                {
+                    return Err(error);
+                }
+                let serving = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM domain_routes WHERE deployment_id=$1 AND port IS NOT NULL)",
+                    [&deployment_id],|row| row.get::<_,bool>(0),
+                )?;
+                let physical = relocated_path(old, old, relocated);
+                let missing_declaration =
+                    crate::repository_config::list_deployment_names(&physical)
+                        .is_ok_and(|names| !names.contains(&name));
+                if serving || !missing_declaration {
+                    return Err(error);
+                }
+                let Some(inputs) =
+                    inputs::inactive_source(&specification, &name, &source, old, relocated)?
+                else {
+                    return Err(error);
+                };
+                (inputs, true)
+            }
+            Err(error) => return Err(error),
+        };
+
         native::verify(
             &deployment_id,
             &owner_repository,
@@ -500,6 +548,7 @@ pub(super) fn collect_for_at(
             relocated,
             &mut components,
             allow_compose_rebind,
+            inactive_history,
             &projects,
             current_generation,
             draft_policy.inputs,
@@ -531,6 +580,10 @@ pub(super) fn collect_for_at(
             let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
             record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
         }
+        if inactive_history {
+            let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
+            record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
+        }
         consumers.push(RelocationConsumer {
             deployment_id,
             worktree_id: owner_worktree,
@@ -544,7 +597,13 @@ pub(super) fn collect_for_at(
             state,
             source,
             generation_origins,
-            snapshot_version: if input.unapplied_draft { 2 } else { 1 },
+            snapshot_version: if inactive_history {
+                3
+            } else if input.unapplied_draft {
+                2
+            } else {
+                1
+            },
             record_fingerprint,
             input_fingerprint,
             owner_uid: uid,
