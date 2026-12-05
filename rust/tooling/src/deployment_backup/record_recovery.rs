@@ -537,6 +537,19 @@ mod tests {
     fn verified_archive_restores_only_selected_stopped_metadata_and_provenance() {
         let root = tempfile::tempdir().unwrap();
         let database = Database::open(root.path().join("authority")).unwrap();
+        let schema_version = database
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT value FROM meta WHERE key='schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            schema_version,
+            devcoordinator2_api::DATABASE_SCHEMA_VERSION.to_string()
+        );
         let store = DeploymentStore::new(database.clone());
         let deployment = DeploymentStore::deployment_id(WORKTREE, "preview", "worktree");
         let other = DeploymentStore::deployment_id(WORKTREE, "other", "worktree");
