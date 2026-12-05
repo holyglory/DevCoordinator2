@@ -289,7 +289,7 @@ fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_
     let head = git(&world.old, &["rev-parse", "HEAD"]);
     world.database.transaction(|connection| {
         connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,current_generation,created_at,created_by_uid,client,updated_at) VALUES($1,$2,$3,'service','worktree','retained',$4,'degraded',1,'t',$5,'fixture','t')", (&id,&world.registered.repository_id,&world.registered.worktree_id,specification.canonical("worktree").to_string(),world.caller.uid))?;
-        connection.execute("INSERT INTO generations(deployment_id,number,commit_hash,path,fingerprint,created_at,state) VALUES($1,1,$2,$3,'retained-native-generation','t','current')", (&id,&head,world.old.to_string_lossy().into_owned()))?;
+        connection.execute("INSERT INTO generations(deployment_id,number,commit_hash,path,fingerprint,created_at,state) VALUES($1,1,$2,$3,'retained','t','current')", (&id,&head,world.old.to_string_lossy().into_owned()))?;
         connection.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,generation,binding_kind,binding_identity,updated_at) VALUES($1,'stack','compose',0,$2,'running','failed','healthy',0,'compose',$3,'t')", (&id,&fingerprint,&project))?;
         Ok(())
     }).unwrap();
@@ -321,22 +321,24 @@ fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_
     };
     let docker = DockerCli::system();
     let volume = format!("{project}_retained-absence-proof");
-    let create = docker
-        .invoke(
-            DockerInvocation::new(
-                vec![
-                    "volume".into(),
-                    "create".into(),
-                    "--label".into(),
-                    format!("com.docker.compose.project={project}").into(),
-                    volume.clone().into(),
-                ],
-                Duration::from_secs(30),
+    let create_volume = || {
+        docker
+            .invoke(
+                DockerInvocation::new(
+                    vec![
+                        "volume".into(),
+                        "create".into(),
+                        "--label".into(),
+                        format!("com.docker.compose.project={project}").into(),
+                        volume.clone().into(),
+                    ],
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
-    assert!(create.success());
+            .unwrap()
+    };
+    assert!(create_volume().success());
     let observe_volume = || {
         let output = docker
             .invoke(
@@ -359,18 +361,21 @@ fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_
     );
     assert_eq!(snapshot(), before);
     assert_eq!(observe_volume(), original_volume);
-    assert!(
-        docker
-            .invoke(
-                DockerInvocation::new(
-                    vec!["volume".into(), "rm".into(), volume.into()],
-                    Duration::from_secs(30),
+    let remove_volume = || {
+        assert!(
+            docker
+                .invoke(
+                    DockerInvocation::new(
+                        vec!["volume".into(), "rm".into(), volume.clone().into()],
+                        Duration::from_secs(30),
+                    )
+                    .unwrap()
                 )
                 .unwrap()
-            )
-            .unwrap()
-            .success()
-    );
+                .success()
+        );
+    };
+    remove_volume();
     let stopped = deployments
         .control("stop", None, None, Some(&id), None, &world.caller)
         .expect("an exactly owned, completely absent Compose runtime can be stopped without recreating missing inputs");
@@ -391,6 +396,66 @@ fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_
     assert_eq!(
         std::fs::read(world.old.join("private.env")).unwrap(),
         b"PRESERVED_INPUT=private-fixture-input\n"
+    );
+    let missing = world.old.join("compose.yaml");
+    std::fs::remove_file(&missing).unwrap();
+    let mut request = world.request.clone();
+    request.allow_stopped_compose_rebind = true;
+    let prepared = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    assert_eq!(prepared.pending_deployments, vec![id.clone()]);
+    std::fs::rename(&world.old, &world.new).unwrap();
+    git(&world.new, &["worktree", "repair"]);
+    let reference = World::reference(&prepared);
+    assert!(create_volume().success());
+    let refused = world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller);
+    remove_volume();
+    assert!(
+        refused.is_err(),
+        "a reappearing native volume must stop the move"
+    );
+    let appeared = world.new.join("compose.yaml");
+    write_owned(&appeared, "services: {}\n");
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    std::fs::remove_file(appeared).unwrap();
+    let verified = world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    assert_eq!(verified.state, "verified");
+    let committed = world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    assert_eq!(committed.state, "committed");
+    let (preserved_spec, updated_generation) = snapshot();
+    assert_eq!(preserved_spec, before.0);
+    let mut expected: serde_json::Value = serde_json::from_str(&before.1).unwrap();
+    expected["path"] = serde_json::json!(world.new);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&updated_generation).unwrap(),
+        expected
+    );
+    assert!(!world.old.exists());
+    assert!(!world.new.join("compose.yaml").exists());
+    assert_eq!(
+        std::fs::read(world.new.join("private.env")).unwrap(),
+        b"PRESERVED_INPUT=private-fixture-input\n"
+    );
+    assert!(
+        DockerCli::system()
+            .compose_container_ids(&project)
+            .unwrap()
+            .is_empty()
     );
 }
 fn one(project: &str) -> ExactContainerId {

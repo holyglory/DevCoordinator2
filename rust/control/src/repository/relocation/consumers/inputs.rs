@@ -353,6 +353,58 @@ pub(super) fn verify(
     }
 }
 
+/// A removed declaration and its saved recipe can remain as stopped history.
+/// Pin every selected regular file and every already absent saved input.
+pub(super) fn inactive_source(
+    specification: &serde_json::Value,
+    name: &str,
+    source: &str,
+    old: &Path,
+    relocated: Option<&Path>,
+) -> Result<Option<VerifiedInputs>, DatabaseError> {
+    if specification["name"].as_str() != Some(name)
+        || specification["source"].as_str() != Some(source)
+    {
+        return Ok(None);
+    }
+    let declared = crate::repository_config::decode_saved_components(&specification["components"])
+        .map_err(|_| {
+            DatabaseError::Domain(blocked("inactive deployment saved components are invalid"))
+        })?;
+    if declared.is_empty() || declared.iter().any(|c| c.kind.as_str() != "compose") {
+        return Ok(None);
+    }
+    let mut pinned = Vec::new();
+    for relative in files(specification)? {
+        let logical = old.join(&relative);
+        let physical = relocated_path(&logical, old, relocated);
+        let identity = match read_evidence(&physical)? {
+            Some(data) => {
+                if scoped_bound(&data.bytes, old, old)
+                    || scoped_bound(&data.bytes, logical.parent().unwrap(), old)
+                {
+                    return Err(blocked(
+                        "inactive deployment input contains an old absolute source reference",
+                    )
+                    .into());
+                }
+                Some((data.identity, digest(&serde_json::json!(data.bytes))))
+            }
+            None if relative == Path::new(".devcoordinator.toml") => return Ok(None),
+            None => None,
+        };
+        pinned.push((logical, identity));
+    }
+    Ok(Some(VerifiedInputs {
+        fingerprint: digest(&serde_json::json!([
+            "inactive_saved_worktree",
+            specification,
+            pinned
+        ])),
+        unapplied_draft: false,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
