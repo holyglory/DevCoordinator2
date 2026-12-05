@@ -130,8 +130,15 @@ impl Fixture {
             "DEVCOORDINATOR2_SOURCE_ROOT",
             &path_text(&old)?,
         )?;
+        // The installed release can differ from the candidate checked out at old.
+        // Failed handoffs must return this exact previously running release.
+        let original_manifest = install::read_and_verify_prior_manifest_owned(
+            &self.layout.installed_manifest,
+            self.runner.as_ref(),
+            0,
+        )?;
         self.systemctl(&["restart", &self.layout.daemon_unit])?;
-        self.wait_ping(3, &self.candidate.source_commit)?;
+        self.wait_ping(3, &original_manifest.source_commit)?;
         let helper = self.input.work_root.join("bin/fixture-client");
         let call = |operation, params| {
             client_as(
@@ -425,11 +432,12 @@ impl Fixture {
         )?;
         self.systemctl(&["start", &self.layout.daemon_unit])?;
         self.systemctl(&["start", &self.layout.edge_unit])?;
-        self.wait_ping(3, &self.candidate.source_commit)?;
-        self.edge_ping(3, &self.candidate.source_commit)?;
+        self.wait_ping(3, &original_manifest.source_commit)?;
+        self.edge_ping(3, &original_manifest.source_commit)?;
         let location =
             install::installed_location(&self.layout.installed_manifest, self.runner.as_ref())?;
         if location["source_root"].as_str() != old.to_str()
+            || location["installed_source_commit"] != original_manifest.source_commit
             || location["checkout_commit"] != self.candidate.source_commit
         {
             return Err(
@@ -496,6 +504,11 @@ impl Fixture {
             HostCutover::new_owned_checked(success.clone(), self.runner.clone(), (0, 0), true)?;
         let receipt = activate(&mut host)?;
         self.candidate.source_root = path_text(&new)?;
+        if original_manifest.source_commit != self.candidate.source_commit {
+            report
+                .checks
+                .push("distinct_installed_release_upgraded_during_canonical_source_handoff".into());
+        }
         self.wait_ping(3, &self.candidate.source_commit)?;
         self.edge_ping(3, &self.candidate.source_commit)?;
         let location =

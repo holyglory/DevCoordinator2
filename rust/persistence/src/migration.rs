@@ -20,6 +20,15 @@ impl OfflineBudget {
         )
     }
 }
+/// Time left for utilities operating on the offline verifier's private scratch database.
+/// Outside an offline migration, the caller retains its ordinary cleanup timeout.
+pub(crate) fn remaining_offline_budget() -> Option<Duration> {
+    OFFLINE_DEADLINE.with(|deadline| {
+        deadline
+            .get()
+            .map(|end| end.saturating_duration_since(Instant::now()))
+    })
+}
 impl Drop for OfflineBudget {
     fn drop(&mut self) {
         OFFLINE_DEADLINE.with(|deadline| deadline.set(self.0));

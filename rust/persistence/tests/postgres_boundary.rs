@@ -635,6 +635,13 @@ fn authority_schema_pools_timeouts_rollback_and_restart() {
     let directory = tempfile::tempdir().unwrap();
     let archive = directory.path().join("authority.pgdump");
     backup::dump(&config, &archive).unwrap();
+    // Capture only synthetic input to check the actual DROP session's effective
+    // budget for both the offline verifier and ordinary snapshot readers.
+    cluster
+        .client("postgres")
+        .unwrap()
+        .batch_execute("ALTER ROLE dc2_boundary SET log_statement='all'")
+        .unwrap();
     let archive_receipt = backup::verify_archive(&config, &archive).unwrap();
     assert!(archive_receipt.verified && archive_receipt.isolated_restore_removed);
     assert!(
@@ -733,6 +740,31 @@ fn authority_schema_pools_timeouts_rollback_and_restart() {
     })
     .unwrap();
     assert_eq!(inspected, "kept");
+    cluster
+        .client("postgres")
+        .unwrap()
+        .batch_execute("ALTER ROLE dc2_boundary RESET log_statement")
+        .unwrap();
+    let statement_log = std::fs::read_to_string(cluster.log_path()).unwrap();
+    let cleanup_budgets: Vec<u64> = statement_log
+        .lines()
+        .filter_map(|line| {
+            let (_, sql) = line.split_once("statement: SET statement_timeout=")?;
+            let (milliseconds, _) = sql.split_once("; SET lock_timeout='5s'")?;
+            milliseconds.parse().ok()
+        })
+        .collect();
+    assert!(
+        cleanup_budgets.contains(&15_000),
+        "ordinary cleanup changed"
+    );
+    assert!(
+        cleanup_budgets
+            .iter()
+            .any(|ms| (15_001..=1_800_000).contains(ms)),
+        "offline cleanup did not use the bounded verification allowance"
+    );
+
     assert!(
         cluster
             .client("postgres")

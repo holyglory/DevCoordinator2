@@ -195,10 +195,20 @@ impl OwnedSnapshot {
                 .connect(postgres::NoTls)
                 .map_err(Error::from),
         )?;
+        // DROP DATABASE may force a checkpoint before it returns. Use the remaining
+        // offline verification budget when present. Leave the existing cleanup
+        // allowance available even if earlier work exhausted that budget.
+        let ordinary = std::time::Duration::from_secs(15);
+        let timeout = crate::migration::remaining_offline_budget()
+            .unwrap_or(ordinary)
+            .max(ordinary);
         snapshot_stage(
             "cleanup_settings",
             client
-                .batch_execute("SET statement_timeout='15s'; SET lock_timeout='5s'")
+                .batch_execute(&format!(
+                    "SET statement_timeout={}; SET lock_timeout='5s'",
+                    timeout.as_millis()
+                ))
                 .map_err(Error::from),
         )?;
         // All clients owned by the inspection are already closed. Ordinary
