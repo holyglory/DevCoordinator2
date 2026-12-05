@@ -1121,3 +1121,115 @@ fn real_contained_gitlinks_do_not_acquire_cross_device_retirement_support() {
         "a refused submodule copy must not leave transfer custody"
     );
 }
+
+pub(super) fn move_private_in_linked(world: &World, old: &Path, registered: &RegisteredRepository) {
+    let source = world.old.with_file_name("linked-module-origin");
+    std::fs::create_dir(&source).unwrap();
+    own(&source);
+    git(&source, &["init", "-q", "-b", "main"]);
+    write_owned(source.join("input.txt"), "saved module input\n");
+    git(&source, &["add", "input.txt"]);
+    git(&source, &["commit", "-qm", "module input"]);
+    git(
+        old,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &format!("file://{}", source.display()),
+            "engine",
+        ],
+    );
+    write_owned(old.join("engine/input.txt"), "unique dirty module input\n");
+    write_owned(
+        old.join("engine/notes.txt"),
+        "unique untracked module input\n",
+    );
+    let new = old
+        .with_file_name("another-nesting")
+        .join("linked-plus-module");
+    std::fs::create_dir(new.parent().unwrap()).unwrap();
+    own(new.parent().unwrap());
+    let module = old.join("engine");
+    let admin = PathBuf::from(git(&module, &["rev-parse", "--absolute-git-dir"]));
+    let marker_identity = std::fs::metadata(module.join(".git")).unwrap().ino();
+    let config_identity = std::fs::metadata(admin.join("config")).unwrap().ino();
+    let marker = std::fs::read_to_string(module.join(".git")).unwrap();
+    let cfg = std::fs::read_to_string(admin.join("config")).unwrap();
+    let before = git(&module, &["status", "--short"]);
+    let head = git(&module, &["rev-parse", "HEAD"]);
+    let prior = git(&module, &["config", "--local", "--get", "core.worktree"]);
+    let key = "private-module-move";
+    let mut request = world.request.clone();
+    request.old_path = old.to_string_lossy().into();
+    request.new_path = new.to_string_lossy().into();
+    request.worktree_id = registered.worktree_id.clone();
+    request.idempotency_key = key.into();
+    request.expected_checkout_revision=world.database.read(|c|c.query_row("SELECT revision FROM project_checkouts WHERE project_id='p-relocation' AND worktree_id=$1", [&registered.worktree_id],|r|r.get(0)).map_err(DatabaseError::from)).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_prepare(request.clone(), &world.caller)
+            .is_err()
+    );
+    request.linked_private_submodule = Some("engine".into());
+    let prepared = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap();
+    let reference = World::reference(&prepared);
+    std::fs::rename(old, &new).unwrap();
+    git(&world.old, &["worktree", "repair", new.to_str().unwrap()]);
+    let moved = new.join("engine");
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    let updated = cfg.replace(
+        &format!("\tworktree = {prior}\n"),
+        &format!("\tworktree = {}\n", moved.display()),
+    );
+    assert_ne!(updated, cfg);
+    write_owned(moved.join(".git"), format!("gitdir: {}\n", admin.display()));
+    write_owned(
+        admin.join("config"),
+        format!("{updated}\n[alias]\nchanged = true\n"),
+    );
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    write_owned(admin.join("config"), updated);
+    let valid = world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    assert_eq!(valid.state, "verified");
+    let done = world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    assert_eq!(done.state, "committed");
+    assert_eq!(git(&moved, &["status", "--short"]), before);
+    assert_eq!(git(&moved, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::metadata(moved.join(".git")).unwrap().ino(),
+        marker_identity
+    );
+    assert_eq!(
+        std::fs::metadata(admin.join("config")).unwrap().ino(),
+        config_identity
+    );
+    assert_eq!(
+        std::fs::read_to_string(moved.join("input.txt")).unwrap(),
+        "unique dirty module input\n"
+    );
+    assert!(marker.starts_with("gitdir: "));
+    assert!(!old.exists());
+}

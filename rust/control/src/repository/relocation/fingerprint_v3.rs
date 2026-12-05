@@ -282,8 +282,19 @@ fn walk(
         let cohort_repair = tree
             .cohort_repairs
             .and_then(|repairs| repairs.get(&tree.physical_root.join(&child)));
+        let private_marker = tree
+            .submodules
+            .private
+            .as_ref()
+            .filter(|module| !tree.git && child == module.marker);
+        let private_config = tree
+            .submodules
+            .private
+            .as_ref()
+            .filter(|module| tree.git && child == module.config);
         let repair_pointer = cohort_repair
             .map(|repair| repair.expected.as_path())
+            .or_else(|| private_marker.map(|module| module.admin.as_path()))
             .or_else(|| {
                 tree.repair_destination
                     .filter(|_| root_marker || (tree.git && child == Path::new("gitdir")))
@@ -313,7 +324,18 @@ fn walk(
         let encoded = child.as_os_str().as_bytes();
         digest.update((encoded.len() as u64).to_be_bytes());
         digest.update(encoded);
-        hash_metadata(digest, &before, repair_pointer.is_none());
+        hash_metadata(
+            digest,
+            &before,
+            repair_pointer.is_none() || private_marker.is_some(),
+        );
+        if (private_config.is_some() || private_marker.is_some())
+            && (kind != FileType::RegularFile || before.st_nlink != 1)
+        {
+            return Err(blocked(
+                "linked module controls must be single-link regular files",
+            ));
+        }
         if let Some(expected) = repair_pointer {
             digest.update(b"\0exact-git-repair-pointer\0");
             let repair_tree = if let Some(repair) = cohort_repair {
@@ -322,17 +344,46 @@ fn walk(
                     git: !repair.gitfile,
                     ..*tree
                 }
+            } else if let Some(module) = private_marker {
+                Tree {
+                    physical_root: &module.worktree,
+                    ..*tree
+                }
             } else {
                 *tree
             };
             validate_repair_pointer(directory, name, &before, &repair_tree, expected)?;
-            if tree.cohort_repairs.is_some() {
+            if tree.cohort_repairs.is_some() || private_marker.is_some() {
                 let file = open_file(directory, name, &before)?;
                 digest.update(
                     serde_json::to_vec(&super::copy_transfer::tree::attributes(&file, None)?)
                         .map_err(|_| blocked("module repair access metadata cannot be retained"))?,
                 );
             }
+        } else if let Some(module) = private_config {
+            if before.st_size < 1 || before.st_size > 65536 {
+                return Err(blocked("private module config exceeds its review bound"));
+            }
+            let mut file = open_file(directory, name, &before)?;
+            let attrs = super::copy_transfer::tree::attributes(&file, None)?;
+            digest
+                .update(serde_json::to_vec(&attrs).map_err(|_| {
+                    blocked("private module config access metadata is unavailable")
+                })?);
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(65537)
+                .read_to_end(&mut bytes)
+                .map_err(|_| blocked("cannot read private module config"))?;
+            if bytes.len() as i64 != before.st_size
+                || !same_snapshot(
+                    &before,
+                    &unix::fstat(&file).map_err(|_| blocked("private module config changed"))?,
+                )
+            {
+                return Err(blocked("private module config changed during review"));
+            }
+            module.bind_config(&bytes, digest)?;
         } else if root_marker {
             if kind != FileType::Directory {
                 return Err(blocked("repository root Git directory changed"));
@@ -547,7 +598,25 @@ pub(super) fn fingerprint(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 3)
+    fingerprint_version(source, repository_root, native, owner, 3, None)
+}
+
+pub(super) fn fingerprint_private_module(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    version: u32,
+    module: &str,
+) -> Result<String, ProtocolError> {
+    fingerprint_version(
+        source,
+        repository_root,
+        native,
+        owner,
+        version,
+        Some(module),
+    )
 }
 
 pub(super) fn fingerprint_contained(
@@ -556,7 +625,7 @@ pub(super) fn fingerprint_contained(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 5)
+    fingerprint_version(source, repository_root, native, owner, 5, None)
 }
 
 pub(super) fn fingerprint_terminal(
@@ -565,7 +634,7 @@ pub(super) fn fingerprint_terminal(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 6)
+    fingerprint_version(source, repository_root, native, owner, 6, None)
 }
 
 pub(super) fn discover_module_group(
@@ -713,6 +782,7 @@ pub(super) fn fingerprint_terminal_retained(
     owner: (u32, u32),
     proof: &crate::storage::evidence::expired_run::Proof,
     idle_fifos: bool,
+    private: Option<&str>,
 ) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
@@ -744,7 +814,9 @@ pub(super) fn fingerprint_terminal_retained(
         deadline,
         buffer: vec![0_u8; 1024 * 1024],
     };
-    let submodules = if !linked {
+    let submodules = if let Some(module) = private {
+        submodules::Graph::capture_private(source, &git_path, module, owner, &budget)?
+    } else if !linked {
         submodules::Graph::capture(&source_directory, source, owner, &budget)?
     } else {
         submodules::Graph::default()
@@ -759,6 +831,9 @@ pub(super) fn fingerprint_terminal_retained(
     } else {
         b"full-root\0".as_slice()
     });
+    if let Some(module) = &submodules.private {
+        module.bind(&mut digest);
+    }
     hash_metadata(&mut digest, &source_metadata, true);
     hash_metadata(&mut digest, &git_metadata, true);
     terminal_ipc.bind(&mut digest)?;
@@ -823,6 +898,12 @@ pub(super) fn fingerprint_terminal_retained(
             "contained submodule identity changed during review",
         ));
     }
+    if let Some(module) = private
+        && submodules::Graph::capture_private(source, &git_path, module, owner, &budget)?
+            != submodules
+    {
+        return Err(blocked("private module source changed during review"));
+    }
     let source_after = unix::fstat(&source_directory)
         .map_err(|_| blocked("relocation source changed during review"))?;
     let git_after = unix::fstat(&git_directory)
@@ -842,6 +923,7 @@ fn fingerprint_version(
     native: &NativeIdentity,
     owner: (u32, u32),
     version: u32,
+    private: Option<&str>,
 ) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
@@ -878,7 +960,9 @@ fn fingerprint_version(
     } else {
         None
     };
-    let submodules = if version >= 5 && !linked {
+    let submodules = if let Some(module) = private {
+        submodules::Graph::capture_private(source, &git_path, module, owner, &budget)?
+    } else if version >= 5 && !linked {
         submodules::Graph::capture(&source_directory, source, owner, &budget)?
     } else {
         submodules::Graph::default()
@@ -899,6 +983,9 @@ fn fingerprint_version(
     } else {
         b"full-root\0".as_slice()
     });
+    if let Some(module) = &submodules.private {
+        module.bind(&mut digest);
+    }
     hash_metadata(&mut digest, &source_metadata, true);
     hash_metadata(&mut digest, &git_metadata, true);
     if let Some(proof) = &terminal_ipc {
@@ -966,6 +1053,12 @@ fn fingerprint_version(
         return Err(blocked(
             "contained submodule identity changed during review",
         ));
+    }
+    if let Some(module) = private
+        && submodules::Graph::capture_private(source, &git_path, module, owner, &budget)?
+            != submodules
+    {
+        return Err(blocked("private module source changed during review"));
     }
     let source_after = unix::fstat(&source_directory)
         .map_err(|_| blocked("relocation source changed during review"))?;

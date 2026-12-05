@@ -60,6 +60,10 @@ pub struct Prepare {
     /// after the retention owner has removed its raw logs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_idle_test_fifos: bool,
+    /// One tracked module whose complete Git administration lives in this
+    /// linked checkout's own private worktree directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_private_submodule: Option<String>,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
