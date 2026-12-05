@@ -645,6 +645,8 @@ struct PreparedNative {
     preserve_external_environment_reads: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_git_fixtures: Option<api::TerminalGitFixtures>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_git_input_manifest: Option<(PathBuf, api::RetainedGitInputManifest)>,
 }
 
 impl PreparedNative {
@@ -679,6 +681,30 @@ impl PreparedNative {
             );
             #[cfg(not(target_os = "linux"))]
             return Err(blocked("terminal fixture inspection requires Linux"));
+        }
+        if (self.fingerprint_version == 11) != self.retained_git_input_manifest.is_some() {
+            return Err(blocked("stored retained manifest scope changed"));
+        }
+        if let Some((original, manifest)) = &self.retained_git_input_manifest {
+            if self.terminal_git_fixtures.is_some()
+                || self.retention_receipt.is_some()
+                || self.moves_repository_root
+                || self.copied
+                || self.bind.is_some()
+                || self.module_group.is_some()
+                || self.linked_private_submodule.is_some()
+                || self.fingerprint_version != 11
+            {
+                return Err(blocked("stored terminal input manifest scope changed"));
+            }
+            return fingerprint_v3::fingerprint_manifest(
+                source,
+                repository_root,
+                identity,
+                (self.owner_uid, self.owner_gid),
+                original,
+                manifest,
+            );
         }
         if let Some(module) = &self.linked_private_submodule {
             if self.moves_repository_root
@@ -1579,6 +1605,21 @@ impl Registry {
                 "a private module requires its own linked checkout and a same-volume rename",
             ));
         }
+        if request.retained_git_input_manifest.is_some()
+            && (request.terminal_git_fixtures.is_some()
+                || moves_repository_root
+                || copied
+                || bind.is_some()
+                || request.module_member_moves.is_some()
+                || request.linked_private_submodule.is_some()
+                || retention_candidate.is_some()
+                || terminal_runtime_ipc
+                || request.preserve_idle_test_fifos)
+        {
+            return Err(blocked(
+                "a retained Git input manifest requires an independent same-volume linked checkout with no live IPC",
+            ));
+        }
         if request.preserve_external_environment_reads
             && (copied
                 || bind.is_some()
@@ -1642,6 +1683,8 @@ impl Registry {
             8
         } else if terminal_runtime_ipc {
             6
+        } else if request.retained_git_input_manifest.is_some() {
+            11
         } else if request.linked_private_submodule.is_some() {
             9
         } else if moves_repository_root && bind.is_none() {
@@ -1915,6 +1958,10 @@ impl Registry {
             linked_private_submodule: request.linked_private_submodule.clone(),
             preserve_external_environment_reads: request.preserve_external_environment_reads,
             terminal_git_fixtures: request.terminal_git_fixtures.clone(),
+            retained_git_input_manifest: request
+                .retained_git_input_manifest
+                .clone()
+                .map(|proof| (old.clone(), proof)),
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
@@ -3105,6 +3152,16 @@ mod terminal_ipc {
 #[cfg(not(target_os = "linux"))]
 mod fingerprint_v3 {
     use super::*;
+    pub(super) fn fingerprint_manifest(
+        _: &Path,
+        _: &Path,
+        _: &NativeIdentity,
+        _: (u32, u32),
+        _: &Path,
+        _: &api::RetainedGitInputManifest,
+    ) -> Result<String, ProtocolError> {
+        Err(blocked("retained Git input manifests require Linux"))
+    }
     pub(super) fn fingerprint_private_module(
         _: &Path,
         _: &Path,

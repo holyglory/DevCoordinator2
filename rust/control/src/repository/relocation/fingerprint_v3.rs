@@ -6,6 +6,7 @@ use super::*;
 use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use std::fs::File;
 
+mod manifest_git;
 mod packaged_marker;
 mod submodules;
 mod terminal_fixtures;
@@ -460,7 +461,15 @@ fn walk(
                         budget,
                         depth + 1,
                         directory_only
-                            || (!tree.ordinary && !tree.git && name == ".git" && !fixture_admin),
+                            || (!tree.ordinary
+                                && !tree.git
+                                && name == ".git"
+                                && !fixture_admin
+                                && !tree
+                                    .submodules
+                                    .manifest
+                                    .as_ref()
+                                    .is_some_and(|proof| proof.directory(&child))),
                     )?;
                 }
                 FileType::RegularFile => {
@@ -490,6 +499,13 @@ fn walk(
                     }
                     digest.update(expected.to_be_bytes());
                     let mut read = 0_u64;
+                    let expected_input = tree
+                        .submodules
+                        .manifest
+                        .as_ref()
+                        .filter(|_| !tree.git)
+                        .and_then(|proof| proof.expected(&child));
+                    let mut input_hash = expected_input.map(|_| Sha256::new());
                     loop {
                         budget.check()?;
                         let count = file
@@ -504,7 +520,18 @@ fn walk(
                             return Err(blocked("relocation source file changed during review"));
                         }
                         digest.update(&budget.buffer[..count]);
+                        if let Some(hasher) = input_hash.as_mut() {
+                            hasher.update(&budget.buffer[..count]);
+                        }
                     }
+                    if let Some(hasher) = input_hash
+                        && Some(lower_hex(&hasher.finalize()).as_str()) != expected_input
+                    {
+                        return Err(blocked(
+                            "retained Git metadata bytes differ from their completed test input manifest",
+                        ));
+                    }
+
                     let after = unix::fstat(&file)
                         .map_err(|_| blocked("relocation source file changed"))?;
                     if read != expected || !same_snapshot(&before, &after) {
@@ -640,7 +667,7 @@ pub(super) fn fingerprint(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 3, None, None)
+    fingerprint_version(source, repository_root, native, owner, 3, None, None, None)
 }
 
 pub(super) fn validate_fixture_owner(
@@ -666,6 +693,27 @@ pub(super) fn fingerprint_fixtures(
         10,
         None,
         Some(fixtures),
+        None,
+    )
+}
+
+pub(super) fn fingerprint_manifest(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    original: &Path,
+    request: &api::RetainedGitInputManifest,
+) -> Result<String, ProtocolError> {
+    fingerprint_version(
+        source,
+        repository_root,
+        native,
+        owner,
+        11,
+        None,
+        None,
+        Some((original, request)),
     )
 }
 
@@ -685,6 +733,7 @@ pub(super) fn fingerprint_private_module(
         version,
         Some(module),
         None,
+        None,
     )
 }
 
@@ -694,7 +743,7 @@ pub(super) fn fingerprint_contained(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 5, None, None)
+    fingerprint_version(source, repository_root, native, owner, 5, None, None, None)
 }
 
 pub(super) fn fingerprint_terminal(
@@ -703,7 +752,7 @@ pub(super) fn fingerprint_terminal(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 6, None, None)
+    fingerprint_version(source, repository_root, native, owner, 6, None, None, None)
 }
 
 pub(super) fn discover_module_group(
@@ -999,6 +1048,7 @@ fn fingerprint_version(
     version: u32,
     private: Option<&str>,
     fixtures: Option<&api::TerminalGitFixtures>,
+    manifest: Option<(&Path, &api::RetainedGitInputManifest)>,
 ) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
@@ -1038,13 +1088,18 @@ fn fingerprint_version(
     } else {
         None
     };
-    let submodules = if let Some(module) = private {
+    let mut submodules = if let Some(module) = private {
         submodules::Graph::capture_private(source, &git_path, module, owner, &budget)?
     } else if version >= 5 && !linked {
         submodules::Graph::capture(&source_directory, source, owner, &budget)?
     } else {
         submodules::Graph::default()
     };
+    if let Some((original, request)) = manifest {
+        submodules.manifest = Some(manifest_git::Verified::capture(
+            source, original, request, owner, &budget,
+        )?);
+    }
     let head = linked
         .then(|| checked_out_head(source, owner))
         .transpose()?;
@@ -1063,6 +1118,9 @@ fn fingerprint_version(
     } else {
         b"full-root\0".as_slice()
     });
+    if let Some(proof) = &submodules.manifest {
+        proof.bind(&mut digest);
+    }
     if let Some(set) = fixtures {
         digest.update(
             serde_json::to_vec(set)
@@ -1147,6 +1205,29 @@ fn fingerprint_version(
             != submodules
     {
         return Err(blocked("private module source changed during review"));
+    }
+    if let Some((original, request)) = manifest
+        && submodules.manifest.as_ref()
+            != Some(&manifest_git::Verified::capture(
+                source, original, request, owner, &budget,
+            )?)
+    {
+        return Err(blocked(
+            "retained manifest input custody changed during review",
+        ));
+    }
+    let source_after = unix::fstat(&source_directory)
+        .map_err(|_| blocked("relocation source changed during review"))?;
+    let git_after = unix::fstat(&git_directory)
+        .map_err(|_| blocked("Git administration changed during review"))?;
+    if !same_snapshot(&source_metadata, &source_after) || !same_snapshot(&git_metadata, &git_after)
+    {
+        return Err(blocked("relocation roots changed during review"));
+    }
+    budget.check()?;
+    if let Some(proof) = &terminal_ipc {
+        proof.unchanged(source, budget.deadline)?;
+        budget.check()?;
     }
     if let Some(spec) = fixtures
         && Some(terminal_fixtures::Verified::capture(

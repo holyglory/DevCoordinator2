@@ -267,6 +267,7 @@ fn native_shared_ancestor_claims_agree_with_storage_admission_and_preserve_real_
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
             terminal_git_fixtures: None,
+            retained_git_input_manifest: None,
             module_member_moves: None,
         };
         let prepared = registry.relocate_prepare(request, &caller);
