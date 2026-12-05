@@ -862,29 +862,6 @@ fn inactive(connection: &Connection, repository_id: &str) -> Result<(), Database
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inactive_for(
-    connection: &Connection,
-    repository_id: &str,
-    worktree_id: &str,
-    old: &Path,
-    moves_repository_root: bool,
-    paths: &[PathBuf],
-    allow_rebind: bool,
-    draft_policy: consumers::DraftPolicy<'_>,
-) -> Result<(), DatabaseError> {
-    consumers::collect_with_draft(
-        connection,
-        repository_id,
-        worktree_id,
-        old,
-        moves_repository_root,
-        None,
-        allow_rebind,
-        draft_policy,
-    )?;
-    inactive_resources(connection, repository_id, moves_repository_root, paths)
-}
-
 // The host catalog can be large while only a few resources have active use.
 // Materialize actual interest before expanding private paths and aliases. The
 // correlated OFFSET 0 keeps primary-key/resource lookups driven by those IDs
@@ -1878,7 +1855,9 @@ impl Registry {
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
             if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new,native.module_group.as_ref())?;}
             if supports_retained_history {retained_history::unchanged(connection,retained_history::Context{project:&request.project_id,repository:&repository_id,worktree:&worktree_id,old:&old,new:&new,physical:&old,owner:uid},&native.retained_history)?;}
-            inactive_for(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,&affected,native.allow_compose_rebind,native.draft_policy())?;
+            // The final consumer snapshot below compares against the independent pre-walk snapshot.
+            // Check storage while holding the same admission lock, then collect each native binding once.
+            inactive_resources(connection,&request.repository_id,native.moves_repository_root,&affected)?;
             let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
             if let Some(proof)=&native.retention_receipt {
