@@ -8,7 +8,8 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use devcoordinator2_api::results::{
-    LogCatalogReference, ProofKind as ApiProofKind, RunTerminationReason, TestStatus, TestSummary,
+    LogCatalogReference, ProofKind as ApiProofKind, RunTerminationReason,
+    TestLogFinalizationStatus, TestStatus, TestSummary,
 };
 use devcoordinator2_api::test_containers::TestContainerRecord;
 use devcoordinator2_executor_protocol::{
@@ -255,14 +256,77 @@ impl TestRunStore {
         let root = open_worktree(worktree)?;
         if let Some(run) = open_chain(&root, &[".devcoordinator", "test", "logs", "runs", run_id])?
         {
-            match unix_fs::unlinkat(&run, "finalization.pending", AtFlags::empty()) {
-                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                Err(error) => return Err(filesystem("remove finalization marker", error)),
-            }
-            run.sync_all()
-                .map_err(|error| filesystem("sync log finalization", error))?;
+            finish_log_finalization_in(&run)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn reconcile_historical_log_finalization(
+        &self,
+        worktree: &Path,
+        run_id: &str,
+        owner_uid: u32,
+    ) -> Result<TestLogFinalizationStatus, TestStateError> {
+        use TestLogFinalizationStatus as Status;
+        validate_run_id(run_id)?;
+        let root = open_worktree(worktree)?;
+        let Some(run) = open_chain(&root, &[".devcoordinator", "test", "logs", "runs", run_id])?
+        else {
+            return Ok(Status::RunMissing);
+        };
+        let marker = match unix_fs::statat(&run, "finalization.pending", AtFlags::SYMLINK_NOFOLLOW)
+        {
+            Ok(marker) => marker,
+            Err(rustix::io::Errno::NOENT) => return Ok(Status::AlreadyFinalized),
+            Err(error) => return Err(errno("observe finalization marker", error)),
+        };
+        if !owned_empty_log_file(&marker, owner_uid) {
+            return Ok(Status::Unverified);
+        }
+        let lease = unix_fs::openat(
+            &run,
+            "active.lock",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|error| errno("open exact log lease", error))?;
+        let lease_stat =
+            unix_fs::fstat(&lease).map_err(|error| errno("verify log lease", error))?;
+        if !owned_empty_log_file(&lease_stat, owner_uid) {
+            return Ok(Status::Unverified);
+        }
+        match unix_fs::flock(&lease, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(Status::Active),
+            Err(error) => return Err(errno("acquire exact log lease", error)),
+        }
+
+        let Some(history) = self.find_history(worktree, run_id)? else {
+            return Ok(Status::TerminalHistoryMissing);
+        };
+        let Some(metadata) =
+            read_json::<devcoordinator2_executor_core::RunLogMetadata>(&run, "run.json")?
+        else {
+            return Ok(Status::Unverified);
+        };
+        if metadata.validate().is_err()
+            || !metadata.complete
+            || metadata.finished_at_epoch_ms.is_none()
+            || metadata.run_id != run_id
+            || metadata.test != history.test
+            || history.finished_at.is_none()
+        {
+            return Ok(Status::Unverified);
+        }
+        let current = unix_fs::statat(&run, "finalization.pending", AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| errno("recheck finalization marker", error))?;
+        if !owned_empty_log_file(&current, owner_uid)
+            || (marker.st_dev, marker.st_ino) != (current.st_dev, current.st_ino)
+        {
+            return Ok(Status::Unverified);
+        }
+        finish_log_finalization_in(&run)?;
+        Ok(Status::Reconciled)
     }
 
     pub fn remove_current(&self, worktree: &Path) -> Result<(), TestStateError> {
@@ -1815,7 +1879,23 @@ fn remove_contents(directory: &File) -> Result<(), TestStateError> {
     Ok(())
 }
 
-fn validate_run_id(value: &str) -> Result<(), TestStateError> {
+fn finish_log_finalization_in(run: &File) -> Result<(), TestStateError> {
+    match unix_fs::unlinkat(run, "finalization.pending", AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(filesystem("remove finalization marker", error)),
+    }
+    run.sync_all()
+        .map_err(|error| filesystem("sync log finalization", error))
+}
+
+fn owned_empty_log_file(metadata: &unix_fs::Stat, uid: u32) -> bool {
+    unix_fs::FileType::from_raw_mode(metadata.st_mode) == unix_fs::FileType::RegularFile
+        && metadata.st_size == 0
+        && metadata.st_nlink == 1
+        && metadata.st_uid == uid
+}
+
+pub(crate) fn validate_run_id(value: &str) -> Result<(), TestStateError> {
     if !value.is_empty()
         && value.len() <= 128
         && value.bytes().enumerate().all(|(index, byte)| {

@@ -270,6 +270,15 @@ pub struct TestHistory {
     pub limit: u16,
 }
 
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileTestLogFinalization {
+    #[schemars(length(min = 1, max = 4096))]
+    pub path: String,
+    #[schemars(length(min = 1, max = 32))]
+    pub run_ids: Vec<String>,
+}
+
 fn default_test_history_limit() -> u16 {
     20
 }

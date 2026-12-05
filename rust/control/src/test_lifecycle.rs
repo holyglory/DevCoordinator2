@@ -16,12 +16,12 @@ use tokio::sync::Notify;
 
 use crate::database::OptionalExtension;
 use devcoordinator2_api::ClientKind;
-use devcoordinator2_api::params::{RetryTest, StartTest};
+use devcoordinator2_api::params::{ReconcileTestLogFinalization, RetryTest, StartTest};
 use devcoordinator2_api::results::{
     ArtifactReceipt as ApiArtifactReceipt, CaseProjection, CheckProjection,
     DiagnosticExit as ApiDiagnosticExit, ExecutionCapacity, ExecutionLogStreamSummary,
-    ProofKind as ApiProofKind, StopTest, TestList, TestListRow, TestStarted, TestStatus,
-    TestSummary,
+    ProofKind as ApiProofKind, StopTest, TestList, TestListRow, TestLogFinalization,
+    TestLogFinalizationRun, TestLogFinalizationStatus, TestStarted, TestStatus, TestSummary,
 };
 use devcoordinator2_api::{ErrorCode, ProtocolError, recovery};
 use devcoordinator2_executor_protocol::{
@@ -1496,6 +1496,103 @@ impl TestLifecycle {
         let next_before = (start + runs.len() < records.len())
             .then(|| runs.last().expect("nonempty history page").run_id.clone());
         Ok(devcoordinator2_api::results::TestHistory { runs, next_before })
+    }
+
+    pub fn reconcile_log_finalization(
+        &self,
+        params: ReconcileTestLogFinalization,
+    ) -> Result<TestLogFinalization, ProtocolError> {
+        use TestLogFinalizationStatus as Status;
+        let run_ids = params.run_ids.iter().collect::<HashSet<_>>();
+        if run_ids.is_empty()
+            || run_ids.len() > 32
+            || run_ids.len() != params.run_ids.len()
+            || run_ids
+                .iter()
+                .any(|id| crate::test_state::validate_run_id(id).is_err())
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "Select between 1 and 32 distinct governed run IDs.",
+            ));
+        }
+        let worktree = Path::new(&params.path);
+        let (registration, uid, _) = self.inner.registry.registered_execution_source(worktree)?;
+        let worktree_id = registration.worktree_id;
+        let Some(_worktree_guard) = self
+            .inner
+            .admission
+            .try_worktree_guard(&worktree_id)
+            .map_err(admission_error)?
+        else {
+            return Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "The selected worktree is admitting another test.",
+            ));
+        };
+        let current = self
+            .inner
+            .store
+            .read_current_summary(worktree)
+            .map_err(state_error)?;
+        let active = self
+            .inner
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&worktree_id)
+            .map(|handle| handle.run_id.clone());
+        let units = self
+            .inner
+            .systemd
+            .list_matching_units(&crate::ids::unit_glob(
+                &self.inner.config.unit_prefix,
+                &worktree_id,
+            ))
+            .map_err(systemd_error)?;
+        let _retention_guard = devcoordinator2_executor_core::log_query::lock_retention(worktree)
+            .map_err(|error| match error {
+            devcoordinator2_executor_core::log_query::LogQueryError::MaintenanceBusy => {
+                ProtocolError::new(
+                    ErrorCode::Busy,
+                    "The selected worktree's logs are being maintained.",
+                )
+            }
+            _ => ProtocolError::new(
+                ErrorCode::TestLogUnavailable,
+                "The selected worktree's log retention is unavailable.",
+            ),
+        })?;
+        let runs = params
+            .run_ids
+            .into_iter()
+            .map(|run_id| {
+                let unit = crate::ids::unit_name(
+                    &self.inner.config.unit_prefix,
+                    &worktree_id,
+                    run_id.trim_start_matches('t'),
+                );
+                let status = if active.as_ref() == Some(&run_id)
+                    || current.as_ref().is_some_and(|summary| {
+                        summary.run_id == run_id && summary.status == TestStatus::Running
+                    })
+                    || units.contains(&unit)
+                    || self
+                        .inner
+                        .container_service
+                        .has_pending_run(worktree, &run_id)
+                {
+                    Status::Active
+                } else {
+                    self.inner
+                        .store
+                        .reconcile_historical_log_finalization(worktree, &run_id, uid)
+                        .unwrap_or(Status::Unverified)
+                };
+                TestLogFinalizationRun { run_id, status }
+            })
+            .collect();
+        Ok(TestLogFinalization { worktree_id, runs })
     }
 
     pub fn current_summary_ref(

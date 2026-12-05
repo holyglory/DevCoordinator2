@@ -1089,6 +1089,31 @@ pub struct TestHistory {
     pub next_before: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestLogFinalizationStatus {
+    Reconciled,
+    AlreadyFinalized,
+    RunMissing,
+    Active,
+    TerminalHistoryMissing,
+    Unverified,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestLogFinalizationRun {
+    pub run_id: String,
+    pub status: TestLogFinalizationStatus,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestLogFinalization {
+    pub worktree_id: String,
+    pub runs: Vec<TestLogFinalizationRun>,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredEvidenceSummary {

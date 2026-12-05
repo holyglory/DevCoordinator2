@@ -8,8 +8,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use devcoordinator2_api::ErrorCode;
-use devcoordinator2_api::params::{RetryTest, StartTest, ValidationTier as ApiValidationTier};
-use devcoordinator2_api::results::{ProofKind as ApiProofKind, StopTest, TestStarted, TestStatus};
+use devcoordinator2_api::params::{
+    ReconcileTestLogFinalization, RetryTest, StartTest, ValidationTier as ApiValidationTier,
+};
+use devcoordinator2_api::results::{
+    ProofKind as ApiProofKind, StopTest, TestLogFinalizationStatus, TestStarted, TestStatus,
+};
 use devcoordinator2_control::access::Caller;
 use devcoordinator2_control::capacity::{CapacityBroker, HostMemory};
 use devcoordinator2_control::config::Config;
@@ -1699,6 +1703,174 @@ fn interrupted_executor_retains_a_retry_receipt_without_rewriting_its_report() {
         assert_eq!(completed.proof, ApiProofKind::Retry);
         assert!(!completed.readiness_eligible);
     }
+}
+
+#[test]
+fn reconcile_finalization_preserves_payload_and_unselected_or_unverified_runs() {
+    use TestLogFinalizationStatus as Status;
+    use devcoordinator2_executor_core::log_query::{LogPruneRequest, retention_runs};
+    use devcoordinator2_executor_core::{
+        LeafLogMetadata, LeafSelector, RunLogLease, RunLogMetadata,
+    };
+    use devcoordinator2_executor_protocol::{LogPhase, LogStream};
+    let world = LifecycleWorld::new();
+    let registration = Registry::new(world.database.clone())
+        .register(&world.worktree, world.caller.uid, world.caller.gid)
+        .unwrap();
+    let store = TestRunStore;
+    let ids = (1..=6)
+        .map(|number| format!("t20260904T000000Z-{number:06x}"))
+        .collect::<Vec<_>>();
+    let stream_selector =
+        LeafSelector::new(Some("unit".into()), LogPhase::Case, Some("old-case".into())).unwrap();
+    let mut held = None;
+    for (index, id) in ids.iter().enumerate() {
+        let prepared = store
+            .prepare(&world.worktree, id, world.caller.uid, world.caller.gid)
+            .unwrap();
+        let mut summary = initial_summary(
+            id,
+            "all",
+            "2026-09-04T00:00:00Z",
+            world.caller.uid,
+            "codex",
+            ProofKind::Complete,
+            Vec::new(),
+            None,
+            ValidationTier::Release,
+        );
+        devcoordinator2_control::test_state::terminal_status(
+            &mut summary,
+            TestStatus::Passed,
+            "2026-09-04T00:00:05Z".into(),
+            5.0,
+            Some(0),
+            None,
+        );
+        if index != 2 {
+            store
+                .record_history(
+                    &world.worktree,
+                    &summary,
+                    world.caller.uid,
+                    world.caller.gid,
+                )
+                .unwrap();
+        }
+        let lease = RunLogLease::acquire(&prepared.log_path, id).unwrap();
+        let started_at_epoch_ms = (datetime!(2026-09-04 00:00 UTC).unix_timestamp() as u64) * 1000;
+        lease
+            .publish_run_metadata(&RunLogMetadata {
+                schema: 2,
+                run_id: id.clone(),
+                test: "all".into(),
+                started_at_epoch_ms,
+                finished_at_epoch_ms: Some(started_at_epoch_ms + 4000),
+                status: RunStatus::Passed,
+                complete: index != 3,
+            })
+            .unwrap();
+        let mut stdout = lease
+            .create_stream(stream_selector.clone(), LogStream::Stdout)
+            .unwrap();
+        stdout.write_all(b"retained fixture payload\n").unwrap();
+        stdout.seal().unwrap();
+        lease
+            .create_stream(stream_selector.clone(), LogStream::Stderr)
+            .unwrap()
+            .seal()
+            .unwrap();
+        lease
+            .publish_leaf_metadata(&LeafLogMetadata {
+                schema: 2,
+                selector: stream_selector.clone(),
+                status: LeafStatus::Passed,
+                exit: DiagnosticExit {
+                    code: Some(0),
+                    signal: None,
+                },
+                started_at_epoch_ms,
+                finished_at_epoch_ms: Some(started_at_epoch_ms + 3000),
+                process_started: true,
+                complete: true,
+                structured_evidence_formats: Vec::new(),
+                structured_evidence_count: 0,
+            })
+            .unwrap();
+        if index == 1 {
+            held = Some(lease);
+        }
+    }
+    let active_unit = devcoordinator2_control::ids::unit_name(
+        "devcoordinator2-test",
+        &registration.worktree_id,
+        ids[4].trim_start_matches('t'),
+    );
+    world.systemd.seed_unit(&active_unit, world.caller.uid);
+    let run_root = world.worktree.join(".devcoordinator/test/logs/runs");
+    let inventory = || {
+        retention_runs(
+            &world.worktree,
+            &LogPruneRequest {
+                schema: 2,
+                repository_id: registration.repository_id.clone(),
+                max_age_seconds: 24 * 3600,
+                case_depth: 3,
+                active_run_id: None,
+            },
+        )
+        .unwrap()
+    };
+    assert!(inventory().iter().all(|run| run.active));
+    let reconcile = |run_ids| {
+        world
+            .lifecycle
+            .reconcile_log_finalization(ReconcileTestLogFinalization {
+                path: world.worktree.to_string_lossy().into_owned(),
+                run_ids,
+            })
+            .unwrap()
+    };
+    let result = reconcile(ids[..5].to_vec());
+    assert_eq!(result.worktree_id, registration.worktree_id);
+    assert_eq!(
+        result.runs.iter().map(|run| run.status).collect::<Vec<_>>(),
+        [
+            Status::Reconciled,
+            Status::Active,
+            Status::TerminalHistoryMissing,
+            Status::Unverified,
+            Status::Active,
+        ]
+    );
+    assert!(
+        inventory()
+            .iter()
+            .any(|run| run.run_id == ids[0] && !run.active && run.eligible)
+    );
+    assert!(!run_root.join(&ids[0]).join("finalization.pending").exists());
+    for id in &ids[1..] {
+        assert!(
+            run_root.join(id).join("finalization.pending").exists(),
+            "{id}"
+        );
+    }
+    for id in &ids {
+        assert_eq!(
+            std::fs::read(
+                run_root
+                    .join(id)
+                    .join("checks/unit/cases/old-case/stdout.log")
+            )
+            .unwrap(),
+            b"retained fixture payload\n"
+        );
+    }
+    assert_eq!(
+        reconcile(vec![ids[0].clone()]).runs[0].status,
+        Status::AlreadyFinalized
+    );
+    drop(held);
 }
 
 #[test]

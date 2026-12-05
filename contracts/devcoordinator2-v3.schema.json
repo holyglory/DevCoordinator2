@@ -18545,6 +18545,13 @@
           "idempotency_key": {
             "type": "string"
           },
+          "linked_private_submodule": {
+            "description": "One tracked module whose complete Git administration lives in this\nlinked checkout's own private worktree directory.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "module_member_moves": {
             "description": "Explicit version-7 owner/module closure. None retains the original\nrequest bytes and semantics; an empty list can select retained history.",
             "items": {
@@ -18560,6 +18567,10 @@
           },
           "old_path": {
             "type": "string"
+          },
+          "preserve_idle_test_fifos": {
+            "description": "Preserve only birth-time-pinned, idle debugger FIFOs in a terminal run\nafter the retention owner has removed its raw logs.",
+            "type": "boolean"
           },
           "project_id": {
             "type": "string"
@@ -18623,6 +18634,13 @@
               "idempotency_key": {
                 "type": "string"
               },
+              "linked_private_submodule": {
+                "description": "One tracked module whose complete Git administration lives in this\nlinked checkout's own private worktree directory.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "module_member_moves": {
                 "description": "Explicit version-7 owner/module closure. None retains the original\nrequest bytes and semantics; an empty list can select retained history.",
                 "items": {
@@ -18638,6 +18656,10 @@
               },
               "old_path": {
                 "type": "string"
+              },
+              "preserve_idle_test_fifos": {
+                "description": "Preserve only birth-time-pinned, idle debugger FIFOs in a terminal run\nafter the retention owner has removed its raw logs.",
+                "type": "boolean"
               },
               "project_id": {
                 "type": "string"
@@ -29090,6 +29112,137 @@
         "idempotent": true,
         "role": "administrator",
         "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call test.log.finalization.reconcile"
+          }
+        ]
+      },
+      "description": "Reconcile pending log finalization for exact terminal runs in one registered worktree without deleting payloads.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "run_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "run_ids"
+        ],
+        "title": "ReconcileTestLogFinalization",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "run_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "path",
+              "run_ids"
+            ],
+            "title": "ReconcileTestLogFinalization",
+            "type": "object"
+          },
+          "name": "test_log_finalization_reconcile",
+          "transform": "identity"
+        }
+      ],
+      "name": "test.log.finalization.reconcile",
+      "outputSchema": {
+        "$defs": {
+          "TestLogFinalizationRun": {
+            "additionalProperties": false,
+            "properties": {
+              "run_id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/TestLogFinalizationStatus"
+              }
+            },
+            "required": [
+              "run_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          "TestLogFinalizationStatus": {
+            "enum": [
+              "reconciled",
+              "already_finalized",
+              "run_missing",
+              "active",
+              "terminal_history_missing",
+              "unverified"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/$defs/TestLogFinalizationRun"
+            },
+            "type": "array"
+          },
+          "worktree_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worktree_id",
+          "runs"
+        ],
+        "title": "TestLogFinalization",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
       },
       "transport": {
         "longRunning": false,
