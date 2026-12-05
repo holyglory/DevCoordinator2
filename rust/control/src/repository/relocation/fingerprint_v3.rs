@@ -55,6 +55,7 @@ struct Tree<'a> {
     submodules: &'a submodules::Graph,
     ordinary: bool,
     history_owner: Option<u32>,
+    project_data: Option<&'a std::cell::Cell<bool>>,
     terminal_ipc: Option<&'a super::terminal_ipc::Observation>,
     terminal_fixtures: Option<&'a terminal_fixtures::Verified>,
     cohort_repairs: Option<&'a std::collections::BTreeMap<PathBuf, super::cohort::Repair>>,
@@ -207,9 +208,11 @@ fn walk(
     }
     let directory_before =
         unix::fstat(directory).map_err(|_| blocked("relocation directory metadata unavailable"))?;
-    let directory_attributes = (tree.cohort_repairs.is_some() || tree.terminal_fixtures.is_some())
-        .then(|| super::copy_transfer::tree::attributes(directory, None))
-        .transpose()?;
+    let directory_attributes = (tree.cohort_repairs.is_some()
+        || tree.terminal_fixtures.is_some()
+        || tree.project_data.is_some())
+    .then(|| super::copy_transfer::tree::attributes(directory, None))
+    .transpose()?;
     if let Some(attributes) = &directory_attributes {
         digest.update(
             serde_json::to_vec(attributes)
@@ -244,6 +247,12 @@ fn walk(
             ));
         }
         let child = relative.join(name);
+        if name == ".git"
+            && let Some(alias) = tree.project_data
+        {
+            // Preserve previous absolute names of any embedded historical Git administration.
+            alias.set(true);
+        }
         if tree.git && !tree.ordinary && name.as_bytes().ends_with(b".lock") {
             return Err(blocked("a Git lock still uses this repository"));
         }
@@ -475,7 +484,8 @@ fn walk(
                 FileType::RegularFile => {
                     let mut file = open_file(directory, name, &before)?;
                     let attributes = (tree.cohort_repairs.is_some()
-                        || tree.terminal_fixtures.is_some())
+                        || tree.terminal_fixtures.is_some()
+                        || tree.project_data.is_some())
                     .then(|| super::copy_transfer::tree::attributes(&file, None))
                     .transpose()?;
                     if let Some(attributes) = &attributes {
@@ -545,7 +555,10 @@ fn walk(
                     }
                 }
                 FileType::Symlink => {
-                    if tree.cohort_repairs.is_some() || tree.terminal_fixtures.is_some() {
+                    if tree.cohort_repairs.is_some()
+                        || tree.terminal_fixtures.is_some()
+                        || tree.project_data.is_some()
+                    {
                         digest.update(
                             serde_json::to_vec(&super::copy_transfer::tree::attributes(
                                 directory,
@@ -558,6 +571,28 @@ fn walk(
                     }
                     let target = unix::readlinkat(directory, name, Vec::new())
                         .map_err(|_| blocked("relocation symlink changed"))?;
+                    if let Some(alias) = tree.project_data {
+                        let raw = Path::new(std::ffi::OsStr::from_bytes(target.as_bytes()));
+                        if raw.is_absolute() {
+                            alias.set(true);
+                        } else {
+                            let mut depth = relative.components().count();
+                            for component in raw.components() {
+                                match component {
+                                    std::path::Component::Normal(_) => depth += 1,
+                                    std::path::Component::ParentDir => {
+                                        depth = depth.checked_sub(1).ok_or_else(|| blocked("relative project data link leaves the directory being moved"))?;
+                                    }
+                                    std::path::Component::CurDir => {}
+                                    _ => {
+                                        return Err(blocked(
+                                            "project data symlink cannot be resolved",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     digest.update((target.as_bytes().len() as u64).to_be_bytes());
                     digest.update(target.as_bytes());
                 }
@@ -810,6 +845,7 @@ pub(super) fn fingerprint_cohort(
             submodules: &graph,
             ordinary: false,
             history_owner: None,
+            project_data: None,
             terminal_ipc: None,
             terminal_fixtures: None,
             cohort_repairs: Some(&inputs.repairs),
@@ -831,6 +867,7 @@ pub(super) fn fingerprint_cohort(
             submodules: &graph,
             ordinary: false,
             history_owner: None,
+            project_data: None,
             terminal_ipc: None,
             terminal_fixtures: None,
             cohort_repairs: Some(&inputs.repairs),
@@ -863,6 +900,7 @@ pub(super) fn fingerprint_cohort(
                 submodules: &submodules::Graph::default(),
                 ordinary: false,
                 history_owner: None,
+                project_data: None,
                 terminal_ipc: None,
                 terminal_fixtures: None,
                 cohort_repairs: Some(&inputs.repairs),
@@ -969,6 +1007,7 @@ pub(super) fn fingerprint_terminal_retained(
             submodules: &submodules,
             ordinary: false,
             history_owner: None,
+            project_data: None,
             terminal_ipc: Some(&terminal_ipc),
             terminal_fixtures: None,
             cohort_repairs: None,
@@ -994,6 +1033,7 @@ pub(super) fn fingerprint_terminal_retained(
             submodules: &submodules,
             ordinary: false,
             history_owner: None,
+            project_data: None,
             terminal_ipc: None,
             terminal_fixtures: None,
             cohort_repairs: None,
@@ -1148,6 +1188,7 @@ fn fingerprint_version(
             submodules: &submodules,
             ordinary: false,
             history_owner: None,
+            project_data: None,
             terminal_ipc: terminal_ipc.as_ref(),
             terminal_fixtures: terminal_fixtures.as_ref(),
             cohort_repairs: None,
@@ -1174,6 +1215,7 @@ fn fingerprint_version(
             submodules: &submodules,
             ordinary: false,
             history_owner: None,
+            project_data: None,
             terminal_ipc: None,
             terminal_fixtures: None,
             cohort_repairs: None,
@@ -1259,14 +1301,24 @@ fn fingerprint_version(
 /// Complete, path-independent content and inode proof for one preserved bind
 /// payload. Ordinary files named `.git` or `*.lock` have no Git meaning here.
 pub(super) fn payload(path: &Path) -> Result<String, ProtocolError> {
-    payload_mode(path, None)
+    payload_mode(path, None, None)
 }
 
 pub(super) fn ordinary_history(path: &Path, owner: u32) -> Result<String, ProtocolError> {
-    payload_mode(path, Some(owner))
+    payload_mode(path, Some(owner), None)
 }
 
-fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, ProtocolError> {
+pub(super) fn project_data(path: &Path) -> Result<(String, bool), ProtocolError> {
+    let preserve_lookup = std::cell::Cell::new(false);
+    let digest = payload_mode(path, None, Some(&preserve_lookup))?;
+    Ok((digest, preserve_lookup.get()))
+}
+
+fn payload_mode(
+    path: &Path,
+    history_owner: Option<u32>,
+    project_data: Option<&std::cell::Cell<bool>>,
+) -> Result<String, ProtocolError> {
     let parent = path
         .parent()
         .ok_or_else(|| blocked("bind payload has no physical parent"))?;
@@ -1330,6 +1382,7 @@ fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, Proto
                     submodules: &submodules::Graph::default(),
                     ordinary: true,
                     history_owner,
+                    project_data,
                     terminal_ipc: None,
                     terminal_fixtures: None,
                     cohort_repairs: None,
