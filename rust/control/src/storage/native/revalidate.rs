@@ -74,23 +74,13 @@ fn regular_input(path: &Path) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn repository_dependency_baseline(
+fn verify_repository_checkout(
     record: &Record,
     path: &Path,
     root: &Path,
     git: Option<&Path>,
     context: &Context,
-) -> Result<String, ProtocolError> {
-    if record.artifact.kind != api::Kind::DependencyCache
-        || record.artifact.effect != api::Effect::Rebuildable
-        || record.discovered_effect != api::Effect::Rebuildable
-        || record.artifact.ownership != "cleanup_owned"
-        || !record.disposal_approved
-        || record.artifact.group_id.is_some()
-        || path.file_name().and_then(|name| name.to_str()) != Some("node_modules")
-    {
-        return Err(blocked("repository_dependency_scope_unverified"));
-    }
+) -> Result<(), ProtocolError> {
     let main = git.ok_or_else(|| blocked("repository_dependency_scope_unverified"))?;
     let root_text = root
         .to_str()
@@ -138,6 +128,85 @@ fn repository_dependency_baseline(
     if fs::identity(&common(root)?)? != fs::identity(&common(main)?)? {
         return Err(blocked("repository_dependency_scope_unverified"));
     }
+    Ok(())
+}
+
+pub(super) fn adopted_cargo_target(record: &Record) -> bool {
+    matches!(&record.locator, Locator::Directory {path, root, git_root: Some(_), ..}
+        if path.parent() == Some(root.as_path()) && path.file_name().is_some_and(|name| name == "target"))
+        && record.artifact.kind == api::Kind::BuildOutput
+        && record.discovered_effect == api::Effect::Rebuildable
+        && record.artifact.group_id.is_none()
+        && supports_revalidation(record)
+}
+
+pub(super) fn cargo_baseline(
+    record: &Record,
+    path: &Path,
+    root: &Path,
+    git: Option<&Path>,
+    context: &Context,
+) -> Result<String, ProtocolError> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+    let invalid = || blocked("repository_cargo_scope_unverified");
+    verify_repository_checkout(record, path, root, git, context)?;
+    regular_input(&root.join("Cargo.toml"))?;
+    regular_input(&path.join(".rustc_info.json"))?;
+    if git_bytes(root, &["ls-files", "-z", "--", "Cargo.toml"], context)? != b"Cargo.toml\0"
+        || git_bytes(root, &["check-ignore", "--", "target"], context)? != b"target\n"
+    {
+        return Err(invalid());
+    }
+    const SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let directory = fs::open_directory(path)?;
+    let mut tag = std::fs::File::from(
+        openat(
+            &directory,
+            "CACHEDIR.TAG",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|_| invalid())?,
+    );
+    if !tag.metadata().map_err(|_| invalid())?.is_file() {
+        return Err(invalid());
+    }
+    let mut signature = [0; 43];
+    tag.read_exact(&mut signature).map_err(|_| invalid())?;
+    if &signature != SIGNATURE {
+        return Err(invalid());
+    }
+    let manifest = git_bytes(root, &["hash-object", "--", "Cargo.toml"], context)?;
+    Ok(hash(
+        json(&(
+            root,
+            fs::identity(path)?,
+            &record.artifact.repository_id,
+            manifest,
+        ))?
+        .as_bytes(),
+    ))
+}
+
+fn repository_dependency_baseline(
+    record: &Record,
+    path: &Path,
+    root: &Path,
+    git: Option<&Path>,
+    context: &Context,
+) -> Result<String, ProtocolError> {
+    if record.artifact.kind != api::Kind::DependencyCache
+        || record.artifact.effect != api::Effect::Rebuildable
+        || record.discovered_effect != api::Effect::Rebuildable
+        || record.artifact.ownership != "cleanup_owned"
+        || !record.disposal_approved
+        || record.artifact.group_id.is_some()
+        || path.file_name().and_then(|name| name.to_str()) != Some("node_modules")
+    {
+        return Err(blocked("repository_dependency_scope_unverified"));
+    }
+    verify_repository_checkout(record, path, root, git, context)?;
     let package_root = path
         .parent()
         .ok_or_else(|| blocked("repository_dependency_scope_unverified"))?;
@@ -282,6 +351,9 @@ impl HostBackend {
             let main = git.ok_or_else(|| blocked("git_owner_unknown"))?;
             self.revalidation_membership(record, path, main, context)?;
             return self.worktree_baseline(path, main, context);
+        }
+        if adopted_cargo_target(record) {
+            return cargo_baseline(record, path, root, git, context);
         }
         if record.artifact.kind == api::Kind::DependencyCache
             && path.file_name().and_then(|name| name.to_str()) == Some("node_modules")
