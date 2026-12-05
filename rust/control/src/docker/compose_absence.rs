@@ -96,13 +96,14 @@ fn clear<D: DockerControl + ?Sized>(
     component: &str,
     project: &str,
     deadline: Instant,
+    retained: Option<&ExactContainerId>,
 ) -> Result<bool, DockerError> {
     for resource in ["container", "network", "volume"] {
         let inventory = observe(docker, listing(resource, false), deadline)?;
-        if rows(&inventory, resource)?
-            .iter()
-            .any(|(_, value)| belongs(value, project))
-        {
+        if rows(&inventory, resource)?.iter().any(|(id, value)| {
+            belongs(value, project)
+                && !(resource == "container" && retained.is_some_and(|c| c.as_str() == id))
+        }) {
             return Ok(false);
         }
         // Cover renamed labeled objects as well as legacy name-only objects.
@@ -120,7 +121,10 @@ fn clear<D: DockerControl + ?Sized>(
                 args.extend(["--filter".into(), format!("label={label}").into()]);
             }
             let output = observe(docker, args, deadline)?;
-            if !output.is_empty() {
+            if !output.is_empty()
+                && !(resource == "container"
+                    && retained.is_some_and(|c| output.lines().eq([c.as_str()])))
+            {
                 // Even malformed/nonmatching output is not an absence proof.
                 return Ok(false);
             }
@@ -134,6 +138,18 @@ pub(super) fn prove<D: DockerControl + ?Sized>(
     deployment: &str,
     component: &str,
     project: &str,
+) -> Result<bool, DockerError> {
+    except_observed(docker, deployment, component, project, None)
+}
+
+/// Read-only relocation proof. The caller separately pins the complete
+/// inspection and requires the one named, stopped container to remain unchanged.
+pub(crate) fn except_observed<D: DockerControl + ?Sized>(
+    docker: &D,
+    deployment: &str,
+    component: &str,
+    project: &str,
+    retained: Option<&ExactContainerId>,
 ) -> Result<bool, DockerError> {
     validate_compose_project(project)?;
     if project != compose_project(deployment, component) {
@@ -156,7 +172,7 @@ pub(super) fn prove<D: DockerControl + ?Sized>(
     };
     let original = endpoint(deadline)?;
     for _ in 0..2 {
-        if !clear(docker, deployment, component, project, deadline)? {
+        if !clear(docker, deployment, component, project, deadline, retained)? {
             return Ok(false);
         }
     }

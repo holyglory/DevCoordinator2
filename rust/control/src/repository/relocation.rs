@@ -647,6 +647,8 @@ struct PreparedNative {
     terminal_git_fixtures: Option<api::TerminalGitFixtures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_git_input_manifest: Option<(PathBuf, api::RetainedGitInputManifest)>,
+    #[serde(default)]
+    preserve_inactive_finite_compose: bool,
 }
 
 impl PreparedNative {
@@ -749,6 +751,10 @@ impl PreparedNative {
         }
     }
 
+    fn requires_original_read_alias(&self) -> bool {
+        self.preserve_external_environment_reads || self.preserve_inactive_finite_compose
+    }
+
     fn verify_previous_read_alias(&self, old: &Path, new: &Path) -> Result<String, ProtocolError> {
         let alias = std::fs::symlink_metadata(old)
             .map_err(|_| blocked("the exact previous source read locator is missing"))?;
@@ -759,7 +765,10 @@ impl PreparedNative {
             || self.copied
             || self.bind.is_some()
             || !self.moves_repository_root
-            || !self.consumers.iter().any(|c| c.snapshot_version == 4)
+            || !self.consumers.iter().any(|c| {
+                (self.preserve_external_environment_reads && c.snapshot_version == 4)
+                    || (self.preserve_inactive_finite_compose && c.snapshot_version == 5)
+            })
         {
             return Err(blocked(
                 "the old source read locator must be the same owner's direct symlink to the exact new repository",
@@ -779,6 +788,7 @@ impl PreparedNative {
                 .then_some(&self.test_input_references),
             allow_unbound_failed_process: self.allow_unbound_failed_process,
             preserve_external_environment_reads: self.preserve_external_environment_reads,
+            preserve_inactive_finite_compose: self.preserve_inactive_finite_compose,
         }
     }
 
@@ -1298,7 +1308,7 @@ fn inactive_at(
     consumers::assert_supported(&observed, &native.consumers).map_err(DatabaseError::Domain)?;
     let old = Path::new(&receipt.old_path);
     let new = Path::new(&receipt.new_path);
-    let alias = (native.preserve_external_environment_reads && physical_target == new)
+    let alias = (native.requires_original_read_alias() && physical_target == new)
         .then(|| {
             native
                 .verify_previous_read_alias(old, new)
@@ -1518,7 +1528,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1620,8 +1630,11 @@ impl Registry {
                 "a retained Git input manifest requires an independent same-volume linked checkout with no live IPC",
             ));
         }
-        if request.preserve_external_environment_reads
+        if (request.preserve_external_environment_reads || request.preserve_inactive_finite_compose)
             && (copied
+                || (request.preserve_inactive_finite_compose
+                    && (request.preserve_external_environment_reads
+                        || request.allow_stopped_compose_rebind))
                 || bind.is_some()
                 || !moves_repository_root
                 || request.linked_private_submodule.is_some()
@@ -1726,6 +1739,7 @@ impl Registry {
                         allow_unbound_failed_process: true,
                         preserve_external_environment_reads: request
                             .preserve_external_environment_reads,
+                        preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
                     },
                 )
             })
@@ -1743,6 +1757,15 @@ impl Registry {
             ));
         }
 
+        if request.preserve_inactive_finite_compose
+            && !consumer_snapshots
+                .iter()
+                .any(|snapshot| snapshot.snapshot_version == 5)
+        {
+            return Err(blocked(
+                "the preserved old source path requires a verified inactive finite Compose deployment",
+            ));
+        }
         let test_input_references = test_input_references
             .into_inner()
             .map_err(|_| blocked("test input snapshot is unavailable"))?;
@@ -1962,6 +1985,7 @@ impl Registry {
                 .retained_git_input_manifest
                 .clone()
                 .map(|proof| (old.clone(), proof)),
+            preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
@@ -2160,7 +2184,7 @@ impl Registry {
                 .map_err(db_error)?;
         }
         mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
-        if native.preserve_external_environment_reads {
+        if native.requires_original_read_alias() {
             native.verify_previous_read_alias(old, new)?;
         } else if !crate::storage::fs::absent(old)?
             && (!native.copied
@@ -2475,7 +2499,7 @@ impl Registry {
             None
         };
         let now = timestamp()?;
-        if stored.native.preserve_external_environment_reads {
+        if stored.native.requires_original_read_alias() {
             stored.native.verify_previous_read_alias(
                 Path::new(&stored.receipt.old_path),
                 Path::new(&stored.receipt.new_path),
@@ -2501,7 +2525,7 @@ impl Registry {
                 let changed=connection.execute("UPDATE repositories SET root_path=$1 WHERE repository_id=$2 AND root_path=$3",(&receipt.new_path,&receipt.repository_id,&receipt.old_path))?;
                 if changed!=1 {return Err(blocked("registered repository root changed before relocation commit").into());}
             }
-            if stored.native.preserve_external_environment_reads {stored.native.verify_previous_read_alias(Path::new(&receipt.old_path),Path::new(&receipt.new_path)).map_err(DatabaseError::Domain)?;}
+            if stored.native.requires_original_read_alias() {stored.native.verify_previous_read_alias(Path::new(&receipt.old_path),Path::new(&receipt.new_path)).map_err(DatabaseError::Domain)?;}
             rebind_native(connection,receipt,&stored.native,&target)?;
             let now_ms=OffsetDateTime::now_utc().unix_timestamp_nanos().max(0) as u64/1_000_000;
             if let Some(group)=&stored.native.module_group { group.repair_stale_artifacts(connection, now_ms)?; }
