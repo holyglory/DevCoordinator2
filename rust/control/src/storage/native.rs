@@ -352,6 +352,11 @@ impl Backend for HostBackend {
                         return Err(blocked("configured_root_identity_changed"));
                     }
                 }
+                let cargo_target = revalidate::adopted_cargo_target(r);
+                if cargo_target {
+                    revalidate::cargo_baseline(r, path, root, git_root.as_deref(), context)?;
+                }
+                let closed_links_allowed = adopted_generated || cargo_target;
                 let native_backup =
                     native_backup_generation(path, root, r.artifact.kind, &self.config);
                 validate_path(path, &self.config, native_backup, &self.database)?;
@@ -430,7 +435,7 @@ impl Backend for HostBackend {
                 if r.artifact.kind != api::Kind::Worktree
                     && supports_revalidation(r)
                     && measured.multiply_linked
-                    && !adopted_generated
+                    && !closed_links_allowed
                 {
                     return Err(blocked("external_alias"));
                 }
@@ -484,7 +489,7 @@ impl Backend for HostBackend {
                     return Err(blocked("mounted_path"));
                 }
                 #[cfg(target_os = "linux")]
-                if adopted_generated && measured.multiply_linked {
+                if closed_links_allowed && measured.multiply_linked {
                     let (fresh, proof) = fs::measure_closed_links(path)?;
                     if fresh.protected_metadata {
                         return Err(blocked("protected_source_or_credentials"));
@@ -555,7 +560,9 @@ impl Backend for HostBackend {
                     )
                 } else {
                     #[cfg(target_os = "linux")]
-                    if revalidate::adopted_generated(r, context) {
+                    if revalidate::adopted_generated(r, context)
+                        || revalidate::adopted_cargo_target(r)
+                    {
                         return fs::remove_generated_tree(path, (*device, *inode), |identities| {
                             if processes_reference_with_identities(&r.private_aliases, identities)?
                             {

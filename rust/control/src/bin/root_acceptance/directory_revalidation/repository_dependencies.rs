@@ -4,7 +4,8 @@ use super::super::*;
 pub(super) fn run(world: &mut World) -> Result<(), String> {
     world.write_config("schema = 2\n")?;
     super::super::storage_cases::start_fixture_engine(world)?;
-    world.write_owned(".gitignore", "frontend/node_modules/\n")?;
+    world.write_owned(".gitignore", "frontend/node_modules/\n/target/\n")?;
+    world.write_owned("Cargo.toml", "[workspace]\nmembers = []\n")?;
     world.write_owned(
         "frontend/package.json",
         r#"{"name":"native-dependency-fixture","version":"1.0.0","private":true}"#,
@@ -13,6 +14,7 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
     world.git(&[
         "add",
         ".gitignore",
+        "Cargo.toml",
         ".devcoordinator.toml",
         "frontend/package.json",
         "frontend/package-lock.json",
@@ -238,5 +240,89 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
     world
         .measurements
         .insert("repository_dependency_refusal_classes".into(), 6);
+    verify_cargo_target(world, &repository, &linked)
+}
+
+fn verify_cargo_target(world: &World, repository: &str, linked: &Path) -> Result<(), String> {
+    let target = linked.join("target");
+    fs::create_dir(&target).map_err(|error| error.to_string())?;
+    let marker = target.join("CACHEDIR.TAG");
+    let payload = target.join("built-object");
+    let alias = target.join("built-object-link");
+    let cache_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n# Cargo cache directory tag\n";
+    let rustc_info = target.join(".rustc_info.json");
+    fs::write(&rustc_info, b"{}").map_err(|error| error.to_string())?;
+    fs::write(&marker, cache_tag).map_err(|error| error.to_string())?;
+    fs::write(&payload, [37; 8192]).map_err(|error| error.to_string())?;
+    fs::hard_link(&payload, &alias).map_err(|error| error.to_string())?;
+    for path in [&target, &marker, &payload, &rustc_info] {
+        chown_path(path, world.harness.caller_uid, world.harness.caller_gid)?;
+    }
+    let inventory = super::super::storage_cases::scanned(world, repository, "linked-cargo-target")?;
+    let original = inventory["artifacts"]
+        .as_array()
+        .ok_or("missing Cargo inventory")?
+        .iter()
+        .find(|row| row["name"] == "target" && row["kind"] == "build_output")
+        .ok_or("Cargo target missing from discovery")?;
+    let adopted = data(&world.call("storage.register", json!({
+        "artifact_id":original["artifact_id"], "expected_revision":original["revision"],
+        "repository_id":repository, "effect":"rebuildable", "reason":"Retire the exact generated Cargo fixture"
+    }))?)?.clone();
+    let id = adopted["artifact_id"]
+        .as_str()
+        .ok_or("missing Cargo artifact ID")?;
+    let refresh = |key| -> Result<(Value, Value), String> {
+        let current = world.call("storage.artifact.get", json!({"artifact_id":id}))?;
+        super::super::storage_cases::refreshed_target(world, data(&current)?, key)
+    };
+    fs::write(&marker, b"wrong signature").map_err(|error| error.to_string())?;
+    let (job, _) = refresh("invalid-cargo-tag")?;
+    ensure!(
+        job["state"] == "failed" && job["error_code"] == "repository_cargo_scope_unverified",
+        "invalid Cargo marker result: {}",
+        bounded_json(&job)
+    );
+    fs::write(&marker, cache_tag).map_err(|error| error.to_string())?;
+    let outside = world.base.join("saved-cargo-object");
+    fs::hard_link(&payload, &outside).map_err(|error| error.to_string())?;
+    let (job, _) = refresh("external-cargo-alias")?;
+    ensure!(
+        job["state"] == "failed" && job["error_code"] == "external_alias",
+        "external Cargo hardlink result: {}",
+        bounded_json(&job)
+    );
+    fs::remove_file(outside).map_err(|error| error.to_string())?;
+    let (job, observed) = refresh("valid-cargo-target")?;
+    ensure!(
+        job["state"] == "completed" && observed["deletable"] == true,
+        "ignored Cargo target could not be retired: {}",
+        bounded_json(&job)
+    );
+    let plan = data(&world.call("storage.cleanup.plan", json!({"artifact_ids":[id]}))?)?.clone();
+    ensure!(
+        plan["ready"] == true,
+        "Cargo retirement plan failed: {}",
+        bounded_json(&plan)
+    );
+    let start = data(&world.call(
+        "storage.cleanup.start",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"retire-cargo-target"}),
+    )?)?
+    .clone();
+    let done = super::super::storage_cases::wait_job(
+        world,
+        start["job_id"]
+            .as_str()
+            .ok_or("missing Cargo cleanup job")?,
+    )?;
+    ensure!(
+        done["state"] == "completed"
+            && !target.exists()
+            && linked.join("Cargo.toml").is_file()
+            && linked.join(".git").is_file(),
+        "Cargo cleanup failed or affected the checkout: {}",
+        bounded_json(&done)
+    );
     Ok(())
 }
