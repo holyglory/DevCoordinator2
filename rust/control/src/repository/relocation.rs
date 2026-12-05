@@ -639,6 +639,8 @@ struct PreparedNative {
     retention_receipt: Option<crate::storage::evidence::expired_run::Proof>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_idle_test_fifos: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_private_submodule: Option<String>,
 }
 
 impl PreparedNative {
@@ -648,6 +650,24 @@ impl PreparedNative {
         repository_root: &Path,
         identity: &NativeIdentity,
     ) -> Result<String, ProtocolError> {
+        if let Some(module) = &self.linked_private_submodule {
+            if self.moves_repository_root
+                || self.copied
+                || self.bind.is_some()
+                || self.module_group.is_some()
+                || !matches!(self.fingerprint_version, 6 | 9)
+            {
+                return Err(blocked("stored linked module scope changed"));
+            }
+            return fingerprint_v3::fingerprint_private_module(
+                source,
+                repository_root,
+                identity,
+                (self.owner_uid, self.owner_gid),
+                self.fingerprint_version,
+                module,
+            );
+        }
         if (self.fingerprint_version == 7) != self.module_group.is_some() {
             return Err(blocked("stored module cohort profile is inconsistent"));
         }
@@ -1493,6 +1513,16 @@ impl Registry {
             && terminal_ipc::prepare(&old)?;
         #[cfg(not(target_os = "linux"))]
         let terminal_runtime_ipc = false;
+        if request.linked_private_submodule.is_some()
+            && (copied
+                || bind.is_some()
+                || moves_repository_root
+                || request.module_member_moves.is_some())
+        {
+            return Err(blocked(
+                "a private module requires its own linked checkout and a same-volume rename",
+            ));
+        }
         let module_group = if let Some(members) = &request.module_member_moves {
             if copied
                 || bind.is_some()
@@ -1523,6 +1553,8 @@ impl Registry {
             8
         } else if terminal_runtime_ipc {
             6
+        } else if request.linked_private_submodule.is_some() {
+            9
         } else if moves_repository_root && bind.is_none() {
             5
         } else {
@@ -1779,6 +1811,7 @@ impl Registry {
             allow_unbound_failed_process: !copied,
             retention_receipt: None,
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
+            linked_private_submodule: request.linked_private_submodule.clone(),
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
@@ -1812,6 +1845,7 @@ impl Registry {
                     .as_ref()
                     .ok_or_else(|| blocked("retired terminal run proof is missing"))?,
                 native.preserve_idle_test_fifos,
+                native.linked_private_submodule.as_deref(),
             )?
         } else {
             native.fingerprint(&old, &native.repository_root, &native.identity)?
@@ -2102,6 +2136,7 @@ impl Registry {
                     .as_ref()
                     .ok_or_else(|| blocked("retired terminal run proof is missing"))?,
                 native.preserve_idle_test_fifos,
+                native.linked_private_submodule.as_deref(),
             )?
         } else {
             native.fingerprint(new, &expected_root, &identity)?
@@ -2410,6 +2445,7 @@ impl Registry {
                     .as_ref()
                     .ok_or_else(|| blocked("retired terminal proof missing"))?,
                 stored.native.preserve_idle_test_fifos,
+                stored.native.linked_private_submodule.as_deref(),
             )?;
             if observed != stored.receipt.fingerprint {
                 return Err(blocked(
@@ -2957,6 +2993,16 @@ mod terminal_ipc {
 #[cfg(not(target_os = "linux"))]
 mod fingerprint_v3 {
     use super::*;
+    pub(super) fn fingerprint_private_module(
+        _: &Path,
+        _: &Path,
+        _: &NativeIdentity,
+        _: (u32, u32),
+        _: u32,
+        _: &str,
+    ) -> Result<String, ProtocolError> {
+        Err(blocked("private module source relocation requires Linux"))
+    }
     pub(super) fn fingerprint_terminal_retained(
         _: &Path,
         _: &Path,
@@ -2964,6 +3010,7 @@ mod fingerprint_v3 {
         _: (u32, u32),
         _: &crate::storage::evidence::expired_run::Proof,
         _: bool,
+        _: Option<&str>,
     ) -> Result<String, ProtocolError> {
         Err(blocked(
             "retained terminal IPC is unavailable on this platform",

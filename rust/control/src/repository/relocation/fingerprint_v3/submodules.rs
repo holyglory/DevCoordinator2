@@ -2,6 +2,7 @@
 //! administration moves inside this same canonical source. No pointer repair,
 //! checkout, fetch, deinitialization or copy-retirement exception is performed.
 use super::*;
+mod linked;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Component;
 
@@ -29,6 +30,7 @@ fn snapshot(m: &Stat) -> Snapshot {
 
 #[derive(Default, Eq, PartialEq)]
 pub(super) struct Graph {
+    pub(super) private: Option<linked::PrivateModule>,
     markers: BTreeSet<PathBuf>,
     administration: BTreeSet<PathBuf>,
     snapshots: BTreeMap<PathBuf, Snapshot>,

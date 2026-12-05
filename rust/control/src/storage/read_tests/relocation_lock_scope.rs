@@ -264,6 +264,7 @@ fn native_shared_ancestor_claims_agree_with_storage_admission_and_preserve_real_
             idempotency_key: format!("native-lock-{case}"),
             allow_stopped_compose_rebind: false,
             preserve_idle_test_fifos: false,
+            linked_private_submodule: None,
             module_member_moves: None,
         };
         let prepared = registry.relocate_prepare(request, &caller);

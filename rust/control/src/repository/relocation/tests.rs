@@ -184,6 +184,7 @@ impl World {
             idempotency_key: "move-source-v1".into(),
             allow_stopped_compose_rebind: false,
             preserve_idle_test_fifos: false,
+            linked_private_submodule: None,
             module_member_moves: None,
         };
         Self {
@@ -342,8 +343,8 @@ fn real_git_linked_move_preserves_the_canonical_checkout_and_both_identities() {
         .register(&new, world.caller.uid, world.caller.gid)
         .unwrap();
     assert_eq!(
-        (current.repository_id, current.worktree_id),
-        (linked.repository_id, linked.worktree_id)
+        (&current.repository_id, &current.worktree_id),
+        (&linked.repository_id, &linked.worktree_id)
     );
     let canonical = world
         .registry
@@ -358,6 +359,7 @@ fn real_git_linked_move_preserves_the_canonical_checkout_and_both_identities() {
         std::fs::read_to_string(world.old.join("tracked.txt")).unwrap(),
         "valuable dirty work\n"
     );
+    submodules::move_private_in_linked(&world, &new, &current);
 }
 
 #[test]
