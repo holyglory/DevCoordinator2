@@ -643,6 +643,8 @@ struct PreparedNative {
     linked_private_submodule: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_external_environment_reads: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_git_fixtures: Option<api::TerminalGitFixtures>,
 }
 
 impl PreparedNative {
@@ -652,6 +654,32 @@ impl PreparedNative {
         repository_root: &Path,
         identity: &NativeIdentity,
     ) -> Result<String, ProtocolError> {
+        if (self.fingerprint_version == 10) != self.terminal_git_fixtures.is_some() {
+            return Err(blocked("stored terminal Git fixture scope changed"));
+        }
+        if let Some(fixtures) = &self.terminal_git_fixtures {
+            if self.moves_repository_root
+                || self.copied
+                || self.bind.is_some()
+                || self.module_group.is_some()
+                || self.retention_receipt.is_some()
+                || self.linked_private_submodule.is_some()
+            {
+                return Err(blocked(
+                    "terminal Git fixtures need an isolated linked rename",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            return fingerprint_v3::fingerprint_fixtures(
+                source,
+                repository_root,
+                identity,
+                (self.owner_uid, self.owner_gid),
+                fixtures,
+            );
+            #[cfg(not(target_os = "linux"))]
+            return Err(blocked("terminal fixture inspection requires Linux"));
+        }
         if let Some(module) = &self.linked_private_submodule {
             if self.moves_repository_root
                 || self.copied
@@ -1586,7 +1614,27 @@ impl Registry {
         } else {
             None
         };
-        let fingerprint_version = if module_group.is_some() {
+        if let Some(fixtures) = &request.terminal_git_fixtures {
+            if copied
+                || bind.is_some()
+                || moves_repository_root
+                || module_group.is_some()
+                || retention_candidate.is_some()
+                || terminal_runtime_ipc
+                || request.linked_private_submodule.is_some()
+            {
+                return Err(blocked(
+                    "terminal Git fixtures need an isolated linked rename",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            fingerprint_v3::validate_fixture_owner(&old, (uid, gid), fixtures)?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(blocked("terminal fixture inspection requires Linux"));
+        }
+        let fingerprint_version = if request.terminal_git_fixtures.is_some() {
+            10
+        } else if module_group.is_some() {
             7
         } else if copied {
             4
@@ -1866,6 +1914,7 @@ impl Registry {
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
             linked_private_submodule: request.linked_private_submodule.clone(),
             preserve_external_environment_reads: request.preserve_external_environment_reads,
+            terminal_git_fixtures: request.terminal_git_fixtures.clone(),
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(

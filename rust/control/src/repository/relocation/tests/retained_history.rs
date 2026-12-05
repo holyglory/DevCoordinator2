@@ -4,12 +4,8 @@
 use super::*;
 use crate::systemd::SystemdControl;
 
-fn retain_terminal_run(world: &World, nested: &Path) -> RegisteredRepository {
-    let registered = world.add_linked(nested);
-    write_owned(
-        nested.join(".devcoordinator.toml"),
-        "schema=2\n[[test.quick.check]]\nname='proof'\ntier='development'\ncommand=['/usr/bin/true']\n",
-    );
+/// Submit only an isolated test-world declaration and wait for its native run and log finalization.
+pub(super) fn run_fixture_test(world: &World, nested: &Path) {
     let configuration = super::deployment_journey::config(world);
     let capacity = crate::capacity::CapacityBroker::new(
         world.database.clone(),
@@ -98,6 +94,15 @@ fn retain_terminal_run(world: &World, nested: &Path) -> RegisteredRepository {
     runtime.block_on(server).unwrap().unwrap();
     drop(cleanup);
     drop(lifecycle);
+}
+
+fn retain_terminal_run(world: &World, nested: &Path) -> RegisteredRepository {
+    let registered = world.add_linked(nested);
+    write_owned(
+        nested.join(".devcoordinator.toml"),
+        "schema=2\n[[test.quick.check]]\nname='proof'\ntier='development'\ncommand=['/usr/bin/true']\n",
+    );
+    run_fixture_test(world, nested);
     let retained = world._temporary.path().join("saved-terminal-data");
     std::fs::create_dir(&retained).unwrap();
     own(&retained);

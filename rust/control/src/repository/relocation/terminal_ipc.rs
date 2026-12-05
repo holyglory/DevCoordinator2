@@ -71,7 +71,11 @@ fn fail() -> ProtocolError {
     blocked("terminal test runtime IPC ownership or state cannot be proven")
 }
 
-fn read_regular(directory: &File, name: &str, owner: (u32, u32)) -> Result<Vec<u8>, ProtocolError> {
+pub(super) fn read_regular(
+    directory: &File,
+    name: &str,
+    owner: (u32, u32),
+) -> Result<Vec<u8>, ProtocolError> {
     let file = File::from(
         unix::openat(
             directory,

@@ -41,6 +41,23 @@ pub struct ModuleHistory {
     pub recorded_head: Option<String>,
 }
 
+/// A named local Git fixture created in a governed check's scratch directory.
+/// Both locations are relative to the run's scratch root.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalGitFixture {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalGitFixtures {
+    pub run_id: String,
+    pub repositories: Vec<TerminalGitFixture>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Prepare {
@@ -67,6 +84,9 @@ pub struct Prepare {
     /// Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_external_environment_reads: bool,
+    /// A closed set of terminal test repositories to preserve during a linked rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_git_fixtures: Option<TerminalGitFixtures>,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

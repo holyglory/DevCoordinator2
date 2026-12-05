@@ -8,6 +8,7 @@ use std::fs::File;
 
 mod packaged_marker;
 mod submodules;
+mod terminal_fixtures;
 
 const MAX_ENTRIES: u64 = 1_000_000;
 const MAX_NAME_BYTES: u64 = 256 * 1024 * 1024;
@@ -54,6 +55,7 @@ struct Tree<'a> {
     ordinary: bool,
     history_owner: Option<u32>,
     terminal_ipc: Option<&'a super::terminal_ipc::Observation>,
+    terminal_fixtures: Option<&'a terminal_fixtures::Verified>,
     cohort_repairs: Option<&'a std::collections::BTreeMap<PathBuf, super::cohort::Repair>>,
 }
 
@@ -204,9 +206,8 @@ fn walk(
     }
     let directory_before =
         unix::fstat(directory).map_err(|_| blocked("relocation directory metadata unavailable"))?;
-    let directory_attributes = tree
-        .cohort_repairs
-        .map(|_| super::copy_transfer::tree::attributes(directory, None))
+    let directory_attributes = (tree.cohort_repairs.is_some() || tree.terminal_fixtures.is_some())
+        .then(|| super::copy_transfer::tree::attributes(directory, None))
         .transpose()?;
     if let Some(attributes) = &directory_attributes {
         digest.update(
@@ -215,7 +216,10 @@ fn walk(
         );
     }
     let entries = names(directory, budget)?;
-    if tree.history_owner.is_some()
+    if (tree.history_owner.is_some()
+        || tree
+            .terminal_fixtures
+            .is_some_and(|set| set.unexpected_admin(relative)))
         && ["HEAD", "objects", "refs"]
             .iter()
             .all(|name| entries.iter().any(|entry| entry == name))
@@ -273,6 +277,11 @@ fn walk(
                 "submodule Git administration contains an external alias",
             ));
         }
+        let fixture_admin = if let Some(fixtures) = tree.terminal_fixtures {
+            fixtures.entry(&child, &before, kind)?
+        } else {
+            false
+        };
         if directory_only && kind != FileType::Directory {
             return Err(blocked(
                 "nested Git repositories require separate reviewed relocation",
@@ -321,13 +330,23 @@ fn walk(
                 "nested Git repositories require separate reviewed relocation",
             ));
         }
+        let internal_fixture_link = if kind == FileType::Symlink
+            && let Some(group) = tree.terminal_fixtures
+        {
+            group.internal_link(tree.physical_root, &child, directory, name)?
+        } else {
+            None
+        };
         let encoded = child.as_os_str().as_bytes();
         digest.update((encoded.len() as u64).to_be_bytes());
         digest.update(encoded);
         hash_metadata(
             digest,
             &before,
-            repair_pointer.is_none() || private_marker.is_some(),
+            (repair_pointer.is_none() || private_marker.is_some())
+                && !internal_fixture_link
+                    .as_ref()
+                    .is_some_and(|link| link.rebind),
         );
         if (private_config.is_some() || private_marker.is_some())
             && (kind != FileType::RegularFile || before.st_nlink != 1)
@@ -336,7 +355,21 @@ fn walk(
                 "linked module controls must be single-link regular files",
             ));
         }
-        if let Some(expected) = repair_pointer {
+        if let Some(link) = internal_fixture_link {
+            let target = &link.target;
+            digest.update([u8::from(link.rebind)]);
+            digest.update(b"\0terminal-fixture-symlink\0");
+            digest.update((target.as_os_str().as_bytes().len() as u64).to_be_bytes());
+            digest.update(target.as_os_str().as_bytes());
+            hash_metadata(digest, &link.metadata, true);
+            digest.update(
+                serde_json::to_vec(&super::copy_transfer::tree::attributes(
+                    directory,
+                    Some((directory, name)),
+                )?)
+                .map_err(|_| blocked("fixture symlink access metadata unavailable"))?,
+            );
+        } else if let Some(expected) = repair_pointer {
             digest.update(b"\0exact-git-repair-pointer\0");
             let repair_tree = if let Some(repair) = cohort_repair {
                 Tree {
@@ -360,6 +393,14 @@ fn walk(
                         .map_err(|_| blocked("module repair access metadata cannot be retained"))?,
                 );
             }
+        } else if tree
+            .terminal_fixtures
+            .is_some_and(|group| group.is_config(&child))
+        {
+            let set = tree
+                .terminal_fixtures
+                .expect("fixture config was classified");
+            set.bind_config(tree.physical_root, &child, directory, name, &before, digest)?;
         } else if let Some(module) = private_config {
             if before.st_size < 1 || before.st_size > 65536 {
                 return Err(blocked("private module config exceeds its review bound"));
@@ -418,15 +459,16 @@ fn walk(
                         digest,
                         budget,
                         depth + 1,
-                        directory_only || (!tree.ordinary && !tree.git && name == ".git"),
+                        directory_only
+                            || (!tree.ordinary && !tree.git && name == ".git" && !fixture_admin),
                     )?;
                 }
                 FileType::RegularFile => {
                     let mut file = open_file(directory, name, &before)?;
-                    let attributes = tree
-                        .cohort_repairs
-                        .map(|_| super::copy_transfer::tree::attributes(&file, None))
-                        .transpose()?;
+                    let attributes = (tree.cohort_repairs.is_some()
+                        || tree.terminal_fixtures.is_some())
+                    .then(|| super::copy_transfer::tree::attributes(&file, None))
+                    .transpose()?;
                     if let Some(attributes) = &attributes {
                         digest.update(serde_json::to_vec(attributes).map_err(|_| {
                             blocked("module file access metadata cannot be retained")
@@ -476,7 +518,7 @@ fn walk(
                     }
                 }
                 FileType::Symlink => {
-                    if tree.cohort_repairs.is_some() {
+                    if tree.cohort_repairs.is_some() || tree.terminal_fixtures.is_some() {
                         digest.update(
                             serde_json::to_vec(&super::copy_transfer::tree::attributes(
                                 directory,
@@ -598,7 +640,33 @@ pub(super) fn fingerprint(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 3, None)
+    fingerprint_version(source, repository_root, native, owner, 3, None, None)
+}
+
+pub(super) fn validate_fixture_owner(
+    source: &Path,
+    owner: (u32, u32),
+    fixtures: &api::TerminalGitFixtures,
+) -> Result<(), ProtocolError> {
+    terminal_fixtures::Verified::capture(source, owner, fixtures, true).map(|_| ())
+}
+
+pub(super) fn fingerprint_fixtures(
+    source: &Path,
+    repository_root: &Path,
+    native: &NativeIdentity,
+    owner: (u32, u32),
+    fixtures: &api::TerminalGitFixtures,
+) -> Result<String, ProtocolError> {
+    fingerprint_version(
+        source,
+        repository_root,
+        native,
+        owner,
+        10,
+        None,
+        Some(fixtures),
+    )
 }
 
 pub(super) fn fingerprint_private_module(
@@ -616,6 +684,7 @@ pub(super) fn fingerprint_private_module(
         owner,
         version,
         Some(module),
+        None,
     )
 }
 
@@ -625,7 +694,7 @@ pub(super) fn fingerprint_contained(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 5, None)
+    fingerprint_version(source, repository_root, native, owner, 5, None, None)
 }
 
 pub(super) fn fingerprint_terminal(
@@ -634,7 +703,7 @@ pub(super) fn fingerprint_terminal(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 6, None)
+    fingerprint_version(source, repository_root, native, owner, 6, None, None)
 }
 
 pub(super) fn discover_module_group(
@@ -693,6 +762,7 @@ pub(super) fn fingerprint_cohort(
             ordinary: false,
             history_owner: None,
             terminal_ipc: None,
+            terminal_fixtures: None,
             cohort_repairs: Some(&inputs.repairs),
         },
         &mut digest,
@@ -713,6 +783,7 @@ pub(super) fn fingerprint_cohort(
             ordinary: false,
             history_owner: None,
             terminal_ipc: None,
+            terminal_fixtures: None,
             cohort_repairs: Some(&inputs.repairs),
         },
         &mut digest,
@@ -744,6 +815,7 @@ pub(super) fn fingerprint_cohort(
                 ordinary: false,
                 history_owner: None,
                 terminal_ipc: None,
+                terminal_fixtures: None,
                 cohort_repairs: Some(&inputs.repairs),
             },
             &mut digest,
@@ -849,6 +921,7 @@ pub(super) fn fingerprint_terminal_retained(
             ordinary: false,
             history_owner: None,
             terminal_ipc: Some(&terminal_ipc),
+            terminal_fixtures: None,
             cohort_repairs: None,
         },
         &mut digest,
@@ -873,6 +946,7 @@ pub(super) fn fingerprint_terminal_retained(
             ordinary: false,
             history_owner: None,
             terminal_ipc: None,
+            terminal_fixtures: None,
             cohort_repairs: None,
         },
         &mut digest,
@@ -924,6 +998,7 @@ fn fingerprint_version(
     owner: (u32, u32),
     version: u32,
     private: Option<&str>,
+    fixtures: Option<&api::TerminalGitFixtures>,
 ) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
@@ -952,6 +1027,9 @@ fn fingerprint_version(
         deadline: Instant::now() + REVIEW_TIME,
         buffer: vec![0_u8; 1024 * 1024],
     };
+    let terminal_fixtures = fixtures
+        .map(|f| terminal_fixtures::Verified::capture(source, owner, f, false))
+        .transpose()?;
     let terminal_ipc = if version == 6 {
         Some(super::terminal_ipc::Observation::capture(
             source,
@@ -971,7 +1049,9 @@ fn fingerprint_version(
         .then(|| checked_out_head(source, owner))
         .transpose()?;
     let mut digest = Sha256::new();
-    digest.update(if version == 6 {
+    digest.update(if version == 10 {
+        b"dc2-inode-preserving-relocation-v10\0".as_slice()
+    } else if version == 6 {
         b"dc2-inode-preserving-relocation-v6\0".as_slice()
     } else if version == 5 {
         b"dc2-inode-preserving-relocation-v5\0".as_slice()
@@ -983,6 +1063,12 @@ fn fingerprint_version(
     } else {
         b"full-root\0".as_slice()
     });
+    if let Some(set) = fixtures {
+        digest.update(
+            serde_json::to_vec(set)
+                .map_err(|_| blocked("terminal Git fixture set cannot be bound"))?,
+        );
+    }
     if let Some(module) = &submodules.private {
         module.bind(&mut digest);
     }
@@ -1003,6 +1089,7 @@ fn fingerprint_version(
             ordinary: false,
             history_owner: None,
             terminal_ipc: terminal_ipc.as_ref(),
+            terminal_fixtures: terminal_fixtures.as_ref(),
             cohort_repairs: None,
         },
         &mut digest,
@@ -1028,6 +1115,7 @@ fn fingerprint_version(
             ordinary: false,
             history_owner: None,
             terminal_ipc: None,
+            terminal_fixtures: None,
             cohort_repairs: None,
         },
         &mut digest,
@@ -1059,6 +1147,15 @@ fn fingerprint_version(
             != submodules
     {
         return Err(blocked("private module source changed during review"));
+    }
+    if let Some(spec) = fixtures
+        && Some(terminal_fixtures::Verified::capture(
+            source, owner, spec, false,
+        )?) != terminal_fixtures
+    {
+        return Err(blocked(
+            "terminal Git fixture set changed during inspection",
+        ));
     }
     let source_after = unix::fstat(&source_directory)
         .map_err(|_| blocked("relocation source changed during review"))?;
@@ -1151,6 +1248,7 @@ fn payload_mode(path: &Path, history_owner: Option<u32>) -> Result<String, Proto
                     ordinary: true,
                     history_owner,
                     terminal_ipc: None,
+                    terminal_fixtures: None,
                     cohort_repairs: None,
                 },
                 &mut digest,

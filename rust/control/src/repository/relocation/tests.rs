@@ -23,6 +23,7 @@ mod scoped;
 mod scoped_inputs;
 mod storage_inventory;
 mod submodules;
+mod terminal_fixtures;
 
 fn caller() -> Caller {
     assert_eq!(
@@ -186,6 +187,7 @@ impl World {
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
+            terminal_git_fixtures: None,
             module_member_moves: None,
         };
         Self {

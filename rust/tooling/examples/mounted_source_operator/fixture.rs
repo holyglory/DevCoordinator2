@@ -309,6 +309,7 @@ fn real_fstab_automount_retargets_restores_and_recovers_an_interrupted_rename() 
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
+            terminal_git_fixtures: None,
             module_member_moves: None,
             project_id: "fixture".into(),
             repository_id: "fixture".into(),

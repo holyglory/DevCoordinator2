@@ -206,6 +206,25 @@ Existing version-1 through version-4 receipts keep their original meaning.
 This submodule support does not permit cross-device copy retirement or a
 linked-checkout move whose submodule administration remains outside that move.
 
+A linked checkout containing Git repositories created by a completed test can
+use `terminal_git_fixtures` on a same-filesystem rename. Supply its exact
+`run_id` and a `repositories` list. Each item names its `path` beneath
+`.devcoordinator/test/current/scratch`. A clone with a local origin also
+names that fixture ancestor in `origin`, relative to the same scratch root.
+The retained plan, summary, report and history must identify the same terminal
+run and check. Both the fixture directory and its physical `.git` directory
+must have been created during that run. Each repository retains its files,
+objects, index, references and access metadata.
+
+After moving the linked checkout, repair the absolute local origin in its
+existing config file in place. Recreate absolute fixture symlinks at their
+original paths with the same owner, access metadata and target directory
+identities at the new location. Fixed external directory links retain their
+literal paths, symlink identities and target identities. Verify and commit
+the prepared relocation normally. A different nested registration, external
+Git administration, object alternate, active use or incomplete fixture proof
+stops the relocation. Scratch and evidence survive the rename.
+
 An owner with external module working trees can explicitly prepare a closed
 version-7 group using `module_member_moves: [{old_path, new_path}, ...]`. Each
 pair names an actual external working tree. The daemon derives the tracked
