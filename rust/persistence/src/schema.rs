@@ -121,6 +121,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "relocation_module_members",
         include_str!("../migrations/0023_relocation_module_members.sql"),
     ),
+    (
+        24,
+        "storage_relocation_lookup",
+        include_str!("../migrations/0024_storage_relocation_lookup.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

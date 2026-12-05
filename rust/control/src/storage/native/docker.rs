@@ -1,4 +1,4 @@
-use super::{HostBackend, candidate, processes_reference};
+use super::{HostBackend, processes_reference};
 use crate::database::OptionalExtension;
 use crate::docker::DockerInvocation;
 use crate::storage::{
@@ -326,7 +326,7 @@ impl HostBackend {
                 continue;
             }
             let id = s(c, "id");
-            let mut r = candidate(
+            let mut r = self.candidate(
                 api::Kind::Container,
                 api::Effect::RuntimeResource,
                 s(c, "name").trim_start_matches('/').into(),
@@ -427,7 +427,7 @@ impl HostBackend {
         for v in self.inspect_rows("volume", &volumes, VOLUME_FORMAT)? {
             let name = s(&v, "name");
             let path = PathBuf::from(s(&v, "mountpoint"));
-            let mut r = candidate(
+            let mut r = self.candidate(
                 api::Kind::Volume,
                 api::Effect::PermanentData,
                 name.into(),
@@ -656,7 +656,7 @@ impl HostBackend {
                 .first()
                 .and_then(Value::as_str)
                 .unwrap_or(id);
-            let mut r = candidate(
+            let mut r = self.candidate(
                 api::Kind::Image,
                 api::Effect::Rebuildable,
                 name.into(),
@@ -722,7 +722,7 @@ impl HostBackend {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         for network in self.inspect_rows("network", &ids, NETWORK_FORMAT)? {
-            let mut r = candidate(
+            let mut r = self.candidate(
                 api::Kind::Network,
                 api::Effect::RuntimeResource,
                 s(&network, "name").into(),
@@ -809,7 +809,7 @@ impl HostBackend {
                     .push("build_cache_identity_unverified".into());
                 continue;
             }
-            let Ok(mut record) = candidate(
+            let Ok(mut record) = self.candidate(
                 api::Kind::BuildCache,
                 api::Effect::Rebuildable,
                 "Local builder cache".into(),

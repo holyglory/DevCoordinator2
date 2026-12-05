@@ -13,7 +13,7 @@ mod sources;
 #[doc(hidden)]
 pub use super::lifecycle::{BoundCheckout, CheckoutBinding, IntegrationProof};
 use super::{
-    blocked, fs, hash, json,
+    blocked, db_error, fs, hash, json,
     model::{Context, Discovery, Locator, Record},
     stable_id, unavailable,
 };
@@ -684,79 +684,116 @@ fn generated_kind(kind: api::Kind) -> bool {
     )
 }
 
-pub(super) fn candidate(
-    kind: api::Kind,
-    effect: api::Effect,
-    name: String,
-    locator: Locator,
-    context: &Context,
-) -> Result<Record, ProtocolError> {
-    let encoded = json(&locator)?;
-    let fingerprint = hash(encoded.as_bytes());
-    let relocated_key = crate::storage::model::relocated_locator_key(&locator)?;
-    if !context.relocated_artifact_ids.contains_key(&fingerprint)
-        && relocated_key
-            .as_ref()
-            .is_some_and(|key| context.relocated_identity_conflicts.contains(key))
-    {
-        return Err(blocked("relocated_storage_identity_ambiguous"));
+impl HostBackend {
+    fn relocated_artifact_id(&self, encoded: &str) -> Result<Option<String>, ProtocolError> {
+        // The JSONB index selects the exact evidence locator or physical
+        // directory first. The history check is then an indexed lookup for
+        // that artifact. Directory root changes are allowed only for a
+        // unique match, or when the full locator resolves the ambiguity.
+        let mut matches = self.database.read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT a.artifact_id, ($1::jsonb->>'type' <> 'directory' OR (
+                     a.record_json#>>'{locator,root}' IS NOT DISTINCT FROM ($1::jsonb->>'root')
+                     AND a.record_json#>>'{locator,git_root}' IS NOT DISTINCT FROM ($1::jsonb->>'git_root')
+                 )) AS exact
+                 FROM storage_artifacts a
+                 WHERE a.removed_at_ms IS NULL AND a.record_json @> jsonb_build_object('locator',
+                     CASE WHEN $1::jsonb->>'type' = 'directory' THEN $1::jsonb - 'root' - 'git_root'
+                          ELSE $1::jsonb END)
+                 AND EXISTS (SELECT 1 FROM storage_changes s WHERE s.artifact_id=a.artifact_id
+                     AND s.kind='source_paths_relocated' OFFSET 0)
+                 ORDER BY exact DESC, a.artifact_id DESC LIMIT 2",
+            )?;
+            Ok(query.query_map([encoded], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?)
+        }).map_err(db_error)?.into_iter();
+        let Some((id, exact)) = matches.next() else {
+            return Ok(None);
+        };
+        if !exact && matches.next().is_some() {
+            return Err(blocked("relocated_storage_identity_ambiguous"));
+        }
+        Ok(Some(id))
     }
-    let id = context
-        .relocated_artifact_ids
-        .get(&fingerprint)
-        .or_else(|| {
-            relocated_key
-                .as_ref()
-                .and_then(|key| context.relocated_artifact_ids.get(key))
+
+    pub(super) fn candidate(
+        &self,
+        kind: api::Kind,
+        effect: api::Effect,
+        name: String,
+        locator: Locator,
+        context: &Context,
+    ) -> Result<Record, ProtocolError> {
+        let encoded = json(&locator)?;
+        let fingerprint = hash(encoded.as_bytes());
+        // Committing a source move can relocate directories and evidence.
+        // Native Docker and mount bindings block that move instead.
+        let relocated = match &locator {
+            Locator::Directory {
+                path,
+                device,
+                inode,
+                ..
+            } => {
+                let id = self.relocated_artifact_id(&encoded)?;
+                // A concurrent move must not make an older observation issue
+                // another ID for the former path after the database changed.
+                if fs::identity(path)? != (*device, *inode) {
+                    return Err(blocked("identity_changed"));
+                }
+                id
+            }
+            Locator::Evidence { .. } => self.relocated_artifact_id(&encoded)?,
+            Locator::Docker { .. } | Locator::Mount { .. } => None,
+        };
+        let id = relocated.unwrap_or_else(|| stable_id("sa", encoded.as_bytes()));
+        Ok(Record {
+            update_sequence: 0,
+            artifact: api::Artifact {
+                artifact_id: id.clone(),
+                revision: 1,
+                repository_id: None,
+                repository_name: None,
+                group_id: None,
+                group_name: None,
+                accounting_id: hash(id.as_bytes()),
+                name: name.chars().take(180).collect(),
+                kind,
+                effect,
+                ownership: "unknown".into(),
+                filesystem_id: None,
+                allocated_bytes: None,
+                last_used_at_ms: None,
+                observed_since_ms: context.now_ms,
+                verified_at_ms: Some(context.now_ms),
+                eligible_at_ms: None,
+                safety: api::Safety::NeedsReview,
+                reasons: Vec::new(),
+                protected: false,
+                deletable: false,
+                automatic_eligible: false,
+                dependencies: Vec::new(),
+                aliases: Vec::new(),
+                removed_at_ms: None,
+            },
+            locator,
+            resource_key: id,
+            ancestor_keys: Vec::new(),
+            fingerprint,
+            last_activity_signature: String::new(),
+            owner_deployment: None,
+            discovered_effect: effect,
+            disposal_approved: false,
+            disposal_reason: None,
+            blockers: Vec::new(),
+            recovery_lineage: None,
+            recovery_verified: false,
+            recovery_created_at_ms: None,
+            private_aliases: Vec::new(),
+            retention_eligible: false,
+            ignored_review: None,
         })
-        .cloned()
-        .unwrap_or_else(|| stable_id("sa", encoded.as_bytes()));
-    Ok(Record {
-        update_sequence: 0,
-        artifact: api::Artifact {
-            artifact_id: id.clone(),
-            revision: 1,
-            repository_id: None,
-            repository_name: None,
-            group_id: None,
-            group_name: None,
-            accounting_id: hash(id.as_bytes()),
-            name: name.chars().take(180).collect(),
-            kind,
-            effect,
-            ownership: "unknown".into(),
-            filesystem_id: None,
-            allocated_bytes: None,
-            last_used_at_ms: None,
-            observed_since_ms: context.now_ms,
-            verified_at_ms: Some(context.now_ms),
-            eligible_at_ms: None,
-            safety: api::Safety::NeedsReview,
-            reasons: Vec::new(),
-            protected: false,
-            deletable: false,
-            automatic_eligible: false,
-            dependencies: Vec::new(),
-            aliases: Vec::new(),
-            removed_at_ms: None,
-        },
-        locator,
-        resource_key: id,
-        ancestor_keys: Vec::new(),
-        fingerprint,
-        last_activity_signature: String::new(),
-        owner_deployment: None,
-        discovered_effect: effect,
-        disposal_approved: false,
-        disposal_reason: None,
-        blockers: Vec::new(),
-        recovery_lineage: None,
-        recovery_verified: false,
-        recovery_created_at_ms: None,
-        private_aliases: Vec::new(),
-        retention_eligible: false,
-        ignored_review: None,
-    })
+    }
 }
 
 pub(super) fn git_bytes(

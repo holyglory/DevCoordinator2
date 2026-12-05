@@ -1,6 +1,5 @@
 use super::{
-    Backend, HostBackend, candidate, git_bytes, git_bytes_with_stderr, processes_reference,
-    validate_path,
+    Backend, HostBackend, git_bytes, git_bytes_with_stderr, processes_reference, validate_path,
 };
 use crate::database::OptionalExtension;
 use crate::storage::{
@@ -262,7 +261,7 @@ impl HostBackend {
                 continue;
             }
             let (device, inode) = fs::identity(&entry.path())?;
-            let mut other = candidate(
+            let mut other = self.candidate(
                 api::Kind::Backup,
                 api::Effect::RecoveryCopy,
                 entry.file_name().to_string_lossy().into_owned(),
@@ -593,7 +592,7 @@ impl HostBackend {
             .unwrap_or(path.file_name().map(Path::new).unwrap_or(path))
             .to_string_lossy()
             .into_owned();
-        let mut r = candidate(
+        let mut r = self.candidate(
             kind,
             effect,
             name,

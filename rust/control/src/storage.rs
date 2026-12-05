@@ -250,7 +250,7 @@ fn resource_is_covered(
 
 fn storage_eligibility_projection() -> String {
     format!(
-        "{}, eligibility AS NOT MATERIALIZED (SELECT b.artifact_id,b.kind,b.removed_at_ms,b.base_safety,COALESCE((policy.value->>'automatic')::boolean,true) automatic,CASE WHEN b.kind='evidence' THEN NULL ELSE LEAST(18446744073709551615::numeric,GREATEST(COALESCE((b.record_json#>>'{{artifact,last_used_at_ms}}')::numeric,0),COALESCE(b.lease_used::numeric,0),(b.record_json#>>'{{artifact,observed_since_ms}}')::numeric)+LEAST(18446744073709551615::numeric,CASE WHEN b.kind IN ('build_output','dependency_cache','build_cache') THEN COALESCE((policy.value->>'cache_idle_seconds')::numeric,{cache}) ELSE COALESCE((policy.value->>'data_idle_seconds')::numeric,{data}) END*1000)) END eligible_at_ms FROM base b LEFT JOIN storage_policies local ON local.scope=b.projection_repository_id LEFT JOIN storage_policies global ON global.scope='' CROSS JOIN LATERAL(SELECT COALESCE(local.policy_json,global.policy_json) value) policy)",
+        "{}, eligibility AS NOT MATERIALIZED (SELECT b.artifact_id,b.kind,b.removed_at_ms,b.base_safety,b.projection_repository_id,COALESCE((policy.value->>'automatic')::boolean,true) automatic,CASE WHEN b.kind='evidence' THEN NULL ELSE LEAST(18446744073709551615::numeric,GREATEST(COALESCE((b.record_json#>>'{{artifact,last_used_at_ms}}')::numeric,0),COALESCE(b.lease_used::numeric,0),(b.record_json#>>'{{artifact,observed_since_ms}}')::numeric)+LEAST(18446744073709551615::numeric,CASE WHEN b.kind IN ('build_output','dependency_cache','build_cache') THEN COALESCE((policy.value->>'cache_idle_seconds')::numeric,{cache}) ELSE COALESCE((policy.value->>'data_idle_seconds')::numeric,{data}) END*1000)) END eligible_at_ms FROM base b LEFT JOIN storage_policies local ON local.scope=b.projection_repository_id LEFT JOIN storage_policies global ON global.scope='' CROSS JOIN LATERAL(SELECT COALESCE(local.policy_json,global.policy_json) value) policy)",
         storage_read_projection(),
         cache = api::CACHE_IDLE_SECONDS,
         data = api::DATA_IDLE_SECONDS
@@ -863,6 +863,15 @@ impl StorageService {
         p: api::PlanRequest,
         caller: &Caller,
     ) -> Result<api::CleanupPlan, ProtocolError> {
+        self.plan_for_repository(p, caller, None)
+    }
+
+    fn plan_for_repository(
+        &self,
+        p: api::PlanRequest,
+        caller: &Caller,
+        repository_id: Option<&str>,
+    ) -> Result<api::CleanupPlan, ProtocolError> {
         if p.artifact_ids.is_empty() || p.artifact_ids.len() > MAX_SELECTION {
             return Err(invalid("selection_requires_1_to_200_artifacts"));
         }
@@ -931,6 +940,9 @@ impl StorageService {
             let row = projected
                 .get(&id)
                 .ok_or_else(|| conflict("artifact_changed"))?;
+            if repository_id.is_some_and(|repo| row.repository_id.as_deref() != Some(repo)) {
+                return Err(blocked("automatic_cleanup_outside_scope"));
+            }
             let mut blockers = if row.deletable {
                 Vec::new()
             } else {

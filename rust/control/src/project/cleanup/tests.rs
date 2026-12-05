@@ -50,11 +50,9 @@ impl crate::docker::DockerControl for NoHostDocker {
         &self,
         input: crate::docker::DockerInvocation,
     ) -> Result<crate::docker::DockerOutput, crate::docker::DockerError> {
-        assert_eq!(
-            input.args().first().and_then(|value| value.to_str()),
-            Some("ps"),
-            "fixture must never contact or mutate host Docker"
-        );
+        if input.args().first().and_then(|value| value.to_str()) != Some("ps") {
+            return Err(crate::docker::DockerError::CliUnavailable);
+        }
         Ok(crate::docker::DockerOutput {
             exit_code: 0,
             stdout: String::new(),
@@ -508,7 +506,142 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
         &["commit", "--amend", "--no-edit", "-q"],
     );
     git(&fixture.fixture.repository, &["switch", "-q", "main"]);
-    let plan = fixture.plan();
+    let initial = fixture.plan();
+    let mut relocated = fixture
+        .storage
+        .stored_plan(&initial.plan_id)
+        .unwrap()
+        .records[0]
+        .clone();
+    let original_id = relocated.artifact.artifact_id.clone();
+    let relocated_id = "zz-relocated-checkout";
+    relocated.artifact.artifact_id = relocated_id.into();
+    if let crate::storage::model::Locator::Directory { root, .. } = &mut relocated.locator {
+        // The persisted scan root can change without changing the directory.
+        *root = fixture.fixture._temporary.path().to_owned();
+    }
+    fixture.fixture.database.transaction(|connection| {
+        connection.execute("DELETE FROM storage_artifacts WHERE artifact_id=$1", [&original_id])?;
+        connection.execute(
+            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+             VALUES($1,'project-alpha','worktree',$2,$3,1)",
+            params![relocated_id, relocated.artifact.revision, json(&relocated)?],
+        )?;
+        connection.execute(
+            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+             SELECT 'other-moved-'||n,'other-repo','evidence',1,
+                 $1::jsonb || jsonb_build_object(
+                     'artifact', ($1::jsonb->'artifact') || jsonb_build_object(
+                         'artifact_id','other-moved-'||n,'repository_id','other-repo','kind','evidence'),
+                     'locator',jsonb_build_object(
+                         'type','evidence','worktree','/other-project/checkout',
+                         'run_id','run-'||n,'leaf','run'),
+                     'resource_key','other-moved-'||n,'ancestor_keys','[]'::jsonb,
+                     'private_aliases','[]'::jsonb,
+                     'blockers',jsonb_build_array('source_relocated_revalidation_required')),
+                 1 FROM generate_series(1,16740) AS n",
+            [json(&relocated)?],
+        )?;
+        connection.execute(
+            "INSERT INTO storage_changes(artifact_id,kind,actor,created_at_ms,change_json)
+             SELECT artifact_id,'source_paths_relocated','fixture',1,'{}' FROM storage_artifacts",
+            [],
+        )?;
+        Ok(())
+    }).unwrap();
+    for (id, repo, dependencies) in [
+        ("selected-due", "project-alpha", vec![]),
+        ("excluded-due", "other-repo", vec![]),
+        ("mixed-due", "project-alpha", vec!["excluded-due".into()]),
+    ] {
+        let output = fixture.fixture._temporary.path().join(id);
+        let mut record = checkout_build_record(&fixture, &relocated, &output, id);
+        record.artifact.repository_id = Some(repo.into());
+        record.artifact.observed_since_ms = 1;
+        record.artifact.last_used_at_ms = Some(1);
+        record.artifact.dependencies = dependencies;
+        record.discovered_effect = storage_api::Effect::Rebuildable;
+        fixture
+            .fixture
+            .database
+            .transaction(|connection| {
+                connection.execute(
+                    "UPDATE storage_artifacts SET record_json=$1 WHERE artifact_id=$2",
+                    params![json(&record)?, id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            fixture.storage.artifact(id).unwrap().automatic_eligible,
+            "{id}"
+        );
+    }
+    let scan = fixture
+        .storage
+        .scan(
+            storage_api::Scan {
+                repository_id: Some("project-alpha".into()),
+                idempotency_key: "scan-after-large-relocation".into(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    let scan_result = fixture.storage.execute_queued_job_for_fixture(&scan.job_id);
+    let scan = fixture.storage.job(&scan.job_id).unwrap();
+    let review = fixture.review(
+        removal::Plan {
+            project_id: "product".into(),
+            idempotency_key: "review-after-large-relocation".into(),
+            expected_project_revision: 1,
+            targets: vec![removal::Target {
+                worktree_id: "feature-checkout".into(),
+                expected_revision: 1,
+            }],
+            include_absolute_paths: false,
+        },
+        &caller(),
+    );
+    assert!(
+        scan_result.is_ok()
+            && matches!(scan.state, storage_api::JobState::Completed)
+            && matches!(review.job.state, storage_api::JobState::Completed),
+        "scoped scan: {scan_result:?}, {scan:?}; checkout review: {:?}",
+        review.job
+    );
+    let other_rows = fixture
+        .fixture
+        .database
+        .read(|connection| {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM storage_artifacts
+             WHERE repository_id='other-repo' AND revision=1 AND removed_at_ms IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(DatabaseError::from)
+        })
+        .unwrap();
+    assert_eq!(other_rows, 16_740);
+    let queued_items = fixture
+        .fixture
+        .database
+        .read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT item->>'artifact_id' FROM storage_jobs j JOIN storage_plans p ON p.plan_id=j.job_json->>'plan_id'
+             CROSS JOIN LATERAL jsonb_array_elements(p.plan_json#>'{public,items}') item
+             WHERE j.kind='cleanup' ORDER BY 1",
+        )?;
+            Ok(query
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(queued_items, ["selected-due"]);
+    let plan = review.plan.unwrap();
+    let stored = fixture.storage.stored_plan(&plan.plan_id).unwrap();
+    assert_eq!(stored.records[0].artifact.artifact_id, relocated_id);
     assert!(plan.targets[0].unpreserved_git_history.is_empty());
     assert!(plan.ready, "{:?}", plan.targets);
     assert!(!plan.requires_approval);

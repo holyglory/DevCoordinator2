@@ -254,7 +254,7 @@ impl StorageService {
                 return Err(error);
             }
             self.finish(id, api::JobState::Completed, None)?;
-            self.queue_due_cleanup()?;
+            self.queue_due_cleanup(state.context.scan_repository_id.as_deref())?;
             *cursor = None;
             return Ok(true);
         }
@@ -453,38 +453,6 @@ impl StorageService {
             now_ms: now,
             ..Context::default()
         };
-        // Only explicitly committed relocations reuse a path-bound historical
-        // storage ID. Ordinary newly observed aliases retain normal identity.
-        let relocated=self.database.read(|connection| {
-            let mut query=connection.prepare("SELECT record_json FROM storage_artifacts a WHERE a.removed_at_ms IS NULL AND EXISTS(SELECT 1 FROM storage_changes s WHERE s.artifact_id=a.artifact_id AND s.kind='source_paths_relocated') ORDER BY a.artifact_id LIMIT 10001")?;
-            Ok(query.query_map([],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
-        }).map_err(db_error)?;
-        if relocated.len() > 10_000 {
-            return Err(unavailable("relocated_storage_catalogue_too_large"));
-        }
-        for value in relocated {
-            let record: super::model::Record = parse(&value)?;
-            if let Some(key) = super::model::relocated_locator_key(&record.locator)?
-                && !context.relocated_identity_conflicts.contains(&key)
-            {
-                if context
-                    .relocated_artifact_ids
-                    .get(&key)
-                    .is_some_and(|prior| prior != &record.artifact.artifact_id)
-                {
-                    context.relocated_artifact_ids.remove(&key);
-                    context.relocated_identity_conflicts.insert(key);
-                } else {
-                    context
-                        .relocated_artifact_ids
-                        .insert(key, record.artifact.artifact_id.clone());
-                }
-            }
-            context.relocated_artifact_ids.insert(
-                hash(json(&record.locator)?.as_bytes()),
-                record.artifact.artifact_id,
-            );
-        }
         let reviewed = self.database.read(|connection| {
             let mut query = connection.prepare(
                 "SELECT record_json FROM storage_artifacts WHERE kind='worktree' AND removed_at_ms IS NULL AND jsonb_typeof(record_json->'ignored_review')='object' ORDER BY artifact_id LIMIT 1025",
@@ -1345,10 +1313,10 @@ impl StorageService {
         )
     }
 
-    fn queue_due_cleanup(&self) -> Result<(), ProtocolError> {
+    fn queue_due_cleanup(&self, repository_id: Option<&str>) -> Result<(), ProtocolError> {
         let now = self.now_ms();
         let sql = format!(
-            "{} SELECT e.artifact_id FROM eligibility e WHERE e.removed_at_ms IS NULL AND e.base_safety='safe' AND e.automatic AND e.eligible_at_ms<=$1::bigint::numeric AND NOT EXISTS(SELECT 1 FROM storage_jobs j JOIN storage_plans p ON p.plan_id=j.job_json->>'plan_id' WHERE j.state IN ('queued','running','cancelling') AND p.plan_json @> jsonb_build_object('public',jsonb_build_object('items',jsonb_build_array(jsonb_build_object('artifact_id',e.artifact_id))))) ORDER BY CASE e.kind WHEN 'backing_directory' THEN 0 WHEN 'volume' THEN 1 ELSE 2 END,e.artifact_id LIMIT 100",
+            "{} SELECT e.artifact_id FROM eligibility e WHERE e.removed_at_ms IS NULL AND ($2::text IS NULL OR e.projection_repository_id=$2) AND e.base_safety='safe' AND e.automatic AND e.eligible_at_ms<=$1::bigint::numeric AND NOT EXISTS(SELECT 1 FROM storage_jobs j JOIN storage_plans p ON p.plan_id=j.job_json->>'plan_id' WHERE j.state IN ('queued','running','cancelling') AND p.plan_json @> jsonb_build_object('public',jsonb_build_object('items',jsonb_build_array(jsonb_build_object('artifact_id',e.artifact_id))))) ORDER BY CASE e.kind WHEN 'backing_directory' THEN 0 WHEN 'volume' THEN 1 ELSE 2 END,e.artifact_id LIMIT 100",
             super::storage_eligibility_projection()
         );
         let due = self
@@ -1356,7 +1324,9 @@ impl StorageService {
             .maintenance(|connection| {
                 let mut query = connection.prepare(&sql)?;
                 Ok(query
-                    .query_map([now], |row| row.get::<_, String>(0))?
+                    .query_map(crate::database::params![now, repository_id], |row| {
+                        row.get::<_, String>(0)
+                    })?
                     .collect::<Result<Vec<_>, _>>()?)
             })
             .map_err(db_error)?;
@@ -1367,14 +1337,18 @@ impl StorageService {
             if !self.cleanup_claimed(std::slice::from_ref(&id))?.is_empty() {
                 continue;
             }
-            let plan = self.plan(
+            let plan = match self.plan_for_repository(
                 api::PlanRequest {
                     artifact_ids: vec![id],
                     automatic: true,
                     include_persistent_data: true,
                 },
                 &caller,
-            )?;
+                repository_id,
+            ) {
+                Err(error) if error.message == "automatic_cleanup_outside_scope" => continue,
+                result => result?,
+            };
             let ids = plan
                 .items
                 .iter()
