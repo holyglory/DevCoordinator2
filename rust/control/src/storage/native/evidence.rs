@@ -1,4 +1,4 @@
-use super::{HostBackend, candidate};
+use super::HostBackend;
 use crate::storage::{
     blocked, fs,
     model::{Context, Discovery, Locator, Record},
@@ -93,7 +93,7 @@ impl WorktreeEvidence {
                 None
             }
         };
-        let mut record = candidate(
+        let mut record = backend.candidate(
             api::Kind::Evidence,
             api::Effect::RetainedEvidence,
             run.test,
@@ -104,6 +104,10 @@ impl WorktreeEvidence {
             },
             context,
         )?;
+        if fs::identity(&root).ok() != Some(run.identity) {
+            self.incomplete = true;
+            return Ok(());
+        }
         record.artifact.verified_at_ms = Some(self.observed_at_ms);
         record.artifact.repository_id = Some(self.repository.clone());
         record.artifact.repository_name = context

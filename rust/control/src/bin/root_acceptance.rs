@@ -7379,6 +7379,14 @@ fn cases() -> Vec<Case> {
             terminal_ipc::expired_long_pairs,
         ),
         (
+            "terminal_governed_dotnet_fifo_pairs_after_retention_current_directory_prefix",
+            terminal_ipc::expired_current_prefix,
+        ),
+        (
+            "terminal_governed_dotnet_fifo_pairs_after_retention_scratch_directory_prefix",
+            terminal_ipc::expired_scratch_prefix,
+        ),
+        (
             "terminal_governed_dotnet_ipc_after_retention_refuses_replaced_endpoint",
             terminal_ipc::expired_replaced,
         ),

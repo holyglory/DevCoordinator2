@@ -254,9 +254,20 @@ fn run() -> Result<i32, String> {
                     .take(107)
                     .collect(),
             ));
-            let _listener = UnixListener::bind(&socket).map_err(|e| e.to_string())?;
-            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
+            let fifo_only = argument(2, "outcome")?.ends_with("-fifo-only");
+            let listener = match UnixListener::bind(&socket) {
+                Ok(listener) => {
+                    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+                        .map_err(|e| e.to_string())?;
+                    Some(listener)
+                }
+                Err(error)
+                    if fifo_only && socket.is_dir() && error.kind() == io::ErrorKind::AddrInUse =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             for direction in ["in", "out"] {
                 let pipe = scratch.join(format!("clr-debug-pipe-{pid}-{ticks}-{direction}"));
                 let encoded = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes())
@@ -273,17 +284,13 @@ fn run() -> Result<i32, String> {
                 b"retained runtime output\n",
             )
             .map_err(|e| e.to_string())?;
-            if argument(2, "outcome")?.ends_with("-fifo-only") {
-                drop(_listener);
+            if fifo_only && let Some(listener) = listener {
+                drop(listener);
                 fs::remove_file(&socket).map_err(|e| e.to_string())?;
             }
             println!(
                 "created {} real runtime IPC entries; run evidence must survive relocation",
-                if argument(2, "outcome")?.ends_with("-fifo-only") {
-                    2
-                } else {
-                    3
-                }
+                if fifo_only { 2 } else { 3 }
             );
             Ok(i32::from(argument(2, "outcome")?.starts_with("failed")))
         }

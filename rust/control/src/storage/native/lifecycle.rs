@@ -337,7 +337,7 @@ impl HostBackend {
         snapshot: fs::CheckoutSnapshot,
         identity: (u64, u64),
     ) -> Result<(Record, BoundCheckout), ProtocolError> {
-        let mut record = candidate(
+        let mut record = self.candidate(
             api::Kind::Worktree,
             api::Effect::SourceWorktree,
             binding
