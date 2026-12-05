@@ -187,6 +187,7 @@ impl World {
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
+            retained_cwd_reader: None,
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,
@@ -491,6 +492,8 @@ fn real_git_old_copy_recovery_refuses_mutated_target_and_retains_remaining_sourc
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_git_prepare_refuses_a_process_in_the_source_then_recovers() {
+    #[cfg(target_os = "linux")]
+    verify_cwd_reader_with_native_watch();
     let world = World::new();
     let owner = &world.caller;
     let mut process = Command::new("/usr/bin/setpriv")
@@ -519,6 +522,138 @@ fn real_git_prepare_refuses_a_process_in_the_source_then_recovers() {
         .registry
         .relocate_cancel(World::reference(&prepared), &world.caller)
         .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn verify_cwd_reader_with_native_watch() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut world = World::new();
+    let watched = world.old.join(".claude");
+    std::fs::create_dir(&watched).unwrap();
+    own(&watched);
+    let watchfd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK) };
+    assert!(watchfd >= 0);
+    let mut watch = unsafe { std::fs::File::from_raw_fd(watchfd) };
+    let pathname = std::ffi::CString::new(watched.as_os_str().as_encoded_bytes()).unwrap();
+    let wd =
+        unsafe { libc::inotify_add_watch(watch.as_raw_fd(), pathname.as_ptr(), libc::IN_CREATE) };
+    assert!(wd >= 0);
+    let child = Child(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .current_dir(&world.old)
+            .uid(world.caller.uid)
+            .gid(world.caller.gid)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let procdir = PathBuf::from(format!("/proc/{pid}"));
+    let ticks = std::fs::read_to_string(procdir.join("stat"))
+        .unwrap()
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let mut reader = api::RetainedCwdReader {
+        pid,
+        start_ticks: ticks + 1,
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .into(),
+        watched_paths: vec![watched.clone()],
+    };
+    world.request.retained_cwd_reader = Some(reader.clone());
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    reader.start_ticks = ticks;
+    reader.watched_paths.clear();
+    world.request.retained_cwd_reader = Some(reader.clone());
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    reader.watched_paths.push(watched.clone());
+    world.request.retained_cwd_reader = Some(reader);
+    {
+        let open = std::fs::File::open(world.old.join("tracked.txt")).unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(open.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        let other = Child(
+            Command::new("/usr/bin/sleep")
+                .arg("300")
+                .current_dir("/")
+                .uid(world.caller.uid)
+                .gid(world.caller.gid)
+                .spawn()
+                .unwrap(),
+        );
+        drop(open);
+        let error = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap_err();
+        assert_eq!(error.message, "active_process");
+        drop(other);
+    }
+    let prepared = world.prepare();
+    let reference = World::reference(&prepared);
+    let inode = std::fs::metadata(&watched).unwrap().ino();
+    // Atomically exchange the source with a new-path symlink. Both the original
+    // path and the reader's cwd still identify the same directory.
+    std::os::unix::fs::symlink(&world.new, &world.new).unwrap();
+    std::os::unix::fs::lchown(&world.new, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    let old_name = std::ffi::CString::new(world.old.as_os_str().as_encoded_bytes()).unwrap();
+    let new_name = std::ffi::CString::new(world.new.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                old_name.as_ptr(),
+                libc::AT_FDCWD,
+                new_name.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        },
+        0
+    );
+    world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    assert_eq!(std::fs::read_link(procdir.join("cwd")).unwrap(), world.new);
+    assert_eq!(std::fs::metadata(&watched).unwrap().ino(), inode);
+    write_owned(watched.join("watch-proof"), "after commit");
+    let mut buffer = [0; 512];
+    let len = watch.read(&mut buffer).unwrap();
+    assert!(buffer[..len].windows(11).any(|w| w == b"watch-proof"));
 }
 
 #[test]

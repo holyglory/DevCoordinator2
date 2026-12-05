@@ -208,15 +208,16 @@ impl Verified {
             let Ok(path) = item.path.strip_prefix(original) else {
                 continue;
             };
-            if administrations.iter().any(|admin| path.starts_with(admin)) {
-                if !relative(path)
-                    || !hash(&item.sha256)
-                    || files
-                        .insert(path.to_owned(), (item.bytes, item.sha256.clone()))
-                        .is_some()
-                {
-                    return Err(invalid());
-                }
+            if !administrations.iter().any(|admin| path.starts_with(admin)) {
+                continue;
+            }
+            if !relative(path)
+                || !hash(&item.sha256)
+                || files
+                    .insert(path.to_owned(), (item.bytes, item.sha256.clone()))
+                    .is_some()
+            {
+                return Err(invalid());
             }
         }
         if files.is_empty() || files.len() > 8192 {
