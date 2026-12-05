@@ -306,6 +306,11 @@ change time as decimal strings of nanoseconds since the Unix epoch. Both the ter
 file modification must precede the stricter requested or configured retention
 cutoff.
 
+After a committed move of a registered historical directory, use its current
+path and the original file identities. The retirement operation checks the
+recorded physical directory identity. Historical directories remain unavailable
+for test execution.
+
 The operation checks test admission, live use, and retained run protections.
 It preserves current metadata, other scratch files, nested source repositories,
 links and younger files. Each requested file has a separate result and logical

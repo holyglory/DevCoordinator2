@@ -1648,7 +1648,15 @@ impl TestLifecycle {
             .with_detail(error.to_string())
         })?;
         let worktree = Path::new(&params.path);
-        let scope = self.log_maintenance_scope(worktree)?;
+        let registry = &self.inner.registry;
+        let (registration, uid) = match registry.registered_execution_source(worktree) {
+            Ok((registration, uid, _)) => (registration, uid),
+            Err(error) if error.code == ErrorCode::RepositoryNotFound => registry
+                .registered_historical_retention_source(worktree)?
+                .ok_or(error)?,
+            Err(error) => return Err(error),
+        };
+        let scope = self.registered_log_maintenance_scope(worktree, registration, uid)?;
         let all = |status| {
             (
                 params
@@ -1705,6 +1713,15 @@ impl TestLifecycle {
         worktree: &Path,
     ) -> Result<LogMaintenanceScope<'_>, ProtocolError> {
         let (registration, uid, _) = self.inner.registry.registered_execution_source(worktree)?;
+        self.registered_log_maintenance_scope(worktree, registration, uid)
+    }
+
+    fn registered_log_maintenance_scope(
+        &self,
+        worktree: &Path,
+        registration: devcoordinator2_api::results::RegisteredRepository,
+        uid: u32,
+    ) -> Result<LogMaintenanceScope<'_>, ProtocolError> {
         let worktree_id = &registration.worktree_id;
         let Some(guard) = self
             .inner
