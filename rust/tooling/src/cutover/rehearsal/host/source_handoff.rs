@@ -252,6 +252,7 @@ impl Fixture {
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
+            terminal_git_fixtures: None,
             module_member_moves: None,
         };
         let native_config = self.native_config()?;
