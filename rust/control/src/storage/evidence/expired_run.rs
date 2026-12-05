@@ -1,4 +1,4 @@
-//! Read-only authority proof for a run removed by the existing retention owner.
+//! Authority proof and exact observation reconciliation for a run removed by retention.
 use super::*;
 use crate::database::{Connection, DatabaseError};
 use devcoordinator2_api::storage::{ItemReceipt, Job, JobState};
@@ -32,6 +32,86 @@ pub(crate) fn capture(
     worktree_id: &str,
     original_root: &Path,
     run_id: &str,
+) -> Result<Proof, DatabaseError> {
+    inspect(
+        connection,
+        repository_id,
+        worktree_id,
+        original_root,
+        run_id,
+        None,
+    )
+}
+
+/// Reconcile only an existing removal job and its original artifact identities.
+/// No files, jobs, item receipts, or project history are created or removed.
+pub(crate) fn reconcile(
+    transaction: &crate::database::Transaction<'_>,
+    repository_id: &str,
+    worktree_id: &str,
+    original_root: &Path,
+    run_id: &str,
+) -> Result<Proof, DatabaseError> {
+    let mut repairs = Vec::new();
+    let proof = inspect(
+        transaction,
+        repository_id,
+        worktree_id,
+        original_root,
+        run_id,
+        Some(&mut repairs),
+    )?;
+    if repairs.is_empty() {
+        return Ok(proof);
+    }
+    let raw = original_root
+        .join(".devcoordinator/test/logs/runs")
+        .join(run_id);
+    let absent = || -> Result<(), DatabaseError> {
+        if Path::new(run_id).file_name().and_then(|v| v.to_str()) != Some(run_id)
+            || !super::super::fs::absent(&raw).map_err(DatabaseError::Domain)?
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    absent()?;
+    if super::run_is_protected_on(transaction, original_root, run_id)? {
+        return Err(invalid());
+    }
+    for (rowid, mut record) in repairs {
+        let revision = record.artifact.revision;
+        record.artifact.revision += 1;
+        record.update_sequence = super::super::next_sequence(transaction)?;
+        record.artifact.removed_at_ms = Some(proof.completed_at_ms);
+        record.artifact.automatic_eligible = false;
+        record.artifact.deletable = false;
+        let count = transaction.execute(
+            "UPDATE storage_artifacts SET removed_at_ms=$1, revision=$2, record_json=$3, updated_at_ms=GREATEST(updated_at_ms,$1) WHERE rowid=$4 AND artifact_id=$5 AND revision=$6 AND removed_at_ms IS NULL",
+            (proof.completed_at_ms,record.artifact.revision,super::super::json(&record).map_err(DatabaseError::Domain)?,rowid,&record.artifact.artifact_id,revision),
+        )?;
+        if count != 1 {
+            return Err(invalid());
+        }
+    }
+    let result = capture(
+        transaction,
+        repository_id,
+        worktree_id,
+        original_root,
+        run_id,
+    )?;
+    absent()?;
+    Ok(result)
+}
+
+fn inspect(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    original_root: &Path,
+    run_id: &str,
+    mut repairs: Option<&mut Vec<(i64, Record)>>,
 ) -> Result<Proof, DatabaseError> {
     let path = original_root.to_str().ok_or_else(invalid)?;
     let registered: bool = connection.query_row(
@@ -113,13 +193,33 @@ pub(crate) fn capture(
             if record.1.as_deref() != Some(repository_id)
                 || record.2 != "evidence"
                 || record.3 != stored.artifact.revision
-                || record.4 != Some(removed)
                 || stored.artifact.artifact_id != item.1
                 || stored.artifact.repository_id.as_deref() != Some(repository_id)
-                || stored.artifact.removed_at_ms != Some(removed)
                 || !matches!(&stored.locator,Locator::Evidence{worktree,run_id:record_run,..} if worktree==original_root&&record_run==run_id)
             {
                 return Err(invalid());
+            }
+            if record.4 != Some(removed) || stored.artifact.removed_at_ms != Some(removed) {
+                let Some(repairs) = repairs.as_deref_mut() else {
+                    return Err(invalid());
+                };
+                let locator_id = super::super::stable_id(
+                    "sa",
+                    super::super::json(&stored.locator)
+                        .map_err(DatabaseError::Domain)?
+                        .as_bytes(),
+                );
+                if locator_id != item.1
+                    || record.4.is_some()
+                    || stored.artifact.removed_at_ms.is_some()
+                    || stored.artifact.ownership != "retention_owned"
+                    || stored.artifact.protected
+                    || !stored.artifact.dependencies.is_empty()
+                    || stored.artifact.observed_since_ms > removed
+                {
+                    return Err(invalid());
+                }
+                repairs.push((record.0, stored));
             }
             hash.update(super::super::json(&record).map_err(DatabaseError::Domain)?);
         } else if item.1 != fallback_id {

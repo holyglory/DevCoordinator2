@@ -1775,8 +1775,8 @@ impl Registry {
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
                 self.database
-                    .read(|connection| {
-                        crate::storage::evidence::expired_run::capture(
+                    .transaction(|connection| {
+                        crate::storage::evidence::expired_run::reconcile(
                             connection,
                             &repository_id,
                             &worktree_id,

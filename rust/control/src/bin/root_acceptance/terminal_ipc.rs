@@ -529,9 +529,25 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         if profile == "passed" {
             negative_guards(world, &request, &endpoint_paths)?;
         }
+        let mut replayed = None;
         if profile.starts_with("expired") {
+            if profile == "expired_pairs" {
+                let scan = world.call(
+                    "storage.scan",
+                    json!({
+                        "repository_id":registered["repository_id"],
+                        "idempotency_key":"observe-evidence-before-real-retention"
+                    }),
+                )?;
+                let job_id = data(&scan)?["job_id"].as_str().ok_or("scan job missing")?;
+                let job = super::storage_cases::wait_job(world, job_id)?;
+                ensure!(job["state"] == "completed", "fixture evidence scan failed");
+            }
             expire_actual_run(world, &run_path)?;
             retention::before_prepare(world, &request, &run_path, &endpoint_paths)?;
+            if profile == "expired_pairs" {
+                replayed = Some(retention::replay_observation(world, &request, &run_path)?);
+            }
         }
         // Materialize the existing log service's empty advisory-lock file
         // before independently snapshotting the run. Its first background
@@ -584,6 +600,9 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             .insert("module_cohort_composition_refusals".into(), 1);
         let prepared =
             data(&world.call("project.checkout.relocate.prepare", request.clone())?)?.clone();
+        if let Some((rowid, artifact, stamp)) = replayed {
+            retention::assert_original_removal(world, rowid, &artifact, stamp)?;
+        }
         let version:u32=world.authority()?.read(|connection|connection.query_row("SELECT (native_json->>'fingerprint_version')::integer FROM repository_relocations WHERE relocation_id=$1",[prepared["relocation_id"].as_str().unwrap()],|row|row.get(0)).map_err(devcoordinator2_control::database::DatabaseError::from)).map_err(|e|e.to_string())?;
         ensure!(
             version == if profile.starts_with("expired") { 8 } else { 6 },
