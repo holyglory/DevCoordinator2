@@ -321,21 +321,6 @@ pub(super) fn collect_for_at(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut components = recorded_components(connection, &deployment_id)?;
-        let projects = components
-            .iter()
-            .filter(|component| component.kind == "compose")
-            .map(|component| {
-                let binding =
-                    super::compose_rebind::binding(connection, &deployment_id, &component.name)?;
-                Ok((
-                    component.name.clone(),
-                    binding.map_or_else(
-                        || crate::docker::compose_project(&deployment_id, &component.name),
-                        |binding| binding.project,
-                    ),
-                ))
-            })
-            .collect::<Result<std::collections::BTreeMap<_, _>, DatabaseError>>()?;
         let mut required_generations: Vec<u32> = [current_generation, previous_generation]
             .into_iter()
             .flatten()
@@ -537,6 +522,23 @@ pub(super) fn collect_for_at(
             Err(error) => return Err(error),
         };
 
+        // Every deployment above participates in cross-repository selection.
+        // Only a selected deployment needs its historical Compose rebind identity.
+        let projects = components
+            .iter()
+            .filter(|component| component.kind == "compose")
+            .map(|component| {
+                let binding =
+                    super::compose_rebind::binding(connection, &deployment_id, &component.name)?;
+                Ok((
+                    component.name.clone(),
+                    binding.map_or_else(
+                        || crate::docker::compose_project(&deployment_id, &component.name),
+                        |binding| binding.project,
+                    ),
+                ))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>, DatabaseError>>()?;
         native::verify(
             &deployment_id,
             &owner_repository,
