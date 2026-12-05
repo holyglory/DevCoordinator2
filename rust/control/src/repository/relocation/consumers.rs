@@ -6,6 +6,7 @@ mod external_reads;
 mod inactive_finite_compose;
 mod inputs;
 mod native;
+mod owned_environment;
 mod scoped_inputs;
 mod unbound;
 
@@ -20,6 +21,7 @@ pub(super) struct DraftPolicy<'a> {
     pub expected_test_references: Option<&'a [TestReference]>,
     pub allow_unbound_failed_process: bool,
     pub preserve_external_environment_reads: bool,
+    pub preserve_stopped_source_environment: bool,
     pub preserve_inactive_finite_compose: bool,
 }
 
@@ -44,7 +46,7 @@ pub(super) fn require_supported_transfer(
     if copied
         && consumers
             .iter()
-            .any(|consumer| matches!(consumer.snapshot_version, 2..=5))
+            .any(|consumer| matches!(consumer.snapshot_version, 2..=6))
     {
         return Err(blocked(
             "retained deployment inputs require an inode-preserving same-volume relocation",
@@ -126,7 +128,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| !matches!(consumer.snapshot_version, 1..=5))
+        .any(|consumer| !matches!(consumer.snapshot_version, 1..=6))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
@@ -254,6 +256,35 @@ pub(super) fn collect_for_at(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let owned_environment = if draft_policy.preserve_stopped_source_environment {
+        if !moves_repository_root {
+            return Err(blocked(
+                "preserving an owned source environment requires the complete primary directory",
+            )
+            .into());
+        }
+        let mut environment = owned_environment::OwnedEnvironment::new(old, relocated)?;
+        for (_, repository, worktree, state, source, _, _, _, raw, path, name, _) in &rows {
+            if repository == repository_id
+                && worktree == worktree_id
+                && source == "worktree"
+                && path == old
+            {
+                let spec = serde_json::from_str(raw).map_err(|_| {
+                    DatabaseError::Domain(blocked("invalid saved owner environment specification"))
+                })?;
+                if value_bound(&spec, old) && state != "stopped" {
+                    return Err(
+                        blocked("owned source environment deployment must be stopped").into(),
+                    );
+                }
+                environment.include(name, &spec)?;
+            }
+        }
+        (!environment.is_empty()).then_some(environment)
+    } else {
+        None
+    };
     let mut consumers = Vec::new();
     let mut test_references = Vec::new();
     for (
@@ -490,7 +521,23 @@ pub(super) fn collect_for_at(
             )
             .into());
         }
-        let external_reads = if value_bound(&specification, old) {
+        let owner_environment = owned_environment.as_ref().filter(|_| {
+            owner_repository == repository_id
+                && owner_worktree == worktree_id
+                && source == "worktree"
+                && source_path == old
+        });
+        if owner_environment.is_some() {
+            let serving = connection.query_row("SELECT EXISTS(SELECT 1 FROM domain_routes WHERE deployment_id=$1 AND port IS NOT NULL)",[&deployment_id],|row|row.get::<_,bool>(0))?;
+            if serving
+                || components.iter().any(|component| {
+                    component.state != "stopped" || component.desired_state != "stopped"
+                })
+            {
+                return Err(blocked("the original source environment requires stopped components and offline routes").into());
+            }
+        }
+        let external_reads = if owner_environment.is_none() && value_bound(&specification, old) {
             if !draft_policy.preserve_external_environment_reads {
                 return Err(blocked("deployment specification still contains an old source path; update and reapply it before relocation").into());
             }
@@ -567,6 +614,7 @@ pub(super) fn collect_for_at(
             draft_policy.scoped_configuration,
             allow_compose_rebind,
             external_reads.as_ref(),
+            owner_environment,
         );
         let (input, inactive_history) = match normal_inputs {
             Ok(inputs) => (inputs, false),
@@ -676,6 +724,15 @@ pub(super) fn collect_for_at(
             let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
             record_fingerprint = digest(&serde_json::json!([record_fingerprint, metadata]));
         }
+        if let Some(environment) = owner_environment {
+            if components.iter().any(|c| c.compose_rebind_required) {
+                return Err(blocked(
+                    "the preserved source environment cannot modify a native component binding",
+                )
+                .into());
+            }
+            input_fingerprint = digest(&serde_json::json!([input_fingerprint, environment]));
+        }
         if let Some(reads) = external_reads.as_ref() {
             if components.iter().any(|c| c.compose_rebind_required) {
                 return Err(blocked(
@@ -704,7 +761,9 @@ pub(super) fn collect_for_at(
             state,
             source,
             generation_origins,
-            snapshot_version: if external_reads.is_some() {
+            snapshot_version: if owner_environment.is_some() {
+                6
+            } else if external_reads.is_some() {
                 4
             } else if inactive_history {
                 3

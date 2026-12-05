@@ -396,6 +396,7 @@ fn real_git_registered_legacy_source_moves_to_declared_destination_without_widen
     );
     assert!(!world.old.exists());
     previous_external_reads();
+    stopped_owned_source_environment();
 }
 
 #[test]
@@ -735,6 +736,150 @@ fn real_git_rechecks_native_use_after_prepare_and_commit_fingerprints() {
                 .unwrap();
         }
     }
+}
+
+fn stopped_owned_source_environment() {
+    let mut world = World::new();
+    let config = format!(
+        "schema=2\n[deployment.downloads]\nsource='worktree'\ncomponents=['center']\n[deployment.downloads.component.center]\ntype='process'\ncommand=['/usr/bin/true']\n[deployment.downloads.component.center.env]\nSHARED_PROJECT_ROOT='{}'\n",
+        world.old.display()
+    );
+    write_owned(world.old.join(".devcoordinator.toml"), &config);
+    let inbox = world.old.join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    own(&inbox);
+    write_owned(inbox.join("catalog"), "catalog rows\n");
+    git(&world.old, &["add", ".devcoordinator.toml"]);
+    git(
+        &world.old,
+        &["commit", "-qm", "declare stopped owner environment"],
+    );
+    let head = git(&world.old, &["rev-parse", "HEAD"]);
+    let generation = world.old.with_file_name("stopped-deployment-generation");
+    git(
+        &world.old,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            generation.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let generated = world
+        .registry
+        .register(&generation, world.caller.uid, world.caller.gid)
+        .unwrap();
+    assert_ne!(generated.worktree_id, world.registered.worktree_id);
+    let spec = crate::repository_config::load_deployment_spec(&world.old, "downloads").unwrap();
+    let saved = spec.canonical("worktree").to_string();
+    let fp = crate::deployment_state::DeploymentStore::component_fingerprint(&spec.components[0]);
+    let old = world.old.to_string_lossy().into_owned();
+    world.database.transaction(|connection| {
+        connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,current_generation,created_at,created_by_uid,client,updated_at) VALUES('d-owner-environment',$1,$2,'downloads','worktree','f',$3,'stopped',1,'t',$4,'fixture','t')",(&world.registered.repository_id,&world.registered.worktree_id,&saved,world.caller.uid))?;
+        connection.execute("INSERT INTO generations(deployment_id,number,commit_hash,path,fingerprint,created_at,state) VALUES('d-owner-environment',1,$1,$2,'f','t','current')",(&head,generation.to_string_lossy().into_owned()))?;
+        connection.execute("INSERT INTO generation_source_origins(deployment_id,number,worktree_id,path) VALUES('d-owner-environment',1,$1,$2)",(&world.registered.worktree_id,&old))?;
+        connection.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,generation,binding_kind,binding_identity,updated_at) VALUES('d-owner-environment','center','process',0,$1,'stopped','stopped','unknown',1,'unit','dc2-fixture-d-owner-environment-center-g1.service','t')",[fp])?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    world.request.preserve_external_environment_reads = true;
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    world.request.preserve_external_environment_reads = false;
+    world.request.preserve_stopped_source_environment = true;
+    let mut unexpected: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    unexpected["components"][0]["env"]["UNREVIEWED_INBOX"] =
+        serde_json::Value::String(inbox.to_string_lossy().into_owned());
+    let set_spec = |value: &str| {
+        world
+            .database
+            .transaction(|c| {
+                c.execute(
+                    "UPDATE deployments SET spec_json=$1 WHERE deployment_id='d-owner-environment'",
+                    [value],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    set_spec(&unexpected.to_string());
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    set_spec(&saved);
+    let saved_database: String = world
+        .database
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT spec_json FROM deployments WHERE deployment_id='d-owner-environment'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let prepared = world.prepare();
+    let reference = World::reference(&prepared);
+    std::fs::rename(&world.old, &world.new).unwrap();
+    git(
+        &world.new,
+        &["worktree", "repair", generation.to_str().unwrap()],
+    );
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    std::os::unix::fs::symlink(&world.new, &world.old).unwrap();
+    std::os::unix::fs::lchown(&world.old, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    assert_eq!(
+        std::fs::read(inbox.join("catalog")).unwrap(),
+        b"catalog rows\n"
+    );
+    world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    world.database.read(|c|{
+        let row: (String,String,String,String)=c.query_row("SELECT d.state,d.spec_json,o.path,g.path FROM deployments d JOIN generation_source_origins o USING(deployment_id) JOIN generations g ON g.deployment_id=d.deployment_id AND g.number=o.number WHERE d.deployment_id='d-owner-environment'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        assert_eq!(row,("stopped".into(),saved_database,world.new.to_string_lossy().into_owned(),generation.to_string_lossy().into_owned())); Ok(())
+    }).unwrap();
+    let result = Command::new("/usr/bin/setpriv")
+        .args([
+            format!("--reuid={}", world.caller.uid),
+            format!("--regid={}", world.caller.gid),
+        ])
+        .args(["--init-groups", "--reset-env", "--", "/usr/bin/touch"])
+        .arg(inbox.join("new-item"))
+        .status()
+        .unwrap();
+    assert!(
+        result.success(),
+        "the original inbox remains writable for the deployment owner"
+    );
+    assert_eq!(
+        std::fs::metadata(world.new.join("inbox/new-item"))
+            .unwrap()
+            .uid(),
+        world.caller.uid
+    );
 }
 
 fn previous_external_reads() {

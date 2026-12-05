@@ -311,6 +311,13 @@ saved specification and its original component fingerprint. They do not apply
 the current source or rewrite historical rows. Missing fields, mixed schema
 forms and non-process options remain refused.
 
+A stopped process deployment can keep an environment value that names its own
+registered primary directory. With `preserve_stopped_source_environment`, the
+same-volume move keeps the original pathname as a direct, owner-controlled
+symlink to the same directory inode. This preserves application reads and writes
+through that pathname. The receipt pins the saved environment declarations,
+runtime bindings, and generation inputs through verification and commit.
+
 A new same-volume receipt can distinguish a path used only by a validated test
 declaration from the deployment declared in the same file. It still pins the
 complete configuration bytes, saved specification, required current and rollback
