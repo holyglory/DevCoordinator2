@@ -79,6 +79,22 @@ pub struct RetainedCwdReader {
     pub watched_paths: Vec<std::path::PathBuf>,
 }
 
+/// The operator's observed directory identity for an existing registered path without Git controls.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedProjectDirectory {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutCwdReader {
+    /// Original path of the moving source, or a separately registered stationary linked member.
+    pub checkout: std::path::PathBuf,
+    pub reader: RetainedCwdReader,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Prepare {
@@ -105,9 +121,15 @@ pub struct Prepare {
     /// Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_external_environment_reads: bool,
+    /// Keep a stopped process deployment's literal source-root environment through the original exact directory lookup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_stopped_source_environment: bool,
     /// Pin a local same-owner reader whose only source uses are its cwd and enumerated inode watches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_cwd_reader: Option<RetainedCwdReader>,
+    /// Explicit readers whose working directories must survive a same-filesystem move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_cwd_readers: Vec<CheckoutCwdReader>,
     /// A closed set of terminal test repositories to preserve during a linked rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_git_fixtures: Option<TerminalGitFixtures>,
@@ -117,6 +139,8 @@ pub struct Prepare {
     /// Preserve a never-applied finite Compose study and its exact, inactive native objects through the old path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_inactive_finite_compose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_project_directory: Option<RetainedProjectDirectory>,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +183,10 @@ pub struct Receipt {
     /// Physical operation selected by the verified source and destination: rename, verified_copy or retarget_bind_mount.
     #[serde(default)]
     pub method: String,
+    /// Present for a registered directory that has files but no Git marker. True requires
+    /// the original pathname to remain a direct symlink to the new directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_data_requires_old_path: Option<bool>,
     #[serde(default)]
     pub pending_deployments: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

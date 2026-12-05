@@ -891,6 +891,42 @@ impl Fixture {
         }
         Ok(())
     }
+    fn ping_schema(&self, protocol: u8, commit: &str, observed: &Value) -> bool {
+        if protocol == 2 {
+            return observed == 34;
+        }
+        if commit == self.candidate.source_commit {
+            return observed == DATABASE_SCHEMA_VERSION;
+        }
+        if commit != self.prior.source_commit {
+            return false;
+        }
+        let Some(version) = observed
+            .as_u64()
+            .filter(|v| (35..=u64::from(DATABASE_SCHEMA_VERSION)).contains(v))
+        else {
+            return false;
+        };
+        let Ok(config) = self.native_config() else {
+            return false;
+        };
+        let Ok(database) = devcoordinator2_control::database::Database::connect_existing(&config)
+        else {
+            return false;
+        };
+        database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT value FROM meta WHERE key='schema_version'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(Into::into)
+            })
+            .is_ok_and(|stored| stored == version.to_string())
+    }
+
     fn wait_ping(&self, protocol: u8, commit: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
@@ -903,12 +939,7 @@ impl Fixture {
                 value["protocol"] == protocol
                     && value["ok"] == true
                     && value["data"]["source_commit"] == commit
-                    && value["data"]["schema_version"]
-                        == if protocol == 2 {
-                            34
-                        } else {
-                            DATABASE_SCHEMA_VERSION
-                        }
+                    && self.ping_schema(protocol, commit, &value["data"]["schema_version"])
             }) {
                 return Ok(());
             }

@@ -899,6 +899,7 @@ impl SystemdControl for FixtureSystemd {
 
 struct LifecycleWorld {
     capacity: CapacityBroker,
+    config: Config,
     database: Database,
     containers: devcoordinator2_control::test_containers::TestContainerService,
     _temporary: tempfile::TempDir,
@@ -1060,7 +1061,7 @@ command=["true"]
             Arc::new(FixtureClock),
         );
         let lifecycle = TestLifecycle::with_adapters(
-            config,
+            config.clone(),
             database.clone(),
             registry,
             capacity.clone(),
@@ -1097,6 +1098,7 @@ command=["true"]
         };
         Self {
             capacity,
+            config,
             database,
             containers,
             _temporary: temporary,
@@ -1927,6 +1929,167 @@ fn retire_old_terminal_current_scratch_keeps_source_younger_and_replaced_files()
     }
     assert_eq!(std::fs::read(summary_path).unwrap(), summary_bytes);
     assert_eq!(run(request).files[0].status, Status::Missing);
+    verify_aged_scratch_after_markerless_relocation(&world, &registered, &summary, old);
+}
+
+fn verify_aged_scratch_after_markerless_relocation(
+    world: &LifecycleWorld,
+    repository: &devcoordinator2_api::results::RegisteredRepository,
+    summary: &devcoordinator2_api::results::TestSummary,
+    old: OffsetDateTime,
+) {
+    use devcoordinator2_api::params::{
+        AgedCurrentScratchFile, RetireAgedCurrentScratch, ScratchDirectoryIdentity,
+    };
+    use devcoordinator2_api::project::Checkout;
+    use devcoordinator2_api::results::AgedCurrentScratchStatus as Status;
+    use devcoordinator2_control::{control_plane::ControlPlane, daemon::OperationExecutor};
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let uid = world.caller.uid;
+    let gid = world.caller.gid;
+    let project = "project-scratch-history";
+    let worktree_id = "w-historical-scratch";
+    let original = world._temporary.path().join("historical-scratch");
+    let destination = world._temporary.path().join("migrated-scratch");
+    std::fs::create_dir(&original).unwrap();
+    std::os::unix::fs::chown(&original, Some(uid), Some(gid)).unwrap();
+    let checkout: Checkout = serde_json::from_value(json!({
+        "worktree_id": worktree_id, "repository_id": repository.repository_id,
+        "relative_path": "historical-scratch", "root_kind": "source", "absolute_path": original,
+        "role": "worktree", "lifecycle": "active", "revision": 1,
+        "artifact_ids": [], "protection_reasons": [], "can_remove": false, "locations": [],
+        "registration_state": "registered",
+    }))
+    .unwrap();
+    let original_path = original.to_string_lossy().to_string();
+    let root_path = world._temporary.path().to_string_lossy().to_string();
+    world.database.transaction(|tx| {
+        use devcoordinator2_control::database::params;
+        tx.execute("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by) VALUES($1,'Historical scratch','historical-scratch','now','now','fixture')", [project])?;
+        tx.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES($1,'source','source','Source',$2)", params![project,root_path])?;
+        tx.execute("INSERT INTO project_sources(project_id,repository_id,name,primary_checkout_id) VALUES($1,$2,'Repository',$3)", params![project,repository.repository_id,repository.worktree_id])?;
+        tx.execute("INSERT INTO project_repository_memberships VALUES($1,$2,$2)", params![project,repository.repository_id])?;
+        tx.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES($1,$2,$3,'now','now')", params![worktree_id,repository.repository_id,original_path])?;
+        tx.execute("INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,record_json,updated_at,updated_by) VALUES($1,$2,$3,$3,$4,'worktree',$5,'now','fixture')", params![project,worktree_id,repository.repository_id,original_path,serde_json::to_string(&checkout).unwrap()])?;
+        Ok(())
+    }).unwrap();
+
+    let store = TestRunStore;
+    let prepared = store.prepare(&original, &summary.run_id, uid, gid).unwrap();
+    store
+        .write_summary(&prepared.current, summary, uid, gid)
+        .unwrap();
+    let scratch = prepared.current_path.join("scratch");
+    let check = scratch.join("unit");
+    std::fs::create_dir(&check).unwrap();
+    std::os::unix::fs::chown(&check, Some(uid), Some(gid)).unwrap();
+    let selected = check.join("historical.log");
+    let file = std::fs::File::create_new(&selected).unwrap();
+    (&file).write_all(b"historical terminal output").unwrap();
+    std::os::unix::fs::chown(&selected, Some(uid), Some(gid)).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(
+        std::time::UNIX_EPOCH + Duration::from_secs(old.unix_timestamp().try_into().unwrap()),
+    ))
+    .unwrap();
+    let unselected = check.join("leave.rs");
+    std::fs::write(&unselected, b"related source bytes").unwrap();
+    std::os::unix::fs::chown(&unselected, Some(uid), Some(gid)).unwrap();
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).unwrap();
+        ScratchDirectoryIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    };
+    let metadata = file.metadata().unwrap();
+    let ns = |sec: i64, ns: i64| (sec * 1_000_000_000 + ns).to_string();
+    let saved_summary = std::fs::read(prepared.current_path.join("summary.json")).unwrap();
+    let mut request = RetireAgedCurrentScratch {
+        path: original_path,
+        run_id: summary.run_id.clone(),
+        worktree: identity(&original),
+        scratch: identity(&scratch),
+        summary_sha256: lower_hex(&Sha256::digest(&saved_summary)),
+        finished_before_ms: u64::try_from(old.unix_timestamp() + 86_400).unwrap() * 1000,
+        files: vec![AgedCurrentScratchFile {
+            relative_path: "unit/historical.log".into(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified_at_ns: ns(metadata.mtime(), metadata.mtime_nsec()),
+            changed_at_ns: ns(metadata.ctime(), metadata.ctime_nsec()),
+        }],
+    };
+    drop(file);
+    drop(prepared);
+    assert_eq!(
+        world
+            .lifecycle
+            .retire_aged_current_scratch(request.clone())
+            .unwrap_err()
+            .code,
+        ErrorCode::RepositoryNotFound
+    );
+    assert!(selected.exists());
+
+    let plane = ControlPlane::new(world.config.clone(), world.database.clone()).unwrap();
+    let perform = |operation, params| plane.execute(operation, params, &world.caller).unwrap();
+    let prepared = perform(
+        "project.checkout.relocate.prepare",
+        json!({
+            "project_id": project, "repository_id": repository.repository_id, "worktree_id": worktree_id,
+            "old_path": original, "new_path": destination, "expected_checkout_revision": 1,
+            "idempotency_key": "terminal-scratch-historical-move",
+            "retained_project_directory": request.worktree,
+        }),
+    );
+    let reference = json!({"relocation_id":prepared["relocation_id"],"expected_fingerprint":prepared["fingerprint"]});
+    std::fs::rename(&original, &destination).unwrap();
+    assert_eq!(
+        perform("project.checkout.relocate.verify", reference.clone())["state"],
+        "verified"
+    );
+    assert_eq!(
+        perform("project.checkout.relocate.commit", reference)["state"],
+        "committed"
+    );
+    assert!(!destination.join(".git").exists());
+    assert_eq!(
+        plane
+            .registry()
+            .repository_status(&destination, Some((uid, gid)))
+            .unwrap_err()
+            .code,
+        ErrorCode::RepositoryNotFound
+    );
+    request.path = destination.to_string_lossy().into_owned();
+    let report = world
+        .lifecycle
+        .retire_aged_current_scratch(request.clone())
+        .unwrap();
+    assert_eq!(report.worktree_id, worktree_id);
+    assert_eq!(report.files[0].status, Status::Retired);
+    assert!(report.recovery_directory.is_none());
+    let current = destination.join(".devcoordinator/test/current");
+    assert_eq!(
+        std::fs::read(current.join("summary.json")).unwrap(),
+        saved_summary
+    );
+    assert_eq!(
+        std::fs::read(current.join("scratch/unit/leave.rs")).unwrap(),
+        b"related source bytes"
+    );
+    assert_eq!(
+        world
+            .lifecycle
+            .retire_aged_current_scratch(request)
+            .unwrap()
+            .files[0]
+            .status,
+        Status::Missing
+    );
 }
 
 #[test]

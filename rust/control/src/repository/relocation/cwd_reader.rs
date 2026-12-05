@@ -55,7 +55,6 @@ impl Reader {
         if request.pid <= 1
             || request.pid == std::process::id()
             || request.watched_paths.len() > 32
-            || owner.0 == 0
             || read(Path::new("/proc/sys/kernel/random/boot_id"))?.trim() != request.boot_id
         {
             return Err(invalid());
@@ -235,13 +234,123 @@ impl Reader {
     }
 }
 
+// Keep the first released, untagged per-reader object readable in existing journals.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum Readers {
+    Members { members: Vec<Member> },
+    Single(Reader),
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct Member {
+    stationary: Option<PathBuf>,
+    proof: Reader,
+}
+
+impl Readers {
+    pub(super) fn capture(
+        request: &api::Prepare,
+        owner: (u32, u32),
+        old: &Path,
+        new: &Path,
+        linked: &[(String, PathBuf, NativeIdentity)],
+        installer: bool,
+        root_operator: bool,
+    ) -> Result<Option<Self>, ProtocolError> {
+        if request.additional_cwd_readers.is_empty() {
+            if request.retained_cwd_reader.is_some() && owner.0 == 0 {
+                return Err(invalid());
+            }
+            return request
+                .retained_cwd_reader
+                .as_ref()
+                .map(|r| Reader::observe(r, owner, old, new, false).map(Self::Single))
+                .transpose();
+        }
+        if request.additional_cwd_readers.len() > 128 || owner.0 == 0 {
+            return Err(invalid());
+        }
+        let mut members = Vec::new();
+        let mut ids = BTreeSet::new();
+        for (checkout, reader) in request.retained_cwd_reader.iter().map(|r| (old, r)).chain(
+            request
+                .additional_cwd_readers
+                .iter()
+                .map(|i| (i.checkout.as_path(), &i.reader)),
+        ) {
+            let stationary = checkout != old;
+            if !ids.insert(reader.pid)
+                || (stationary && (!installer || !linked.iter().any(|(_, p, _)| p == checkout)))
+            {
+                return Err(invalid());
+            }
+            let proc = PathBuf::from(format!("/proc/{}", reader.pid));
+            // Root jobs may only be retained by the fenced installer or an explicit root operator.
+            // All four per-thread UID/GID values and the original image, maps, fds and cwd are pinned below.
+            let real = metadata(&proc)?;
+            let principal = if real.uid() == 0
+                && (installer || root_operator)
+                && reader.watched_paths.is_empty()
+            {
+                (0, 0)
+            } else {
+                owner
+            };
+            let target = if stationary { checkout } else { new };
+            let proof = Reader::observe(reader, principal, checkout, target, false)?;
+            members.push(Member {
+                stationary: stationary.then(|| checkout.to_owned()),
+                proof,
+            });
+        }
+        // A fenced installer may move the common Git directory when the
+        // only remaining clients use registered stationary worktrees. Their
+        // Git markers still need continuous access to the original source.
+        Ok(Some(Self::Members { members }))
+    }
+    fn current<'a>(
+        &'a self,
+        old: &'a Path,
+        new: &'a Path,
+        moved: bool,
+    ) -> Result<BTreeMap<u32, &'a Path>, ProtocolError> {
+        let mut result = BTreeMap::new();
+        match self {
+            Self::Single(reader) => {
+                reader.check(old, new, moved)?;
+                result.insert(reader.request.pid, if moved { new } else { old });
+            }
+            Self::Members { members } => {
+                for member in members {
+                    // A reader may exit normally between preparation and verification. An existing or reused PID must still match its original proof.
+                    match std::fs::symlink_metadata(format!("/proc/{}", member.proof.request.pid)) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => return Err(invalid()),
+                        Ok(_) => {}
+                    }
+                    let (from, to, changed) = member
+                        .stationary
+                        .as_deref()
+                        .map_or((old, new, moved), |stable| (stable, stable, false));
+                    member.proof.check(from, to, changed)?;
+                    result.insert(member.proof.request.pid, if changed { to } else { from });
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn check(&self, old: &Path, new: &Path, moved: bool) -> Result<(), ProtocolError> {
+        self.current(old, new, moved).map(|_| ())
+    }
+}
+
 pub(super) fn inactive(
     paths: &[PathBuf],
     bind: Option<&mounted::Binding>,
     old: &Path,
     new: &Path,
     moved: bool,
-    reader: Option<&Reader>,
+    reader: Option<&Readers>,
 ) -> Result<(), ProtocolError> {
     let Some(reader) = reader else {
         return mounted::inactive(paths, bind, old, new, moved);
@@ -249,11 +358,7 @@ pub(super) fn inactive(
     if bind.is_some() {
         return Err(invalid());
     }
-    reader.check(old, new, moved)?;
-    storage::ensure_relocation_inactive_observing_cwd(
-        paths,
-        reader.request.pid,
-        if moved { new } else { old },
-    )?;
+    let observed = reader.current(old, new, moved)?;
+    storage::ensure_relocation_inactive_observing_cwd(paths, &observed)?;
     reader.check(old, new, moved)
 }

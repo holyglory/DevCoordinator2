@@ -72,6 +72,16 @@ enum DeploymentCommand {
         #[arg(long)]
         deployment_id: String,
     },
+    /// Recover exact missing deployment records as private, stopped metadata.
+    RecoverOfflineRecords {
+        #[arg(long)]
+        transaction_dir: PathBuf,
+        #[arg(long)]
+        scope: PathBuf,
+        /// Apply one prepared plan. Without this option, only prepare it.
+        #[arg(long)]
+        apply_plan_sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1021,21 +1031,33 @@ fn main() -> ExitCode {
         Command::Legacy { command } => run_legacy(command),
         Command::Decision { command } => run_decision(command),
         Command::Planning { command } => run_planning(command),
-        Command::Deployment { command } => {
-            let DeploymentCommand::InspectBackup {
+        Command::Deployment { command } => match command {
+            DeploymentCommand::InspectBackup {
                 transaction_dir,
                 repository_id,
                 deployment_id,
-            } = command;
-            match devcoordinator2_tooling::deployment_backup::inspect(
+            } => match devcoordinator2_tooling::deployment_backup::inspect(
                 transaction_dir,
                 repository_id,
                 deployment_id,
             ) {
                 Ok(result) => emit_report(result, true, 0),
                 Err(error) => tooling_error(&error, 2),
-            }
-        }
+            },
+            DeploymentCommand::RecoverOfflineRecords {
+                transaction_dir,
+                scope,
+                apply_plan_sha256,
+            } => match devcoordinator2_tooling::deployment_backup::record_recovery::run(
+                transaction_dir,
+                &scope,
+                apply_plan_sha256.as_deref(),
+                SOURCE_COMMIT,
+            ) {
+                Ok(result) => emit_report(result, true, 0),
+                Err(error) => tooling_error(&error, 2),
+            },
+        },
         Command::Install { command } => run_install(command),
     }
 }

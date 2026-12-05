@@ -306,6 +306,11 @@ change time as decimal strings of nanoseconds since the Unix epoch. Both the ter
 file modification must precede the stricter requested or configured retention
 cutoff.
 
+After a committed move of a registered historical directory, use its current
+path and the original file identities. The retirement operation checks the
+recorded physical directory identity. Historical directories remain unavailable
+for test execution.
+
 The operation checks test admission, live use, and retained run protections.
 It preserves current metadata, other scratch files, nested source repositories,
 links and younger files. Each requested file has a separate result and logical
@@ -575,6 +580,23 @@ Reference args on every command except `list`: `path` (required) plus
   replaced. apply/rollback/remove return `observed_only`; reviewed
   repository configuration is the explicit transition to configuration
   authority.
+
+### Offline recovery of missing managed records
+
+Run the installed `devcoordinator2-tooling deployment recover-offline-records`
+as root with `--transaction-dir` for the committed PostgreSQL activation and
+`--scope` for a private reviewed JSON selection. The scope names the archive
+SHA-256 and exact deployment, repository, name, and saved generation records.
+Preparation verifies the archive in an isolated database and checks current
+registry ownership. To insert the reviewed records, run the same command
+with `--apply-plan-sha256` from the prepared result.
+
+The transaction restores missing identities and component definitions in a
+private, stopped state. It records saved generation provenance and reserves
+their generation numbers. The original source, data and runtime bindings
+require separate verification before any deployment is applied or started.
+Existing deployments and conflicting recovery receipts prevent the batch from
+being applied. Replaying a completed plan returns its prior outcome.
 
 ## storage.*
 

@@ -187,10 +187,13 @@ impl World {
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
+            preserve_stopped_source_environment: false,
             retained_cwd_reader: None,
+            additional_cwd_readers: Vec::new(),
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,
+            retained_project_directory: None,
             module_member_moves: None,
         };
         Self {
@@ -525,17 +528,66 @@ fn real_git_prepare_refuses_a_process_in_the_source_then_recovers() {
 }
 
 #[cfg(target_os = "linux")]
+struct ReaderChild(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for ReaderChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reader_in(
+    world: &World,
+    source: &Path,
+    watches: Vec<PathBuf>,
+) -> (ReaderChild, api::CheckoutCwdReader) {
+    use std::os::unix::process::CommandExt;
+    let child = ReaderChild(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .current_dir(source)
+            .uid(world.caller.uid)
+            .gid(world.caller.gid)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start_ticks = status
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    (
+        child,
+        api::CheckoutCwdReader {
+            checkout: source.to_owned(),
+            reader: api::RetainedCwdReader {
+                pid,
+                start_ticks,
+                boot_id,
+                watched_paths: watches,
+            },
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn verify_cwd_reader_with_native_watch() {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let mut world = World::new();
     let watched = world.old.join(".claude");
     std::fs::create_dir(&watched).unwrap();
@@ -547,36 +599,11 @@ fn verify_cwd_reader_with_native_watch() {
     let wd =
         unsafe { libc::inotify_add_watch(watch.as_raw_fd(), pathname.as_ptr(), libc::IN_CREATE) };
     assert!(wd >= 0);
-    let child = Child(
-        Command::new("/usr/bin/sleep")
-            .arg("300")
-            .current_dir(&world.old)
-            .uid(world.caller.uid)
-            .gid(world.caller.gid)
-            .spawn()
-            .unwrap(),
-    );
-    let pid = child.0.id();
-    let procdir = PathBuf::from(format!("/proc/{pid}"));
-    let ticks = std::fs::read_to_string(procdir.join("stat"))
-        .unwrap()
-        .rsplit_once(')')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    let mut reader = api::RetainedCwdReader {
-        pid,
-        start_ticks: ticks + 1,
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap()
-            .trim()
-            .into(),
-        watched_paths: vec![watched.clone()],
-    };
+    let (child, selected) = reader_in(&world, &world.old, vec![watched.clone()]);
+    let procdir = PathBuf::from(format!("/proc/{}", child.0.id()));
+    let mut reader = selected.reader;
+    let ticks = reader.start_ticks;
+    reader.start_ticks += 1;
     world.request.retained_cwd_reader = Some(reader.clone());
     assert!(
         world
@@ -601,7 +628,7 @@ fn verify_cwd_reader_with_native_watch() {
             unsafe { libc::fcntl(open.as_raw_fd(), libc::F_SETFD, 0) },
             0
         );
-        let other = Child(
+        let other = ReaderChild(
             Command::new("/usr/bin/sleep")
                 .arg("300")
                 .current_dir("/")
@@ -618,6 +645,24 @@ fn verify_cwd_reader_with_native_watch() {
         assert_eq!(error.message, "active_process");
         drop(other);
     }
+    // A second exact cwd-only reader is accepted only when its boot/PID identity is present.
+    let (_second, rec) = reader_in(&world, &world.old, vec![watched.clone()]);
+    assert_eq!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap_err()
+            .message,
+        "active_process"
+    );
+    world.request.additional_cwd_readers = vec![rec.clone(), rec.clone()];
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    world.request.additional_cwd_readers = vec![rec];
     let prepared = world.prepare();
     let reference = World::reference(&prepared);
     let inode = std::fs::metadata(&watched).unwrap().ino();

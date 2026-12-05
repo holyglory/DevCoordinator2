@@ -902,13 +902,13 @@ fn processes_reference_with_identities(
     paths: &[PathBuf],
     identities: &BTreeSet<(u64, u64)>,
 ) -> Result<bool, ProtocolError> {
-    processes_reference_observing_cwd(paths, identities, None)
+    processes_reference_observing_cwd(paths, identities, &std::collections::BTreeMap::new())
 }
 
 pub(crate) fn processes_reference_observing_cwd(
     paths: &[PathBuf],
     identities: &BTreeSet<(u64, u64)>,
-    reader: Option<(u32, &Path)>,
+    readers: &std::collections::BTreeMap<u32, &Path>,
 ) -> Result<bool, ProtocolError> {
     use std::os::unix::fs::MetadataExt;
     if paths.is_empty() && identities.is_empty() {
@@ -979,8 +979,8 @@ pub(crate) fn processes_reference_observing_cwd(
             }
             match std::fs::read_link(&link) {
                 Ok(target)
-                    if reader.is_some_and(|(selected, expected)| {
-                        selected == pid && link == root.join("cwd") && target == expected
+                    if readers.get(&pid).is_some_and(|expected| {
+                        link == root.join("cwd") && target == **expected
                     }) => {}
                 Ok(target) if paths.iter().any(|p| target == *p || target.starts_with(p)) => {
                     return Ok(true);

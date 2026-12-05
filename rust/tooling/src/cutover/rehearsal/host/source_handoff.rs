@@ -130,8 +130,15 @@ impl Fixture {
             "DEVCOORDINATOR2_SOURCE_ROOT",
             &path_text(&old)?,
         )?;
+        // The installed release can differ from the candidate checked out at old.
+        // Failed handoffs must return this exact previously running release.
+        let original_manifest = install::read_and_verify_prior_manifest_owned(
+            &self.layout.installed_manifest,
+            self.runner.as_ref(),
+            0,
+        )?;
         self.systemctl(&["restart", &self.layout.daemon_unit])?;
-        self.wait_ping(3, &self.candidate.source_commit)?;
+        self.wait_ping(3, &original_manifest.source_commit)?;
         let helper = self.input.work_root.join("bin/fixture-client");
         let call = |operation, params| {
             client_as(
@@ -252,10 +259,13 @@ impl Fixture {
             preserve_idle_test_fifos: false,
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
+            preserve_stopped_source_environment: false,
             retained_cwd_reader: None,
+            additional_cwd_readers: Vec::new(),
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,
+            retained_project_directory: None,
             module_member_moves: None,
         };
         let native_config = self.native_config()?;
@@ -423,11 +433,12 @@ impl Fixture {
         )?;
         self.systemctl(&["start", &self.layout.daemon_unit])?;
         self.systemctl(&["start", &self.layout.edge_unit])?;
-        self.wait_ping(3, &self.candidate.source_commit)?;
-        self.edge_ping(3, &self.candidate.source_commit)?;
+        self.wait_ping(3, &original_manifest.source_commit)?;
+        self.edge_ping(3, &original_manifest.source_commit)?;
         let location =
             install::installed_location(&self.layout.installed_manifest, self.runner.as_ref())?;
         if location["source_root"].as_str() != old.to_str()
+            || location["installed_source_commit"] != original_manifest.source_commit
             || location["checkout_commit"] != self.candidate.source_commit
         {
             return Err(
@@ -443,6 +454,54 @@ impl Fixture {
         }
         report.checks.push("canonical_source_interruption_replay_preserves_replacement_paths_and_recovers_original_source".into());
         report.checks.push("canonical_source_return_rename_interruption_repairs_all_captured_native_and_private_git_links".into());
+        // A second real transaction exercises the same rollback in the presence of original-path clients.
+        let mut request = request;
+        let mut retained = Vec::new();
+        for path in [&old, &old, &linked] {
+            let (child, reader) = live_reader(path, self.input.caller_uid, self.input.caller_gid)?;
+            retained.push(child);
+            request.relocation.additional_cwd_readers.push(reader);
+        }
+        let mut live_trial = self.layout.clone();
+        live_trial.transaction_dir = self
+            .input
+            .work_root
+            .join("cutover/source-handoff-live-readers-rollback");
+        live_trial.source_handoff = Some(request.clone());
+        let mut fault =
+            HostCutover::new_owned_checked(live_trial.clone(), self.runner.clone(), (0, 0), true)?;
+        fault.rehearsal_fail_edge_start = true;
+        let rollback_error = activate(&mut fault)
+            .err()
+            .ok_or("live-reader rehearsal did not reach its injected failure")?;
+        let returned = finalize::private(
+            &live_trial
+                .transaction_dir
+                .join("canonical-source-handoff.json"),
+            0,
+        )?;
+        if !rollback_error.contains("without replacing the intact database")
+            || returned["rollback_from"] != "pointers_applied"
+            || returned["status"] != "rolled_back"
+            || std::fs::symlink_metadata(&new).is_ok()
+            || std::fs::symlink_metadata(&old)
+                .map_err(|_| "rolled-back native source is missing")?
+                .is_symlink()
+            || before != self.native_state()?
+            || history != self.decision_history()?
+        {
+            return Err(format!(
+                "continuous source lookup did not survive rollback: {rollback_error}"
+            ));
+        }
+        require_reader_locations(&retained, [&old, &old, &linked])?;
+        report
+            .checks
+            .push("canonical_native_cwd_readers_survive_failed_handoff_and_exact_rollback".into());
+        // The source clients finish normally. An agent in the linked checkout
+        // still needs its Git administration through the canonical move.
+        retained.drain(..2);
+        request.relocation.additional_cwd_readers.drain(..2);
         let mut success = self.layout.clone();
         success.transaction_dir = self.input.work_root.join("cutover/source-handoff-success");
         success.source_handoff = Some(request);
@@ -450,6 +509,11 @@ impl Fixture {
             HostCutover::new_owned_checked(success.clone(), self.runner.clone(), (0, 0), true)?;
         let receipt = activate(&mut host)?;
         self.candidate.source_root = path_text(&new)?;
+        if original_manifest.source_commit != self.candidate.source_commit {
+            report
+                .checks
+                .push("distinct_installed_release_upgraded_during_canonical_source_handoff".into());
+        }
         self.wait_ping(3, &self.candidate.source_commit)?;
         self.edge_ping(3, &self.candidate.source_commit)?;
         let location =
@@ -553,7 +617,33 @@ impl Fixture {
                     .into(),
             );
         }
-        if old.exists()
+        require_reader_locations(&retained, [linked.as_path()])?;
+        let stationary = data(client_as(
+            &helper,
+            &self.layout.socket_path,
+            self.input.caller_uid,
+            self.input.caller_gid,
+            &envelope(
+                3,
+                OperationId::RepositoryRegister,
+                serde_json::json!({"path":linked}),
+            ),
+        )?)?;
+        if stationary["repository_id"] != repository
+            || stationary["worktree_id"] != linked_id
+            || std::fs::read(linked.join("dirty-survives.txt"))
+                .ok()
+                .as_deref()
+                != Some(dirty_value.as_slice())
+        {
+            return Err("stationary source reader lost its Git identity or dirty work".into());
+        }
+        report.checks.push(
+            "stationary_linked_checkout_reader_keeps_original_working_directory_and_git_access"
+                .into(),
+        );
+        if std::fs::read_link(&old).ok().as_deref() != Some(new.as_path())
+            || std::fs::canonicalize(&old).ok().as_deref() != Some(new.as_path())
             || !new.is_dir()
             || devcoordinator2_control::repository::OfflineSourceRelocation::physical_identity(&new)
                 .map_err(|error| error.message)?
@@ -629,4 +719,75 @@ impl Fixture {
         report.checks.push("canonical_source_handoff_preserves_native_ids_links_services_history_and_new_root_guard".into());
         Ok(())
     }
+}
+
+struct LiveReader(std::process::Child);
+impl Drop for LiveReader {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn live_reader(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<
+    (
+        LiveReader,
+        devcoordinator2_api::project::relocation::CheckoutCwdReader,
+    ),
+    String,
+> {
+    use devcoordinator2_api::project::relocation::{CheckoutCwdReader, RetainedCwdReader};
+    use std::os::unix::process::CommandExt;
+    let child = LiveReader(
+        std::process::Command::new("/usr/bin/sleep")
+            .arg("3600")
+            .current_dir(path)
+            .uid(uid)
+            .gid(gid)
+            .spawn()
+            .map_err(|_| "could not create isolated source reader")?,
+    );
+    let pid = child.0.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| "could not identify isolated source reader")?;
+    let start_ticks = stat
+        .rsplit_once(')')
+        .and_then(|(_, v)| v.split_whitespace().nth(19))
+        .and_then(|v| v.parse().ok())
+        .ok_or("isolated reader has no kernel start time")?;
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|_| "unavailable isolated reader boot id")?
+        .trim()
+        .to_owned();
+    Ok((
+        child,
+        CheckoutCwdReader {
+            checkout: path.to_owned(),
+            reader: RetainedCwdReader {
+                pid,
+                start_ticks,
+                boot_id,
+                watched_paths: Vec::new(),
+            },
+        },
+    ))
+}
+fn require_reader_locations<const N: usize>(
+    children: &[LiveReader],
+    paths: [&Path; N],
+) -> Result<(), String> {
+    if children.len() != paths.len()
+        || children.iter().zip(paths).any(|(child, path)| {
+            std::fs::read_link(format!("/proc/{}/cwd", child.0.id()))
+                .ok()
+                .as_deref()
+                != Some(path)
+        })
+    {
+        return Err("a preserved process lost its original native working directory".into());
+    }
+    Ok(())
 }

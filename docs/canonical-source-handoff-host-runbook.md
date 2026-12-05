@@ -158,6 +158,16 @@ mounts, active deployments, project jobs, storage leases and processes using any
 affected source or common Git metadata must be resolved under their existing
 controls.
 
+When an existing process only holds its working directory in the moving checkout,
+include its exact checkout path and kernel process identity in
+`relocation.additional_cwd_readers`. Specify the PID, boot ID, start ticks and
+all observed inotify watch paths. The installer can also retain a reader in a
+separately registered, stationary linked checkout. Every reader is rechecked
+across the physical move. Open source files, mappings, and unlisted activity
+still require the normal resolution. A request using this option preserves the
+old source name with an atomic symlink exchange. Rollback restores the original
+directory and removes the transaction's exact symlink.
+
 Read the exact registered project/repository/worktree IDs and current checkout
 revision through the authoritative project metadata operations. For example:
 

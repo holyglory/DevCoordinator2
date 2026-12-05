@@ -109,7 +109,7 @@ fn digest(value: &serde_json::Value) -> String {
     ))
 }
 
-fn registry(
+pub(super) fn registry(
     connection: &Connection,
     context: Context<'_>,
     id: &str,

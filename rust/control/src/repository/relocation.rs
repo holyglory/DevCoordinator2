@@ -15,6 +15,7 @@ pub(crate) mod cohort;
 mod cwd_reader;
 pub mod installer;
 mod mounted;
+mod project_data;
 mod retained_history;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -22,6 +23,8 @@ struct NativeIdentity {
     repository_root: String,
     common: String,
     worktree_root: String,
+    // A data-only historical row has no Git directory to bind.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     git: String,
     git_relative: String,
 }
@@ -73,7 +76,7 @@ pub(crate) fn verification_uid(
     ))
 }
 
-fn directory_identity(path: &Path) -> Result<String, ProtocolError> {
+pub(crate) fn directory_identity(path: &Path) -> Result<String, ProtocolError> {
     if path.canonicalize().ok().as_deref() != Some(path) {
         return Err(blocked(
             "source identity requires an exact physical directory without symlinks",
@@ -644,14 +647,18 @@ struct PreparedNative {
     linked_private_submodule: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_external_environment_reads: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_stopped_source_environment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    cwd_reader: Option<cwd_reader::Reader>,
+    cwd_reader: Option<cwd_reader::Readers>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_git_fixtures: Option<api::TerminalGitFixtures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_git_input_manifest: Option<(PathBuf, api::RetainedGitInputManifest)>,
     #[serde(default)]
     preserve_inactive_finite_compose: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    data_read_alias: bool,
 }
 
 impl PreparedNative {
@@ -661,6 +668,27 @@ impl PreparedNative {
         repository_root: &Path,
         identity: &NativeIdentity,
     ) -> Result<String, ProtocolError> {
+        if (self.fingerprint_version == project_data::VERSION) != identity.git.is_empty()
+            || (self.data_read_alias && self.fingerprint_version != project_data::VERSION)
+        {
+            return Err(blocked(
+                "stored project data relocation identity is inconsistent",
+            ));
+        }
+        if self.fingerprint_version == project_data::VERSION {
+            let (digest, lookup) = project_data::fingerprint(source)?;
+            if self.copied
+                || self.bind.is_some()
+                || self.moves_repository_root
+                || self.cwd_reader.is_some()
+                || lookup != self.data_read_alias
+            {
+                return Err(blocked(
+                    "retained project directory or its path dependencies changed",
+                ));
+            }
+            return Ok(digest);
+        }
         if (self.fingerprint_version == 10) != self.terminal_git_fixtures.is_some() {
             return Err(blocked("stored terminal Git fixture scope changed"));
         }
@@ -755,7 +783,9 @@ impl PreparedNative {
     }
 
     fn requires_original_read_alias(&self) -> bool {
-        self.preserve_external_environment_reads
+        self.data_read_alias
+            || self.preserve_external_environment_reads
+            || self.preserve_stopped_source_environment
             || self.preserve_inactive_finite_compose
             || self.cwd_reader.is_some()
     }
@@ -772,10 +802,12 @@ impl PreparedNative {
             || new.canonicalize().ok().as_deref() != Some(new)
             || self.copied
             || self.bind.is_some()
-            || !self.moves_repository_root
-            || (self.cwd_reader.is_none()
+            || (!self.moves_repository_root && !self.data_read_alias && self.cwd_reader.is_none())
+            || (!self.data_read_alias
+                && self.cwd_reader.is_none()
                 && !self.consumers.iter().any(|c| {
                     (self.preserve_external_environment_reads && c.snapshot_version == 4)
+                        || (self.preserve_stopped_source_environment && c.snapshot_version == 6)
                         || (self.preserve_inactive_finite_compose && c.snapshot_version == 5)
                 }))
         {
@@ -797,6 +829,7 @@ impl PreparedNative {
                 .then_some(&self.test_input_references),
             allow_unbound_failed_process: self.allow_unbound_failed_process,
             preserve_external_environment_reads: self.preserve_external_environment_reads,
+            preserve_stopped_source_environment: self.preserve_stopped_source_environment,
             preserve_inactive_finite_compose: self.preserve_inactive_finite_compose,
         }
     }
@@ -854,10 +887,12 @@ fn safe_identifier(value: &str) -> bool {
 }
 
 fn load_relocation(connection: &Connection, id: &str) -> Result<StoredRelocation, DatabaseError> {
-    let (mut receipt,native):(api::Receipt,String)=connection.query_row("SELECT relocation_id,project_id,repository_id,worktree_id,old_path,new_path,fingerprint,state,checkout_revision,prepared_at,verified_at,committed_at,native_json FROM repository_relocations WHERE relocation_id=$1",[id],|row|Ok((api::Receipt{relocation_id:row.get(0)?,project_id:row.get(1)?,repository_id:row.get(2)?,worktree_id:row.get(3)?,old_path:row.get(4)?,new_path:row.get(5)?,fingerprint:row.get(6)?,method:String::new(),pending_deployments:Vec::new(),module_members:Vec::new(),module_history:Vec::new(),state:row.get(7)?,checkout_revision:row.get(8)?,prepared_at:row.get(9)?,verified_at:row.get(10)?,committed_at:row.get(11)?},row.get(12)?))).optional()?.ok_or_else(||DatabaseError::Domain(repository_not_found("relocation plan does not exist")))?;
+    let (mut receipt,native):(api::Receipt,String)=connection.query_row("SELECT relocation_id,project_id,repository_id,worktree_id,old_path,new_path,fingerprint,state,checkout_revision,prepared_at,verified_at,committed_at,native_json FROM repository_relocations WHERE relocation_id=$1",[id],|row|Ok((api::Receipt{relocation_id:row.get(0)?,project_id:row.get(1)?,repository_id:row.get(2)?,worktree_id:row.get(3)?,old_path:row.get(4)?,new_path:row.get(5)?,fingerprint:row.get(6)?,method:String::new(),retained_data_requires_old_path:None,pending_deployments:Vec::new(),module_members:Vec::new(),module_history:Vec::new(),state:row.get(7)?,checkout_revision:row.get(8)?,prepared_at:row.get(9)?,verified_at:row.get(10)?,committed_at:row.get(11)?},row.get(12)?))).optional()?.ok_or_else(||DatabaseError::Domain(repository_not_found("relocation plan does not exist")))?;
     let native: PreparedNative = serde_json::from_str(&native)
         .map_err(|_| DatabaseError::Domain(blocked("stored relocation identity is invalid")))?;
     receipt.method = native.method().into();
+    receipt.retained_data_requires_old_path =
+        (native.fingerprint_version == project_data::VERSION).then_some(native.data_read_alias);
     if let Some(group) = &native.module_group {
         (receipt.module_members, receipt.module_history) =
             group.receipt_members().map_err(DatabaseError::Domain)?;
@@ -1230,7 +1265,10 @@ fn affected_paths(old: &Path, new: &Path, native: &PreparedNative) -> Vec<PathBu
     if let Some(group) = &native.module_group {
         affected.extend(group.affected_paths());
     }
-    if native.fingerprint_version >= 3 && !native.moves_repository_root {
+    if native.fingerprint_version >= 3
+        && !native.moves_repository_root
+        && native.fingerprint_version != project_data::VERSION
+    {
         affected.push(
             native
                 .repository_root
@@ -1537,7 +1575,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1556,16 +1594,62 @@ impl Registry {
             crate::systemd::primary_gid(uid)
                 .map_err(|_| blocked("registered execution account is unavailable"))?
         };
-        let info = resolve_worktree(&old, Some((uid, gid)))?;
-        if info.worktree_root != old || info.repository_root != Path::new(&root) {
-            return Err(blocked("registered native Git source changed"));
+        let repository_root = PathBuf::from(root);
+        let moves_repository_root = repository_root == old;
+        let data = request.retained_project_directory.is_some();
+        if data {
+            if moves_repository_root {
+                return Err(blocked(
+                    "the observed directory is no longer the selected project data",
+                ));
+            }
+            if let Some((previous, owner)) = self.registered_historical_retention_source(&old)?
+                && (previous.repository_id != request.repository_id
+                    || previous.worktree_id != request.worktree_id
+                    || owner != uid)
+            {
+                return Err(blocked(
+                    "the previous project data relocation belongs to another identity",
+                ));
+            }
         }
-        let (repository_id, worktree_id) = self.identity_for_info(&info)?;
-        if repository_id != request.repository_id || worktree_id != request.worktree_id {
-            return Err(blocked("registered IDs do not match the prepared source"));
-        }
-        if info.repository_root == self.canonical_source_root
-            && old == info.repository_root
+        let data_context = retained_history::Context {
+            project: &request.project_id,
+            repository: &request.repository_id,
+            worktree: &request.worktree_id,
+            old: &old,
+            new: &new,
+            physical: &old,
+            owner: uid,
+        };
+        let (repository_id, worktree_id, identity) = if data {
+            self.database
+                .read(|connection| project_data::binding(connection, data_context, revision))
+                .map_err(db_error)?;
+            (
+                request.repository_id.clone(),
+                request.worktree_id.clone(),
+                project_data::identity(
+                    &old,
+                    &repository_root,
+                    uid,
+                    gid,
+                    request.retained_project_directory.as_ref(),
+                )?,
+            )
+        } else {
+            let info = resolve_worktree(&old, Some((uid, gid)))?;
+            if info.worktree_root != old || info.repository_root != repository_root {
+                return Err(blocked("registered native Git source changed"));
+            }
+            let (repository_id, worktree_id) = self.identity_for_info(&info)?;
+            if repository_id != request.repository_id || worktree_id != request.worktree_id {
+                return Err(blocked("registered IDs do not match the prepared source"));
+            }
+            (repository_id, worktree_id, native_identity(&info)?)
+        };
+        if repository_root == self.canonical_source_root
+            && moves_repository_root
             && !self.installer_relocation
         {
             return Err(blocked(
@@ -1589,13 +1673,29 @@ impl Registry {
                 != std::fs::metadata(parent)
                     .map_err(|_| blocked("destination metadata unavailable"))?
                     .dev();
-        let identity = native_identity(&info)?;
-        let moves_repository_root = info.repository_root == old;
+        if data
+            && (copied
+                || bind.is_some()
+                || request.module_member_moves.is_some()
+                || request.terminal_git_fixtures.is_some()
+                || request.retained_git_input_manifest.is_some()
+                || request.preserve_idle_test_fifos
+                || request.linked_private_submodule.is_some()
+                || request.retained_cwd_reader.is_some()
+                || !request.additional_cwd_readers.is_empty()
+                || request.preserve_external_environment_reads
+                || request.preserve_stopped_source_environment
+                || request.preserve_inactive_finite_compose)
+        {
+            return Err(blocked(
+                "project data with missing Git administration requires an independent physical same-volume move",
+            ));
+        }
         // Only a physical same-filesystem move of the complete common Git
         // directory can preserve contained submodule administration. A bind
         // retarget and a cross-device copy retain their established proofs.
         #[cfg(target_os = "linux")]
-        let retention_candidate = if !copied && bind.is_none() {
+        let retention_candidate = if !data && !copied && bind.is_none() {
             terminal_ipc::retained_run_candidate(&old)?
         } else {
             None
@@ -1608,7 +1708,8 @@ impl Registry {
             ));
         }
         #[cfg(target_os = "linux")]
-        let terminal_runtime_ipc = !copied
+        let terminal_runtime_ipc = !data
+            && !copied
             && bind.is_none()
             && retention_candidate.is_none()
             && terminal_ipc::prepare(&old)?;
@@ -1639,14 +1740,15 @@ impl Registry {
                 "a retained Git input manifest requires an independent same-volume linked checkout with no live IPC",
             ));
         }
-        if request.retained_cwd_reader.is_some()
+        if (request.retained_cwd_reader.is_some() || !request.additional_cwd_readers.is_empty())
             && (copied
                 || bind.is_some()
-                || !moves_repository_root
+                || (!moves_repository_root && request.additional_cwd_readers.is_empty())
                 || request.module_member_moves.is_some()
                 || request.linked_private_submodule.is_some()
                 || request.preserve_inactive_finite_compose
                 || request.preserve_external_environment_reads
+                || request.preserve_stopped_source_environment
                 || request.allow_stopped_compose_rebind
                 || retention_candidate.is_some()
                 || terminal_runtime_ipc
@@ -1654,10 +1756,20 @@ impl Registry {
                 || request.retained_git_input_manifest.is_some())
         {
             return Err(blocked(
-                "a retained cwd needs an isolated same-volume physical primary move",
+                "a retained cwd needs an isolated same-volume physical checkout move",
             ));
         }
-        if (request.preserve_external_environment_reads || request.preserve_inactive_finite_compose)
+        if request.preserve_stopped_source_environment
+            && (request.preserve_external_environment_reads
+                || request.preserve_inactive_finite_compose)
+        {
+            return Err(blocked(
+                "the saved source environment requires its own previous-path proof",
+            ));
+        }
+        if (request.preserve_stopped_source_environment
+            || request.preserve_external_environment_reads
+            || request.preserve_inactive_finite_compose)
             && (copied
                 || (request.preserve_inactive_finite_compose
                     && (request.preserve_external_environment_reads
@@ -1713,7 +1825,9 @@ impl Registry {
             #[cfg(not(target_os = "linux"))]
             return Err(blocked("terminal fixture inspection requires Linux"));
         }
-        let fingerprint_version = if request.terminal_git_fixtures.is_some() {
+        let fingerprint_version = if data {
+            project_data::VERSION
+        } else if request.terminal_git_fixtures.is_some() {
             10
         } else if module_group.is_some() {
             7
@@ -1766,6 +1880,8 @@ impl Registry {
                         allow_unbound_failed_process: true,
                         preserve_external_environment_reads: request
                             .preserve_external_environment_reads,
+                        preserve_stopped_source_environment: request
+                            .preserve_stopped_source_environment,
                         preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
                     },
                 )
@@ -1774,6 +1890,15 @@ impl Registry {
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
         consumers::require_supported_transfer(copied, &consumer_snapshots)?;
+        if request.preserve_stopped_source_environment
+            && !consumer_snapshots
+                .iter()
+                .any(|snapshot| snapshot.snapshot_version == 6)
+        {
+            return Err(blocked(
+                "the original source locator requires a verified stopped process environment",
+            ));
+        }
         if request.preserve_external_environment_reads
             && !consumer_snapshots
                 .iter()
@@ -1821,7 +1946,7 @@ impl Registry {
         // requires every existing sibling. Historical missing rows remain
         // history; an unrelated linked move never opens their paths.
         let paths = if moves_repository_root {
-            git_worktree_paths(&info.repository_root, uid, gid, true)?
+            git_worktree_paths(&repository_root, uid, gid, true)?
         } else {
             vec![old.clone()]
         };
@@ -1887,7 +2012,7 @@ impl Registry {
                 let generation_info =
                     resolve_worktree(&path, Some((generation_uid, generation_gid)))?;
                 if generation_info.worktree_root != path
-                    || generation_info.repository_root != info.repository_root
+                    || generation_info.repository_root != repository_root
                 {
                     return Err(blocked(
                         "retained generation belongs to a different native repository",
@@ -1932,7 +2057,7 @@ impl Registry {
                 registered.worktree_id
             };
             let resolved = resolve_worktree(&path, Some((uid, gid)))?;
-            if resolved.repository_root != info.repository_root {
+            if resolved.repository_root != repository_root {
                 return Err(blocked("linked worktree membership changed"));
             }
             let verified = self.identity_for_info(&resolved)?;
@@ -1957,13 +2082,9 @@ impl Registry {
                 affected.push(path.clone());
             }
         }
-        verify_git_scope(
-            &info.repository_root,
-            uid,
-            gid,
-            &affected,
-            moves_repository_root,
-        )?;
+        if !data {
+            verify_git_scope(&repository_root, uid, gid, &affected, moves_repository_root)?;
+        }
         affected.push(new.clone());
         if let Some(group) = &module_group {
             affected.extend(group.affected_paths());
@@ -1972,18 +2093,18 @@ impl Registry {
                 .read(|connection| group.assert_idle(connection))
                 .map_err(db_error)?;
         }
-        if !moves_repository_root {
-            affected.push(
-                info.repository_root
-                    .join(".git")
-                    .join(&identity.git_relative),
-            );
+        if !data && !moves_repository_root {
+            affected.push(repository_root.join(".git").join(&identity.git_relative));
         }
-        let cwd_reader = request
-            .retained_cwd_reader
-            .as_ref()
-            .map(|request| cwd_reader::Reader::observe(request, (uid, gid), &old, &new, false))
-            .transpose()?;
+        let cwd_reader = cwd_reader::Readers::capture(
+            &request,
+            (uid, gid),
+            &old,
+            &new,
+            &linked_native,
+            self.installer_relocation,
+            caller.uid == 0,
+        )?;
         cwd_reader::inactive(
             &affected,
             bind.as_ref(),
@@ -1994,7 +2115,7 @@ impl Registry {
         )?;
         let mut native = PreparedNative {
             identity,
-            repository_root: info.repository_root.clone(),
+            repository_root: repository_root.clone(),
             owner_uid: uid,
             owner_gid: gid,
             moves_repository_root,
@@ -2019,6 +2140,7 @@ impl Registry {
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
             linked_private_submodule: request.linked_private_submodule.clone(),
             preserve_external_environment_reads: request.preserve_external_environment_reads,
+            preserve_stopped_source_environment: request.preserve_stopped_source_environment,
             cwd_reader,
             terminal_git_fixtures: request.terminal_git_fixtures.clone(),
             retained_git_input_manifest: request
@@ -2026,6 +2148,7 @@ impl Registry {
                 .clone()
                 .map(|proof| (old.clone(), proof)),
             preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
+            data_read_alias: false,
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
@@ -2043,7 +2166,23 @@ impl Registry {
             );
         }
         let relocation_id = format!("m{}", ids::retirement_receipt_id().map_err(id_error)?);
-        let fingerprint = if copied {
+        let fingerprint = if data {
+            let (digest, alias) = project_data::fingerprint(&old)?;
+            if project_data::identity(
+                &old,
+                &repository_root,
+                uid,
+                gid,
+                request.retained_project_directory.as_ref(),
+            )? != native.identity
+            {
+                return Err(blocked(
+                    "the registered directory changed during its fingerprint",
+                ));
+            }
+            native.data_read_alias = alias;
+            digest
+        } else if copied {
             let proof = copy_transfer::prepare(&old, &new, &native, &relocation_id)?;
             let fingerprint = copy_transfer::fingerprint(&proof).to_owned();
             native.copy_proof = Some(proof);
@@ -2096,6 +2235,7 @@ impl Registry {
             self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
             if let Some(existing)=existing_request(connection,&request)? {return Ok(existing);}
+            if data {project_data::binding(connection,data_context,revision)?;}
             if pending(connection,&request.repository_id)? {return Err(blocked("another relocation already owns this repository").into());}
             if native.fingerprint_version>=5 {nested_registration_interest(connection,&request.worktree_id,&old,&new,native.module_group.as_ref())?;}
             if supports_retained_history {retained_history::unchanged(connection,retained_history::Context{project:&request.project_id,repository:&repository_id,worktree:&worktree_id,old:&old,new:&new,physical:&old,owner:uid},&native.retained_history)?;}
@@ -2110,7 +2250,7 @@ impl Registry {
             }
             let changed=connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND revision=$6",(&now,caller.actor(),&request.project_id,&request.worktree_id,&request.old_path,revision))?;
             if changed!=1 {return Err(blocked("checkout changed while relocation was being prepared").into());}
-            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),module_members:Vec::new(),module_history:Vec::new(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
+            let receipt=api::Receipt{relocation_id:relocation_id.clone(),project_id:request.project_id.clone(),repository_id:request.repository_id.clone(),worktree_id:request.worktree_id.clone(),old_path:request.old_path.clone(),new_path:request.new_path.clone(),fingerprint:fingerprint.clone(),method:native.method().into(),retained_data_requires_old_path:(native.fingerprint_version==project_data::VERSION).then_some(native.data_read_alias),pending_deployments:native.consumers.iter().map(|consumer|consumer.deployment_id.clone()).collect(),module_members:Vec::new(),module_history:Vec::new(),state:"prepared".into(),checkout_revision:revision+1,prepared_at:now.clone(),verified_at:None,committed_at:None};
             connection.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared',$12,$13,$14)",crate::database::params![relocation_id,request.project_id,request.repository_id,request.worktree_id,request.old_path,request.new_path,native.moves_repository_root,request.idempotency_key,serde_json::to_string(&request).map_err(|_|DatabaseError::Domain(blocked("relocation request cannot be retained")))?,fingerprint,serde_json::to_string(&native).map_err(|_|DatabaseError::Domain(blocked("relocation identity cannot be retained")))?,revision+1,i64::from(caller.uid),now])?;
             if let Some(group)=&native.module_group {group.reserve(connection,&relocation_id,&request.project_id,native.owner_uid,&now,&caller.actor())?;}
             for consumer in &native.consumers {
@@ -2251,42 +2391,52 @@ impl Registry {
                 "the old source path still exists or was replaced; no relocation is committed",
             ));
         }
-        let info = resolve_worktree(new, Some((native.owner_uid, native.owner_gid)))?;
         let expected_root = if native.moves_repository_root {
             new.to_owned()
         } else {
             native.repository_root.clone()
         };
-        if info.worktree_root != new || info.repository_root != expected_root {
-            return Err(blocked(
-                "destination Git links have not been repaired to the exact prepared source",
-            ));
-        }
-        let mut expected_worktrees = vec![new.to_owned()];
-        expected_worktrees.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
-        expected_worktrees.extend(
-            native
-                .installer_snapshots
-                .iter()
-                .map(|(path, _)| path.clone()),
-        );
-        if native.fingerprint_version < 3 {
-            verify_git_worktrees(
+        let identity = if native.fingerprint_version == project_data::VERSION {
+            project_data::identity(
+                new,
                 &expected_root,
                 native.owner_uid,
                 native.owner_gid,
-                &expected_worktrees,
-            )?;
+                None,
+            )?
         } else {
-            verify_git_scope(
-                &expected_root,
-                native.owner_uid,
-                native.owner_gid,
-                &expected_worktrees,
-                native.moves_repository_root,
-            )?;
-        }
-        let identity = native_identity(&info)?;
+            let info = resolve_worktree(new, Some((native.owner_uid, native.owner_gid)))?;
+            if info.worktree_root != new || info.repository_root != expected_root {
+                return Err(blocked(
+                    "destination Git links have not been repaired to the exact prepared source",
+                ));
+            }
+            let mut expected_worktrees = vec![new.to_owned()];
+            expected_worktrees.extend(native.linked.iter().map(|(_, path, _)| path.clone()));
+            expected_worktrees.extend(
+                native
+                    .installer_snapshots
+                    .iter()
+                    .map(|(path, _)| path.clone()),
+            );
+            if native.fingerprint_version < 3 {
+                verify_git_worktrees(
+                    &expected_root,
+                    native.owner_uid,
+                    native.owner_gid,
+                    &expected_worktrees,
+                )?;
+            } else {
+                verify_git_scope(
+                    &expected_root,
+                    native.owner_uid,
+                    native.owner_gid,
+                    &expected_worktrees,
+                    native.moves_repository_root,
+                )?;
+            }
+            native_identity(&info)?
+        };
         if (!native.copied && identity != native.identity)
             || (native.copied
                 && (identity.git_relative != native.identity.git_relative
@@ -2642,11 +2792,32 @@ impl Registry {
                 ));
             }
         }
-        let info = resolve_worktree(
-            Path::new(&stored.receipt.old_path),
-            Some((stored.native.owner_uid, stored.native.owner_gid)),
-        )?;
-        if native_identity(&info)? != stored.native.identity {
+        let old = Path::new(&stored.receipt.old_path);
+        let identity = if stored.native.fingerprint_version == project_data::VERSION {
+            let identity = project_data::identity(
+                old,
+                &stored.native.repository_root,
+                stored.native.owner_uid,
+                stored.native.owner_gid,
+                None,
+            )?;
+            if stored
+                .native
+                .fingerprint(old, &stored.native.repository_root, &identity)?
+                != stored.receipt.fingerprint
+            {
+                return Err(blocked(
+                    "retained project data differs from its original proof",
+                ));
+            }
+            identity
+        } else {
+            native_identity(&resolve_worktree(
+                old,
+                Some((stored.native.owner_uid, stored.native.owner_gid)),
+            )?)?
+        };
+        if identity != stored.native.identity {
             return Err(blocked(
                 "the original source no longer matches the prepared plan",
             ));
@@ -2724,6 +2895,23 @@ fn rebind_native(
     native: &PreparedNative,
     target: &VerifiedTarget,
 ) -> Result<(), DatabaseError> {
+    if native.fingerprint_version == project_data::VERSION {
+        // The folder has retained data but has never had a bound native Git identity.
+        project_data::binding(
+            connection,
+            retained_history::Context {
+                project: &receipt.project_id,
+                repository: &receipt.repository_id,
+                worktree: &receipt.worktree_id,
+                old: Path::new(&receipt.old_path),
+                new: Path::new(&receipt.new_path),
+                physical: Path::new(&receipt.new_path),
+                owner: native.owner_uid,
+            },
+            receipt.checkout_revision,
+        )?;
+        return Ok(());
+    }
     if native.moves_repository_root || native.fingerprint_version < 3 {
         let changed=connection.execute("UPDATE repository_native_identities SET root_identity=$1,common_identity=$2 WHERE repository_id=$3 AND root_identity=$4 AND common_identity=$5",(&target.identity.repository_root,&target.identity.common,&receipt.repository_id,&native.identity.repository_root,&native.identity.common))?;
         if changed != 1 {

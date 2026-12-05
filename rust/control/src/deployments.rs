@@ -1104,6 +1104,7 @@ impl Deployments {
             target.caller_uid,
             &target.client,
             ttl_expires_at.as_deref(),
+            Some(generation),
         )?;
         let _finite_guard = target
             .specification
@@ -1341,6 +1342,17 @@ impl Deployments {
             .clone()
             .ok_or_else(|| not_found(&target.deployment_id))?;
         if action != "stop" {
+            if row.current_generation.is_none()
+                && self
+                    .store
+                    .recovered_generation_floor(&target.deployment_id)?
+                    .is_some()
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::DeploymentActionFailed,
+                    "the recovered deployment has no applied generation; verify its source and data before applying it",
+                ));
+            }
             let origin = row
                 .current_generation
                 .map(|generation| {
@@ -2628,6 +2640,11 @@ impl Deployments {
             .map(|row| row.number)
             .max()
             .unwrap_or(0);
+        last = last.max(
+            self.store
+                .recovered_generation_floor(&target.deployment_id)?
+                .unwrap_or(0),
+        );
         if let Some(row) = &target.row {
             last = last
                 .max(row.current_generation.unwrap_or(0))
@@ -7588,6 +7605,7 @@ image="cache:2"
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].state, "stopped");
 
+        let prior = deployments.store.get(&deployment_id).unwrap().unwrap();
         let removed = deployments
             .remove(None, None, Some(&deployment_id), false, &caller)
             .unwrap();
@@ -7602,6 +7620,37 @@ image="cache:2"
                 .iter()
                 .any(|action| action.starts_with("remove:"))
         );
+
+        // A recovered database-only record has no verified runtime generation.
+        let restored_id = deployment_id.clone();
+        database.transaction(move |transaction| {
+            transaction.execute(
+                "INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,created_at,created_by_uid,client,updated_at,public) VALUES($1,$2,$3,$4,$5,$6,$7,'stopped',$8,$9,$10,$8,0)",
+                crate::database::params![restored_id,prior.repository_id,prior.worktree_id,prior.name,prior.source,prior.spec_fingerprint,prior.spec_json,prior.created_at,prior.created_by_uid,prior.client],
+            )?;
+            transaction.execute(
+                "INSERT INTO deployment_record_recoveries (deployment_id,repository_id,worktree_id,archive_sha256,plan_sha256,generation_floor,recovered_at,receipt_json) VALUES($1,$2,$3,'archive','plan',9,'now','{}')",
+                crate::database::params![restored_id,prior.repository_id,prior.worktree_id],
+            )?;
+            Ok(())
+        }).unwrap();
+        let actions_before = docker.actions.lock().unwrap().len();
+        for action in ["start", "restart"] {
+            let error = deployments
+                .control(action, None, None, Some(&deployment_id), None, &caller)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::DeploymentActionFailed);
+            assert!(
+                error
+                    .message
+                    .contains("recovered deployment has no applied generation")
+            );
+        }
+        assert_eq!(docker.actions.lock().unwrap().len(), actions_before);
+        let explicitly_applied = deployments
+            .apply(None, None, Some(&deployment_id), &caller)
+            .unwrap();
+        assert_eq!(explicitly_applied.current_generation, Some(10));
     }
 
     #[test]
