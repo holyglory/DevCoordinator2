@@ -637,6 +637,8 @@ struct PreparedNative {
     allow_unbound_failed_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention_receipt: Option<crate::storage::evidence::expired_run::Proof>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_idle_test_fifos: bool,
 }
 
 impl PreparedNative {
@@ -1479,6 +1481,11 @@ impl Registry {
         };
         #[cfg(not(target_os = "linux"))]
         let retention_candidate: Option<String> = None;
+        if request.preserve_idle_test_fifos && retention_candidate.is_none() {
+            return Err(blocked(
+                "idle test FIFOs require an isolated same-volume retained source with an existing expiry receipt",
+            ));
+        }
         #[cfg(target_os = "linux")]
         let terminal_runtime_ipc = !copied
             && bind.is_none()
@@ -1771,6 +1778,7 @@ impl Registry {
             retained_history,
             allow_unbound_failed_process: !copied,
             retention_receipt: None,
+            preserve_idle_test_fifos: request.preserve_idle_test_fifos,
         };
         if let Some(run_id) = retention_candidate.as_deref() {
             native.retention_receipt = Some(
@@ -1803,6 +1811,7 @@ impl Registry {
                     .retention_receipt
                     .as_ref()
                     .ok_or_else(|| blocked("retired terminal run proof is missing"))?,
+                native.preserve_idle_test_fifos,
             )?
         } else {
             native.fingerprint(&old, &native.repository_root, &native.identity)?
@@ -2092,6 +2101,7 @@ impl Registry {
                     .retention_receipt
                     .as_ref()
                     .ok_or_else(|| blocked("retired terminal run proof is missing"))?,
+                native.preserve_idle_test_fifos,
             )?
         } else {
             native.fingerprint(new, &expected_root, &identity)?
@@ -2399,6 +2409,7 @@ impl Registry {
                     .retention_receipt
                     .as_ref()
                     .ok_or_else(|| blocked("retired terminal proof missing"))?,
+                stored.native.preserve_idle_test_fifos,
             )?;
             if observed != stored.receipt.fingerprint {
                 return Err(blocked(
@@ -2952,6 +2963,7 @@ mod fingerprint_v3 {
         _: &NativeIdentity,
         _: (u32, u32),
         _: &crate::storage::evidence::expired_run::Proof,
+        _: bool,
     ) -> Result<String, ProtocolError> {
         Err(blocked(
             "retained terminal IPC is unavailable on this platform",

@@ -7375,6 +7375,10 @@ fn cases() -> Vec<Case> {
             terminal_ipc::expired_pairs,
         ),
         (
+            "terminal_idle_fifo_after_retention_preserves_source",
+            terminal_ipc::expired_idle_fifo,
+        ),
+        (
             "terminal_governed_dotnet_fifo_pairs_after_retention_long_socket_path",
             terminal_ipc::expired_long_pairs,
         ),

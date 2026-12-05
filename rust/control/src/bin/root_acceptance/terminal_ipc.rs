@@ -244,6 +244,10 @@ pub(super) fn expired_pairs(world: &mut World) -> Result<(), String> {
     journey(world, "expired_pairs")
 }
 
+pub(super) fn expired_idle_fifo(world: &mut World) -> Result<(), String> {
+    journey(world, "expired_idle_fifo")
+}
+
 pub(super) fn expired_long_pairs(world: &mut World) -> Result<(), String> {
     journey(world, "expired_long_pairs")
 }
@@ -360,6 +364,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
     let fifo_only = matches!(
         profile,
         "expired_pairs"
+            | "expired_idle_fifo"
             | "expired_long_pairs"
             | "expired_current_prefix"
             | "expired_scratch_prefix"
@@ -489,7 +494,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         )?;
         let current = source.join(".devcoordinator/test/current");
         let scratch = current.join("scratch");
-        let endpoint_paths = fs::read_dir(&scratch)
+        let mut endpoint_paths = fs::read_dir(&scratch)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
@@ -508,6 +513,18 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             endpoint_paths.len() == if fifo_only { 2 } else { 3 },
             "fixture did not create its real runtime triplet"
         );
+        let peer_holder = if profile == "expired_idle_fifo" {
+            let at = endpoint_paths
+                .iter()
+                .position(|p| p.file_name().unwrap().as_encoded_bytes().ends_with(b"-out"))
+                .ok_or("missing fixture peer")?;
+            let peer = endpoint_paths.remove(at);
+            let held = holder(world, "fifo", "", &peer)?;
+            fs::remove_file(&peer).map_err(|e| e.to_string())?;
+            Some(held)
+        } else {
+            None
+        };
         let copy = data(&world.call(
             "project.checkout.get",
             json!({"project_id":project_id,"worktree_id":registered["worktree_id"]}),
@@ -544,6 +561,29 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
                 ensure!(job["state"] == "completed", "fixture evidence scan failed");
             }
             expire_actual_run(world, &run_path)?;
+            if profile == "expired_idle_fifo" {
+                request["preserve_idle_test_fifos"] = json!(true);
+                let held = world.call("project.checkout.relocate.prepare", request.clone())?;
+                let reason = held["error"]["message"].as_str().unwrap_or("");
+                ensure!(
+                    held["ok"] == false
+                        && (reason == "active_process"
+                            || reason.contains("missing terminal FIFO peer")),
+                    "an open missing peer was not retained: {}",
+                    bounded_json(&held)
+                );
+                drop(peer_holder);
+                let mut ordinary = request.clone();
+                ordinary
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("preserve_idle_test_fifos");
+                refused(
+                    world,
+                    &ordinary,
+                    "terminal test runtime IPC ownership or state cannot be proven",
+                )?;
+            }
             retention::before_prepare(world, &request, &run_path, &endpoint_paths)?;
             if profile == "expired_pairs" {
                 replayed = Some(retention::replay_observation(world, &request, &run_path)?);

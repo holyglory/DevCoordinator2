@@ -56,6 +56,10 @@ pub struct Prepare {
     /// callers keep the observation-only refusal for source-bound containers.
     #[serde(default)]
     pub allow_stopped_compose_rebind: bool,
+    /// Preserve only birth-time-pinned, idle debugger FIFOs in a terminal run
+    /// after the retention owner has removed its raw logs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_idle_test_fifos: bool,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
