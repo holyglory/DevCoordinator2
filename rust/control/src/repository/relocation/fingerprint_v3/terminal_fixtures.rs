@@ -166,9 +166,9 @@ impl Verified {
                             })
                     })
             });
-            if !branch
-                && !(matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
+            let detached =
+                matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+            if !(branch || detached) {
                 return Err(invalid());
             }
             for dir in ["refs", "objects"] {
