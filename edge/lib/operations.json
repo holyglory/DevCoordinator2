@@ -2090,6 +2090,16 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "test.log.retention.retire_aged": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "test.log.retention.set": {
       "passiveWait": false,
       "policy": {

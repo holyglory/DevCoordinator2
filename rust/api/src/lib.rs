@@ -902,6 +902,7 @@ operation_catalog! {
     TestLogRetentionGet, "test.log.retention.get", "Show governed-log retention settings.", READ_SERVER_ADMIN, Protocol, ["test_log_retention_show"], params::Empty, results::Retention;
     TestLogRetentionSet, "test.log.retention.set", "Change governed-log retention settings.", DESTRUCTIVE_SERVER_ADMIN, Protocol, ["test_log_retention_set"], params::SetRetention, results::Retention;
     TestLogFinalizationReconcile, "test.log.finalization.reconcile", "Reconcile pending log finalization for exact terminal runs in one registered worktree without deleting payloads.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_log_finalization_reconcile"], params::ReconcileTestLogFinalization, results::TestLogFinalization;
+    TestLogRetireAgedPayloads, "test.log.retention.retire_aged", "Retire selected sealed old log payloads by verified worktree and run inode while preserving terminal metadata.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_log_retire_aged_payloads"], params::RetireAgedTestLogPayloads, results::AgedTestLogPayloads;
     TestEvidenceGet, "test.evidence.get", "List retained journey evidence.", READ_REPOSITORY_ADMIN, Protocol, ["test_evidence_get"], params::EvidenceReference, results::EvidenceGet;
     TestEvidenceImage, "test.evidence.image", "Read one verified screenshot chunk.", READ_REPOSITORY_ADMIN, Protocol, ["test_evidence_image"], params::EvidenceImage, results::ImageChunk;
     TestArtifactCatalog, "test.artifact.catalog", "List retained artifact-tree metadata.", READ_REPOSITORY_ADMIN, Protocol, ["test_artifact_catalog"], params::ArtifactCatalog, results::ArtifactCatalog;
@@ -1374,8 +1375,8 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 230);
-        assert_eq!(tools.len(), 200);
+        assert_eq!(OPERATIONS.len(), 231);
+        assert_eq!(tools.len(), 201);
         for name in ["agent.hub.console.rooms", "agent.hub.console.file"] {
             let definition = operation(name).expect("Console hub read operation");
             assert_eq!(definition.policy.scope, Scope::Server);

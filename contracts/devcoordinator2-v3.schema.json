@@ -29256,6 +29256,207 @@
         "routes": [
           {
             "dispatch": "protocol",
+            "route": "call test.log.retention.retire_aged"
+          }
+        ]
+      },
+      "description": "Retire selected sealed old log payloads by verified worktree and run inode while preserving terminal metadata.",
+      "inputSchema": {
+        "$defs": {
+          "AgedTestLogRun": {
+            "additionalProperties": false,
+            "properties": {
+              "device": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inode": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "device",
+              "inode"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "finished_before_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/$defs/AgedTestLogRun"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "finished_before_ms",
+          "runs"
+        ],
+        "title": "RetireAgedTestLogPayloads",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "AgedTestLogRun": {
+                "additionalProperties": false,
+                "properties": {
+                  "device": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inode": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "run_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "run_id",
+                  "device",
+                  "inode"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "finished_before_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "runs": {
+                "items": {
+                  "$ref": "#/$defs/AgedTestLogRun"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "path",
+              "finished_before_ms",
+              "runs"
+            ],
+            "title": "RetireAgedTestLogPayloads",
+            "type": "object"
+          },
+          "name": "test_log_retire_aged_payloads",
+          "transform": "identity"
+        }
+      ],
+      "name": "test.log.retention.retire_aged",
+      "outputSchema": {
+        "$defs": {
+          "AgedTestLogPayload": {
+            "additionalProperties": false,
+            "properties": {
+              "removed_leaf_folders": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/AgedTestLogPayloadStatus"
+              }
+            },
+            "required": [
+              "run_id",
+              "status",
+              "removed_leaf_folders"
+            ],
+            "type": "object"
+          },
+          "AgedTestLogPayloadStatus": {
+            "enum": [
+              "retired",
+              "already_empty",
+              "active",
+              "protected",
+              "missing",
+              "unverified"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/$defs/AgedTestLogPayload"
+            },
+            "type": "array"
+          },
+          "worktree_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worktree_id",
+          "runs"
+        ],
+        "title": "AgedTestLogPayloads",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
             "route": "call test.evidence.get"
           }
         ]

@@ -279,6 +279,24 @@ pub struct ReconcileTestLogFinalization {
     pub run_ids: Vec<String>,
 }
 
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgedTestLogRun {
+    pub run_id: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireAgedTestLogPayloads {
+    #[schemars(length(min = 1, max = 4096))]
+    pub path: String,
+    pub finished_before_ms: u64,
+    #[schemars(length(min = 1, max = 32))]
+    pub runs: Vec<AgedTestLogRun>,
+}
+
 fn default_test_history_limit() -> u16 {
     20
 }

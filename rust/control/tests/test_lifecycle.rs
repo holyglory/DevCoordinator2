@@ -1708,17 +1708,30 @@ fn interrupted_executor_retains_a_retry_receipt_without_rewriting_its_report() {
 #[test]
 fn reconcile_finalization_preserves_payload_and_unselected_or_unverified_runs() {
     use TestLogFinalizationStatus as Status;
-    use devcoordinator2_executor_core::log_query::{LogPruneRequest, retention_runs};
+    use devcoordinator2_api::params::{AgedTestLogRun, RetireAgedTestLogPayloads};
+    use devcoordinator2_api::results::AgedTestLogPayloadStatus as PayloadStatus;
+    use devcoordinator2_executor_core::log_query::{
+        LogPruneRequest, prune_retention_containers_step, retention_runs,
+    };
     use devcoordinator2_executor_core::{
         LeafLogMetadata, LeafSelector, RunLogLease, RunLogMetadata,
     };
     use devcoordinator2_executor_protocol::{LogPhase, LogStream};
-    let world = LifecycleWorld::new();
+    use std::os::unix::fs::MetadataExt;
+
+    struct RetentionClock;
+    impl Clock for RetentionClock {
+        fn now_utc(&self) -> OffsetDateTime {
+            datetime!(2026-09-10 00:00 UTC)
+        }
+    }
+    let world =
+        LifecycleWorld::with_docker_clock(Arc::new(FixtureDocker), Arc::new(RetentionClock));
     let registration = Registry::new(world.database.clone())
         .register(&world.worktree, world.caller.uid, world.caller.gid)
         .unwrap();
     let store = TestRunStore;
-    let ids = (1..=6)
+    let ids = (1..=8)
         .map(|number| format!("t20260904T000000Z-{number:06x}"))
         .collect::<Vec<_>>();
     let stream_selector =
@@ -1808,19 +1821,14 @@ fn reconcile_finalization_preserves_payload_and_unselected_or_unverified_runs() 
     );
     world.systemd.seed_unit(&active_unit, world.caller.uid);
     let run_root = world.worktree.join(".devcoordinator/test/logs/runs");
-    let inventory = || {
-        retention_runs(
-            &world.worktree,
-            &LogPruneRequest {
-                schema: 2,
-                repository_id: registration.repository_id.clone(),
-                max_age_seconds: 24 * 3600,
-                case_depth: 3,
-                active_run_id: None,
-            },
-        )
-        .unwrap()
+    let retention = LogPruneRequest {
+        schema: 2,
+        repository_id: registration.repository_id.clone(),
+        max_age_seconds: 24 * 3600,
+        case_depth: 3,
+        active_run_id: None,
     };
+    let inventory = || retention_runs(&world.worktree, &retention).unwrap();
     assert!(inventory().iter().all(|run| run.active));
     let reconcile = |run_ids| {
         world
@@ -1870,6 +1878,131 @@ fn reconcile_finalization_preserves_payload_and_unselected_or_unverified_runs() 
         reconcile(vec![ids[0].clone()]).runs[0].status,
         Status::AlreadyFinalized
     );
+
+    let targets = ids
+        .iter()
+        .map(|id| {
+            let native = std::fs::metadata(run_root.join(id)).unwrap();
+            AgedTestLogRun {
+                run_id: id.clone(),
+                device: native.dev(),
+                inode: native.ino(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let retire = |runs, finished_before_ms| {
+        world
+            .lifecycle
+            .retire_aged_log_payloads(RetireAgedTestLogPayloads {
+                path: world.worktree.to_string_lossy().into_owned(),
+                finished_before_ms,
+                runs,
+            })
+            .unwrap()
+    };
+    let cutoff = (datetime!(2026-09-05 00:00 UTC).unix_timestamp() as u64) * 1000;
+    let too_early_cutoff = (datetime!(2026-09-03 00:00 UTC).unix_timestamp() as u64) * 1000;
+    let terminal_manifests = ids
+        .iter()
+        .map(|id| std::fs::read(run_root.join(id).join("run.json")).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retire(vec![targets[0].clone()], too_early_cutoff).runs[0].status,
+        PayloadStatus::Unverified
+    );
+    let mut replaced = targets[5].clone();
+    replaced.inode += 1;
+    let protected = serde_json::json!({"artifact":{"protected":true},"locator":{
+        "type":"evidence", "worktree":world.worktree, "run_id":ids[6], "leaf":"run",
+    }});
+    world.database.transaction(|connection| {
+        connection.execute(
+            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+             VALUES('sa-pinned-old-run',$1,'evidence',1,$2,1)",
+            devcoordinator2_control::database::params![registration.repository_id, protected.to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    let retired = retire(
+        targets[..5]
+            .iter()
+            .cloned()
+            .chain([replaced, targets[6].clone()])
+            .collect(),
+        cutoff,
+    );
+    assert_eq!(
+        retired
+            .runs
+            .iter()
+            .map(|run| run.status)
+            .collect::<Vec<_>>(),
+        [
+            PayloadStatus::Retired,
+            PayloadStatus::Active,
+            PayloadStatus::Retired,
+            PayloadStatus::Unverified,
+            PayloadStatus::Active,
+            PayloadStatus::Unverified,
+            PayloadStatus::Protected,
+        ]
+    );
+    assert!(retired.runs[0].removed_leaf_folders > 0);
+    assert!(retired.runs[2].removed_leaf_folders > 0);
+    assert!(!run_root.join(&ids[0]).join("finalization.pending").exists());
+    assert!(run_root.join(&ids[2]).join("finalization.pending").exists());
+    for (index, id) in ids.iter().enumerate() {
+        let payload = run_root
+            .join(id)
+            .join("checks/unit/cases/old-case/stdout.log");
+        if matches!(index, 0 | 2) {
+            assert!(!payload.exists());
+        } else {
+            assert_eq!(
+                std::fs::read(payload).unwrap(),
+                b"retained fixture payload\n"
+            );
+        }
+    }
+    let mut cursor = None;
+    loop {
+        let step = prune_retention_containers_step(
+            &world.worktree,
+            &retention,
+            cursor.as_deref(),
+            64,
+            Duration::from_secs(1),
+            |_| Ok(false),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(step.removed_runs, 0);
+        cursor = step.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    for (id, original) in ids.iter().zip(terminal_manifests) {
+        assert_eq!(
+            std::fs::read(run_root.join(id).join("run.json")).unwrap(),
+            original
+        );
+    }
+    assert_eq!(
+        retire(vec![targets[2].clone()], cutoff).runs[0].status,
+        PayloadStatus::AlreadyEmpty
+    );
+    let receipts = world
+        .database
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM storage_jobs WHERE kind='retention' AND state='completed'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(receipts, 2);
     drop(held);
 }
 

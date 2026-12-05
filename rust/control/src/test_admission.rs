@@ -425,6 +425,10 @@ impl TestAdmission {
         &self.runtime.path
     }
 
+    pub(crate) fn active_run_ids(&self) -> Result<Vec<String>, AdmissionError> {
+        Ok(self.state()?.active.keys().cloned().collect())
+    }
+
     fn state(&self) -> Result<MutexGuard<'_, AdmissionState>, AdmissionError> {
         self.state.lock().map_err(|_| AdmissionError::StatePoisoned)
     }
