@@ -783,11 +783,11 @@ fn stopped_owned_source_environment() {
         .unwrap();
     let prepared = world.prepare();
     let reference = World::reference(&prepared);
+    let sibling_marker = std::fs::read(generation.join(".git")).unwrap();
+    let marker_inode = std::fs::symlink_metadata(generation.join(".git"))
+        .unwrap()
+        .ino();
     std::fs::rename(&world.old, &world.new).unwrap();
-    git(
-        &world.new,
-        &["worktree", "repair", generation.to_str().unwrap()],
-    );
     assert!(
         world
             .registry
@@ -808,6 +808,17 @@ fn stopped_owned_source_environment() {
         .registry
         .relocate_commit(reference, &world.caller)
         .unwrap();
+    assert_eq!(
+        std::fs::read(generation.join(".git")).unwrap(),
+        sibling_marker
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(generation.join(".git"))
+            .unwrap()
+            .ino(),
+        marker_inode
+    );
+    assert_eq!(git(&generation, &["rev-parse", "HEAD"]), head);
     world.database.read(|c|{
         let row: (String,String,String,String)=c.query_row("SELECT d.state,d.spec_json,o.path,g.path FROM deployments d JOIN generation_source_origins o USING(deployment_id) JOIN generations g ON g.deployment_id=d.deployment_id AND g.number=o.number WHERE d.deployment_id='d-owner-environment'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         assert_eq!(row,("stopped".into(),saved_database,world.new.to_string_lossy().into_owned(),generation.to_string_lossy().into_owned())); Ok(())
