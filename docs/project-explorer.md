@@ -326,9 +326,11 @@ replaced or inaccessible path. Existing log-maintenance locks remain binding.
 
 This profile can preserve either the complete runtime triplet or an exact
 owner-matched debugger FIFO pair after its diagnostic socket has closed. Both
-the full socket name and the measured legacy 107-byte name must be absent
-within the selected source. A live listener retaining an unlinked name in
-any observed process or retained network namespace still blocks the move.
+the full socket name and the measured legacy 107-byte name are checked
+within the selected source. The full name must be absent. The truncated
+name can also identify the exact current-run or scratch directory already
+pinned for this observation. A live listener retaining either name in any
+observed process or retained network namespace still blocks the move.
 All original terminal-run, PID/start-time, timestamp, inode, permission,
 hardlink, Git, process and mount guards remain. No pipe is removed or
 recreated, no test is started, and raw-log expiry alone grants no scratch

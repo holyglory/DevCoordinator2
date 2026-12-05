@@ -179,7 +179,27 @@ pub(super) fn before_prepare(
     let capped = PathBuf::from(std::ffi::OsStr::from_bytes(
         &full.as_os_str().as_encoded_bytes()[..full.as_os_str().as_encoded_bytes().len().min(107)],
     ));
-    if !endpoints.iter().any(|p| p == &capped) {
+    if capped.is_dir() {
+        let directory = if capped == world.repo.join(".devcoordinator/test/current") {
+            world.repo.join(".devcoordinator/test/current")
+        } else {
+            let scratch = world.repo.join(".devcoordinator/test/current/scratch");
+            ensure!(
+                capped == scratch,
+                "unexpected directory occupied the test socket name"
+            );
+            scratch
+        };
+        // A listener can survive unlinking while the original directory is put back.
+        let parked = directory.with_extension("parked");
+        fs::rename(&directory, &parked).map_err(|e| e.to_string())?;
+        let listener = holder(world, "socket-unlinked", "private", &directory);
+        fs::rename(&parked, &directory).map_err(|e| e.to_string())?;
+        let listener = listener?;
+        let result = refused_operation(world, "project.checkout.relocate.prepare", request);
+        drop(listener);
+        result?;
+    } else if !endpoints.iter().any(|p| p == &capped) {
         for network in ["", "private", "detached"] {
             let listener = holder(world, "socket-unlinked", network, &capped)?;
             ensure!(

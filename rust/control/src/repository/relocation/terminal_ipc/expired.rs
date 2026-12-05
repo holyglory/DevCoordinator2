@@ -16,6 +16,9 @@ struct Evidence {
     retention: crate::storage::evidence::expired_run::Proof,
     absence: AbsenceEvidence,
     absent_diagnostic_paths: Vec<PathBuf>,
+    // Omit empty for byte-identical fingerprints of existing v8 receipts.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    diagnostic_directory_paths: BTreeSet<PathBuf>,
     entries: Vec<Entry>,
 }
 
@@ -202,6 +205,7 @@ fn evidence(
     let mut matched = BTreeSet::new();
     let mut pins = Vec::new();
     let mut absent_diagnostic_paths = BTreeSet::new();
+    let mut diagnostic_directory_paths = BTreeSet::new();
     for name in specials
         .keys()
         .filter(|name| name.starts_with("clr-debug-pipe-") && name.ends_with("-in"))
@@ -231,12 +235,28 @@ fn evidence(
         let socket_in_scratch = capped_path.parent() == Some(original_root.join(SCRATCH).as_path());
         let present_socket = socket_in_scratch && specials.contains_key(socket);
         if !present_socket {
-            // A terminal runtime may leave the exact debugger FIFO pair after
-            // its diagnostic socket has closed. Bind BOTH the full name and
-            // legacy 107-byte pathname as absent inside the same source root.
-            // An occupied or escaped name never grants this profile.
+            // A closed diagnostic endpoint can leave its debugger FIFO pair.
+            // The Linux name can end at one of the directories already held
+            // open for this run. Prove that exact directory in that case.
             for absolute in [&full, capped_path] {
                 let relative = absolute.strip_prefix(&original_root).map_err(|_| fail())?;
+                let pinned_directory = if relative == Path::new(SCRATCH) {
+                    Some(&scratch)
+                } else if relative == Path::new(".devcoordinator/test/current") {
+                    Some(&current)
+                } else {
+                    None
+                };
+                if let Some(directory) = pinned_directory {
+                    let metadata = directory.metadata().map_err(|_| fail())?;
+                    if directory_identity(&source.join(relative))?
+                        != open_directory_identity(directory, &metadata)?
+                    {
+                        return Err(fail());
+                    }
+                    diagnostic_directory_paths.insert(relative.components().collect());
+                    continue;
+                }
                 if relative.as_os_str().is_empty()
                     || !crate::storage::fs::absent(&source.join(relative))?
                 {
@@ -306,8 +326,10 @@ fn evidence(
         plan_sha256: lower_hex(&Sha256::digest(&plan_bytes)),
         report_sha256: lower_hex(&Sha256::digest(&report_bytes)),
         absent_diagnostic_paths: absent_diagnostic_paths.into_iter().collect(),
+        diagnostic_directory_paths,
         entries,
     };
+    pins.extend([current, scratch]);
     Ok(Observation {
         evidence: data,
         _pins: pins,
@@ -348,7 +370,7 @@ impl Observation {
         deadline: std::time::Instant,
     ) -> Result<Self, ProtocolError> {
         let observed = evidence(source, proof)?;
-        let names = observed
+        let mut names = observed
             .evidence
             .absent_diagnostic_paths
             .iter()
@@ -364,6 +386,16 @@ impl Observation {
                 ]
             })
             .collect::<BTreeSet<_>>();
+        // A live listener may retain a name after unlink even when a directory
+        // now occupies its former pathname. Check both raw kernel spellings.
+        for relative in &observed.evidence.diagnostic_directory_paths {
+            for root in [source, &observed.evidence.original_root] {
+                let mut name = root.join(relative).into_os_string().into_vec();
+                names.insert(name.clone());
+                name.push(b'/');
+                names.insert(name);
+            }
+        }
         inspect::ensure_with_missing(source, &observed.evidence.entries, deadline, &names)?;
         Ok(observed)
     }

@@ -107,9 +107,27 @@ fn reference_bound(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -
         }
         path_bound(&normalized, old)
             || (bare_relative
-                && crate::repository_config::canonicalize_allow_missing(&normalized)
-                    .map_or(true, |path| path.starts_with(old)))
+                && crate::repository_config::canonicalize_allow_missing(&normalized).map_or_else(
+                    |_| !unrepresentable_basename(root, token),
+                    |path| path.starts_with(old),
+                ))
     })
+}
+
+// A command argument may contain hundreds of bytes of encoded data. Only an
+// exact no-follow lookup of a single name can prove the filesystem rejects
+// that component's length. An unresolved path or alias stays conservative.
+fn unrepresentable_basename(root: &Path, token: &str) -> bool {
+    if token.contains('/') {
+        return false;
+    }
+    let Ok(parent) = crate::storage::fs::open_directory(root) else {
+        return false;
+    };
+    matches!(
+        rustix::fs::statat(parent, token, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
+        Err(rustix::io::Errno::NAMETOOLONG)
+    )
 }
 
 pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, DatabaseError> {
@@ -332,5 +350,35 @@ pub(super) fn verify(
             fingerprint: digest(&serde_json::json!(snapshots)),
             unapplied_draft: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_provably_overlong_bare_argument_can_be_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let selected = root.join("sibling");
+        std::fs::create_dir(&selected).unwrap();
+        let token = "A".repeat(900);
+        assert!(!scoped_bound(token.as_bytes(), &root, &selected));
+        assert!(scoped_bound(
+            selected.join(&token).as_os_str().as_encoded_bytes(),
+            &root,
+            &selected
+        ));
+        std::os::unix::fs::symlink(&selected, root.join("live-alias")).unwrap();
+        assert!(scoped_bound(b"live-alias", &root, &selected));
+        std::os::unix::fs::symlink("missing", root.join("broken-alias")).unwrap();
+        assert!(scoped_bound(b"broken-alias", &root, &selected));
+        std::fs::create_dir(root.join("dir")).unwrap();
+        assert!(scoped_bound(
+            format!("dir/{token}").as_bytes(),
+            &root,
+            &selected
+        ));
     }
 }

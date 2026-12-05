@@ -38,6 +38,12 @@ fn frozen_qa_reference_journey(historic: bool) {
         serde_json::to_string(data.join("hold-qa").to_str().unwrap()).unwrap(),
         serde_json::to_string(data.to_str().unwrap()).unwrap(),
     );
+    // Real manifests embed long, non-path command arguments. They must not
+    // bind every sibling checkout while the true QA reference stays protected.
+    let declaration = declaration.replace(
+        "exec /usr/bin/sleep",
+        &format!(": {}; exec /usr/bin/sleep", "A".repeat(900)),
+    );
     write_owned(world.old.join(".devcoordinator.toml"), &declaration);
     write_owned(world.old.join("version.txt"), "one\n");
     git(&world.old, &["add", ".devcoordinator.toml", "version.txt"]);
