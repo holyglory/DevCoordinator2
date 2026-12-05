@@ -121,10 +121,9 @@ fn clear<D: DockerControl + ?Sized>(
                 args.extend(["--filter".into(), format!("label={label}").into()]);
             }
             let output = observe(docker, args, deadline)?;
-            if !output.is_empty()
-                && !(resource == "container"
-                    && retained.is_some_and(|c| output.lines().eq([c.as_str()])))
-            {
+            let expected_container = resource == "container"
+                && retained.is_some_and(|c| output.lines().eq([c.as_str()]));
+            if !(output.is_empty() || expected_container) {
                 // Even malformed/nonmatching output is not an absence proof.
                 return Ok(false);
             }

@@ -12,6 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub(crate) mod cohort;
+mod cwd_reader;
 pub mod installer;
 mod mounted;
 mod retained_history;
@@ -644,6 +645,8 @@ struct PreparedNative {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_external_environment_reads: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd_reader: Option<cwd_reader::Reader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_git_fixtures: Option<api::TerminalGitFixtures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_git_input_manifest: Option<(PathBuf, api::RetainedGitInputManifest)>,
@@ -752,10 +755,15 @@ impl PreparedNative {
     }
 
     fn requires_original_read_alias(&self) -> bool {
-        self.preserve_external_environment_reads || self.preserve_inactive_finite_compose
+        self.preserve_external_environment_reads
+            || self.preserve_inactive_finite_compose
+            || self.cwd_reader.is_some()
     }
 
     fn verify_previous_read_alias(&self, old: &Path, new: &Path) -> Result<String, ProtocolError> {
+        if let Some(reader) = &self.cwd_reader {
+            reader.check(old, new, true)?;
+        }
         let alias = std::fs::symlink_metadata(old)
             .map_err(|_| blocked("the exact previous source read locator is missing"))?;
         if !alias.is_symlink()
@@ -765,10 +773,11 @@ impl PreparedNative {
             || self.copied
             || self.bind.is_some()
             || !self.moves_repository_root
-            || !self.consumers.iter().any(|c| {
-                (self.preserve_external_environment_reads && c.snapshot_version == 4)
-                    || (self.preserve_inactive_finite_compose && c.snapshot_version == 5)
-            })
+            || (self.cwd_reader.is_none()
+                && !self.consumers.iter().any(|c| {
+                    (self.preserve_external_environment_reads && c.snapshot_version == 4)
+                        || (self.preserve_inactive_finite_compose && c.snapshot_version == 5)
+                }))
         {
             return Err(blocked(
                 "the old source read locator must be the same owner's direct symlink to the exact new repository",
@@ -1630,6 +1639,24 @@ impl Registry {
                 "a retained Git input manifest requires an independent same-volume linked checkout with no live IPC",
             ));
         }
+        if request.retained_cwd_reader.is_some()
+            && (copied
+                || bind.is_some()
+                || !moves_repository_root
+                || request.module_member_moves.is_some()
+                || request.linked_private_submodule.is_some()
+                || request.preserve_inactive_finite_compose
+                || request.preserve_external_environment_reads
+                || request.allow_stopped_compose_rebind
+                || retention_candidate.is_some()
+                || terminal_runtime_ipc
+                || request.terminal_git_fixtures.is_some()
+                || request.retained_git_input_manifest.is_some())
+        {
+            return Err(blocked(
+                "a retained cwd needs an isolated same-volume physical primary move",
+            ));
+        }
         if (request.preserve_external_environment_reads || request.preserve_inactive_finite_compose)
             && (copied
                 || (request.preserve_inactive_finite_compose
@@ -1952,7 +1979,19 @@ impl Registry {
                     .join(&identity.git_relative),
             );
         }
-        mounted::inactive(&affected, bind.as_ref(), &old, &new, false)?;
+        let cwd_reader = request
+            .retained_cwd_reader
+            .as_ref()
+            .map(|request| cwd_reader::Reader::observe(request, (uid, gid), &old, &new, false))
+            .transpose()?;
+        cwd_reader::inactive(
+            &affected,
+            bind.as_ref(),
+            &old,
+            &new,
+            false,
+            cwd_reader.as_ref(),
+        )?;
         let mut native = PreparedNative {
             identity,
             repository_root: info.repository_root.clone(),
@@ -1980,6 +2019,7 @@ impl Registry {
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
             linked_private_submodule: request.linked_private_submodule.clone(),
             preserve_external_environment_reads: request.preserve_external_environment_reads,
+            cwd_reader,
             terminal_git_fixtures: request.terminal_git_fixtures.clone(),
             retained_git_input_manifest: request
                 .retained_git_input_manifest
@@ -2044,7 +2084,14 @@ impl Registry {
                     ));
                 }
             }
-            mounted::inactive(&affected, native.bind.as_ref(), &old, &new, false)?;
+            cwd_reader::inactive(
+                &affected,
+                native.bind.as_ref(),
+                &old,
+                &new,
+                false,
+                native.cwd_reader.as_ref(),
+            )?;
             let now = timestamp()?;
             self.database.transaction(|connection|{
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)",[],|_|Ok(()))?;
@@ -2183,7 +2230,14 @@ impl Registry {
                 })
                 .map_err(db_error)?;
         }
-        mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
+        cwd_reader::inactive(
+            &affected,
+            native.bind.as_ref(),
+            old,
+            new,
+            true,
+            native.cwd_reader.as_ref(),
+        )?;
         if native.requires_original_read_alias() {
             native.verify_previous_read_alias(old, new)?;
         } else if !crate::storage::fs::absent(old)?
@@ -2352,7 +2406,14 @@ impl Registry {
         if let Some(group) = &native.module_group {
             group.assert_extra_activity(self)?;
         }
-        mounted::inactive(&affected, native.bind.as_ref(), old, new, true)?;
+        cwd_reader::inactive(
+            &affected,
+            native.bind.as_ref(),
+            old,
+            new,
+            true,
+            native.cwd_reader.as_ref(),
+        )?;
         if check_consumers && native.allow_compose_rebind {
             crate::deployments::source_rebind::verify_receipts(
                 receipt,

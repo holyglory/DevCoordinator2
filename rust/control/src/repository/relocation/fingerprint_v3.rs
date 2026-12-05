@@ -1040,6 +1040,8 @@ pub(super) fn fingerprint_terminal_retained(
     Ok(lower_hex(&digest.finalize()))
 }
 
+// Each caller supplies the version and its independent sealed proof inputs.
+#[allow(clippy::too_many_arguments)]
 fn fingerprint_version(
     source: &Path,
     repository_root: &Path,

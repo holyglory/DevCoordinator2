@@ -358,8 +358,7 @@ pub(super) fn collect_for_at(
         {
             let input_fingerprint = inactive_finite_compose::observe(
                 connection,
-                &deployment_id,
-                &name,
+                (&deployment_id, &name),
                 &state,
                 old,
                 relocated,

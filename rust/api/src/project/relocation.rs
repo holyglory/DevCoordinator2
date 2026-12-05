@@ -69,6 +69,16 @@ pub struct TerminalGitFixtures {
     pub repositories: Vec<TerminalGitFixture>,
 }
 
+/// The exact local process and its complete set of inotify watch paths.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCwdReader {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub boot_id: String,
+    pub watched_paths: Vec<std::path::PathBuf>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Prepare {
@@ -95,6 +105,9 @@ pub struct Prepare {
     /// Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_external_environment_reads: bool,
+    /// Pin a local same-owner reader whose only source uses are its cwd and enumerated inode watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_cwd_reader: Option<RetainedCwdReader>,
     /// A closed set of terminal test repositories to preserve during a linked rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_git_fixtures: Option<TerminalGitFixtures>,
