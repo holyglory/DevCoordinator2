@@ -19,6 +19,8 @@ struct Evidence {
     // Omit empty for byte-identical fingerprints of existing v8 receipts.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     diagnostic_directory_paths: BTreeSet<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    idle_fifo_birthtimes: BTreeMap<String, (i64, u32)>,
     entries: Vec<Entry>,
 }
 
@@ -98,11 +100,13 @@ pub(in crate::repository::relocation) struct Observation {
     evidence: Evidence,
     _pins: Vec<File>,
     _absence: Absence,
+    idle_fifos: bool,
 }
 
 fn evidence(
     source: &Path,
     proof: &crate::storage::evidence::expired_run::Proof,
+    idle_fifos: bool,
 ) -> Result<Observation, ProtocolError> {
     let scratch_path = source.join(SCRATCH);
     if crate::storage::fs::absent(&scratch_path)? {
@@ -206,20 +210,35 @@ fn evidence(
     let mut pins = Vec::new();
     let mut absent_diagnostic_paths = BTreeSet::new();
     let mut diagnostic_directory_paths = BTreeSet::new();
+    let mut idle_fifo_birthtimes = BTreeMap::new();
+    if idle_fifos
+        && specials
+            .values()
+            .any(|m| FileType::from_raw_mode(m.st_mode) != FileType::Fifo)
+    {
+        return Err(fail());
+    }
+    let mut pairs = BTreeSet::new();
     for name in specials
         .keys()
-        .filter(|name| name.starts_with("clr-debug-pipe-") && name.ends_with("-in"))
+        .filter_map(|s| s.strip_prefix("clr-debug-pipe-"))
     {
-        let body = name
-            .strip_prefix("clr-debug-pipe-")
-            .unwrap()
+        if let Some(body) = name
             .strip_suffix("-in")
-            .unwrap();
+            .or_else(|| idle_fifos.then(|| name.strip_suffix("-out")).flatten())
+        {
+            pairs.insert(body);
+        }
+    }
+    for body in pairs {
         let (pid, ticks) = body.split_once('-').ok_or_else(fail)?;
         let pid = u32::try_from(decimal(pid)?).map_err(|_| fail())?;
         let ticks = decimal(ticks)?;
         let producer = boot * 1000 + i128::from(ticks) * 1000 / i128::from(hz);
-        if producer < started - 2000 || producer > finished + 2000 {
+        let before_this_boot = finished < boot * 1000;
+        if !(idle_fifos && before_this_boot)
+            && (producer < started - 2000 || producer > finished + 2000)
+        {
             return Err(fail());
         }
         let full = original_root
@@ -267,11 +286,18 @@ fn evidence(
                 absent_diagnostic_paths.insert(relative.to_owned());
             }
         }
+        let input = format!("clr-debug-pipe-{pid}-{ticks}-in");
         let out = format!("clr-debug-pipe-{pid}-{ticks}-out");
-        let mut owned = vec![
-            (name.as_str(), FileType::Fifo, 0o700),
-            (out.as_str(), FileType::Fifo, 0o700),
-        ];
+        let mut owned = Vec::new();
+        for entry in [&input, &out] {
+            if specials.contains_key(entry) {
+                owned.push((entry.as_str(), FileType::Fifo, 0o700));
+            } else if idle_fifos && crate::storage::fs::absent(&scratch_path.join(entry))? {
+                absent_diagnostic_paths.insert(PathBuf::from(SCRATCH).join(entry));
+            } else {
+                return Err(fail());
+            }
+        }
         if present_socket {
             owned.push((socket, FileType::Socket, 0o600));
         }
@@ -300,6 +326,22 @@ fn evidence(
             if snapshot(m) != snapshot(&unix::fstat(&pin).map_err(|_| fail())?) {
                 return Err(fail());
             }
+            if idle_fifos {
+                // Inode creation cannot be backdated by restoring mtimes. A
+                // historical boot clock and a missing peer are never inferred.
+                let extended =
+                    unix::statx(&pin, "", unix::AtFlags::EMPTY_PATH, unix::StatxFlags::BTIME)
+                        .map_err(|_| fail())?;
+                if extended.stx_mask & unix::StatxFlags::BTIME.bits() == 0 {
+                    return Err(fail());
+                }
+                let born = extended.stx_btime;
+                let ms = i128::from(born.tv_sec) * 1000 + i128::from(born.tv_nsec) / 1_000_000;
+                if ms < started - 2000 || ms > finished + 2000 {
+                    return Err(fail());
+                }
+                idle_fifo_birthtimes.insert(entry.to_owned(), (born.tv_sec, born.tv_nsec));
+            }
             entries.push(Entry {
                 name: entry.into(),
                 pid,
@@ -327,6 +369,7 @@ fn evidence(
         report_sha256: lower_hex(&Sha256::digest(&report_bytes)),
         absent_diagnostic_paths: absent_diagnostic_paths.into_iter().collect(),
         diagnostic_directory_paths,
+        idle_fifo_birthtimes,
         entries,
     };
     pins.extend([current, scratch]);
@@ -334,6 +377,7 @@ fn evidence(
         evidence: data,
         _pins: pins,
         _absence: absence,
+        idle_fifos,
     })
 }
 
@@ -368,8 +412,9 @@ impl Observation {
         source: &Path,
         proof: &crate::storage::evidence::expired_run::Proof,
         deadline: std::time::Instant,
+        idle_fifos: bool,
     ) -> Result<Self, ProtocolError> {
-        let observed = evidence(source, proof)?;
+        let observed = evidence(source, proof, idle_fifos)?;
         let mut names = observed
             .evidence
             .absent_diagnostic_paths
@@ -422,7 +467,7 @@ impl Observation {
         proof: &crate::storage::evidence::expired_run::Proof,
         deadline: std::time::Instant,
     ) -> Result<(), ProtocolError> {
-        let next = Self::capture(source, proof, deadline)?;
+        let next = Self::capture(source, proof, deadline, self.idle_fifos)?;
         if self.evidence != next.evidence {
             return Err(blocked(
                 "retained terminal run, native IPC or absence proof changed",

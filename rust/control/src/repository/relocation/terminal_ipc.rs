@@ -441,9 +441,10 @@ impl Observation {
         source: &Path,
         proof: &crate::storage::evidence::expired_run::Proof,
         deadline: std::time::Instant,
+        idle_fifos: bool,
     ) -> Result<Self, ProtocolError> {
         Ok(Self::Expired(Box::new(expired::Observation::capture(
-            source, proof, deadline,
+            source, proof, deadline, idle_fifos,
         )?)))
     }
     pub(super) fn allows(&self, path: &Path, metadata: &Stat) -> bool {

@@ -299,6 +299,19 @@ pub(super) fn ensure_with_missing(
                 sockets.push((path.clone(), metadata.dev(), metadata.ino()));
             }
             match std::fs::read_link(&path) {
+                Ok(name)
+                    if metadata.mode() & libc::S_IFMT == libc::S_IFIFO && {
+                        let bytes = name.as_os_str().as_bytes();
+                        missing_socket_names.contains(bytes)
+                            || bytes
+                                .strip_suffix(b" (deleted)")
+                                .is_some_and(|p| missing_socket_names.contains(p))
+                    } =>
+                {
+                    return Err(blocked(
+                        "an open descriptor still uses the missing terminal FIFO peer",
+                    ));
+                }
                 Ok(name) if name.as_os_str().as_bytes().starts_with(b"net:[") => {
                     namespace(&path, &mut namespaces)?
                 }

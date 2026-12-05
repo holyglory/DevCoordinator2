@@ -712,16 +712,7 @@ pub(super) fn fingerprint_terminal_retained(
     native: &NativeIdentity,
     owner: (u32, u32),
     proof: &crate::storage::evidence::expired_run::Proof,
-) -> Result<String, ProtocolError> {
-    fingerprint_version_retained(source, repository_root, native, owner, proof)
-}
-
-fn fingerprint_version_retained(
-    source: &Path,
-    repository_root: &Path,
-    native: &NativeIdentity,
-    owner: (u32, u32),
-    proof: &crate::storage::evidence::expired_run::Proof,
+    idle_fifos: bool,
 ) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
@@ -744,7 +735,8 @@ fn fingerprint_version_retained(
     let git_metadata = unix::fstat(&git_directory)
         .map_err(|_| blocked("Git administration metadata unavailable"))?;
     let deadline = Instant::now() + REVIEW_TIME;
-    let terminal_ipc = super::terminal_ipc::Observation::capture_retained(source, proof, deadline)?;
+    let terminal_ipc =
+        super::terminal_ipc::Observation::capture_retained(source, proof, deadline, idle_fifos)?;
     let mut budget = Budget {
         entries: 0,
         names: 0,

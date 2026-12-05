@@ -183,6 +183,7 @@ impl World {
             expected_checkout_revision: 1,
             idempotency_key: "move-source-v1".into(),
             allow_stopped_compose_rebind: false,
+            preserve_idle_test_fifos: false,
             module_member_moves: None,
         };
         Self {
