@@ -25,7 +25,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 #[path = "docker/compose_absence.rs"]
-mod compose_absence;
+pub(crate) mod compose_absence;
 
 pub const LABEL_PREFIX: &str = "devcoordinator2";
 pub const DEFAULT_DOCKER_TIMEOUT: Duration = Duration::from_secs(120);

@@ -101,6 +101,9 @@ pub struct Prepare {
     /// A closed, in-run Git metadata payload whose every file is in its immutable source-check manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_git_input_manifest: Option<RetainedGitInputManifest>,
+    /// Preserve a never-applied finite Compose study and its exact, inactive native objects through the old path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_inactive_finite_compose: bool,
     /// Explicit version-7 owner/module closure. None retains the original
     /// request bytes and semantics; an empty list can select retained history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

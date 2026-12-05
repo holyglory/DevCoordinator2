@@ -3,6 +3,7 @@ use super::*;
 
 mod draft;
 mod external_reads;
+mod inactive_finite_compose;
 mod inputs;
 mod native;
 mod scoped_inputs;
@@ -19,6 +20,7 @@ pub(super) struct DraftPolicy<'a> {
     pub expected_test_references: Option<&'a [TestReference]>,
     pub allow_unbound_failed_process: bool,
     pub preserve_external_environment_reads: bool,
+    pub preserve_inactive_finite_compose: bool,
 }
 
 pub(super) fn require_supported_transfer(
@@ -42,7 +44,7 @@ pub(super) fn require_supported_transfer(
     if copied
         && consumers
             .iter()
-            .any(|consumer| matches!(consumer.snapshot_version, 2 | 3 | 4))
+            .any(|consumer| matches!(consumer.snapshot_version, 2 | 3 | 4 | 5))
     {
         return Err(blocked(
             "retained deployment inputs require an inode-preserving same-volume relocation",
@@ -124,7 +126,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2 | 3 | 4))
+        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2 | 3 | 4 | 5))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
@@ -332,6 +334,66 @@ pub(super) fn collect_for_at(
                 .iter()
                 .filter_map(|component| component.generation),
         );
+        if draft_policy.preserve_inactive_finite_compose
+            && moves_repository_root
+            && repository_id == owner_repository
+            && worktree_id == owner_worktree
+            && source == "worktree"
+            && source_path == old
+            && current_generation.is_none()
+            && previous_generation.is_none()
+            && matches!(state.as_str(), "failed" | "stopped")
+            && components.len() == 1
+            && components[0].kind == "compose"
+            && !generations.is_empty()
+            && generations
+                .iter()
+                .all(|g| g.1 == old && matches!(g.5.as_str(), "candidate" | "failed"))
+            && components[0]
+                .generation
+                .is_some_and(|n| generations.iter().any(|g| g.0 == n))
+            && generation_origins
+                .iter()
+                .all(|(_, id, path)| id == worktree_id && path == old)
+        {
+            let input_fingerprint = inactive_finite_compose::observe(
+                connection,
+                &deployment_id,
+                &name,
+                &state,
+                old,
+                relocated,
+                &specification,
+                &mut components[0],
+            )?;
+            let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
+            let record_fingerprint = digest(&serde_json::json!([
+                name,
+                uid,
+                source_path,
+                generations,
+                metadata
+            ]));
+            consumers.push(RelocationConsumer {
+                deployment_id,
+                worktree_id: owner_worktree,
+                current_generation,
+                previous_generation,
+                spec_fingerprint,
+                specification,
+                generation_paths,
+                components,
+                repository_id: owner_repository,
+                state,
+                source,
+                generation_origins,
+                snapshot_version: 5,
+                record_fingerprint,
+                input_fingerprint,
+                owner_uid: uid,
+            });
+            continue;
+        }
         let scoped = if draft_policy.scoped_configuration {
             Some(scoped_inputs::configuration_inputs(
                 &source_path,

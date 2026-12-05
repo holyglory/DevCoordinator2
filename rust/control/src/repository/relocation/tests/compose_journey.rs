@@ -261,6 +261,7 @@ fn setup(
 #[test]
 #[ignore = "root native Docker/PostgreSQL with explicit non-root Git fixture UID/GID"]
 fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_inputs() {
+    verify_inactive_finite_compose_alias();
     let world = World::new();
     write_owned(
         world.old.join(".devcoordinator.toml"),
@@ -579,6 +580,136 @@ fn retention_proof(
             result.expect("an unrelated unused fixture image remains reclaimable");
         }
     }
+}
+
+fn verify_inactive_finite_compose_alias() {
+    let mut world = World::new();
+    let dir = world.old.join("study");
+    std::fs::create_dir(&dir).unwrap();
+    own(&dir);
+    write_owned(dir.join("valuable"), "unchanged data");
+    let file = dir.join("compose.yaml");
+    write_owned(&file, "services: {study: {image: postgres:16-alpine}}\n");
+    write_owned(
+        world.old.join(".devcoordinator.toml"),
+        "schema=2\n[deployment.finite]\nsource='worktree'\ncomponents=['stack']\n[deployment.finite.component.stack]\ntype='compose'\nfile='study/compose.yaml'\nservices=['study']\nfinite_services=['study']\n",
+    );
+    let spec = crate::repository_config::load_deployment_spec(&world.old, "finite").unwrap();
+    let id = crate::deployment_state::DeploymentStore::deployment_id(
+        &world.registered.worktree_id,
+        "finite",
+        "worktree",
+    );
+    let project = crate::docker::compose_project(&id, "stack");
+    let _cleanup = Cleanup {
+        projects: vec![project.clone()],
+        relocation: None,
+        images: Vec::new(),
+    };
+    let docker = DockerCli::system();
+    let invoke = |args: Vec<String>| {
+        let output = docker
+            .invoke(
+                DockerInvocation::new(
+                    args.into_iter().map(Into::into).collect(),
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            output.success(),
+            "fixture Docker operation failed: {}",
+            output.stderr
+        );
+        output.stdout.trim().to_owned()
+    };
+    let id_string = invoke(vec![
+        "create".into(),
+        "--pull=never".into(),
+        "--network=none".into(),
+        "--restart=always".into(),
+        "--name".into(),
+        format!("{project}-study-1"),
+        "--label".into(),
+        format!("com.docker.compose.project={project}"),
+        "--label".into(),
+        "com.docker.compose.service=study".into(),
+        "--label".into(),
+        format!("com.docker.compose.project.working_dir={}", dir.display()),
+        "--label".into(),
+        format!("com.docker.compose.project.config_files={}", file.display()),
+        "--volume".into(),
+        format!("{}:/var/lib/postgresql/data:rw", dir.display()),
+        "postgres:16-alpine".into(),
+    ]);
+    let identity = crate::docker::ExactContainerId::parse(id_string.clone()).unwrap();
+    let saved = spec.canonical("worktree").to_string();
+    let fp = crate::deployment_state::DeploymentStore::component_fingerprint(&spec.components[0]);
+    let head = git(&world.old, &["rev-parse", "HEAD"]);
+    world.database.transaction(|c|{
+        c.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,created_at,created_by_uid,client,updated_at) VALUES($1,$2,$3,'finite','worktree','saved',$4,'failed','t',$5,'fixture','t')",(&id,&world.registered.repository_id,&world.registered.worktree_id,&saved,world.caller.uid))?;
+        c.execute("INSERT INTO generations(deployment_id,number,commit_hash,path,fingerprint,created_at,state) VALUES($1,1,$2,$3,'saved','t','candidate')",(&id,&head,world.old.to_str().unwrap()))?;
+        c.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,generation,binding_kind,binding_identity,updated_at) VALUES($1,'stack','compose',0,$2,'running','failed','unknown',1,'compose',$3,'t')",(&id,&fp,&project))?;
+        Ok(())
+    }).unwrap();
+    write_owned(world.old.join(".devcoordinator.toml"), "schema=2\n");
+    std::fs::remove_file(&file).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    world.request.preserve_inactive_finite_compose = true;
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    invoke(vec!["update".into(), "--restart=no".into(), id_string]);
+    let original = docker.inspect(&identity).unwrap();
+    let prepared = world.prepare();
+    let reference = World::reference(&prepared);
+    std::fs::rename(&world.old, &world.new).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_verify(reference.clone(), &world.caller)
+            .is_err()
+    );
+    std::os::unix::fs::symlink(&world.new, &world.old).unwrap();
+    std::os::unix::fs::lchown(&world.old, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    world
+        .registry
+        .relocate_verify(reference.clone(), &world.caller)
+        .unwrap();
+    let committed = world
+        .registry
+        .relocate_commit(reference, &world.caller)
+        .unwrap();
+    assert_eq!(committed.state, "committed");
+    assert_eq!(original, docker.inspect(&identity).unwrap());
+    assert_eq!(
+        std::fs::read(dir.join("valuable")).unwrap(),
+        b"unchanged data"
+    );
+    assert!(!file.exists());
+    let state=world.database.read(|c|c.query_row("SELECT d.state,c.desired_state,c.state,g.path,d.spec_json::text FROM deployments d JOIN components c USING(deployment_id) JOIN generations g USING(deployment_id) WHERE d.deployment_id=$1",[&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).map_err(DatabaseError::from)).unwrap();
+    assert_eq!(
+        (&state.0, &state.1, &state.2, &state.3),
+        (
+            &"failed".to_owned(),
+            &"running".to_owned(),
+            &"failed".to_owned(),
+            &world.new.to_string_lossy().to_string()
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&state.4).unwrap()
+    );
 }
 
 #[test]
