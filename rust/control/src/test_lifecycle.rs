@@ -17,11 +17,12 @@ use tokio::sync::Notify;
 use crate::database::OptionalExtension;
 use devcoordinator2_api::ClientKind;
 use devcoordinator2_api::params::{
-    ReconcileTestLogFinalization, RetireAgedTestLogPayloads, RetryTest, StartTest,
+    ReconcileTestLogFinalization, RetireAgedCurrentScratch, RetireAgedTestLogPayloads, RetryTest,
+    StartTest,
 };
 use devcoordinator2_api::results::{
-    AgedTestLogPayload, AgedTestLogPayloadStatus, AgedTestLogPayloads,
-    ArtifactReceipt as ApiArtifactReceipt, CaseProjection, CheckProjection,
+    AgedCurrentScratch, AgedCurrentScratchStatus, AgedTestLogPayload, AgedTestLogPayloadStatus,
+    AgedTestLogPayloads, ArtifactReceipt as ApiArtifactReceipt, CaseProjection, CheckProjection,
     DiagnosticExit as ApiDiagnosticExit, ExecutionCapacity, ExecutionLogStreamSummary,
     ProofKind as ApiProofKind, StopTest, TestList, TestListRow, TestLogFinalization,
     TestLogFinalizationRun, TestLogFinalizationStatus, TestStarted, TestStatus, TestSummary,
@@ -1564,10 +1565,8 @@ impl TestLifecycle {
         let worktree = Path::new(&params.path);
         let scope = self.log_maintenance_scope(worktree)?;
         let retention = self.inner.logs.retention()?;
-        let now_ms = (self.inner.clock.now_utc().unix_timestamp_nanos() / 1_000_000).max(0) as u64;
-        let finished_before_ms = params
-            .finished_before_ms
-            .min(now_ms.saturating_sub(u64::from(retention.max_age_seconds) * 1000));
+        let finished_before_ms =
+            self.aged_retention_cutoff(params.finished_before_ms, retention.max_age_seconds);
         let request = LogPruneRequest {
             schema: 2,
             repository_id: scope.registration.repository_id.clone(),
@@ -1632,6 +1631,73 @@ impl TestLifecycle {
             worktree_id: scope.registration.worktree_id,
             runs,
         })
+    }
+
+    pub fn retire_aged_current_scratch(
+        &self,
+        params: RetireAgedCurrentScratch,
+    ) -> Result<AgedCurrentScratch, ProtocolError> {
+        use crate::test_state::current_scratch;
+        use AgedCurrentScratchStatus as Status;
+
+        current_scratch::validate(&params).map_err(|error| {
+            ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "Invalid scratch retention selection",
+            )
+            .with_detail(error.to_string())
+        })?;
+        let worktree = Path::new(&params.path);
+        let scope = self.log_maintenance_scope(worktree)?;
+        let all = |status| {
+            (
+                params
+                    .files
+                    .iter()
+                    .map(|file| current_scratch::file_status(file, status))
+                    .collect(),
+                None,
+            )
+        };
+        let (files, recovery_directory) = if self.log_run_active(worktree, &scope, &params.run_id) {
+            all(Status::Active)
+        } else if crate::storage::evidence::run_is_protected(
+            &self.inner.database,
+            worktree,
+            &params.run_id,
+        )
+        .map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::TestLogUnavailable,
+                "The selected run protection is unavailable.",
+            )
+        })? {
+            all(Status::Protected)
+        } else if let Err(error) = crate::storage::ensure_relocation_inactive(&[
+            worktree.join(".devcoordinator/test/current/scratch")
+        ]) {
+            all(match error.message.as_str() {
+                "active_process" => Status::Active,
+                "mounted_path" => Status::Protected,
+                _ => Status::Unverified,
+            })
+        } else {
+            let retention = self.inner.logs.retention()?;
+            let cutoff =
+                self.aged_retention_cutoff(params.finished_before_ms, retention.max_age_seconds);
+            current_scratch::retire(&params, scope.uid, cutoff).map_err(state_error)?
+        };
+        Ok(AgedCurrentScratch {
+            worktree_id: scope.registration.worktree_id,
+            run_id: params.run_id,
+            files,
+            recovery_directory,
+        })
+    }
+
+    fn aged_retention_cutoff(&self, requested_before_ms: u64, max_age_seconds: u32) -> u64 {
+        let now_ms = (self.inner.clock.now_utc().unix_timestamp_nanos() / 1_000_000).max(0) as u64;
+        requested_before_ms.min(now_ms.saturating_sub(u64::from(max_age_seconds) * 1000))
     }
 
     fn log_maintenance_scope(

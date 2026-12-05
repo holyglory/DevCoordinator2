@@ -297,6 +297,44 @@ pub struct RetireAgedTestLogPayloads {
     pub runs: Vec<AgedTestLogRun>,
 }
 
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScratchDirectoryIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgedCurrentScratchFile {
+    /// A positively identified output relative to the selected run's scratch directory.
+    #[schemars(length(min = 1, max = 1024))]
+    pub relative_path: String,
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    /// Decimal integer string so JSON clients preserve nanosecond precision.
+    #[schemars(regex(pattern = r"^[0-9]{1,20}$"))]
+    pub modified_at_ns: String,
+    #[schemars(regex(pattern = r"^[0-9]{1,20}$"))]
+    pub changed_at_ns: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireAgedCurrentScratch {
+    #[schemars(length(min = 1, max = 4096))]
+    pub path: String,
+    pub run_id: String,
+    pub worktree: ScratchDirectoryIdentity,
+    pub scratch: ScratchDirectoryIdentity,
+    #[schemars(regex(pattern = r"^[a-f0-9]{64}$"))]
+    pub summary_sha256: String,
+    pub finished_before_ms: u64,
+    #[schemars(length(min = 1, max = 128))]
+    pub files: Vec<AgedCurrentScratchFile>,
+}
+
 fn default_test_history_limit() -> u16 {
     20
 }

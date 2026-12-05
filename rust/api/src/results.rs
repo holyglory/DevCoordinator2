@@ -1140,6 +1140,38 @@ pub struct AgedTestLogPayloads {
     pub runs: Vec<AgedTestLogPayload>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgedCurrentScratchStatus {
+    Retired,
+    Missing,
+    Active,
+    Protected,
+    TooRecent,
+    Unsupported,
+    Unverified,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgedCurrentScratchFile {
+    pub relative_path: String,
+    pub status: AgedCurrentScratchStatus,
+    /// Logical bytes of the exact selected regular file when retired.
+    pub retired_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgedCurrentScratch {
+    pub worktree_id: String,
+    pub run_id: String,
+    pub files: Vec<AgedCurrentScratchFile>,
+    /// A private directory relative to the test state, retained if a replacement needs recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_directory: Option<String>,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredEvidenceSummary {
