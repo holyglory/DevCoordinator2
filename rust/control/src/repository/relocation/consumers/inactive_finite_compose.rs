@@ -11,14 +11,14 @@ fn invalid() -> DatabaseError {
 
 pub(super) fn observe(
     connection: &Connection,
-    id: &str,
-    name: &str,
+    deployment: (&str, &str),
     state: &str,
     old: &Path,
     moved: Option<&Path>,
     specification: &serde_json::Value,
     component: &mut RelocationComponent,
 ) -> Result<String, DatabaseError> {
+    let (id, name) = deployment;
     let physical = moved.unwrap_or(old);
     if specification["name"].as_str() != Some(name)
         || specification["source"] != "worktree"
