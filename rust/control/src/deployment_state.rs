@@ -404,6 +404,7 @@ impl DeploymentStore {
             caller_uid,
             client,
             ttl_expires_at,
+            None,
         )
     }
 
@@ -420,6 +421,7 @@ impl DeploymentStore {
         caller_uid: u32,
         client: &str,
         ttl_expires_at: Option<&str>,
+        proposed_generation: Option<u32>,
     ) -> Result<(), ProtocolError> {
         let now = self.timestamp()?;
         let deployment_id = deployment_id.to_owned();
@@ -443,6 +445,22 @@ impl DeploymentStore {
         let components = specification.components.clone();
         self.database
             .transaction(move |transaction| {
+                if let Some(generation) = proposed_generation {
+                    // The installer can restore an erased deployment between
+                    // generation selection and the first apply write.
+                    transaction.execute_batch("LOCK TABLE deployments IN ROW EXCLUSIVE MODE")?;
+                    let floor = transaction.query_row(
+                        "SELECT COALESCE((SELECT generation_floor FROM deployment_record_recoveries WHERE deployment_id=$1),0)",
+                        [&deployment_id],
+                        |row| row.get::<_, u32>(0),
+                    )?;
+                    if generation <= floor {
+                        return Err(DatabaseError::Domain(ProtocolError::new(
+                            ErrorCode::DeploymentApplyFailed,
+                            "generation selection changed during offline record recovery; retry apply",
+                        )));
+                    }
+                }
                 let exists = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM deployments WHERE deployment_id=$1)",
                     [&deployment_id],
@@ -810,6 +828,22 @@ impl DeploymentStore {
                     )
                     .optional()
                     .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)
+    }
+
+    pub fn recovered_generation_floor(
+        &self,
+        deployment_id: &str,
+    ) -> Result<Option<u32>, ProtocolError> {
+        let deployment_id = deployment_id.to_owned();
+        self.database
+            .read(move |connection| {
+                connection.query_row(
+                    "SELECT generation_floor FROM deployment_record_recoveries WHERE deployment_id=$1",
+                    [deployment_id],
+                    |row| row.get(0),
+                ).optional().map_err(DatabaseError::from)
             })
             .map_err(database_error)
     }

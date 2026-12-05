@@ -123,6 +123,7 @@ fn legacy_explicit_origin_upgrade_preserves_status_rollback_and_native_source_id
             uid,
             "fixture",
             None,
+            None,
         )
         .unwrap();
     legacy_store
