@@ -44,7 +44,7 @@ pub(super) fn require_supported_transfer(
     if copied
         && consumers
             .iter()
-            .any(|consumer| matches!(consumer.snapshot_version, 2 | 3 | 4 | 5))
+            .any(|consumer| matches!(consumer.snapshot_version, 2..=5))
     {
         return Err(blocked(
             "retained deployment inputs require an inode-preserving same-volume relocation",
@@ -126,7 +126,7 @@ pub(super) fn assert_supported(
     if observed
         .iter()
         .chain(expected)
-        .any(|consumer| !matches!(consumer.snapshot_version, 1 | 2 | 3 | 4 | 5))
+        .any(|consumer| !matches!(consumer.snapshot_version, 1..=5))
     {
         return Err(blocked(
             "deployment-bound relocation is unavailable; preserve applied and rollback generation paths until verified runtime rebinding is implemented",
