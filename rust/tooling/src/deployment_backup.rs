@@ -1,4 +1,6 @@
 //! Bounded deployment metadata from a verified, immutable activation backup.
+pub mod record_recovery;
+
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension};

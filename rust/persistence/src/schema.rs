@@ -4,7 +4,7 @@ use crate::{Error, Persistence, Result};
 use sha2::{Digest, Sha256};
 
 pub const LEGACY_SCHEMA_VERSION: u32 = 34;
-pub const DATABASE_SCHEMA_VERSION: u32 = 40;
+pub const DATABASE_SCHEMA_VERSION: u32 = 41;
 pub const MIGRATIONS: &[(i64, &str, &str)] = &[
     (
         1,
@@ -125,6 +125,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         24,
         "storage_relocation_lookup",
         include_str!("../migrations/0024_storage_relocation_lookup.sql"),
+    ),
+    (
+        25,
+        "deployment_record_recoveries",
+        include_str!("../migrations/0025_deployment_record_recoveries.sql"),
     ),
 ];
 

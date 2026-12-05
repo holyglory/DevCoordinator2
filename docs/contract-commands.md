@@ -576,6 +576,23 @@ Reference args on every command except `list`: `path` (required) plus
   repository configuration is the explicit transition to configuration
   authority.
 
+### Offline recovery of missing managed records
+
+Run the installed `devcoordinator2-tooling deployment recover-offline-records`
+as root with `--transaction-dir` for the committed PostgreSQL activation and
+`--scope` for a private reviewed JSON selection. The scope names the archive
+SHA-256 and exact deployment, repository, name, and saved generation records.
+Preparation verifies the archive in an isolated database and checks current
+registry ownership. To insert the reviewed records, run the same command
+with `--apply-plan-sha256` from the prepared result.
+
+The transaction restores missing identities and component definitions in a
+private, stopped state. It records saved generation provenance and reserves
+their generation numbers. The original source, data and runtime bindings
+require separate verification before any deployment is applied or started.
+Existing deployments and conflicting recovery receipts prevent the batch from
+being applied. Replaying a completed plan returns its prior outcome.
+
 ## storage.*
 
 Administrator-only storage operations share one persistent inventory and cleanup
