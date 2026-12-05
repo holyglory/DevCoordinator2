@@ -113,6 +113,9 @@ pub struct Prepare {
     /// Retain the old path as a direct alias for exact, external directory reads of a stopped consumer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_external_environment_reads: bool,
+    /// Keep a stopped process deployment's literal source-root environment through the original exact directory lookup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_stopped_source_environment: bool,
     /// Pin a local same-owner reader whose only source uses are its cwd and enumerated inode watches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_cwd_reader: Option<RetainedCwdReader>,

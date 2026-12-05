@@ -647,6 +647,8 @@ struct PreparedNative {
     linked_private_submodule: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_external_environment_reads: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_stopped_source_environment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cwd_reader: Option<cwd_reader::Reader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -782,6 +784,7 @@ impl PreparedNative {
     fn requires_original_read_alias(&self) -> bool {
         self.data_read_alias
             || self.preserve_external_environment_reads
+            || self.preserve_stopped_source_environment
             || self.preserve_inactive_finite_compose
             || self.cwd_reader.is_some()
     }
@@ -803,6 +806,7 @@ impl PreparedNative {
                 && self.cwd_reader.is_none()
                 && !self.consumers.iter().any(|c| {
                     (self.preserve_external_environment_reads && c.snapshot_version == 4)
+                        || (self.preserve_stopped_source_environment && c.snapshot_version == 6)
                         || (self.preserve_inactive_finite_compose && c.snapshot_version == 5)
                 }))
         {
@@ -824,6 +828,7 @@ impl PreparedNative {
                 .then_some(&self.test_input_references),
             allow_unbound_failed_process: self.allow_unbound_failed_process,
             preserve_external_environment_reads: self.preserve_external_environment_reads,
+            preserve_stopped_source_environment: self.preserve_stopped_source_environment,
             preserve_inactive_finite_compose: self.preserve_inactive_finite_compose,
         }
     }
@@ -1569,7 +1574,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1677,6 +1682,7 @@ impl Registry {
                 || request.linked_private_submodule.is_some()
                 || request.retained_cwd_reader.is_some()
                 || request.preserve_external_environment_reads
+                || request.preserve_stopped_source_environment
                 || request.preserve_inactive_finite_compose)
         {
             return Err(blocked(
@@ -1740,6 +1746,7 @@ impl Registry {
                 || request.linked_private_submodule.is_some()
                 || request.preserve_inactive_finite_compose
                 || request.preserve_external_environment_reads
+                || request.preserve_stopped_source_environment
                 || request.allow_stopped_compose_rebind
                 || retention_candidate.is_some()
                 || terminal_runtime_ipc
@@ -1750,7 +1757,17 @@ impl Registry {
                 "a retained cwd needs an isolated same-volume physical primary move",
             ));
         }
-        if (request.preserve_external_environment_reads || request.preserve_inactive_finite_compose)
+        if request.preserve_stopped_source_environment
+            && (request.preserve_external_environment_reads
+                || request.preserve_inactive_finite_compose)
+        {
+            return Err(blocked(
+                "the saved source environment requires its own previous-path proof",
+            ));
+        }
+        if (request.preserve_stopped_source_environment
+            || request.preserve_external_environment_reads
+            || request.preserve_inactive_finite_compose)
             && (copied
                 || (request.preserve_inactive_finite_compose
                     && (request.preserve_external_environment_reads
@@ -1861,6 +1878,8 @@ impl Registry {
                         allow_unbound_failed_process: true,
                         preserve_external_environment_reads: request
                             .preserve_external_environment_reads,
+                        preserve_stopped_source_environment: request
+                            .preserve_stopped_source_environment,
                         preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
                     },
                 )
@@ -1869,6 +1888,15 @@ impl Registry {
         // A persistent bind retarget keeps the data on the same backing volume,
         // even when the destination's empty parent lives on another device.
         consumers::require_supported_transfer(copied, &consumer_snapshots)?;
+        if request.preserve_stopped_source_environment
+            && !consumer_snapshots
+                .iter()
+                .any(|snapshot| snapshot.snapshot_version == 6)
+        {
+            return Err(blocked(
+                "the original source locator requires a verified stopped process environment",
+            ));
+        }
         if request.preserve_external_environment_reads
             && !consumer_snapshots
                 .iter()
@@ -2106,6 +2134,7 @@ impl Registry {
             preserve_idle_test_fifos: request.preserve_idle_test_fifos,
             linked_private_submodule: request.linked_private_submodule.clone(),
             preserve_external_environment_reads: request.preserve_external_environment_reads,
+            preserve_stopped_source_environment: request.preserve_stopped_source_environment,
             cwd_reader,
             terminal_git_fixtures: request.terminal_git_fixtures.clone(),
             retained_git_input_manifest: request

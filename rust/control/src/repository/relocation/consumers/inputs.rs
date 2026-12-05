@@ -237,6 +237,7 @@ pub(super) fn verify(
     scoped_configuration: bool,
     allow_stopped_rebind: bool,
     external_reads: Option<&super::external_reads::Reads>,
+    owned_environment: Option<&super::owned_environment::OwnedEnvironment>,
 ) -> Result<VerifiedInputs, DatabaseError> {
     if specification
         .get("name")
@@ -306,9 +307,10 @@ pub(super) fn verify(
                     &bytes,
                     name,
                 ) {
-                    Ok(view) => match external_reads {
-                        Some(reads) => reads.application_bound(&view, &root, old),
-                        None => super::scoped_inputs::application_bound(&view, &root, old),
+                    Ok(view) => match (owned_environment, external_reads) {
+                        (Some(environment), _) => environment.application_bound(&view, &root, old),
+                        (_, Some(reads)) => reads.application_bound(&view, &root, old),
+                        _ => super::scoped_inputs::application_bound(&view, &root, old),
                     },
                     Err(_) if allow_stopped_rebind => false,
                     Err(_) => {
