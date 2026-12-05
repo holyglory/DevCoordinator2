@@ -16,8 +16,11 @@ use tokio::sync::Notify;
 
 use crate::database::OptionalExtension;
 use devcoordinator2_api::ClientKind;
-use devcoordinator2_api::params::{ReconcileTestLogFinalization, RetryTest, StartTest};
+use devcoordinator2_api::params::{
+    ReconcileTestLogFinalization, RetireAgedTestLogPayloads, RetryTest, StartTest,
+};
 use devcoordinator2_api::results::{
+    AgedTestLogPayload, AgedTestLogPayloadStatus, AgedTestLogPayloads,
     ArtifactReceipt as ApiArtifactReceipt, CaseProjection, CheckProjection,
     DiagnosticExit as ApiDiagnosticExit, ExecutionCapacity, ExecutionLogStreamSummary,
     ProofKind as ApiProofKind, StopTest, TestList, TestListRow, TestLogFinalization,
@@ -40,7 +43,7 @@ use crate::platform::{Clock, HostMonotonicClock, HostRandom, MonotonicClock, Ran
 use crate::repository::{Registry, resolve_worktree};
 use crate::repository_config::{TestSpec, load_composed_test_spec, load_test_spec};
 use crate::systemd::{SystemdCli, SystemdControl, TransientUnitSpec, UnitProcess};
-use crate::test_admission::{AdmissionError, TestAdmission};
+use crate::test_admission::{AdmissionError, TestAdmission, WorktreeStartPermit};
 use crate::test_command::{HostTestCommand, TestCommand};
 use crate::test_containers::{ContainerProtection, TestContainerService};
 use crate::test_databases::{DatabasePool, FixtureRun, add_shared_phases};
@@ -62,6 +65,14 @@ const RUN_FORMAT: &[FormatItem<'static>] =
 #[derive(Clone)]
 pub struct TestLifecycle {
     inner: Arc<Inner>,
+}
+
+struct LogMaintenanceScope<'a> {
+    registration: devcoordinator2_api::results::RegisteredRepository,
+    uid: u32,
+    active_runs: HashSet<String>,
+    units: Vec<String>,
+    _guard: WorktreeStartPermit<'a>,
 }
 
 #[derive(Clone, Debug)]
@@ -1503,53 +1514,9 @@ impl TestLifecycle {
         params: ReconcileTestLogFinalization,
     ) -> Result<TestLogFinalization, ProtocolError> {
         use TestLogFinalizationStatus as Status;
-        let run_ids = params.run_ids.iter().collect::<HashSet<_>>();
-        if run_ids.is_empty()
-            || run_ids.len() > 32
-            || run_ids.len() != params.run_ids.len()
-            || run_ids
-                .iter()
-                .any(|id| crate::test_state::validate_run_id(id).is_err())
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                "Select between 1 and 32 distinct governed run IDs.",
-            ));
-        }
+        validate_log_maintenance_runs(params.run_ids.iter().map(String::as_str))?;
         let worktree = Path::new(&params.path);
-        let (registration, uid, _) = self.inner.registry.registered_execution_source(worktree)?;
-        let worktree_id = registration.worktree_id;
-        let Some(_worktree_guard) = self
-            .inner
-            .admission
-            .try_worktree_guard(&worktree_id)
-            .map_err(admission_error)?
-        else {
-            return Err(ProtocolError::new(
-                ErrorCode::Busy,
-                "The selected worktree is admitting another test.",
-            ));
-        };
-        let current = self
-            .inner
-            .store
-            .read_current_summary(worktree)
-            .map_err(state_error)?;
-        let active = self
-            .inner
-            .runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&worktree_id)
-            .map(|handle| handle.run_id.clone());
-        let units = self
-            .inner
-            .systemd
-            .list_matching_units(&crate::ids::unit_glob(
-                &self.inner.config.unit_prefix,
-                &worktree_id,
-            ))
-            .map_err(systemd_error)?;
+        let scope = self.log_maintenance_scope(worktree)?;
         let _retention_guard = devcoordinator2_executor_core::log_query::lock_retention(worktree)
             .map_err(|error| match error {
             devcoordinator2_executor_core::log_query::LogQueryError::MaintenanceBusy => {
@@ -1567,32 +1534,182 @@ impl TestLifecycle {
             .run_ids
             .into_iter()
             .map(|run_id| {
-                let unit = crate::ids::unit_name(
-                    &self.inner.config.unit_prefix,
-                    &worktree_id,
-                    run_id.trim_start_matches('t'),
-                );
-                let status = if active.as_ref() == Some(&run_id)
-                    || current.as_ref().is_some_and(|summary| {
-                        summary.run_id == run_id && summary.status == TestStatus::Running
-                    })
-                    || units.contains(&unit)
-                    || self
-                        .inner
-                        .container_service
-                        .has_pending_run(worktree, &run_id)
-                {
+                let status = if self.log_run_active(worktree, &scope, &run_id) {
                     Status::Active
                 } else {
                     self.inner
                         .store
-                        .reconcile_historical_log_finalization(worktree, &run_id, uid)
+                        .reconcile_historical_log_finalization(worktree, &run_id, scope.uid)
                         .unwrap_or(Status::Unverified)
                 };
                 TestLogFinalizationRun { run_id, status }
             })
             .collect();
-        Ok(TestLogFinalization { worktree_id, runs })
+        Ok(TestLogFinalization {
+            worktree_id: scope.registration.worktree_id,
+            runs,
+        })
+    }
+
+    pub fn retire_aged_log_payloads(
+        &self,
+        params: RetireAgedTestLogPayloads,
+    ) -> Result<AgedTestLogPayloads, ProtocolError> {
+        use AgedTestLogPayloadStatus as Status;
+        use devcoordinator2_executor_core::log_query::{
+            AgedRunTarget, LogPruneRequest, LogQueryError, RetentionPruneOutcome as Outcome,
+            retire_aged_run_payload,
+        };
+        validate_log_maintenance_runs(params.runs.iter().map(|run| run.run_id.as_str()))?;
+        let worktree = Path::new(&params.path);
+        let scope = self.log_maintenance_scope(worktree)?;
+        let retention = self.inner.logs.retention()?;
+        let now_ms = (self.inner.clock.now_utc().unix_timestamp_nanos() / 1_000_000).max(0) as u64;
+        let finished_before_ms = params
+            .finished_before_ms
+            .min(now_ms.saturating_sub(u64::from(retention.max_age_seconds) * 1000));
+        let request = LogPruneRequest {
+            schema: 2,
+            repository_id: scope.registration.repository_id.clone(),
+            max_age_seconds: u64::from(retention.max_age_seconds),
+            case_depth: u64::from(retention.case_depth),
+            active_run_id: None,
+        };
+        let runs = params
+            .runs
+            .into_iter()
+            .map(|run| {
+                let run_id = run.run_id;
+                let (status, removed_leaf_folders) =
+                    if self.log_run_active(worktree, &scope, &run_id) {
+                        (Status::Active, 0)
+                    } else {
+                        match retire_aged_run_payload(
+                            worktree,
+                            &request,
+                            AgedRunTarget {
+                                run_id: &run_id,
+                                identity: (run.device, run.inode),
+                                owner_uid: scope.uid,
+                                finished_before_ms,
+                            },
+                            || {
+                                crate::storage::evidence::run_is_protected(
+                                    &self.inner.database,
+                                    worktree,
+                                    &run_id,
+                                )
+                                .map_err(|_| LogQueryError::Unavailable)
+                            },
+                            || {
+                                crate::storage::evidence::record_run_expired(
+                                    &self.inner.database,
+                                    worktree,
+                                    &run_id,
+                                )
+                                .map_err(|_| LogQueryError::Unavailable)
+                            },
+                        ) {
+                            Ok((Outcome::Removed, 0)) => (Status::AlreadyEmpty, 0),
+                            Ok((Outcome::Removed, removed)) => (Status::Retired, removed),
+                            Ok((Outcome::Missing, _)) => (Status::Missing, 0),
+                            Ok((Outcome::Protected, _)) => (Status::Protected, 0),
+                            Ok((Outcome::Active, _)) | Err(LogQueryError::MaintenanceBusy) => {
+                                (Status::Active, 0)
+                            }
+                            Ok((Outcome::Changed, removed)) => (Status::Unverified, removed),
+                            Err(_) => (Status::Unverified, 0),
+                        }
+                    };
+                AgedTestLogPayload {
+                    run_id,
+                    status,
+                    removed_leaf_folders,
+                }
+            })
+            .collect();
+        Ok(AgedTestLogPayloads {
+            worktree_id: scope.registration.worktree_id,
+            runs,
+        })
+    }
+
+    fn log_maintenance_scope(
+        &self,
+        worktree: &Path,
+    ) -> Result<LogMaintenanceScope<'_>, ProtocolError> {
+        let (registration, uid, _) = self.inner.registry.registered_execution_source(worktree)?;
+        let worktree_id = &registration.worktree_id;
+        let Some(guard) = self
+            .inner
+            .admission
+            .try_worktree_guard(worktree_id)
+            .map_err(admission_error)?
+        else {
+            return Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "The selected worktree is admitting another test.",
+            ));
+        };
+        let mut active_runs = self
+            .inner
+            .admission
+            .active_run_ids()
+            .map_err(admission_error)?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        if let Some(summary) = self
+            .inner
+            .store
+            .read_current_summary(worktree)
+            .map_err(state_error)?
+            && summary.status == TestStatus::Running
+        {
+            active_runs.insert(summary.run_id);
+        }
+        if let Some(handle) = self
+            .inner
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(worktree_id)
+        {
+            active_runs.insert(handle.run_id.clone());
+        }
+        let units = self
+            .inner
+            .systemd
+            .list_matching_units(&crate::ids::unit_glob(
+                &self.inner.config.unit_prefix,
+                worktree_id,
+            ))
+            .map_err(systemd_error)?;
+        Ok(LogMaintenanceScope {
+            registration,
+            uid,
+            active_runs,
+            units,
+            _guard: guard,
+        })
+    }
+
+    fn log_run_active(
+        &self,
+        worktree: &Path,
+        scope: &LogMaintenanceScope<'_>,
+        run_id: &str,
+    ) -> bool {
+        let unit = crate::ids::unit_name(
+            &self.inner.config.unit_prefix,
+            &scope.registration.worktree_id,
+            run_id.trim_start_matches('t'),
+        );
+        scope.active_runs.contains(run_id)
+            || scope.units.contains(&unit)
+            || self
+                .inner
+                .container_service
+                .has_pending_run(worktree, run_id)
     }
 
     pub fn current_summary_ref(
@@ -3462,6 +3579,26 @@ fn command_start_error(error: crate::test_command::TestCommandError) -> Protocol
 
 fn state_start_error(error: crate::test_state::TestStateError) -> ProtocolError {
     ProtocolError::new(ErrorCode::TestStartFailed, error.to_string())
+}
+
+fn validate_log_maintenance_runs<'a>(
+    run_ids: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(), ProtocolError> {
+    let count = run_ids.len();
+    let selected = run_ids.collect::<HashSet<_>>();
+    if count == 0
+        || count > 32
+        || selected.len() != count
+        || selected
+            .iter()
+            .any(|id| crate::test_state::validate_run_id(id).is_err())
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::ParamsInvalid,
+            "Select between 1 and 32 distinct governed run IDs.",
+        ));
+    }
+    Ok(())
 }
 
 fn state_error(error: crate::test_state::TestStateError) -> ProtocolError {

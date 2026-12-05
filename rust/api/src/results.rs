@@ -1114,6 +1114,32 @@ pub struct TestLogFinalization {
     pub runs: Vec<TestLogFinalizationRun>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgedTestLogPayloadStatus {
+    Retired,
+    AlreadyEmpty,
+    Active,
+    Protected,
+    Missing,
+    Unverified,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgedTestLogPayload {
+    pub run_id: String,
+    pub status: AgedTestLogPayloadStatus,
+    pub removed_leaf_folders: u64,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgedTestLogPayloads {
+    pub worktree_id: String,
+    pub runs: Vec<AgedTestLogPayload>,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredEvidenceSummary {

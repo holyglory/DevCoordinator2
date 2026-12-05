@@ -36,6 +36,7 @@ const MAX_CONTEXT_LINES: u64 = 100;
 const MAX_SEARCH_BYTES: usize = 4096;
 const READ_BLOCK_BYTES: usize = 64 * 1024;
 const CURSOR_DOMAIN: &[u8] = b"devcoordinator2-log-cursor-v1\0";
+const RETAINED_RUN_METADATA: &str = "retention.keep-metadata";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -647,7 +648,12 @@ fn retention_run_state(
     if retention_names(directory, 6)?.iter().any(|name| {
         !matches!(
             name.as_str(),
-            "active.lock" | "run.json" | "executor" | "checks" | "finalization.pending"
+            "active.lock"
+                | "run.json"
+                | "executor"
+                | "checks"
+                | "finalization.pending"
+                | RETAINED_RUN_METADATA
         )
     }) {
         return Err(LogQueryError::StoreMalformed);
@@ -949,7 +955,7 @@ fn discover_retention_inner(
             }
             2 if matches!(
                 name.as_str(),
-                "active.lock" | "run.json" | "finalization.pending"
+                "active.lock" | "run.json" | "finalization.pending" | RETAINED_RUN_METADATA
             ) => {}
             2 if name == "checks" => {
                 let child = required_store_entry(open_dir(&directory, &name))?;
@@ -1346,7 +1352,10 @@ pub fn prune_retention_containers_step(
                     cursor.run = Some((run, false, file_identity(&child)?));
                     retention_push(&mut cursor, components, &child)?;
                 }
-                2 if matches!(name.as_str(), "active.lock" | "run.json") => {}
+                2 if matches!(
+                    name.as_str(),
+                    "active.lock" | "run.json" | RETAINED_RUN_METADATA
+                ) => {}
                 2 if matches!(name.as_str(), "executor" | "checks") => {
                     let child = open_dir(&directory, &name)?;
                     retention_push(&mut cursor, components, &child)?;
@@ -1555,6 +1564,151 @@ pub fn remove_retained_run(
         }
     }
     Ok(result)
+}
+
+pub struct AgedRunTarget<'a> {
+    pub run_id: &'a str,
+    pub identity: (u64, u64),
+    pub owner_uid: u32,
+    pub finished_before_ms: u64,
+}
+
+/// Retire the payload of an explicitly selected sealed run while retaining its
+/// terminal manifest. The caller serializes starts for the selected worktree.
+/// A pending finalization marker is left intact as lifecycle evidence.
+pub fn retire_aged_run_payload(
+    worktree: &Path,
+    request: &LogPruneRequest,
+    target: AgedRunTarget<'_>,
+    protected: impl FnOnce() -> Result<bool, LogQueryError>,
+    expired: impl FnOnce() -> Result<(), LogQueryError>,
+) -> Result<(RetentionPruneOutcome, u64), LogQueryError> {
+    use RetentionPruneOutcome as Outcome;
+    let observations = retained_run_observations(worktree, request, target.run_id)?;
+    let maintenance = lock_retention(worktree)?;
+    let logs = maintenance.logs();
+    let runs = open_dir(logs, "runs")?;
+    let run = match open_dir(&runs, target.run_id) {
+        Ok(run) => run,
+        Err(LogQueryError::LogNotFound) => return Ok((Outcome::Missing, 0)),
+        Err(error) => return Err(error),
+    };
+    let run_owner = run.metadata().map_err(|_| LogQueryError::Unavailable)?;
+    if file_identity(&run)? != target.identity || run_owner.uid() != target.owner_uid {
+        return Ok((Outcome::Changed, 0));
+    }
+    if request.active_run_id.as_deref() == Some(target.run_id) {
+        return Ok((Outcome::Active, 0));
+    }
+    let run_lease = open_file(&run, "active.lock")?;
+    let lock = run_lease
+        .metadata()
+        .map_err(|_| LogQueryError::Unavailable)?;
+    if !lock.is_file() || lock.len() != 0 || lock.nlink() != 1 || lock.uid() != target.owner_uid {
+        return Ok((Outcome::Changed, 0));
+    }
+    match unix_fs::flock(&run_lease, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Ok((Outcome::Active, 0)),
+        Err(_) => return Err(LogQueryError::Unavailable),
+    }
+    let metadata: RunLogMetadata = read_json(&run, "run.json", MAX_METADATA_BYTES)?;
+    metadata
+        .validate()
+        .map_err(|_| LogQueryError::StoreMalformed)?;
+    if metadata.run_id != target.run_id
+        || !metadata.complete
+        || metadata
+            .finished_at_epoch_ms
+            .is_none_or(|at| at > target.finished_before_ms || at > epoch_ms())
+    {
+        return Ok((Outcome::Changed, 0));
+    }
+    if protected()? {
+        return Ok((Outcome::Protected, 0));
+    }
+    // Validate the complete selected leaf list before changing any payload.
+    for observation in &observations {
+        if observation.run_identity != target.identity
+            || observation.components.first().map(String::as_str) != Some(target.run_id)
+        {
+            return Ok((Outcome::Changed, 0));
+        }
+        let selector = retention_selector(&observation.components)?;
+        let leaf = open_leaf_components(&run, &observation.components[1..])?;
+        let current = retention_leaf_observation(
+            &leaf,
+            &metadata,
+            false,
+            target.identity,
+            selector,
+            observation.components.clone(),
+        )?;
+        // Active observations suppress the finish timestamp. The fresh
+        // observation under the exclusive lease supplies its age instead.
+        if current.leaf_identity != observation.leaf_identity
+            || current.run_finished_at_ms != observation.run_finished_at_ms
+            || (!observation.active && current.finished_at_ms != observation.finished_at_ms)
+            || current.complete != observation.complete
+            || current.history_key != observation.history_key
+            || current.finished_at_ms > target.finished_before_ms
+        {
+            return Ok((Outcome::Changed, 0));
+        }
+    }
+    // Pin the terminal manifest before payload removal, including for runs
+    // without pending finalization. Ordinary retention can still prune leaves.
+    let marker = open_or_create_file(&run, RETAINED_RUN_METADATA)?;
+    let marker_metadata = marker.metadata().map_err(|_| LogQueryError::Unavailable)?;
+    if !marker_metadata.is_file() || marker_metadata.len() != 0 || marker_metadata.nlink() != 1 {
+        return Ok((Outcome::Changed, 0));
+    }
+    if marker_metadata.uid() != run_owner.uid() || marker_metadata.gid() != run_owner.gid() {
+        unix_fs::fchown(
+            &marker,
+            Some(rustix::process::Uid::from_raw(run_owner.uid())),
+            Some(rustix::process::Gid::from_raw(run_owner.gid())),
+        )
+        .map_err(|_| LogQueryError::Unavailable)?;
+    }
+    marker.sync_all().map_err(|_| LogQueryError::Unavailable)?;
+    run.sync_all().map_err(|_| LogQueryError::Unavailable)?;
+    if observations.is_empty() {
+        return Ok((
+            if expired().is_ok() {
+                Outcome::Removed
+            } else {
+                Outcome::Changed
+            },
+            0,
+        ));
+    }
+    let garbage = ensure_dir(logs, ".garbage")?;
+    let mut removed = 0;
+    for observation in observations {
+        if file_identity(&open_dir(&runs, target.run_id)?)? != target.identity {
+            return Ok((Outcome::Changed, removed));
+        }
+        if rename_leaf_to_garbage(
+            &runs,
+            &garbage,
+            &observation.components,
+            observation.leaf_identity,
+        )
+        .is_err()
+        {
+            return Ok((Outcome::Changed, removed));
+        }
+        removed += 1;
+    }
+    Ok((
+        if expired().is_ok() {
+            Outcome::Removed
+        } else {
+            Outcome::Changed
+        },
+        removed,
+    ))
 }
 
 fn prune_logs_internal(
@@ -2210,7 +2364,12 @@ fn scan_run_leaves(
     if names.iter().any(|name| {
         !matches!(
             name.as_str(),
-            "active.lock" | "run.json" | "executor" | "checks" | "finalization.pending"
+            "active.lock"
+                | "run.json"
+                | "executor"
+                | "checks"
+                | "finalization.pending"
+                | RETAINED_RUN_METADATA
         )
     }) {
         return Err(LogQueryError::StoreMalformed);
