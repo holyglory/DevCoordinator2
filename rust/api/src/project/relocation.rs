@@ -81,6 +81,14 @@ pub struct RetainedCwdReader {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct CheckoutCwdReader {
+    /// Original path of the moving source, or a separately registered stationary linked member.
+    pub checkout: std::path::PathBuf,
+    pub reader: RetainedCwdReader,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Prepare {
     pub project_id: String,
     /// The registered physical repository identity.
@@ -108,6 +116,9 @@ pub struct Prepare {
     /// Pin a local same-owner reader whose only source uses are its cwd and enumerated inode watches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_cwd_reader: Option<RetainedCwdReader>,
+    /// Explicit readers whose working directories must survive a same-filesystem move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_cwd_readers: Vec<CheckoutCwdReader>,
     /// A closed set of terminal test repositories to preserve during a linked rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_git_fixtures: Option<TerminalGitFixtures>,

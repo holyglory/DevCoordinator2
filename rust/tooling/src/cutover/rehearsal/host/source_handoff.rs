@@ -253,6 +253,7 @@ impl Fixture {
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
             retained_cwd_reader: None,
+            additional_cwd_readers: Vec::new(),
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,
@@ -443,6 +444,50 @@ impl Fixture {
         }
         report.checks.push("canonical_source_interruption_replay_preserves_replacement_paths_and_recovers_original_source".into());
         report.checks.push("canonical_source_return_rename_interruption_repairs_all_captured_native_and_private_git_links".into());
+        // A second real transaction exercises the same rollback in the presence of original-path clients.
+        let mut request = request;
+        let mut retained = Vec::new();
+        for path in [&old, &old, &linked] {
+            let (child, reader) = live_reader(path, self.input.caller_uid, self.input.caller_gid)?;
+            retained.push(child);
+            request.relocation.additional_cwd_readers.push(reader);
+        }
+        let mut live_trial = self.layout.clone();
+        live_trial.transaction_dir = self
+            .input
+            .work_root
+            .join("cutover/source-handoff-live-readers-rollback");
+        live_trial.source_handoff = Some(request.clone());
+        let mut fault =
+            HostCutover::new_owned_checked(live_trial.clone(), self.runner.clone(), (0, 0), true)?;
+        fault.rehearsal_fail_edge_start = true;
+        let rollback_error = activate(&mut fault)
+            .err()
+            .ok_or("live-reader rehearsal did not reach its injected failure")?;
+        let returned = finalize::private(
+            &live_trial
+                .transaction_dir
+                .join("canonical-source-handoff.json"),
+            0,
+        )?;
+        if !rollback_error.contains("without replacing the intact database")
+            || returned["rollback_from"] != "pointers_applied"
+            || returned["status"] != "rolled_back"
+            || std::fs::symlink_metadata(&new).is_ok()
+            || std::fs::symlink_metadata(&old)
+                .map_err(|_| "rolled-back native source is missing")?
+                .is_symlink()
+            || before != self.native_state()?
+            || history != self.decision_history()?
+        {
+            return Err(format!(
+                "continuous source lookup did not survive rollback: {rollback_error}"
+            ));
+        }
+        require_reader_locations(&retained, [&old, &old, &linked])?;
+        report
+            .checks
+            .push("canonical_native_cwd_readers_survive_failed_handoff_and_exact_rollback".into());
         let mut success = self.layout.clone();
         success.transaction_dir = self.input.work_root.join("cutover/source-handoff-success");
         success.source_handoff = Some(request);
@@ -553,7 +598,9 @@ impl Fixture {
                     .into(),
             );
         }
-        if old.exists()
+        require_reader_locations(&retained, [&new, &new, &linked])?;
+        if std::fs::read_link(&old).ok().as_deref() != Some(new.as_path())
+            || std::fs::canonicalize(&old).ok().as_deref() != Some(new.as_path())
             || !new.is_dir()
             || devcoordinator2_control::repository::OfflineSourceRelocation::physical_identity(&new)
                 .map_err(|error| error.message)?
@@ -629,4 +676,72 @@ impl Fixture {
         report.checks.push("canonical_source_handoff_preserves_native_ids_links_services_history_and_new_root_guard".into());
         Ok(())
     }
+}
+
+struct LiveReader(std::process::Child);
+impl Drop for LiveReader {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn live_reader(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<
+    (
+        LiveReader,
+        devcoordinator2_api::project::relocation::CheckoutCwdReader,
+    ),
+    String,
+> {
+    use devcoordinator2_api::project::relocation::{CheckoutCwdReader, RetainedCwdReader};
+    use std::os::unix::process::CommandExt;
+    let child = LiveReader(
+        std::process::Command::new("/usr/bin/sleep")
+            .arg("3600")
+            .current_dir(path)
+            .uid(uid)
+            .gid(gid)
+            .spawn()
+            .map_err(|_| "could not create isolated source reader")?,
+    );
+    let pid = child.0.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| "could not identify isolated source reader")?;
+    let start_ticks = stat
+        .rsplit_once(')')
+        .and_then(|(_, v)| v.split_whitespace().nth(19))
+        .and_then(|v| v.parse().ok())
+        .ok_or("isolated reader has no kernel start time")?;
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|_| "unavailable isolated reader boot id")?
+        .trim()
+        .to_owned();
+    Ok((
+        child,
+        CheckoutCwdReader {
+            checkout: path.to_owned(),
+            reader: RetainedCwdReader {
+                pid,
+                start_ticks,
+                boot_id,
+                watched_paths: Vec::new(),
+            },
+        },
+    ))
+}
+fn require_reader_locations(children: &[LiveReader], paths: [&Path; 3]) -> Result<(), String> {
+    if children.len() != paths.len()
+        || children.iter().zip(paths).any(|(child, path)| {
+            std::fs::read_link(format!("/proc/{}/cwd", child.0.id()))
+                .ok()
+                .as_deref()
+                != Some(path)
+        })
+    {
+        return Err("a preserved process lost its original native working directory".into());
+    }
+    Ok(())
 }

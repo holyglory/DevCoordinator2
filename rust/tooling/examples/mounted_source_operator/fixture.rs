@@ -310,6 +310,7 @@ fn real_fstab_automount_retargets_restores_and_recovers_an_interrupted_rename() 
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
             retained_cwd_reader: None,
+            additional_cwd_readers: Vec::new(),
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,

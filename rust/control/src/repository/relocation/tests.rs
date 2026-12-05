@@ -188,6 +188,7 @@ impl World {
             linked_private_submodule: None,
             preserve_external_environment_reads: false,
             retained_cwd_reader: None,
+            additional_cwd_readers: Vec::new(),
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,
@@ -618,6 +619,54 @@ fn verify_cwd_reader_with_native_watch() {
         assert_eq!(error.message, "active_process");
         drop(other);
     }
+    // A second exact cwd-only reader is accepted only when its boot/PID identity is present.
+    let second = Child(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .current_dir(&world.old)
+            .uid(world.caller.uid)
+            .gid(world.caller.gid)
+            .spawn()
+            .unwrap(),
+    );
+    let proc = PathBuf::from(format!("/proc/{}", second.0.id()));
+    let rec = api::CheckoutCwdReader {
+        checkout: world.old.clone(),
+        reader: api::RetainedCwdReader {
+            pid: second.0.id(),
+            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+                .into(),
+            start_ticks: std::fs::read_to_string(proc.join("stat"))
+                .unwrap()
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(19)
+                .unwrap()
+                .parse()
+                .unwrap(),
+            watched_paths: vec![watched.clone()],
+        },
+    };
+    assert_eq!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap_err()
+            .message,
+        "active_process"
+    );
+    world.request.additional_cwd_readers = vec![rec.clone(), rec.clone()];
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    world.request.additional_cwd_readers = vec![rec];
     let prepared = world.prepare();
     let reference = World::reference(&prepared);
     let inode = std::fs::metadata(&watched).unwrap().ino();

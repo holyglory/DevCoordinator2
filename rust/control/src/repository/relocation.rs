@@ -645,7 +645,7 @@ struct PreparedNative {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_external_environment_reads: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    cwd_reader: Option<cwd_reader::Reader>,
+    cwd_reader: Option<cwd_reader::Readers>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_git_fixtures: Option<api::TerminalGitFixtures>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -772,7 +772,7 @@ impl PreparedNative {
             || new.canonicalize().ok().as_deref() != Some(new)
             || self.copied
             || self.bind.is_some()
-            || !self.moves_repository_root
+            || (!self.moves_repository_root && self.cwd_reader.is_none())
             || (self.cwd_reader.is_none()
                 && !self.consumers.iter().any(|c| {
                     (self.preserve_external_environment_reads && c.snapshot_version == 4)
@@ -1639,10 +1639,10 @@ impl Registry {
                 "a retained Git input manifest requires an independent same-volume linked checkout with no live IPC",
             ));
         }
-        if request.retained_cwd_reader.is_some()
+        if (request.retained_cwd_reader.is_some() || !request.additional_cwd_readers.is_empty())
             && (copied
                 || bind.is_some()
-                || !moves_repository_root
+                || (!moves_repository_root && request.additional_cwd_readers.is_empty())
                 || request.module_member_moves.is_some()
                 || request.linked_private_submodule.is_some()
                 || request.preserve_inactive_finite_compose
@@ -1654,7 +1654,7 @@ impl Registry {
                 || request.retained_git_input_manifest.is_some())
         {
             return Err(blocked(
-                "a retained cwd needs an isolated same-volume physical primary move",
+                "a retained cwd needs an isolated same-volume physical checkout move",
             ));
         }
         if (request.preserve_external_environment_reads || request.preserve_inactive_finite_compose)
@@ -1979,11 +1979,15 @@ impl Registry {
                     .join(&identity.git_relative),
             );
         }
-        let cwd_reader = request
-            .retained_cwd_reader
-            .as_ref()
-            .map(|request| cwd_reader::Reader::observe(request, (uid, gid), &old, &new, false))
-            .transpose()?;
+        let cwd_reader = cwd_reader::Readers::capture(
+            &request,
+            (uid, gid),
+            &old,
+            &new,
+            &linked_native,
+            self.installer_relocation,
+            caller.uid == 0,
+        )?;
         cwd_reader::inactive(
             &affected,
             bind.as_ref(),

@@ -7,6 +7,8 @@ use devcoordinator2_control::database::{Database, DatabaseConfig, DatabaseError}
 use devcoordinator2_control::repository::{OfflineSourceProof, OfflineSourceRelocation};
 use std::collections::BTreeMap;
 
+mod alias;
+
 const JOURNAL: &str = "canonical-source-handoff.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +39,8 @@ struct Journal {
     rollback_from: Option<String>,
     #[serde(default)]
     source_proof: Option<OfflineSourceProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_read_alias: Option<alias::OriginalReadAlias>,
 }
 
 pub fn read_request(path: &Path, owner: u32) -> Result<Request, String> {
@@ -486,9 +490,24 @@ pub(super) fn apply(
         status: "prepared".into(),
         rollback_from: None,
         source_proof: Some(source_proof),
+        original_read_alias: if request.relocation.retained_cwd_reader.is_some()
+            || !request.relocation.additional_cwd_readers.is_empty()
+        {
+            Some(alias::OriginalReadAlias::create(
+                &config.transaction_dir,
+                new,
+                principal,
+            )?)
+        } else {
+            None
+        },
     };
     save(&config.transaction_dir, &journal, owner)?;
-    rename(old, new)?;
+    if let Some(alias) = &journal.original_read_alias {
+        alias.forward(&config.transaction_dir, old, new)?;
+    } else {
+        rename(old, new)?;
+    }
     journal.status = "source_moved".into();
     save(&config.transaction_dir, &journal, owner)?;
     repair(
@@ -608,7 +627,9 @@ pub(super) fn rollback(
             .as_deref()
             == Some(journal.source_identity.as_str())
     };
-    if !old.exists() && matches(new) {
+    if let Some(alias) = &journal.original_read_alias {
+        alias.restore(transaction, old, new, &journal.source_identity)?;
+    } else if !old.exists() && matches(new) {
         rename(new, old)?;
     } else if !matches(old) || new.exists() {
         return Err("canonical source recovery paths changed; preserve both paths and the installation guard".into());
@@ -671,7 +692,13 @@ pub(super) fn recovery_source(
     } else {
         &journal.request.relocation.old_path
     });
-    let physical = if path.exists() {
+    let physical = if let Some(alias) = &journal.original_read_alias {
+        alias.physical(
+            Path::new(&journal.request.relocation.old_path),
+            Path::new(&journal.request.relocation.new_path),
+            &journal.source_identity,
+        )?
+    } else if path.exists() {
         path.as_path()
     } else {
         Path::new(&journal.request.relocation.new_path)
