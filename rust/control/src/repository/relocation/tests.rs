@@ -191,6 +191,7 @@ impl World {
             terminal_git_fixtures: None,
             retained_git_input_manifest: None,
             preserve_inactive_finite_compose: false,
+            retained_project_directory: None,
             module_member_moves: None,
         };
         Self {

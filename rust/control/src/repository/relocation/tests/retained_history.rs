@@ -532,4 +532,153 @@ fn real_parent_move_leaves_external_uninspected_ordinary_data_unclassified_and_u
         let (path,pins,aliases):(String,u64,u64)=connection.query_row("SELECT worktree_path,(SELECT count(*) FROM worktree_native_identities WHERE worktree_id='w-external-history'),(SELECT count(*) FROM registry_path_aliases WHERE worktree_id='w-external-history') FROM worktrees WHERE worktree_id='w-external-history'",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
         assert_eq!(Path::new(&path),external);assert_eq!((pins,aliases),(0,0),"an external unknown row is not silently adopted or remapped");Ok(())
     }).unwrap();
+    let target = world._temporary.path().join("retained-project-source");
+    let mut request = world.request.clone();
+    request.worktree_id = "w-external-history".into();
+    request.old_path = external.to_string_lossy().into_owned();
+    request.new_path = target.to_string_lossy().into_owned();
+    request.expected_checkout_revision = 1;
+    request.idempotency_key = "preserve-explicit-external-directory".into();
+    assert!(
+        world
+            .registry
+            .registered_historical_retention_source(&external)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        world
+            .registry
+            .relocate_prepare(request.clone(), &world.caller)
+            .is_err()
+    );
+    let original = std::fs::metadata(&external).unwrap();
+    request.retained_project_directory = Some(api::RetainedProjectDirectory {
+        device: original.dev(),
+        inode: original.ino() + 1,
+    });
+    assert!(
+        world
+            .registry
+            .relocate_prepare(request.clone(), &world.caller)
+            .is_err()
+    );
+    request.retained_project_directory.as_mut().unwrap().inode = original.ino();
+    let escaping = external.join("outside-link");
+    std::os::unix::fs::symlink("../another-project", &escaping).unwrap();
+    let refusal = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("relative project data link leaves")
+    );
+    std::fs::remove_file(escaping).unwrap();
+    let prepared = world
+        .registry
+        .relocate_prepare(request.clone(), &world.caller)
+        .unwrap();
+    assert_eq!(prepared.method, "rename");
+    assert_eq!(prepared.retained_data_requires_old_path, Some(false));
+    std::fs::rename(&external, &target).unwrap();
+    let data = target.join("valuable-unreviewed.txt");
+    let changed = target.join("new-after-prepare");
+    write_owned(&changed, "keep changed material");
+    assert!(
+        world
+            .registry
+            .relocate_verify(World::reference(&prepared), &world.caller)
+            .is_err()
+    );
+    std::fs::remove_file(changed).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(data).unwrap(),
+        "external dirty work has no Git metadata\n"
+    );
+    world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(World::reference(&prepared), &world.caller)
+        .unwrap();
+    assert_eq!(directory_identity(&target).unwrap(), identity);
+    assert!(!target.join(".git").exists());
+    world.database.read(|connection| {
+        let (path, pins, aliases): (String, u64, u64) = connection.query_row(
+            "SELECT worktree_path,(SELECT count(*) FROM worktree_native_identities WHERE worktree_id='w-external-history'),(SELECT count(*) FROM registry_path_aliases WHERE worktree_id='w-external-history') FROM worktrees WHERE worktree_id='w-external-history'",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        assert_eq!(Path::new(&path), target);
+        assert_eq!((pins, aliases), (0, 1));
+        Ok(())
+    }).unwrap();
+    let (observed, uid) = world
+        .registry
+        .registered_historical_retention_source(&target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.worktree_id, request.worktree_id);
+    assert_eq!(uid, world.caller.uid);
+    let saved = target.with_extension("original");
+    std::fs::rename(&target, &saved).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::chown(&target, Some(uid), Some(world.caller.gid)).unwrap();
+    assert!(
+        world
+            .registry
+            .registered_historical_retention_source(&target)
+            .is_err()
+    );
+    std::fs::remove_dir(&target).unwrap();
+    std::fs::rename(saved, &target).unwrap();
+    let linked = target.join("archived-input");
+    std::os::unix::fs::symlink(target.join("valuable-unreviewed.txt"), &linked).unwrap();
+    std::os::unix::fs::lchown(&linked, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    let destination = world
+        ._temporary
+        .path()
+        .join("retained-project-source-again");
+    request.old_path = target.to_string_lossy().into_owned();
+    request.new_path = destination.to_string_lossy().into_owned();
+    request.expected_checkout_revision = world
+        .database
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT revision FROM project_checkouts WHERE worktree_id='w-external-history'",
+                [],
+                |row| row.get::<_, u64>(0),
+            )?)
+        })
+        .unwrap();
+    request.idempotency_key = "preserve-original-archived-input".into();
+    let next = world
+        .registry
+        .relocate_prepare(request, &world.caller)
+        .unwrap();
+    assert_eq!(next.retained_data_requires_old_path, Some(true));
+    std::fs::rename(&target, &destination).unwrap();
+    assert!(
+        world
+            .registry
+            .relocate_verify(World::reference(&next), &world.caller)
+            .is_err()
+    );
+    std::os::unix::fs::symlink(&destination, &target).unwrap();
+    std::os::unix::fs::lchown(&target, Some(world.caller.uid), Some(world.caller.gid)).unwrap();
+    world
+        .registry
+        .relocate_verify(World::reference(&next), &world.caller)
+        .unwrap();
+    world
+        .registry
+        .relocate_commit(World::reference(&next), &world.caller)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("archived-input")).unwrap(),
+        b"external dirty work has no Git metadata\n"
+    );
+    assert_eq!(directory_identity(&destination).unwrap(), identity);
 }
