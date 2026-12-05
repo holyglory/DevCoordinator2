@@ -902,6 +902,14 @@ fn processes_reference_with_identities(
     paths: &[PathBuf],
     identities: &BTreeSet<(u64, u64)>,
 ) -> Result<bool, ProtocolError> {
+    processes_reference_observing_cwd(paths, identities, None)
+}
+
+pub(crate) fn processes_reference_observing_cwd(
+    paths: &[PathBuf],
+    identities: &BTreeSet<(u64, u64)>,
+    reader: Option<(u32, &Path)>,
+) -> Result<bool, ProtocolError> {
     use std::os::unix::fs::MetadataExt;
     if paths.is_empty() && identities.is_empty() {
         return Ok(false);
@@ -969,7 +977,11 @@ fn processes_reference_with_identities(
                     Err(_) => return Err(unavailable("process_inventory_incomplete")),
                 }
             }
-            match std::fs::read_link(link) {
+            match std::fs::read_link(&link) {
+                Ok(target)
+                    if reader.is_some_and(|(selected, expected)| {
+                        selected == pid && link == root.join("cwd") && target == expected
+                    }) => {}
                 Ok(target) if paths.iter().any(|p| target == *p || target.starts_with(p)) => {
                     return Ok(true);
                 }

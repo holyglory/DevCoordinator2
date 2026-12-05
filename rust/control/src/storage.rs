@@ -66,6 +66,22 @@ pub(crate) fn ensure_relocation_inactive_except_mount(
     paths: &[std::path::PathBuf],
     verified_bind: Option<&Path>,
 ) -> Result<(), ProtocolError> {
+    relocation_inactive(paths, verified_bind, None)
+}
+
+pub(crate) fn ensure_relocation_inactive_observing_cwd(
+    paths: &[std::path::PathBuf],
+    pid: u32,
+    cwd: &Path,
+) -> Result<(), ProtocolError> {
+    relocation_inactive(paths, None, Some((pid, cwd)))
+}
+
+fn relocation_inactive(
+    paths: &[std::path::PathBuf],
+    verified_bind: Option<&Path>,
+    reader: Option<(u32, &Path)>,
+) -> Result<(), ProtocolError> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -77,7 +93,8 @@ pub(crate) fn ensure_relocation_inactive_except_mount(
     }) {
         return Err(blocked("mounted_path"));
     }
-    if native::processes_reference(paths)? {
+    if native::processes_reference_observing_cwd(paths, &std::collections::BTreeSet::new(), reader)?
+    {
         return Err(blocked("active_process"));
     }
     Ok(())
