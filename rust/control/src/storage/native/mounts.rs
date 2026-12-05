@@ -1,4 +1,4 @@
-use super::{HostBackend, candidate, processes_reference};
+use super::{HostBackend, processes_reference};
 use crate::storage::{
     blocked, fs, hash, json,
     model::{Context, Locator, Record},
@@ -148,7 +148,7 @@ impl HostBackend {
         context: &Context,
     ) -> Result<Record, ProtocolError> {
         let (device, inode) = fs::identity(&e.source)?;
-        let mut r = candidate(
+        let mut r = self.candidate(
             api::Kind::Mount,
             api::Effect::RuntimeResource,
             format!(

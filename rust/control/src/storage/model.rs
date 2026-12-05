@@ -33,24 +33,6 @@ pub enum Locator {
     },
 }
 
-/// A committed relocation may retain an artifact across a scan-root change.
-/// The physical directory and exact current path must both still match.
-pub(crate) fn relocated_locator_key(
-    locator: &Locator,
-) -> Result<Option<String>, devcoordinator2_api::ProtocolError> {
-    match locator {
-        Locator::Directory {
-            path,
-            device,
-            inode,
-            ..
-        } => Ok(Some(super::hash(
-            super::json(&("relocated-directory-v1", path, device, inode))?.as_bytes(),
-        ))),
-        _ => Ok(None),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IgnoredReviewFile {
     pub path: PathBuf,
@@ -137,8 +119,6 @@ pub struct Repository {
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub(crate) checkout_removals: BTreeMap<String, super::lifecycle::BoundCheckout>,
-    pub(crate) relocated_artifact_ids: BTreeMap<String, String>,
-    pub(crate) relocated_identity_conflicts: BTreeSet<String>,
     pub discovering: bool,
     /// Valid only within one discovery pass; removal always remeasures.
     pub discovery_measurements: BTreeMap<PathBuf, super::fs::Measurement>,
