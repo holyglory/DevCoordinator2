@@ -18511,6 +18511,23 @@
       "description": "Prepare one trusted local checkout relocation while preserving its identities.",
       "inputSchema": {
         "$defs": {
+          "CheckoutCwdReader": {
+            "additionalProperties": false,
+            "properties": {
+              "checkout": {
+                "description": "Original path of the moving source, or a separately registered stationary linked member.",
+                "type": "string"
+              },
+              "reader": {
+                "$ref": "#/$defs/RetainedCwdReader"
+              }
+            },
+            "required": [
+              "checkout",
+              "reader"
+            ],
+            "type": "object"
+          },
           "ModuleMemberMove": {
             "additionalProperties": false,
             "description": "One explicitly selected real module working tree, never an administration\ndirectory. The owning checkout supplies the closed graph and project scope.",
@@ -18589,6 +18606,27 @@
             ],
             "type": "object"
           },
+          "RetainedProjectDirectory": {
+            "additionalProperties": false,
+            "description": "The operator's observed directory identity for an existing registered path without Git controls.",
+            "properties": {
+              "device": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inode": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "device",
+              "inode"
+            ],
+            "type": "object"
+          },
           "TerminalGitFixture": {
             "additionalProperties": false,
             "description": "A named local Git fixture created in a governed check's scratch directory.\nBoth locations are relative to the run's scratch root.",
@@ -18631,6 +18669,13 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "additional_cwd_readers": {
+            "description": "Explicit readers whose working directories must survive a same-filesystem move.",
+            "items": {
+              "$ref": "#/$defs/CheckoutCwdReader"
+            },
+            "type": "array"
+          },
           "allow_stopped_compose_rebind": {
             "default": false,
             "description": "Explicitly prepare a journaled, stopped Compose source rebind. Existing\ncallers keep the observation-only refusal for source-bound containers.",
@@ -18679,6 +18724,10 @@
             "description": "Preserve a never-applied finite Compose study and its exact, inactive native objects through the old path.",
             "type": "boolean"
           },
+          "preserve_stopped_source_environment": {
+            "description": "Keep a stopped process deployment's literal source-root environment through the original exact directory lookup.",
+            "type": "boolean"
+          },
           "project_id": {
             "type": "string"
           },
@@ -18707,6 +18756,16 @@
               }
             ],
             "description": "A closed, in-run Git metadata payload whose every file is in its immutable source-check manifest."
+          },
+          "retained_project_directory": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RetainedProjectDirectory"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "terminal_git_fixtures": {
             "anyOf": [
@@ -18740,6 +18799,23 @@
         {
           "inputSchema": {
             "$defs": {
+              "CheckoutCwdReader": {
+                "additionalProperties": false,
+                "properties": {
+                  "checkout": {
+                    "description": "Original path of the moving source, or a separately registered stationary linked member.",
+                    "type": "string"
+                  },
+                  "reader": {
+                    "$ref": "#/$defs/RetainedCwdReader"
+                  }
+                },
+                "required": [
+                  "checkout",
+                  "reader"
+                ],
+                "type": "object"
+              },
               "ModuleMemberMove": {
                 "additionalProperties": false,
                 "description": "One explicitly selected real module working tree, never an administration\ndirectory. The owning checkout supplies the closed graph and project scope.",
@@ -18818,6 +18894,27 @@
                 ],
                 "type": "object"
               },
+              "RetainedProjectDirectory": {
+                "additionalProperties": false,
+                "description": "The operator's observed directory identity for an existing registered path without Git controls.",
+                "properties": {
+                  "device": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inode": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "device",
+                  "inode"
+                ],
+                "type": "object"
+              },
               "TerminalGitFixture": {
                 "additionalProperties": false,
                 "description": "A named local Git fixture created in a governed check's scratch directory.\nBoth locations are relative to the run's scratch root.",
@@ -18860,6 +18957,13 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "additional_cwd_readers": {
+                "description": "Explicit readers whose working directories must survive a same-filesystem move.",
+                "items": {
+                  "$ref": "#/$defs/CheckoutCwdReader"
+                },
+                "type": "array"
+              },
               "allow_stopped_compose_rebind": {
                 "default": false,
                 "description": "Explicitly prepare a journaled, stopped Compose source rebind. Existing\ncallers keep the observation-only refusal for source-bound containers.",
@@ -18908,6 +19012,10 @@
                 "description": "Preserve a never-applied finite Compose study and its exact, inactive native objects through the old path.",
                 "type": "boolean"
               },
+              "preserve_stopped_source_environment": {
+                "description": "Keep a stopped process deployment's literal source-root environment through the original exact directory lookup.",
+                "type": "boolean"
+              },
               "project_id": {
                 "type": "string"
               },
@@ -18936,6 +19044,16 @@
                   }
                 ],
                 "description": "A closed, in-run Git metadata payload whose every file is in its immutable source-check manifest."
+              },
+              "retained_project_directory": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RetainedProjectDirectory"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "terminal_git_fixtures": {
                 "anyOf": [
@@ -19112,6 +19230,13 @@
           },
           "repository_id": {
             "type": "string"
+          },
+          "retained_data_requires_old_path": {
+            "description": "Present for a registered directory that has files but no Git marker. True requires\nthe original pathname to remain a direct symlink to the new directory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "state": {
             "type": "string"
@@ -19380,6 +19505,13 @@
           "repository_id": {
             "type": "string"
           },
+          "retained_data_requires_old_path": {
+            "description": "Present for a registered directory that has files but no Git marker. True requires\nthe original pathname to remain a direct symlink to the new directory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "state": {
             "type": "string"
           },
@@ -19618,6 +19750,13 @@
           },
           "repository_id": {
             "type": "string"
+          },
+          "retained_data_requires_old_path": {
+            "description": "Present for a registered directory that has files but no Git marker. True requires\nthe original pathname to remain a direct symlink to the new directory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "state": {
             "type": "string"
@@ -19858,6 +19997,13 @@
           "repository_id": {
             "type": "string"
           },
+          "retained_data_requires_old_path": {
+            "description": "Present for a registered directory that has files but no Git marker. True requires\nthe original pathname to remain a direct symlink to the new directory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "state": {
             "type": "string"
           },
@@ -20096,6 +20242,13 @@
           },
           "repository_id": {
             "type": "string"
+          },
+          "retained_data_requires_old_path": {
+            "description": "Present for a registered directory that has files but no Git marker. True requires\nthe original pathname to remain a direct symlink to the new directory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "state": {
             "type": "string"
