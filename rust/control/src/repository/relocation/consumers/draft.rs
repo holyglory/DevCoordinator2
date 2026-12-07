@@ -102,9 +102,10 @@ pub(super) fn applied_inputs(
             None => !text_bound(&String::from_utf8_lossy(&input.bytes), old),
         };
         if !safe {
-            return Err(
-                blocked("saved applied process environment has an unverified source binding").into(),
-            );
+            return Err(blocked(
+                "saved applied process environment has an unverified source binding",
+            )
+            .into());
         }
         files.push((
             path,
