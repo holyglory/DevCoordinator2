@@ -104,6 +104,23 @@ impl Reads {
         Ok(reads)
     }
 
+    pub(super) fn saved_environment_matches(&self, name: &str, bytes: &[u8], old: &Path) -> bool {
+        let Some(expected) = self.variables.get(name) else {
+            return !text_bound(&String::from_utf8_lossy(bytes), old);
+        };
+        let Some(mut actual) = crate::deployment_files::decode_saved_process_environment(bytes)
+        else {
+            return false;
+        };
+        // Remove only this component's exact verified external directory reads.
+        for (variable, directory) in expected {
+            if actual.remove(variable).as_ref() != Some(directory) {
+                return false;
+            }
+        }
+        !actual.values().any(|value| text_bound(value, old))
+    }
+
     fn project_environment(&self, name: &str, component: &mut serde_json::Value) {
         let Some(expected) = self.variables.get(name) else {
             return;

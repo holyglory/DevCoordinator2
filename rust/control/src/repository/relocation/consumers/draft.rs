@@ -16,6 +16,7 @@ pub(super) fn applied_inputs(
     components: &[RelocationComponent],
     old: &Path,
     allow_stopped_rebind: bool,
+    external_reads: Option<&external_reads::Reads>,
 ) -> Result<String, DatabaseError> {
     if components.is_empty()
         || components.iter().any(|component| {
@@ -96,9 +97,13 @@ pub(super) fn applied_inputs(
         let input = inputs::read_evidence(&physical)?.ok_or_else(|| {
             DatabaseError::Domain(blocked("saved applied process environment is missing"))
         })?;
-        if text_bound(&String::from_utf8_lossy(&input.bytes), old) {
+        let safe = match external_reads.filter(|_| component.kind == "process") {
+            Some(reads) => reads.saved_environment_matches(&component.name, &input.bytes, old),
+            None => !text_bound(&String::from_utf8_lossy(&input.bytes), old),
+        };
+        if !safe {
             return Err(
-                blocked("saved applied process environment contains an old source path").into(),
+                blocked("saved applied process environment has an unverified source binding").into(),
             );
         }
         files.push((

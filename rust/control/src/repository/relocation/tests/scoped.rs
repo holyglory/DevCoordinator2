@@ -909,6 +909,12 @@ fn previous_external_reads() {
         "schema=2\n[deployment.service]\nsource='worktree'\ncomponents=['web']\n[deployment.service.component.web]\ntype='docker'\nimage='fixture:local'\n[deployment.service.component.web.env]\nMEDIA='{}'\n",
         world.old.join("media/objects").display()
     );
+    let deployment_config = super::deployment_journey::config(&world);
+    world.registry = world.registry.with_deployment_inputs(&deployment_config);
+    let config = format!(
+        "{config}\n[deployment.reader]\nsource='worktree'\ncomponents=['web']\n[deployment.reader.component.web]\ntype='process'\ncommand=['/usr/bin/sleep','30']\n[deployment.reader.component.web.env]\nMEDIA='{}'\n",
+        world.old.join("media/objects").display()
+    );
     write_owned(app.join(".devcoordinator.toml"), &config);
     git(&app, &["add", ".devcoordinator.toml"]);
     git(&app, &["commit", "-qm", "foreign stopped application"]);
@@ -932,7 +938,57 @@ fn previous_external_reads() {
             .relocate_prepare(world.request.clone(), &world.caller)
             .is_err()
     );
+    let deployments = crate::deployments::Deployments::new(
+        deployment_config.clone(),
+        world.database.clone(),
+        world.registry.clone(),
+    );
+    let reader = crate::deployment_state::DeploymentStore::deployment_id(
+        &registered.worktree_id,
+        "reader",
+        "worktree",
+    );
+    let applied = deployments
+        .apply(app.to_str(), Some("reader"), None, &world.caller)
+        .unwrap();
+    deployments
+        .control("stop", None, None, Some(&reader), None, &world.caller)
+        .unwrap();
+    let generation = applied.current_generation.unwrap();
+    let layout = crate::deployment_files::DeploymentFiles::new(
+        deployment_config.deployments_dir(),
+        deployment_config.secrets_dir(),
+    );
+    let environment = layout.environment_path(&reader, "web", generation).unwrap();
+    let original = std::fs::read(&environment).unwrap();
+    write_owned(
+        app.join(".devcoordinator.toml"),
+        config.replace("'30'", "'31'"),
+    );
+
     world.request.preserve_external_environment_reads = true;
+    for extra in [
+        format!(
+            "UNDECLARED=\"{}\"\n",
+            world.old.join("media/objects").display()
+        ),
+        format!("MEDIA=\"{}\"\n", world.old.join("media/other").display()),
+        format!("MEDIA=\"{}\"\n", world.old.join("media/objects").display()),
+    ] {
+        let mut changed = original.clone();
+        changed.extend_from_slice(extra.as_bytes());
+        std::fs::write(&environment, changed).unwrap();
+        let err = world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .unwrap_err();
+        assert!(
+            err.message.contains("saved applied process environment"),
+            "{}",
+            err.message
+        );
+    }
+    std::fs::write(&environment, &original).unwrap();
     let prepared = world.prepare();
     let reference = World::reference(&prepared);
     std::fs::rename(&world.old, &world.new).unwrap();
@@ -978,6 +1034,10 @@ fn previous_external_reads() {
         .relocate_commit(reference, &world.caller)
         .unwrap();
     assert_eq!(result.state, "committed");
+    assert_eq!(std::fs::read(&environment).unwrap(), original);
+    let store = crate::deployment_state::DeploymentStore::new(world.database.clone());
+    assert_eq!(store.get(&reader).unwrap().unwrap().state, "stopped");
+
     assert_eq!(
         std::fs::read_to_string(world.old.join("media/objects/fixture")).unwrap(),
         "durable original\n"

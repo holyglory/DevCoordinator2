@@ -719,6 +719,7 @@ pub(super) fn collect_for_at(
                 &components,
                 old,
                 allow_compose_rebind,
+                external_reads.as_ref(),
             )?;
             input_fingerprint = digest(&serde_json::json!([input_fingerprint, applied]));
             let metadata = super::compose_rebind::metadata(connection, &deployment_id)?;
