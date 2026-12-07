@@ -350,6 +350,26 @@ fn real_storage_interest_prefilter_preserves_every_existing_protection() {
             true,
         ),
         (
+            "receipted-terminal-evidence",
+            "path",
+            "/fixture/checkout",
+            "receipted-terminal",
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            "receipted-active-evidence",
+            "path",
+            "/fixture/checkout",
+            "receipted-active",
+            true,
+            true,
+            false,
+            true,
+        ),
+        (
             "stale-intent-private-ancestor",
             "path",
             "/fixture/common",
@@ -537,15 +557,19 @@ fn real_storage_interest_prefilter_preserves_every_existing_protection() {
             record["locator"][field] = location.into();
         }
         world.database.transaction(|connection|{
-            connection.execute("DELETE FROM storage_resource_locks",[])?;connection.execute("DELETE FROM storage_item_intents",[])?;connection.execute("DELETE FROM storage_leases",[])?;connection.execute("DELETE FROM storage_artifacts",[])?;
+            connection.execute("DELETE FROM storage_item_receipts",[])?;connection.execute("DELETE FROM storage_resource_locks",[])?;connection.execute("DELETE FROM storage_item_intents",[])?;connection.execute("DELETE FROM storage_leases",[])?;connection.execute("DELETE FROM storage_artifacts",[])?;
             connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,removed_at_ms,record_json,updated_at_ms) VALUES('guard-artifact',$1,'build_cache',1,$2,$3,0)",(owner.then_some(world.registered.repository_id.clone()),removed.then_some(0_i64),record.to_string()))?;
             if matches!(interest,"lease"|"expired-lease"|"expired-column"|"active-column") {
                 let expires=if matches!(interest,"expired-lease"|"expired-column"){0_i64}else{i64::MAX};
                 let json_expires=if interest=="active-column" {0_i64}else{i64::MAX};
                 connection.execute("INSERT INTO storage_leases(lease_id,actor,lease_json,expires_at_ms) VALUES('guard-lease','fixture',$1,$2)",(serde_json::json!({"artifact_ids":["guard-artifact"],"expires_at_ms":json_expires}).to_string(),expires))?;
             }
-            if matches!(interest,"intent"|"stale-intent") {
-                connection.execute("UPDATE storage_jobs SET state=$1 WHERE job_id='guard-job'",[if interest=="stale-intent"{"completed"}else{"running"}])?;
+            if interest.starts_with("receipted-") {
+                connection.execute("UPDATE storage_artifacts SET kind='evidence' WHERE artifact_id='guard-artifact'",[])?;
+                connection.execute("INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json) VALUES('guard-job','guard-artifact',0,$1)",[serde_json::json!({"artifact_id":"guard-artifact","status":"partial","code":"evidence_inventory_unavailable"}).to_string()])?;
+            }
+            if matches!(interest,"intent"|"stale-intent"|"receipted-active"|"receipted-terminal") {
+                connection.execute("UPDATE storage_jobs SET state=$1 WHERE job_id='guard-job'",[match interest {"stale-intent"=>"completed","receipted-terminal"=>"partial",_=>"running"}])?;
                 connection.execute("INSERT INTO storage_item_intents(job_id,artifact_id,fingerprint,revision,started_at_ms) VALUES('guard-job','guard-artifact','fixture',1,0)",[])?;
             }
             if matches!(interest,"lock"|"ancestor-lock"|"unrelated-lock") {
