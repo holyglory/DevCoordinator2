@@ -268,6 +268,9 @@ impl MeasurementCursor {
                 .newest_modified_ns
                 .max(i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(stat.st_mtime_nsec));
             let kind = unix::FileType::from_raw_mode(stat.st_mode);
+            if let Some(proof) = &mut self.links {
+                proof.record_name(directory, &name, &stat)?;
+            }
             match kind {
                 unix::FileType::Directory => {
                     let child_depth = *depth + 1;
@@ -298,7 +301,7 @@ impl MeasurementCursor {
                     let entries =
                         Dir::read_from(&child).map_err(|_| unavailable("directory_read_failed"))?;
                     if let Some(proof) = &mut self.links {
-                        proof.directory(&child)?;
+                        proof.directory(&child, &stat)?;
                     }
                     self.stack.push((child, entries, child_depth));
                 }
@@ -721,6 +724,9 @@ fn remove_children(
             }
         }
         let flags = if unix::FileType::from_raw_mode(st.st_mode) == unix::FileType::Directory {
+            if let Some(proof) = guards.links.as_deref() {
+                proof.before_descend(dir, &name, &st)?;
+            }
             let child = File::from(
                 unix::openat2(
                     dir,
@@ -765,12 +771,14 @@ fn remove_children(
         {
             return Err(blocked("checkout_contents_changed"));
         }
-        if let Some(proof) = guards.links.as_deref() {
-            proof.before(&fresh)?;
-        }
+        let transient = if let Some(proof) = guards.links.as_deref() {
+            proof.before(dir, &name, &fresh)?
+        } else {
+            None
+        };
         unix::unlinkat(dir, &name, flags).map_err(|_| unavailable("directory_remove_failed"))?;
         if let Some(proof) = guards.links.as_deref_mut() {
-            proof.after(&fresh)?;
+            proof.after(&fresh, transient.as_ref())?;
         }
     }
     Ok(())
@@ -874,6 +882,42 @@ mod cursor_tests {
         assert!(absent(&cache).unwrap());
     }
     #[test]
+    fn large_package_with_one_internal_hardlink_revalidates_all_consumer_identities() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("node_modules");
+        std::fs::create_dir(&package).unwrap();
+        let directories = 1_024;
+        let files_per_directory = 24;
+        for group in 0..directories {
+            let dir = package.join(format!("dependency-{group}"));
+            std::fs::create_dir(&dir).unwrap();
+            for index in 0..files_per_directory {
+                File::create(dir.join(format!("module-{index}.js"))).unwrap();
+            }
+        }
+        let source = package.join("dependency-0/module-0.js");
+        std::fs::hard_link(&source, package.join("linked-module.js")).unwrap();
+        let expected = identity(&package).unwrap();
+        let representative = source.metadata().unwrap();
+        let ordinary = package
+            .join("dependency-1023/module-23.js")
+            .metadata()
+            .unwrap();
+        remove_generated_tree(&package, expected, |identities| {
+            assert_eq!(
+                identities.len(),
+                1 + directories * (1 + files_per_directory)
+            );
+            assert!(identities.contains(&expected));
+            assert!(identities.contains(&(representative.dev(), representative.ino())));
+            assert!(identities.contains(&(ordinary.dev(), ordinary.ino())));
+            Ok(())
+        })
+        .unwrap();
+        assert!(absent(&package).unwrap());
+    }
+
+    #[test]
     fn bounded_measurement_matches_full_safety_observation_without_following_links() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("tree");
@@ -935,6 +979,12 @@ mod cursor_tests {
         )
         .unwrap();
         std::fs::write(root.join("nested/file-1"), b"fixture").unwrap();
+        assert_eq!(proof.validate().unwrap_err().message, "activity_changed");
+
+        // A different symlink to the same target also replaces the measured name.
+        let (_, proof) = measure_closed_links(&root).unwrap();
+        std::fs::rename(root.join("alias"), temporary.path().join("saved-alias")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
         assert_eq!(proof.validate().unwrap_err().message, "activity_changed");
     }
 }

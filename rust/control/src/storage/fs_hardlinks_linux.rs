@@ -2,7 +2,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_PINNED_INODES: usize = 16_384;
+const MAX_PINNED_HARDLINKS: usize = 16_384;
+const MAX_REVIEWED_INODES: usize = 65_536;
 type Identity = (u64, u64);
 type Snapshot = [i128; 11];
 
@@ -22,59 +23,111 @@ fn snapshot(stat: &unix::Stat) -> Snapshot {
     ]
 }
 
-struct Pin {
-    file: File,
+struct MeasuredInode {
+    // Shared names need a stable inode across separate unlink operations.
+    hardlink: Option<File>,
     expected: Snapshot,
     names: usize,
+    entries: Option<BTreeMap<OsString, Identity>>,
 }
 
-/// Pins prevent inode recycling while counts, current use and deletion are checked.
-/// This is never an ownership grant and is not used by legacy measurement callers.
+/// The root and multiply linked files are pinned. A fresh no-follow walk
+/// revalidates the names and snapshots of all other inodes under that root.
 pub struct LinkClosure {
-    pins: BTreeMap<Identity, Pin>,
+    root: File,
+    inodes: BTreeMap<Identity, MeasuredInode>,
+    pinned_hardlinks: usize,
+}
+
+fn file_stat(file: &File) -> Result<unix::Stat, ProtocolError> {
+    unix::fstat(file).map_err(|_| unavailable("hardlink_metadata_unavailable"))
+}
+
+fn pin_name(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    stat: &unix::Stat,
+) -> Result<File, ProtocolError> {
+    let file = File::from(
+        unix::openat(
+            parent,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| blocked("hardlink_pin_unavailable"))?,
+    );
+    if snapshot(&file_stat(&file)?) != snapshot(stat) {
+        return Err(blocked("directory_changed"));
+    }
+    Ok(file)
 }
 
 impl LinkClosure {
     pub(super) fn new(root: &File) -> Result<Self, ProtocolError> {
         let mut value = Self {
-            pins: BTreeMap::new(),
+            root: root
+                .try_clone()
+                .map_err(|_| unavailable("hardlink_pin_unavailable"))?,
+            inodes: BTreeMap::new(),
+            pinned_hardlinks: 0,
         };
-        value.directory(root)?;
+        let stat = file_stat(root)?;
+        value.directory(root, &stat)?;
         Ok(value)
     }
 
-    fn insert(&mut self, file: File, stat: &unix::Stat) -> Result<(), ProtocolError> {
-        if self.pins.len() >= MAX_PINNED_INODES {
+    fn insert(&mut self, stat: &unix::Stat, hardlink: Option<File>) -> Result<(), ProtocolError> {
+        if self.inodes.len() >= MAX_REVIEWED_INODES {
             return Err(blocked("hardlink_review_limit"));
         }
-        if snapshot(&unix::fstat(&file).map_err(|_| unavailable("hardlink_metadata_unavailable"))?)
-            != snapshot(stat)
+        let inode = MeasuredInode {
+            hardlink,
+            expected: snapshot(stat),
+            names: 1,
+            entries: (unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::Directory)
+                .then(BTreeMap::new),
+        };
+        if self
+            .inodes
+            .insert((stat.st_dev, stat.st_ino), inode)
+            .is_some()
         {
             return Err(blocked("directory_changed"));
         }
-        self.pins.insert(
-            (stat.st_dev, stat.st_ino),
-            Pin {
-                file,
-                expected: snapshot(stat),
-                names: 1,
-            },
-        );
         Ok(())
     }
 
-    pub(super) fn directory(&mut self, directory: &File) -> Result<(), ProtocolError> {
-        let stat =
-            unix::fstat(directory).map_err(|_| unavailable("directory_metadata_unavailable"))?;
-        if self.pins.contains_key(&(stat.st_dev, stat.st_ino)) {
+    pub(super) fn directory(
+        &mut self,
+        directory: &File,
+        stat: &unix::Stat,
+    ) -> Result<(), ProtocolError> {
+        if snapshot(&file_stat(directory)?) != snapshot(stat) {
             return Err(blocked("directory_changed"));
         }
-        self.insert(
-            directory
-                .try_clone()
-                .map_err(|_| unavailable("hardlink_pin_unavailable"))?,
-            &stat,
-        )
+        self.insert(stat, None)
+    }
+
+    pub(super) fn record_name(
+        &mut self,
+        parent: &File,
+        name: &std::ffi::OsStr,
+        stat: &unix::Stat,
+    ) -> Result<(), ProtocolError> {
+        let parent = file_stat(parent)?;
+        let entries = self
+            .inodes
+            .get_mut(&(parent.st_dev, parent.st_ino))
+            .and_then(|inode| inode.entries.as_mut())
+            .ok_or_else(|| blocked("directory_changed"))?;
+        if entries
+            .insert(name.to_owned(), (stat.st_dev, stat.st_ino))
+            .is_some()
+        {
+            return Err(blocked("directory_changed"));
+        }
+        Ok(())
     }
 
     pub(super) fn entry(
@@ -83,96 +136,178 @@ impl LinkClosure {
         name: &std::ffi::OsStr,
         stat: &unix::Stat,
     ) -> Result<(), ProtocolError> {
-        if let Some(pin) = self.pins.get_mut(&(stat.st_dev, stat.st_ino)) {
-            if pin.expected != snapshot(stat)
-                || pin.expected
-                    != snapshot(
-                        &unix::fstat(&pin.file)
-                            .map_err(|_| unavailable("hardlink_metadata_unavailable"))?,
-                    )
-            {
+        if let Some(inode) = self.inodes.get_mut(&(stat.st_dev, stat.st_ino)) {
+            let file = inode
+                .hardlink
+                .as_ref()
+                .ok_or_else(|| blocked("activity_changed"))?;
+            if inode.expected != snapshot(stat) || inode.expected != snapshot(&file_stat(file)?) {
                 return Err(blocked("activity_changed"));
             }
-            pin.names = pin
-                .names
-                .checked_add(1)
-                .ok_or_else(|| blocked("hardlink_review_limit"))?;
+            inode.names += 1;
             return Ok(());
         }
-        let file = File::from(
-            unix::openat(
-                parent,
-                name,
-                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|_| blocked("directory_changed"))?,
-        );
-        self.insert(file, stat)
+        let hardlink = if stat.st_nlink > 1 {
+            if self.pinned_hardlinks >= MAX_PINNED_HARDLINKS {
+                return Err(blocked("hardlink_review_limit"));
+            }
+            self.pinned_hardlinks += 1;
+            Some(pin_name(parent, name, stat)?)
+        } else {
+            None
+        };
+        self.insert(stat, hardlink)
     }
 
     pub fn identities(&self) -> BTreeSet<Identity> {
-        self.pins.keys().copied().collect()
+        self.inodes.keys().copied().collect()
     }
 
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        for pin in self.pins.values() {
-            let current =
-                unix::fstat(&pin.file).map_err(|_| unavailable("hardlink_metadata_unavailable"))?;
-            if snapshot(&current) != pin.expected {
-                return Err(blocked(if current.st_nlink as i128 != pin.expected[5] {
-                    "external_alias"
-                } else {
-                    "activity_changed"
-                }));
+        for inode in self.inodes.values() {
+            if let Some(file) = &inode.hardlink {
+                let stat = file_stat(file)?;
+                if usize::try_from(stat.st_nlink).ok() != Some(inode.names) {
+                    return Err(blocked("external_alias"));
+                }
+                if snapshot(&stat) != inode.expected {
+                    return Err(blocked("activity_changed"));
+                }
             }
-            if unix::FileType::from_raw_mode(current.st_mode) != unix::FileType::Directory
-                && usize::try_from(current.st_nlink).ok() != Some(pin.names)
-            {
+        }
+        self.validate_directory_entries(&self.root)
+    }
+
+    // A rename can preserve the original inode's link count and fit into one
+    // timestamp tick. Verify every name under its measured parent without following links.
+    fn validate_directory_entries(&self, dir: &File) -> Result<(), ProtocolError> {
+        let stat = file_stat(dir)?;
+        let inode = self
+            .inodes
+            .get(&(stat.st_dev, stat.st_ino))
+            .ok_or_else(|| blocked("activity_changed"))?;
+        let expected = inode
+            .entries
+            .as_ref()
+            .ok_or_else(|| blocked("activity_changed"))?;
+        let current = names(dir)?;
+        if current.len() != expected.len() {
+            return Err(blocked("activity_changed"));
+        }
+        for (name, (expected_name, identity)) in current.iter().zip(expected) {
+            if name != expected_name {
+                return Err(blocked("activity_changed"));
+            }
+            let stat = unix::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| blocked("activity_changed"))?;
+            if (stat.st_dev, stat.st_ino) != *identity {
+                return Err(blocked("activity_changed"));
+            }
+            let child = self
+                .inodes
+                .get(identity)
+                .ok_or_else(|| blocked("activity_changed"))?;
+            if child.entries.is_some() {
+                let fd = File::from(
+                    unix::openat2(
+                        dir,
+                        name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        unix::ResolveFlags::BENEATH
+                            | unix::ResolveFlags::NO_SYMLINKS
+                            | unix::ResolveFlags::NO_XDEV,
+                    )
+                    .map_err(|_| blocked("activity_changed"))?,
+                );
+                if snapshot(&file_stat(&fd)?) != snapshot(&stat) {
+                    return Err(blocked("activity_changed"));
+                }
+                self.validate_directory_entries(&fd)?;
+            } else if usize::try_from(stat.st_nlink).ok() != Some(child.names) {
                 return Err(blocked("external_alias"));
+            } else if snapshot(&stat) != child.expected {
+                return Err(blocked("activity_changed"));
             }
+        }
+        if snapshot(&file_stat(dir)?) != inode.expected {
+            return Err(blocked("activity_changed"));
         }
         Ok(())
     }
 
-    fn before_unlink(&self, stat: &unix::Stat) -> Result<(), ProtocolError> {
-        let pin = self
-            .pins
+    fn check_binding(
+        &self,
+        dir: &File,
+        name: &std::ffi::OsStr,
+        stat: &unix::Stat,
+    ) -> Result<(), ProtocolError> {
+        let parent = file_stat(dir)?;
+        let expected = self
+            .inodes
+            .get(&(parent.st_dev, parent.st_ino))
+            .and_then(|inode| inode.entries.as_ref())
+            .and_then(|entries| entries.get(name));
+        if expected != Some(&(stat.st_dev, stat.st_ino)) {
+            return Err(blocked("directory_changed"));
+        }
+        Ok(())
+    }
+
+    fn before_unlink(
+        &self,
+        dir: &File,
+        name: &std::ffi::OsStr,
+        stat: &unix::Stat,
+    ) -> Result<Option<File>, ProtocolError> {
+        self.check_binding(dir, name, stat)?;
+        let inode = self
+            .inodes
             .get(&(stat.st_dev, stat.st_ino))
             .ok_or_else(|| blocked("directory_changed"))?;
-        if unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::Directory {
+        if inode.entries.is_some() {
             // Our child removals legitimately change directory size/times/links.
-            if snapshot(stat)[..5] != pin.expected[..5] {
+            if snapshot(stat)[..5] != inode.expected[..5] {
                 return Err(blocked("directory_changed"));
             }
-        } else if snapshot(stat) != pin.expected
-            || usize::try_from(stat.st_nlink).ok() != Some(pin.names)
-        {
-            return Err(blocked(
-                if usize::try_from(stat.st_nlink).ok() != Some(pin.names) {
-                    "external_alias"
-                } else {
-                    "activity_changed"
-                },
-            ));
+        } else {
+            if usize::try_from(stat.st_nlink).ok() != Some(inode.names) {
+                return Err(blocked("external_alias"));
+            }
+            if snapshot(stat) != inode.expected {
+                return Err(blocked("activity_changed"));
+            }
+            if inode.hardlink.is_none() {
+                // Keep this one-link inode alive just across its own unlink; thousands of
+                // unrelated package files do not consume thousands of daemon descriptors.
+                return pin_name(dir, name, stat).map(Some);
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn after_unlink(&mut self, stat: &unix::Stat) -> Result<(), ProtocolError> {
+    fn after_unlink(
+        &mut self,
+        stat: &unix::Stat,
+        transient: Option<&File>,
+    ) -> Result<(), ProtocolError> {
         if unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::Directory {
             return Ok(());
         }
         let pin = self
-            .pins
+            .inodes
             .get_mut(&(stat.st_dev, stat.st_ino))
             .ok_or_else(|| blocked("directory_changed"))?;
         pin.names = pin
             .names
             .checked_sub(1)
             .ok_or_else(|| blocked("directory_changed"))?;
-        let after =
-            unix::fstat(&pin.file).map_err(|_| unavailable("hardlink_metadata_unavailable"))?;
+        let file = pin
+            .hardlink
+            .as_ref()
+            .or(transient)
+            .ok_or_else(|| blocked("directory_changed"))?;
+        let after = file_stat(file)?;
         let metadata = snapshot(&after);
         if usize::try_from(after.st_nlink).ok() != Some(pin.names) {
             return Err(blocked("external_alias"));
@@ -191,21 +326,48 @@ pub(super) enum GeneratedUnlinkGuard {
     Single,
 }
 impl GeneratedUnlinkGuard {
-    pub(super) fn before(&self, stat: &unix::Stat) -> Result<(), ProtocolError> {
+    pub(super) fn before(
+        &self,
+        dir: &File,
+        name: &std::ffi::OsStr,
+        stat: &unix::Stat,
+    ) -> Result<Option<File>, ProtocolError> {
         match self {
-            Self::Closed(proof) => proof.before_unlink(stat),
+            Self::Closed(proof) => proof.before_unlink(dir, name, stat),
             Self::Single
                 if unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::RegularFile
                     && stat.st_nlink != 1 =>
             {
                 Err(blocked("external_alias"))
             }
-            Self::Single => Ok(()),
+            Self::Single => Ok(None),
         }
     }
-    pub(super) fn after(&mut self, stat: &unix::Stat) -> Result<(), ProtocolError> {
+    pub(super) fn before_descend(
+        &self,
+        dir: &File,
+        name: &std::ffi::OsStr,
+        stat: &unix::Stat,
+    ) -> Result<(), ProtocolError> {
+        if let Self::Closed(proof) = self {
+            proof.check_binding(dir, name, stat)?;
+            let inode = proof
+                .inodes
+                .get(&(stat.st_dev, stat.st_ino))
+                .ok_or_else(|| blocked("directory_changed"))?;
+            if snapshot(stat) != inode.expected {
+                return Err(blocked("activity_changed"));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn after(
+        &mut self,
+        stat: &unix::Stat,
+        transient: Option<&File>,
+    ) -> Result<(), ProtocolError> {
         match self {
-            Self::Closed(proof) => proof.after_unlink(stat),
+            Self::Closed(proof) => proof.after_unlink(stat, transient),
             Self::Single => Ok(()),
         }
     }
@@ -220,7 +382,7 @@ pub fn measure_closed_links(path: &Path) -> Result<(Measurement, LinkClosure), P
                 .links
                 .take()
                 .expect("closed-link measurement enabled");
-            proof.validate()?;
+            // The terminal cursor step validated the complete closure.
             return Ok((measured, proof));
         }
     }

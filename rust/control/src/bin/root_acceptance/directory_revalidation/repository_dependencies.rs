@@ -54,6 +54,9 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         fs::write(&path, contents).map_err(|error| error.to_string())?;
         chown_path(&path, world.harness.caller_uid, world.harness.caller_gid)?;
     }
+    // npm may install one executable under two names in the same dependency tree.
+    fs::hard_link(target.join("derived.bin"), target.join("installed-command"))
+        .map_err(|error| error.to_string())?;
     let inventory = super::super::storage_cases::scanned(
         world,
         &repository,

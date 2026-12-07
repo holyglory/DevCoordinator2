@@ -189,21 +189,23 @@ pub(super) fn cargo_baseline(
     ))
 }
 
-fn repository_dependency_baseline(
+pub(super) fn adopted_node_install(record: &Record) -> bool {
+    matches!(&record.locator, Locator::Directory {path, git_root: Some(_), ..}
+        if path.file_name().is_some_and(|name| name == "node_modules"))
+        && record.artifact.kind == api::Kind::DependencyCache
+        && record.discovered_effect == api::Effect::Rebuildable
+        && record.artifact.group_id.is_none()
+        && supports_revalidation(record)
+}
+
+pub(super) fn repository_dependency_baseline(
     record: &Record,
     path: &Path,
     root: &Path,
     git: Option<&Path>,
     context: &Context,
 ) -> Result<String, ProtocolError> {
-    if record.artifact.kind != api::Kind::DependencyCache
-        || record.artifact.effect != api::Effect::Rebuildable
-        || record.discovered_effect != api::Effect::Rebuildable
-        || record.artifact.ownership != "cleanup_owned"
-        || !record.disposal_approved
-        || record.artifact.group_id.is_some()
-        || path.file_name().and_then(|name| name.to_str()) != Some("node_modules")
-    {
+    if !adopted_node_install(record) {
         return Err(blocked("repository_dependency_scope_unverified"));
     }
     verify_repository_checkout(record, path, root, git, context)?;

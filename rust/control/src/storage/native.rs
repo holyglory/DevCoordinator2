@@ -356,7 +356,8 @@ impl Backend for HostBackend {
                 if cargo_target {
                     revalidate::cargo_baseline(r, path, root, git_root.as_deref(), context)?;
                 }
-                let closed_links_allowed = adopted_generated || cargo_target;
+                let node_install = revalidate::adopted_node_install(r);
+                let closed_links_allowed = adopted_generated || cargo_target || node_install;
                 let native_backup =
                     native_backup_generation(path, root, r.artifact.kind, &self.config);
                 validate_path(path, &self.config, native_backup, &self.database)?;
@@ -490,6 +491,15 @@ impl Backend for HostBackend {
                 }
                 #[cfg(target_os = "linux")]
                 if closed_links_allowed && measured.multiply_linked {
+                    if node_install {
+                        revalidate::repository_dependency_baseline(
+                            r,
+                            path,
+                            root,
+                            git_root.as_deref(),
+                            context,
+                        )?;
+                    }
                     let (fresh, proof) = fs::measure_closed_links(path)?;
                     if fresh.protected_metadata {
                         return Err(blocked("protected_source_or_credentials"));
@@ -562,6 +572,7 @@ impl Backend for HostBackend {
                     #[cfg(target_os = "linux")]
                     if revalidate::adopted_generated(r, context)
                         || revalidate::adopted_cargo_target(r)
+                        || revalidate::adopted_node_install(r)
                     {
                         return fs::remove_generated_tree(path, (*device, *inode), |identities| {
                             if processes_reference_with_identities(&r.private_aliases, identities)?
