@@ -1093,6 +1093,31 @@ fn valid_environment_name(value: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Decode only files in the exact format generated for a managed process.
+pub(crate) fn decode_saved_process_environment(payload: &[u8]) -> Option<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for line in std::str::from_utf8(payload).ok()?.lines() {
+        let (key, quoted) = line.split_once('=')?;
+        let mut chars = quoted.strip_prefix('"')?.strip_suffix('"')?.chars();
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            value.push(match c {
+                '\\' => match chars.next()? {
+                    escaped @ ('"' | '\\') => escaped,
+                    _ => return None,
+                },
+                '"' => return None,
+                c => c,
+            });
+        }
+        if values.insert(key.to_owned(), value).is_some() {
+            return None;
+        }
+    }
+    let canonical = encode_environment(&values, EnvironmentFormat::Systemd).ok()?;
+    (canonical == payload).then_some(values)
+}
+
 fn encode_environment(
     values: &BTreeMap<String, String>,
     format: EnvironmentFormat,
