@@ -119,6 +119,8 @@ pub struct Repository {
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub(crate) checkout_removals: BTreeMap<String, super::lifecycle::BoundCheckout>,
+    /// Nonroot execution identities proven for the selected archived independent clones.
+    pub(crate) archived_clone_owners: BTreeMap<PathBuf, u32>,
     pub discovering: bool,
     /// Valid only within one discovery pass; removal always remeasures.
     pub discovery_measurements: BTreeMap<PathBuf, super::fs::Measurement>,

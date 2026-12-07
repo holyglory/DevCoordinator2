@@ -846,19 +846,38 @@ fn git_bytes_with_stderr_limit(
     context: &Context,
     output_limit: Option<usize>,
 ) -> Result<(Vec<u8>, Vec<u8>), ProtocolError> {
-    let uid = context
-        .repositories
-        .iter()
-        .find(|r| {
-            r.root == root
-                || context
-                    .worktrees
-                    .iter()
-                    .any(|(id, p)| id == &r.id && p == root)
-        })
-        .map(|r| r.execution_uid)
-        .filter(|uid| *uid != 0)
+    let mut registered = context.repositories.iter().filter(|repository| {
+        repository.root == root
+            || context
+                .worktrees
+                .iter()
+                .any(|(id, path)| id == &repository.id && path == root)
+    });
+    let repository = registered
+        .next()
         .ok_or_else(|| blocked("git_execution_owner_unverified"))?;
+    let uid = if let Some(&owner) = context.archived_clone_owners.get(root) {
+        use std::os::unix::fs::MetadataExt;
+        // A linked worktree, path alias, conflicting registration or re-owned
+        // directory cannot inherit authority from the archived clone.
+        let git_dir = root.join(".git");
+        let matches =
+            repository.root == root && repository.execution_uid == 0 && registered.next().is_none();
+        let owned = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == owner)
+        };
+        (matches
+            && root.canonicalize().is_ok_and(|p| p == root)
+            && owned(root)
+            && owned(&git_dir)
+            && std::fs::symlink_metadata(git_dir.join("commondir"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+        .then_some(owner)
+    } else {
+        Some(repository.execution_uid)
+    }
+    .filter(|uid| *uid != 0)
+    .ok_or_else(|| blocked("git_execution_owner_unverified"))?;
     let mut arguments = vec![
         OsString::from("--no-optional-locks"),
         OsString::from("-C"),
