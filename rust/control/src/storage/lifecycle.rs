@@ -421,10 +421,11 @@ impl StorageService {
                 ..Default::default()
             };
             self.checkout_save_review_progress(id, &request.progress)?;
+            let context = self.checkout_review_context(&request.bindings)?;
             *cursor = Some(CheckoutReviewCursor {
                 job_id: id.into(),
                 request,
-                context: self.context()?,
+                context,
                 records: Vec::new(),
                 targets: Vec::new(),
                 current: super::native::CheckoutObservationCursor::default(),
@@ -453,7 +454,7 @@ impl StorageService {
         };
         state.context.now_ms = self.now_ms();
         if state.current.content_ready() && !state.refreshed_after_walk {
-            state.context = self.context()?;
+            state.context = self.checkout_review_context(&state.request.bindings)?;
             state.refreshed_after_walk = true;
         }
         let integration = self.checkout_integration(&binding)?;
@@ -804,12 +805,71 @@ impl StorageService {
         Ok((job, data))
     }
 
+    fn checkout_review_context(
+        &self,
+        bindings: &[CheckoutBinding],
+    ) -> Result<Context, ProtocolError> {
+        let mut context = self.context()?;
+        for binding in bindings {
+            self.bind_archived_clone_owner(&mut context, binding)?;
+        }
+        Ok(context)
+    }
+
+    /// Legacy independent clones can have an administrator registration. Only the
+    /// exact reviewed checkout may borrow the recorded owner of its merge target.
+    fn bind_archived_clone_owner(
+        &self,
+        context: &mut Context,
+        binding: &CheckoutBinding,
+    ) -> Result<(), ProtocolError> {
+        if binding.path != binding.canonical_path
+            || binding.repository_id == binding.physical_repository_id
+            || !context.repositories.iter().any(|repository| {
+                repository.id == binding.physical_repository_id
+                    && repository.root == binding.path
+                    && repository.execution_uid == 0
+            })
+        {
+            return Ok(());
+        }
+        let owner = self.database.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT logical.registered_by_uid
+                 FROM project_checkouts c
+                 JOIN project_repository_memberships m USING(project_id,repository_id,physical_repository_id)
+                 JOIN repositories physical ON physical.repository_id=c.physical_repository_id
+                 JOIN repositories logical ON logical.repository_id=physical.merged_into_repository_id
+                 JOIN worktrees w ON w.worktree_id=c.worktree_id AND w.repository_id=physical.repository_id
+                 WHERE c.project_id=$1 AND c.worktree_id=$2 AND c.repository_id=$3 AND c.physical_repository_id=$4
+                   AND c.absolute_path=$5 AND c.revision=$6 AND c.role='clone' AND c.protected_role IS NULL
+                   AND physical.root_path=c.absolute_path AND w.worktree_path=c.absolute_path
+                   AND physical.registered_by_uid=0 AND physical.archived_at IS NOT NULL
+                   AND logical.repository_id=c.repository_id AND logical.archived_at IS NULL AND logical.registered_by_uid>0
+                   AND NOT EXISTS (SELECT 1 FROM project_repository_memberships other
+                                   WHERE other.physical_repository_id=m.physical_repository_id AND other.project_id<>m.project_id)
+                   AND NOT EXISTS (SELECT 1 FROM project_checkouts other
+                                   WHERE other.absolute_path=c.absolute_path AND other.project_id<>c.project_id)",
+                crate::database::params![binding.project_id, binding.worktree_id, binding.repository_id,
+                    binding.physical_repository_id, binding.path.to_string_lossy().into_owned(), binding.revision],
+                |row| row.get::<_, u32>(0),
+            ).optional()?)
+        }).map_err(db_error)?;
+        if let Some(uid) = owner {
+            context
+                .archived_clone_owners
+                .insert(binding.path.clone(), uid);
+        }
+        Ok(())
+    }
+
     pub(crate) fn checkout_target_absent(
         &self,
         target: &BoundCheckout,
     ) -> Result<bool, ProtocolError> {
         let record = self.record(&target.artifact_id)?;
         let mut context = self.context()?;
+        self.bind_archived_clone_owner(&mut context, &target.binding)?;
         context
             .checkout_removals
             .insert(target.artifact_id.clone(), target.clone());
@@ -848,6 +908,7 @@ impl StorageService {
         // any new file deletion; only exact absent-path Git repair can resume.
         let approved = self.checkout_approval_for_start(data, &request, true)?;
         for target in &data.targets {
+            self.bind_archived_clone_owner(context, &target.binding)?;
             let mut target = target.clone();
             target.data_loss_approved = approved;
             context

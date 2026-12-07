@@ -327,7 +327,7 @@ impl CheckoutFixture {
             )
             .unwrap()
     }
-    fn plan(&self) -> removal::RemovalPlan {
+    fn reviewed_checkout(&self) -> removal::ReviewJob {
         own_fixture_tree(self.fixture._temporary.path());
         self.review(
             removal::Plan {
@@ -345,8 +345,11 @@ impl CheckoutFixture {
             },
             &caller(),
         )
-        .plan
-        .expect("complete real fixture review")
+    }
+    fn plan(&self) -> removal::RemovalPlan {
+        self.reviewed_checkout()
+            .plan
+            .expect("complete real fixture review")
     }
     fn assert_rejected(&self, start: removal::Start) {
         if let Ok(queued) = self.service.checkout_remove_start(start, &caller()) {
@@ -1274,6 +1277,53 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
         .len()
             > 64 * 1024
     );
+    // The historical clone was registered by root. The exact archived merge
+    // and both directories' physical owner must agree before the review runs Git.
+    let set = |statement: &str| {
+        clean
+            .fixture
+            .database
+            .transaction(|connection| {
+                connection.execute_batch(statement)?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    clean.fixture.database.transaction(|connection| {
+        connection.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES('feature-checkout','clone',$1,'t','t')",[clean_clone.to_string_lossy().into_owned()])?;
+        connection.execute_batch("UPDATE repositories SET registered_by_uid=0 WHERE repository_id='clone'")?;
+        Ok(())
+    }).unwrap();
+    let assert_unverified = || {
+        let review = clean.reviewed_checkout();
+        assert_eq!(
+            review.job.error_code.as_deref(),
+            Some("git_execution_owner_unverified")
+        );
+        assert!(review.plan.is_none() && clean_clone.is_dir());
+    };
+    assert_unverified();
+    set("UPDATE repositories SET archived_at='t' WHERE repository_id='clone'");
+    assert_unverified();
+    set(
+        "UPDATE repositories SET merged_into_repository_id='project-alpha' WHERE repository_id='clone'",
+    );
+    set("UPDATE repositories SET registered_by_uid=0 WHERE repository_id='project-alpha'");
+    assert_unverified();
+    let set_logical_owner = |uid: u32| {
+        clean.fixture.database.transaction(|connection| {
+        connection.execute("UPDATE repositories SET registered_by_uid=$1 WHERE repository_id='project-alpha'",[uid])?;
+        Ok(())
+    }).unwrap()
+    };
+    set_logical_owner(caller().uid.checked_add(1).unwrap());
+    assert_unverified();
+    set_logical_owner(caller().uid);
+    set("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by) VALUES('other','Other','other','t','t','fixture');
+         INSERT INTO project_sources(project_id,repository_id,name) VALUES('other','project-alpha','Other source');
+         INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES('other','project-alpha','clone')");
+    assert_unverified();
+    set("DELETE FROM project_repository_memberships WHERE project_id='other'");
     let clean_plan = clean.plan();
     assert!(clean_plan.ready, "{clean_plan:?}");
     assert!(clean_plan.targets[0].reflog_entries > 0);
