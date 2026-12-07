@@ -970,6 +970,29 @@ fn retained_authority(
     Ok(())
 }
 
+// A terminal evidence cleanup with a durable item receipt cannot run again.
+// Preserve its outcome and catalog entry. Unreceipted work, non-evidence
+// recovery, locks and leases still participate in relocation admission.
+macro_rules! relocation_storage_query {
+    ($rest:literal) => {
+        concat!(
+            "WITH unsettled_intents AS MATERIALIZED (
+                SELECT i.artifact_id,i.job_id FROM storage_item_intents i
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM storage_jobs j
+                    JOIN storage_item_receipts r ON r.job_id=j.job_id
+                    JOIN storage_artifacts a ON a.artifact_id=r.artifact_id
+                    WHERE j.job_id=i.job_id AND r.artifact_id=i.artifact_id
+                      AND a.kind='evidence' AND j.kind='cleanup'
+                      AND j.state IN ('completed','partial','failed','cancelled')
+                      AND r.receipt_json->>'artifact_id'=i.artifact_id
+                )
+            ) ",
+            $rest
+        )
+    };
+}
+
 fn inactive(connection: &Connection, repository_id: &str) -> Result<(), DatabaseError> {
     consumers::collect(connection, repository_id)?;
     let project_job:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM project_jobs j JOIN project_repository_memberships m USING(project_id) WHERE m.physical_repository_id=$1 AND j.state IN ('queued','running'))",[repository_id],|row|row.get(0))?;
@@ -981,7 +1004,7 @@ fn inactive(connection: &Connection, repository_id: &str) -> Result<(), Database
     // Storage admission owns the detailed resource graph. Refuse overlapping
     // owners/ancestors, leases, intents and native bind mounts conservatively.
     let now = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    let storage:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.repository_id=$1 AND a.removed_at_ms IS NULL AND (EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id) OR EXISTS(SELECT 1 FROM dc2_storage_lease_artifacts x WHERE x.artifact_id=a.artifact_id AND x.expires_at_ms>$2)))",(repository_id,now as i64),|row|row.get(0))?;
+    let storage:bool=connection.query_row(relocation_storage_query!("SELECT EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.repository_id=$1 AND a.removed_at_ms IS NULL AND (EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.resource_key=a.projection_resource_key OR a.projection_ancestors ? l.resource_key) OR EXISTS(SELECT 1 FROM unsettled_intents i WHERE i.artifact_id=a.artifact_id) OR EXISTS(SELECT 1 FROM dc2_storage_lease_artifacts x WHERE x.artifact_id=a.artifact_id AND x.expires_at_ms>$2)))"),(repository_id,now as i64),|row|row.get(0))?;
     if storage {
         return Err(blocked(
             "storage cleanup or an active resource lease still uses this repository",
@@ -999,8 +1022,9 @@ fn inactive(connection: &Connection, repository_id: &str) -> Result<(), Database
 // Shared claims stamp selected descendants; they do not exclusively own every
 // sibling below that ancestor. Match storage::locks::ensure_tree_editable:
 // any exact claim protects a moved root, only exclusive claims cover ancestors.
-const STORAGE_INTEREST_QUERY: &str = r#"
-WITH scopes AS MATERIALIZED (
+const STORAGE_INTEREST_QUERY: &str = relocation_storage_query!(
+    r#"
+, scopes AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset($3::jsonb)
       scope(path text,include_ancestors boolean,resource_key text,ancestor_keys jsonb)
 ), native_locks AS MATERIALIZED (
@@ -1010,7 +1034,7 @@ WITH scopes AS MATERIALIZED (
         OR (l.exclusive=1 AND s.ancestor_keys ? l.resource_key))
     LIMIT 1
 ), active_ids AS MATERIALIZED (
-    SELECT artifact_id FROM storage_item_intents
+    SELECT artifact_id FROM unsettled_intents
     UNION
     SELECT artifact_id FROM dc2_storage_lease_artifacts WHERE expires_at_ms > $4
     UNION
@@ -1026,7 +1050,7 @@ WITH scopes AS MATERIALIZED (
     ) a
 ), active_records AS MATERIALIZED (
     SELECT a.*,
-      EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.artifact_id=a.artifact_id) has_intent,
+      EXISTS(SELECT 1 FROM unsettled_intents i WHERE i.artifact_id=a.artifact_id) has_intent,
       EXISTS(SELECT 1 FROM dc2_storage_lease_artifacts x
              WHERE x.artifact_id=a.artifact_id AND x.expires_at_ms>$4) has_lease,
       EXISTS(SELECT 1 FROM storage_resource_locks l WHERE l.exclusive=1
@@ -1065,7 +1089,7 @@ WITH scopes AS MATERIALIZED (
     FROM native_locks l
     UNION ALL
     SELECT a.artifact_id,
-      CASE WHEN a.has_intent THEN (SELECT i.job_id FROM storage_item_intents i
+      CASE WHEN a.has_intent THEN (SELECT i.job_id FROM unsettled_intents i
                                    WHERE i.artifact_id=a.artifact_id LIMIT 1)
            WHEN a.has_exclusive_lock THEN (SELECT l.job_id FROM storage_resource_locks l
              WHERE l.exclusive=1 AND (l.resource_key=a.projection_resource_key
@@ -1080,7 +1104,8 @@ WITH scopes AS MATERIALIZED (
 SELECT EXISTS(SELECT 1 FROM observation),
        (SELECT jsonb_build_object('artifact_id',artifact_id,'job_id',job_id,
                                   'interest',interest)::text FROM observation LIMIT 1)
-"#;
+"#
+);
 
 fn storage_scopes(
     paths: &[PathBuf],
