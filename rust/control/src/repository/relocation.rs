@@ -1230,7 +1230,7 @@ fn nested_registration_interest(
         let worktrees = serde_json::to_string(&worktrees).map_err(|_| {
             DatabaseError::Domain(blocked("module native scope cannot be retained"))
         })?;
-        let nested:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_id<>$1 AND repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(worktree_path,$2||'/')=1 OR strpos(worktree_path,$3||'/')=1) AND worktree_id NOT IN(SELECT jsonb_array_elements_text($4::jsonb)) UNION ALL SELECT 1 FROM repositories WHERE (strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1) AND repository_id NOT IN(SELECT jsonb_array_elements_text($5::jsonb)))",(worktree_id,path_text(old).map_err(DatabaseError::Domain)?,path_text(new).map_err(DatabaseError::Domain)?,worktrees,repositories),|row|row.get(0))?;
+        let nested:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM worktrees w JOIN repositories r USING(repository_id) WHERE w.worktree_id<>$1 AND r.archived_at IS NULL AND w.repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(w.worktree_path,$2||'/')=1 OR strpos(w.worktree_path,$3||'/')=1) AND w.worktree_id NOT IN(SELECT jsonb_array_elements_text($4::jsonb)) UNION ALL SELECT 1 FROM repositories WHERE archived_at IS NULL AND (strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1) AND repository_id NOT IN(SELECT jsonb_array_elements_text($5::jsonb)))",(worktree_id,path_text(old).map_err(DatabaseError::Domain)?,path_text(new).map_err(DatabaseError::Domain)?,worktrees,repositories),|row|row.get(0))?;
         if nested {
             return Err(blocked(
                 "an unapproved registered nested source is outside the closed module cohort",
@@ -1240,7 +1240,7 @@ fn nested_registration_interest(
         return Ok(());
     }
     let nested: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_id<>$1 AND repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(worktree_path,$2||'/')=1 OR strpos(worktree_path,$3||'/')=1) UNION ALL SELECT 1 FROM repositories WHERE strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1)",
+        "SELECT EXISTS(SELECT 1 FROM worktrees w JOIN repositories r USING(repository_id) WHERE w.worktree_id<>$1 AND r.archived_at IS NULL AND w.repository_id<>(SELECT repository_id FROM worktrees WHERE worktree_id=$1) AND (strpos(w.worktree_path,$2||'/')=1 OR strpos(w.worktree_path,$3||'/')=1) UNION ALL SELECT 1 FROM repositories WHERE archived_at IS NULL AND (strpos(root_path,$2||'/')=1 OR strpos(root_path,$3||'/')=1))",
         (worktree_id, old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned()),
         |row|row.get(0),
     )?;
