@@ -72,6 +72,27 @@ fn native_idle_worktree_ignores_unrelated_active_and_retained_deployment() {
             world.collect().unwrap().is_empty(),
             "unrelated {state} current/rollback deployment must not own the idle worktree"
         );
+        let current = world.database.read(|connection| {
+            collect_with_draft(
+                connection,
+                "r-consumers",
+                "w-idle",
+                &world.old,
+                false,
+                None,
+                false,
+                DraftPolicy {
+                    enabled: true,
+                    scoped_configuration: true,
+                    allow_unbound_failed_process: true,
+                    ..Default::default()
+                },
+            )
+        });
+        assert!(
+            current.unwrap().is_empty(),
+            "an unrelated {state} historical saved specification is not an input to this move"
+        );
         world
             .database
             .read(|connection| {

@@ -305,29 +305,6 @@ pub(super) fn collect_for_at(
         let specification: serde_json::Value = serde_json::from_str(&spec_json).map_err(|_| {
             DatabaseError::Domain(blocked("saved deployment specification is invalid"))
         })?;
-        if draft_policy.allow_unbound_failed_process {
-            if specification
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                != Some(name.as_str())
-                || specification
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(source.as_str())
-            {
-                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
-            }
-            let components = specification.get("components").ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is unavailable",
-                ))
-            })?;
-            crate::repository_config::decode_saved_components(components).map_err(|_| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is invalid",
-                ))
-            })?;
-        }
         let mut query = connection.prepare("SELECT number,path,commit_hash,dirty,fingerprint,state FROM generations WHERE deployment_id=$1 ORDER BY number")?;
         let generations = query
             .query_map([&deployment_id], |row| {
@@ -488,33 +465,6 @@ pub(super) fn collect_for_at(
         }
         if !selected {
             continue;
-        }
-        if draft_policy.allow_unbound_failed_process
-            && owner_repository == repository_id
-            && owner_worktree == worktree_id
-            && state == "stopped"
-        {
-            if specification
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                != Some(name.as_str())
-                || specification
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(source.as_str())
-            {
-                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
-            }
-            let components = specification.get("components").ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is unavailable",
-                ))
-            })?;
-            crate::repository_config::decode_saved_components(components).map_err(|_| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is invalid",
-                ))
-            })?;
         }
         if state != "stopped" {
             return Err(blocked(

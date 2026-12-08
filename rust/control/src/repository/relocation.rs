@@ -2323,14 +2323,35 @@ impl Registry {
                 "relocation fingerprint changed; use the exact prepared plan",
             ));
         }
-        if stored.native.consumers.iter().any(|consumer| {
+        let unbound_inputs = stored.native.consumers.iter().any(|consumer| {
+            consumer.components.iter().any(|component| {
+                component
+                    .runtime_fields
+                    .contains_key("unbound_process_absence")
+            })
+        });
+        let saved_inputs = stored.native.consumers.iter().any(|consumer| {
             consumer.snapshot_version == 2
                 && consumer
                     .components
                     .iter()
                     .any(|component| component.generation.is_some())
-        }) && stored.native.deployment_inputs != self.deployment_inputs
-        {
+        });
+        let same_context = match (&stored.native.deployment_inputs, &self.deployment_inputs) {
+            (Some(saved), Some(current)) => {
+                saved.deployments == current.deployments
+                    && saved.secrets == current.secrets
+                    // Earlier draft receipts never captured a unit prefix.
+                    // Only the new native-absence proof depends on it.
+                    && (!unbound_inputs
+                        || saved.unit_prefix.as_ref().is_some_and(|prefix| {
+                            Some(prefix) == current.unit_prefix.as_ref()
+                        }))
+            }
+            (None, None) => !unbound_inputs,
+            _ => false,
+        };
+        if (saved_inputs || unbound_inputs) && !same_context {
             return Err(blocked(
                 "saved deployment input context changed; preserve the pending relocation and its environments",
             ));
