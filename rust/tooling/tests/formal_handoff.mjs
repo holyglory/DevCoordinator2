@@ -61,7 +61,43 @@ async function verify(name, config, check) {
     results.push({ name, passed: true, exitCode });
   } catch (error) { results.push({ name, passed: false, exitCode, error: error.message }); }
 }
-try {
+async function verifyNavigationQueries() {
+  const projectRoute = '/workspace?project=Example%20One';
+  for (const [name, destination, expected, matches] of [
+    ['exact', projectRoute, projectRoute, true],
+    ['wrong-project', '/workspace?project=Example%20Two', projectRoute, false],
+    ['missing', '/workspace', projectRoute, false],
+    ['different-encoding', '/workspace?project=Example+One', projectRoute, false],
+    ['extra', projectRoute + '&view=other', projectRoute, false],
+    ['plain', '/workspace', '/workspace', true],
+  ]) {
+    const entry = '/choose-' + name;
+    variants.set(entry, html.replace('<main id="primary">', `<main id="primary"><a id="open" href="${destination}">Open workspace</a>`));
+    const config = full(entry);
+    config.targets[0].includeBase = false;
+    config.targets[0].states = [{ name: 'opened', actions: [{ action: 'click', selector: '#open' }],
+      continuation: { kind: 'navigation', expectedPath: expected, anchor: '#heading' } }];
+    Object.assign(config.fixtureDataShapes[0], { route: expected, state: 'opened' });
+    config.requiredCoverage[0].state = 'opened';
+    await verify('navigation-query-' + name, config, ({ receipt, report }) => {
+      const [page] = report.pages;
+      assert.equal(page.finalPath, '/workspace');
+      assert.equal(page.finalOrigin, new URL(target.url).origin);
+      if (matches) {
+        assert.equal(receipt.formal.result, 'passed');
+        assert.equal(receipt.formal.freshComplete, true);
+        assert.equal(page.sourceBinding.status, 'matched');
+        assert(page.metrics.handoff.geometry.length > 0 && page.metrics.handoff.geometry.every(row => row.status === 'passed'));
+      } else {
+        assert.equal(page.outcome, 'route_mismatch');
+        assert.equal(receipt.formal.freshComplete, false);
+        assert.equal(receipt.formal.coverage.checkedCells, 0);
+        assert.equal(page.skipReason, 'unexpected-final-query');
+      }
+    });
+  }
+}
+async function verifyHandoff() {
   await Promise.all([
     verify('formal-receipt', base, ({ exitCode, receipt }) => {
       assert.equal(exitCode, 0); assert(receipt.formal, 'The verifier must emit its measured formal receipt');
@@ -152,6 +188,10 @@ try {
   await verify('setup-blocked', setup, expect('blocked'));
   const failedAction = full(); failedAction.targets[0].states = [{ name: 'failed-action', actions: [{ action: 'dblclick', selector: '#absent-label', timeoutMs: 10 }], continuation: { kind: 'in-page', anchor: '#editor-heading', focusWithin: '#editor' } }];
   await verify('rendered-action-failed', failedAction, expect('failed'));
+}
+try {
+  await verifyNavigationQueries();
+  if (!process.argv.includes('--navigation-query-only')) await verifyHandoff();
 } finally { await new Promise(resolve => server.close(resolve)); }
 await writeFile(join(scratch, 'results.json'), JSON.stringify({ results }, null, 2));
 console.log(JSON.stringify({ scratch, results }));
