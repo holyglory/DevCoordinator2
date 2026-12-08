@@ -10,6 +10,7 @@
 // docs/edge.md), typically from /etc/devcoordinator2/edge.env and systemd
 // credentials. No value here names any installation.
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -424,6 +425,12 @@ if (invokedDirectly) {
   const config = loadConfig();
   const edge = await createEdge(config);
   const ports = await edge.listen();
+  if (process.env.NOTIFY_SOCKET) {
+    // The notify helper waits for systemd to accept the signal for this unit.
+    execFileSync('/usr/bin/systemd-notify', ['--ready'], {
+      env: { NOTIFY_SOCKET: process.env.NOTIFY_SOCKET },
+    });
+  }
   console.log(JSON.stringify({ event: 'edge.listening', ports, console: edge.consoleOrigin }));
   const stop = () => edge.close().then(() => process.exit(0));
   process.on('SIGTERM', stop);

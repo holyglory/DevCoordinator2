@@ -743,9 +743,11 @@ impl Fixture {
             source.source_commit
         );
         write(&config.edge_env, environment.as_bytes(), 0o640)?;
+        // The prior unit's startup protocol must match its own edge script.
+        // A release predating readiness notification runs as Type=simple.
         let (daemon, edge_unit) = render_host_units(
             config,
-            Path::new(&self.candidate.source_root),
+            &source.checkout,
             &binary(&self.prior, "devcoordinator2")?,
         )?;
         let daemon = daemon

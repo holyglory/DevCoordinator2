@@ -515,6 +515,10 @@ impl Fixture {
                 .push("distinct_installed_release_upgraded_during_canonical_source_handoff".into());
         }
         self.wait_ping(3, &self.candidate.source_commit)?;
+        let service = self.systemctl(&["show", "--property=Type", &self.layout.edge_unit])?;
+        if !service.stdout.lines().any(|line| line == "Type=notify") {
+            return Err("installer committed an edge without its listener readiness signal".into());
+        }
         self.edge_ping(3, &self.candidate.source_commit)?;
         let location =
             install::installed_location(&self.layout.installed_manifest, self.runner.as_ref())?;
