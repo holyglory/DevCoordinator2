@@ -5299,19 +5299,24 @@ async function verifyTarget(page, target, viewport, config, cellId) {
       return finish();
     }
   }
-  const stateRoute = routeEvidence(page.url());
+  const stateUrl = new URL(page.url());
+  const stateRoute = routeEvidence(stateUrl);
   result.finalPath = stateRoute.path;
   result.finalOrigin = stateRoute.origin;
   result.redirected = result.redirected ||
     result.requestedPath !== result.finalPath ||
     result.requestedOrigin !== result.finalOrigin;
-  const expectedStatePath = target.continuation?.kind === "navigation"
-    ? target.continuation.expectedPath
-    : result.requestedPath;
-  if (expectedStatePath !== result.finalPath || result.requestedOrigin !== result.finalOrigin) {
+  const navigation = target.continuation?.kind === "navigation";
+  const expectedRoute = navigation ? target.continuation.expectedPath : result.requestedPath;
+  const observedRoute = navigation ? stateUrl.pathname + stateUrl.search : result.finalPath;
+  const sameOrigin = result.requestedOrigin === result.finalOrigin;
+  if (expectedRoute !== observedRoute || !sameOrigin) {
     result.skipped = true;
     result.outcome = "route_mismatch";
-    result.skipReason = `unexpected-final-route-${result.finalPath || "unknown"}; expected-${expectedStatePath || "unknown"}`;
+    const expectedPath = expectedRoute.split("?", 1)[0];
+    result.skipReason = sameOrigin && expectedPath === result.finalPath
+      ? "unexpected-final-query"
+      : `unexpected-final-route-${result.finalPath || "unknown"}; expected-${expectedPath || "unknown"}`;
     result.title = await page.title().catch(() => "");
     return finish();
   }

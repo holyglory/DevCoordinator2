@@ -322,9 +322,11 @@ declares `continuation`.
 - The anchor is the revealed heading or first field. A custom component may
   mark an equivalent recognizable element with `data-ui-continuation-anchor`;
   using a broad container merely because it intersects the viewport fails.
-- `navigation`: set `expectedPath`. The destination must stay on the expected
-  origin and render the declared anchor in its initial viewport. Focus is not
-  required merely because a new document loaded.
+- `navigation`: set `expectedPath` to the destination's pathname and exact
+  encoded query, for example `/workspace?project=Example%20One`. Use the same
+  route for the state's fixture data shape. The destination must stay on the
+  expected origin and render the declared anchor in its initial viewport. A new
+  document may load without setting focus.
 - `triggerActionIndex` identifies the action immediately before which the
   verifier records the user's current scroll position. It defaults to the last
   action.
