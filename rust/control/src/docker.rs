@@ -37,6 +37,39 @@ const READINESS_POLL: Duration = Duration::from_millis(100);
 
 thread_local! {
     static CLEANUP_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static COMMAND_TIME_LEFT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Cumulative Docker command time for a synchronous operation that also
+/// performs independently bounded filesystem checks.
+pub(crate) struct DockerCommandBudget {
+    previous: Option<Duration>,
+    allowance: Duration,
+    _same_thread: PhantomData<Rc<()>>,
+}
+
+impl DockerCommandBudget {
+    pub(crate) fn enter(limit: Duration) -> Self {
+        let previous = COMMAND_TIME_LEFT.get();
+        let allowance = previous.map_or(limit, |left| left.min(limit));
+        COMMAND_TIME_LEFT.set(Some(allowance));
+        Self {
+            previous,
+            allowance,
+            _same_thread: PhantomData,
+        }
+    }
+
+    pub(crate) fn exhausted() -> bool {
+        COMMAND_TIME_LEFT.get() == Some(Duration::ZERO)
+    }
+}
+
+impl Drop for DockerCommandBudget {
+    fn drop(&mut self) {
+        let spent = self.allowance - COMMAND_TIME_LEFT.get().expect("active Docker budget");
+        COMMAND_TIME_LEFT.set(self.previous.map(|left| left.saturating_sub(spent)));
+    }
 }
 
 /// Opt-in budget for a synchronous owned cleanup. The guard is not Send and
@@ -2575,7 +2608,19 @@ impl DockerControl for DockerCli {
             }
             invocation.timeout = invocation.timeout.min(remaining);
         }
-        execute_process(&self.executable, invocation)
+        let Some(left) = COMMAND_TIME_LEFT.get() else {
+            return execute_process(&self.executable, invocation);
+        };
+        if left.is_zero() {
+            return Err(DockerError::Timeout {
+                operation: "Docker command budget".into(),
+            });
+        }
+        invocation.timeout = invocation.timeout.min(left);
+        let started = Instant::now();
+        let result = execute_process(&self.executable, invocation);
+        COMMAND_TIME_LEFT.set(Some(left.saturating_sub(started.elapsed())));
+        result
     }
 
     fn spawn_follow_logs(
@@ -4148,6 +4193,24 @@ mod tests {
             assert_eq!(error.kind(), DockerErrorKind::TimedOut);
         }
         assert!(began.elapsed() < Duration::from_millis(500));
+        {
+            let _outer = DockerCommandBudget::enter(Duration::from_secs(10));
+            let before = COMMAND_TIME_LEFT.get().unwrap();
+            {
+                let _inner = DockerCommandBudget::enter(Duration::from_millis(20));
+                let invocation =
+                    DockerInvocation::new(vec!["version".into()], Duration::from_secs(2)).unwrap();
+                assert!(matches!(
+                    cli.invoke(invocation),
+                    Err(DockerError::Timeout { .. })
+                ));
+                assert!(DockerCommandBudget::exhausted());
+            }
+            assert_eq!(
+                COMMAND_TIME_LEFT.get(),
+                Some(before - Duration::from_millis(20))
+            );
+        }
         let marker = temporary.path().join("deadline-marker");
         std::fs::write(&executable, "#!/bin/sh\nprintf ran > \"$2\"\n").unwrap();
         let invocation = || {
@@ -4175,6 +4238,17 @@ mod tests {
             !marker.exists(),
             "an expired nested scope must not launch a command"
         );
+        {
+            let _budget = DockerCommandBudget::enter(Duration::from_millis(500));
+            let before_preservation = COMMAND_TIME_LEFT.get().unwrap();
+            thread::sleep(before_preservation + Duration::from_millis(10));
+            assert_eq!(COMMAND_TIME_LEFT.get(), Some(before_preservation));
+            cli.invoke(invocation())
+                .expect("preservation leaves Docker time available");
+            assert!(COMMAND_TIME_LEFT.get().unwrap() < before_preservation);
+            std::fs::remove_file(&marker).unwrap();
+        }
+        assert!(COMMAND_TIME_LEFT.get().is_none());
         cli.invoke(invocation())
             .expect("ordinary Docker budgets must be restored");
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ran");

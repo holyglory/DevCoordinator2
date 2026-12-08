@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 mod native;
 
+const REBIND_DOCKER_TIME: Duration = Duration::from_secs(60 * 60);
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Payload {
     path: PathBuf,
@@ -135,9 +137,8 @@ pub(crate) fn verify_receipts(
     let state = authority::State {
         receipt: receipt.clone(),
         consumers: consumers.to_vec(),
-        deadline: Instant::now() + Duration::from_secs(60 * 60),
     };
-    let _deadline = crate::docker::DockerDeadlineScope::enter(state.deadline);
+    let _budget = crate::docker::DockerCommandBudget::enter(REBIND_DOCKER_TIME);
     let docker = DockerCli::system();
     for value in journals {
         let journal: Journal = serde_json::from_value(value.clone()).map_err(private_error)?;
@@ -163,7 +164,7 @@ impl Deployments {
     ) -> Result<api::Receipt, ProtocolError> {
         let reference = reference(&request);
         let state = self.registry.rebind_state(&reference, caller)?;
-        let _deadline = crate::docker::DockerDeadlineScope::enter(state.deadline);
+        let _budget = crate::docker::DockerCommandBudget::enter(REBIND_DOCKER_TIME);
         let ids = state
             .receipt
             .pending_deployments

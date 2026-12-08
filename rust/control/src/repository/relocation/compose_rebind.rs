@@ -360,13 +360,12 @@ pub(super) fn classify(
 pub(crate) struct State {
     pub receipt: api::Receipt,
     pub consumers: Vec<RelocationConsumer>,
-    pub deadline: Instant,
 }
 impl State {
     pub(crate) fn checkpoint(&self) -> Result<(), ProtocolError> {
-        if Instant::now() >= self.deadline {
+        if crate::docker::DockerCommandBudget::exhausted() {
             return Err(blocked(
-                "this rebind action reached its sixty-minute review deadline; original data and recovery state were retained",
+                "this rebind action exhausted its Docker command budget; original data and recovery state were retained",
             ));
         }
         Ok(())
@@ -402,7 +401,6 @@ impl Registry {
         Ok(State {
             receipt: stored.receipt,
             consumers: stored.native.consumers,
-            deadline: Instant::now() + Duration::from_secs(60 * 60),
         })
     }
 
