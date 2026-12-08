@@ -9,7 +9,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=all
 User=devcoordinator2-edge
 Group=devcoordinator2-edge
 SupplementaryGroups=devcoordinator2-clients
