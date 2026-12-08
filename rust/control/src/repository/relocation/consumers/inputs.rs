@@ -61,23 +61,44 @@ pub(super) fn files(specification: &serde_json::Value) -> Result<Vec<PathBuf>, D
     Ok(files)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Reference {
+    Literal,
+    Resolved,
+    Unresolved(&'static str),
+}
+
+impl Reference {
+    pub(super) fn diagnostic(self) -> &'static str {
+        match self {
+            Self::Literal => "The declaration contains the moving path.",
+            Self::Resolved => "A declaration argument resolves into the moving checkout.",
+            Self::Unresolved(reason) => reason,
+        }
+    }
+}
+
 pub(super) fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
-    reference_bound(bytes, root, old, false)
+    reference(bytes, root, old, false).is_some()
 }
 
 pub(super) fn scoped_bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
-    reference_bound(bytes, root, old, true)
+    scoped_reference(bytes, root, old).is_some()
 }
 
-fn reference_bound(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> bool {
+pub(super) fn scoped_reference(bytes: &[u8], root: &Path, old: &Path) -> Option<Reference> {
+    reference(bytes, root, old, true)
+}
+
+fn reference(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> Option<Reference> {
     let text = String::from_utf8_lossy(bytes);
     if text_bound(&text, old) {
-        return true;
+        return Some(Reference::Literal);
     }
     // Relative references inside the moving tree keep their meaning. A sibling
     // configuration reaching into that tree does depend on its old location.
     if root.starts_with(old) {
-        return false;
+        return None;
     }
     text.split(|character: char| {
         character.is_whitespace()
@@ -93,7 +114,7 @@ fn reference_bound(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -
                 || token.starts_with("../")
                 || token.starts_with('/'))
     })
-    .any(|token| {
+    .find_map(|token| {
         let candidate = root.join(token);
         let mut normalized = PathBuf::new();
         for part in candidate.components() {
@@ -105,29 +126,74 @@ fn reference_bound(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -
                 part => normalized.push(part.as_os_str()),
             }
         }
-        path_bound(&normalized, old)
-            || (bare_relative
-                && crate::repository_config::canonicalize_allow_missing(&normalized).map_or_else(
-                    |_| !unrepresentable_basename(root, token),
-                    |path| path.starts_with(old),
-                ))
+        if path_bound(&normalized, old) {
+            return Some(Reference::Resolved);
+        }
+        if !bare_relative {
+            return None;
+        }
+        match crate::repository_config::canonicalize_allow_missing(&normalized) {
+            Ok(path) => path.starts_with(old).then_some(Reference::Resolved),
+            Err(()) => unresolved_reference(&normalized),
+        }
     })
 }
 
-// A command argument may contain hundreds of bytes of encoded data. Only an
-// exact no-follow lookup of a single name can prove the filesystem rejects
-// that component's length. An unresolved path or alias stays conservative.
-fn unrepresentable_basename(root: &Path, token: &str) -> bool {
-    if token.contains('/') {
+// A regular file cannot act as a directory, and the filesystem itself enforces
+// its component length limit. Verify the offending component beneath a parent
+// opened from / without following any symlinks. If an alias, permission error,
+// or other unknown prevents that proof, preserve the possible dependency.
+fn unresolved_reference(path: &Path) -> Option<Reference> {
+    use rustix::io::Errno;
+    let error = std::fs::symlink_metadata(path).err();
+    let code = error.as_ref().and_then(std::io::Error::raw_os_error);
+    if code.is_some_and(|code| {
+        code == Errno::NOTDIR.raw_os_error() || code == Errno::NAMETOOLONG.raw_os_error()
+    }) && has_unusable_component(path)
+    {
+        return None;
+    }
+    let reason = match error.map(|e| e.kind()) {
+        Some(std::io::ErrorKind::PermissionDenied) => {
+            "A declaration argument could not be inspected with the daemon's permissions."
+        }
+        Some(std::io::ErrorKind::NotFound) | None => {
+            "A declaration argument has an unresolved ancestor or symbolic link."
+        }
+        Some(std::io::ErrorKind::NotADirectory) => {
+            "A declaration argument traverses a non-directory through an unverified parent or alias."
+        }
+        _ => "The filesystem could not establish the target of a declaration argument.",
+    };
+    Some(Reference::Unresolved(reason))
+}
+
+fn has_unusable_component(path: &Path) -> bool {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+    use std::path::Component;
+
+    let mut parts = path.components().peekable();
+    if parts.next() != Some(Component::RootDir) {
         return false;
     }
-    let Ok(parent) = crate::storage::fs::open_directory(root) else {
+    let Ok(mut parent) = crate::storage::fs::open_directory(Path::new("/")) else {
         return false;
     };
-    matches!(
-        rustix::fs::statat(parent, token, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
-        Err(rustix::io::Errno::NAMETOOLONG)
-    )
+    let flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    while let Some(Component::Normal(name)) = parts.next() {
+        match openat(&parent, name, flags, Mode::empty()) {
+            Ok(child) => parent = child.into(),
+            Err(Errno::NAMETOOLONG) => return true,
+            Err(Errno::NOTDIR) if parts.peek().is_some() => {
+                return statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::RegularFile);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, DatabaseError> {
@@ -416,7 +482,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_provably_overlong_bare_argument_can_be_ignored() {
+    fn provably_unusable_arguments_can_be_ignored_but_aliases_stay_protected() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let selected = root.join("sibling");
@@ -433,7 +499,7 @@ mod tests {
         std::os::unix::fs::symlink("missing", root.join("broken-alias")).unwrap();
         assert!(scoped_bound(b"broken-alias", &root, &selected));
         std::fs::create_dir(root.join("dir")).unwrap();
-        assert!(scoped_bound(
+        assert!(!scoped_bound(
             format!("dir/{token}").as_bytes(),
             &root,
             &selected

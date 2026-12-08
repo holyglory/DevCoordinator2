@@ -40,6 +40,7 @@ pub(super) fn configuration_inputs(
     generations: &[(u32, PathBuf)],
     required_generations: &[u32],
     specification: &serde_json::Value,
+    deployment_id: &str,
     name: &str,
     source_kind: &str,
     old: &Path,
@@ -74,7 +75,8 @@ pub(super) fn configuration_inputs(
             }
             continue;
         };
-        let raw_bound = inputs::scoped_bound(&configuration.bytes, &root, old);
+        let raw_reference = inputs::scoped_reference(&configuration.bytes, &root, old);
+        let raw_bound = raw_reference.is_some();
         let view =
             crate::repository_config::deployment_input_view(&physical, &configuration.bytes, name);
         let mut referenced = inputs::files(specification)?;
@@ -112,13 +114,25 @@ pub(super) fn configuration_inputs(
                     }
                 }
             }
-            Err(_) if raw_bound && !allow_stopped_rebind => {
-                return Err(blocked(
-                    "deployment input ownership cannot be established from its declaration",
-                )
-                .into());
+            Err(_) => {
+                if let Some(reference) = raw_reference
+                    && !allow_stopped_rebind
+                {
+                    let location = if root == source {
+                        "registered source"
+                    } else {
+                        "retained generation"
+                    };
+                    return Err(blocked(
+                        "deployment input ownership cannot be established from its declaration",
+                    )
+                    .with_detail(format!(
+                        "Deployment {deployment_id}, {location}. {}",
+                        reference.diagnostic()
+                    ))
+                    .into());
+                }
             }
-            Err(_) => {}
         }
         referenced.sort();
         referenced.dedup();
@@ -316,6 +330,57 @@ mod tests {
     use devcoordinator2_api::results::TestStatus;
     use devcoordinator2_executor_protocol::{ProofKind, ValidationTier};
     use tempfile::tempdir;
+
+    #[test]
+    fn unrelated_malformed_declaration_distinguishes_impossible_arguments_from_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let source = base.join("foreign");
+        let moving = base.join("moving");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&moving).unwrap();
+        std::fs::write(source.join("README.md"), b"ordinary file").unwrap();
+        std::fs::create_dir(source.join("data")).unwrap();
+        std::os::unix::fs::symlink(&moving, source.join("alias")).unwrap();
+        std::os::unix::fs::symlink("missing", source.join("dangling")).unwrap();
+        let check = |argument: &str| {
+            let config = format!("schema=999\nargument={argument:?}\n");
+            std::fs::write(source.join(".devcoordinator.toml"), config).unwrap();
+            configuration_inputs(
+                &source,
+                &[],
+                &[],
+                &serde_json::json!({}),
+                "diagnostic-fixture",
+                "service",
+                "worktree",
+                &moving,
+                None,
+                false,
+            )
+        };
+        assert!(check("README.md/argument").is_ok());
+        let long = "A".repeat(900);
+        assert!(check(&format!("data/{long}")).is_ok());
+        assert!(check(&format!("alias/{long}")).is_err());
+        for (argument, cause) in [
+            ("alias", "resolves into the moving checkout"),
+            ("dangling", "unresolved ancestor or symbolic link"),
+            (moving.to_str().unwrap(), "contains the moving path"),
+        ] {
+            let Err(DatabaseError::Domain(error)) = check(argument) else {
+                panic!("expected an ownership refusal");
+            };
+            assert!(
+                error
+                    .detail
+                    .contains("diagnostic-fixture, registered source")
+            );
+            assert!(error.detail.contains(cause), "{}", error.detail);
+            assert!(!error.detail.contains(source.to_str().unwrap()));
+            assert!(!error.detail.contains(moving.to_str().unwrap()));
+        }
+    }
 
     fn terminal_run(root: &Path, run_id: &str) -> PathBuf {
         let store = TestRunStore;
