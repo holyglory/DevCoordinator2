@@ -430,6 +430,7 @@ pub(super) fn collect_for_at(
                 &generation_paths,
                 &required_generations,
                 &specification,
+                &deployment_id,
                 &name,
                 &source,
                 old,
