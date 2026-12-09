@@ -30,6 +30,7 @@ pub(super) struct DraftPolicy<'a> {
     pub destination: Option<&'a Path>,
     pub inputs: Option<&'a DeploymentInputContext>,
     pub scoped_configuration: bool,
+    pub pin_test_aliases: bool,
     pub test_references: Option<&'a std::sync::Mutex<Vec<TestReference>>>,
     pub expected_test_references: Option<&'a [TestReference]>,
     pub allow_unbound_failed_process: bool,
@@ -478,6 +479,7 @@ pub(super) fn collect_for_at(
                 old,
                 draft_policy.destination,
                 relocated,
+                draft_policy.pin_test_aliases,
                 allow_compose_rebind,
             )?)
         } else {

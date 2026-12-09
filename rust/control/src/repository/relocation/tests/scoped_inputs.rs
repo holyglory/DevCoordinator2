@@ -23,6 +23,11 @@ fn frozen_qa_reference_journey(historic: bool) {
     let destination = world.old.with_file_name("moved-qa-source");
     let payload = "immutable historical QA payload\n";
     write_owned(idle.join("manifest.json"), payload);
+    let installed_skill = world._temporary.path().join("installed-skill");
+    for name in ["qa-tool", "other-tool"] {
+        write_owned(idle.join(name), "tool fixture\n");
+    }
+    std::os::unix::fs::symlink(idle.join("qa-tool"), &installed_skill).unwrap();
     let data = world._temporary.path().join("app-data");
     std::fs::create_dir(&data).unwrap();
     own(&data);
@@ -33,9 +38,10 @@ fn frozen_qa_reference_journey(historic: bool) {
         world.registry.clone(),
     );
     let declaration = format!(
-        "schema=2\n[test.qa]\nenv={{MANIFEST={},HOLD={}}}\n[[test.qa.check]]\nname='read'\ntier='development'\ncommand=['/bin/sh','-c','cat \"$MANIFEST\"; while test -e \"$HOLD\"; do /usr/bin/sleep 0.1; done']\n[deployment.service]\nsource='checkout'\ncomponents=['worker']\n[deployment.service.component.worker]\ntype='process'\ncommand=['/bin/sh','-c','cat version.txt >> \"$DATA_ROOT/history\"; exec /usr/bin/sleep 300']\nenv={{DATA_ROOT={}}}\n",
+        "schema=2\n[test.qa]\nenv={{MANIFEST={},HOLD={},SKILL={}}}\n[[test.qa.check]]\nname='read'\ntier='development'\ncommand=['/bin/sh','-c','cat \"$MANIFEST\"; while test -e \"$HOLD\"; do /usr/bin/sleep 0.1; done']\n[deployment.service]\nsource='checkout'\ncomponents=['worker']\n[deployment.service.component.worker]\ntype='process'\ncommand=['/bin/sh','-c','cat version.txt >> \"$DATA_ROOT/history\"; exec /usr/bin/sleep 300']\nenv={{DATA_ROOT={}}}\n",
         serde_json::to_string(idle.join("manifest.json").to_str().unwrap()).unwrap(),
         serde_json::to_string(data.join("hold-qa").to_str().unwrap()).unwrap(),
+        serde_json::to_string(installed_skill.to_str().unwrap()).unwrap(),
         serde_json::to_string(data.to_str().unwrap()).unwrap(),
     );
     // Real manifests embed long, non-path command arguments. They must not
@@ -349,6 +355,20 @@ fn frozen_qa_reference_journey(historic: bool) {
         &world.old,
         &["worktree", "repair", destination.to_str().unwrap()],
     );
+    // Keep the installed test argument unchanged. Moving its logical link to a
+    // different object within the same checkout must still refuse verification.
+    std::fs::remove_file(&installed_skill).unwrap();
+    std::os::unix::fs::symlink(destination.join("other-tool"), &installed_skill).unwrap();
+    let wrong = world
+        .registry
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap_err();
+    assert_eq!(
+        wrong.message,
+        "deployment input identity changed after relocation preparation"
+    );
+    std::fs::remove_file(&installed_skill).unwrap();
+    std::os::unix::fs::symlink(destination.join("qa-tool"), &installed_skill).unwrap();
     let pinned: String = world
         .database
         .read(|connection| {
