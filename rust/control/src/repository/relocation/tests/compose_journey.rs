@@ -889,7 +889,7 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 components,
             )
         };
-        let original_missing_status = missing.then(&state_and_services);
+        let original_missing_status = missing.then(state_and_services);
         let prior = store.get(&id).unwrap().unwrap();
         assert!(prior.previous_generation.is_some());
         assert_eq!(prior.previous_generation, Some(previous.number));
