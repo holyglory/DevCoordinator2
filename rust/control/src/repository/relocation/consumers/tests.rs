@@ -536,3 +536,60 @@ fn native_container_bind_mount_protects_source_while_unrelated_active_container_
     };
     assert!(world.old.is_dir());
 }
+
+#[test]
+fn scoped_reference_requires_real_generations_and_proves_stable_postgres_zero() {
+    use crate::deployment_state::DeploymentStore;
+
+    let world = World::new();
+    world.deployment("stopped");
+    let declaration = format!(
+        "schema=2\n[test.qa]\nenv={{INPUT={}}}\n[[test.qa.check]]\nname='read'\ntier='development'\ncommand=['cat']\n[deployment.service]\nsource='worktree'\ncomponents=['db']\n[deployment.service.component.db]\ntype='postgres'\ndatabase='app'\nuser='app'\n",
+        serde_json::to_string(world.old.to_str().unwrap()).unwrap()
+    );
+    std::fs::write(world.sibling.join(".devcoordinator.toml"), declaration).unwrap();
+    let spec = crate::repository_config::load_deployment_spec(&world.sibling, "service").unwrap();
+    let fingerprint = DeploymentStore::component_fingerprint(&spec.components[0]);
+    world.database.transaction(|connection| {
+        connection.execute("UPDATE deployments SET spec_json=$1 WHERE deployment_id='d-service'", [spec.canonical("worktree").to_string()])?;
+        connection.execute("INSERT INTO components(deployment_id,name,type,order_index,spec_fingerprint,desired_state,state,health,generation,updated_at) VALUES('d-service','db','postgres',0,$1,'stopped','stopped','unknown',0,'t')", [&fingerprint])?;
+        Ok(())
+    }).unwrap();
+    let collect = || {
+        world.database.read(|connection| {
+            collect_with_draft(
+                connection,
+                "r-consumers",
+                "w-idle",
+                &world.old,
+                false,
+                None,
+                false,
+                DraftPolicy {
+                    scoped_configuration: true,
+                    ..Default::default()
+                },
+            )
+        })
+    };
+    assert!(collect().unwrap().is_empty());
+    for sql in [
+        "UPDATE components SET generation=3",
+        "UPDATE components SET generation=0, type='process'",
+        "UPDATE components SET type='postgres', spec_fingerprint='different'",
+    ] {
+        world
+            .database
+            .transaction(|connection| {
+                connection.execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            collect()
+                .unwrap_err()
+                .to_string()
+                .contains("missing applied or rollback")
+        );
+    }
+}

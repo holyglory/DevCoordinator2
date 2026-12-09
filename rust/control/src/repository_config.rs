@@ -652,10 +652,16 @@ fn load_all_test_specs(
     worktree_root: &Path,
 ) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
     let parsed = read_config(worktree_root)?;
-    tests_from_parsed(&parsed)
+    let (default, mut tests) = test_inputs_from_parsed(&parsed)?;
+    for (name, spec) in &mut tests {
+        spec.checks = validate_and_compile_dependencies(name, std::mem::take(&mut spec.checks))?;
+    }
+    Ok((default, tests))
 }
 
-fn tests_from_parsed(
+// Relocation needs the complete typed input schema and path checks, even for
+// historical tests whose execution graph can no longer be scheduled.
+fn test_inputs_from_parsed(
     parsed: &ParsedConfig,
 ) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
     let tests = parsed
@@ -1007,11 +1013,6 @@ fn validate_checks(
                 "{label}.invalidates requires role = 'preflight'"
             )));
         }
-        if role == CheckRole::Preflight && invalidates.is_empty() {
-            return Err(RepositoryConfigError::new(format!(
-                "{label} preflight must invalidate at least one check"
-            )));
-        }
         checks.push(CheckPlan {
             display_name: None,
             source_name: None,
@@ -1089,7 +1090,7 @@ fn validate_checks(
             .validate()
             .map_err(|error| RepositoryConfigError::new(error.to_string()))?;
     }
-    validate_and_compile_dependencies(test_name, checks)
+    Ok(checks)
 }
 
 fn normalize_resource_directory(root: &Path, value: &str) -> Result<String, RepositoryConfigError> {
@@ -1148,7 +1149,12 @@ fn validate_and_compile_dependencies(
         .iter()
         .map(|check| (check.name.clone(), check.tier))
         .collect::<HashMap<_, _>>();
-    for check in &checks {
+    for (index, check) in checks.iter().enumerate() {
+        if check.role == CheckRole::Preflight && check.invalidates.is_empty() {
+            return Err(RepositoryConfigError::new(format!(
+                "[test.{test_name}.check[{index}]] preflight must invalidate at least one check"
+            )));
+        }
         for consumed in &check.consumes {
             if !checks.iter().any(|producer| {
                 producer.name == consumed.check && producer.produces.contains(&consumed.path)

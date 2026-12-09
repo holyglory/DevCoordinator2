@@ -123,9 +123,9 @@ pub(super) fn configuration_inputs(
                     } else {
                         "retained generation"
                     };
-                    return Err(blocked(
-                        "deployment input ownership cannot be established from its declaration",
-                    )
+                    return Err(blocked(&format!(
+                        "deployment input ownership cannot be established from its declaration for {deployment_id} ({location})"
+                    ))
                     .with_detail(format!(
                         "Deployment {deployment_id}, {location}. {}",
                         reference.diagnostic()

@@ -70,15 +70,13 @@ impl GitProbe {
         self.used = true;
         // Only complete inventories scale with repository contents. Identity
         // and ancestry probes retain the generic bound, with overflow rejected.
-        let limit = if worktrees
-            || matches!(
-                args,
-                ["ls-files", "--stage", "-z"] | ["ls-tree", "-r", "-z", "--full-tree", _]
-            ) {
+        let limit = if worktrees {
             WORKTREE_LIST_OUTPUT_LIMIT
         } else if matches!(
             args,
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+            ["ls-files", "--stage", "-z"]
+                | ["ls-tree", "-r", "-z", "--full-tree", _]
+                | ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
                 | [
                     "ls-files",
                     "--others",

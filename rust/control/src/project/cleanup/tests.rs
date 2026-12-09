@@ -530,21 +530,26 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
              VALUES($1,'project-alpha','worktree',$2,$3,1)",
             params![relocated_id, relocated.artifact.revision, json(&relocated)?],
         )?;
-        connection.execute(
-            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
-             SELECT 'other-moved-'||n,'other-repo','evidence',1,
-                 $1::jsonb || jsonb_build_object(
-                     'artifact', ($1::jsonb->'artifact') || jsonb_build_object(
-                         'artifact_id','other-moved-'||n,'repository_id','other-repo','kind','evidence'),
-                     'locator',jsonb_build_object(
-                         'type','evidence','worktree','/other-project/checkout',
-                         'run_id','run-'||n,'leaf','run'),
-                     'resource_key','other-moved-'||n,'ancestor_keys','[]'::jsonb,
-                     'private_aliases','[]'::jsonb,
-                     'blockers',jsonb_build_array('source_relocated_revalidation_required')),
-                 1 FROM generate_series(1,16740) AS n",
-            [json(&relocated)?],
-        )?;
+        // Preserve the full unrelated inventory while keeping fixture setup within the
+        // same per-statement budget as production queries.
+        let record = json(&relocated)?;
+        for first in (1..=16_740).step_by(1000) {
+            connection.execute(
+                "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+                 SELECT 'other-moved-'||n,'other-repo','evidence',1,
+                     $1::jsonb || jsonb_build_object(
+                         'artifact', ($1::jsonb->'artifact') || jsonb_build_object(
+                             'artifact_id','other-moved-'||n,'repository_id','other-repo','kind','evidence'),
+                         'locator',jsonb_build_object(
+                             'type','evidence','worktree','/other-project/checkout',
+                             'run_id','run-'||n,'leaf','run'),
+                         'resource_key','other-moved-'||n,'ancestor_keys','[]'::jsonb,
+                         'private_aliases','[]'::jsonb,
+                         'blockers',jsonb_build_array('source_relocated_revalidation_required')),
+                     1 FROM generate_series($2::integer,$3::integer) AS n",
+                params![record, first, (first + 999).min(16_740)],
+            )?;
+        }
         connection.execute(
             "INSERT INTO storage_changes(artifact_id,kind,actor,created_at_ms,change_json)
              SELECT artifact_id,'source_paths_relocated','fixture',1,'{}' FROM storage_artifacts",
@@ -2183,29 +2188,12 @@ fn pending_review_exact_project_and_source_authorization_precedes_status_and_can
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_partial_plan() {
-    let tracked_listing_bytes = |fixture: &CheckoutFixture, count: usize| {
-        let directory = fixture.checkout.join("tracked-index-fixture");
-        fs::create_dir(&directory).unwrap();
-        let suffix = "x".repeat(96);
-        for index in 0..count {
-            fs::write(
-                directory.join(format!("file-{index:04}-{suffix}.txt")),
-                format!("tracked fixture entry {index}\n"),
-            )
-            .unwrap();
-        }
-        git(&fixture.checkout, &["add", "--", "tracked-index-fixture"]);
-        git(
-            &fixture.checkout,
-            &["commit", "-qm", "tracked listing fixture"],
-        );
-        git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
-        git(&fixture.checkout, &["ls-files", "--stage", "-z"]).len()
-    };
     let fixture = CheckoutFixture::new();
-    let listing_bytes = tracked_listing_bytes(&fixture, 512);
-    assert!(listing_bytes > 64 * 1024);
-    assert!(listing_bytes < crate::repository::WORKTREE_LIST_OUTPUT_LIMIT);
+    let (staged, committed) = tracked_listing_bytes(&fixture, 1280);
+    for bytes in [staged, committed] {
+        assert!(bytes > 2 * crate::repository::WORKTREE_LIST_OUTPUT_LIMIT);
+        assert!(bytes < crate::repository::GIT_AUDIT_OUTPUT_LIMIT);
+    }
     fs::write(
         fixture.checkout.join("ignored.bin"),
         vec![b'x'; 3 * 1024 * 1024],
@@ -2389,32 +2377,36 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn staged_listing_overflow_fails_without_a_removal_plan() {
+    use crate::repository::GIT_AUDIT_OUTPUT_LIMIT;
+
     let fixture = CheckoutFixture::new();
-    // Keep the oversized listing fixture deterministic: Git's automatic
-    // maintenance is unrelated to the review bound and may race its linked
-    // worktree while thousands of synthetic paths are added.
-    git(&fixture.checkout, &["config", "gc.auto", "0"]);
-    let directory = fixture.checkout.join("oversized-index-fixture");
-    fs::create_dir(&directory).unwrap();
-    let suffix = "x".repeat(96);
-    for index in 0..6144 {
-        fs::write(
-            directory.join(format!("file-{index:04}-{suffix}.txt")),
-            format!("tracked fixture entry {index}\n"),
-        )
-        .unwrap();
-    }
-    git(&fixture.checkout, &["add", "--", "oversized-index-fixture"]);
-    git(
-        &fixture.checkout,
-        &["commit", "-qm", "oversized tracked listing fixture"],
+    let (staged, _) = tracked_listing_bytes(&fixture, 5300);
+    assert!(staged > GIT_AUDIT_OUTPUT_LIMIT);
+    assert_incomplete_listing_refused(
+        &fixture,
+        "oversized-staged-listing",
+        &fixture.checkout.join("source.txt"),
     );
-    git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
-    assert!(
-        git(&fixture.checkout, &["ls-files", "--stage", "-z"]).len()
-            > crate::repository::WORKTREE_LIST_OUTPUT_LIMIT
+
+    // Tree records are three bytes longer per path than stage-zero records.
+    // Review must still reject a truncated HEAD tree after reading a complete index.
+    let tree = CheckoutFixture::new();
+    let (staged, committed) = tracked_listing_bytes(&tree, 4948);
+    assert!(staged < GIT_AUDIT_OUTPUT_LIMIT && committed > GIT_AUDIT_OUTPUT_LIMIT);
+    assert_incomplete_listing_refused(
+        &tree,
+        "oversized-committed-tree",
+        &tree.checkout.join(".npmrc"),
     );
-    let review = queued_review(&fixture, "oversized-staged-listing");
+
+    let ignored = CheckoutFixture::new();
+    let (retained, bytes) = ignored_listing_fixture(&ignored, 6144);
+    assert!(bytes > GIT_AUDIT_OUTPUT_LIMIT);
+    assert_incomplete_listing_refused(&ignored, "oversized-ignored-listing", &retained);
+}
+
+fn assert_incomplete_listing_refused(fixture: &CheckoutFixture, key: &str, retained: &Path) {
+    let review = queued_review(fixture, key);
     fixture
         .storage
         .execute_checkout_review_for_fixture(&review.job.job_id)
@@ -2436,7 +2428,7 @@ fn staged_listing_overflow_fails_without_a_removal_plan() {
     );
     assert!(rejected.plan.is_none());
     assert!(rejected.job.plan_id.is_none());
-    assert!(fixture.checkout.join("source.txt").is_file());
+    assert!(retained.is_file());
     let plans = fixture
         .fixture
         .database
@@ -2448,51 +2440,43 @@ fn staged_listing_overflow_fails_without_a_removal_plan() {
                 .map_err(DatabaseError::from)
         })
         .unwrap();
-    assert_eq!(
-        plans, 0,
-        "an incomplete staged listing cannot enable approval"
-    );
+    assert_eq!(plans, 0, "an incomplete listing cannot enable approval");
+}
 
-    let ignored = CheckoutFixture::new();
-    let (retained, bytes) = ignored_listing_fixture(&ignored, 6144);
-    assert!(bytes > crate::repository::GIT_AUDIT_OUTPUT_LIMIT);
-    let review = queued_review(&ignored, "oversized-ignored-listing");
-    ignored
-        .storage
-        .execute_checkout_review_for_fixture(&review.job.job_id)
-        .unwrap();
-    let rejected = ignored
-        .service
-        .checkout_remove_plan_status(
-            removal::JobReference {
-                project_id: "product".into(),
-                job_id: review.job.job_id,
-            },
-            &caller(),
+fn tracked_listing_bytes(fixture: &CheckoutFixture, count: usize) -> (usize, usize) {
+    // Long paths exercise realistic inventory sizes with a modest file count.
+    // The committed .npmrc makes review verify the complete HEAD tree too.
+    git(&fixture.checkout, &["config", "gc.auto", "0"]);
+    let mut directory = fixture.checkout.join("tracked-index-fixture");
+    for _ in 0..8 {
+        directory.push("x".repeat(200));
+    }
+    fs::create_dir_all(&directory).unwrap();
+    for index in 0..count {
+        fs::write(directory.join(format!("file-{index}.txt")), b"fixture\n").unwrap();
+    }
+    fs::write(
+        fixture.checkout.join(".npmrc"),
+        "auto-install-peers=true\nstrict-peer-dependencies=false\n",
+    )
+    .unwrap();
+    git(
+        &fixture.checkout,
+        &["add", "--", "tracked-index-fixture", ".npmrc"],
+    );
+    git(
+        &fixture.checkout,
+        &["commit", "-qm", "tracked listing fixture"],
+    );
+    git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+    (
+        git(&fixture.checkout, &["ls-files", "--stage", "-z"]).len(),
+        git(
+            &fixture.checkout,
+            &["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
         )
-        .unwrap();
-    assert!(matches!(rejected.job.state, storage_api::JobState::Failed));
-    assert_eq!(
-        rejected.job.error_code.as_deref(),
-        Some("git_baseline_unverified")
-    );
-    assert!(rejected.plan.is_none() && rejected.job.plan_id.is_none());
-    assert!(retained.is_file());
-    let plans = ignored
-        .fixture
-        .database
-        .read(|connection| {
-            connection
-                .query_row("SELECT count(*) FROM storage_plans", [], |row| {
-                    row.get::<_, u64>(0)
-                })
-                .map_err(DatabaseError::from)
-        })
-        .unwrap();
-    assert_eq!(
-        plans, 0,
-        "an incomplete ignored listing cannot enable approval"
-    );
+        .len(),
+    )
 }
 
 fn ignored_listing_fixture(fixture: &CheckoutFixture, count: usize) -> (PathBuf, usize) {
