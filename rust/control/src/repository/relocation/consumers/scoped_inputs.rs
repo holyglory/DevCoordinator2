@@ -126,7 +126,10 @@ pub(super) fn configuration_inputs(
                     return Err(blocked(&format!(
                         "deployment input ownership cannot be established from its declaration for {deployment_id} ({location})"
                     ))
-                    .with_detail(reference.diagnostic())
+                    .with_detail(format!(
+                        "Deployment {deployment_id}, {location}. {}",
+                        reference.diagnostic()
+                    ))
                     .into());
                 }
             }
