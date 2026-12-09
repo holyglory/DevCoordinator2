@@ -43,6 +43,7 @@ pub(super) struct Client {
     backing: PathBuf,
     fstab: PathBuf,
     moved: bool,
+    volume: Option<(PathBuf, PathBuf)>,
 }
 
 impl Client {
@@ -71,6 +72,7 @@ impl Client {
             backing,
             fstab,
             moved: false,
+            volume: None,
         };
         client.call(serde_json::json!({"action":"initialize","world":world._temporary.path()}));
         mount(&client.backing, &client.old);
@@ -96,16 +98,73 @@ impl Client {
     }
 
     fn write_fstab(&self, endpoint: &Path) {
-        std::fs::write(
-            &self.fstab,
-            format!(
+        let mut lines = format!(
+            "{} {} none bind,nofail 0 0\n",
+            self.backing.display(),
+            endpoint.display()
+        );
+        if let Some((backing, target)) = &self.volume {
+            lines.push_str(&format!(
                 "{} {} none bind,nofail 0 0\n",
-                self.backing.display(),
-                endpoint.display()
-            ),
-        )
-        .unwrap();
+                backing.display(),
+                target.display()
+            ));
+        }
+        std::fs::write(&self.fstab, lines).unwrap();
         std::fs::set_permissions(&self.fstab, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    pub(super) fn mount_named_volume(&mut self, original: &ExactContainerId) {
+        let info = DockerCli::system().inspect(original).unwrap();
+        let data = info["Mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["Type"] == "volume" && m["Destination"] == "/var/lib/postgresql/data")
+            .unwrap();
+        let target = PathBuf::from(data["Source"].as_str().unwrap());
+        assert_eq!(target.file_name().unwrap(), "_data");
+        let alias = self.fstab.with_file_name("volume-parent");
+        std::fs::create_dir(&alias).unwrap();
+        mount(target.parent().unwrap(), &alias);
+        let backing = alias.join("_data");
+        mount(&backing, &target);
+        assert!(super::super::preserved_payload_fingerprint(&target).is_err());
+        assert!(
+            super::super::preserved_volume_fingerprint(&target).is_err(),
+            "an undeclared mount must remain refused"
+        );
+        self.volume = Some((backing.clone(), target.clone()));
+        self.write_fstab(&self.old);
+        let digest = super::super::preserved_volume_fingerprint(&target).unwrap();
+        let wrong = self.fstab.with_file_name("wrong-backing");
+        std::fs::create_dir(&wrong).unwrap();
+        mount(&wrong, &target);
+        assert!(
+            super::super::preserved_volume_fingerprint(&target).is_err(),
+            "a substituted volume must remain refused"
+        );
+        unmount(&target);
+        let shadow = target.join("shadowed");
+        std::fs::create_dir(&shadow).unwrap();
+        mount(&wrong, &shadow);
+        assert!(
+            super::super::preserved_volume_fingerprint(&target).is_err(),
+            "a nested mount visible only at the Docker volume endpoint must be refused"
+        );
+        unmount(&shadow);
+        std::fs::remove_dir(&shadow).unwrap();
+        assert_eq!(
+            super::super::preserved_volume_fingerprint(&target).unwrap(),
+            digest
+        );
+    }
+
+    pub(super) fn release_volume(&mut self) {
+        if let Some((backing, target)) = self.volume.take() {
+            unmount(&target);
+            unmount(backing.parent().unwrap());
+        }
     }
 
     pub(super) fn retarget(&mut self, world: &World) {
@@ -167,6 +226,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.release_volume();
         unmount(if self.moved { &self.new } else { &self.old });
         unmount(Path::new("/etc/fstab"));
         self.call(serde_json::json!({"action":"finish"}));

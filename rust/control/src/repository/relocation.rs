@@ -3419,6 +3419,10 @@ mod fingerprint_v3;
 #[cfg(target_os = "linux")]
 pub(super) mod terminal_ipc;
 
+pub(crate) fn preserved_volume_fingerprint(path: &Path) -> Result<String, ProtocolError> {
+    mounted::volume_payload(path)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn preserved_payload_fingerprint(path: &Path) -> Result<String, ProtocolError> {
     fingerprint_v3::payload(path)

@@ -3,7 +3,7 @@
 use super::*;
 use crate::docker::DockerInvocation;
 use crate::repository::relocation::{
-    consumers::RelocationComponent, preserved_payload_fingerprint,
+    consumers::RelocationComponent, preserved_payload_fingerprint, preserved_volume_fingerprint,
 };
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, ProtocolError> {
@@ -506,7 +506,7 @@ pub(super) fn freeze(
                         Path::new(&state.receipt.old_path),
                     )?;
                     if let std::collections::btree_map::Entry::Vacant(entry) =
-                        payloads.entry(source.clone())
+                        payloads.entry((source.clone(), false))
                     {
                         entry.insert(preserved_payload_fingerprint(&source)?);
                     }
@@ -560,9 +560,9 @@ pub(super) fn freeze(
                         .map(str::to_owned);
                     let source = PathBuf::from(text(&value, "Mountpoint")?);
                     if let std::collections::btree_map::Entry::Vacant(entry) =
-                        payloads.entry(source.clone())
+                        payloads.entry((source.clone(), true))
                     {
-                        entry.insert(preserved_payload_fingerprint(&source)?);
+                        entry.insert(preserved_volume_fingerprint(&source)?);
                     }
                     volumes.insert(name.into(),json!({"key":logical,"name":name,"identity":resource_identity(&value,false),"implicit":implicit,"service":service,"target":target}));
                 }
@@ -712,7 +712,11 @@ pub(super) fn freeze(
         containers,
         payloads: payloads
             .into_iter()
-            .map(|(path, fingerprint)| Payload { path, fingerprint })
+            .map(|((path, named_volume), fingerprint)| Payload {
+                path,
+                fingerprint,
+                named_volume,
+            })
             .collect(),
         resources,
     };
@@ -960,7 +964,12 @@ pub(super) fn verify_payloads(
             Path::new(&state.receipt.old_path),
             moved.then_some(Path::new(&state.receipt.new_path)),
         );
-        if preserved_payload_fingerprint(&path)? != payload.fingerprint {
+        let current = if payload.named_volume {
+            preserved_volume_fingerprint(&path)?
+        } else {
+            preserved_payload_fingerprint(&path)?
+        };
+        if current != payload.fingerprint {
             return Err(failed(
                 "a bind or named-volume payload changed; preserve the data and prepare a fresh exact recovery plan",
             ));
