@@ -1,7 +1,11 @@
 use super::*;
-use crate::storage::checkout_sources::SourceScope;
+use crate::storage::checkout_sources::{SourceFile, SourceKind, SourceScope, source_kind};
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
+
+// The cursor revisits earlier entries between native steps. Keep their
+// content proofs so catalogs are read, parsed and hashed only once per pass.
+pub(super) type Proofs = BTreeMap<(String, SourceKind, bool), Option<SourceFile>>;
 
 /// Only exact regular stage-zero entries matching HEAD can become source
 /// exceptions. Neither a tracked name nor a clean status is sufficient.
@@ -19,13 +23,13 @@ pub(super) fn observe(
     {
         let (fields, name) = split(row)?;
         let relative = Path::new(std::ffi::OsStr::from_bytes(name));
-        if !SourceScope::candidate(relative) {
+        let Some(kind) = source_kind(relative) else {
             continue;
-        }
+        };
         let fields = fields.split(|byte| *byte == b' ').collect::<Vec<_>>();
         if let [mode @ (b"100644" | b"100755"), object, b"0"] = fields.as_slice()
             && valid_oid(object)
-            && candidates.insert(name, (*mode, *object)).is_some()
+            && candidates.insert(name, (*mode, *object, kind)).is_some()
         {
             return Err(blocked("checkout_index_unverified"));
         }
@@ -42,7 +46,7 @@ pub(super) fn observe(
     )?;
     for row in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
         let (fields, name) = split(row)?;
-        let Some((mode, object)) = candidates.get(name) else {
+        let Some((mode, object, kind)) = candidates.get(name) else {
             continue;
         };
         let fields = fields.split(|byte| *byte == b' ').collect::<Vec<_>>();
@@ -51,16 +55,40 @@ pub(super) fn observe(
         }
         let object =
             std::str::from_utf8(object).map_err(|_| blocked("checkout_source_tree_unverified"))?;
-        // Oversized or unreadable blobs retain protection; observation still
-        // uses the existing one-command-per-step and bounded-output controls.
-        let Some(contents) = probe.optional(path, &["cat-file", "blob", object], context)? else {
-            continue;
+        let executable = *mode == b"100755";
+        let key = (object.to_owned(), *kind, executable);
+        let proof = match probe.source_proofs.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if probe.used {
+                    return Err(blocked(GIT_PENDING));
+                }
+                probe.used = true;
+                // Truncated or unreadable output retains protection. Raw
+                // catalog bytes are discarded after the proof is computed.
+                let proof = git_bytes_with_stderr_limit(
+                    path,
+                    &["cat-file", "blob", object],
+                    context,
+                    Some(kind.blob_limit()),
+                )
+                .ok()
+                .and_then(|(stdout, stderr)| {
+                    if stderr.is_empty() {
+                        kind.proof(executable, &stdout)
+                    } else {
+                        None
+                    }
+                });
+                entry.insert(proof)
+            }
         };
-        scope.insert(
-            Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
-            *mode == b"100755",
-            &contents,
-        );
+        if let Some(proof) = proof {
+            scope.insert(
+                Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
+                proof.clone(),
+            );
+        }
     }
     Ok(scope)
 }

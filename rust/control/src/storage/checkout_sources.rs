@@ -3,9 +3,11 @@
 // Only Linux consumes this proof through native no-follow traversal. Other
 // platforms retain the unsupported snapshot/removal stubs.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 #[derive(Clone, Default)]
 pub(crate) struct SourceScope {
@@ -31,27 +33,8 @@ impl SourceFile {
 }
 
 impl SourceScope {
-    pub(crate) fn candidate(path: &Path) -> bool {
-        source_kind(path).is_some()
-    }
-
-    // Caller must first establish that this exact regular blob and mode occur
-    // in both HEAD and stage zero. Status alone cannot prove working bytes.
-    pub(crate) fn insert(&mut self, path: PathBuf, executable: bool, contents: &[u8]) {
-        let Some(package_config) = source_kind(&path) else {
-            return;
-        };
-        if package_config && !boolean_package_config(contents) {
-            return;
-        }
-        self.files.insert(
-            path.clone(),
-            SourceFile {
-                executable,
-                length: contents.len() as u64,
-                sha256: Sha256::digest(contents).into(),
-            },
-        );
+    pub(crate) fn insert(&mut self, path: PathBuf, proof: SourceFile) {
+        self.files.insert(path.clone(), proof);
         for ancestor in path.ancestors().skip(1) {
             if !ancestor.as_os_str().is_empty() {
                 self.directories.insert(ancestor.to_path_buf());
@@ -68,7 +51,45 @@ impl SourceScope {
     }
 }
 
-fn source_kind(path: &Path) -> Option<bool> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SourceKind {
+    RouteOrMessages,
+    PackageConfig,
+    LocaleCatalog,
+}
+
+impl SourceKind {
+    pub(crate) fn blob_limit(self) -> usize {
+        match self {
+            Self::LocaleCatalog => 1024 * 1024,
+            _ => crate::repository::PROCESS_OUTPUT_CAP,
+        }
+    }
+
+    // Only the exact regular blob and mode shared by stage zero and HEAD
+    // are eligible. The no-follow filesystem scan separately checks its bytes.
+    pub(crate) fn proof(self, executable: bool, contents: &[u8]) -> Option<SourceFile> {
+        match self {
+            Self::PackageConfig if !boolean_package_config(contents) => return None,
+            Self::LocaleCatalog if executable || !namespaced_translations(contents) => return None,
+            _ => {}
+        }
+        Some(SourceFile {
+            executable,
+            length: contents.len() as u64,
+            sha256: Sha256::digest(contents).into(),
+        })
+    }
+}
+
+// Two- or three-letter languages optionally followed by a region or script,
+// as in en, fil, fr-CA and sr-Cyrl. Other message filenames remain protected.
+static CATALOG_FILENAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A[a-z]{2,3}(?:-(?:[A-Z]{2}|[A-Z][a-z]{3}))?\.json\z")
+        .expect("static locale catalog pattern")
+});
+
+pub(crate) fn source_kind(path: &Path) -> Option<SourceKind> {
     let parts = path
         .components()
         .map(|component| match component {
@@ -77,7 +98,7 @@ fn source_kind(path: &Path) -> Option<bool> {
         })
         .collect::<Option<Vec<_>>>()?;
     if parts.as_slice() == [".npmrc"] {
-        return Some(true);
+        return Some(SourceKind::PackageConfig);
     }
     // A protected metadata name never becomes source merely by being tracked.
     if parts.iter().any(|part| {
@@ -96,6 +117,11 @@ fn source_kind(path: &Path) -> Option<bool> {
     }) {
         return None;
     }
+    if let ["locales", "messages", file] = parts.as_slice() {
+        return CATALOG_FILENAME
+            .is_match(file)
+            .then_some(SourceKind::LocaleCatalog);
+    }
     let frontend = match parts.as_slice() {
         ["frontend", rest @ ..] | ["retirement", _, "frontend", rest @ ..] => rest,
         _ => return None,
@@ -111,7 +137,7 @@ fn source_kind(path: &Path) -> Option<bool> {
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-        .then_some(false);
+        .then_some(SourceKind::RouteOrMessages);
     }
     let route = match frontend {
         ["src", "app", rest @ ..] | ["app", rest @ ..] => rest,
@@ -136,7 +162,16 @@ fn source_kind(path: &Path) -> Option<bool> {
                     | "default"
                     | "route"
             )))
-    .then_some(false)
+    .then_some(SourceKind::RouteOrMessages)
+}
+
+fn namespaced_translations(contents: &[u8]) -> bool {
+    static KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)+\z")
+            .expect("static translation key pattern")
+    });
+    serde_json::from_slice::<BTreeMap<String, String>>(contents)
+        .is_ok_and(|messages| !messages.is_empty() && messages.keys().all(|key| KEY.is_match(key)))
 }
 
 fn boolean_package_config(contents: &[u8]) -> bool {
