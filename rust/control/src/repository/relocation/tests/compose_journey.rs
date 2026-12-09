@@ -978,6 +978,17 @@ pub(super) fn journeys(mounted: bool) {
         if !mounted {
             assert!(before_move.message.contains("explicit relocation rebind"));
         }
+        if let Some(binding) = &mut binding {
+            binding.mount_named_volume(&original);
+        }
+        let premature_restore = deployments
+            .relocate_rebind(request(&prepared, RebindAction::Restore), &world.caller)
+            .unwrap_err();
+        assert!(
+            premature_restore
+                .message
+                .contains("has not been frozen or replaced")
+        );
         deployments
             .relocate_rebind(request(&prepared, RebindAction::Freeze), &world.caller)
             .unwrap();
@@ -1267,6 +1278,9 @@ pub(super) fn journeys(mounted: bool) {
                     "Compose rebind must preserve tracked, untracked and ignored submodule data"
                 );
             }
+        }
+        if let Some(binding) = &mut binding {
+            binding.release_volume();
         }
         drop(cleanup);
         drop(binding);
