@@ -121,6 +121,35 @@ impl Registry {
     }
 }
 
+impl RelocationComponent {
+    fn input_generation(&self, specification: &serde_json::Value) -> Option<u32> {
+        use crate::deployment_state::DeploymentStore;
+        use crate::repository_config::ComponentSpec;
+
+        let number = self.generation?;
+        if number != 0 {
+            return Some(number);
+        }
+        // Runtime persistence uses zero for a stable binding. Prove its saved
+        // definition before excluding that sentinel from application generations.
+        let stable = specification["components"]
+            .as_array()
+            .and_then(|components| {
+                components.iter().find(|saved| {
+                    saved["name"].as_str() == Some(&self.name)
+                        && DeploymentStore::fingerprint(saved) == self.spec_fingerprint
+                })
+            })
+            .and_then(|saved| serde_json::from_value::<ComponentSpec>(saved.clone()).ok())
+            .is_some_and(|saved| {
+                saved.kind.as_str() == self.kind
+                    && DeploymentStore::is_owned(&saved)
+                    && !DeploymentStore::is_generation_scoped(&saved)
+            });
+        (!stable).then_some(number)
+    }
+}
+
 pub(super) fn assert_supported(
     observed: &[RelocationConsumer],
     expected: &[RelocationConsumer],
@@ -363,7 +392,7 @@ pub(super) fn collect_for_at(
         required_generations.extend(
             components
                 .iter()
-                .filter_map(|component| component.generation),
+                .filter_map(|component| component.input_generation(&specification)),
         );
         if draft_policy.preserve_inactive_finite_compose
             && moves_repository_root

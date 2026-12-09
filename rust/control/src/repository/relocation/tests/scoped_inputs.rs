@@ -198,10 +198,36 @@ fn frozen_qa_reference_journey(historic: bool) {
         .registry
         .relocate_prepare(request.clone(), &world.caller);
     write_owned(current.path.join(".devcoordinator.toml"), &original_current);
+    let error =
+        refused.expect_err("unknown QA fields cannot establish unambiguous input ownership");
+    assert!(error.message.contains(&id) && error.message.contains("retained generation"));
+    let unschedulable = declaration.replace("name='read'", "name='read'\nrole='preflight'");
+    write_owned(current.path.join(".devcoordinator.toml"), &unschedulable);
+    let error = crate::repository_config::load_test_spec(&current.path, Some("qa")).unwrap_err();
+    assert!(error.to_string().contains("preflight must invalidate"));
+    let mut retained_request = request.clone();
+    retained_request.idempotency_key.push_str("-retained");
+    let retained = world
+        .registry
+        .relocate_prepare(retained_request, &world.caller)
+        .expect("a retired test's scheduling error leaves its input ownership provable");
+    assert!(retained.pending_deployments.is_empty());
     assert!(
-        refused.is_err(),
-        "unknown QA fields cannot establish unambiguous input ownership"
+        world
+            .registry
+            .ensure_test_input_execution_available(&current.path)
+            .is_err()
     );
+    let cancelled = world
+        .registry
+        .relocate_cancel(World::reference(&retained), &world.caller)
+        .unwrap();
+    request.expected_checkout_revision = cancelled.checkout_revision;
+    assert_eq!(
+        std::fs::read(current.path.join(".devcoordinator.toml")).unwrap(),
+        unschedulable.as_bytes()
+    );
+    write_owned(current.path.join(".devcoordinator.toml"), &original_current);
     let historical_qa =
         [current.path.clone(), previous.path.clone()].map(|path| historical_reader(&path));
     let capacity = crate::capacity::CapacityBroker::new(

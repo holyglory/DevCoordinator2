@@ -15,7 +15,7 @@ pub(crate) fn deployment_input_view(
     let parsed = parse_config(root.to_path_buf(), bytes)?;
     let specification = deployment_from_parsed(&parsed, name)?;
     if parsed.table.contains_key("test") {
-        tests_from_parsed(&parsed)?;
+        test_inputs_from_parsed(&parsed)?;
     }
     let mut application = parsed.table;
     let tests = application.remove("test");
