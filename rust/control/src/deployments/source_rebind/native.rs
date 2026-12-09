@@ -661,16 +661,31 @@ pub(super) fn freeze(
                 .into(),
         });
     }
-    let service_values = base
-        .get_mut("services")
-        .and_then(Value::as_object_mut)
+    let absent = absent::preserve_services(
+        owner_service,
+        consumer,
+        saved,
+        context,
+        &base,
+        &services,
+        &allowed,
+        &mut volumes,
+        &networks,
+        &mut payloads,
+    )?;
+    let service_values = base["services"]
+        .as_object_mut()
         .ok_or_else(|| failed("resolved Compose services are missing"))?;
     service_values.retain(|name, _| services.contains(name));
     for service in service_values.values() {
         if service
             .get("depends_on")
             .and_then(Value::as_object)
-            .is_some_and(|values| values.keys().any(|name| !services.contains(name)))
+            .is_some_and(|values| {
+                values
+                    .keys()
+                    .any(|name| !services.contains(name) && !absent.contains_key(name))
+            })
         {
             return Err(failed(
                 "a Compose dependency outside the exact stopped inventory cannot be recreated",
@@ -692,7 +707,7 @@ pub(super) fn freeze(
             &base_bytes,
         )
         .map_err(private_error)?;
-    let resources = json!({"original_project":context.project,"volumes":volumes.values().collect::<Vec<_>>(),"networks":networks.values().collect::<Vec<_>>()});
+    let resources = json!({"original_project":context.project,"absent_services":absent,"volumes":volumes.values().collect::<Vec<_>>(),"networks":networks.values().collect::<Vec<_>>()});
     let mut component = Component {
         deployment_id: consumer.deployment_id.clone(),
         binding: Binding {
@@ -737,6 +752,10 @@ pub(super) fn freeze(
     Ok(component)
 }
 
+fn preserved_key(name: &str) -> String {
+    format!("preserved-{}", &sha(name)[..16])
+}
+
 fn resource_override(base: &Value, component: &Component) -> Result<Value, ProtocolError> {
     let mut result = json!({"services":{},"volumes":{},"networks":{},"x-devcoordinator-rebind":component.resources});
     for resource in component.resources["networks"]
@@ -748,6 +767,19 @@ fn resource_override(base: &Value, component: &Component) -> Result<Value, Proto
             result["networks"][key] = json!({"external":true,"name":resource["name"]});
         }
     }
+    for volume in component.resources["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = text(volume, "name")?;
+        result["volumes"][preserved_key(name)] = json!({"external":true,"name":name});
+    }
+    if let Some(absent) = component.resources["absent_services"].as_object() {
+        for (name, value) in absent {
+            result["services"][name] = value.clone();
+        }
+    }
     for container in &component.containers {
         let mut volumes = Vec::new();
         for mount in container.mounts.as_array().unwrap() {
@@ -755,8 +787,7 @@ fn resource_override(base: &Value, component: &Component) -> Result<Value, Proto
                 continue;
             }
             let name = text(mount, "Name")?;
-            let key = format!("preserved-{}", &sha(name)[..16]);
-            result["volumes"][&key] = json!({"external":true,"name":name});
+            let key = preserved_key(name);
             volumes.push(json!({"type":"volume","source":key,"target":mount["Destination"],"read_only":!mount["RW"].as_bool().ok_or_else(||failed("native mount access mode is missing"))?,"volume":{"nocopy":true}}));
         }
         let mut service = json!({"container_name":container.name});
@@ -903,6 +934,19 @@ pub(super) fn replacement_recipe(
     let resources = resource_override(base, component)?;
     recipe["volumes"] = resources["volumes"].clone();
     recipe["networks"] = resources["networks"].clone();
+    if let Some(absent) = component.resources["absent_services"].as_object() {
+        // Compose emits the original dependency labels only when the missing
+        // service is selected. Zero replicas keeps it absent. This private
+        // no-start recipe uses an existing frozen image and no host resources.
+        let frozen = &component
+            .containers
+            .first()
+            .ok_or_else(|| failed("no stopped service to preserve"))?
+            .snapshot;
+        for name in absent.keys() {
+            recipe["services"][name] = json!({"image":frozen,"scale":0,"network_mode":"none"});
+        }
+    }
     for container in &component.containers {
         let service = &mut recipe["services"][&container.service];
         service
@@ -1074,6 +1118,33 @@ pub(super) fn verify_originals(
     Ok(())
 }
 
+fn same_replacement_configuration(
+    info: &Value,
+    state: &authority::State,
+    container: &Container,
+) -> Result<bool, ProtocolError> {
+    let mut actual = normalized(info, state);
+    if value_sha(&actual) == container.runtime {
+        return Ok(true);
+    }
+    let mut expected = private_json(&container.native_recipe, &container.native_sha)?;
+    if value_sha(&expected) != container.runtime {
+        return Err(failed("original private container identity changed"));
+    }
+    // Compose serializes its dependency map into a comma-separated label.
+    // Different map iteration order changes no dependency or condition.
+    for value in [&mut expected, &mut actual] {
+        if let Some(label) = value[0]["Labels"].get_mut("com.docker.compose.depends_on")
+            && let Some(raw) = label.as_str()
+        {
+            let mut dependencies = raw.split(',').collect::<Vec<_>>();
+            dependencies.sort_unstable();
+            *label = json!(dependencies.join(","));
+        }
+    }
+    Ok(expected == actual)
+}
+
 pub(super) fn verify_new_container(
     info: &Value,
     component: &Component,
@@ -1131,7 +1202,7 @@ pub(super) fn verify_new_container(
             .pointer("/Config/Labels/devcoordinator2.source-rebind-container")
             .and_then(Value::as_str)
             != Some(container.id.as_str())
-        || value_sha(&normalized(info, state)) != container.runtime
+        || !same_replacement_configuration(info, state, container)?
     {
         let expected = private_json(&container.native_recipe, &container.native_sha)?;
         let actual = normalized(info, state);
@@ -1233,3 +1304,5 @@ pub(super) fn validate_candidate_project(
     }
     Ok(())
 }
+
+mod absent;
