@@ -971,9 +971,10 @@ fn retained_authority(
     Ok(())
 }
 
-// A terminal evidence cleanup with a durable item receipt cannot run again.
-// Preserve its outcome and catalog entry. Unreceipted work, non-evidence
-// recovery, locks and leases still participate in relocation admission.
+// A terminal evidence receipt is settled. A previously removed artifact can
+// also return under the same catalog ID at a newer revision. Check the worker's
+// exact terminal job and item records before excluding that historical intent.
+// Locks and live leases remain independent interests in both callers.
 macro_rules! relocation_storage_query {
     ($rest:literal) => {
         concat!(
@@ -984,7 +985,19 @@ macro_rules! relocation_storage_query {
                     JOIN storage_item_receipts r ON r.job_id=j.job_id
                     JOIN storage_artifacts a ON a.artifact_id=r.artifact_id
                     WHERE j.job_id=i.job_id AND r.artifact_id=i.artifact_id
-                      AND a.kind='evidence' AND j.kind='cleanup'
+                      AND j.kind='cleanup'
+                      AND (a.kind='evidence' OR (
+                          a.revision>i.revision
+                          AND r.receipt_json->>'status'='removed'
+                          AND j.job_json->>'job_id'=j.job_id
+                          AND j.job_json->>'kind'=j.kind
+                          AND j.job_json->>'state'=j.state
+                          AND jsonb_typeof(j.job_json->'completed_at_ms')='number'
+                          AND jsonb_typeof(r.receipt_json->'removed_at_ms')='number'
+                          AND r.receipt_json->'removed_at_ms'<=j.job_json->'completed_at_ms'
+                          AND r.step>=0
+                          AND j.job_json #> ARRAY['receipts',r.step::text]=r.receipt_json
+                      ))
                       AND j.state IN ('completed','partial','failed','cancelled')
                       AND r.receipt_json->>'artifact_id'=i.artifact_id
                 )
