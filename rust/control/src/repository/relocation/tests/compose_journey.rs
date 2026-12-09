@@ -873,6 +873,23 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 .remove_container_verified(&service_id(&original_project, "bridge_worker"), false)
                 .unwrap();
         }
+        let state_and_services = || {
+            let status = deployments
+                .status(None, None, Some(&id), &world.caller)
+                .unwrap();
+            let components = status
+                .components
+                .into_iter()
+                .map(|component| (component.name, component.state, component.services))
+                .collect::<Vec<_>>();
+            (
+                status.state,
+                status.current_generation,
+                status.previous_generation,
+                components,
+            )
+        };
+        let original_missing_status = missing.then(&state_and_services);
         let prior = store.get(&id).unwrap().unwrap();
         assert!(prior.previous_generation.is_some());
         assert_eq!(prior.previous_generation, Some(previous.number));
@@ -1154,6 +1171,13 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 .relocate_commit(World::reference(&prepared), &world.caller)
                 .unwrap();
             assert_eq!(committed.method, prepared.method);
+            if let Some(original) = &original_missing_status {
+                assert_eq!(
+                    &state_and_services(),
+                    original,
+                    "the same service remains missing and all desired states are preserved"
+                );
+            }
             retention_proof(&world, &id, &original, &witness, &witness_image);
             let after = store.get(&id).unwrap().unwrap();
             assert_eq!(
