@@ -3,6 +3,7 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
+// The same receipt pins a proven unrelated missing argument with no test roots.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TestReference {
     pub deployment_id: String,
@@ -12,6 +13,7 @@ pub(crate) struct TestReference {
 
 pub(super) struct ConfigurationInputs {
     pub application_bound: bool,
+    pub pinned_missing_argument: bool,
     pub test_roots: Vec<PathBuf>,
     pub fingerprint: String,
 }
@@ -44,15 +46,20 @@ pub(super) fn configuration_inputs(
     name: &str,
     source_kind: &str,
     old: &Path,
+    destination: Option<&Path>,
     relocated: Option<&Path>,
     allow_stopped_rebind: bool,
 ) -> Result<ConfigurationInputs, DatabaseError> {
     let mut application_bound = false;
+    let mut missing_proofs = Vec::new();
     let mut test_roots = Vec::new();
     let mut snapshots = Vec::new();
-    let mut missing_required = required_generations
+    let missing_generation = required_generations
         .iter()
         .any(|required| !generations.iter().any(|(number, _)| number == required));
+    let mut missing_source_config = false;
+    let mut missing_generation_configs = Vec::new();
+    let mut missing_component_input = false;
     for root in inputs::locations(source, generations) {
         let physical = relocated_path(&root, old, relocated);
         let configuration = inputs::read_evidence(&physical.join(".devcoordinator.toml"))?;
@@ -61,7 +68,10 @@ pub(super) fn configuration_inputs(
                 .iter()
                 .any(|(number, path)| path == &root && required_generations.contains(number));
         let Some(configuration) = configuration else {
-            missing_required |= required;
+            missing_source_config |= root == source;
+            missing_generation_configs.extend(generations.iter().filter_map(|(number, path)| {
+                (path == &root && required_generations.contains(number)).then_some(*number)
+            }));
             // Missing TOML cannot hide the recorded Compose/env dependencies.
             // Only a proven parsed test table can narrow the original scan.
             for relative in inputs::files(specification)? {
@@ -118,12 +128,23 @@ pub(super) fn configuration_inputs(
                 if let Some(reference) = raw_reference
                     && !allow_stopped_rebind
                 {
-                    let location = if root == source {
-                        "registered source"
+                    if let inputs::Reference::Unresolved(_) = reference
+                        && let Some(destination) = destination
+                        && let Some(proof) = inputs::missing_argument_proof(
+                            &configuration.bytes,
+                            &root,
+                            old,
+                            destination,
+                        )
+                    {
+                        missing_proofs.push(proof);
                     } else {
-                        "retained generation"
-                    };
-                    return Err(blocked(&format!(
+                        let location = if root == source {
+                            "registered source"
+                        } else {
+                            "retained generation"
+                        };
+                        return Err(blocked(&format!(
                         "deployment input ownership cannot be established from its declaration for {deployment_id} ({location})"
                     ))
                     .with_detail(format!(
@@ -131,6 +152,7 @@ pub(super) fn configuration_inputs(
                         reference.diagnostic()
                     ))
                     .into());
+                    }
                 }
             }
         }
@@ -163,7 +185,7 @@ pub(super) fn configuration_inputs(
                 None
             };
             let Some(evidence) = evidence.or(extra.as_ref()) else {
-                missing_required |= required || root_test_bound;
+                missing_component_input |= required || root_test_bound;
                 continue;
             };
             if relative != Path::new(".devcoordinator.toml")
@@ -182,10 +204,16 @@ pub(super) fn configuration_inputs(
             test_roots.push(root);
         }
     }
-    if !test_roots.is_empty() && missing_required && !allow_stopped_rebind {
+    if !test_roots.is_empty()
+        && (missing_generation
+            || missing_source_config
+            || !missing_generation_configs.is_empty()
+            || missing_component_input)
+        && !allow_stopped_rebind
+    {
         return Err(blocked(
             "test-only reference has missing applied or rollback deployment inputs",
-        )
+        ).with_detail(format!("Deployment {deployment_id}. Missing generation record: {missing_generation}, registered declaration: {missing_source_config}, generation declarations: {missing_generation_configs:?}, component input: {missing_component_input}."))
         .into());
     }
     if !test_roots.is_empty() {
@@ -232,8 +260,13 @@ pub(super) fn configuration_inputs(
             }
         }
     }
+    let pinned_missing_argument = !missing_proofs.is_empty();
+    if pinned_missing_argument {
+        snapshots.push(serde_json::json!(["absent_argument", missing_proofs]));
+    }
     Ok(ConfigurationInputs {
         application_bound,
+        pinned_missing_argument,
         test_roots,
         fingerprint: digest(&serde_json::json!({"version":1,"inputs":snapshots})),
     })
@@ -355,6 +388,7 @@ mod tests {
                 "service",
                 "worktree",
                 &moving,
+                None,
                 None,
                 false,
             )

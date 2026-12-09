@@ -818,9 +818,10 @@ impl PreparedNative {
         Ok(format!("fs:{}:{}", alias.dev(), alias.ino()))
     }
 
-    fn draft_policy(&self) -> consumers::DraftPolicy<'_> {
+    fn draft_policy<'a>(&'a self, destination: &'a Path) -> consumers::DraftPolicy<'a> {
         consumers::DraftPolicy {
             enabled: self.allow_unapplied_draft,
+            destination: Some(destination),
             inputs: self.deployment_inputs.as_ref(),
             scoped_configuration: self.scoped_configuration_inputs,
             test_references: None,
@@ -1375,7 +1376,7 @@ fn inactive_at(
         native.moves_repository_root,
         Some(physical_target),
         native.allow_compose_rebind,
-        native.draft_policy(),
+        native.draft_policy(Path::new(&receipt.new_path)),
     )?;
     consumers::assert_supported(&observed, &native.consumers).map_err(DatabaseError::Domain)?;
     let old = Path::new(&receipt.old_path);
@@ -1600,7 +1601,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,destination:Some(&new),inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1898,6 +1899,7 @@ impl Registry {
                     request.allow_stopped_compose_rebind,
                     consumers::DraftPolicy {
                         enabled: true,
+                        destination: Some(&new),
                         inputs: self.deployment_inputs.as_ref(),
                         scoped_configuration: true,
                         test_references: Some(&test_input_references),
@@ -1946,7 +1948,11 @@ impl Registry {
         let test_input_references = test_input_references
             .into_inner()
             .map_err(|_| blocked("test input snapshot is unavailable"))?;
-        if copied && !test_input_references.is_empty() {
+        if copied
+            && test_input_references
+                .iter()
+                .any(|reference| !reference.roots.is_empty())
+        {
             return Err(blocked(
                 "retained test-only input references require an inode-preserving same-volume relocation and an explicit compatible locator",
             ));
@@ -2267,7 +2273,7 @@ impl Registry {
             // The final consumer snapshot below compares against the independent pre-walk snapshot.
             // Check storage while holding the same admission lock, then collect each native binding once.
             inactive_resources(connection,&request.repository_id,native.moves_repository_root,&affected)?;
-            let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy())?;
+            let observed=consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,native.moves_repository_root,None,native.allow_compose_rebind,native.draft_policy(&new))?;
             consumers::assert_supported(&observed,&native.consumers).map_err(DatabaseError::Domain)?;
             if let Some(proof)=&native.retention_receipt {
                 crate::storage::evidence::expired_run::unchanged(connection,proof)?;
@@ -2664,7 +2670,9 @@ impl Registry {
                         stored.native.moves_repository_root,
                         Some(Path::new(&stored.receipt.new_path)),
                         stored.native.allow_compose_rebind,
-                        stored.native.draft_policy(),
+                        stored
+                            .native
+                            .draft_policy(Path::new(&stored.receipt.new_path)),
                     )
                 }
             })
@@ -2721,7 +2729,9 @@ impl Registry {
                         stored.native.moves_repository_root,
                         Some(Path::new(&stored.receipt.new_path)),
                         stored.native.allow_compose_rebind,
-                        stored.native.draft_policy(),
+                        stored
+                            .native
+                            .draft_policy(Path::new(&stored.receipt.new_path)),
                     )
                 }
             })
@@ -2753,7 +2763,7 @@ impl Registry {
             validate_project_destinations(connection,receipt)?;
             let new=Path::new(&receipt.new_path);let old=Path::new(&receipt.old_path);
             if stored.native.fingerprint_version>=3 {
-                consumers::rebind_stopped(connection,&receipt.repository_id,&receipt.worktree_id,old,new,stored.native.moves_repository_root,&stored.native.consumers,stored.native.allow_compose_rebind,stored.native.draft_policy())?;
+                consumers::rebind_stopped(connection,&receipt.repository_id,&receipt.worktree_id,old,new,stored.native.moves_repository_root,&stored.native.consumers,stored.native.allow_compose_rebind,stored.native.draft_policy(new))?;
             }
             let changed=connection.execute("UPDATE worktrees SET worktree_path=$1 WHERE worktree_id=$2 AND repository_id=$3 AND worktree_path=$4",(&receipt.new_path,&receipt.worktree_id,&receipt.repository_id,&receipt.old_path))?;
             if changed!=1 {return Err(blocked("registered source path changed before relocation commit").into());}

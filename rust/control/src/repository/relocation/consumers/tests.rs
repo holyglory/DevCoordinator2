@@ -79,6 +79,71 @@ fn native_idle_worktree_ignores_unrelated_active_and_retained_deployment() {
             })
             .unwrap();
     }
+    #[cfg(target_os = "linux")]
+    {
+        let absent_alias = world.sibling.join("optional");
+        let destination = world.old.with_file_name("destination");
+        let declaration = world.sibling.join(".devcoordinator.toml");
+        std::os::unix::fs::symlink("missing", &absent_alias).unwrap();
+        std::fs::write(&declaration, "schema=999\nargument='optional'\n").unwrap();
+        let captured = std::sync::Mutex::new(Vec::new());
+        let observe = |expected: Option<&[TestReference]>| {
+            world.database.read(|connection| {
+                collect_with_draft(
+                    connection,
+                    "r-consumers",
+                    "w-idle",
+                    &world.old,
+                    false,
+                    None,
+                    false,
+                    DraftPolicy {
+                        scoped_configuration: true,
+                        destination: Some(&destination),
+                        test_references: Some(&captured),
+                        expected_test_references: expected,
+                        ..Default::default()
+                    },
+                )
+            })
+        };
+        assert!(observe(None).unwrap().is_empty());
+        let witnesses = captured.lock().unwrap().clone();
+        assert_eq!(witnesses.len(), 1);
+        assert!(witnesses[0].roots.is_empty());
+        assert!(observe(Some(&witnesses)).unwrap().is_empty());
+        std::fs::rename(&world.old, &destination).unwrap();
+        assert!(observe(Some(&witnesses)).unwrap().is_empty());
+        std::fs::rename(&destination, &world.old).unwrap();
+        std::fs::rename(&absent_alias, world.sibling.join("retired-link")).unwrap();
+        std::os::unix::fs::symlink("also-missing", &absent_alias).unwrap();
+        assert!(
+            observe(Some(&witnesses)).is_err(),
+            "a changed lookup requires a fresh plan"
+        );
+        for (name, target) in [
+            ("into-source", &world.old),
+            ("into-destination", &destination),
+        ] {
+            std::os::unix::fs::symlink(target, world.sibling.join(name)).unwrap();
+            std::fs::write(
+                &declaration,
+                format!("schema=999\narguments=['optional','{name}/child']\n"),
+            )
+            .unwrap();
+            assert!(
+                observe(None).is_err(),
+                "later real or future path must still refuse"
+            );
+        }
+        std::fs::remove_file(&absent_alias).unwrap();
+        std::os::unix::fs::symlink("optional", &absent_alias).unwrap();
+        std::fs::write(&declaration, "schema=999\nargument='optional'\n").unwrap();
+        assert!(
+            observe(None).is_err(),
+            "a loop is not a proven missing path"
+        );
+    }
 }
 
 #[test]
