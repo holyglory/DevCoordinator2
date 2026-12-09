@@ -79,15 +79,20 @@ impl Reference {
 }
 
 pub(super) fn bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
-    reference(bytes, root, old, false).is_some()
+    reference(bytes, root, old, false, None).is_some()
 }
 
 pub(super) fn scoped_bound(bytes: &[u8], root: &Path, old: &Path) -> bool {
-    scoped_reference(bytes, root, old).is_some()
+    scoped_reference(bytes, root, old, None).is_some()
 }
 
-pub(super) fn scoped_reference(bytes: &[u8], root: &Path, old: &Path) -> Option<Reference> {
-    reference(bytes, root, old, true)
+pub(super) fn scoped_reference(
+    bytes: &[u8],
+    root: &Path,
+    old: &Path,
+    relocated: Option<&Path>,
+) -> Option<Reference> {
+    reference(bytes, root, old, true, relocated)
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -143,6 +148,69 @@ pub(super) fn missing_argument_proof(
     (!hits.is_empty()).then(|| digest(&serde_json::json!(hits)))
 }
 
+/// A configuration can reach the source through an installed skill link. Pin
+/// each external test argument to the same relative target and native object
+/// before and after the move. Missing tails retain their closest existing parent.
+pub(super) fn test_alias_fingerprint(
+    bytes: &[u8],
+    root: &Path,
+    old: &Path,
+    physical: &Path,
+) -> Result<Option<String>, DatabaseError> {
+    if root.starts_with(old) {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut targets = std::collections::BTreeMap::new();
+    for token in tokens(&text)
+        .filter(|token| !token.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let path = root.join(token);
+        if path.starts_with(old) {
+            continue;
+        }
+        let Ok(resolved) = crate::repository_config::canonicalize_allow_missing(&path) else {
+            continue;
+        };
+        let Ok(relative) = resolved.strip_prefix(physical) else {
+            continue;
+        };
+        let mut existing = resolved.as_path();
+        let metadata = loop {
+            match std::fs::metadata(existing) {
+                Ok(metadata) => break metadata,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && existing != physical =>
+                {
+                    existing = existing.parent().expect("contained target has a parent")
+                }
+                Err(_) => {
+                    return Err(
+                        blocked("the resolved deployment test target is unavailable").into(),
+                    );
+                }
+            }
+        };
+        let anchor = existing
+            .strip_prefix(physical)
+            .expect("contained existing parent");
+        targets.insert(
+            token,
+            (
+                relative.to_owned(),
+                anchor.to_owned(),
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid(),
+            ),
+        );
+    }
+    Ok((!targets.is_empty()).then(|| digest(&serde_json::json!(targets))))
+}
+
 fn normalized(candidate: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for part in candidate.components() {
@@ -157,7 +225,13 @@ fn normalized(candidate: &Path) -> PathBuf {
     normalized
 }
 
-fn reference(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> Option<Reference> {
+fn reference(
+    bytes: &[u8],
+    root: &Path,
+    old: &Path,
+    bare_relative: bool,
+    relocated: Option<&Path>,
+) -> Option<Reference> {
     let text = String::from_utf8_lossy(bytes);
     if text_bound(&text, old) {
         return Some(Reference::Literal);
@@ -185,7 +259,9 @@ fn reference(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> Opti
                 return None;
             }
             match crate::repository_config::canonicalize_allow_missing(&normalized) {
-                Ok(path) => path.starts_with(old).then_some(Reference::Resolved),
+                Ok(path) => (path.starts_with(old)
+                    || relocated.is_some_and(|p| path.starts_with(p)))
+                .then_some(Reference::Resolved),
                 Err(()) => unresolved_reference(&normalized),
             }
         })
@@ -428,7 +504,7 @@ pub(super) fn verify(
                     Ok(view) => match (owned_environment, external_reads) {
                         (Some(environment), _) => environment.application_bound(&view, &root, old),
                         (_, Some(reads)) => reads.application_bound(&view, &root, old),
-                        _ => super::scoped_inputs::application_bound(&view, &root, old),
+                        _ => super::scoped_inputs::application_bound(&view, &root, old, None),
                     },
                     Err(_) if allow_stopped_rebind => false,
                     Err(_) => {

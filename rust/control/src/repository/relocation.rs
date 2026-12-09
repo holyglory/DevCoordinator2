@@ -633,6 +633,8 @@ struct PreparedNative {
     module_group: Option<cohort::Plan>,
     #[serde(default)]
     scoped_configuration_inputs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pin_test_aliases: bool,
     #[serde(default)]
     test_input_references: Vec<consumers::TestReference>,
     #[serde(default)]
@@ -824,6 +826,7 @@ impl PreparedNative {
             destination: Some(destination),
             inputs: self.deployment_inputs.as_ref(),
             scoped_configuration: self.scoped_configuration_inputs,
+            pin_test_aliases: self.pin_test_aliases,
             test_references: None,
             expected_test_references: self
                 .scoped_configuration_inputs
@@ -1614,7 +1617,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,destination:Some(&new),inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,destination:Some(&new),inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,pin_test_aliases:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1915,6 +1918,7 @@ impl Registry {
                         destination: Some(&new),
                         inputs: self.deployment_inputs.as_ref(),
                         scoped_configuration: true,
+                        pin_test_aliases: true,
                         test_references: Some(&test_input_references),
                         expected_test_references: None,
                         allow_unbound_failed_process: true,
@@ -2177,6 +2181,7 @@ impl Registry {
             deployment_inputs: self.deployment_inputs.clone(),
             module_group,
             scoped_configuration_inputs: !copied,
+            pin_test_aliases: !copied,
             test_input_references,
             retained_history,
             allow_unbound_failed_process: !copied,

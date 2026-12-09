@@ -22,18 +22,24 @@ pub(super) fn application_bound(
     view: &crate::repository_config::DeploymentInputView,
     root: &Path,
     old: &Path,
+    relocated: Option<&Path>,
 ) -> bool {
-    inputs::scoped_bound(
+    inputs::scoped_reference(
         &serde_json::to_vec(&view.application).expect("configuration is serializable"),
         root,
         old,
-    ) || view.specification.components.iter().any(|component| {
-        inputs::scoped_bound(
-            &serde_json::to_vec(component).expect("component is serializable"),
-            &root.join(&component.cwd),
-            old,
-        )
-    })
+        relocated,
+    )
+    .is_some()
+        || view.specification.components.iter().any(|component| {
+            inputs::scoped_reference(
+                &serde_json::to_vec(component).expect("component is serializable"),
+                &root.join(&component.cwd),
+                old,
+                relocated,
+            )
+            .is_some()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -48,8 +54,13 @@ pub(super) fn configuration_inputs(
     old: &Path,
     destination: Option<&Path>,
     relocated: Option<&Path>,
+    pin_test_aliases: bool,
     allow_stopped_rebind: bool,
 ) -> Result<ConfigurationInputs, DatabaseError> {
+    let physical_target = relocated.filter(|_| pin_test_aliases);
+    let bound = |bytes: &[u8], root: &Path| {
+        inputs::scoped_reference(bytes, root, old, physical_target).is_some()
+    };
     let mut application_bound = false;
     let mut missing_proofs = Vec::new();
     let mut test_roots = Vec::new();
@@ -78,14 +89,15 @@ pub(super) fn configuration_inputs(
                 if relative != Path::new(".devcoordinator.toml")
                     && let Some(bytes) =
                         inputs::read(&relocated_path(&root.join(relative), old, relocated))?
-                    && inputs::scoped_bound(&bytes, &root, old)
+                    && bound(&bytes, &root)
                 {
                     application_bound = true;
                 }
             }
             continue;
         };
-        let raw_reference = inputs::scoped_reference(&configuration.bytes, &root, old);
+        let raw_reference =
+            inputs::scoped_reference(&configuration.bytes, &root, old, physical_target);
         let raw_bound = raw_reference.is_some();
         let view =
             crate::repository_config::deployment_input_view(&physical, &configuration.bytes, name);
@@ -107,15 +119,29 @@ pub(super) fn configuration_inputs(
                     }
                 } else {
                     referenced.extend(inputs::files(&view.specification.canonical(source_kind))?);
-                    application_bound |= self::application_bound(&view, &root, old);
+                    application_bound |=
+                        self::application_bound(&view, &root, old, physical_target);
                     if raw_bound && !application_bound {
-                        root_test_bound = view.tests.as_ref().is_some_and(|tests| {
-                            inputs::scoped_bound(
-                                &serde_json::to_vec(tests).expect("configuration is serializable"),
-                                &root,
-                                old,
-                            )
-                        });
+                        if let Some(tests) = &view.tests {
+                            let tests =
+                                serde_json::to_vec(tests).expect("configuration is serializable");
+                            root_test_bound = bound(&tests, &root);
+                            if root_test_bound
+                                && pin_test_aliases
+                                && let Some(alias) = inputs::test_alias_fingerprint(
+                                    &tests,
+                                    &root,
+                                    old,
+                                    physical_target.unwrap_or(old),
+                                )?
+                            {
+                                snapshots.push(serde_json::json!([
+                                    "resolved_test_aliases",
+                                    root,
+                                    alias
+                                ]));
+                            }
+                        }
                         // An unclassified token (including an opaque declaration)
                         // keeps the original conservative application guard.
                         if !root_test_bound {
@@ -189,8 +215,8 @@ pub(super) fn configuration_inputs(
                 continue;
             };
             if relative != Path::new(".devcoordinator.toml")
-                && (inputs::scoped_bound(&evidence.bytes, &root, old)
-                    || inputs::scoped_bound(&evidence.bytes, logical.parent().unwrap(), old))
+                && (bound(&evidence.bytes, &root)
+                    || bound(&evidence.bytes, logical.parent().unwrap()))
             {
                 application_bound = true;
             }
@@ -365,6 +391,87 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn retained_test_alias_preserves_the_original_target_after_exchange() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let deployment = base.join("deployment");
+        let old = base.join("old");
+        let new = base.join("new");
+        let installed = base.join("installed-skill");
+        std::fs::create_dir(&deployment).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        for name in ["skill", "different-skill"] {
+            std::fs::create_dir(old.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(old.join("skill"), &installed).unwrap();
+        let contents = format!(
+            "schema=2\n[test.qa]\n[[test.qa.check]]\nname='probe'\ntier='development'\ncommand=['/usr/bin/true','{}']\n[deployment.site]\nsource='worktree'\ncomponents=['web']\n[deployment.site.component.web]\ntype='process'\ncommand=['/usr/bin/true']\n",
+            installed.display()
+        );
+        std::fs::write(deployment.join(".devcoordinator.toml"), &contents).unwrap();
+        let view = crate::repository_config::deployment_input_view(
+            &deployment,
+            contents.as_bytes(),
+            "site",
+        )
+        .unwrap();
+        let spec = view.specification.canonical("worktree");
+        let observe = |relocated: Option<&Path>, pinned| {
+            configuration_inputs(
+                &deployment,
+                &[],
+                &[],
+                &spec,
+                "d-fixture",
+                "site",
+                "worktree",
+                &old,
+                Some(&new),
+                relocated,
+                pinned,
+                false,
+            )
+            .unwrap()
+        };
+        let before = observe(None, true);
+        assert_eq!(
+            before.test_roots.as_slice(),
+            std::slice::from_ref(&deployment)
+        );
+        assert!(!before.application_bound);
+        std::fs::rename(&old, &new).unwrap();
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+        let after = observe(Some(&new), true);
+        assert_eq!(before.test_roots, after.test_roots);
+        assert_eq!(before.fingerprint, after.fingerprint);
+        assert!(!after.application_bound);
+        assert!(
+            observe(Some(&new), false).test_roots.is_empty(),
+            "old receipt interpretation remains available"
+        );
+        std::fs::remove_file(&installed).unwrap();
+        std::os::unix::fs::symlink(old.join("different-skill"), &installed).unwrap();
+        let changed = observe(Some(&new), true);
+        assert_eq!(before.test_roots, changed.test_roots);
+        assert_ne!(
+            before.fingerprint, changed.fingerprint,
+            "an alias redirected within the same checkout changes the proof"
+        );
+        std::fs::write(
+            deployment.join(".devcoordinator.toml"),
+            contents.replace(
+                "command=['/usr/bin/true']",
+                &format!("command=['/usr/bin/true','{}']", installed.display()),
+            ),
+        )
+        .unwrap();
+        assert!(
+            observe(Some(&new), true).application_bound,
+            "a running component reading the alias retains its application protection"
+        );
+    }
+
+    #[test]
     fn unrelated_malformed_declaration_distinguishes_impossible_arguments_from_references() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
@@ -390,6 +497,7 @@ mod tests {
                 &moving,
                 None,
                 None,
+                false,
                 false,
             )
         };
