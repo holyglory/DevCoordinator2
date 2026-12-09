@@ -226,6 +226,12 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        // A failed fixture can have already retired its Docker volume path.
+        // Exiting the private child namespace drops its mounts and the host
+        // parent always performs its own marker-bound unit cleanup.
+        if std::thread::panicking() {
+            return;
+        }
         self.release_volume();
         unmount(if self.moved { &self.new } else { &self.old });
         unmount(Path::new("/etc/fstab"));
@@ -330,8 +336,21 @@ impl Host {
 #[test]
 #[ignore = "root PID1 namespace, real Git/PostgreSQL/Docker/systemd; reserved 30750-30799 and 172.16.250.0/24"]
 fn real_stopped_compose_retargets_a_bind_across_parent_devices_and_rolls_back() {
+    mounted_journey(CASE, false);
+}
+
+#[test]
+#[ignore = "root PID1 namespace, real Git/PostgreSQL/Docker/systemd; reserved 30750-30799 and 172.16.250.0/24"]
+fn already_absent_database_keeps_its_volume_and_dependency_bindings() {
+    mounted_journey(
+        "repository::relocation::tests::mounted_compose::already_absent_database_keeps_its_volume_and_dependency_bindings",
+        true,
+    );
+}
+
+fn mounted_journey(case: &str, missing: bool) {
     if std::env::var_os(ROOT).is_some() {
-        super::compose_journey::journeys(true);
+        super::compose_journey::journeys(true, missing);
         return;
     }
     caller();
@@ -369,7 +388,7 @@ fn real_stopped_compose_retargets_a_bind_across_parent_devices_and_rolls_back() 
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            CASE,
+            case,
             "--ignored",
             "--test-threads=1",
             "--nocapture",

@@ -720,10 +720,10 @@ fn verify_inactive_finite_compose_alias() {
 #[test]
 #[ignore = "requires root Git/PostgreSQL/Docker fixtures and reserved 30750-30799 / 172.16.250.0/24"]
 fn real_compose_bind_rebind_preserves_layers_data_generations_and_recovers_lost_reply() {
-    journeys(false);
+    journeys(false, false);
 }
 
-pub(super) fn journeys(mounted: bool) {
+pub(super) fn journeys(mounted: bool, missing: bool) {
     for &restore in if mounted {
         &[false][..]
     } else {
@@ -856,6 +856,8 @@ pub(super) fn journeys(mounted: bool) {
         );
         if let Some(binding) = &binding {
             binding.assert_container(&world.old, &original);
+        }
+        if missing {
             exec(
                 &service_id(&original_project, "bridge_worker"),
                 "printf dormant > /stored/original-data",
@@ -864,7 +866,7 @@ pub(super) fn journeys(mounted: bool) {
         deployments
             .control("stop", None, None, Some(&id), None, &world.caller)
             .unwrap();
-        if mounted {
+        if missing {
             // Its durable data still exists after the originally stopped
             // service is removed outside Compose, just like a missing database.
             DockerCli::system()
@@ -1029,7 +1031,7 @@ pub(super) fn journeys(mounted: bool) {
         );
         let replacement_project = cleanup.projects.last().unwrap().clone();
         let replacement = one(&replacement_project);
-        if mounted {
+        if missing {
             let ids = DockerCli::system()
                 .compose_container_ids(&replacement_project)
                 .unwrap();
@@ -1173,60 +1175,65 @@ pub(super) fn journeys(mounted: bool) {
                     .unwrap(),
                 metadata
             );
-            deployments
-                .control("start", None, None, Some(&id), None, &world.caller)
-                .unwrap();
-            exec(
-                &replacement,
-                "test \"$(cat /layer-preserved)\" = valuable-container-layer; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data; test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts",
-            );
-            if let Some(binding) = &binding {
-                binding.assert_container(&world.new, &replacement);
-            }
-            assert_eq!(
-                store
-                    .compose_completions(&id, "stack", prior.current_generation.unwrap())
-                    .unwrap(),
-                finite_receipts,
-                "native execution IDs and timestamps remain the original successful receipts"
-            );
-            assert_eq!(
-                store.generation(&id, previous.number).unwrap().unwrap(),
-                previous,
-                "the actual previous immutable generation remains intact"
-            );
-            assert_eq!(
-                std::fs::read_to_string(previous.path.join("readonly/config")).unwrap(),
-                "read-only configuration\n"
-            );
-            assert_eq!(
-                std::fs::read_to_string(previous.path.join("data/valuable")).unwrap(),
-                "bind-data"
-            );
-            assert_eq!(
-                std::fs::read(world.new.join("data/finite-runs")).unwrap(),
-                finite_runs,
-                "rebind and start must not rerun finite work"
-            );
-            assert!(
-                !DockerCli::system().exec_ok(
+            // A plain start requires all previously configured services to
+            // exist. The absent case remains stopped until a subsequent normal
+            // rollback explicitly requests a full Compose apply.
+            if !missing {
+                deployments
+                    .control("start", None, None, Some(&id), None, &world.caller)
+                    .unwrap();
+                exec(
                     &replacement,
-                    &["touch".into(), "/readonly/not-allowed".into()],
-                    Duration::from_secs(30),
-                ),
-                "the read-only bind remains read-only"
-            );
-            deployments
-                .control("stop", None, None, Some(&id), None, &world.caller)
-                .unwrap();
-            assert_eq!(
-                DockerCli::system()
-                    .inspect(&original)
-                    .unwrap()
-                    .pointer("/State/Running")
-                    .and_then(serde_json::Value::as_bool),
-                Some(false)
-            );
+                    "test \"$(cat /layer-preserved)\" = valuable-container-layer; test \"$(cat /data/valuable)\" = bind-data; test \"$(cat /var/lib/postgresql/data/valuable)\" = named-data; test \"$FIXTURE_PRIVATE\" = fixture-private-value-must-not-enter-receipts",
+                );
+                if let Some(binding) = &binding {
+                    binding.assert_container(&world.new, &replacement);
+                }
+                assert_eq!(
+                    store
+                        .compose_completions(&id, "stack", prior.current_generation.unwrap())
+                        .unwrap(),
+                    finite_receipts,
+                    "native execution IDs and timestamps remain the original successful receipts"
+                );
+                assert_eq!(
+                    store.generation(&id, previous.number).unwrap().unwrap(),
+                    previous,
+                    "the actual previous immutable generation remains intact"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(previous.path.join("readonly/config")).unwrap(),
+                    "read-only configuration\n"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(previous.path.join("data/valuable")).unwrap(),
+                    "bind-data"
+                );
+                assert_eq!(
+                    std::fs::read(world.new.join("data/finite-runs")).unwrap(),
+                    finite_runs,
+                    "rebind and start must not rerun finite work"
+                );
+                assert!(
+                    !DockerCli::system().exec_ok(
+                        &replacement,
+                        &["touch".into(), "/readonly/not-allowed".into()],
+                        Duration::from_secs(30),
+                    ),
+                    "the read-only bind remains read-only"
+                );
+                deployments
+                    .control("stop", None, None, Some(&id), None, &world.caller)
+                    .unwrap();
+                assert_eq!(
+                    DockerCli::system()
+                        .inspect(&original)
+                        .unwrap()
+                        .pointer("/State/Running")
+                        .and_then(serde_json::Value::as_bool),
+                    Some(false)
+                );
+            }
             let origin = store
                 .generation_origin(&id, previous.number)
                 .unwrap()
@@ -1267,7 +1274,7 @@ pub(super) fn journeys(mounted: bool) {
                 .rollback(None, None, Some(&id), &world.caller)
                 .unwrap();
             assert_eq!(rolled.state, "running");
-            if mounted {
+            if missing {
                 exec(
                     &service_id(&replacement_project, "bridge_worker"),
                     "test \"$(cat /stored/original-data)\" = dormant",
