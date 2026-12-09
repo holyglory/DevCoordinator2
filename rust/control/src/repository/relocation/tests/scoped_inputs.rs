@@ -228,6 +228,34 @@ fn frozen_qa_reference_journey(historic: bool) {
         unschedulable.as_bytes()
     );
     write_owned(current.path.join(".devcoordinator.toml"), &original_current);
+    // A surviving generation may carry an older declaration schema. A
+    // disjoint missing link there must not stop this live sibling's move.
+    let optional = current.path.join("optional-tool");
+    std::os::unix::fs::symlink("missing-tool", &optional).unwrap();
+    write_owned(
+        current.path.join(".devcoordinator.toml"),
+        "schema=999\nargument='optional-tool'\n",
+    );
+    let mut optional_request = request.clone();
+    optional_request.idempotency_key = "opaque-generation-disjoint-missing".into();
+    let prepared = world
+        .registry
+        .relocate_prepare(optional_request, &world.caller)
+        .unwrap();
+    assert!(prepared.pending_deployments.is_empty());
+    assert!(
+        world
+            .registry
+            .ensure_test_input_execution_available(&current.path)
+            .is_ok()
+    );
+    let cancelled = world
+        .registry
+        .relocate_cancel(World::reference(&prepared), &world.caller)
+        .unwrap();
+    request.expected_checkout_revision = cancelled.checkout_revision;
+    std::fs::remove_file(optional).unwrap();
+    write_owned(current.path.join(".devcoordinator.toml"), &original_current);
     let historical_qa =
         [current.path.clone(), previous.path.clone()].map(|path| historical_reader(&path));
     let capacity = crate::capacity::CapacityBroker::new(

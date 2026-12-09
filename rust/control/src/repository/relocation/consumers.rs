@@ -5,6 +5,18 @@ mod draft;
 mod external_reads;
 mod inactive_finite_compose;
 mod inputs;
+#[cfg(target_os = "linux")]
+mod missing_argument;
+#[cfg(not(target_os = "linux"))]
+mod missing_argument {
+    pub(super) fn prove(
+        _: &std::path::Path,
+        _: &std::path::Path,
+        _: &std::path::Path,
+    ) -> Option<String> {
+        None
+    }
+}
 mod native;
 mod owned_environment;
 mod scoped_inputs;
@@ -15,6 +27,7 @@ pub(super) use scoped_inputs::TestReference;
 #[derive(Clone, Copy, Default)]
 pub(super) struct DraftPolicy<'a> {
     pub enabled: bool,
+    pub destination: Option<&'a Path>,
     pub inputs: Option<&'a DeploymentInputContext>,
     pub scoped_configuration: bool,
     pub test_references: Option<&'a std::sync::Mutex<Vec<TestReference>>>,
@@ -463,6 +476,7 @@ pub(super) fn collect_for_at(
                 &name,
                 &source,
                 old,
+                draft_policy.destination,
                 relocated,
                 allow_compose_rebind,
             )?)
@@ -493,7 +507,7 @@ pub(super) fn collect_for_at(
             || configuration_bound
             || native::references(&components, old)?;
         if let Some(scoped) = scoped
-            && !scoped.test_roots.is_empty()
+            && (!scoped.test_roots.is_empty() || scoped.pinned_missing_argument)
         {
             for root in &scoped.test_roots {
                 scoped_inputs::quiet_test_input(&relocated_path(root, old, relocated))?;
@@ -812,10 +826,9 @@ pub(super) fn collect_for_at(
     if let Some(expected) = draft_policy.expected_test_references
         && test_references != expected
     {
-        return Err(blocked(
-            "test-only deployment input identity changed after relocation preparation",
-        )
-        .into());
+        return Err(
+            blocked("deployment input identity changed after relocation preparation").into(),
+        );
     }
     if let Some(output) = draft_policy.test_references {
         *output

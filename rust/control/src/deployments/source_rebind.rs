@@ -15,6 +15,8 @@ const REBIND_DOCKER_TIME: Duration = Duration::from_secs(60 * 60);
 #[derive(Clone, Serialize, Deserialize)]
 struct Payload {
     path: PathBuf,
+    #[serde(default)]
+    named_volume: bool,
     fingerprint: String,
 }
 
@@ -489,10 +491,11 @@ impl Deployments {
             ),
             env_files: Vec::new(),
         };
-        let services = component
-            .containers
-            .iter()
-            .map(|container| container.service.clone())
+        let services = recipe["services"]
+            .as_object()
+            .ok_or_else(|| failed("prepared Compose services are missing"))?
+            .keys()
+            .cloned()
             .collect::<Vec<_>>();
         self.docker
             .compose_create_stopped(&context, &services, Some(Arc::new(Mutex::new(file))))
@@ -521,6 +524,11 @@ impl Deployments {
         journal: &mut Journal,
         caller: &Caller,
     ) -> Result<(), ProtocolError> {
+        if journal.phase == "awaiting_freeze" {
+            return Err(failed(
+                "this stopped Compose binding has not been frozen or replaced; retry freeze on the original source or cancel the prepared relocation",
+            ));
+        }
         self.verify_source_rebind_metadata(journal)?;
         for component in journal.bindings.clone() {
             native::verify_payloads(&component, state, false)?;

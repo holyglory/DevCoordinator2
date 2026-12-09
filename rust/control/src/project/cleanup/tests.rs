@@ -433,7 +433,18 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
     let destination = fixture.checkout.join("public-translations");
     copy_translation_fixture(&source, &destination);
+    // Real catalogs are larger than the generic 64 KiB Git command budget.
+    let full_catalog = serde_json::json!({"app.title": "Circuits".repeat(32 * 1024)}).to_string();
     for (path, contents) in [
+        (
+            "locales/messages/en.json",
+            r#"{"app.title":"Circuit viewer"}"#,
+        ),
+        ("locales/messages/fr-CA.json", full_catalog.as_str()),
+        (
+            "locales/messages/sr-Cyrl.json",
+            r#"{"app.title":"Pregled"}"#,
+        ),
         (
             ".npmrc",
             "\nauto-install-peers=true\n\nstrict-peer-dependencies=false\n\n",
@@ -473,6 +484,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
             "add",
             "--",
             "public-translations",
+            "locales",
             "frontend",
             "retirement",
             ".npmrc",
@@ -987,6 +999,11 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
         "auth-credentials",
         "tracked-auth-credentials",
         "tracked-private-messages",
+        "tracked-credential-in-locale-file",
+        "tracked-nested-locale-file",
+        "tracked-non-locale-file",
+        "oversized-locale-catalog",
+        "masked-locale-catalog",
         "untracked-file-in-message-route",
         "masked-message-route-change",
         "credential-in-npm-config",
@@ -1065,6 +1082,49 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                         &["update-index", "--skip-worktree", "--", ".npmrc"],
                     );
                     fs::write(path, format!("{public}{credential}")).unwrap();
+                }
+            }
+            "tracked-credential-in-locale-file"
+            | "tracked-nested-locale-file"
+            | "tracked-non-locale-file"
+            | "oversized-locale-catalog"
+            | "masked-locale-catalog" => {
+                let (relative, contents) = match scope {
+                    "tracked-credential-in-locale-file" => {
+                        ("locales/messages/en.json", r#"{"token":"fixture-only"}"#)
+                    }
+                    "tracked-nested-locale-file" => (
+                        "locales/messages/en.json",
+                        r#"{"app.title":{"nested":"x"}}"#,
+                    ),
+                    "tracked-non-locale-file" => {
+                        ("locales/messages/inbox.json", r#"{"app.title":"Private"}"#)
+                    }
+                    _ => (
+                        "locales/messages/en.json",
+                        r#"{"app.title":"Circuit viewer"}"#,
+                    ),
+                };
+                let file = fixture.checkout.join(relative);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                if scope == "oversized-locale-catalog" {
+                    let oversized = serde_json::json!({"app.title": "x".repeat(1024 * 1024)});
+                    fs::write(&file, oversized.to_string()).unwrap();
+                } else {
+                    fs::write(&file, contents).unwrap();
+                }
+                git(&fixture.checkout, &["add", "--", relative]);
+                git(
+                    &fixture.checkout,
+                    &["commit", "-qm", "catalog control fixture"],
+                );
+                git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                if scope == "masked-locale-catalog" {
+                    git(
+                        &fixture.checkout,
+                        &["update-index", "--skip-worktree", "--", relative],
+                    );
+                    fs::write(file, "private working bytes").unwrap();
                 }
             }
             "tracked-private-messages"

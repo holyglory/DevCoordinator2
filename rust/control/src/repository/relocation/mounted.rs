@@ -65,6 +65,59 @@ fn mounted_directory(target: &Path) -> Result<(String, PathBuf, String), Protoco
     result.ok_or_else(|| blocked("the registered checkout is not mounted at the required endpoint"))
 }
 
+#[derive(Eq, PartialEq, Serialize)]
+struct VolumeMount {
+    backing: PathBuf,
+    declaration: String,
+    identity: String,
+    topology: (String, PathBuf, String),
+}
+
+/// A Compose-owned local volume can itself be a persistent bind. Pin its
+/// mounted directory and policy, then hash the same directory through the
+/// backing path with the ordinary no-cross-mount traversal.
+pub(super) fn volume_payload(path: &Path) -> Result<String, ProtocolError> {
+    let targets = storage::fs::mount_targets()?;
+    if !targets.iter().any(|entry| entry == path) {
+        return super::preserved_payload_fingerprint(path);
+    }
+
+    fn witness(path: &Path) -> Result<VolumeMount, ProtocolError> {
+        let (source, declaration) = persistent_checkout_bind(path)?.ok_or_else(|| {
+            blocked("mounted named volume requires its existing persistent local bind")
+        })?;
+        let identity = directory_identity(path)?;
+        if path.starts_with(&source)
+            || source.starts_with(path)
+            || directory_identity(&source)? != identity
+            || storage::fs::mount_targets()?
+                .iter()
+                .any(|entry| entry != path && entry.starts_with(path))
+        {
+            return Err(blocked(
+                "named volume mount and backing must select the same unshadowed directory",
+            ));
+        }
+        Ok(VolumeMount {
+            backing: source,
+            declaration,
+            identity,
+            topology: mounted_directory(path)?,
+        })
+    }
+
+    let before = witness(path)?;
+    let content = super::preserved_payload_fingerprint(&before.backing)?;
+    if witness(path)? != before {
+        return Err(blocked(
+            "named volume mount changed during payload verification",
+        ));
+    }
+    let bytes = serde_json::to_vec(&("persistent-compose-volume-v1", before, content))
+        .map_err(|_| blocked("named volume mount proof is unavailable"))?;
+    Ok(storage::hash(&bytes))
+}
+
 fn parent(path: &Path) -> Result<&Path, ProtocolError> {
     path.parent()
         .ok_or_else(|| blocked("checkout bind endpoint has no parent"))

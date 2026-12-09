@@ -593,6 +593,47 @@ fn real_storage_interest_prefilter_preserves_every_existing_protection() {
             );
         }
     }
+    // Rebuilding an output can reuse its catalog ID. Its old partial job
+    // finished this item, while other items in that same job stayed blocked.
+    for (case, refusal) in [
+        ("returned", false),
+        ("same-revision", true),
+        ("active-job", true),
+        ("different-job-receipt", true),
+        ("unconfirmed-removal", true),
+        ("locked", true),
+        ("leased", true),
+    ] {
+        world.database.transaction(|connection| {
+            let item = serde_json::json!({"artifact_id":"guard-artifact","status":"removed","removed_at_ms":12});
+            let mut job = serde_json::json!({"job_id":"guard-job","kind":"cleanup","state":"partial","completed_at_ms":15,"receipts":[item]});
+            if case == "different-job-receipt" { job["receipts"][0]["artifact_id"]="another-item".into(); }
+            if case == "active-job" { job["state"]="running".into(); }
+            let mut stored = item.clone();
+            if case == "unconfirmed-removal" { stored["removed_at_ms"]=serde_json::Value::Null; job["receipts"][0]=stored.clone(); }
+            connection.execute("DELETE FROM storage_resource_locks WHERE job_id='guard-job'",[])?;
+            connection.execute("DELETE FROM storage_leases WHERE lease_id='guard-lease'",[])?;
+            connection.execute("DELETE FROM storage_item_receipts WHERE job_id='guard-job'",[])?;
+            connection.execute("UPDATE storage_artifacts SET kind='build_output',repository_id=$1,removed_at_ms=NULL,revision=$2 WHERE artifact_id='guard-artifact'",(&world.registered.repository_id,if case=="same-revision"{1_i64}else{2_i64}))?;
+            connection.execute("UPDATE storage_jobs SET state=$1,job_json=$2 WHERE job_id='guard-job'",(job["state"].as_str().unwrap(),job.to_string()))?;
+            connection.execute("INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json) VALUES('guard-job','guard-artifact',0,$1)",[stored.to_string()])?;
+            if case=="locked" { connection.execute("INSERT INTO storage_resource_locks(resource_key,job_id,exclusive) VALUES('guard-leaf','guard-job',1)",[])?; }
+            if case=="leased" { connection.execute("INSERT INTO storage_leases(lease_id,actor,lease_json,expires_at_ms) VALUES('guard-lease','fixture',$1,$2)",(serde_json::json!({"artifact_ids":["guard-artifact"],"expires_at_ms":i64::MAX}).to_string(),i64::MAX))?; }
+            Ok(())
+        }).unwrap();
+        let scoped = world
+            .database
+            .read(|c| inactive_resources(c, &world.registered.repository_id, true, &paths));
+        let repository = world
+            .database
+            .read(|c| inactive(c, &world.registered.repository_id));
+        assert_eq!(scoped.is_err(), refusal, "scoped relocation, {case}");
+        assert_eq!(
+            repository.is_err(),
+            refusal,
+            "repository relocation, {case}"
+        );
+    }
 }
 
 #[test]

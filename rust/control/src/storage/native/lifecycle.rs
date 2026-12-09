@@ -38,6 +38,7 @@ type GitProbeResult = Result<(Vec<u8>, Vec<u8>), (devcoordinator2_api::ErrorCode
 #[derive(Default)]
 struct GitProbe {
     results: std::collections::BTreeMap<GitProbeKey, GitProbeResult>,
+    source_proofs: committed_sources::Proofs,
     files: std::collections::BTreeMap<PathBuf, fs::CheckoutIndexCursor>,
     file_results: std::collections::BTreeMap<PathBuf, Option<String>>,
     used: bool,

@@ -90,6 +90,73 @@ pub(super) fn scoped_reference(bytes: &[u8], root: &Path, old: &Path) -> Option<
     reference(bytes, root, old, true)
 }
 
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '\'' | '"' | '[' | ']' | '{' | '}' | ',' | '=' | ':' | ';'
+            )
+    })
+}
+
+/// The legacy scanner stops at its first possible reference. Recheck all
+/// tokens before excusing an unresolved one, so an earlier miss cannot hide
+/// a later real dependency. Fingerprint each actual unresolved lookup.
+pub(super) fn missing_argument_proof(
+    bytes: &[u8],
+    root: &Path,
+    old: &Path,
+    new: &Path,
+) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text_bound(text, old)
+        || text_bound(text, new)
+        || root.starts_with(old)
+        || root.starts_with(new)
+    {
+        return None;
+    }
+    let mut hits = Vec::new();
+    let distinct = tokens(text)
+        .filter(|token| !token.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    for token in distinct {
+        let candidate = root.join(token);
+        let lexical = normalized(&candidate);
+        if path_bound(&candidate, old)
+            || path_bound(&candidate, new)
+            || path_bound(&lexical, old)
+            || path_bound(&lexical, new)
+        {
+            return None;
+        }
+        match crate::repository_config::canonicalize_allow_missing(&candidate) {
+            Ok(path) if path.starts_with(old) || path.starts_with(new) => return None,
+            Ok(_) => {}
+            Err(()) if unresolved_reference(&candidate).is_none() => {}
+            Err(()) => {
+                hits.push((token, super::missing_argument::prove(&candidate, old, new)?));
+            }
+        }
+    }
+    (!hits.is_empty()).then(|| digest(&serde_json::json!(hits)))
+}
+
+fn normalized(candidate: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for part in candidate.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => normalized.push(part.as_os_str()),
+        }
+    }
+    normalized
+}
+
 fn reference(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> Option<Reference> {
     let text = String::from_utf8_lossy(bytes);
     if text_bound(&text, old) {
@@ -100,43 +167,28 @@ fn reference(bytes: &[u8], root: &Path, old: &Path, bare_relative: bool) -> Opti
     if root.starts_with(old) {
         return None;
     }
-    text.split(|character: char| {
-        character.is_whitespace()
-            || matches!(
-                character,
-                '\'' | '"' | '[' | ']' | '{' | '}' | ',' | '=' | ':' | ';'
-            )
-    })
-    .filter(|token| {
-        !token.is_empty()
-            && (bare_relative
-                || token.starts_with("./")
-                || token.starts_with("../")
-                || token.starts_with('/'))
-    })
-    .find_map(|token| {
-        let candidate = root.join(token);
-        let mut normalized = PathBuf::new();
-        for part in candidate.components() {
-            match part {
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                std::path::Component::CurDir => {}
-                part => normalized.push(part.as_os_str()),
+    tokens(&text)
+        .filter(|token| {
+            !token.is_empty()
+                && (bare_relative
+                    || token.starts_with("./")
+                    || token.starts_with("../")
+                    || token.starts_with('/'))
+        })
+        .find_map(|token| {
+            let candidate = root.join(token);
+            let normalized = normalized(&candidate);
+            if path_bound(&normalized, old) {
+                return Some(Reference::Resolved);
             }
-        }
-        if path_bound(&normalized, old) {
-            return Some(Reference::Resolved);
-        }
-        if !bare_relative {
-            return None;
-        }
-        match crate::repository_config::canonicalize_allow_missing(&normalized) {
-            Ok(path) => path.starts_with(old).then_some(Reference::Resolved),
-            Err(()) => unresolved_reference(&normalized),
-        }
-    })
+            if !bare_relative {
+                return None;
+            }
+            match crate::repository_config::canonicalize_allow_missing(&normalized) {
+                Ok(path) => path.starts_with(old).then_some(Reference::Resolved),
+                Err(()) => unresolved_reference(&normalized),
+            }
+        })
 }
 
 // A regular file cannot act as a directory, and the filesystem itself enforces
