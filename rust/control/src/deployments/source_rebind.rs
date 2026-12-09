@@ -491,10 +491,11 @@ impl Deployments {
             ),
             env_files: Vec::new(),
         };
-        let services = component
-            .containers
-            .iter()
-            .map(|container| container.service.clone())
+        let services = recipe["services"]
+            .as_object()
+            .ok_or_else(|| failed("prepared Compose services are missing"))?
+            .keys()
+            .cloned()
             .collect::<Vec<_>>();
         self.docker
             .compose_create_stopped(&context, &services, Some(Arc::new(Mutex::new(file))))

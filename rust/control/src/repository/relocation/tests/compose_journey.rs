@@ -168,11 +168,13 @@ fn declaration() -> &'static str {
 fn compose(world: &World, labels: bool, external: Option<&Path>) -> String {
     let mut value = serde_json::json!({"services":{"worker":{"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["test -e /layer-preserved || printf initial-layer > /layer-preserved; test -e /data/valuable || printf bind-data > /data/valuable; test -e /var/lib/postgresql/data/valuable || printf named-data > /var/lib/postgresql/data/valuable; exec sleep 300"],"environment":{"FIXTURE_PRIVATE":"${FIXTURE_PRIVATE:?fixture secret required}"},"volumes":[{"type":"bind","source":"./readonly","target":"/readonly","read_only":true},{"type":"bind","source":"./data","target":"/data"},{"type":"volume","source":"state","target":"/var/lib/postgresql/data"}],"ports":["127.0.0.1:${PORT:?fixture needs leased port}:8080"]}},"volumes":{"state":{}},"networks":{"default":{"ipam":{"config":[{"subnet":"172.16.250.0/24"}]}}}});
     value["services"]["bootstrap"] = serde_json::json!({"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["n=$$(cat /data/finite-runs 2>/dev/null || echo 0); expr $$n + 1 > /data/finite-runs"],"volumes":[{"type":"bind","source":"./data","target":"/data"},{"type":"volume","source":"state","target":"/var/lib/postgresql/data"}]});
-    value["services"]["worker"]["depends_on"] =
-        serde_json::json!({"bootstrap":{"condition":"service_completed_successfully"}});
+    value["services"]["worker"]["depends_on"] = serde_json::json!({"bootstrap":{"condition":"service_completed_successfully"},"bridge_worker":{"condition":"service_started"}});
     for (name, mode) in [("isolated", "none"), ("bridge_worker", "bridge")] {
         value["services"][name] = serde_json::json!({"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["exec sleep 300"],"network_mode":mode});
     }
+    value["volumes"]["dormant"] = serde_json::json!({});
+    value["services"]["bridge_worker"]["volumes"] =
+        serde_json::json!([{"type":"volume","source":"dormant","target":"/stored"}]);
     if labels {
         for name in ["worker", "bootstrap", "isolated", "bridge_worker"] {
             value["services"][name]["labels"] = serde_json::json!({"devcoordinator2.deployment":"${DC2_DEPLOYMENT}","devcoordinator2.repository":world.registered.repository_id,"devcoordinator2.worktree":world.registered.worktree_id,"devcoordinator2.component":"${DC2_COMPONENT}","devcoordinator2.generation":"${DC2_GENERATION}"});
@@ -460,6 +462,9 @@ fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_
     );
 }
 fn one(project: &str) -> ExactContainerId {
+    service_id(project, "worker")
+}
+fn service_id(project: &str, service: &str) -> ExactContainerId {
     let docker = DockerCli::system();
     let ids = docker
         .compose_container_ids(project)
@@ -471,7 +476,7 @@ fn one(project: &str) -> ExactContainerId {
                 .unwrap()
                 .pointer("/Config/Labels/com.docker.compose.service")
                 .and_then(serde_json::Value::as_str)
-                == Some("worker")
+                == Some(service)
         })
         .collect::<Vec<_>>();
     assert_eq!(ids.len(), 1);
@@ -851,10 +856,21 @@ pub(super) fn journeys(mounted: bool) {
         );
         if let Some(binding) = &binding {
             binding.assert_container(&world.old, &original);
+            exec(
+                &service_id(&original_project, "bridge_worker"),
+                "printf dormant > /stored/original-data",
+            );
         }
         deployments
             .control("stop", None, None, Some(&id), None, &world.caller)
             .unwrap();
+        if mounted {
+            // Its durable data still exists after the originally stopped
+            // service is removed outside Compose, just like a missing database.
+            DockerCli::system()
+                .remove_container_verified(&service_id(&original_project, "bridge_worker"), false)
+                .unwrap();
+        }
         let prior = store.get(&id).unwrap().unwrap();
         assert!(prior.previous_generation.is_some());
         assert_eq!(prior.previous_generation, Some(previous.number));
@@ -1013,6 +1029,33 @@ pub(super) fn journeys(mounted: bool) {
         );
         let replacement_project = cleanup.projects.last().unwrap().clone();
         let replacement = one(&replacement_project);
+        if mounted {
+            let ids = DockerCli::system()
+                .compose_container_ids(&replacement_project)
+                .unwrap();
+            assert!(ids.iter().all(|id| DockerCli::system().inspect(id).unwrap()["Config"]["Labels"]["com.docker.compose.service"]!="bridge_worker"));
+            let worker = DockerCli::system().inspect(&replacement).unwrap();
+            assert!(
+                worker["Config"]["Labels"]["com.docker.compose.depends_on"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bridge_worker:service_started:false")
+            );
+            let volume = DockerCli::system()
+                .invoke(
+                    DockerInvocation::new(
+                        vec![
+                            "volume".into(),
+                            "inspect".into(),
+                            format!("{original_project}_dormant").into(),
+                        ],
+                        Duration::from_secs(30),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(volume.success());
+        }
         assert_ne!(original, replacement);
         assert_eq!(
             DockerCli::system()
@@ -1224,6 +1267,13 @@ pub(super) fn journeys(mounted: bool) {
                 .rollback(None, None, Some(&id), &world.caller)
                 .unwrap();
             assert_eq!(rolled.state, "running");
+            if mounted {
+                exec(
+                    &service_id(&replacement_project, "bridge_worker"),
+                    "test \"$(cat /stored/original-data)\" = dormant",
+                );
+            }
+
             let rollback = one(&replacement_project);
             exec(
                 &rollback,
