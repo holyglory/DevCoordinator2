@@ -403,6 +403,18 @@ impl TestRunStore {
         atomic_json(current, PLAN_FILE, plan, 0o644, uid, gid)
     }
 
+    pub(crate) fn read_current_plan(
+        &self,
+        current: &File,
+    ) -> Result<Option<ExecutionPlan>, TestStateError> {
+        let Some(bytes) = read_json_bytes(current, PLAN_FILE)? else {
+            return Ok(None);
+        };
+        ExecutionPlan::from_json(&bytes)
+            .map(Some)
+            .map_err(|error| TestStateError::Invalid(error.to_string()))
+    }
+
     pub fn read_report(&self, current: &File) -> Result<Option<ExecutionReport>, TestStateError> {
         let report = read_json::<ExecutionReport>(current, REPORT_FILE)?;
         if let Some(report) = &report {

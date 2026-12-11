@@ -335,7 +335,12 @@ impl CheckoutSnapshotCursor {
                     return Err(blocked("checkout_contents_changed"));
                 }
                 if let Some((proof, digest, length)) = &pending.source
-                    && !proof.matches(pending.before.mode(), *length, &digest.clone().finalize())
+                    && !proof.matches(
+                        pending.before.uid(),
+                        pending.before.mode(),
+                        *length,
+                        &digest.clone().finalize(),
+                    )
                 {
                     self.protected = true;
                 }
@@ -430,7 +435,7 @@ impl CheckoutSnapshotCursor {
                 );
             let source = self.sources.file(&relative);
             let source_allowed = match kind {
-                unix::FileType::Directory => self.sources.directory(&relative),
+                unix::FileType::Directory => self.sources.directory(&relative, stat.st_uid),
                 unix::FileType::RegularFile => source.is_some() && stat.st_nlink == 1,
                 _ => false,
             };

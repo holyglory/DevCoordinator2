@@ -330,6 +330,38 @@ fn run_is_protected_on(
     worktree: &Path,
     run: &str,
 ) -> Result<bool, DatabaseError> {
+    if crate::test_state::validate_run_id(run).is_err() {
+        return Err(unavailable("evidence_run_identity_unverified").into());
+    }
+    selected_runs_are_protected_on(c, worktree, run)
+}
+
+/// Checkout retirement also retires its local history and retry evidence. Check
+/// every represented run in one indexed query, including references added since
+/// plan approval. Valid native run IDs cannot contain the separator.
+pub(crate) fn checkout_runs_are_protected(
+    database: &Database,
+    worktree: &Path,
+    runs: &BTreeSet<&str>,
+) -> Result<bool, ProtocolError> {
+    if runs.is_empty()
+        || runs
+            .iter()
+            .any(|run| crate::test_state::validate_run_id(run).is_err())
+    {
+        return Err(unavailable("evidence_run_identity_unverified"));
+    }
+    let selected = runs.iter().copied().collect::<Vec<_>>().join("|");
+    database
+        .read(|c| selected_runs_are_protected_on(c, worktree, &selected))
+        .map_err(db_error)
+}
+
+fn selected_runs_are_protected_on(
+    c: &crate::database::Connection,
+    worktree: &Path,
+    selection: &str,
+) -> Result<bool, DatabaseError> {
     let path = worktree.to_string_lossy().into_owned();
     let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
     let (
@@ -351,15 +383,15 @@ fn run_is_protected_on(
             )
             .optional()?;
         c.query_row("WITH invalid_delivery AS MATERIALIZED(SELECT source_rowid FROM dc2_delivery_protection_heads WHERE worktree_id IS NULL OR run_id IS NULL OR checked_at_ms IS NULL ORDER BY source_rowid,scope_kind,owner_id,target LIMIT 1),invalid_review AS MATERIALIZED(SELECT repository_id,workstream_key,ordinal FROM dc2_active_review_runs WHERE valid=0 ORDER BY repository_id,workstream_key,ordinal LIMIT 1) SELECT
-          EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=$2 AND (jsonb_typeof(a.record_json#>'{artifact,protected}') IS DISTINCT FROM 'boolean' OR a.record_json#>>'{locator,type}' IS DISTINCT FROM 'evidence' OR octet_length(a.record_json::text)>262144)),
-          EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=$2 AND a.record_json#>'{artifact,protected}'='true'::jsonb),
-          EXISTS(SELECT 1 FROM storage_artifacts a JOIN dc2_storage_lease_artifacts l ON l.artifact_id=a.artifact_id AND l.expires_at_ms>$4 WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=$2),
-          EXISTS(SELECT 1 FROM dc2_delivery_protection_heads WHERE worktree_id=$3 AND run_id=$2 AND (scope_kind='target' OR qualified=0)),
+          EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=ANY(string_to_array($2,'|')) AND (jsonb_typeof(a.record_json#>'{artifact,protected}') IS DISTINCT FROM 'boolean' OR a.record_json#>>'{locator,type}' IS DISTINCT FROM 'evidence' OR octet_length(a.record_json::text)>262144)),
+          EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=ANY(string_to_array($2,'|')) AND a.record_json#>'{artifact,protected}'='true'::jsonb),
+          EXISTS(SELECT 1 FROM storage_artifacts a JOIN dc2_storage_lease_artifacts l ON l.artifact_id=a.artifact_id AND l.expires_at_ms>$4 WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=ANY(string_to_array($2,'|'))),
+          EXISTS(SELECT 1 FROM dc2_delivery_protection_heads WHERE worktree_id=$3 AND run_id=ANY(string_to_array($2,'|')) AND (scope_kind='target' OR qualified=0)),
           $3::text IS NOT NULL AND EXISTS(SELECT 1 FROM invalid_review),
-          EXISTS(SELECT 1 FROM dc2_active_review_runs WHERE valid=1 AND worktree_id=$3 AND run_id=$2),
-          EXISTS(SELECT 1 FROM visual_feedback f JOIN tasks t ON t.task_id=f.task_id WHERE f.worktree_id=$3 AND f.run_id=$2 AND f.deleted_at IS NULL AND t.status NOT IN ('done','dropped')),
+          EXISTS(SELECT 1 FROM dc2_active_review_runs WHERE valid=1 AND worktree_id=$3 AND run_id=ANY(string_to_array($2,'|'))),
+          EXISTS(SELECT 1 FROM visual_feedback f JOIN tasks t ON t.task_id=f.task_id WHERE f.worktree_id=$3 AND f.run_id=ANY(string_to_array($2,'|')) AND f.deleted_at IS NULL AND t.status NOT IN ('done','dropped')),
           EXISTS(SELECT 1 FROM invalid_delivery)",
-          crate::database::params![path,run,owner,now],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?))).map_err(DatabaseError::from)
+          crate::database::params![path,selection,owner,now],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?))).map_err(DatabaseError::from)
     }?;
     if invalid_record {
         return Err(unavailable("stored_evidence_record_invalid").into());

@@ -704,7 +704,7 @@ fn remove_children(
             let allowed = match unix::FileType::from_raw_mode(st.st_mode) {
                 unix::FileType::Directory => guards
                     .sources
-                    .is_some_and(|scope| scope.directory(&child_relative)),
+                    .is_some_and(|scope| scope.directory(&child_relative, st.st_uid)),
                 unix::FileType::RegularFile => {
                     if let Some(proof) = source {
                         source_metadata = Some(verify_source_file(dir, &name, &st, proof)?);
@@ -824,7 +824,7 @@ fn verify_source_file(
         }
         digest.update(&buffer[..count]);
     }
-    if !proof.matches(before.mode(), length, &digest.finalize()) {
+    if !proof.matches(before.uid(), before.mode(), length, &digest.finalize()) {
         return Err(blocked("protected_source_or_credentials"));
     }
     Ok(before)

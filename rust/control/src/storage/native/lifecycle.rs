@@ -9,6 +9,7 @@ use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, IntegrationProof
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
 
 mod committed_sources;
+mod terminal_current;
 
 #[derive(Clone)]
 struct GitState {
@@ -276,14 +277,16 @@ impl HostBackend {
         }
         if cursor.content.is_none() {
             if cursor.snapshot.is_none() {
+                let mut scope = cursor
+                    .before
+                    .as_ref()
+                    .expect("checkout git observed")
+                    .source_scope
+                    .clone();
+                self.include_terminal_current(&mut scope, binding, context)?;
                 cursor.snapshot = Some(fs::CheckoutSnapshotCursor::with_sources(
                     &binding.path,
-                    cursor
-                        .before
-                        .as_ref()
-                        .expect("checkout git observed")
-                        .source_scope
-                        .clone(),
+                    scope,
                 )?);
             }
             let walk = cursor
@@ -568,7 +571,8 @@ impl HostBackend {
         if fs::identity(&binding.path)? != (target.device, target.inode) {
             return Err(blocked("identity_changed"));
         }
-        let state = git_state(binding, target.integration.as_ref(), context)?;
+        let mut state = git_state(binding, target.integration.as_ref(), context)?;
+        self.include_terminal_current(&mut state.source_scope, binding, context)?;
         if state.fingerprint != target.git_fingerprint || state.independent != target.independent {
             return Err(blocked("checkout_git_changed"));
         }
