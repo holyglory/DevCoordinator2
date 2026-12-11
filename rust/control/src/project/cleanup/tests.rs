@@ -329,6 +329,10 @@ impl CheckoutFixture {
     }
     fn reviewed_checkout(&self) -> removal::ReviewJob {
         own_fixture_tree(self.fixture._temporary.path());
+        self.review_checkout_with_current_owners()
+    }
+
+    fn review_checkout_with_current_owners(&self) -> removal::ReviewJob {
         self.review(
             removal::Plan {
                 project_id: "product".into(),
@@ -3192,9 +3196,9 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     assert!(store.read_report(&opened).unwrap().is_some());
     fs::write(&artifact, payload).unwrap();
     drop(opened);
-    own_fixture_tree(worktree);
+    own_fixture_tree(fixture.fixture._temporary.path());
     let assert_protected = |case: &str| {
-        let result = fixture.reviewed_checkout();
+        let result = fixture.review_checkout_with_current_owners();
         assert!(
             result.plan.as_ref().is_some_and(|p| p.targets[0]
                 .blockers
