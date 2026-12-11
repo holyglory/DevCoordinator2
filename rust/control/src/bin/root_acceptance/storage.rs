@@ -3315,6 +3315,219 @@ pub(super) fn worktrees_and_backup_floor(world: &mut World) -> Result<(), String
         "cleanup changed the source repository"
     );
     native_backup_retirement(world, &repo)?;
+    terminal_checkout_retirement(world, &repo, &worktrees)
+}
+
+/// Exercise project checkout retirement against an actual completed test and
+/// its persisted evidence. The storage clock belongs to this private daemon.
+fn terminal_checkout_retirement(
+    world: &World,
+    repository: &str,
+    worktrees: &Path,
+) -> Result<(), String> {
+    let source = worktrees.join("terminal-retirement");
+    world.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        source.to_str().ok_or("fixture path is not UTF-8")?,
+        "refs/remotes/origin/main",
+    ])?;
+    let config = source.join(".devcoordinator.toml");
+    fs::write(&config, "schema=2\n[test.retirement]\n[[test.retirement.check]]\nname=\"probe\"\ntier=\"development\"\ncommand=[\"/usr/bin/true\"]\n").map_err(|e| e.to_string())?;
+    chown_path(&config, world.harness.caller_uid, world.harness.caller_gid)?;
+    let checkout = data(&world.call("repository.register", json!({"path":source}))?)?.clone();
+    let configured = data(&world.call("project.configure", json!({
+        "expected_revision":0, "name":"Terminal checkout retirement", "slug":"terminal-checkout-retirement",
+        "roots":[{"kind":"source","label":"Primary source","path":world.repo},
+                 {"kind":"source","label":"Linked checkouts","path":worktrees}],
+        "repositories":[{"name":"Fixture","repository_id":repository,"physical_repository_ids":[repository]}]
+    }))?)?.clone();
+    let project = configured.get("project").unwrap_or(&configured)["project_id"]
+        .as_str()
+        .ok_or("retirement project ID missing")?;
+    let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp() * 1000)
+        .map_err(|e| e.to_string())?;
+    set_clock(world, now)?;
+    let started = world.start_fresh(
+        json!({"path":source,"test":"retirement","tier":"development"}),
+        None,
+    )?;
+    let run = test_run_id(&started)?;
+    world.wait_status_for(&source, Some(run), &["passed"], Duration::from_secs(90))?;
+    let current = source.join(".devcoordinator/test/current");
+    ensure!(
+        current.join("scratch").is_dir()
+            && current.join("artifacts").is_dir()
+            && current.join("checks").is_dir(),
+        "the real run did not create its framework directories"
+    );
+
+    let review = |key: &str| -> Result<Value, String> {
+        let copy = data(&world.call(
+            "project.checkout.get",
+            json!({"project_id":project,"worktree_id":checkout["worktree_id"]}),
+        )?)?
+        .clone();
+        ensure!(
+            copy["role"] == "worktree"
+                && copy["absolute_path"] == source.to_string_lossy().as_ref(),
+            "fixture is not a registered linked checkout"
+        );
+        let project_status = world.call("project.status", json!({"project_id":project}))?;
+        let inputs = json!({"project_id":project,"expected_project_revision":data(&project_status)?["revision"],
+            "targets":[{"worktree_id":checkout["worktree_id"],"expected_revision":copy["revision"]}],
+            "idempotency_key":format!("terminal-state-review-{key}")});
+        let admitted = world.call("project.checkout.remove.plan", inputs)?;
+        let job = data(&admitted)?["job"]["job_id"]
+            .as_str()
+            .ok_or("checkout review ID missing")?;
+        let finished = wait_job(world, job)?;
+        // A checkout with retained, owner-only log payloads may be rejected
+        // before the filesystem review. Keep that real refusal in the receipt.
+        if matches!(key, "recent" | "pinned")
+            && finished["state"] == "failed"
+            && finished["error_code"] == "ignored_files_unverified"
+            && source
+                .join(".devcoordinator/test/logs/runs")
+                .join(run)
+                .is_dir()
+        {
+            return Ok(finished);
+        }
+        ensure!(
+            finished["state"] == "completed",
+            "terminal checkout review {key} failed: {}",
+            bounded_json(&finished)
+        );
+        let result = world.call(
+            "project.checkout.remove.plan.status",
+            json!({"project_id":project,"job_id":job}),
+        )?;
+        Ok(data(&result)?["plan"].clone())
+    };
+    let blocked = |plan: &Value| {
+        plan["blockers"].as_array().is_some_and(|v| !v.is_empty())
+            || plan["error_code"] == "ignored_files_unverified"
+    };
+    ensure!(
+        blocked(&review("recent")?),
+        "a recent test checkout became disposable"
+    );
+
+    drain_log_retention(world)?;
+    scanned(world, repository, "terminal-checkout-evidence")?;
+    let inventory = world.call(
+        "storage.inventory",
+        json!({"repository_id":repository,"kind":"evidence","query":"retirement"}),
+    )?;
+    let rows = data(&inventory)?["artifacts"]
+        .as_array()
+        .ok_or("run inventory missing")?;
+    let mut matching = rows.iter().filter(|row| row["name"] == "retirement");
+    let row = matching
+        .next()
+        .ok_or("real retirement test evidence missing")?;
+    ensure!(
+        matching.next().is_none(),
+        "fixture test evidence is ambiguous"
+    );
+    let pin=world.call("storage.protection.set",json!({"artifact_id":row["artifact_id"],"expected_revision":row["revision"],"protected":true}))?;
+    set_clock(world, now + 180 * 86_400_000)?;
+    ensure!(
+        blocked(&review("pinned")?) && current.join("summary.json").is_file(),
+        "a pinned old run lost its checkout protection"
+    );
+    data(&world.call("storage.protection.set",json!({"artifact_id":row["artifact_id"],"expected_revision":data(&pin)?["revision"],"protected":false}))?)?;
+
+    // Retire the old sealed payload through its supported operation. This
+    // leaves the same terminal metadata and framework directories as a host
+    // checkout whose run evidence has already aged out.
+    scanned(world, repository, "unprotected-terminal-payload")?;
+    let evidence_plan = world.call(
+        "storage.cleanup.plan",
+        json!({
+            "artifact_ids":[row["artifact_id"]], "include_persistent_data":true
+        }),
+    )?;
+    let evidence_plan = data(&evidence_plan)?;
+    ensure!(
+        evidence_plan["ready"] == true,
+        "unprotected evidence is not removable: {}",
+        bounded_json(evidence_plan)
+    );
+    let started = world.call(
+        "storage.cleanup.start",
+        json!({
+            "plan_id":evidence_plan["plan_id"], "idempotency_key":"retire-terminal-payload"
+        }),
+    )?;
+    let removed = wait_job(
+        world,
+        data(&started)?["job_id"]
+            .as_str()
+            .ok_or("evidence cleanup job missing")?,
+    )?;
+    ensure!(
+        removed["state"] == "completed",
+        "evidence removal failed: {}",
+        bounded_json(&removed)
+    );
+    drain_log_retention(world)?;
+    ensure!(
+        !source
+            .join(".devcoordinator/test/logs/runs")
+            .join(run)
+            .exists(),
+        "sealed payload survived its removal"
+    );
+
+    let private_input = current.join("scratch/operator-input.txt");
+    fs::write(&private_input, b"unique private fixture input\n").map_err(|e| e.to_string())?;
+    chown_path(
+        &private_input,
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+    )?;
+    ensure!(
+        blocked(&review("unrecognized")?) && private_input.is_file(),
+        "unrecognized scratch input became disposable"
+    );
+    fs::remove_file(private_input).map_err(|e| e.to_string())?;
+    let plan = review("aged")?;
+    ensure!(
+        !blocked(&plan),
+        "aged generated checkout remained protected: {}",
+        bounded_json(&plan["blockers"])
+    );
+    let mut request = json!({"project_id":project,"plan_id":plan["plan_id"],"fingerprint":plan["fingerprint"],"idempotency_key":"terminal-approved-removal"});
+    if plan["requires_approval"] == true {
+        let consent = json!({"kind":"project_checkout_data_loss_consent","project_id":project,"plan_id":plan["plan_id"],"fingerprint":plan["fingerprint"],"effect":plan["effect"],"user_consent_source":"root-acceptance:terminal-checkout-retirement"});
+        let decision=world.call("decision.record",json!({"repository_id":repository,"aspect":"data","title":"Remove the private terminal checkout fixture","body":"The fixture owner authorizes removing the exact stale checkout and generated terminal evidence.","technical_note":consent.to_string()}))?;
+        let mut approval = request.clone();
+        approval["consent_decision_id"] = data(&decision)?["decision_id"].clone();
+        approval["idempotency_key"] = json!("terminal-checkout-approval");
+        let approved = world.call("project.checkout.remove.approve", approval)?;
+        request["approval_receipt_id"] = data(&approved)?["receipt_id"].clone();
+    }
+    let started = world.call("project.checkout.remove.start", request)?;
+    let result = data(&started)?;
+    let job = result["job"]["job_id"]
+        .as_str()
+        .ok_or("checkout removal job missing")?;
+    let finished = wait_job(world, job)?;
+    let readback = world.call(
+        "project.checkout.remove.job",
+        json!({"project_id":project,"job_id":job}),
+    )?;
+    ensure!(
+        finished["state"] == "completed"
+            && data(&readback)?["job"]["state"] == "completed"
+            && !source.exists()
+            && world.repo.join("source.txt").is_file(),
+        "terminal checkout removal did not preserve the primary and retire its linked source: {}",
+        bounded_json(&finished)
+    );
     Ok(())
 }
 
