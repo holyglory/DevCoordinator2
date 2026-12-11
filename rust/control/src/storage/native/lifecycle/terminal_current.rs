@@ -2,7 +2,9 @@
 use super::{CheckoutBinding, Context, HostBackend, SourceScope};
 use crate::database::{DatabaseError, params};
 use crate::storage::{db_error, evidence, fs};
-use crate::test_state::TestRunStore;
+use crate::test_state::{
+    CONTAINER_CREATION_CLOSED_FILE, TestRunStore, container_creation_seal_bytes,
+};
 use devcoordinator2_api::{ProtocolError, results::TestStatus};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
@@ -101,6 +103,14 @@ impl HostBackend {
             return Ok(());
         }
         let base = Path::new(CURRENT);
+        if let Ok(seal) = container_creation_seal_bytes(&summary.run_id) {
+            sources.allow_terminal_file(
+                base.join(CONTAINER_CREATION_CLOSED_FILE),
+                uid,
+                seal.len() as u64,
+                Sha256::digest(seal).into(),
+            );
+        }
         for name in ["checks", "artifacts", "scratch"] {
             sources.allow_terminal_directory(base.join(name), uid);
         }

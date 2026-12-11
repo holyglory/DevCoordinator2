@@ -28,7 +28,7 @@ pub const SUMMARY_FILE: &str = "summary.json";
 pub const ENV_FILE: &str = "env";
 pub const CONTAINERS_FILE: &str = "containers.json";
 pub const CONTAINER_LIFECYCLE_FILE: &str = "container-lifecycle.json";
-const CONTAINER_CREATION_CLOSED_FILE: &str = "container-creation-closed.json";
+pub(crate) const CONTAINER_CREATION_CLOSED_FILE: &str = "container-creation-closed.json";
 const HISTORY_FILE: &str = "history.json";
 const EVIDENCE_FILE: &str = "evidence.json";
 const JSON_LIMIT: u64 = 2 * 1024 * 1024;
@@ -509,14 +509,14 @@ impl TestRunStore {
         uid: u32,
         gid: u32,
     ) -> Result<(), TestStateError> {
-        validate_run_id(run_id)?;
+        let payload = container_creation_seal_bytes(run_id)?;
         // Serialize with intent publication when ownership already exists;
         // never allocate ownership metadata just to close an empty run.
         let _ownership = self.open_container_run(worktree, run_id, None)?;
-        atomic_json(
+        atomic_bytes(
             current,
             CONTAINER_CREATION_CLOSED_FILE,
-            &run_id,
+            &payload,
             0o600,
             uid,
             gid,
@@ -1759,10 +1759,19 @@ fn atomic_json<T: Serialize + ?Sized>(
     uid: u32,
     gid: u32,
 ) -> Result<(), TestStateError> {
+    atomic_bytes(parent, name, &json_line(value)?, mode, uid, gid)
+}
+
+pub(crate) fn container_creation_seal_bytes(run_id: &str) -> Result<Vec<u8>, TestStateError> {
+    validate_run_id(run_id)?;
+    json_line(run_id)
+}
+
+fn json_line<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, TestStateError> {
     let mut payload =
         serde_json::to_vec(value).map_err(|error| TestStateError::Json(error.to_string()))?;
     payload.push(b'\n');
-    atomic_bytes(parent, name, &payload, mode, uid, gid)
+    Ok(payload)
 }
 
 fn atomic_bytes(

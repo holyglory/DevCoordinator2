@@ -3237,6 +3237,24 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     store
         .write_plan(&held, &declared_plan, actor.uid, actor.gid)
         .unwrap();
+    let seal = current.join(crate::test_state::CONTAINER_CREATION_CLOSED_FILE);
+    store
+        .seal_container_creation(worktree, &held, &previous.run_id, actor.uid, actor.gid)
+        .unwrap();
+    assert_protected("seal-from-another-run");
+    store
+        .seal_container_creation(worktree, &held, &summary.run_id, 0, actor.gid)
+        .unwrap();
+    // Let Git read the bytes while the ownership proof remains incorrect.
+    fs::set_permissions(&seal, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    assert_protected("seal-from-another-owner");
+    store
+        .seal_container_creation(worktree, &held, &summary.run_id, actor.uid, actor.gid)
+        .unwrap();
+    let exact_seal = fs::read(&seal).unwrap();
+    fs::write(&seal, exact_seal.strip_suffix(b"\n").unwrap()).unwrap();
+    assert_protected("modified-finalization-seal");
+    fs::write(&seal, exact_seal).unwrap();
     drop(held);
 
     fs::write(&artifact, b"tampered output").unwrap();
