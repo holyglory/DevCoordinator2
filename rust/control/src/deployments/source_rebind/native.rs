@@ -1131,17 +1131,8 @@ fn same_replacement_configuration(
     if value_sha(&expected) != container.runtime {
         return Err(failed("original private container identity changed"));
     }
-    // Compose serializes its dependency map into a comma-separated label.
-    // Different map iteration order changes no dependency or condition.
-    for value in [&mut expected, &mut actual] {
-        if let Some(label) = value[0]["Labels"].get_mut("com.docker.compose.depends_on")
-            && let Some(raw) = label.as_str()
-        {
-            let mut dependencies = raw.split(',').collect::<Vec<_>>();
-            dependencies.sort_unstable();
-            *label = json!(dependencies.join(","));
-        }
-    }
+    equivalence::canonicalize(&mut expected);
+    equivalence::canonicalize(&mut actual);
     Ok(expected == actual)
 }
 
@@ -1184,6 +1175,13 @@ pub(super) fn verify_new_container(
         .iter()
         .find(|consumer| consumer.deployment_id == component.deployment_id)
         .ok_or_else(|| failed("replacement deployment receipt is missing"))?;
+    let mut verified_info = info.clone();
+    if !equivalence::resolve_networks(&mut verified_info, &component.resources["networks"]) {
+        return Err(failed(
+            "replacement network endpoint does not identify a unique frozen network",
+        ));
+    }
+    let info = &verified_info;
     let id = text(info, "Id")?;
     owner(
         info,
@@ -1204,8 +1202,10 @@ pub(super) fn verify_new_container(
             != Some(container.id.as_str())
         || !same_replacement_configuration(info, state, container)?
     {
-        let expected = private_json(&container.native_recipe, &container.native_sha)?;
-        let actual = normalized(info, state);
+        let mut expected = private_json(&container.native_recipe, &container.native_sha)?;
+        let mut actual = normalized(info, state);
+        equivalence::canonicalize(&mut expected);
+        equivalence::canonicalize(&mut actual);
         let fields = |index: usize| {
             expected[index]
                 .as_object()
@@ -1306,3 +1306,4 @@ pub(super) fn validate_candidate_project(
 }
 
 mod absent;
+mod equivalence;
