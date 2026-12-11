@@ -412,12 +412,88 @@ pub(crate) fn record_run_expired(
     worktree: &Path,
     run_id: &str,
 ) -> Result<(), ProtocolError> {
+    record_run_expired_with_context(database, worktree, run_id, None)
+}
+
+pub(crate) fn record_interrupted_run_expired(
+    database: &Database,
+    worktree: &Path,
+    run_id: &str,
+    context: serde_json::Value,
+) -> Result<(), ProtocolError> {
+    let encoded = super::json(&context)?;
+    if encoded.len() > 4096 {
+        return Err(unavailable("interrupted_history_too_large"));
+    }
+    record_run_expired_with_context(database, worktree, run_id, Some(encoded))
+}
+
+/// Retain the exact old manifest and its terminal history without changing
+/// the earlier payload-retirement receipt or claiming any bytes reclaimed.
+fn record_interrupted_custody(
+    connection: &crate::database::Connection,
+    worktree: &Path,
+    run: &str,
+    context: &str,
+    now: u64,
+) -> Result<(), DatabaseError> {
+    use devcoordinator2_api::storage::{Job, JobState};
+    if run_is_protected_on(connection, worktree, run)? {
+        return Err(unavailable("required_evidence").into());
+    }
+    let path = worktree
+        .to_str()
+        .ok_or_else(|| unavailable("evidence_identity_unverified"))?;
+    let id = super::stable_id(
+        "sj",
+        format!("interrupted-log-custody\0{path}\0{run}").as_bytes(),
+    );
+    let sha = super::hash(context.as_bytes());
+    let custody = Job {
+        job_id: id.clone(),
+        kind: "interrupted_log_custody".into(),
+        state: JobState::Completed,
+        created_at_ms: now,
+        started_at_ms: None,
+        completed_at_ms: Some(now),
+        actor: "retention".into(),
+        plan_id: None,
+        receipts: Vec::new(),
+        unmeasured_items: 0,
+        reclaimed_bytes: 0,
+        error_code: None,
+    };
+    connection.execute(
+        "INSERT INTO storage_jobs(job_id,kind,state,idempotency_key,request_sha256,actor,caller_uid,job_json,request_json,created_at_ms)
+         VALUES($1,'interrupted_log_custody','completed',$1,$2,'retention',0,$3,$4,$5) ON CONFLICT(job_id) DO NOTHING",
+        crate::database::params![id,sha,super::json(&custody).map_err(DatabaseError::Domain)?,context,now],
+    )?;
+    let agrees=connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM storage_jobs WHERE job_id=$1 AND kind='interrupted_log_custody'
+         AND state='completed' AND actor='retention' AND caller_uid=0 AND request_sha256=$2 AND request_json=$3::jsonb)",
+        crate::database::params![id,sha,context], |r|r.get::<_,bool>(0),
+    )?;
+    if !agrees {
+        return Err(unavailable("interrupted_history_changed").into());
+    }
+    Ok(())
+}
+
+fn record_run_expired_with_context(
+    database: &Database,
+    worktree: &Path,
+    run_id: &str,
+    context: Option<String>,
+) -> Result<(), ProtocolError> {
     let root = worktree.to_owned();
     let run = run_id.to_owned();
     let path = root.to_string_lossy().into_owned();
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
     let job_id = super::stable_id("sj", format!("log-retention\0{path}\0{run}").as_bytes());
     database.maintenance_transaction(move|c|{
+        if let Some(context) = &context {
+            record_interrupted_custody(c,&root,&run,context,now)?;
+        }
         let bounded=c.prepare("WITH candidates AS MATERIALIZED(SELECT artifact_id,record_json FROM storage_artifacts WHERE kind='evidence' AND removed_at_ms IS NULL AND record_json#>>'{locator,worktree}'=$1 AND record_json#>>'{locator,run_id}'=$2 ORDER BY artifact_id LIMIT 65 FOR UPDATE), metadata AS MATERIALIZED(SELECT count(*) count,coalesce(sum(octet_length(record_json::text)),0)::bigint bytes FROM candidates) SELECT c.artifact_id,CASE WHEN m.count<=64 AND m.bytes<=262144 THEN c.record_json ELSE NULL END,m.count,m.bytes FROM metadata m LEFT JOIN candidates c ON true ORDER BY c.artifact_id")?.query_map(crate::database::params![path,run],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
         let mut rows=Vec::new();
         for (id,value,count,bytes) in bounded{

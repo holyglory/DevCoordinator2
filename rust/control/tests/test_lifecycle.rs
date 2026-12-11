@@ -2390,6 +2390,150 @@ fn reconcile_finalization_preserves_payload_and_unselected_or_unverified_runs() 
         })
         .unwrap();
     assert_eq!(receipts, 2);
+
+    // Interrupted historical runs can have a terminal history row and the original
+    // running manifest after an earlier pass retired every output stream.
+    let id = "t20260730T000000Z-abcdef";
+    let prepared = store
+        .prepare(&world.worktree, id, world.caller.uid, world.caller.gid)
+        .unwrap();
+    let mut interrupted = initial_summary(
+        id,
+        "all",
+        "2026-07-30T00:00:00Z",
+        world.caller.uid,
+        "codex",
+        ProofKind::Complete,
+        Vec::new(),
+        None,
+        ValidationTier::Release,
+    );
+    store
+        .prepare_log_metadata(
+            &world.worktree,
+            &interrupted,
+            world.caller.uid,
+            world.caller.gid,
+        )
+        .unwrap();
+    devcoordinator2_control::test_state::terminal_status(
+        &mut interrupted,
+        TestStatus::Cancelled,
+        "2026-07-30T00:00:05Z".into(),
+        5.0,
+        None,
+        None,
+    );
+    store
+        .record_history(
+            &world.worktree,
+            &interrupted,
+            world.caller.uid,
+            world.caller.gid,
+        )
+        .unwrap();
+    let empty_run = prepared.log_path.clone();
+    drop(prepared);
+    std::fs::remove_dir_all(empty_run.join("executor")).unwrap();
+    store.finish_log_finalization(&world.worktree, id).unwrap();
+    std::fs::create_dir_all(empty_run.join("checks/unit")).unwrap();
+    let native = empty_run.metadata().unwrap();
+    let selection = AgedTestLogRun {
+        run_id: id.into(),
+        device: native.dev(),
+        inode: native.ino(),
+    };
+    assert_eq!(
+        reconcile(vec![id.into()]).runs[0].status,
+        Status::AlreadyFinalized
+    );
+    let try_retire = || retire(vec![selection.clone()], cutoff).runs[0].status;
+    let manifest = std::fs::read(empty_run.join("run.json")).unwrap();
+    // The branch without a historical check receipt has no authority over a named subdirectory.
+    assert_eq!(try_retire(), PayloadStatus::Unverified);
+    let retry = serde_json::json!({"schema": 2, "runs": [{
+        "run_id": id, "test": "all", "proof":"complete","status":"failed",
+        "source_digest":"0".repeat(64),"config_digest":"1".repeat(64),
+        "requested_tier":"release","readiness_eligible":true,"selection":["unit"],
+        "checks":[{"name":"unit","status":"cancelled","duration_seconds":null,"exit":{"code":null,"signal":null},
+        "artifacts":[],"streams":[]}]
+    }]});
+    std::fs::write(
+        world.worktree.join(".devcoordinator/test/evidence.json"),
+        serde_json::to_vec(&retry).unwrap(),
+    )
+    .unwrap();
+    let lease = RunLogLease::acquire(&empty_run, id).unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Active);
+    drop(lease);
+    assert_eq!(
+        retire(vec![selection.clone()], 1).runs[0].status,
+        PayloadStatus::Unverified
+    );
+
+    let opaque = empty_run.join("checks/unit/old-result");
+    std::fs::write(&opaque, b"meaningful historical evidence").unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Unverified);
+    assert_eq!(
+        std::fs::read(&opaque).unwrap(),
+        b"meaningful historical evidence"
+    );
+    std::fs::remove_file(opaque).unwrap();
+    let unknown = empty_run.join("checks/unrecorded");
+    std::fs::create_dir(&unknown).unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Unverified);
+    assert!(unknown.is_dir());
+    std::fs::remove_dir(unknown).unwrap();
+    let other = world.worktree.join("old-manifest-link");
+    std::fs::hard_link(empty_run.join("run.json"), &other).unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Unverified);
+    std::fs::remove_file(other).unwrap();
+    let changed = String::from_utf8(manifest.clone())
+        .unwrap()
+        .replace(r#""all""#, r#""other""#);
+    std::fs::write(empty_run.join("run.json"), changed).unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Unverified);
+    std::fs::write(empty_run.join("run.json"), &manifest).unwrap();
+    let pin = serde_json::json!({"artifact":{"protected":true},"locator":{"type":"evidence","worktree":world.worktree,"run_id":id,"leaf":"run"}});
+    world.database.transaction(|connection| {
+        connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES('sa-interrupted-pin',$1,'evidence',1,$2,1)",
+            devcoordinator2_control::database::params![registration.repository_id,pin.to_string()])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Protected);
+    assert_eq!(std::fs::read(empty_run.join("run.json")).unwrap(), manifest);
+    world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "DELETE FROM storage_artifacts WHERE artifact_id='sa-interrupted-pin'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(try_retire(), PayloadStatus::Retired);
+    let archived = world.database.read(|connection| Ok(connection.query_row(
+        "SELECT request_json FROM storage_jobs WHERE kind='interrupted_log_custody' AND request_json#>>'{interrupted_history,run_id}'=$1",[id],|row| row.get::<_,String>(0))?)).unwrap();
+    let archived: serde_json::Value = serde_json::from_str(&archived).unwrap();
+    assert_eq!(
+        archived["original_log_manifest_json"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+        manifest
+    );
+    assert_eq!(archived["interrupted_history"]["status"], "cancelled");
+    assert_eq!(try_retire(), PayloadStatus::Missing);
+    assert!(!empty_run.exists());
+    assert_eq!(
+        store
+            .find_history(&world.worktree, id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TestStatus::Cancelled
+    );
     drop(held);
 }
 

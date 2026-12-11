@@ -3482,6 +3482,8 @@ fn terminal_checkout_retirement(
         "sealed payload survived its removal"
     );
 
+    retire_empty_interrupted_fixture(world, &source, now)?;
+
     let private_input = current.join("scratch/operator-input.txt");
     fs::write(&private_input, b"unique private fixture input\n").map_err(|e| e.to_string())?;
     chown_path(
@@ -4520,6 +4522,75 @@ fn stale_discovery_order(world: &World, repo: &str) -> Result<(), String> {
         failures.is_empty(),
         "scan ordering failures: {}",
         failures.join("; ")
+    );
+    Ok(())
+}
+
+fn retire_empty_interrupted_fixture(world: &World, source: &Path, now: u64) -> Result<(), String> {
+    use devcoordinator2_api::results::TestStatus;
+    use devcoordinator2_control::test_state::{TestRunStore, terminal_status};
+    let id = "t20260730T000000Z-abcdef";
+    let store = TestRunStore;
+    let mut row = store
+        .read_current_summary(source)
+        .map_err(|e| e.to_string())?
+        .ok_or("missing fixture summary")?;
+    row.run_id = id.into();
+    row.started_at = "2026-07-30T00:00:00Z".into();
+    terminal_status(
+        &mut row,
+        TestStatus::TimedOut,
+        "2026-07-30T00:00:10Z".into(),
+        10.0,
+        None,
+        None,
+    );
+    let uid = world.harness.caller_uid;
+    let gid = world.harness.caller_gid;
+    store
+        .record_history(source, &row, uid, gid)
+        .map_err(|e| e.to_string())?;
+    let logs = source.join(".devcoordinator/test/logs");
+    let runs = logs.join("runs");
+    let run = runs.join(id);
+    fs::create_dir_all(run.join("checks")).map_err(|e| e.to_string())?;
+    for directory in [&logs, &runs] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o711))
+            .map_err(|e| e.to_string())?;
+    }
+    chown_path(&run, uid, gid)?;
+    chown_path(&run.join("checks"), uid, gid)?;
+    let lease = run.join("active.lock");
+    fs::write(&lease, []).map_err(|e| e.to_string())?;
+    chown_path(&lease, uid, gid)?;
+    store
+        .prepare_log_metadata(source, &row, uid, gid)
+        .map_err(|e| e.to_string())?;
+    let manifest = run.join("run.json");
+    let bytes = fs::read(&manifest).map_err(|e| e.to_string())?;
+    let stat = run.metadata().map_err(|e| e.to_string())?;
+    let request = json!({"path":source,"finished_before_ms":now,"runs":[{"run_id":id,"device":stat.dev(),"inode":stat.ino()}]});
+    let retire = || -> Result<Value, String> {
+        let result = world.call("test.log.retention.retire_aged", request.clone())?;
+        Ok(data(&result)?["runs"][0]["status"].clone())
+    };
+    chown_path(&manifest, 0, 0)?;
+    ensure!(
+        retire()? == "unverified" && fs::read(&manifest).map_err(|e| e.to_string())? == bytes,
+        "an interrupted manifest with the wrong owner changed"
+    );
+    chown_path(&manifest, uid, gid)?;
+    ensure!(
+        retire()? == "retired" && !logs.exists() && retire()? == "missing",
+        "the exact interrupted run or its last empty root survived retirement"
+    );
+    let history = store
+        .find_history(source, id)
+        .map_err(|e| e.to_string())?
+        .ok_or("lost terminal history")?;
+    ensure!(
+        history.status == TestStatus::TimedOut,
+        "retiring an incomplete log changed terminal history"
     );
     Ok(())
 }
