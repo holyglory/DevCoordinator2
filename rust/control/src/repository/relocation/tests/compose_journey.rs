@@ -895,7 +895,29 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 components,
             )
         };
-        let original_missing_status = missing.then(state_and_services);
+        // A status observation is safe during the relocation's directory
+        // fingerprint, including when Git could refresh its index stat cache.
+        let git_admin = world.old.join(".git");
+        let admin_state = || {
+            use std::os::unix::fs::MetadataExt;
+            let root = std::fs::metadata(&git_admin).unwrap();
+            (
+                root.dev(),
+                root.ino(),
+                root.mtime(),
+                root.mtime_nsec(),
+                root.ctime(),
+                root.ctime_nsec(),
+                std::fs::read(git_admin.join("index")).unwrap(),
+            )
+        };
+        let before_status = admin_state();
+        let original_status = state_and_services();
+        assert!(
+            admin_state() == before_status,
+            "deployment.status modified Git administration"
+        );
+        let original_missing_status = missing.then_some(original_status);
         let prior = store.get(&id).unwrap().unwrap();
         assert!(prior.previous_generation.is_some());
         assert_eq!(prior.previous_generation, Some(previous.number));
