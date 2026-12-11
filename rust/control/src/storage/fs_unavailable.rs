@@ -24,6 +24,7 @@ pub fn measure(_: &Path) -> Result<Measurement, ProtocolError> {
     unsupported()
 }
 pub struct CheckoutSnapshot {
+    pub(crate) opaque_log_files: u64,
     pub fingerprint: String,
     pub protected: bool,
     pub nested_git: bool,

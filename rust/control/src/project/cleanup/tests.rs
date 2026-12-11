@@ -751,6 +751,123 @@ fn copy_translation_fixture(source: &Path, destination: &Path) {
 
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn checkout_review_counts_root_owned_log_metadata_without_waiving_protection() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = CheckoutFixture::new();
+    own_fixture_tree(fixture.fixture._temporary.path());
+    let root = &fixture.checkout;
+    let logs = root.join(".devcoordinator/test/logs");
+    let runs = logs.join("runs");
+    let run = runs.join("t20261028T054104Z-0195fd");
+    fs::create_dir_all(logs.parent().unwrap()).unwrap();
+    own_fixture_tree(&root.join(".devcoordinator"));
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join("active.lock"), []).unwrap();
+    fs::write(run.join("run.json"), br#"{"schema":2,"run_id":"t20261028T054104Z-0195fd","test":"scope","started_at_epoch_ms":1000,"finished_at_epoch_ms":2000,"status":"passed","complete":true}"#).unwrap();
+    own_fixture_tree(&run);
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    for leaf in [run.join("run.json"), run.join("active.lock")] {
+        fs::set_permissions(leaf, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(logs.join("maintenance.lock"), []).unwrap();
+    fs::set_permissions(
+        logs.join("maintenance.lock"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for directory in [&logs, &runs] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o711)).unwrap();
+    }
+    let ordinary = Command::new("/usr/bin/setpriv")
+        .args([
+            format!("--reuid={}", caller().uid),
+            format!("--regid={}", caller().gid),
+            "--clear-groups".into(),
+            "--".into(),
+            "/usr/bin/git".into(),
+        ])
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+        .unwrap();
+    assert!(ordinary.status.success());
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains(".devcoordinator/test/logs/"));
+    let result = fixture.review_checkout_with_current_owners();
+    let plan = result
+        .plan
+        .unwrap_or_else(|| panic!("native plan did not return: {:?}", result.job.error_code));
+    let visible_files = ordinary
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .count();
+    assert_eq!(plan.targets[0].ignored_files, visible_files as u64 + 3);
+    assert!(
+        plan.targets[0]
+            .protections
+            .iter()
+            .any(|r| r == "protected_source_or_credentials")
+    );
+    assert!(!plan.ready && logs.join("maintenance.lock").exists());
+    let assert_unverified = || {
+        assert_eq!(
+            fixture
+                .review_checkout_with_current_owners()
+                .job
+                .error_code
+                .as_deref(),
+            Some("ignored_files_unverified")
+        );
+    };
+    let unknown = logs.join("undocumented");
+    fs::write(&unknown, b"unaccounted").unwrap();
+    assert_unverified();
+    fs::remove_file(unknown).unwrap();
+    let unrelated = root.join(".devcoordinator/unrecognized");
+    fs::create_dir(&unrelated).unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o711)).unwrap();
+    assert_unverified();
+    fs::remove_dir(unrelated).unwrap();
+    let metadata = run.join("run.json");
+    let original = fs::read(&metadata).unwrap();
+    let mut different_id: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    different_id["run_id"] = "t20261028T054104Z-0195fe".into();
+    fs::write(&metadata, serde_json::to_vec(&different_id).unwrap()).unwrap();
+    assert_unverified();
+    let mut active: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    active["status"] = "running".into();
+    active["complete"] = false.into();
+    active["finished_at_epoch_ms"] = serde_json::Value::Null;
+    fs::write(&metadata, serde_json::to_vec(&active).unwrap()).unwrap();
+    assert_unverified();
+    fs::write(&metadata, &original).unwrap();
+    let moved = fixture.fixture._temporary.path().join("outside-run.json");
+    fs::rename(&metadata, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &metadata).unwrap();
+    assert_unverified();
+    assert_eq!(fs::read(&moved).unwrap(), original);
+    fs::remove_file(&metadata).unwrap();
+    fs::rename(moved, metadata).unwrap();
+    // Model the completed retention effect; the normal native container cleanup
+    // must release the empty control tree before the checkout can be removed.
+    fs::remove_dir_all(&run).unwrap();
+    devcoordinator2_executor_core::log_query::prune_empty_retention_containers(root).unwrap();
+    assert!(!logs.exists());
+    let fresh = fixture.review_checkout_with_current_owners().plan.unwrap();
+    assert!(fresh.blockers.is_empty());
+    let result = fixture.execute(fixture.start(&fresh, None));
+    assert!(result.targets[0].fully_removed && !root.exists());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_plan() {
     // A committed public route can be clean when planned and still acquire
     // private working bytes without changing its masked index or status.
