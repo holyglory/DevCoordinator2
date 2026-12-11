@@ -1288,14 +1288,99 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
         fs::write(clone.join("source.txt"), value).unwrap();
         git(&clone, &["stash", "push", "-q"]);
     }
+    // Published, unrelated roots exercise multiple bounded ancestry probes. The
+    // remote-only tip is advertised but its object is absent from this clone.
+    let tree = git(&clone, &["rev-parse", "HEAD^{tree}"]);
+    for number in 0..36 {
+        let name = format!("ancestry-{number:02}");
+        let commit = git(&clone, &["commit-tree", &tree, "-m", &name]);
+        git(&clone, &["tag", &name, &commit]);
+    }
+    let parent = git(&clone, &["commit-tree", &tree, "-m", "local parent"]);
+    let descendant = git(
+        &clone,
+        &["commit-tree", &tree, "-p", &parent, "-m", "published child"],
+    );
+    git(&clone, &["tag", "local-parent", &parent]);
+    git(&clone, &["tag", "ancestry-child", &descendant]);
+    git(
+        &clone,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "refs/tags/ancestry-*:refs/tags/ancestry-*",
+        ],
+    );
+    let missing = git(&remote, &["commit-tree", &tree, "-m", "remote only"]);
+    git(
+        &remote,
+        &["update-ref", "refs/tags/zzz-remote-only", &missing],
+    );
+    let blob = git(&clone, &["rev-parse", "HEAD:source.txt"]);
+    git(&clone, &["tag", "local-blob", &blob]);
     fixture.fixture.database.transaction(|connection| {
         connection.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES('clone',$1,'Clone','t',$2,'t')",params![clone.to_string_lossy().into_owned(),caller().uid])?;
         connection.execute_batch("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES('product','project-alpha','clone');")?;
         connection.execute("UPDATE project_checkouts SET physical_repository_id='clone',absolute_path=$1,role='clone' WHERE worktree_id='feature-checkout'",[clone.to_string_lossy().into_owned()])?;
         Ok(())
     }).unwrap();
-    let plan = fixture.plan();
+    let review = queued_review(&fixture, "batched-ancestry");
+    let job = &review.job.job_id;
+    fixture
+        .storage
+        .begin_checkout_review_for_fixture(job)
+        .unwrap();
+    let mut cursor = None;
+    let mut steps = 0;
+    loop {
+        let budget = crate::storage::native::DiscoveryBudget {
+            entries: 512,
+            elapsed: std::time::Duration::from_millis(100),
+        };
+        steps += 1;
+        assert!(
+            steps <= 400,
+            "pairwise ancestry exhausted the maintenance budget"
+        );
+        if fixture
+            .storage
+            .execute_checkout_review_step(job, &mut cursor, budget)
+            .unwrap()
+        {
+            break;
+        }
+    }
+    eprintln!("Completed the multi-root checkout review in {steps} maintenance steps");
+    let plan = fixture
+        .service
+        .checkout_remove_plan_status(
+            removal::JobReference {
+                project_id: "product".into(),
+                job_id: job.clone(),
+            },
+            &caller(),
+        )
+        .unwrap()
+        .plan
+        .unwrap();
     let target = &plan.targets[0];
+    assert!(
+        target
+            .unpublished_refs
+            .contains(&"refs/tags/local-blob".into())
+    );
+    assert!(
+        !target
+            .unpublished_refs
+            .contains(&"refs/tags/local-parent".into())
+    );
+    assert!(
+        !target
+            .unpublished_refs
+            .iter()
+            .any(|name| name.starts_with("refs/tags/ancestry-"))
+    );
     assert!(target.independent_clone);
     assert_eq!(target.stash_entries, 2);
     assert_eq!(

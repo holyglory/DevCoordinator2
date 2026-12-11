@@ -1054,25 +1054,7 @@ fn git_state_probed(
         &["ls-remote", "--heads", "--tags", "--", "origin"],
         context,
     )?;
-    let mut remote_heads = Vec::new();
-    if let Some(bytes) = &remote {
-        for line in String::from_utf8_lossy(bytes).lines() {
-            let mut fields = line.split_whitespace();
-            let hash = fields
-                .next()
-                .ok_or_else(|| blocked("remote_refs_unverified"))?;
-            let name = fields
-                .next()
-                .ok_or_else(|| blocked("remote_refs_unverified"))?;
-            if !oid(hash)
-                || !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
-                || fields.next().is_some()
-            {
-                return Err(blocked("remote_refs_unverified"));
-            }
-            remote_heads.push(hash.to_owned());
-        }
-    }
+    let remote_heads = remote_ancestry_roots(remote.as_deref().unwrap_or_default())?;
     let mut merge_commit = None;
     let mut integrated = false;
     if let (Some(proof), Some(url), Some(branch)) =
@@ -1211,20 +1193,71 @@ fn reachable(
     remote_heads: &[String],
     context: &Context,
 ) -> Result<bool, ProtocolError> {
-    for remote in remote_heads {
-        if hash == remote
-            || probe
-                .optional(
-                    path,
-                    &["merge-base", "--is-ancestor", hash, remote],
-                    context,
-                )?
+    const ROOTS_PER_PROBE: usize = 32;
+    if remote_heads.iter().any(|root| root == hash) {
+        return Ok(true);
+    }
+    let commit = format!("{hash}^{{commit}}");
+    // Keep each command short enough for one maintenance step. Excluding the
+    // roots leaves no commits exactly when at least one contains this commit.
+    for roots in remote_heads.chunks(ROOTS_PER_PROBE) {
+        if roots.len() > 1 {
+            let mut args = vec!["rev-list", "--max-count=1", &commit, "--not"];
+            args.extend(roots.iter().map(String::as_str));
+            args.push("--");
+            match probe.observed(path, &args, context, "checkout_ancestry_unverified") {
+                Ok(output) if output.is_empty() => return Ok(true),
+                Ok(output) if std::str::from_utf8(&output).is_ok_and(|s| oid(s.trim_end())) => {
+                    continue;
+                }
+                Err(error) if error.message == GIT_PENDING => return Err(error),
+                _ => {}
+            }
+        }
+        // An advertised object can be absent locally. Keep the existing
+        // per-root result for every member if the group could not be observed.
+        for root in roots {
+            if probe
+                .optional(path, &["merge-base", "--is-ancestor", hash, root], context)?
                 .is_some()
-        {
-            return Ok(true);
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+fn remote_ancestry_roots(bytes: &[u8]) -> Result<Vec<String>, ProtocolError> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(hash), Some(name), None)
+                    if oid(hash)
+                        && (name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) =>
+                {
+                    Ok(hash.to_owned())
+                }
+                _ => Err(blocked("remote_refs_unverified")),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn malformed_advertised_ancestry_roots_keep_the_review_unverified() {
+    let good = "a".repeat(40);
+    for invalid in ["f".repeat(39), "z".repeat(40)] {
+        let listing = format!("{good}\trefs/heads/main\n{invalid}\trefs/tags/other\n");
+        assert_eq!(
+            remote_ancestry_roots(listing.as_bytes())
+                .unwrap_err()
+                .message,
+            "remote_refs_unverified"
+        );
+    }
 }
 
 fn oid(value: &str) -> bool {
