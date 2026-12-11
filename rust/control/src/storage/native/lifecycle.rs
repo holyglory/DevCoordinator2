@@ -429,7 +429,8 @@ impl HostBackend {
         if state.untracked > 0 {
             losses.push("untracked_files".into());
         }
-        if state.ignored > 0 {
+        let ignored_files = state.ignored + snapshot.opaque_log_files;
+        if ignored_files > 0 {
             losses.push("ignored_files".into());
         }
         if !state.remote_recoverable {
@@ -479,7 +480,7 @@ impl HostBackend {
             independent_clone: state.independent,
             dirty: state.dirty,
             untracked_files: state.untracked,
-            ignored_files: state.ignored,
+            ignored_files,
             stash_entries: state.stashes,
             reflog_entries: state.reflog_entries,
             unpreserved_git_history: state.unpreserved_history,
@@ -848,7 +849,7 @@ fn git_state_probed(
         context,
         "checkout_index_unverified",
     )?;
-    let source_scope = committed_sources::observe(path, &head, &staged, context, probe)?;
+    let mut source_scope = committed_sources::observe(path, &head, &staged, context, probe)?;
     let common_identity = fs::identity(Path::new(&common))?;
     let owner_identity = fs::identity(&binding.canonical_path)?;
     let independent = common == git_dir
@@ -940,7 +941,7 @@ fn git_state_probed(
         .split(|byte| *byte == 0)
         .filter(|field| field.starts_with(b"?? "))
         .count() as u64;
-    let ignored = probe.observed(
+    let (mut ignored, warning) = probe.read(
         path,
         &[
             "ls-files",
@@ -950,12 +951,52 @@ fn git_state_probed(
             "-z",
         ],
         context,
-        "ignored_files_unverified",
+        false,
     )?;
     let ignored_count = ignored
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty())
         .count() as u64;
+    if !warning.is_empty() {
+        const LOGS: &[u8] = b".devcoordinator/test/logs/";
+        let within_logs = |path: &[u8]| path == &LOGS[..LOGS.len() - 1] || path.starts_with(LOGS);
+        if warning != b"warning: could not open directory '.devcoordinator/test/logs/': Permission denied\n"
+            || ignored.split(|b| *b == 0).any(within_logs)
+            || staged.split(|b| *b == 0).any(|entry| {
+                entry.iter().position(|b| *b == b'\t').is_some_and(|tab| within_logs(&entry[tab + 1..]))
+            })
+        {
+            return Err(blocked("ignored_files_unverified"));
+        }
+        // An excluded directory cannot re-include children through a nested
+        // ignore file. Git must confirm that the opaque directory is excluded.
+        let excluded = probe.observed(
+            path,
+            &[
+                "check-ignore",
+                "--no-index",
+                "--",
+                ".devcoordinator/test/logs/",
+            ],
+            context,
+            "ignored_files_unverified",
+        )?;
+        if excluded != b".devcoordinator/test/logs/\n" {
+            return Err(blocked("ignored_files_unverified"));
+        }
+        source_scope.opaque_log_owner = Some(
+            context
+                .repositories
+                .iter()
+                .find(|r| r.id == binding.physical_repository_id && r.execution_uid != 0)
+                .ok_or_else(|| blocked("ignored_files_unverified"))?
+                .execution_uid,
+        );
+        // Bind the need for the descriptor-based supplement across both Git
+        // observations. A directory sentinel cannot be a reported file.
+        ignored.extend_from_slice(LOGS);
+        ignored.push(0);
+    }
     let refs = probe.observed(
         path,
         &[

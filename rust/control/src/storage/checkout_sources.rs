@@ -14,6 +14,8 @@ pub(crate) struct SourceScope {
     files: BTreeMap<PathBuf, SourceFile>,
     directories: BTreeSet<PathBuf>,
     terminal_owner: Option<u32>,
+    /// A protected service log directory Git could not enumerate as the project owner.
+    pub(crate) opaque_log_owner: Option<u32>,
 }
 
 #[derive(Clone)]
