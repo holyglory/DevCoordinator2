@@ -204,6 +204,13 @@ pub(crate) fn relocate_copied_source_paths(
     )
 }
 
+pub(super) fn relocation_fingerprint(
+    locator: &Locator,
+    relocation_id: &str,
+) -> Result<String, ProtocolError> {
+    Ok(hash(json(&(locator, relocation_id))?.as_bytes()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn relocate_source_paths_with(
     connection: &crate::database::Connection,
@@ -338,11 +345,8 @@ fn relocate_source_paths_with(
             }
         }
         record.ancestor_keys = ancestors.into_iter().collect();
-        record.fingerprint = hash(
-            json(&(&record.locator, relocation_id))
-                .map_err(DatabaseError::Domain)?
-                .as_bytes(),
-        );
+        record.fingerprint = relocation_fingerprint(&record.locator, relocation_id)
+            .map_err(DatabaseError::Domain)?;
         record.artifact.revision = expected
             .checked_add(1)
             .ok_or_else(|| DatabaseError::Domain(conflict("storage_revision_exhausted")))?;

@@ -758,6 +758,13 @@ impl StorageService {
         if p.effect == api::Effect::Unknown {
             return Err(invalid("disposal_effect_required"));
         }
+        if r.next_output_baseline.is_some()
+            && (p.effect != api::Effect::Rebuildable
+                || p.repository_id.is_none()
+                || p.repository_id != r.artifact.repository_id)
+        {
+            return Err(blocked("next_build_inputs_unverified"));
+        }
         let bounded_worktree = r.artifact.kind == api::Kind::Worktree
             && (r.artifact.ownership == "recognized"
                 || (r.artifact.ownership == "cleanup_owned"

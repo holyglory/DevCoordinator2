@@ -223,6 +223,9 @@ impl ReconcileCursor {
                     if let Some(old) = self.existing.get(&record.artifact.artifact_id) {
                         if old.artifact.removed_at_ms.is_some()
                             || old.resource_key != record.resource_key
+                            || (old.next_output_baseline != record.next_output_baseline
+                                && (old.next_output_baseline.is_some() || old.disposal_approved)
+                                && !old.can_bind_legacy_next(record))
                         {
                             record.artifact.revision = old.artifact.revision + 1;
                             record.artifact.observed_since_ms = self.now;

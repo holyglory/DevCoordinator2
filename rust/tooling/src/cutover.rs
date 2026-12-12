@@ -4191,10 +4191,14 @@ mod tests {
             Path::new(&receipt.backup).is_file(),
             "rollback source stays protected until post-activation live acceptance"
         );
-        assert!(
-            std::fs::read_to_string(&world.config.daemon_unit_path)
-                .unwrap()
-                .contains("target/release/devcoordinator2 daemon")
+        let daemon_unit = std::fs::read_to_string(&world.config.daemon_unit_path).unwrap();
+        assert!(daemon_unit.contains("target/release/devcoordinator2 daemon"));
+        assert_eq!(
+            daemon_unit
+                .lines()
+                .filter_map(|line| line.strip_prefix("LimitNOFILE="))
+                .collect::<Vec<_>>(),
+            ["8192:524288"]
         );
         assert!(world.config.cli_link.is_symlink());
         let snapshot: InstallationSnapshot = serde_json::from_slice(

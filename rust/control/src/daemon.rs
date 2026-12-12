@@ -411,6 +411,7 @@ pub async fn serve(socket_path: &Path, mut shutdown: watch::Receiver<bool>) -> s
 
 pub struct DaemonEndpoint {
     endpoint: crate::socket_endpoint::SocketEndpoint,
+    accepts: crate::accept_retry::AcceptRetry,
     changes: crate::socket_endpoint::SocketEvents,
     path: std::path::PathBuf,
 }
@@ -424,6 +425,7 @@ impl DaemonEndpoint {
         set_socket_mode(socket_path)?;
         Ok(Self {
             endpoint,
+            accepts: crate::accept_retry::AcceptRetry::new("control"),
             changes,
             path: socket_path.to_owned(),
         })
@@ -436,6 +438,7 @@ impl DaemonEndpoint {
     ) -> std::io::Result<()> {
         let Self {
             mut endpoint,
+            mut accepts,
             mut changes,
             path,
         } = self;
@@ -461,8 +464,8 @@ impl DaemonEndpoint {
                     }
                     observer_interrupt.send_replace(endpoint.is_fenced());
                 }
-                accepted = endpoint.listener.accept() => {
-                    let (stream, _) = accepted?;
+                accepted = accepts.accept(&endpoint.listener) => {
+                    let stream = accepted?;
                     if connections.len() >= 256 { drop(stream); continue; }
                     let app = Arc::clone(&app);
                     let interruptions = observer_interrupt.subscribe();
@@ -659,6 +662,67 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    async fn descriptor_pressure_preserves_control_socket_connections_and_shutdown() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let mut endpoint = DaemonEndpoint::bind(&socket).await.unwrap();
+        let faults = endpoint.accepts.inject();
+        let inode = std::fs::metadata(&socket).unwrap().ino();
+        let app = Arc::new(App::new(&socket));
+        let (stop, mut shutdown) = watch::channel(false);
+        let serving = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
+        let mut held = UnixStream::connect(&socket).await.unwrap();
+        held.write_all(br#"{"protocol":3,"id":"held","operation":"ping","#)
+            .await
+            .unwrap();
+        let ping = || {
+            crate::client::call(
+                &socket,
+                "ping",
+                serde_json::json!({}),
+                ClientContext::default(),
+            )
+        };
+        assert!(matches!(
+            ping().await.unwrap(),
+            ResponseEnvelope::Success { .. }
+        ));
+        faults.send(rustix::io::Errno::MFILE).await;
+        held.write_all(b"\"params\":{},\"client\":{}}\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(3), held.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .expect("existing connection survived the accept error");
+        assert!(matches!(
+            serde_json::from_slice::<ResponseEnvelope>(&response).unwrap(),
+            ResponseEnvelope::Success { .. }
+        ));
+        let reply = timeout(Duration::from_secs(3), ping())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply, ResponseEnvelope::Success {data,..} if data["source_commit"]==SOURCE_COMMIT
+            && data["protocol_version"]==devcoordinator2_api::PROTOCOL_VERSION)
+        );
+        assert_eq!(std::fs::metadata(&socket).unwrap().ino(), inode);
+        tokio::time::pause();
+        faults.send(rustix::io::Errno::NFILE).await;
+        stop.send(true).unwrap();
+        // An uninterrupted first retry takes 50 ms. Shutdown may complete
+        // immediately, even when no new peer or filesystem event arrives.
+        timeout(Duration::from_millis(20), serving)
+            .await
+            .expect("shutdown interrupted accept backoff")
+            .unwrap()
+            .unwrap();
+        assert!(!socket.exists());
+    }
     struct WaitingExecutor {
         started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
         dropped: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,

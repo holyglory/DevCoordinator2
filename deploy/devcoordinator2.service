@@ -12,6 +12,8 @@ After=network.target devcoordinator2-postgres.service
 [Service]
 Type=exec
 User=root
+# Concurrent checkout inventories hold directory handles between maintenance permits.
+LimitNOFILE=8192:524288
 ExecStart=/home/DevCoordinator2/target/release/devcoordinator2 daemon
 EnvironmentFile=-/etc/devcoordinator2/instance.env
 NoNewPrivileges=yes
