@@ -141,6 +141,10 @@ fn full_schema_copy_preserves_ids_history_json_numbers_blobs_and_restart() {
                 "repository_relocations",
                 "relocation_consumers",
                 "relocation_module_members",
+                "storage_scan_passes",
+                "storage_scan_pages",
+                "storage_scan_roots",
+                "storage_scan_tracked",
             ] {
                 assert_eq!(
                     c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
@@ -236,6 +240,34 @@ fn inspection_keeps_ordinary_fts_named_tables_and_copy_rolls_back() {
     let cluster = FixtureCluster::start().unwrap();
     let config = cluster.create_database("rollback").unwrap();
     let database = Persistence::connect(&config).unwrap();
+    for (name, change, reason) in [
+        (
+            "unsupported-version",
+            "UPDATE meta SET value='33' WHERE key='schema_version'",
+            "cutover requires the complete frozen SQLite schema 34",
+        ),
+        (
+            "missing-table",
+            "DROP TABLE storage_changes",
+            "source is missing required authority table storage_changes",
+        ),
+        (
+            "unexpected-checkpoint",
+            "CREATE TABLE storage_scan_pages(id INTEGER); INSERT INTO storage_scan_pages VALUES(1)",
+            "source table storage_scan_pages has no reviewed target; refusing data loss",
+        ),
+    ] {
+        let changed = directory.path().join(format!("{name}.sqlite3"));
+        std::fs::copy(&path, &changed).unwrap();
+        rusqlite::Connection::open(&changed)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let before = inspect_sqlite(&changed).unwrap();
+        let error = import_sqlite(&database, &changed).unwrap_err();
+        assert!(error.to_string().contains(reason), "{name}: {error}");
+        assert_eq!(inspect_sqlite(&changed).unwrap(), before);
+    }
     assert!(import_sqlite(&database, &path).is_err());
     assert_eq!(
         database
