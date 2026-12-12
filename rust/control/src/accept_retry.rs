@@ -3,8 +3,8 @@ use std::{io, time::Duration};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{Instant, sleep_until};
 
-#[derive(Default)]
 pub(crate) struct AcceptRetry {
+    name: &'static str,
     // Keep the deadline outside the accept future: endpoint changes, connection
     // completions and capacity sampling can cancel that future in select!.
     retry: Option<(Instant, Duration)>,
@@ -12,6 +12,15 @@ pub(crate) struct AcceptRetry {
     faults: Option<tokio::sync::mpsc::UnboundedReceiver<InjectedError>>,
 }
 impl AcceptRetry {
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            retry: None,
+            #[cfg(test)]
+            faults: None,
+        }
+    }
+
     pub(crate) async fn accept(&mut self, listener: &UnixListener) -> io::Result<UnixStream> {
         loop {
             if let Some((deadline, _)) = self.retry {
@@ -20,7 +29,10 @@ impl AcceptRetry {
             match self.next(listener).await {
                 Ok(stream) => {
                     if self.retry.take().is_some() {
-                        tracing::info!("socket acceptance resumed after descriptor pressure");
+                        tracing::info!(
+                            listener = self.name,
+                            "socket acceptance resumed after descriptor pressure"
+                        );
                     }
                     return Ok(stream);
                 }
@@ -40,7 +52,7 @@ impl AcceptRetry {
         let delay = match self.retry {
             Some((_, previous)) => (previous * 2).min(Duration::from_secs(1)),
             None => {
-                tracing::warn!(%error, "socket acceptance deferred under descriptor pressure");
+                tracing::warn!(listener = self.name, %error, "socket acceptance deferred under descriptor pressure");
                 Duration::from_millis(50)
             }
         };
@@ -94,7 +106,7 @@ mod tests {
         let path = temp.path().join("retry.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let _client = UnixStream::connect(&path).await.unwrap();
-        let mut accepts = AcceptRetry::default();
+        let mut accepts = AcceptRetry::new("fixture");
         for ms in [50, 100, 200, 400, 800, 1000, 1000] {
             assert!(accepts.defer_descriptor_error(&rustix::io::Errno::MFILE.into()));
             let (until, delay) = accepts.retry.unwrap();

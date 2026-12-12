@@ -425,7 +425,7 @@ impl DaemonEndpoint {
         set_socket_mode(socket_path)?;
         Ok(Self {
             endpoint,
-            accepts: Default::default(),
+            accepts: crate::accept_retry::AcceptRetry::new("control"),
             changes,
             path: socket_path.to_owned(),
         })
@@ -702,17 +702,21 @@ mod tests {
             serde_json::from_slice::<ResponseEnvelope>(&response).unwrap(),
             ResponseEnvelope::Success { .. }
         ));
-        assert!(matches!(
-            timeout(Duration::from_secs(3), ping())
-                .await
-                .unwrap()
-                .unwrap(),
-            ResponseEnvelope::Success { .. }
-        ));
+        let reply = timeout(Duration::from_secs(3), ping())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply, ResponseEnvelope::Success {data,..} if data["source_commit"]==SOURCE_COMMIT
+            && data["protocol_version"]==devcoordinator2_api::PROTOCOL_VERSION)
+        );
         assert_eq!(std::fs::metadata(&socket).unwrap().ino(), inode);
+        tokio::time::pause();
         faults.send(rustix::io::Errno::NFILE).await;
         stop.send(true).unwrap();
-        timeout(Duration::from_secs(2), serving)
+        // An uninterrupted first retry takes 50 ms. Shutdown may complete
+        // immediately, even when no new peer or filesystem event arrives.
+        timeout(Duration::from_millis(20), serving)
             .await
             .expect("shutdown interrupted accept backoff")
             .unwrap()
