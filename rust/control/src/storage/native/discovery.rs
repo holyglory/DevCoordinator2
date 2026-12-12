@@ -377,14 +377,12 @@ impl SourceCursor {
                     &root.path,
                     context.now_ms,
                     root.group_name.as_deref().unwrap_or("Project storage"),
-                ) {
-                    if !out
-                        .filesystems
-                        .iter()
-                        .any(|old| old.filesystem_id == filesystem.filesystem_id)
-                    {
-                        out.filesystems.push(filesystem);
-                    }
+                ) && !out
+                    .filesystems
+                    .iter()
+                    .any(|old| old.filesystem_id == filesystem.filesystem_id)
+                {
+                    out.filesystems.push(filesystem);
                 }
                 // A registered flat root has no Git-tracked-path exceptions. Its
                 // stable registration, actual directory identity and timestamps
