@@ -482,13 +482,26 @@ impl Registry {
         &self,
         path: &Path,
     ) -> Result<(), ProtocolError> {
+        let (device, inode) = crate::storage::fs::identity(path)?;
+        let resource = format!("fs:{device}:{inode}");
         let path = path_text(path)?;
         self.database.transaction(|connection| {
             // Share the final relocation admission lock. The test lifecycle
             // publishes its running summary before its final check, so either
             // relocation sees that reader or the reader sees the pending move.
             connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)", [], |_| Ok(()))?;
-            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations r CROSS JOIN LATERAL jsonb_array_elements(coalesce(r.native_json->'test_input_references','[]'::jsonb)) reference WHERE r.state IN ('prepared','verified') AND reference->'roots' @> jsonb_build_array($1::text))", [&path], |row|row.get(0))?;
+            // The checkout-removal worker commits its exact inode lock before its
+            // fresh running-summary read. Test admission publishes that summary
+            // before this final query, so either side observes the other.
+            let (pending,removing)=connection.query_row("SELECT
+                EXISTS(SELECT 1 FROM repository_relocations r CROSS JOIN LATERAL
+                  jsonb_array_elements(coalesce(r.native_json->'test_input_references','[]'::jsonb)) reference
+                  WHERE r.state IN ('prepared','verified') AND reference->'roots' @> jsonb_build_array($1::text)),
+                EXISTS(SELECT 1 FROM storage_resource_locks l JOIN storage_jobs j USING(job_id)
+                  WHERE l.resource_key=$2 AND l.exclusive=1 AND j.kind='cleanup' AND j.state='running'
+                    AND j.request_json ? 'project_id')",
+                crate::database::params![path,resource], |row|Ok((row.get::<_,bool>(0)?,row.get::<_,bool>(1)?)))?;
+            if removing {return Err(blocked("the selected checkout is being removed").into());}
             if pending { return Err(blocked("a retained test input is being relocated; finish or cancel that move before starting tests").into()); }
             Ok(())
         }).map_err(db_error)

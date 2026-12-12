@@ -219,6 +219,10 @@ fn administrator() -> Caller {
 
 impl CheckoutFixture {
     fn new() -> Self {
+        Self::with_docker(Arc::new(NoHostDocker))
+    }
+
+    fn with_docker(docker: Arc<dyn crate::docker::DockerControl>) -> Self {
         let confined = work_root();
         let mut fixture = Fixture::new();
         fixture.config.edge_uid = Some(FIXTURE_EDGE_UID);
@@ -289,7 +293,7 @@ impl CheckoutFixture {
             Arc::new(crate::storage::native::HostBackend::with_docker(
                 fixture.config.clone(),
                 fixture.database.clone(),
-                Arc::new(NoHostDocker),
+                docker,
             )),
         );
         let publisher: Arc<dyn crate::access::RoutePublisher> =
@@ -3502,3 +3506,9 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     ));
     assert!(!worktree.exists());
 }
+
+#[path = "manual_interrupted_tests.rs"]
+mod manual_interrupted_tests;
+
+#[path = "expired_database_tests.rs"]
+mod expired_database_tests;

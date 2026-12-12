@@ -2,7 +2,7 @@
 //! its original running manifest and an unheld lifecycle lock.
 use super::*;
 
-fn entry(parent: &File, name: &str, directory: bool) -> Result<File, LogQueryError> {
+pub(super) fn entry(parent: &File, name: &str, directory: bool) -> Result<File, LogQueryError> {
     let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     if directory {
         flags |= OFlags::DIRECTORY;
@@ -43,6 +43,65 @@ fn remove_directory(parent: &File, name: &str, expected: &File) -> Result<(), Lo
     unix_fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(map_open_error)
 }
 
+pub(super) struct EmptyDirectory {
+    pub(super) relative: PathBuf,
+    parent: File,
+    name: String,
+    pub(super) file: File,
+}
+
+/// Validate every remaining non-manifest entry before allowing either disposition.
+pub(super) fn empty_directories(
+    run: &File,
+    uid: u32,
+    gid: u32,
+) -> Result<Option<Vec<EmptyDirectory>>, LogQueryError> {
+    let names = retention_names(run, 4)?;
+    if names.iter().any(|name| {
+        !matches!(
+            name.as_str(),
+            "run.json" | "active.lock" | "checks" | "executor"
+        )
+    }) {
+        return Ok(None);
+    }
+    let mut empty = Vec::new();
+    for family in names
+        .iter()
+        .filter(|name| matches!(name.as_str(), "checks" | "executor"))
+    {
+        let directory = owned(run, family, true, uid, gid)?;
+        let children = retention_names(&directory, 256)?;
+        if family == "executor" && !children.is_empty() {
+            return Ok(None);
+        }
+        for name in children {
+            if !valid_check(&name) {
+                return Ok(None);
+            }
+            let check = owned(&directory, &name, true, uid, gid)?;
+            if retention_next_name(&check, &mut 0)?.is_some() {
+                return Ok(None);
+            }
+            empty.push(EmptyDirectory {
+                relative: Path::new(family).join(&name),
+                parent: directory
+                    .try_clone()
+                    .map_err(|_| LogQueryError::Unavailable)?,
+                name,
+                file: check,
+            });
+        }
+        empty.push(EmptyDirectory {
+            relative: PathBuf::from(family),
+            parent: run.try_clone().map_err(|_| LogQueryError::Unavailable)?,
+            name: family.clone(),
+            file: directory,
+        });
+    }
+    Ok(Some(empty))
+}
+
 pub(super) fn retire(
     maintenance: &RetentionLock,
     runs: &File,
@@ -52,15 +111,6 @@ pub(super) fn retire(
     target: &AgedRunTarget<'_>,
     authorize: impl FnOnce(&RunLogMetadata, &[u8], &[String]) -> Result<bool, LogQueryError>,
 ) -> Result<bool, LogQueryError> {
-    let names = retention_names(run, 4)?;
-    if names.iter().any(|name| {
-        !matches!(
-            name.as_str(),
-            "run.json" | "active.lock" | "checks" | "executor"
-        )
-    }) {
-        return Ok(false);
-    }
     let uid = target.owner_uid;
     let gid = run
         .metadata()
@@ -86,40 +136,14 @@ pub(super) fn retire(
         return Ok(false);
     }
 
-    let mut empty = Vec::new();
-    let mut checks = Vec::new();
-    for family in names
+    let Some(empty) = empty_directories(run, uid, gid)? else {
+        return Ok(false);
+    };
+    let checks = empty
         .iter()
-        .filter(|name| matches!(name.as_str(), "checks" | "executor"))
-    {
-        let directory = owned(run, family, true, uid, gid)?;
-        let children = retention_names(&directory, 256)?;
-        if family == "executor" && !children.is_empty() {
-            return Ok(false);
-        }
-        for name in children {
-            if !valid_check(&name) {
-                return Ok(false);
-            }
-            let check = owned(&directory, &name, true, uid, gid)?;
-            if retention_next_name(&check, &mut 0)?.is_some() {
-                return Ok(false);
-            }
-            checks.push(name.clone());
-            empty.push((
-                directory
-                    .try_clone()
-                    .map_err(|_| LogQueryError::Unavailable)?,
-                name,
-                check,
-            ));
-        }
-        empty.push((
-            run.try_clone().map_err(|_| LogQueryError::Unavailable)?,
-            family.clone(),
-            directory,
-        ));
-    }
+        .filter(|dir| dir.relative.parent() == Some(Path::new("checks")))
+        .map(|dir| dir.name.clone())
+        .collect::<Vec<_>>();
     validate_retention_binding(
         &maintenance._root,
         &maintenance._dev,
@@ -130,8 +154,8 @@ pub(super) fn retire(
     if !authorize(metadata, &bytes, &checks)? {
         return Ok(false);
     }
-    for (parent, name, dir) in empty {
-        remove_directory(&parent, &name, &dir)?;
+    for dir in empty {
+        remove_directory(&dir.parent, &dir.name, &dir.file)?;
     }
     let mut last_bytes = Vec::new();
     let fresh = owned(run, "run.json", false, uid, gid)?;

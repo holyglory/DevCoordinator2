@@ -136,6 +136,8 @@ mod database_lifecycle;
 mod deployment_diagnostics;
 #[path = "root_acceptance/directory_revalidation.rs"]
 mod directory_revalidation;
+#[path = "root_acceptance/expired_fixture.rs"]
+mod expired_fixture;
 #[path = "root_acceptance/request_responsiveness.rs"]
 mod request_responsiveness;
 #[path = "root_acceptance/storage.rs"]
@@ -7361,7 +7363,7 @@ health={{path="/healthz",timeout_seconds=30}}
 }
 
 fn cases() -> Vec<Case> {
-    vec![
+    let mut list: Vec<Case> = vec![
         (
             "terminal_governed_dotnet_ipc_after_retention_preserves_run",
             terminal_ipc::expired,
@@ -7661,7 +7663,14 @@ fn cases() -> Vec<Case> {
             "event_wait_replays_planning_and_groups_heartbeats",
             case_event_wait_replays_planning_and_groups_heartbeats,
         ),
-    ]
+    ];
+    if std::env::var_os("DEVCOORDINATOR2_ACCEPTANCE_V8_CACHE_FIXTURE").is_some() {
+        list.push((
+            "storage_expired_fixture_and_reviewed_bytecode_checkout",
+            expired_fixture::run,
+        ));
+    }
+    list
 }
 
 fn case_bridge_observer_cutover_and_restart_receipt(world: &mut World) -> Result<(), String> {

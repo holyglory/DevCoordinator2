@@ -443,6 +443,10 @@ impl CheckoutSnapshotCursor {
                     if inert { &frame.relative } else { &relative },
                     inert || kind == unix::FileType::Directory,
                 );
+            let reviewed = self.sources.reviewed_identity(&relative, (&stat).into());
+            if reviewed == Some(false) {
+                return Err(blocked("checkout_contents_changed"));
+            }
             let source = self.sources.file(&relative);
             let source_allowed = match kind {
                 unix::FileType::Directory => self.sources.directory(&relative, stat.st_uid),
@@ -456,7 +460,9 @@ impl CheckoutSnapshotCursor {
             if log_owner.is_some() {
                 // Traverse only the named control metadata, keeping the entire
                 // log root protected from checkout removal.
-                self.protected = true;
+                if reviewed != Some(true) {
+                    self.protected = true;
+                }
                 if !matches!(
                     kind,
                     unix::FileType::Directory | unix::FileType::RegularFile
@@ -494,7 +500,9 @@ impl CheckoutSnapshotCursor {
                         return Err(blocked("identity_changed"));
                     }
                     let names = sorted_names(&directory)?;
-                    if let Some(owner) = log_owner {
+                    if let Some(owner) = log_owner
+                        && reviewed != Some(true)
+                    {
                         managed_logs::directory(&relative, &stat, &names, owner)?;
                     }
                     self.frames.push(SnapshotFrame {
@@ -521,7 +529,9 @@ impl CheckoutSnapshotCursor {
                         return Err(blocked("checkout_file_identity_changed"));
                     }
                     if let Some(owner) = log_owner {
-                        managed_logs::file(&relative, &stat, &file, owner)?;
+                        if reviewed != Some(true) {
+                            managed_logs::file(&relative, &stat, &file, owner)?;
+                        }
                         self.opaque_log_files += 1;
                     }
                     let parent = frame

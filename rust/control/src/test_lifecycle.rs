@@ -1666,41 +1666,12 @@ impl TestLifecycle {
             .store
             .read_history(worktree)
             .map_err(unavailable)?;
-        let mut selected = history.iter().filter(|row| row.run_id == manifest.run_id);
-        let Some(row) = selected.next() else {
-            return Ok(false);
-        };
-        if selected.next().is_some()
-            || row.test != manifest.test
-            || !matches!(
-                row.status,
-                TestStatus::TimedOut
-                    | TestStatus::Cancelled
-                    | TestStatus::Superseded
-                    | TestStatus::Interrupted
-            )
-        {
-            return Ok(false);
-        }
-        let epoch = |input: &str| {
-            time::OffsetDateTime::parse(input, &time::format_description::well_known::Rfc3339)
-                .ok()
-                .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok())
-        };
-        let Some(started) = epoch(&row.started_at) else {
-            return Ok(false);
-        };
-        let Some(finished) = row.finished_at.as_deref().and_then(epoch) else {
-            return Ok(false);
-        };
-        // Log initialization can follow admission. The history clock has second precision.
         let cutoff = self.aged_retention_cutoff(cutoff_ms, 28 * 24 * 3600);
-        if finished < started
-            || finished >= cutoff
-            || !(started..=finished.saturating_add(999)).contains(&manifest.started_at_epoch_ms)
-        {
+        let Some(row) =
+            crate::test_state::TestHistoryEntry::interrupted_log(&history, manifest, cutoff)
+        else {
             return Ok(false);
-        }
+        };
         if !checks.is_empty() {
             let Some(retry) = self
                 .inner
@@ -1721,8 +1692,7 @@ impl TestLifecycle {
         }
         let original =
             std::str::from_utf8(manifest_bytes).map_err(|_| LogQueryError::StoreMalformed)?;
-        let context = serde_json::json!({"interrupted_history":row,"original_log_manifest_json":original,
-            "original_manifest_sha256":crate::storage::hash(manifest_bytes)});
+        let context = row.interrupted_log_custody(original);
         crate::storage::evidence::record_interrupted_run_expired(
             &self.inner.database,
             worktree,
