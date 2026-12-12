@@ -242,6 +242,11 @@ fn inspection_keeps_ordinary_fts_named_tables_and_copy_rolls_back() {
     let database = Persistence::connect(&config).unwrap();
     for (name, change, reason) in [
         (
+            "unsupported-version",
+            "UPDATE meta SET value='33' WHERE key='schema_version'",
+            "cutover requires the complete frozen SQLite schema 34",
+        ),
+        (
             "missing-table",
             "DROP TABLE storage_changes",
             "source is missing required authority table storage_changes",
