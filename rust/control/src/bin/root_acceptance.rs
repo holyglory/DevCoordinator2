@@ -5451,10 +5451,27 @@ fn case_finite_only_container_completion_failure_cancellation_and_cleanup(
         .join()
         .map_err(|_| "finite apply worker panicked")??;
     waiting?;
+    let stopped = stopped?;
+    let stop_state = data(&stopped)?["state"]
+        .as_str()
+        .ok_or("finite stop omitted its state")?;
     ensure!(
-        data(&stopped?)?["state"] == "cancelled",
-        "finite stop did not settle cancellation"
+        matches!(stop_state, "cancelled" | "stopping"),
+        "finite stop did not request cancellation: {stop_state:?}"
     );
+    wait_for_value(
+        "persisted finite cancellation",
+        Duration::from_secs(30),
+        || {
+            let response = world.call(
+                "deployment.status",
+                json!({"path":world.repo,"name":"finite"}),
+            )?;
+            let status = data(&response)?;
+            Ok((status["state"] == "cancelled").then(|| status.clone()))
+        },
+    )?;
+    eprintln!("finite stop returned {stop_state}. Deployment status verified cancellation.");
     ensure!(
         apply_result["ok"] == false,
         "cancelled apply claimed success"
