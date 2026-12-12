@@ -3549,7 +3549,14 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     };
 
     change("UPDATE repository_relocations SET state='verified' WHERE relocation_id='first-move'");
-    assert_protected("uncommitted-first-move");
+    let pending = fixture.review_checkout_with_current_owners();
+    assert_eq!(
+        pending.job.error_code.as_deref(),
+        Some("checkout_relocation_pending")
+    );
+    assert!(pending.plan.is_none() && current.is_dir());
+    change("UPDATE repository_relocations SET state='cancelled' WHERE relocation_id='first-move'");
+    assert_protected("cancelled-first-move");
     change("UPDATE repository_relocations SET state='committed' WHERE relocation_id='first-move'");
     change(
         "UPDATE repository_relocations SET checkout_revision=2 WHERE relocation_id='second-move'",
