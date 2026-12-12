@@ -209,6 +209,41 @@ fn native_identity(info: &WorktreeInfo) -> Result<NativeIdentity, ProtocolError>
     })
 }
 
+/// A sealed terminal test plan keeps its original path across moves. Require an unambiguous
+/// succession of committed revisions for this checkout, without opening any historical path.
+pub(crate) fn terminal_origin_matches(
+    connection: &Connection,
+    worktree_id: &str,
+    repository_id: &str,
+    current: &str,
+    origin: &str,
+) -> Result<bool, DatabaseError> {
+    Ok(connection.query_row(
+        "WITH RECURSIVE chain(path, revision) AS (
+                SELECT $4::text, 0::bigint FROM worktrees
+                WHERE worktree_id=$1 AND repository_id=$2 AND worktree_path=$3
+                UNION ALL
+                SELECT a.new_path, m.checkout_revision FROM chain c
+                JOIN registry_path_aliases a ON a.old_path=c.path
+                    AND a.worktree_id=$1 AND a.repository_id=$2
+                JOIN repository_relocations m ON m.relocation_id=a.relocation_id
+                    AND m.worktree_id=a.worktree_id AND m.repository_id=a.repository_id
+                    AND m.old_path=a.old_path AND m.new_path=a.new_path
+                    AND m.state='committed' AND m.committed_at IS NOT NULL
+                    AND m.checkout_revision>c.revision
+                WHERE c.path<>$3
+                    AND NOT EXISTS (SELECT 1 FROM worktrees w WHERE w.worktree_path=c.path)
+                    AND NOT EXISTS (SELECT 1 FROM registry_path_aliases other
+                        WHERE other.worktree_id=a.worktree_id AND other.new_path=a.new_path
+                            AND other.old_path<>a.old_path)
+             )
+             SELECT EXISTS (SELECT 1 FROM chain WHERE path=$3)
+                 AND ($3=$4 OR NOT EXISTS (SELECT 1 FROM registry_path_aliases WHERE old_path=$3))",
+        (worktree_id, repository_id, current, origin),
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 fn pending(connection: &Connection, repository_id: &str) -> Result<bool, DatabaseError> {
     Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM repository_relocations WHERE repository_id=$1 AND state IN ('prepared','verified')) OR EXISTS(SELECT 1 FROM relocation_module_members g JOIN repository_relocations m USING(relocation_id) WHERE g.module_repository_id=$1 AND m.state IN('prepared','verified'))",[repository_id],|row|row.get(0))?)
 }

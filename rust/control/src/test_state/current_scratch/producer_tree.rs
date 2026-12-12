@@ -92,28 +92,36 @@ pub(crate) fn assessment(
         "Verify terminal scratch directory {} for {}",
         selection.name, registration.worktree_id
     );
-    database.read(|db| {
-        let raw = db.query_row(
-            "SELECT technical_note FROM decisions WHERE repository_id=$1 AND decision_id=$2
+    database
+        .read(|db| {
+            let raw = db
+                .query_row(
+                    "SELECT technical_note FROM decisions WHERE repository_id=$1 AND decision_id=$2
              AND title=$3 AND aspect='data' AND superseded_by IS NULL",
-            params![registration.repository_id, selection.decision_id, title],
-            |r|r.get::<_,Option<String>>(0),
-        ).optional()?.flatten();
-        let Some(proof) = raw.as_deref().and_then(|raw| serde_json::from_str::<Assessment>(raw).ok()) else {return Ok(None)};
-        if !proof.binds(registration,request,&selection.name) {return Ok(None)}
-        // Follow only committed moves of the same physical checkout to its sealed plan origin.
-        let bound: bool = db.query_row(
-            "WITH RECURSIVE paths(path) AS (
-             SELECT w.worktree_path FROM worktrees w WHERE w.worktree_id=$1 AND w.repository_id=$2 AND w.worktree_path=$3
-             UNION SELECT a.old_path FROM paths p JOIN registry_path_aliases a ON a.new_path=p.path
-               AND a.worktree_id=$1 AND a.repository_id=$2
-               JOIN repository_relocations m ON m.relocation_id=a.relocation_id AND m.state='committed')
-             SELECT EXISTS(SELECT 1 FROM paths WHERE path=$4)",
-            params![registration.worktree_id, registration.repository_id, request.path, proof.origin],
-            |r|r.get(0),
-        )?;
-        Ok::<_,DatabaseError>(bound.then_some(proof))
-    }).map_err(crate::storage::db_error)
+                    params![registration.repository_id, selection.decision_id, title],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(proof) = raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Assessment>(raw).ok())
+            else {
+                return Ok(None);
+            };
+            if !proof.binds(registration, request, &selection.name) {
+                return Ok(None);
+            }
+            let bound = crate::repository::relocation::terminal_origin_matches(
+                db,
+                &registration.worktree_id,
+                &registration.repository_id,
+                &request.path,
+                &proof.origin,
+            )?;
+            Ok::<_, DatabaseError>(bound.then_some(proof))
+        })
+        .map_err(crate::storage::db_error)
 }
 
 fn source_matches(

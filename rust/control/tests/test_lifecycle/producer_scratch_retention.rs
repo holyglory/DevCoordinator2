@@ -167,7 +167,9 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
         seq += 1;
         let id = format!("review-fixture-{seq}");
         let name = root.file_name().unwrap().to_str().unwrap();
-        let body = serde_json::json!({"kind":"terminal_pytest_scratch_tree_v1","worktree_id":registration.worktree_id,"run_id":first.run_id,"name":name,"origin":world.worktree,
+        let sealed_plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(current.join("check-plan.json")).unwrap()).unwrap();
+        let body = serde_json::json!({"kind":"terminal_pytest_scratch_tree_v1","worktree_id":registration.worktree_id,"run_id":first.run_id,"name":name,"origin":sealed_plan["worktree_root"],
             "plan_sha256":hash(&current.join("check-plan.json")),"report_sha256":hash(&current.join("check-report.json")),"summary_sha256":hash(&current.join("summary.json")),"conftest_sha256":hash(&producer),"manifest_sha256":lower_hex(&seal.finalize()),"user_consent_source":format!("fixture#user-message-sha256-{}","b".repeat(64)),"device":m.device,"inode":m.inode,"logical_bytes":size});
         let title = format!(
             "Verify terminal scratch directory {name} for {}",
@@ -290,6 +292,35 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
             .unwrap()
             .success()
     );
+    // A surviving run plan can name its original checkout after relocation. The alias
+    // and the committed receipt must describe exactly the same physical move.
+    let origin = world.worktree.with_file_name("historical-pytest-checkout");
+    let other = world.worktree.with_file_name("foreign-pytest-checkout");
+    let plan_path = current.join("check-plan.json");
+    let mut sealed_plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    sealed_plan["worktree_root"] = serde_json::json!(origin);
+    sealed_plan["current_dir"] = serde_json::json!(origin.join(".devcoordinator/test/current"));
+    sealed_plan["log_dir"] = serde_json::json!(origin.join(".devcoordinator/test/logs/runs").join(&first.run_id));
+    std::fs::write(&plan_path, serde_json::to_vec(&sealed_plan).unwrap()).unwrap();
+    world.database.transaction(|db| {
+        db.execute("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by)
+            VALUES('source-moves','Source moves','source-moves','t','t','fixture')", [])?;
+        db.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at,verified_at,committed_at)
+            VALUES('scratch-source-move','source-moves',$1,$2,$3,$4,false,'scratch-source-move','{}',repeat('a',64),'{}','committed',2,1000,'t','t','t')",
+            devcoordinator2_control::database::params![registration.repository_id,registration.worktree_id,other.to_str().unwrap(),world.worktree.to_str().unwrap()])?;
+        db.execute("INSERT INTO registry_path_aliases(old_path,repository_id,worktree_id,new_path,relocation_id,created_at)
+            VALUES($1,$2,$3,$4,'scratch-source-move','t')",
+            devcoordinator2_control::database::params![origin.to_str().unwrap(),registration.repository_id,registration.worktree_id,world.worktree.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(run(assessment(&pytest)).status, Status::Unverified, "a foreign relocation receipt must preserve scratch");
+    assert!(pytest_current.is_symlink() && pytest_run.is_dir());
+    world.database.transaction(|db| {
+        db.execute("UPDATE repository_relocations SET old_path=$1 WHERE relocation_id='scratch-source-move'",
+            [origin.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
     let pytest_request = assessment(&pytest);
     let status = run(pytest_request);
     assert_eq!(status.status, Status::Retired);

@@ -1,6 +1,5 @@
 //! Checkout-only exceptions for proven outputs of the selected terminal test run.
 use super::{CheckoutBinding, Context, HostBackend, SourceScope};
-use crate::database::{DatabaseError, params};
 use crate::storage::{db_error, evidence, fs};
 use crate::test_state::{
     CONTAINER_CREATION_CLOSED_FILE, TestRunStore, container_creation_seal_bytes,
@@ -180,9 +179,6 @@ impl HostBackend {
         }
         Ok(())
     }
-    /// The original execution plan survives relocation unchanged. Bind it
-    /// through the registry without opening a historical path. Each relocation must advance
-    /// the checkout revision along one unambiguous chain to its currently registered path.
     pub(super) fn matches_current_plan_origin(
         &self,
         binding: &CheckoutBinding,
@@ -190,37 +186,13 @@ impl HostBackend {
     ) -> Result<bool, ProtocolError> {
         self.database
             .read(|connection| {
-                connection
-                    .query_row(
-                        "WITH RECURSIVE chain(path, revision) AS (
-                            SELECT $4::text, 0::bigint FROM worktrees
-                            WHERE worktree_id=$1 AND repository_id=$2 AND worktree_path=$3
-                            UNION ALL
-                            SELECT a.new_path, m.checkout_revision FROM chain c
-                            JOIN registry_path_aliases a ON a.old_path=c.path
-                                AND a.worktree_id=$1 AND a.repository_id=$2
-                            JOIN repository_relocations m ON m.relocation_id=a.relocation_id
-                                AND m.worktree_id=a.worktree_id AND m.repository_id=a.repository_id
-                                AND m.old_path=a.old_path AND m.new_path=a.new_path
-                                AND m.state='committed' AND m.committed_at IS NOT NULL
-                                AND m.checkout_revision>c.revision
-                            WHERE c.path<>$3
-                                AND NOT EXISTS (SELECT 1 FROM worktrees w WHERE w.worktree_path=c.path)
-                                AND NOT EXISTS (SELECT 1 FROM registry_path_aliases other
-                                    WHERE other.worktree_id=a.worktree_id AND other.new_path=a.new_path
-                                        AND other.old_path<>a.old_path)
-                         )
-                         SELECT EXISTS (SELECT 1 FROM chain WHERE path=$3)
-                             AND ($3=$4 OR NOT EXISTS (SELECT 1 FROM registry_path_aliases WHERE old_path=$3))",
-                        params![
-                            binding.worktree_id,
-                            binding.physical_repository_id,
-                            binding.path.to_string_lossy().as_ref(),
-                            origin.to_string_lossy().as_ref()
-                        ],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(DatabaseError::from)
+                crate::repository::relocation::terminal_origin_matches(
+                    connection,
+                    &binding.worktree_id,
+                    &binding.physical_repository_id,
+                    binding.path.to_string_lossy().as_ref(),
+                    origin.to_string_lossy().as_ref(),
+                )
             })
             .map_err(db_error)
     }
