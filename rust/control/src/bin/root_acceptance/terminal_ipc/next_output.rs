@@ -259,7 +259,7 @@ pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Resu
         result["receipts"]
             .as_array()
             .expect("two verified receipts")
-            .len() as u64,
+            .len() as u128,
     );
     world
         .measurements
