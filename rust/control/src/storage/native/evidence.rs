@@ -636,6 +636,7 @@ mod tests {
             private_aliases: Vec::new(),
             retention_eligible: true,
             ignored_review: None,
+            next_output_baseline: None,
         })
         .unwrap()
     }

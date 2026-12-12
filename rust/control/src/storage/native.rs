@@ -5,6 +5,7 @@ mod docker_engine;
 mod evidence;
 mod lifecycle;
 mod mounts;
+mod next_output;
 pub(crate) use mounts::persistent_checkout_bind;
 #[cfg(test)]
 mod relocation_tests;
@@ -357,7 +358,12 @@ impl Backend for HostBackend {
                     revalidate::cargo_baseline(r, path, root, git_root.as_deref(), context)?;
                 }
                 let node_install = revalidate::adopted_node_install(r);
-                let closed_links_allowed = adopted_generated || cargo_target || node_install;
+                let next_output = r.next_output_baseline.is_some();
+                if next_output {
+                    self.validate_next_output(r, path, root, git_root.as_deref(), context)?;
+                }
+                let closed_links_allowed =
+                    adopted_generated || cargo_target || node_install || next_output;
                 let native_backup =
                     native_backup_generation(path, root, r.artifact.kind, &self.config);
                 validate_path(path, &self.config, native_backup, &self.database)?;
@@ -491,7 +497,7 @@ impl Backend for HostBackend {
                 }
                 #[cfg(target_os = "linux")]
                 if closed_links_allowed && measured.multiply_linked {
-                    if node_install {
+                    if node_install && !next_output {
                         revalidate::repository_dependency_baseline(
                             r,
                             path,
@@ -570,7 +576,8 @@ impl Backend for HostBackend {
                     )
                 } else {
                     #[cfg(target_os = "linux")]
-                    if revalidate::adopted_generated(r, context)
+                    if r.next_output_baseline.is_some()
+                        || revalidate::adopted_generated(r, context)
                         || revalidate::adopted_cargo_target(r)
                         || revalidate::adopted_node_install(r)
                     {
@@ -810,6 +817,7 @@ impl HostBackend {
             private_aliases: Vec::new(),
             retention_eligible: false,
             ignored_review: None,
+            next_output_baseline: None,
         })
     }
 }

@@ -74,7 +74,7 @@ fn regular_input(path: &Path) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn verify_repository_checkout(
+pub(super) fn verify_repository_checkout(
     record: &Record,
     path: &Path,
     root: &Path,
@@ -373,6 +373,9 @@ impl HostBackend {
             self.revalidation_membership(record, path, main, context)?;
             return self.worktree_baseline(path, main, context);
         }
+        if record.next_output_baseline.is_some() {
+            return self.validate_next_output(record, path, root, git, context);
+        }
         if adopted_cargo_target(record) {
             return cargo_baseline(record, path, root, git, context);
         }
@@ -588,6 +591,9 @@ impl HostBackend {
                 record.discovered_effect != api::Effect::Unknown,
                 &state.context,
             )?;
+            if candidate.next_output_baseline != record.next_output_baseline {
+                return Err(blocked("next_build_inputs_changed"));
+            }
             if candidate.locator != record.locator
                 || candidate.resource_key != record.resource_key
                 || candidate.artifact.artifact_id != record.artifact.artifact_id

@@ -575,6 +575,21 @@ impl HostBackend {
             .map(Ok)
             .unwrap_or_else(|| fs::measure(path));
         let (device, inode) = fs::identity(path)?;
+        let project = git.and_then(|main| {
+            context.repositories.iter().find(|r| {
+                r.root == main
+                    && (root == main
+                        || context
+                            .worktrees
+                            .iter()
+                            .any(|(id, p)| id == &r.id && p == root))
+            })
+        });
+        let next_output_baseline = project
+            .and_then(|_| super::next_output::output_directory(path, kind))
+            .filter(|output| output.join("required-server-files.json").is_file())
+            .and_then(|output| super::next_output::baseline(output, root, context).ok());
+        let recognized = recognized || next_output_baseline.is_some();
         let effect = if !recognized {
             api::Effect::Unknown
         } else {
@@ -607,6 +622,13 @@ impl HostBackend {
         )?;
         if let Some(at) = context.docker_snapshot_at_ms {
             r.artifact.verified_at_ms = r.artifact.verified_at_ms.map(|verified| verified.min(at));
+        }
+        if let Some(baseline) = next_output_baseline {
+            r.next_output_baseline = Some(baseline);
+            r.artifact.repository_id = project.map(|p| p.id.clone());
+            // Both the whole output and its traced dependency record need
+            // an explicit disposal registration before either may be removed.
+            r.blockers.push("disposal_not_authorized".into());
         }
         r.resource_key = format!("fs:{device}:{inode}");
         r.artifact.filesystem_id = Some(format!("fs-{device}"));

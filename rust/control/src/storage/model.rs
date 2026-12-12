@@ -76,6 +76,9 @@ pub struct Record {
     pub retention_eligible: bool,
     #[serde(default)]
     pub ignored_review: Option<IgnoredReview>,
+    /// Effective build manifest plus its tracked Next.js project inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_output_baseline: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

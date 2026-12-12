@@ -55,6 +55,7 @@ struct Candidate {
     path: PathBuf,
     kind: api::Kind,
     recognized: bool,
+    next_output: Option<String>,
 }
 type SourceTraversal = (SourceRoot, Vec<(PathBuf, std::fs::ReadDir, usize)>);
 struct SourceCursor {
@@ -62,6 +63,7 @@ struct SourceCursor {
     current: Option<SourceTraversal>,
     pending: Option<(Candidate, fs::MeasurementCursor, u64)>,
     candidates: usize,
+    traced_dependencies: Option<Candidate>,
     had_gap: bool,
 }
 
@@ -152,6 +154,7 @@ impl SourceCursor {
             current: None,
             pending: None,
             candidates: 0,
+            traced_dependencies: None,
             had_gap: false,
         }
     }
@@ -205,6 +208,13 @@ impl SourceCursor {
                         );
                         context.discovery_measurements.remove(&candidate.path);
                         match result {
+                            Ok(record)
+                                if candidate.next_output.is_some()
+                                    && candidate.next_output != record.next_output_baseline =>
+                            {
+                                self.had_gap = true;
+                                out.coverage_gaps.push("next_build_inputs_changed".into());
+                            }
                             Ok(mut record) => {
                                 record.artifact.verified_at_ms = record
                                     .artifact
@@ -241,6 +251,13 @@ impl SourceCursor {
                 // A candidate includes bounded native Git/process checks. It is
                 // the last operation in this turn even when enumeration is cheap.
                 return Ok(false);
+            }
+            if let Some(child) = self.traced_dependencies.take() {
+                if self.candidates >= 10_000 {
+                    return Err(blocked("source_discovery_limit"));
+                }
+                self.prepare(child, out, context.now_ms);
+                continue;
             }
             if self.current.is_none() {
                 let Some(root) = self.roots.pop_front() else {
@@ -288,6 +305,7 @@ impl SourceCursor {
                             root,
                             kind: api::Kind::Worktree,
                             recognized: true,
+                            next_output: None,
                         },
                         out,
                         context.now_ms,
@@ -336,7 +354,26 @@ impl SourceCursor {
                 continue;
             }
             let mut discovery_gap = false;
-            let selected = if let Some(kind) = root.kind {
+            let next_output = (root.kind.is_none()
+                && name != ".next"
+                && entry_path.join("required-server-files.json").is_file())
+            .then(|| super::next_output::baseline(&entry_path, &root.path, context).ok())
+            .flatten();
+            let selected = if let Some(proof) = &next_output {
+                // Older inventories already contain this traced child. Keep its ID
+                // and normal protection checks when the parent becomes discoverable.
+                let child = entry_path.join("standalone/node_modules");
+                if fs::open_directory(&child).is_ok() {
+                    self.traced_dependencies = Some(Candidate {
+                        root: root.clone(),
+                        path: child,
+                        kind: api::Kind::DependencyCache,
+                        recognized: true,
+                        next_output: Some(proof.clone()),
+                    });
+                }
+                Some((api::Kind::BuildOutput, true))
+            } else if let Some(kind) = root.kind {
                 Some((kind, kind != api::Kind::Unknown))
             } else {
                 match name.as_ref() {
@@ -397,6 +434,7 @@ impl SourceCursor {
                         path: entry_path,
                         kind,
                         recognized,
+                        next_output,
                     },
                     out,
                     context.now_ms,
