@@ -1,5 +1,7 @@
 //! Real accepted runs leave actual stale sockets/FIFOs; no replacement run is started.
 use super::*;
+#[path = "terminal_ipc/next_output.rs"]
+mod next_output;
 #[path = "terminal_ipc/retention.rs"]
 mod retention;
 
@@ -440,7 +442,8 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
         };
         world.write_config(&format!("schema=2\n[test.ipc]\ntimeout_seconds=60\n[[test.ipc.check]]\nname=\"runtime\"\ntier=\"development\"\ncommand={}\n",command_json(&command)?))?;
         if profile == "expired_pairs" {
-            world.write_owned(".gitignore", ".devcoordinator/\nnode_modules/\n")?;
+            world.write_owned(".gitignore", ".devcoordinator/\nnode_modules/\n.next-*/\n")?;
+            next_output::source_inputs(world)?;
             world.write_owned("package.json", "{}\n")?;
             world.write_owned("package-lock.json", "{}\n")?;
             world.write_owned("node_modules/.package-lock.json", "{}\n")?;
@@ -838,6 +841,9 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
                 "native removal did not retire only the relocated dependencies: {}",
                 bounded_json(&removed)
             );
+        }
+        if profile == "expired_pairs" {
+            next_output::governed_retirement(world, &registered)?;
         }
         let moved = target.join(".devcoordinator/test/current");
         let after_state = retained_state(&target.join(".devcoordinator/test"))?;
