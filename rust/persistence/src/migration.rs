@@ -856,6 +856,14 @@ fn restore_identities(connection: &Connection, source: &SourceReport) -> Result<
 /// transaction. Unknown source tables/columns, target writes, type mismatches,
 /// source changes, and checksum mismatches all fail closed before publication.
 pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceipt> {
+    // Durable scan checkpoints first appeared in PostgreSQL schema 42. A frozen
+    // SQLite authority has no checkpoint rows to import.
+    const POSTGRES_SCAN_CHECKPOINTS: &[&str] = &[
+        "storage_scan_passes",
+        "storage_scan_pages",
+        "storage_scan_roots",
+        "storage_scan_tracked",
+    ];
     let _budget = OfflineBudget::enter();
     let deadline = Instant::now() + OFFLINE_TIMEOUT;
     let source = FrozenSource::open(path)?;
@@ -872,14 +880,14 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
         if Instant::now()>=deadline{return Err(Error::Migration("offline migration deadline reached before copy".into()));}
         tx.query_row("SELECT pg_advisory_xact_lock(29162844963183703)",[],|_|Ok(()))?;
         let target_tables=assert_pristine(tx)?;
-        let known=target_tables.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let known=target_tables.iter().map(String::as_str).filter(|table| !POSTGRES_SCAN_CHECKPOINTS.contains(table)).collect::<BTreeSet<_>>();
         for table in &source_tables{if !known.contains(table.name.as_str()){return Err(Error::Migration(format!("source table {} has no reviewed target; refusing data loss",table.name)));}target_columns(tx,table)?;}
         let source_names=source_tables.iter().map(|t|t.name.as_str()).collect::<BTreeSet<_>>();
-        for table in &target_tables{if !matches!(table.as_str(),
+        for table in &known{if !matches!(*table,
             "coordinator_maintenance"|"test_log_retention_projection"|"generation_source_origins"|"codex_usage_contexts"|"codex_usage_operation_contexts"|
             "projects"|"project_roots"|"project_sources"|"project_repository_memberships"|"project_branches"|"project_checkouts"|"project_events"|"project_jobs"|"project_commits"|"project_storage"|"project_branch_observations"|"project_remote_observations"|"project_commit_pages"|
             "repository_native_identities"|"worktree_native_identities"|"repository_relocations"|"registry_path_aliases"|
-            "project_checkout_aliases"|"project_checkout_artifacts"|"project_artifact_requests"|"relocation_consumers"|"relocation_module_members"|"deployment_record_recoveries") && !source_names.contains(table.as_str()){return Err(Error::Migration(format!("source is missing required authority table {table}")));}}
+            "project_checkout_aliases"|"project_checkout_artifacts"|"project_artifact_requests"|"relocation_consumers"|"relocation_module_members"|"deployment_record_recoveries") && !source_names.contains(table){return Err(Error::Migration(format!("source is missing required authority table {table}")));}}
         tx.execute_batch(&format!("TRUNCATE {} RESTART IDENTITY",target_tables.iter().map(|t|quoted(t)).chain(["dc2_delivery_protection_heads","dc2_storage_lease_artifacts","dc2_review_run_refs","dc2_active_review_runs","dc2_test_log_retention_heads","dc2_test_log_retention_runs"].iter().map(|t|quoted(t))).collect::<Vec<_>>().join(",")))?;
         tx.execute_batch("SET CONSTRAINTS ALL DEFERRED")?;
         let mut partition_report=crate::maintenance::PartitionReport::default();
