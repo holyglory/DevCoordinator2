@@ -69,6 +69,36 @@ fn committed_directory_relocation_survives_scan_root_changes_without_reusing_rep
     let original = candidate(discovered.clone()).unwrap();
     assert_eq!(original.artifact.artifact_id, "sa-preserved");
     assert_eq!(original.artifact.accounting_id, hash(b"sa-preserved"));
+    let relocation_event = |id: &str, actor: &str| {
+        fixture
+            .database
+            .transaction(|connection| {
+                connection.execute(
+                    "INSERT INTO storage_changes(artifact_id,kind,actor,created_at_ms,change_json)
+                 VALUES('sa-preserved','source_paths_relocated',$1,1,$2)",
+                    params![actor, serde_json::json!({"relocation_id":id}).to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let mut stamp = original.clone();
+    stamp.fingerprint =
+        crate::storage::lifecycle::relocation_fingerprint(&stamp.locator, "move-a").unwrap();
+    assert!(!backend.relocation_stamp_matches(&stamp).unwrap());
+    relocation_event("move-a", "relocation:move-a");
+    assert!(backend.relocation_stamp_matches(&stamp).unwrap());
+    let mut other_locator = stamp.clone();
+    other_locator.locator = retained.clone();
+    assert!(!backend.relocation_stamp_matches(&other_locator).unwrap());
+    relocation_event("move-b", "relocation:move-b");
+    assert!(!backend.relocation_stamp_matches(&stamp).unwrap());
+    stamp.fingerprint =
+        crate::storage::lifecycle::relocation_fingerprint(&stamp.locator, "move-b").unwrap();
+    assert!(backend.relocation_stamp_matches(&stamp).unwrap());
+    relocation_event("move-b", "other");
+    assert!(!backend.relocation_stamp_matches(&stamp).unwrap());
+
     persist(
         "sa-other",
         Locator::Directory {

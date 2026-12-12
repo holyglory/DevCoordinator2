@@ -341,6 +341,25 @@ fn ancestors(record: &Record) -> Result<Vec<String>, ProtocolError> {
 }
 
 impl HostBackend {
+    pub(super) fn relocation_stamp_matches(&self, record: &Record) -> Result<bool, ProtocolError> {
+        use crate::database::OptionalExtension;
+        let latest = self.database.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT COALESCE(change_json->>'relocation_id',''),actor FROM storage_changes
+                 WHERE artifact_id=$1 AND kind='source_paths_relocated' ORDER BY sequence DESC LIMIT 1",
+                [&record.artifact.artifact_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?)
+        }).map_err(crate::storage::db_error)?;
+        let Some((id, actor)) = latest else {
+            return Ok(false);
+        };
+        Ok(!id.is_empty()
+            && actor == format!("relocation:{id}")
+            && record.fingerprint
+                == crate::storage::lifecycle::relocation_fingerprint(&record.locator, &id)?)
+    }
+
     fn revalidation_baseline(
         &self,
         record: &Record,
@@ -570,11 +589,18 @@ impl HostBackend {
                 &state.context,
             )?;
             if candidate.locator != record.locator
-                || candidate.fingerprint != record.fingerprint
                 || candidate.resource_key != record.resource_key
                 || candidate.artifact.artifact_id != record.artifact.artifact_id
             {
                 return Err(blocked("identity_changed"));
+            }
+            // A committed source move stamps its exact locator and transaction ID.
+            // Keep that identity when refreshing the same physical artifact.
+            if candidate.fingerprint != record.fingerprint {
+                if !self.relocation_stamp_matches(record)? {
+                    return Err(blocked("identity_changed"));
+                }
+                candidate.fingerprint.clone_from(&record.fingerprint);
             }
             candidate.artifact = api::Artifact {
                 allocated_bytes: candidate.artifact.allocated_bytes,
