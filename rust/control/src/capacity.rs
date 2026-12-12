@@ -659,7 +659,8 @@ impl CapacityBroker {
         shutdown: watch::Receiver<bool>,
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> std::io::Result<()> {
-        self.serve_with_acceptor(shutdown, ready, Default::default()).await
+        self.serve_with_acceptor(shutdown, ready, Default::default())
+            .await
     }
     async fn serve_with_acceptor(
         &self,
@@ -2636,9 +2637,13 @@ mod tests {
             .expect("wrong run");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let serving = broker.clone();
-        let mut accepts=crate::accept_retry::AcceptRetry::default();
-        let faults=accepts.inject();
-        let server = tokio::spawn(async move { serving.serve_with_acceptor(shutdown_rx,None,accepts).await });
+        let mut accepts = crate::accept_retry::AcceptRetry::default();
+        let faults = accepts.inject();
+        let server = tokio::spawn(async move {
+            serving
+                .serve_with_acceptor(shutdown_rx, None, accepts)
+                .await
+        });
         let ready = timeout(Duration::from_secs(2), async {
             while !socket.exists() {
                 tokio::task::yield_now().await;

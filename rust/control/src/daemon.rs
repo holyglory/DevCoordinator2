@@ -674,19 +674,49 @@ mod tests {
         let (stop, mut shutdown) = watch::channel(false);
         let serving = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
         let mut held = UnixStream::connect(&socket).await.unwrap();
-        held.write_all(br#"{"protocol":3,"id":"held","operation":"ping","#).await.unwrap();
-        let ping = || crate::client::call(&socket, "ping", serde_json::json!({}), ClientContext::default());
-        assert!(matches!(ping().await.unwrap(), ResponseEnvelope::Success { .. }));
+        held.write_all(br#"{"protocol":3,"id":"held","operation":"ping","#)
+            .await
+            .unwrap();
+        let ping = || {
+            crate::client::call(
+                &socket,
+                "ping",
+                serde_json::json!({}),
+                ClientContext::default(),
+            )
+        };
+        assert!(matches!(
+            ping().await.unwrap(),
+            ResponseEnvelope::Success { .. }
+        ));
         faults.send(rustix::io::Errno::MFILE).await;
-        held.write_all(b"\"params\":{},\"client\":{}}\n").await.unwrap();
+        held.write_all(b"\"params\":{},\"client\":{}}\n")
+            .await
+            .unwrap();
         let mut response = Vec::new();
-        timeout(Duration::from_secs(3), held.read_to_end(&mut response)).await.unwrap().expect("existing connection survived the accept error");
-        assert!(matches!(serde_json::from_slice::<ResponseEnvelope>(&response).unwrap(), ResponseEnvelope::Success { .. }));
-        assert!(matches!(timeout(Duration::from_secs(3), ping()).await.unwrap().unwrap(), ResponseEnvelope::Success { .. }));
+        timeout(Duration::from_secs(3), held.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .expect("existing connection survived the accept error");
+        assert!(matches!(
+            serde_json::from_slice::<ResponseEnvelope>(&response).unwrap(),
+            ResponseEnvelope::Success { .. }
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(3), ping())
+                .await
+                .unwrap()
+                .unwrap(),
+            ResponseEnvelope::Success { .. }
+        ));
         assert_eq!(std::fs::metadata(&socket).unwrap().ino(), inode);
         faults.send(rustix::io::Errno::NFILE).await;
         stop.send(true).unwrap();
-        timeout(Duration::from_secs(2),serving).await.expect("shutdown interrupted accept backoff").unwrap().unwrap();
+        timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("shutdown interrupted accept backoff")
+            .unwrap()
+            .unwrap();
         assert!(!socket.exists());
     }
     struct WaitingExecutor {
