@@ -13,10 +13,14 @@ use std::sync::LazyLock;
 pub(crate) struct SourceScope {
     files: BTreeMap<PathBuf, SourceFile>,
     directories: BTreeSet<PathBuf>,
+    terminal_owner: Option<u32>,
+    /// A protected service log directory Git could not enumerate as the project owner.
+    pub(crate) opaque_log_owner: Option<u32>,
 }
 
 #[derive(Clone)]
 pub(crate) struct SourceFile {
+    owner: Option<u32>,
     executable: bool,
     length: u64,
     sha256: [u8; 32],
@@ -27,8 +31,11 @@ impl SourceFile {
         self.length
     }
 
-    pub(crate) fn matches(&self, mode: u32, length: u64, sha256: &[u8]) -> bool {
-        (mode & 0o111 != 0) == self.executable && length == self.length && sha256 == self.sha256
+    pub(crate) fn matches(&self, uid: u32, mode: u32, length: u64, sha256: &[u8]) -> bool {
+        self.owner.is_none_or(|owner| owner == uid)
+            && (mode & 0o111 != 0) == self.executable
+            && length == self.length
+            && sha256 == self.sha256
     }
 }
 
@@ -46,8 +53,33 @@ impl SourceScope {
         self.files.get(path)
     }
 
-    pub(crate) fn directory(&self, path: &Path) -> bool {
+    pub(crate) fn allow_terminal_directory(&mut self, path: PathBuf, owner: u32) {
+        self.terminal_owner = Some(owner);
+        self.directories.insert(path);
+    }
+
+    pub(crate) fn allow_terminal_file(
+        &mut self,
+        path: PathBuf,
+        owner: u32,
+        length: u64,
+        sha256: [u8; 32],
+    ) {
+        self.insert(
+            path,
+            SourceFile {
+                owner: Some(owner),
+                executable: false,
+                length,
+                sha256,
+            },
+        );
+    }
+
+    pub(crate) fn directory(&self, path: &Path, uid: u32) -> bool {
         self.directories.contains(path)
+            && (!path.starts_with(".devcoordinator/test/current")
+                || self.terminal_owner == Some(uid))
     }
 }
 
@@ -75,6 +107,7 @@ impl SourceKind {
             _ => {}
         }
         Some(SourceFile {
+            owner: None,
             executable,
             length: contents.len() as u64,
             sha256: Sha256::digest(contents).into(),

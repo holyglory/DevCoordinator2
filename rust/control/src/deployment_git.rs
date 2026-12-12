@@ -99,7 +99,11 @@ impl DeploymentGit for GitCli {
             worktree,
             caller_uid,
             caller_gid,
-            &[OsString::from("status"), OsString::from("--porcelain")],
+            &[
+                OsString::from("--no-optional-locks"),
+                OsString::from("status"),
+                OsString::from("--porcelain"),
+            ],
             Duration::from_secs(30),
         )?;
         Ok(GitSnapshot {

@@ -167,6 +167,12 @@ fn declaration() -> &'static str {
 }
 fn compose(world: &World, labels: bool, external: Option<&Path>) -> String {
     let mut value = serde_json::json!({"services":{"worker":{"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["test -e /layer-preserved || printf initial-layer > /layer-preserved; test -e /data/valuable || printf bind-data > /data/valuable; test -e /var/lib/postgresql/data/valuable || printf named-data > /var/lib/postgresql/data/valuable; exec sleep 300"],"environment":{"FIXTURE_PRIVATE":"${FIXTURE_PRIVATE:?fixture secret required}"},"volumes":[{"type":"bind","source":"./readonly","target":"/readonly","read_only":true},{"type":"bind","source":"./data","target":"/data"},{"type":"volume","source":"state","target":"/var/lib/postgresql/data"}],"ports":["127.0.0.1:${PORT:?fixture needs leased port}:8080"]}},"volumes":{"state":{}},"networks":{"default":{"ipam":{"config":[{"subnet":"172.16.250.0/24"}]}}}});
+    value["networks"]["secondary"] = serde_json::json!({"internal":true});
+    value["services"]["worker"]["networks"] =
+        serde_json::json!({"default":{}, "secondary":{"aliases":["worker-secondary"]}});
+    value["services"]["worker"]["environment"]["SORT_LAST"] =
+        serde_json::json!("value=with=equals");
+    value["services"]["worker"]["environment"]["SORT_FIRST"] = serde_json::json!("");
     value["services"]["bootstrap"] = serde_json::json!({"image":"postgres:16-alpine","entrypoint":["/bin/sh","-c"],"command":["n=$$(cat /data/finite-runs 2>/dev/null || echo 0); expr $$n + 1 > /data/finite-runs"],"volumes":[{"type":"bind","source":"./data","target":"/data"},{"type":"volume","source":"state","target":"/var/lib/postgresql/data"}]});
     value["services"]["worker"]["depends_on"] = serde_json::json!({"bootstrap":{"condition":"service_completed_successfully"},"bridge_worker":{"condition":"service_started"}});
     for (name, mode) in [("isolated", "none"), ("bridge_worker", "bridge")] {
@@ -889,7 +895,29 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
                 components,
             )
         };
-        let original_missing_status = missing.then(state_and_services);
+        // A status observation is safe during the relocation's directory
+        // fingerprint, including when Git could refresh its index stat cache.
+        let git_admin = world.old.join(".git");
+        let admin_state = || {
+            use std::os::unix::fs::MetadataExt;
+            let root = std::fs::metadata(&git_admin).unwrap();
+            (
+                root.dev(),
+                root.ino(),
+                root.mtime(),
+                root.mtime_nsec(),
+                root.ctime(),
+                root.ctime_nsec(),
+                std::fs::read(git_admin.join("index")).unwrap(),
+            )
+        };
+        let before_status = admin_state();
+        let original_status = state_and_services();
+        assert!(
+            admin_state() == before_status,
+            "deployment.status modified Git administration"
+        );
+        let original_missing_status = missing.then_some(original_status);
         let prior = store.get(&id).unwrap().unwrap();
         assert!(prior.previous_generation.is_some());
         assert_eq!(prior.previous_generation, Some(previous.number));

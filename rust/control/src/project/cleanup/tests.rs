@@ -329,6 +329,10 @@ impl CheckoutFixture {
     }
     fn reviewed_checkout(&self) -> removal::ReviewJob {
         own_fixture_tree(self.fixture._temporary.path());
+        self.review_checkout_with_current_owners()
+    }
+
+    fn review_checkout_with_current_owners(&self) -> removal::ReviewJob {
         self.review(
             removal::Plan {
                 project_id: "product".into(),
@@ -743,6 +747,123 @@ fn copy_translation_fixture(source: &Path, destination: &Path) {
             fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn checkout_review_counts_root_owned_log_metadata_without_waiving_protection() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = CheckoutFixture::new();
+    own_fixture_tree(fixture.fixture._temporary.path());
+    let root = &fixture.checkout;
+    let logs = root.join(".devcoordinator/test/logs");
+    let runs = logs.join("runs");
+    let run = runs.join("t20261028T054104Z-0195fd");
+    fs::create_dir_all(logs.parent().unwrap()).unwrap();
+    own_fixture_tree(&root.join(".devcoordinator"));
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join("active.lock"), []).unwrap();
+    fs::write(run.join("run.json"), br#"{"schema":2,"run_id":"t20261028T054104Z-0195fd","test":"scope","started_at_epoch_ms":1000,"finished_at_epoch_ms":2000,"status":"passed","complete":true}"#).unwrap();
+    own_fixture_tree(&run);
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    for leaf in [run.join("run.json"), run.join("active.lock")] {
+        fs::set_permissions(leaf, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(logs.join("maintenance.lock"), []).unwrap();
+    fs::set_permissions(
+        logs.join("maintenance.lock"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for directory in [&logs, &runs] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o711)).unwrap();
+    }
+    let ordinary = Command::new("/usr/bin/setpriv")
+        .args([
+            format!("--reuid={}", caller().uid),
+            format!("--regid={}", caller().gid),
+            "--clear-groups".into(),
+            "--".into(),
+            "/usr/bin/git".into(),
+        ])
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+        .unwrap();
+    assert!(ordinary.status.success());
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains(".devcoordinator/test/logs/"));
+    let result = fixture.review_checkout_with_current_owners();
+    let plan = result
+        .plan
+        .unwrap_or_else(|| panic!("native plan did not return: {:?}", result.job.error_code));
+    let visible_files = ordinary
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .count();
+    assert_eq!(plan.targets[0].ignored_files, visible_files as u64 + 3);
+    assert!(
+        plan.targets[0]
+            .protections
+            .iter()
+            .any(|r| r == "protected_source_or_credentials")
+    );
+    assert!(!plan.ready && logs.join("maintenance.lock").exists());
+    let assert_unverified = || {
+        assert_eq!(
+            fixture
+                .review_checkout_with_current_owners()
+                .job
+                .error_code
+                .as_deref(),
+            Some("ignored_files_unverified")
+        );
+    };
+    let unknown = logs.join("undocumented");
+    fs::write(&unknown, b"unaccounted").unwrap();
+    assert_unverified();
+    fs::remove_file(unknown).unwrap();
+    let unrelated = root.join(".devcoordinator/unrecognized");
+    fs::create_dir(&unrelated).unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o711)).unwrap();
+    assert_unverified();
+    fs::remove_dir(unrelated).unwrap();
+    let metadata = run.join("run.json");
+    let original = fs::read(&metadata).unwrap();
+    let mut different_id: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    different_id["run_id"] = "t20261028T054104Z-0195fe".into();
+    fs::write(&metadata, serde_json::to_vec(&different_id).unwrap()).unwrap();
+    assert_unverified();
+    let mut active: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    active["status"] = "running".into();
+    active["complete"] = false.into();
+    active["finished_at_epoch_ms"] = serde_json::Value::Null;
+    fs::write(&metadata, serde_json::to_vec(&active).unwrap()).unwrap();
+    assert_unverified();
+    fs::write(&metadata, &original).unwrap();
+    let moved = fixture.fixture._temporary.path().join("outside-run.json");
+    fs::rename(&metadata, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &metadata).unwrap();
+    assert_unverified();
+    assert_eq!(fs::read(&moved).unwrap(), original);
+    fs::remove_file(&metadata).unwrap();
+    fs::rename(moved, metadata).unwrap();
+    // Model the completed retention effect; the normal native container cleanup
+    // must release the empty control tree before the checkout can be removed.
+    fs::remove_dir_all(&run).unwrap();
+    devcoordinator2_executor_core::log_query::prune_empty_retention_containers(root).unwrap();
+    assert!(!logs.exists());
+    let fresh = fixture.review_checkout_with_current_owners().plan.unwrap();
+    assert!(fresh.blockers.is_empty());
+    let result = fixture.execute(fixture.start(&fresh, None));
+    assert!(result.targets[0].fully_removed && !root.exists());
 }
 
 #[test]
@@ -1284,14 +1405,99 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
         fs::write(clone.join("source.txt"), value).unwrap();
         git(&clone, &["stash", "push", "-q"]);
     }
+    // Published, unrelated roots exercise multiple bounded ancestry probes. The
+    // remote-only tip is advertised but its object is absent from this clone.
+    let tree = git(&clone, &["rev-parse", "HEAD^{tree}"]);
+    for number in 0..36 {
+        let name = format!("ancestry-{number:02}");
+        let commit = git(&clone, &["commit-tree", &tree, "-m", &name]);
+        git(&clone, &["tag", &name, &commit]);
+    }
+    let parent = git(&clone, &["commit-tree", &tree, "-m", "local parent"]);
+    let descendant = git(
+        &clone,
+        &["commit-tree", &tree, "-p", &parent, "-m", "published child"],
+    );
+    git(&clone, &["tag", "local-parent", &parent]);
+    git(&clone, &["tag", "ancestry-child", &descendant]);
+    git(
+        &clone,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "refs/tags/ancestry-*:refs/tags/ancestry-*",
+        ],
+    );
+    let missing = git(&remote, &["commit-tree", &tree, "-m", "remote only"]);
+    git(
+        &remote,
+        &["update-ref", "refs/tags/zzz-remote-only", &missing],
+    );
+    let blob = git(&clone, &["rev-parse", "HEAD:source.txt"]);
+    git(&clone, &["tag", "local-blob", &blob]);
     fixture.fixture.database.transaction(|connection| {
         connection.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES('clone',$1,'Clone','t',$2,'t')",params![clone.to_string_lossy().into_owned(),caller().uid])?;
         connection.execute_batch("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES('product','project-alpha','clone');")?;
         connection.execute("UPDATE project_checkouts SET physical_repository_id='clone',absolute_path=$1,role='clone' WHERE worktree_id='feature-checkout'",[clone.to_string_lossy().into_owned()])?;
         Ok(())
     }).unwrap();
-    let plan = fixture.plan();
+    let review = queued_review(&fixture, "batched-ancestry");
+    let job = &review.job.job_id;
+    fixture
+        .storage
+        .begin_checkout_review_for_fixture(job)
+        .unwrap();
+    let mut cursor = None;
+    let mut steps = 0;
+    loop {
+        let budget = crate::storage::native::DiscoveryBudget {
+            entries: 512,
+            elapsed: std::time::Duration::from_millis(100),
+        };
+        steps += 1;
+        assert!(
+            steps <= 400,
+            "pairwise ancestry exhausted the maintenance budget"
+        );
+        if fixture
+            .storage
+            .execute_checkout_review_step(job, &mut cursor, budget)
+            .unwrap()
+        {
+            break;
+        }
+    }
+    eprintln!("Completed the multi-root checkout review in {steps} maintenance steps");
+    let plan = fixture
+        .service
+        .checkout_remove_plan_status(
+            removal::JobReference {
+                project_id: "product".into(),
+                job_id: job.clone(),
+            },
+            &caller(),
+        )
+        .unwrap()
+        .plan
+        .unwrap();
     let target = &plan.targets[0];
+    assert!(
+        target
+            .unpublished_refs
+            .contains(&"refs/tags/local-blob".into())
+    );
+    assert!(
+        !target
+            .unpublished_refs
+            .contains(&"refs/tags/local-parent".into())
+    );
+    assert!(
+        !target
+            .unpublished_refs
+            .iter()
+            .any(|name| name.starts_with("refs/tags/ancestry-"))
+    );
     assert!(target.independent_clone);
     assert_eq!(target.stash_entries, 2);
     assert_eq!(
@@ -3100,4 +3306,199 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
     assert_eq!(rejected_start.code, ErrorCode::StorageConflict);
     assert_eq!(rejected_start.message, "project_changed");
     assert!(fixture.checkout.join("source.txt").is_file());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn aged_terminal_current_directories_are_retired_with_their_checkout() {
+    use crate::test_state::{TestRunStore, initial_summary, terminal_status};
+    use devcoordinator2_api::results::TestStatus;
+    use devcoordinator2_executor_protocol::{ProofKind, ValidationTier};
+    let fixture = CheckoutFixture::new();
+    fixture.now.store(1_797_000_000_000, Ordering::Relaxed);
+    let worktree = &fixture.checkout;
+    let current = worktree.join(".devcoordinator/test/current");
+    for name in ["artifacts", "checks", "scratch"] {
+        fs::create_dir_all(current.join(name)).unwrap();
+    }
+    let actor = caller();
+    let mut summary = initial_summary(
+        "t20260901T000000Z-aabbcc",
+        "all",
+        "2026-09-01T00:00:00Z",
+        actor.uid,
+        "codex",
+        ProofKind::Complete,
+        Vec::new(),
+        None,
+        ValidationTier::Release,
+    );
+    terminal_status(
+        &mut summary,
+        TestStatus::Passed,
+        "2026-09-01T00:00:01Z".into(),
+        1.0,
+        Some(0),
+        None,
+    );
+    let store = TestRunStore;
+    let opened = store.open_current(worktree).unwrap().unwrap();
+    store
+        .write_summary(&opened, &summary, actor.uid, actor.gid)
+        .unwrap();
+    let mut previous = summary.clone();
+    previous.run_id = "t20260830T000000Z-aabbcc".into();
+    previous.started_at = "2026-08-30T00:00:00Z".into();
+    previous.finished_at = Some("2026-08-30T00:00:01Z".into());
+    store
+        .record_history(worktree, &previous, actor.uid, actor.gid)
+        .unwrap();
+    store
+        .record_history(worktree, &summary, actor.uid, actor.gid)
+        .unwrap();
+    let declared_plan = serde_json::from_value(serde_json::json!({
+        "schema": 2, "run_id": summary.run_id, "test": summary.test, "worktree_root":worktree,
+        "current_dir":current, "log_dir": worktree.join(".devcoordinator/test/logs/runs").join(&summary.run_id),
+        "requested_tier":"release", "readiness_eligible":true, "proof":"complete", "selection":[],
+        "source_digest":"a".repeat(64), "config_digest":"b".repeat(64), "reused":{},
+        "checks":[{"name":"live-summary","tier":"release","role":"work","after":[],"requires":[],
+          "invalidates":[],"cwd":".","env":{},"completion":"process","on_failure":"continue",
+          "produces":[".devcoordinator/test/current/artifacts/output.txt"],"command":["true"]}]
+    })).unwrap();
+    store
+        .write_plan(&opened, &declared_plan, actor.uid, actor.gid)
+        .unwrap();
+    fs::create_dir(current.join("scratch/live-summary")).unwrap();
+    fixture.fixture.database.call(|c| {
+        c.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES('feature-checkout','project-alpha',$1,'t','t')",[worktree.to_string_lossy().as_ref()])?;
+        Ok(())
+    }).unwrap();
+    let payload = b"recorded output";
+    let artifact = current.join("artifacts/output.txt");
+    let report = serde_json::json!({
+        "schema":2, "run_id":summary.run_id, "test":summary.test, "proof":"complete",
+        "requested_tier":"release", "readiness_eligible":true, "selection":[], "status":"passed",
+        "started_at":summary.started_at, "finished_at":summary.finished_at, "duration_seconds":1.0,
+        "source_digest":declared_plan.source_digest, "config_digest":declared_plan.config_digest,
+        "source_changed":false,"capacity":devcoordinator2_executor_protocol::CapacityReport::default(),
+        "counts":{"pending":0,"running":0,"reused":0,"passed":1,"failed":0,"timed_out":0,
+                  "invalidated":0,"not_meaningful":0,"cancelled":0,"unsafe":0},
+        "failure_index":[], "failure_index_truncated":false,
+        "checks":[{"name":"live-summary","tier":"release","role":"work","status":"passed",
+          "started_at":summary.started_at,"finished_at":summary.finished_at,"duration_seconds":1.0,
+          "exit":{"code":0,"signal":null},"artifacts":[{"path":".devcoordinator/test/current/artifacts/output.txt",
+          "size":payload.len(),"sha256":crate::storage::hash(payload)}],
+          "retained_artifacts":[],"streams":[],"case_count":0,"cases":[],"cases_truncated":false}]
+    });
+    fs::write(
+        current.join("check-report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    assert!(store.read_report(&opened).unwrap().is_some());
+    fs::write(&artifact, payload).unwrap();
+    drop(opened);
+    own_fixture_tree(fixture.fixture._temporary.path());
+    let assert_protected = |case: &str| {
+        let result = fixture.review_checkout_with_current_owners();
+        assert!(
+            result.plan.as_ref().is_some_and(|p| p.targets[0]
+                .blockers
+                .iter()
+                .any(|reason| reason == "protected_source_or_credentials")),
+            "{case}: {:?} {:?}",
+            result.job,
+            result.plan.map(|plan| plan.targets[0].blockers.clone())
+        );
+        assert!(current.is_dir());
+    };
+    fixture.now.store(1_788_310_000_000, Ordering::Relaxed);
+    assert_protected("recent");
+    fixture.now.store(1_797_000_000_000, Ordering::Relaxed);
+
+    let held = store.open_current(worktree).unwrap().unwrap();
+    let mut running = summary.clone();
+    running.status = TestStatus::Running;
+    running.finished_at = None;
+    store
+        .write_summary(&held, &running, actor.uid, actor.gid)
+        .unwrap();
+    assert_protected("active");
+    store
+        .write_summary(&held, &summary, actor.uid, actor.gid)
+        .unwrap();
+
+    // A previous test's plan in another checkout is not this checkout's run.
+    let mut wrong = declared_plan.clone();
+    wrong.worktree_root = "/another/checkout".into();
+    wrong.current_dir = "/another/checkout/.devcoordinator/test/current".into();
+    wrong.log_dir = format!(
+        "/another/checkout/.devcoordinator/test/logs/runs/{}",
+        summary.run_id
+    );
+    store
+        .write_plan(&held, &wrong, actor.uid, actor.gid)
+        .unwrap();
+    assert_protected("other-checkout");
+    store
+        .write_plan(&held, &declared_plan, actor.uid, actor.gid)
+        .unwrap();
+    let seal = current.join(crate::test_state::CONTAINER_CREATION_CLOSED_FILE);
+    store
+        .seal_container_creation(worktree, &held, &previous.run_id, actor.uid, actor.gid)
+        .unwrap();
+    assert_protected("seal-from-another-run");
+    store
+        .seal_container_creation(worktree, &held, &summary.run_id, 0, actor.gid)
+        .unwrap();
+    // Let Git read the bytes while the ownership proof remains incorrect.
+    fs::set_permissions(&seal, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    assert_protected("seal-from-another-owner");
+    store
+        .seal_container_creation(worktree, &held, &summary.run_id, actor.uid, actor.gid)
+        .unwrap();
+    let exact_seal = fs::read(&seal).unwrap();
+    fs::write(&seal, exact_seal.strip_suffix(b"\n").unwrap()).unwrap();
+    assert_protected("modified-finalization-seal");
+    fs::write(&seal, exact_seal).unwrap();
+    drop(held);
+
+    fs::write(&artifact, b"tampered output").unwrap();
+    assert_protected("changed-receipted-output");
+    fs::write(&artifact, payload).unwrap();
+    let unknown = current.join("scratch/live-summary/operator-input.txt");
+    fs::write(&unknown, b"private input").unwrap();
+    assert_protected("unknown-operator-file");
+    assert_eq!(fs::read(&unknown).unwrap(), b"private input");
+    fs::remove_file(&unknown).unwrap();
+
+    // An authoritative review of the earlier run is created after approval. Revalidation must
+    // preserve the checkout even though none of its bytes has changed.
+    let prior = fixture.plan();
+    let approved = fixture.approve(&prior);
+    let review = serde_json::json!({"experiment":{"evidenceRefs":[{"kind":"run","reference":format!("feature-checkout/{}",previous.run_id)}],"resultEvidenceRefs":[],"baseline":{"evidenceRefs":[]},"observations":[]}}).to_string();
+    fixture.fixture.database.transaction(|c| {
+        c.execute("INSERT INTO review_records(record_id,revision,repository_id,window_start_ms,window_end_ms,record_json,actor,recorded_at_ms) VALUES('kept-review',1,'project-alpha',1,2,$1,'fixture',2)",[review])?;
+        c.execute("INSERT INTO review_policies(repository_id,workstream_key,interval_ms,escalation_ms,active,window_start_ms,window_end_ms,last_receipt) VALUES('project-alpha','current-output',1,1,1,1,2,'kept-review@1')",[])?;
+        Ok(())
+    }).unwrap();
+    fixture.assert_rejected(fixture.start(&prior, Some(approved.receipt_id)));
+    assert_protected("retained-review");
+    fixture.fixture.database.call(|c| {
+        c.execute("UPDATE review_policies SET active=0 WHERE repository_id='project-alpha' AND workstream_key='current-output'",[])?;
+        Ok(())
+    }).unwrap();
+    let plan = fixture.plan();
+    assert!(
+        plan.targets[0].blockers.is_empty(),
+        "{:?}",
+        plan.targets[0].blockers
+    );
+    let approval = fixture.approve(&plan);
+    let removed = fixture.execute(fixture.start(&plan, Some(approval.receipt_id)));
+    assert!(matches!(
+        removed.job.state,
+        storage_api::JobState::Completed
+    ));
+    assert!(!worktree.exists());
 }

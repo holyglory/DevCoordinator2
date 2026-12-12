@@ -1558,8 +1558,8 @@ impl TestLifecycle {
     ) -> Result<AgedTestLogPayloads, ProtocolError> {
         use AgedTestLogPayloadStatus as Status;
         use devcoordinator2_executor_core::log_query::{
-            AgedRunTarget, LogPruneRequest, LogQueryError, RetentionPruneOutcome as Outcome,
-            retire_aged_run_payload,
+            AgedRunRetirement, AgedRunTarget, LogPruneRequest, LogQueryError,
+            RetentionPruneOutcome as Outcome, retire_aged_run_payload,
         };
         validate_log_maintenance_runs(params.runs.iter().map(|run| run.run_id.as_str()))?;
         let worktree = Path::new(&params.path);
@@ -1579,47 +1579,65 @@ impl TestLifecycle {
             .into_iter()
             .map(|run| {
                 let run_id = run.run_id;
-                let (status, removed_leaf_folders) =
-                    if self.log_run_active(worktree, &scope, &run_id) {
-                        (Status::Active, 0)
-                    } else {
-                        match retire_aged_run_payload(
-                            worktree,
-                            &request,
-                            AgedRunTarget {
-                                run_id: &run_id,
-                                identity: (run.device, run.inode),
-                                owner_uid: scope.uid,
+                let (status, removed_leaf_folders) = if self
+                    .log_run_active(worktree, &scope, &run_id)
+                {
+                    (Status::Active, 0)
+                } else {
+                    match retire_aged_run_payload(
+                        worktree,
+                        &request,
+                        AgedRunTarget {
+                            run_id: &run_id,
+                            identity: (run.device, run.inode),
+                            owner_uid: scope.uid,
+                            finished_before_ms,
+                        },
+                        || {
+                            crate::storage::evidence::run_is_protected(
+                                &self.inner.database,
+                                worktree,
+                                &run_id,
+                            )
+                            .map_err(|_| LogQueryError::Unavailable)
+                        },
+                        |manifest, bytes, checks| {
+                            self.retire_interrupted_manifest(
+                                worktree,
                                 finished_before_ms,
-                            },
-                            || {
-                                crate::storage::evidence::run_is_protected(
-                                    &self.inner.database,
-                                    worktree,
-                                    &run_id,
-                                )
-                                .map_err(|_| LogQueryError::Unavailable)
-                            },
-                            || {
-                                crate::storage::evidence::record_run_expired(
-                                    &self.inner.database,
-                                    worktree,
-                                    &run_id,
-                                )
-                                .map_err(|_| LogQueryError::Unavailable)
-                            },
-                        ) {
-                            Ok((Outcome::Removed, 0)) => (Status::AlreadyEmpty, 0),
-                            Ok((Outcome::Removed, removed)) => (Status::Retired, removed),
-                            Ok((Outcome::Missing, _)) => (Status::Missing, 0),
-                            Ok((Outcome::Protected, _)) => (Status::Protected, 0),
-                            Ok((Outcome::Active, _)) | Err(LogQueryError::MaintenanceBusy) => {
-                                (Status::Active, 0)
-                            }
-                            Ok((Outcome::Changed, removed)) => (Status::Unverified, removed),
-                            Err(_) => (Status::Unverified, 0),
+                                manifest,
+                                bytes,
+                                checks,
+                            )
+                        },
+                        || {
+                            crate::storage::evidence::record_run_expired(
+                                &self.inner.database,
+                                worktree,
+                                &run_id,
+                            )
+                            .map_err(|_| LogQueryError::Unavailable)
+                        },
+                    ) {
+                        Ok(AgedRunRetirement::InterruptedScaffold) => (Status::Retired, 0),
+                        Ok(AgedRunRetirement::Payload(Outcome::Removed, 0)) => {
+                            (Status::AlreadyEmpty, 0)
                         }
-                    };
+                        Ok(AgedRunRetirement::Payload(Outcome::Removed, removed)) => {
+                            (Status::Retired, removed)
+                        }
+                        Ok(AgedRunRetirement::Payload(Outcome::Missing, _)) => (Status::Missing, 0),
+                        Ok(AgedRunRetirement::Payload(Outcome::Protected, _)) => {
+                            (Status::Protected, 0)
+                        }
+                        Ok(AgedRunRetirement::Payload(Outcome::Active, _))
+                        | Err(LogQueryError::MaintenanceBusy) => (Status::Active, 0),
+                        Ok(AgedRunRetirement::Payload(Outcome::Changed, removed)) => {
+                            (Status::Unverified, removed)
+                        }
+                        Err(_) => (Status::Unverified, 0),
+                    }
+                };
                 AgedTestLogPayload {
                     run_id,
                     status,
@@ -1631,6 +1649,88 @@ impl TestLifecycle {
             worktree_id: scope.registration.worktree_id,
             runs,
         })
+    }
+
+    fn retire_interrupted_manifest(
+        &self,
+        worktree: &Path,
+        cutoff_ms: u64,
+        manifest: &devcoordinator2_executor_core::RunLogMetadata,
+        manifest_bytes: &[u8],
+        checks: &[String],
+    ) -> Result<bool, devcoordinator2_executor_core::log_query::LogQueryError> {
+        use devcoordinator2_executor_core::log_query::LogQueryError;
+        let unavailable = |_| LogQueryError::Unavailable;
+        let history = self
+            .inner
+            .store
+            .read_history(worktree)
+            .map_err(unavailable)?;
+        let mut selected = history.iter().filter(|row| row.run_id == manifest.run_id);
+        let Some(row) = selected.next() else {
+            return Ok(false);
+        };
+        if selected.next().is_some()
+            || row.test != manifest.test
+            || !matches!(
+                row.status,
+                TestStatus::TimedOut
+                    | TestStatus::Cancelled
+                    | TestStatus::Superseded
+                    | TestStatus::Interrupted
+            )
+        {
+            return Ok(false);
+        }
+        let epoch = |input: &str| {
+            time::OffsetDateTime::parse(input, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok())
+        };
+        let Some(started) = epoch(&row.started_at) else {
+            return Ok(false);
+        };
+        let Some(finished) = row.finished_at.as_deref().and_then(epoch) else {
+            return Ok(false);
+        };
+        // Log initialization can follow admission. The history clock has second precision.
+        let cutoff = self.aged_retention_cutoff(cutoff_ms, 28 * 24 * 3600);
+        if finished < started
+            || finished >= cutoff
+            || !(started..=finished.saturating_add(999)).contains(&manifest.started_at_epoch_ms)
+        {
+            return Ok(false);
+        }
+        if !checks.is_empty() {
+            let Some(retry) = self
+                .inner
+                .store
+                .find_evidence(worktree, &row.run_id)
+                .map_err(unavailable)?
+            else {
+                return Ok(false);
+            };
+            if retry.test != row.test
+                || retry.status != devcoordinator2_executor_protocol::RunStatus::Failed
+                || !checks
+                    .iter()
+                    .all(|name| retry.checks.iter().any(|check| &check.name == name))
+            {
+                return Ok(false);
+            }
+        }
+        let original =
+            std::str::from_utf8(manifest_bytes).map_err(|_| LogQueryError::StoreMalformed)?;
+        let context = serde_json::json!({"interrupted_history":row,"original_log_manifest_json":original,
+            "original_manifest_sha256":crate::storage::hash(manifest_bytes)});
+        crate::storage::evidence::record_interrupted_run_expired(
+            &self.inner.database,
+            worktree,
+            &row.run_id,
+            context,
+        )
+        .map_err(|_| LogQueryError::Unavailable)?;
+        Ok(true)
     }
 
     pub fn retire_aged_current_scratch(

@@ -468,6 +468,7 @@ impl ProjectService {
                     !git(
                         &current,
                         &[
+                            "--no-optional-locks",
                             "status",
                             "--porcelain=v1",
                             "-z",

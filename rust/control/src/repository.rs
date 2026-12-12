@@ -1690,6 +1690,7 @@ fn validate_retirement_worktree(
         worktree,
         Some((owner_uid, owner_gid)),
         &[
+            "--no-optional-locks",
             "status",
             "--porcelain=v1",
             "--untracked-files=all",

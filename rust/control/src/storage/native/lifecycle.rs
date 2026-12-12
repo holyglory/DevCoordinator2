@@ -9,6 +9,7 @@ use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, IntegrationProof
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
 
 mod committed_sources;
+mod terminal_current;
 
 #[derive(Clone)]
 struct GitState {
@@ -276,14 +277,16 @@ impl HostBackend {
         }
         if cursor.content.is_none() {
             if cursor.snapshot.is_none() {
+                let mut scope = cursor
+                    .before
+                    .as_ref()
+                    .expect("checkout git observed")
+                    .source_scope
+                    .clone();
+                self.include_terminal_current(&mut scope, binding, context)?;
                 cursor.snapshot = Some(fs::CheckoutSnapshotCursor::with_sources(
                     &binding.path,
-                    cursor
-                        .before
-                        .as_ref()
-                        .expect("checkout git observed")
-                        .source_scope
-                        .clone(),
+                    scope,
                 )?);
             }
             let walk = cursor
@@ -426,7 +429,8 @@ impl HostBackend {
         if state.untracked > 0 {
             losses.push("untracked_files".into());
         }
-        if state.ignored > 0 {
+        let ignored_files = state.ignored + snapshot.opaque_log_files;
+        if ignored_files > 0 {
             losses.push("ignored_files".into());
         }
         if !state.remote_recoverable {
@@ -476,7 +480,7 @@ impl HostBackend {
             independent_clone: state.independent,
             dirty: state.dirty,
             untracked_files: state.untracked,
-            ignored_files: state.ignored,
+            ignored_files,
             stash_entries: state.stashes,
             reflog_entries: state.reflog_entries,
             unpreserved_git_history: state.unpreserved_history,
@@ -568,7 +572,8 @@ impl HostBackend {
         if fs::identity(&binding.path)? != (target.device, target.inode) {
             return Err(blocked("identity_changed"));
         }
-        let state = git_state(binding, target.integration.as_ref(), context)?;
+        let mut state = git_state(binding, target.integration.as_ref(), context)?;
+        self.include_terminal_current(&mut state.source_scope, binding, context)?;
         if state.fingerprint != target.git_fingerprint || state.independent != target.independent {
             return Err(blocked("checkout_git_changed"));
         }
@@ -844,7 +849,7 @@ fn git_state_probed(
         context,
         "checkout_index_unverified",
     )?;
-    let source_scope = committed_sources::observe(path, &head, &staged, context, probe)?;
+    let mut source_scope = committed_sources::observe(path, &head, &staged, context, probe)?;
     let common_identity = fs::identity(Path::new(&common))?;
     let owner_identity = fs::identity(&binding.canonical_path)?;
     let independent = common == git_dir
@@ -936,7 +941,7 @@ fn git_state_probed(
         .split(|byte| *byte == 0)
         .filter(|field| field.starts_with(b"?? "))
         .count() as u64;
-    let ignored = probe.observed(
+    let (mut ignored, warning) = probe.read(
         path,
         &[
             "ls-files",
@@ -946,12 +951,52 @@ fn git_state_probed(
             "-z",
         ],
         context,
-        "ignored_files_unverified",
+        false,
     )?;
     let ignored_count = ignored
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty())
         .count() as u64;
+    if !warning.is_empty() {
+        const LOGS: &[u8] = b".devcoordinator/test/logs/";
+        let within_logs = |path: &[u8]| path == &LOGS[..LOGS.len() - 1] || path.starts_with(LOGS);
+        if warning != b"warning: could not open directory '.devcoordinator/test/logs/': Permission denied\n"
+            || ignored.split(|b| *b == 0).any(within_logs)
+            || staged.split(|b| *b == 0).any(|entry| {
+                entry.iter().position(|b| *b == b'\t').is_some_and(|tab| within_logs(&entry[tab + 1..]))
+            })
+        {
+            return Err(blocked("ignored_files_unverified"));
+        }
+        // An excluded directory cannot re-include children through a nested
+        // ignore file. Git must confirm that the opaque directory is excluded.
+        let excluded = probe.observed(
+            path,
+            &[
+                "check-ignore",
+                "--no-index",
+                "--",
+                ".devcoordinator/test/logs/",
+            ],
+            context,
+            "ignored_files_unverified",
+        )?;
+        if excluded != b".devcoordinator/test/logs/\n" {
+            return Err(blocked("ignored_files_unverified"));
+        }
+        source_scope.opaque_log_owner = Some(
+            context
+                .repositories
+                .iter()
+                .find(|r| r.id == binding.physical_repository_id && r.execution_uid != 0)
+                .ok_or_else(|| blocked("ignored_files_unverified"))?
+                .execution_uid,
+        );
+        // Bind the need for the descriptor-based supplement across both Git
+        // observations. A directory sentinel cannot be a reported file.
+        ignored.extend_from_slice(LOGS);
+        ignored.push(0);
+    }
     let refs = probe.observed(
         path,
         &[
@@ -1050,25 +1095,7 @@ fn git_state_probed(
         &["ls-remote", "--heads", "--tags", "--", "origin"],
         context,
     )?;
-    let mut remote_heads = Vec::new();
-    if let Some(bytes) = &remote {
-        for line in String::from_utf8_lossy(bytes).lines() {
-            let mut fields = line.split_whitespace();
-            let hash = fields
-                .next()
-                .ok_or_else(|| blocked("remote_refs_unverified"))?;
-            let name = fields
-                .next()
-                .ok_or_else(|| blocked("remote_refs_unverified"))?;
-            if !oid(hash)
-                || !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
-                || fields.next().is_some()
-            {
-                return Err(blocked("remote_refs_unverified"));
-            }
-            remote_heads.push(hash.to_owned());
-        }
-    }
+    let remote_heads = remote_ancestry_roots(remote.as_deref().unwrap_or_default())?;
     let mut merge_commit = None;
     let mut integrated = false;
     if let (Some(proof), Some(url), Some(branch)) =
@@ -1207,20 +1234,71 @@ fn reachable(
     remote_heads: &[String],
     context: &Context,
 ) -> Result<bool, ProtocolError> {
-    for remote in remote_heads {
-        if hash == remote
-            || probe
-                .optional(
-                    path,
-                    &["merge-base", "--is-ancestor", hash, remote],
-                    context,
-                )?
+    const ROOTS_PER_PROBE: usize = 32;
+    if remote_heads.iter().any(|root| root == hash) {
+        return Ok(true);
+    }
+    let commit = format!("{hash}^{{commit}}");
+    // Keep each command short enough for one maintenance step. Excluding the
+    // roots leaves no commits exactly when at least one contains this commit.
+    for roots in remote_heads.chunks(ROOTS_PER_PROBE) {
+        if roots.len() > 1 {
+            let mut args = vec!["rev-list", "--max-count=1", &commit, "--not"];
+            args.extend(roots.iter().map(String::as_str));
+            args.push("--");
+            match probe.observed(path, &args, context, "checkout_ancestry_unverified") {
+                Ok(output) if output.is_empty() => return Ok(true),
+                Ok(output) if std::str::from_utf8(&output).is_ok_and(|s| oid(s.trim_end())) => {
+                    continue;
+                }
+                Err(error) if error.message == GIT_PENDING => return Err(error),
+                _ => {}
+            }
+        }
+        // An advertised object can be absent locally. Keep the existing
+        // per-root result for every member if the group could not be observed.
+        for root in roots {
+            if probe
+                .optional(path, &["merge-base", "--is-ancestor", hash, root], context)?
                 .is_some()
-        {
-            return Ok(true);
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+fn remote_ancestry_roots(bytes: &[u8]) -> Result<Vec<String>, ProtocolError> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(hash), Some(name), None)
+                    if oid(hash)
+                        && (name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) =>
+                {
+                    Ok(hash.to_owned())
+                }
+                _ => Err(blocked("remote_refs_unverified")),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn malformed_advertised_ancestry_roots_keep_the_review_unverified() {
+    let good = "a".repeat(40);
+    for invalid in ["f".repeat(39), "z".repeat(40)] {
+        let listing = format!("{good}\trefs/heads/main\n{invalid}\trefs/tags/other\n");
+        assert_eq!(
+            remote_ancestry_roots(listing.as_bytes())
+                .unwrap_err()
+                .message,
+            "remote_refs_unverified"
+        );
+    }
 }
 
 fn oid(value: &str) -> bool {

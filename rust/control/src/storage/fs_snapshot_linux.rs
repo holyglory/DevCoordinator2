@@ -1,12 +1,16 @@
 //! Content-bound checkout review using the same nofollow directory handles as
 //! removal. File bytes are hashed locally and never become plan content.
 use super::*;
+
+#[path = "checkout_managed_logs_linux.rs"]
+mod managed_logs;
 use crate::storage::checkout_sources::{SourceFile, SourceScope};
 use crate::storage::fs;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckoutSnapshot {
+    pub(crate) opaque_log_files: u64,
     pub fingerprint: String,
     pub protected: bool,
     pub nested_git: bool,
@@ -222,6 +226,7 @@ struct SnapshotFile {
 /// separate metadata pass so writes to earlier files during a large read do
 /// not escape the proof. No source bytes are retained.
 pub struct CheckoutSnapshotCursor {
+    opaque_log_files: u64,
     path: PathBuf,
     root_identity: (u64, u64),
     frames: Vec<SnapshotFrame>,
@@ -260,6 +265,7 @@ impl CheckoutSnapshotCursor {
         let entries = sorted_names(&root)?;
         Ok(Self {
             path: path.to_path_buf(),
+            opaque_log_files: 0,
             root_identity,
             frames: vec![SnapshotFrame {
                 directory: root,
@@ -335,7 +341,12 @@ impl CheckoutSnapshotCursor {
                     return Err(blocked("checkout_contents_changed"));
                 }
                 if let Some((proof, digest, length)) = &pending.source
-                    && !proof.matches(pending.before.mode(), *length, &digest.clone().finalize())
+                    && !proof.matches(
+                        pending.before.uid(),
+                        pending.before.mode(),
+                        *length,
+                        &digest.clone().finalize(),
+                    )
                 {
                     self.protected = true;
                 }
@@ -351,11 +362,15 @@ impl CheckoutSnapshotCursor {
                     if self.metadata.clone().finalize().as_slice() != expected {
                         return Err(blocked("checkout_contents_changed"));
                     }
+                    if self.sources.opaque_log_owner.is_some() && self.opaque_log_files == 0 {
+                        return Err(blocked("ignored_files_unverified"));
+                    }
                     self.completed = true;
                     self.measurement.entries = self.entries as usize;
                     self.measurement.nested_git = self.nested_git;
                     self.measurement.protected_metadata = self.protected;
                     return Ok(Some(CheckoutSnapshot {
+                        opaque_log_files: self.opaque_log_files,
                         fingerprint: crate::storage::hex(&self.content.clone().finalize()),
                         protected: self.protected,
                         nested_git: self.nested_git,
@@ -430,11 +445,25 @@ impl CheckoutSnapshotCursor {
                 );
             let source = self.sources.file(&relative);
             let source_allowed = match kind {
-                unix::FileType::Directory => self.sources.directory(&relative),
+                unix::FileType::Directory => self.sources.directory(&relative, stat.st_uid),
                 unix::FileType::RegularFile => source.is_some() && stat.st_nlink == 1,
                 _ => false,
             };
-            if protected && !source_allowed {
+            let log_owner = self
+                .sources
+                .opaque_log_owner
+                .filter(|_| managed_logs::path(&relative));
+            if log_owner.is_some() {
+                // Traverse only the named control metadata, keeping the entire
+                // log root protected from checkout removal.
+                self.protected = true;
+                if !matches!(
+                    kind,
+                    unix::FileType::Directory | unix::FileType::RegularFile
+                ) {
+                    return Err(blocked("ignored_files_unverified"));
+                }
+            } else if protected && !source_allowed {
                 self.protected = true;
                 continue;
             }
@@ -465,6 +494,9 @@ impl CheckoutSnapshotCursor {
                         return Err(blocked("identity_changed"));
                     }
                     let names = sorted_names(&directory)?;
+                    if let Some(owner) = log_owner {
+                        managed_logs::directory(&relative, &stat, &names, owner)?;
+                    }
                     self.frames.push(SnapshotFrame {
                         directory,
                         relative,
@@ -487,6 +519,10 @@ impl CheckoutSnapshotCursor {
                         .map_err(|_| unavailable("file_metadata_unavailable"))?;
                     if !before.is_file() || !same_file(&before, &stat) {
                         return Err(blocked("checkout_file_identity_changed"));
+                    }
+                    if let Some(owner) = log_owner {
+                        managed_logs::file(&relative, &stat, &file, owner)?;
+                        self.opaque_log_files += 1;
                     }
                     let parent = frame
                         .directory
