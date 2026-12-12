@@ -238,8 +238,8 @@ impl Scope {
             }
             let kind = FileType::from_raw_mode(st.st_mode);
             if kind != FileType::Directory
-                && !nanos(st.st_mtime, st.st_mtime_nsec)
-                    .is_some_and(|v| v / 1_000_000 < self.cutoff_ms)
+                && nanos(st.st_mtime, st.st_mtime_nsec)
+                    .is_none_or(|v| v / 1_000_000 >= self.cutoff_ms)
             {
                 return Err(changed());
             }
