@@ -1,5 +1,6 @@
 //! Rust control plane for DevCoordinator2.
 
+mod accept_retry;
 pub mod access;
 pub mod agent_hub;
 mod agent_request_log;

@@ -656,8 +656,16 @@ impl CapacityBroker {
     /// Notify the service owner after binding, without a filesystem polling race.
     pub async fn serve_with_readiness(
         &self,
+        shutdown: watch::Receiver<bool>,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> std::io::Result<()> {
+        self.serve_with_acceptor(shutdown, ready, Default::default()).await
+    }
+    async fn serve_with_acceptor(
+        &self,
         mut shutdown: watch::Receiver<bool>,
         ready: Option<tokio::sync::oneshot::Sender<()>>,
+        mut accepts: crate::accept_retry::AcceptRetry,
     ) -> std::io::Result<()> {
         prepare_socket_path(&self.inner.socket_path).await?;
         let listener = UnixListener::bind(&self.inner.socket_path)?;
@@ -679,9 +687,9 @@ impl CapacityBroker {
                         break Ok(());
                     }
                 }
-                accepted = listener.accept() => {
+                accepted = accepts.accept(&listener) => {
                     match accepted {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
                             let broker = self.clone();
                             connections.spawn(async move {
                                 if let Err(error) = broker.serve_connection(stream).await {
@@ -2628,7 +2636,9 @@ mod tests {
             .expect("wrong run");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let serving = broker.clone();
-        let server = tokio::spawn(async move { serving.serve(shutdown_rx).await });
+        let mut accepts=crate::accept_retry::AcceptRetry::default();
+        let faults=accepts.inject();
+        let server = tokio::spawn(async move { serving.serve_with_acceptor(shutdown_rx,None,accepts).await });
         let ready = timeout(Duration::from_secs(2), async {
             while !socket.exists() {
                 tokio::task::yield_now().await;
@@ -2637,6 +2647,7 @@ mod tests {
         .await;
         assert!(ready.is_ok(), "capacity socket was not created");
 
+        faults.send(rustix::io::Errno::NFILE).await;
         let provider = UnixPermitProvider::new(&socket).expect("provider");
         let mut invalid = UnixStream::connect(&socket).await.expect("invalid client");
         invalid.write_all(b"{}\n").await.expect("invalid request");
@@ -2685,6 +2696,7 @@ mod tests {
             .await
             .expect("held permit");
         assert_eq!(broker.snapshot().expect("held").active, 1);
+        faults.send(rustix::io::Errno::MFILE).await;
         shutdown_tx.send(true).expect("shutdown");
         timeout(Duration::from_secs(2), server)
             .await
