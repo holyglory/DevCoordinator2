@@ -24,6 +24,7 @@ pub mod native;
 mod read_tests;
 mod reconcile;
 mod revalidate;
+mod scan_pages;
 mod worker;
 pub use worker::ScanCursor;
 
@@ -1382,11 +1383,12 @@ impl StorageService {
     fn reconcile_live_page(
         &self,
         repository: Option<&str>,
+        root: Option<&str>,
         after: Option<&str>,
     ) -> Result<Vec<Record>, ProtocolError> {
         let rows = self.database.maintenance(|connection| {
-            let mut query = connection.prepare("SELECT record_json FROM storage_artifacts WHERE removed_at_ms IS NULL AND ($1::text IS NULL OR projection_repository_id=$1) AND ($2::text IS NULL OR artifact_id>$2) ORDER BY artifact_id LIMIT 32")?;
-            Ok(query.query_map(crate::database::params![repository,after],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
+            let mut query = connection.prepare("SELECT record_json FROM storage_artifacts WHERE removed_at_ms IS NULL AND ($1::text IS NULL OR projection_repository_id=$1) AND ($2::text IS NULL OR artifact_id>$2) AND ($3::text IS NULL OR record_json#>>'{artifact,group_id}'=$3) ORDER BY artifact_id LIMIT 32")?;
+            Ok(query.query_map(crate::database::params![repository,after,root],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
         }).map_err(db_error)?;
         rows.into_iter().map(|value| parse(&value)).collect()
     }

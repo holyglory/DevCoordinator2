@@ -3704,13 +3704,75 @@ fn native_backup_retirement(world: &mut World, repo: &str) -> Result<(), String>
             "native backup exception admitted authority state or another root kind"
         );
     }
-    data(&world.call("storage.roots.set", json!({"repository_id":repo,
-        "expected_revision":0,"label":"Native recovery generations","path":cutover,"kind":"backup"}))?)?;
-
+    let registered = world.call("storage.roots.set", json!({"repository_id":repo,
+        "expected_revision":0,"label":"Native recovery generations","path":cutover,"kind":"backup"}))?;
+    let registered = data(&registered)?;
+    let selection =
+        json!({"root_id":registered["root_id"],"expected_revision":registered["revision"]});
+    let before = world.call(
+        "storage.inventory",
+        json!({"repository_id":repo,"limit":100}),
+    )?;
+    let peer = data(&before)?["artifacts"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["group_id"] != registered["root_id"])
+        })
+        .cloned()
+        .ok_or("missing independent source fixture")?;
+    let undiscovered = world
+        .repo
+        .join("outside-selected-storage-root")
+        .join("node_modules");
+    fs::create_dir_all(&undiscovered).map_err(|e| e.to_string())?;
     // An open file is real current use, even for a finalized old snapshot.
     let active = File::open(cutover.join("native-active/authority-before.sqlite3"))
         .map_err(|e| e.to_string())?;
-    let inventory = scanned(world, repo, "native-backup-inventory")?;
+    let admitted = world.call(
+        "storage.scan",
+        json!({"repository_id":repo,"root":selection,"idempotency_key":"native-backup-inventory"}),
+    )?;
+    let completed = wait_job(
+        world,
+        data(&admitted)?["job_id"]
+            .as_str()
+            .ok_or("missing root scan job")?,
+    )?;
+    ensure!(
+        completed["state"] == "completed",
+        "registered-root scan failed: {}",
+        bounded_json(&completed)
+    );
+    let inventory = world.call(
+        "storage.inventory",
+        json!({"repository_id":repo,"limit":100}),
+    )?;
+    let inventory = data(&inventory)?;
+    ensure!(
+        inventory["artifacts"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|r| r["artifact_id"] == peer["artifact_id"]
+                && r["revision"] == peer["revision"]
+                && r["verified_at_ms"] == peer["verified_at_ms"])
+            && !rows
+                .iter()
+                .any(|r| r["name"] == "outside-selected-storage-root/node_modules")),
+        "scoped scan modified or discovered an independent source"
+    );
+    fs::remove_dir(&undiscovered).map_err(|e| e.to_string())?;
+    fs::remove_dir(undiscovered.parent().unwrap()).map_err(|e| e.to_string())?;
+    let stale=world.call("storage.scan",json!({"repository_id":repo,"root":{"root_id":registered["root_id"],"expected_revision":0},"idempotency_key":"native-backup-stale-registration"}))?;
+    let stale = wait_job(
+        world,
+        data(&stale)?["job_id"]
+            .as_str()
+            .ok_or("missing stale scan job")?,
+    )?;
+    ensure!(
+        stale["state"] == "failed" && stale["error_code"] == "root_changed",
+        "stale registered scan was accepted"
+    );
     let rows = inventory["artifacts"]
         .as_array()
         .ok_or("native inventory missing")?;
