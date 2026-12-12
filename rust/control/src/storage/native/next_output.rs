@@ -64,9 +64,6 @@ pub(super) fn baseline(
         .file_name()
         .and_then(|v| v.to_str())
         .ok_or_else(invalid)?;
-    if name == ".next" {
-        return Err(invalid());
-    }
     let package = output.parent().ok_or_else(invalid)?;
     let receipt = read(&output.join("required-server-files.json"))?;
     let parsed: Value = serde_json::from_slice(&receipt).map_err(|_| invalid())?;
@@ -225,7 +222,7 @@ impl HostBackend {
         super::revalidate::verify_repository_checkout(record, path, root, git, context)?;
         let output = output_directory(path, record.artifact.kind).ok_or_else(invalid)?;
         let value = baseline(output, root, context)?;
-        if record.next_output_baseline.as_ref() != Some(&value) {
+        if record.next_output_baseline.as_ref() != Some(&value) && !record.approved_legacy_next() {
             return Err(blocked("next_build_inputs_changed"));
         }
         let path = root.to_str().ok_or_else(invalid)?;

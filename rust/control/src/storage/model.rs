@@ -81,6 +81,35 @@ pub struct Record {
     pub next_output_baseline: Option<String>,
 }
 
+impl Record {
+    /// Standard Next builds were historically inventoried with an unknown effect.
+    /// Only a previously approved repository worktree may acquire the typed proof.
+    pub(super) fn approved_legacy_next(&self) -> bool {
+        matches!(&self.locator, Locator::Directory {path, git_root: Some(_), ..}
+            if path.file_name().is_some_and(|name|name==".next") && self.private_aliases.as_slice()==std::slice::from_ref(path))
+            && self.next_output_baseline.is_none()
+            && self.artifact.kind == api::Kind::BuildOutput
+            && self.discovered_effect == api::Effect::Unknown
+            && self.artifact.effect == api::Effect::Rebuildable
+            && self.artifact.ownership == "cleanup_owned"
+            && self.artifact.repository_id.is_some()
+            && self.artifact.group_id.is_none()
+            && self.disposal_approved
+    }
+
+    pub(super) fn can_bind_legacy_next(&self, observed: &Self) -> bool {
+        self.approved_legacy_next()
+            && observed.next_output_baseline.is_some()
+            && self.locator == observed.locator
+            && self.artifact.artifact_id == observed.artifact.artifact_id
+            && self.resource_key == observed.resource_key
+            && self.artifact.repository_id == observed.artifact.repository_id
+            && self.private_aliases == observed.private_aliases
+            && !self.last_activity_signature.is_empty()
+            && self.last_activity_signature == observed.last_activity_signature
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RootRecord {
     pub root: api::Root,

@@ -273,3 +273,161 @@ pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Resu
         .insert("configured_next_external_cache_preserved".into(), 1);
     Ok(())
 }
+
+/// Reproduce the original public registration before typed standalone receipts existed.
+pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Result<(), String> {
+    let repo = &registered["repository_id"];
+    let folder = "frontend/.next";
+    world.write_owned(
+        "frontend/.next/standalone/node_modules/fixture/index.js",
+        "generated",
+    )?;
+    // A prior agent could register an ordinary build before it had clean canonical
+    // inputs. The output itself already exists and must not change after consent.
+    let config_file = "frontend/next.config.mjs";
+    let clean_config =
+        fs::read_to_string(world.repo.join(config_file)).map_err(|e| e.to_string())?;
+    world.write_owned(config_file, format!("{clean_config}// local config edit\n"))?;
+    generated_markers(world, ".next")?;
+    scan(world, repo, "standard-next-old-row")?;
+    let records = artifacts(world, repo, "build_output", folder)?;
+    let legacy = records
+        .iter()
+        .find(|r| r["name"] == folder)
+        .ok_or("missing standard output")?;
+    ensure!(
+        legacy["ownership"] == "unknown" && legacy["effect"] == "unknown",
+        "expected legacy ownership"
+    );
+    let reason = "Verified independent recovery of the original standalone build";
+    let owned = data(&world.call("storage.register",json!({"artifact_id":legacy["artifact_id"],"expected_revision":legacy["revision"],"repository_id":repo,"effect":"rebuildable","reason":reason}))?)?.clone();
+    world.write_owned(config_file, &clean_config)?;
+    let generated = world
+        .repo
+        .join(folder)
+        .join("standalone/node_modules/fixture/index.js");
+    let original_time = fs::metadata(&generated)
+        .and_then(|m| m.modified())
+        .map_err(|e| e.to_string())?;
+    fs::write(&generated, vec![b'x'; 8192]).map_err(|e| e.to_string())?;
+    let (changed, _) = super::super::storage_cases::refreshed_target(
+        world,
+        &owned,
+        "standard-next-changed-output",
+    )?;
+    ensure!(
+        changed["state"] == "failed" && generated.exists(),
+        "a changed legacy output acquired consent"
+    );
+    fs::write(&generated, b"generated").map_err(|e| e.to_string())?;
+    fs::File::open(&generated)
+        .and_then(|f| f.set_modified(original_time))
+        .map_err(|e| e.to_string())?;
+    let (observed, fresh) =
+        super::super::storage_cases::refreshed_target(world, &owned, "standard-next-targeted")?;
+    ensure!(
+        observed["state"] == "completed"
+            && fresh["ownership"] == "cleanup_owned"
+            && fresh["artifact_id"] == owned["artifact_id"]
+            && fresh["deletable"] == true,
+        "previously consented standard output failed targeted revalidation: {}",
+        bounded_json(&observed)
+    );
+    let proof = world.authority()?.read(|db| {
+        db.query_row("SELECT record_json->>'disposal_reason',record_json->>'next_output_baseline' FROM storage_artifacts WHERE artifact_id=$1", [owned["artifact_id"].as_str().unwrap_or("")], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?))).map_err(devcoordinator2_control::database::DatabaseError::from)
+    }).map_err(|e|e.to_string())?;
+    ensure!(
+        proof.0 == reason && proof.1.as_ref().is_some_and(|s| s.len() == 64),
+        "registration or bound build identity lost"
+    );
+    let id = fresh["artifact_id"]
+        .as_str()
+        .ok_or("missing standard artifact ID")?;
+    let pin = data(&world.call(
+        "storage.protection.set",
+        json!({"artifact_id":id,"expected_revision":fresh["revision"],"protected":true}),
+    )?)?
+    .clone();
+    let plan = data(&world.call("storage.cleanup.plan", json!({"artifact_ids":[id]}))?)?.clone();
+    ensure!(
+        plan["ready"] == false && world.repo.join(folder).is_dir(),
+        "pin failed to retain the standard output"
+    );
+    data(&world.call(
+        "storage.protection.set",
+        json!({"artifact_id":id,"expected_revision":pin["revision"],"protected":false}),
+    )?)?;
+    let right_root = world
+        .repo
+        .to_str()
+        .ok_or("fixture root not UTF-8")?
+        .to_owned();
+    let wrong_root = world
+        .base
+        .to_str()
+        .ok_or("fixture base not UTF-8")?
+        .to_owned();
+    let set_root = |root: &str| {
+        world.authority()?.transaction(|db| {
+        db.execute("UPDATE storage_artifacts SET record_json=jsonb_set(record_json,'{locator,root}',to_jsonb($1::text)) WHERE artifact_id=$2", [root,id])?;Ok(())
+    }).map_err(|e|e.to_string())
+    };
+    set_root(&wrong_root)?;
+    let (wrong, _) = super::super::storage_cases::refreshed_target(
+        world,
+        &fresh,
+        "standard-next-wrong-checkout",
+    )?;
+    set_root(&right_root)?;
+    ensure!(
+        wrong["state"] == "failed"
+            && wrong["error_code"] == "repository_dependency_scope_unverified"
+            && world.repo.join(folder).is_dir(),
+        "mismatched registered source root was accepted: {}",
+        bounded_json(&wrong)
+    );
+    let (restored, _) = super::super::storage_cases::refreshed_target(
+        world,
+        &fresh,
+        "standard-next-restored-root",
+    )?;
+    ensure!(
+        restored["state"] == "completed",
+        "restoring fixture source failed: {}",
+        bounded_json(&restored)
+    );
+    let plan = data(&world.call("storage.cleanup.plan", json!({"artifact_ids":[id]}))?)?.clone();
+    ensure!(
+        plan["ready"] == true
+            && plan["items"]
+                .as_array()
+                .is_some_and(|v| v.len() == 1 && v[0]["artifact_id"] == id),
+        "standard output plan does not match historical inventory: {}",
+        bounded_json(&plan)
+    );
+    let job = data(&world.call(
+        "storage.cleanup.start",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"remove-registered-standard-next"}),
+    )?)?
+    .clone();
+    let done =
+        super::super::storage_cases::wait_job(world, job["job_id"].as_str().ok_or("missing job")?)?;
+    ensure!(
+        done["state"] == "completed"
+            && done["receipts"][0]["artifact_id"] == id
+            && done["receipts"][0]["status"] == "removed"
+            && !world.repo.join(folder).exists()
+            && world.repo.join("frontend/next.config.mjs").is_file(),
+        "standard output was not retired cleanly: {}",
+        bounded_json(&done)
+    );
+    world.measurements.insert(
+        "legacy_standard_next_removed_with_original_consent".into(),
+        1,
+    );
+    world.measurements.insert(
+        "legacy_standard_next_pin_and_wrong_source_refusals".into(),
+        2,
+    );
+    Ok(())
+}

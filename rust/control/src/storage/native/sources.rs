@@ -589,7 +589,11 @@ impl HostBackend {
             .and_then(|_| super::next_output::output_directory(path, kind))
             .filter(|output| super::next_output::has_manifest(output))
             .and_then(|output| super::next_output::baseline(output, root, context).ok());
-        let recognized = recognized || next_output_baseline.is_some();
+        // Keep the ordinary .next inventory classification. An authenticated
+        // standalone manifest can bind an existing manual disposal decision.
+        let standard_next =
+            kind == api::Kind::BuildOutput && path.file_name().is_some_and(|name| name == ".next");
+        let recognized = recognized || (next_output_baseline.is_some() && !standard_next);
         let effect = if !recognized {
             api::Effect::Unknown
         } else {

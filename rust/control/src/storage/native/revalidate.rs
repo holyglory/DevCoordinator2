@@ -373,7 +373,7 @@ impl HostBackend {
             self.revalidation_membership(record, path, main, context)?;
             return self.worktree_baseline(path, main, context);
         }
-        if record.next_output_baseline.is_some() {
+        if record.next_output_baseline.is_some() || record.approved_legacy_next() {
             return self.validate_next_output(record, path, root, git, context);
         }
         if adopted_cargo_target(record) {
@@ -591,7 +591,10 @@ impl HostBackend {
                 record.discovered_effect != api::Effect::Unknown,
                 &state.context,
             )?;
-            if candidate.next_output_baseline != record.next_output_baseline {
+            if candidate.next_output_baseline != record.next_output_baseline
+                && !(record.can_bind_legacy_next(&candidate)
+                    && candidate.next_output_baseline.as_ref() == Some(&state.baseline))
+            {
                 return Err(blocked("next_build_inputs_changed"));
             }
             if candidate.locator != record.locator
