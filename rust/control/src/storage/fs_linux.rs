@@ -688,6 +688,13 @@ fn remove_children(
             return Err(blocked("unexpected_filesystem"));
         }
         let child_relative = relative.join(&name);
+        if guards
+            .sources
+            .and_then(|scope| scope.reviewed_identity(&child_relative, (&st).into()))
+            == Some(false)
+        {
+            return Err(blocked("checkout_contents_changed"));
+        }
         let inert = uv_git_sentinel(dir, &name, &st);
         let source = guards.sources.and_then(|scope| scope.file(&child_relative));
         let mut source_metadata = None;

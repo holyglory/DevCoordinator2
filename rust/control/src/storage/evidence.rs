@@ -430,12 +430,37 @@ pub(crate) fn record_interrupted_run_expired(
 
 /// Retain the exact old manifest and its terminal history without changing
 /// the earlier payload-retirement receipt or claiming any bytes reclaimed.
+pub(crate) fn checkout_interrupted_custody(
+    database: &Database,
+    worktree: &Path,
+    run: &str,
+    context: &serde_json::Value,
+    now: u64,
+    stage: bool,
+) -> Result<(), ProtocolError> {
+    let encoded = super::json(context)?;
+    if encoded.len() > 4096 {
+        return Err(unavailable("interrupted_history_too_large"));
+    }
+    if stage {
+        database
+            .maintenance_transaction(|c| {
+                record_interrupted_custody(c, worktree, run, &encoded, now, true)
+            })
+            .map_err(db_error)
+    } else {
+        database
+            .read(|c| record_interrupted_custody(c, worktree, run, &encoded, now, false))
+            .map_err(db_error)
+    }
+}
 fn record_interrupted_custody(
     connection: &crate::database::Connection,
     worktree: &Path,
     run: &str,
     context: &str,
     now: u64,
+    stage: bool,
 ) -> Result<(), DatabaseError> {
     use devcoordinator2_api::storage::{Job, JobState};
     if run_is_protected_on(connection, worktree, run)? {
@@ -463,11 +488,13 @@ fn record_interrupted_custody(
         reclaimed_bytes: 0,
         error_code: None,
     };
-    connection.execute(
+    if stage {
+        connection.execute(
         "INSERT INTO storage_jobs(job_id,kind,state,idempotency_key,request_sha256,actor,caller_uid,job_json,request_json,created_at_ms)
          VALUES($1,'interrupted_log_custody','completed',$1,$2,'retention',0,$3,$4,$5) ON CONFLICT(job_id) DO NOTHING",
         crate::database::params![id,sha,super::json(&custody).map_err(DatabaseError::Domain)?,context,now],
     )?;
+    }
     let agrees=connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM storage_jobs WHERE job_id=$1 AND kind='interrupted_log_custody'
          AND state='completed' AND actor='retention' AND caller_uid=0 AND request_sha256=$2 AND request_json=$3::jsonb)",
@@ -492,7 +519,7 @@ fn record_run_expired_with_context(
     let job_id = super::stable_id("sj", format!("log-retention\0{path}\0{run}").as_bytes());
     database.maintenance_transaction(move|c|{
         if let Some(context) = &context {
-            record_interrupted_custody(c,&root,&run,context,now)?;
+            record_interrupted_custody(c,&root,&run,context,now,true)?;
         }
         let bounded=c.prepare("WITH candidates AS MATERIALIZED(SELECT artifact_id,record_json FROM storage_artifacts WHERE kind='evidence' AND removed_at_ms IS NULL AND record_json#>>'{locator,worktree}'=$1 AND record_json#>>'{locator,run_id}'=$2 ORDER BY artifact_id LIMIT 65 FOR UPDATE), metadata AS MATERIALIZED(SELECT count(*) count,coalesce(sum(octet_length(record_json::text)),0)::bigint bytes FROM candidates) SELECT c.artifact_id,CASE WHEN m.count<=64 AND m.bytes<=262144 THEN c.record_json ELSE NULL END,m.count,m.bytes FROM metadata m LEFT JOIN candidates c ON true ORDER BY c.artifact_id")?.query_map(crate::database::params![path,run],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
         let mut rows=Vec::new();

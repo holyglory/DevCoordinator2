@@ -182,7 +182,7 @@ impl HostBackend {
     }
     /// The original execution plan survives relocation unchanged. Bind it
     /// through the registry without opening a historical path.
-    fn matches_current_plan_origin(
+    pub(super) fn matches_current_plan_origin(
         &self,
         binding: &CheckoutBinding,
         origin: &Path,

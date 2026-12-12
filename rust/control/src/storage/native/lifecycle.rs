@@ -9,6 +9,8 @@ use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, IntegrationProof
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
 
 mod committed_sources;
+mod interrupted_logs;
+mod retired_database_descriptor;
 mod terminal_current;
 
 #[derive(Clone)]
@@ -227,6 +229,7 @@ pub struct CheckoutObservationCursor {
     before: Option<GitState>,
     snapshot: Option<fs::CheckoutSnapshotCursor>,
     content: Option<fs::CheckoutSnapshot>,
+    manual_losses: BTreeSet<&'static str>,
     git_after: GitProbe,
     pub(crate) entries_hashed: u64,
     pub(crate) bytes_hashed: u64,
@@ -284,6 +287,8 @@ impl HostBackend {
                     .source_scope
                     .clone();
                 self.include_terminal_current(&mut scope, binding, context)?;
+                self.include_reviewed_checkout_data(&mut scope, binding, context, true)?;
+                cursor.manual_losses = scope.manual_losses.clone();
                 cursor.snapshot = Some(fs::CheckoutSnapshotCursor::with_sources(
                     &binding.path,
                     scope,
@@ -307,9 +312,10 @@ impl HostBackend {
             .bytes_hashed()
             .saturating_add(cursor.snapshot.as_ref().map_or(0, |walk| walk.progress().1))
             .saturating_add(cursor.git_after.bytes_hashed());
-        let Some(state) = state else {
+        let Some(mut state) = state else {
             return Ok(None);
         };
+        state.source_scope.manual_losses = std::mem::take(&mut cursor.manual_losses);
         if state.fingerprint
             != cursor
                 .before
@@ -422,7 +428,12 @@ impl HostBackend {
         {
             protections.push("protected_shared_data".into());
         }
-        let mut losses = Vec::new();
+        let mut losses = state
+            .source_scope
+            .manual_losses
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
         if state.dirty {
             losses.push("uncommitted_changes".into());
         }
@@ -548,6 +559,9 @@ impl HostBackend {
             return Err(blocked("canonical_checkout"));
         }
         self.checkout_binding_current(binding)?;
+        if !matches!(crate::test_logs::active_run_id(&binding.path), Ok(None)) {
+            return Err(blocked("checkout_active_use"));
+        }
         // Linked outputs are retained. A missing or changed association must
         // still be reviewed again before the exact checkout can be removed.
         self.database
@@ -574,6 +588,16 @@ impl HostBackend {
         }
         let mut state = git_state(binding, target.integration.as_ref(), context)?;
         self.include_terminal_current(&mut state.source_scope, binding, context)?;
+        self.include_reviewed_checkout_data(&mut state.source_scope, binding, context, false)?;
+        if state.source_scope.manual_losses.iter().any(|name| {
+            !target
+                .observed
+                .possible_data_loss
+                .iter()
+                .any(|item| item == name)
+        }) {
+            return Err(blocked("checkout_contents_changed"));
+        }
         if state.fingerprint != target.git_fingerprint || state.independent != target.independent {
             return Err(blocked("checkout_git_changed"));
         }

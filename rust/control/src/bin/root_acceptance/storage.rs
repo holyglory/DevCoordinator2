@@ -3502,6 +3502,15 @@ fn terminal_checkout_retirement(
         "aged generated checkout remained protected: {}",
         bounded_json(&plan["blockers"])
     );
+    ensure!(
+        plan["requires_approval"] == true
+            && plan["targets"][0]["possible_data_loss"]
+                .as_array()
+                .is_some_and(|losses| losses
+                    .iter()
+                    .any(|label| label == "interrupted_run_lifecycle_metadata")),
+        "the old interrupted names must be explicitly reviewed"
+    );
     let mut request = json!({"project_id":project,"plan_id":plan["plan_id"],"fingerprint":plan["fingerprint"],"idempotency_key":"terminal-approved-removal"});
     if plan["requires_approval"] == true {
         let consent = json!({"kind":"project_checkout_data_loss_consent","project_id":project,"plan_id":plan["plan_id"],"fingerprint":plan["fingerprint"],"effect":plan["effect"],"user_consent_source":"root-acceptance:terminal-checkout-retirement"});
@@ -4592,5 +4601,74 @@ fn retire_empty_interrupted_fixture(world: &World, source: &Path, now: u64) -> R
         history.status == TestStatus::TimedOut,
         "retiring an incomplete log changed terminal history"
     );
+    // Two older native runs have only their original running manifests, locks,
+    // and empty check directories. No retry evidence attests those check names.
+    // Automatic retirement keeps them. The enclosing checkout journey reviews
+    // and consents to the exact local loss, with both manifests in private custody.
+    fs::create_dir_all(&runs).map_err(|e| e.to_string())?;
+    for dir in [&logs, &runs] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o711)).map_err(|e| e.to_string())?;
+    }
+    let maintenance = logs.join("maintenance.lock");
+    fs::write(&maintenance, []).map_err(|e| e.to_string())?;
+    fs::set_permissions(&maintenance, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    for (id, checks) in [
+        (
+            "t20260730T000001Z-aabbcc",
+            &[
+                "schema",
+                "types",
+                "selection-equivalence",
+                "postgres-setup-37a8eec1ce19687d",
+            ][..],
+        ),
+        (
+            "t20260730T000002Z-aabbcc",
+            &[
+                "evidence-services",
+                "types",
+                "postgres-setup-37a8eec1ce19687d",
+            ][..],
+        ),
+    ] {
+        row.run_id = id.into();
+        let run = runs.join(id);
+        let check_root = run.join("checks");
+        fs::create_dir_all(&check_root).map_err(|e| e.to_string())?;
+        for dir in [run.clone(), check_root.clone()]
+            .into_iter()
+            .chain(checks.iter().map(|name| check_root.join(name)))
+        {
+            if !dir.exists() {
+                fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            }
+            chown_path(&dir, uid, gid)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        let lock = run.join("active.lock");
+        fs::write(&lock, []).map_err(|e| e.to_string())?;
+        chown_path(&lock, uid, gid)?;
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        store
+            .record_history(source, &row, uid, gid)
+            .map_err(|e| e.to_string())?;
+        store
+            .prepare_log_metadata(source, &row, uid, gid)
+            .map_err(|e| e.to_string())?;
+        let original = fs::read(run.join("run.json")).map_err(|e| e.to_string())?;
+        let stat = run.metadata().map_err(|e| e.to_string())?;
+        let response = world.call(
+            "test.log.retention.retire_aged",
+            json!({"path":source,"finished_before_ms":now,
+            "runs":[{"run_id":id,"device":stat.dev(),"inode":stat.ino()}]}),
+        )?;
+        ensure!(
+            data(&response)?["runs"][0]["status"] == "unverified"
+                && fs::read(run.join("run.json")).map_err(|e| e.to_string())? == original,
+            "automatic retirement lost an interrupted manifest without retry provenance"
+        );
+    }
     Ok(())
 }

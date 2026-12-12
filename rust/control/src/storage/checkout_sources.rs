@@ -14,10 +14,49 @@ pub(crate) struct SourceScope {
     files: BTreeMap<PathBuf, SourceFile>,
     directories: BTreeSet<PathBuf>,
     terminal_owner: Option<u32>,
+    reviewed: BTreeMap<PathBuf, ReviewedEntryIdentity>,
+    pub(crate) manual_losses: BTreeSet<&'static str>,
+    pub(crate) log_guard:
+        Option<std::sync::Arc<devcoordinator2_executor_core::log_query::ReviewedLogTree>>,
     /// A protected service log directory Git could not enumerate as the project owner.
     pub(crate) opaque_log_owner: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReviewedEntryIdentity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+    pub(crate) length: u64,
+}
+impl From<&std::fs::Metadata> for ReviewedEntryIdentity {
+    fn from(st: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: st.dev(),
+            inode: st.ino(),
+            uid: st.uid(),
+            gid: st.gid(),
+            mode: st.mode(),
+            length: st.len(),
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl From<&rustix::fs::Stat> for ReviewedEntryIdentity {
+    fn from(st: &rustix::fs::Stat) -> Self {
+        Self {
+            device: st.st_dev,
+            inode: st.st_ino,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            mode: st.st_mode,
+            length: st.st_size as u64,
+        }
+    }
+}
 #[derive(Clone)]
 pub(crate) struct SourceFile {
     owner: Option<u32>,
@@ -40,6 +79,38 @@ impl SourceFile {
 }
 
 impl SourceScope {
+    pub(crate) fn allow_reviewed_entry(
+        &mut self,
+        path: PathBuf,
+        identity: ReviewedEntryIdentity,
+        sha256: Option<[u8; 32]>,
+    ) {
+        self.reviewed.insert(path.clone(), identity);
+        if let Some(sha256) = sha256 {
+            self.files.insert(
+                path,
+                SourceFile {
+                    owner: Some(identity.uid),
+                    executable: false,
+                    length: identity.length,
+                    sha256,
+                },
+            );
+        } else {
+            self.directories.insert(path);
+        }
+    }
+
+    pub(crate) fn reviewed_identity(
+        &self,
+        path: &Path,
+        identity: ReviewedEntryIdentity,
+    ) -> Option<bool> {
+        self.reviewed
+            .get(path)
+            .map(|expected| *expected == identity)
+    }
+
     pub(crate) fn insert(&mut self, path: PathBuf, proof: SourceFile) {
         self.files.insert(path.clone(), proof);
         for ancestor in path.ancestors().skip(1) {

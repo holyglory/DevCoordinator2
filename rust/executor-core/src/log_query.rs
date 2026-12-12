@@ -1573,7 +1573,9 @@ pub struct AgedRunTarget<'a> {
     pub finished_before_ms: u64,
 }
 
+mod checkout_review;
 mod interrupted_run;
+pub use checkout_review::{ReviewedLogTree, review_empty_interrupted_logs};
 
 pub enum AgedRunRetirement {
     Payload(RetentionPruneOutcome, u64),
@@ -1984,11 +1986,21 @@ impl RetentionLock {
 
 /// Used by protection writes so they cannot acknowledge a pin during removal.
 pub fn lock_retention(worktree: &Path) -> Result<RetentionLock, LogQueryError> {
+    retention_lock(worktree, true)
+}
+fn existing_retention_lock(worktree: &Path) -> Result<RetentionLock, LogQueryError> {
+    retention_lock(worktree, false)
+}
+fn retention_lock(worktree: &Path, create: bool) -> Result<RetentionLock, LogQueryError> {
     let root = open_directory_path(worktree)?;
     let dev = open_dir(&root, ".devcoordinator")?;
     let test = open_dir(&dev, "test")?;
     let logs = open_dir(&test, "logs")?;
-    let file = open_or_create_file(&logs, "maintenance.lock")?;
+    let file = if create {
+        open_or_create_file(&logs, "maintenance.lock")?
+    } else {
+        open_file(&logs, "maintenance.lock")?
+    };
     unix_fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| LogQueryError::MaintenanceBusy)?;
     validate_retention_binding(&root, &dev, &test, &logs, &file)?;

@@ -74,6 +74,51 @@ pub struct TestHistoryEntry {
     pub termination_reason: Option<RunTerminationReason>,
 }
 
+fn history_epoch_ms(s: &str) -> Option<u64> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .and_then(|at| u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok())
+}
+
+impl TestHistoryEntry {
+    pub(crate) fn finished_before(&self, cutoff_ms: u64) -> bool {
+        self.finished_at
+            .as_deref()
+            .and_then(history_epoch_ms)
+            .is_some_and(|finished| finished < cutoff_ms)
+    }
+
+    /// Log initialization may follow admission. History stamps have second precision.
+    pub(crate) fn interrupted_log<'a>(
+        history: &'a [Self],
+        manifest: &devcoordinator2_executor_core::RunLogMetadata,
+        cutoff_ms: u64,
+    ) -> Option<&'a Self> {
+        let mut selected = history.iter().filter(|row| row.run_id == manifest.run_id);
+        let row = selected.next()?;
+        let started = history_epoch_ms(&row.started_at)?;
+        let finished = history_epoch_ms(row.finished_at.as_deref()?)?;
+        (selected.next().is_none()
+            && row.test == manifest.test
+            && matches!(
+                row.status,
+                TestStatus::TimedOut
+                    | TestStatus::Cancelled
+                    | TestStatus::Superseded
+                    | TestStatus::Interrupted
+            )
+            && finished >= started
+            && finished < cutoff_ms
+            && (started..=finished.saturating_add(999)).contains(&manifest.started_at_epoch_ms))
+        .then_some(row)
+    }
+
+    pub(crate) fn interrupted_log_custody(&self, original: &str) -> serde_json::Value {
+        serde_json::json!({"interrupted_history":self,"original_log_manifest_json":original,
+            "original_manifest_sha256":crate::storage::hash(original.as_bytes())})
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetryCheckEvidence {
