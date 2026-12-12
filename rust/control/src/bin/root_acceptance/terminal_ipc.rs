@@ -439,7 +439,29 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             None
         };
         world.write_config(&format!("schema=2\n[test.ipc]\ntimeout_seconds=60\n[[test.ipc.check]]\nname=\"runtime\"\ntier=\"development\"\ncommand={}\n",command_json(&command)?))?;
-        world.write_owned(".gitignore", ".devcoordinator/\n")?;
+        if profile == "expired_pairs" {
+            world.write_owned(".gitignore", ".devcoordinator/\nnode_modules/\n")?;
+            world.write_owned("package.json", "{}\n")?;
+            world.write_owned("package-lock.json", "{}\n")?;
+            world.write_owned("node_modules/.package-lock.json", "{}\n")?;
+            chown_path(
+                &source.join("node_modules"),
+                world.harness.caller_uid,
+                world.harness.caller_gid,
+            )?;
+            world.git(&["add", ".gitignore", "package.json", "package-lock.json"])?;
+            world.git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "commit",
+                "-qm",
+                "dependency inputs",
+            ])?;
+        } else {
+            world.write_owned(".gitignore", ".devcoordinator/\n")?;
+        }
         let registered = data(&world.call("repository.register", json!({"path":source}))?)?.clone();
         let project=data(&world.call("project.configure",json!({"expected_revision":0,"name":"Terminal runtime fixture","slug":"terminal-runtime-fixture","roots":[{"kind":"source","label":"Source","path":short.path()}],"repositories":[{"repository_id":registered["repository_id"],"name":"Fixture","physical_repository_ids":[registered["repository_id"]]}]}))?)?.clone();
         let project_id = project
@@ -547,6 +569,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             negative_guards(world, &request, &endpoint_paths)?;
         }
         let mut replayed = None;
+        let mut dependency_cache = None;
         if profile.starts_with("expired") {
             if profile == "expired_pairs" {
                 let scan = world.call(
@@ -559,6 +582,24 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
                 let job_id = data(&scan)?["job_id"].as_str().ok_or("scan job missing")?;
                 let job = super::storage_cases::wait_job(world, job_id)?;
                 ensure!(job["state"] == "completed", "fixture evidence scan failed");
+                let found = data(&world.call(
+                    "storage.inventory",
+                    json!({
+                        "repository_id":registered["repository_id"], "kind":"dependency_cache",
+                        "query":"node_modules", "limit":2
+                    }),
+                )?)?
+                .clone();
+                let caches = found["artifacts"]
+                    .as_array()
+                    .ok_or("missing dependency inventory")?;
+                ensure!(caches.len() == 1, "expected one exact dependency cache");
+                let cache = &caches[0];
+                dependency_cache = Some(data(&world.call("storage.register", json!({
+                    "artifact_id":cache["artifact_id"], "expected_revision":cache["revision"],
+                    "repository_id":registered["repository_id"], "effect":"rebuildable",
+                    "reason":"Disposable dependency tree in relocation fixture"
+                }))?)?.clone());
             }
             expire_actual_run(world, &run_path)?;
             if profile == "expired_idle_fifo" {
@@ -758,6 +799,46 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             committed["state"] == "committed",
             "terminal runtime relocation did not commit"
         );
+        if let Some(cache) = dependency_cache {
+            let (job, fresh) =
+                super::storage_cases::refreshed_target(world, &cache, "moved-dependency-cache")?;
+            ensure!(
+                job["state"] == "completed"
+                    && job["receipts"][0]["status"] == "revalidated"
+                    && fresh["artifact_id"] == cache["artifact_id"]
+                    && fresh["deletable"] == true,
+                "fresh observation of relocated generated cache failed: {}",
+                bounded_json(&job)
+            );
+            let plan = data(&world.call(
+                "storage.cleanup.plan",
+                json!({"artifact_ids":[cache["artifact_id"]]}),
+            )?)?
+            .clone();
+            ensure!(
+                plan["ready"] == true && plan["items"][0]["blockers"] == json!([]),
+                "relocated cache plan failed"
+            );
+            let removal = data(&world.call(
+                "storage.cleanup.start",
+                json!({
+                    "plan_id":plan["plan_id"], "idempotency_key":"remove-relocated-dependency-cache"
+                }),
+            )?)?
+            .clone();
+            let removed = super::storage_cases::wait_job(
+                world,
+                removal["job_id"].as_str().ok_or("missing cleanup job")?,
+            )?;
+            ensure!(
+                removed["state"] == "completed"
+                    && removed["receipts"][0]["removed_at_ms"].is_number()
+                    && !target.join("node_modules").exists()
+                    && target.join("package-lock.json").is_file(),
+                "native removal did not retire only the relocated dependencies: {}",
+                bounded_json(&removed)
+            );
+        }
         let moved = target.join(".devcoordinator/test/current");
         let after_state = retained_state(&target.join(".devcoordinator/test"))?;
         write_private_json(
