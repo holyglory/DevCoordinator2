@@ -43,6 +43,40 @@ fn artifacts(world: &World, repo: &Value, kind: &str, query: &str) -> Result<Vec
         .ok_or_else(|| "inventory missing".into())
 }
 
+fn generated_markers(world: &World, name: &str) -> Result<Value, String> {
+    let folder = format!("frontend/{name}");
+    world.write_owned(
+        &format!("{folder}/standalone/server.js"),
+        "require('next');\n",
+    )?;
+    world.write_owned(
+        &format!("{folder}/standalone/package.json"),
+        r#"{"dependencies":{"next":"16.0.4"}}"#,
+    )?;
+
+    let file_names = [
+        "BUILD_ID",
+        "routes-manifest.json",
+        "build-manifest.json",
+        "server/pages-manifest.json",
+    ];
+    let files: Vec<_> = file_names.iter().map(|n| format!("{name}/{n}")).collect();
+    for (marker, value) in [
+        ("BUILD_ID", "fixture-next-build"),
+        ("routes-manifest.json", r#"{"version":3,"staticRoutes":[]}"#),
+        ("build-manifest.json", r#"{"pages":{"/_app":[]}}"#),
+        ("server/pages-manifest.json", r#"{"/_app":"pages/_app.js"}"#),
+    ] {
+        world.write_owned(&format!("{folder}/{marker}"), value)?;
+    }
+    let manifest = json!({"version":1,"config":{"distDir":name,"configFileName":CONFIG,"output":"standalone"},"files":files});
+    world.write_owned(
+        &format!("{folder}/required-server-files.json"),
+        manifest.to_string(),
+    )?;
+    Ok(manifest)
+}
+
 pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(), String> {
     let repo = &registered["repository_id"];
     let folder = format!("frontend/{OUTPUT}");
@@ -65,26 +99,14 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
         old_child.len() == 1 && old_child[0]["effect"] == "unknown",
         "prior registry must own exactly the unrecognized nested package tree"
     );
-    let file_names = [
-        "BUILD_ID",
-        "routes-manifest.json",
-        "build-manifest.json",
-        "server/pages-manifest.json",
-    ];
-    let files: Vec<_> = file_names.iter().map(|n| format!("{OUTPUT}/{n}")).collect();
-    for (name, value) in [
-        ("BUILD_ID", "fixture-next-build"),
-        ("routes-manifest.json", r#"{"version":3,"staticRoutes":[]}"#),
-        ("build-manifest.json", r#"{"pages":{"/_app":[]}}"#),
-        ("server/pages-manifest.json", r#"{"/_app":"pages/_app.js"}"#),
-    ] {
-        world.write_owned(&format!("{folder}/{name}"), value)?;
-    }
-    let manifest = json!({"version":1,"config":{"distDir":OUTPUT,"configFileName":CONFIG,"output":"standalone"},"files":files});
+    let manifest = generated_markers(world, OUTPUT)?;
+    generated_markers(world, ".next-delivery")?;
+    generated_markers(world, ".next-tracked")?;
     world.write_owned(
-        &format!("{folder}/required-server-files.json"),
-        manifest.to_string(),
+        "frontend/.next-tracked/source.txt",
+        "this is a tracked source input",
     )?;
+    world.git(&["add", "-f", "frontend/.next-tracked/source.txt"])?;
     // A copy of the marker in an unrelated directory must never confer scope.
     world.write_owned(
         "frontend/.next-unrelated/required-server-files.json",
@@ -95,6 +117,10 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
         "keep this unrelated directory",
     )?;
     scan(world, repo, "next-find-configured-output")?;
+    ensure!(
+        artifacts(world, repo, "build_output", ".next-tracked")?.is_empty(),
+        "tracked source under generated markers acquired a disposal record"
+    );
     let parents = artifacts(world, repo, "build_output", &folder)?;
     ensure!(
         parents.len() == 1 && parents[0]["name"] == folder && parents[0]["effect"] == "rebuildable",
@@ -178,6 +204,34 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
                 .is_file(),
         "configured output was not removed at the public boundary: {}",
         bounded_json(&result)
+    );
+    // A qualification can be published after discovery. Exercise the normal
+    // storage RPC against a real projected release row in this private authority.
+    let worktree = registered["worktree_id"]
+        .as_str()
+        .ok_or("missing worktree")?;
+    let repository = repo.as_str().ok_or("missing repository")?;
+    let receipt=json!({"checked_at_ms":1,"qualified":true,"target":"next-fixture","worktree_id":worktree,"run_id":"retained-next-fixture"}).to_string();
+    world.authority()?.transaction(|db| {
+        db.execute("INSERT INTO releases(release_id,repository_id,seq,name,kind,status,created_at,created_by,updated_at) VALUES('next-held-release',$1,12345,'Next delivery','native_console','delivered','t','fixture','t')",[repository])?;
+        db.execute("INSERT INTO release_evidence(receipt_id,release_id,repository_id,receipt_json) VALUES('next-held-receipt','next-held-release',$1,$2)",devcoordinator2_persistence::params![repository,receipt])?;
+        Ok(())
+    }).map_err(|e|e.to_string())?;
+    let held = artifacts(world, repo, "build_output", ".next-delivery")?;
+    ensure!(held.len() == 1, "missing retained-output fixture");
+    let attempt=world.call("storage.register",json!({"artifact_id":held[0]["artifact_id"],"expected_revision":held[0]["revision"],"repository_id":repo,"effect":"rebuildable","reason":"Verify late delivery protection"}))?;
+    ensure!(
+        attempt["error"]["message"] == "qualified_delivery_source"
+            && world
+                .repo
+                .join("frontend/.next-delivery/BUILD_ID")
+                .is_file()
+            && world
+                .repo
+                .join("frontend/.next-tracked/source.txt")
+                .is_file(),
+        "delivery/source bytes were not protected: {}",
+        bounded_json(&attempt)
     );
     Ok(())
 }

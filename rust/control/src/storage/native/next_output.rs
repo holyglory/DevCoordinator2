@@ -111,6 +111,12 @@ pub(super) fn baseline(
             return Err(invalid());
         }
     }
+    let standalone_package: Value =
+        serde_json::from_slice(&read(&output.join("standalone/package.json"))?)
+            .map_err(|_| invalid())?;
+    if read(&output.join("standalone/server.js"))?.is_empty() || !standalone_package.is_object() {
+        return Err(invalid());
+    }
     let manifest = read(&package.join("package.json"))?;
     let deps: Value = serde_json::from_slice(&manifest).map_err(|_| invalid())?;
     if !["dependencies", "devDependencies"]
@@ -146,6 +152,7 @@ pub(super) fn baseline(
     let tracked = git_bytes(
         root,
         &[
+            "--literal-pathspecs",
             "ls-files",
             "-z",
             "--",
@@ -162,19 +169,22 @@ pub(super) fn baseline(
     names.sort_unstable();
     let mut expected = [config_relative.as_bytes(), package_relative.as_bytes()];
     expected.sort_unstable();
-    if names.as_slice() != expected.as_slice()
-        || git_bytes(
-            root,
-            &["check-ignore", "-z", "--", &output_relative],
-            context,
-        )? != [output_relative.as_bytes(), b"\0"].concat()
-    {
+    if names.as_slice() != expected.as_slice() {
         return Err(invalid());
     }
     git_bytes(
         root,
+        &["check-ignore", "--quiet", "--", &output_relative],
+        context,
+    )
+    .map_err(|_| invalid())?;
+    git_bytes(
+        root,
         &[
+            "--literal-pathspecs",
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "--quiet",
             "HEAD",
             "--",
