@@ -80,6 +80,7 @@ fn generated_markers(world: &World, name: &str) -> Result<Value, String> {
 pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Result<(), String> {
     let repo = &registered["repository_id"];
     let folder = format!("frontend/{OUTPUT}");
+    let previously_consented = legacy_standard_consent(world, repo, "standard-next-prior-to-scan")?;
     let nested = format!("{folder}/standalone/node_modules");
     world.write_owned(
         &format!("{nested}/library/index.js"),
@@ -94,6 +95,15 @@ pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Resu
         r#"{"dependencies":{"next":"16.0.4"}}"#,
     )?;
     scan(world, repo, "next-prior-nested-inventory")?;
+    let scanned = data(&world.call(
+        "storage.artifact.get",
+        json!({"artifact_id":previously_consented["artifact_id"]}),
+    )?)?
+    .clone();
+    ensure!(
+        scanned["ownership"] == "cleanup_owned" && scanned["effect"] == "rebuildable",
+        "ordinary inventory lost the prior standard build consent"
+    );
     let old_child = artifacts(world, repo, "dependency_cache", &nested)?;
     ensure!(
         old_child.len() == 1 && old_child[0]["effect"] == "unknown",
@@ -238,6 +248,22 @@ pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Resu
         db.execute("INSERT INTO release_evidence(receipt_id,release_id,repository_id,receipt_json) VALUES('next-held-receipt','next-held-release',$1,$2)",devcoordinator2_persistence::params![repository,receipt])?;
         Ok(())
     }).map_err(|e|e.to_string())?;
+    let (held_standard, _) = super::super::storage_cases::refreshed_target(
+        world,
+        &previously_consented,
+        "standard-next-held-qualified-delivery",
+    )?;
+    ensure!(
+        held_standard["state"] == "failed"
+            && held_standard["error_code"] == "qualified_delivery_source"
+            && world.repo.join("frontend/.next/BUILD_ID").is_file(),
+        "qualified standard build lost delivery protection: {}",
+        bounded_json(&held_standard)
+    );
+    world.measurements.insert(
+        "legacy_standard_next_rescan_and_qualified_delivery".into(),
+        2,
+    );
     let held = artifacts(world, repo, "build_output", ".next-delivery")?;
     ensure!(held.len() == 1, "missing retained-output fixture");
     let attempt=world.call("storage.register",json!({"artifact_id":held[0]["artifact_id"],"expected_revision":held[0]["revision"],"repository_id":repo,"effect":"rebuildable","reason":"Verify late delivery protection"}))?;
@@ -274,9 +300,11 @@ pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Resu
     Ok(())
 }
 
-/// Reproduce the original public registration before typed standalone receipts existed.
-pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Result<(), String> {
-    let repo = &registered["repository_id"];
+const STANDARD_REASON: &str = "Verified independent recovery of the original standalone build";
+
+/// Create genuine untyped consent while the producer configuration has local edits.
+/// Restoring the committed configuration leaves all previously measured output intact.
+fn legacy_standard_consent(world: &World, repo: &Value, scan_key: &str) -> Result<Value, String> {
     let folder = "frontend/.next";
     world.write_owned(
         "frontend/.next/standalone/node_modules/fixture/index.js",
@@ -289,7 +317,7 @@ pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Resu
         fs::read_to_string(world.repo.join(config_file)).map_err(|e| e.to_string())?;
     world.write_owned(config_file, format!("{clean_config}// local config edit\n"))?;
     generated_markers(world, ".next")?;
-    scan(world, repo, "standard-next-old-row")?;
+    scan(world, repo, scan_key)?;
     let records = artifacts(world, repo, "build_output", folder)?;
     let legacy = records
         .iter()
@@ -299,9 +327,17 @@ pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Resu
         legacy["ownership"] == "unknown" && legacy["effect"] == "unknown",
         "expected legacy ownership"
     );
-    let reason = "Verified independent recovery of the original standalone build";
+    let reason = STANDARD_REASON;
     let owned = data(&world.call("storage.register",json!({"artifact_id":legacy["artifact_id"],"expected_revision":legacy["revision"],"repository_id":repo,"effect":"rebuildable","reason":reason}))?)?.clone();
     world.write_owned(config_file, &clean_config)?;
+    Ok(owned)
+}
+
+/// Reproduce the original public registration before typed standalone receipts existed.
+pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Result<(), String> {
+    let repo = &registered["repository_id"];
+    let folder = "frontend/.next";
+    let owned = legacy_standard_consent(world, repo, "standard-next-old-row")?;
     let generated = world
         .repo
         .join(folder)
@@ -337,7 +373,7 @@ pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Resu
         db.query_row("SELECT record_json->>'disposal_reason',record_json->>'next_output_baseline' FROM storage_artifacts WHERE artifact_id=$1", [owned["artifact_id"].as_str().unwrap_or("")], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?))).map_err(devcoordinator2_control::database::DatabaseError::from)
     }).map_err(|e|e.to_string())?;
     ensure!(
-        proof.0 == reason && proof.1.as_ref().is_some_and(|s| s.len() == 64),
+        proof.0 == STANDARD_REASON && proof.1.as_ref().is_some_and(|s| s.len() == 64),
         "registration or bound build identity lost"
     );
     let id = fresh["artifact_id"]
