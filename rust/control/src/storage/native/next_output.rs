@@ -38,6 +38,13 @@ fn read(path: &Path) -> Result<Vec<u8>, ProtocolError> {
     Ok(bytes)
 }
 
+pub(super) fn has_manifest(output: &Path) -> bool {
+    output
+        .join("required-server-files.json")
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
 pub(super) fn output_directory(path: &Path, kind: api::Kind) -> Option<&Path> {
     match kind {
         api::Kind::BuildOutput => Some(path),

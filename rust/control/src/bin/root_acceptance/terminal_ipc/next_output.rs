@@ -77,7 +77,7 @@ fn generated_markers(world: &World, name: &str) -> Result<Value, String> {
     Ok(manifest)
 }
 
-pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(), String> {
+pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Result<(), String> {
     let repo = &registered["repository_id"];
     let folder = format!("frontend/{OUTPUT}");
     let nested = format!("{folder}/standalone/node_modules");
@@ -254,5 +254,22 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
         "delivery/source bytes were not protected: {}",
         bounded_json(&attempt)
     );
+    world.measurements.insert(
+        "configured_next_native_removal_receipts".into(),
+        result["receipts"]
+            .as_array()
+            .expect("two verified receipts")
+            .len() as u64,
+    );
+    world
+        .measurements
+        .insert("configured_next_nested_pin_and_delivery_refusals".into(), 2);
+    world.measurements.insert(
+        "configured_next_unrelated_tracked_and_borrowed_inputs_preserved".into(),
+        3,
+    );
+    world
+        .measurements
+        .insert("configured_next_external_cache_preserved".into(), 1);
     Ok(())
 }

@@ -587,7 +587,7 @@ impl HostBackend {
         });
         let next_output_baseline = project
             .and_then(|_| super::next_output::output_directory(path, kind))
-            .filter(|output| output.join("required-server-files.json").is_file())
+            .filter(|output| super::next_output::has_manifest(output))
             .and_then(|output| super::next_output::baseline(output, root, context).ok());
         let recognized = recognized || next_output_baseline.is_some();
         let effect = if !recognized {

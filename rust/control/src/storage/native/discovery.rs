@@ -356,7 +356,7 @@ impl SourceCursor {
             let mut discovery_gap = false;
             let next_output = (root.kind.is_none()
                 && name != ".next"
-                && entry_path.join("required-server-files.json").is_file())
+                && super::next_output::has_manifest(&entry_path))
             .then(|| super::next_output::baseline(&entry_path, &root.path, context).ok())
             .flatten();
             let selected = if let Some(proof) = &next_output {
