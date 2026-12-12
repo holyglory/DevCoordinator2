@@ -129,6 +129,7 @@ pub struct StoredPlan {
 
 #[derive(Clone, Debug, Default)]
 pub struct Discovery {
+    pub scan_root: Option<api::ScanRoot>,
     pub repository_id: Option<String>,
     pub records: Vec<Record>,
     pub filesystems: Vec<api::Filesystem>,
@@ -153,6 +154,7 @@ pub struct Context {
     pub(crate) checkout_removals: BTreeMap<String, super::lifecycle::BoundCheckout>,
     /// Nonroot execution identities proven for the selected archived independent clones.
     pub(crate) archived_clone_owners: BTreeMap<PathBuf, u32>,
+    pub(crate) scan_pass: Option<super::scan_pages::ScanPass>,
     pub discovering: bool,
     /// Valid only within one discovery pass; removal always remeasures.
     pub discovery_measurements: BTreeMap<PathBuf, super::fs::Measurement>,
@@ -161,6 +163,7 @@ pub struct Context {
     pub docker_snapshot_at_ms: Option<u64>,
     pub docker_unavailable: bool,
     pub scan_repository_id: Option<String>,
+    pub scan_root: Option<api::ScanRoot>,
     pub active_worktrees: Vec<PathBuf>,
     pub repositories: Vec<Repository>,
     pub worktrees: Vec<(String, PathBuf)>,

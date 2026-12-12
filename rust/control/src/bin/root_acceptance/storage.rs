@@ -3363,7 +3363,7 @@ fn terminal_checkout_retirement(
         "the real run did not create its framework directories"
     );
 
-    let review = |key: &str| -> Result<Value, String> {
+    let review = |source: &Path, key: &str| -> Result<Value, String> {
         let copy = data(&world.call(
             "project.checkout.get",
             json!({"project_id":project,"worktree_id":checkout["worktree_id"]}),
@@ -3411,7 +3411,7 @@ fn terminal_checkout_retirement(
             || plan["error_code"] == "ignored_files_unverified"
     };
     ensure!(
-        blocked(&review("recent")?),
+        blocked(&review(&source, "recent")?),
         "a recent test checkout became disposable"
     );
 
@@ -3435,7 +3435,7 @@ fn terminal_checkout_retirement(
     let pin=world.call("storage.protection.set",json!({"artifact_id":row["artifact_id"],"expected_revision":row["revision"],"protected":true}))?;
     set_clock(world, now + 180 * 86_400_000)?;
     ensure!(
-        blocked(&review("pinned")?) && current.join("summary.json").is_file(),
+        blocked(&review(&source, "pinned")?) && current.join("summary.json").is_file(),
         "a pinned old run lost its checkout protection"
     );
     data(&world.call("storage.protection.set",json!({"artifact_id":row["artifact_id"],"expected_revision":data(&pin)?["revision"],"protected":false}))?)?;
@@ -3482,6 +3482,42 @@ fn terminal_checkout_retirement(
         "sealed payload survived its removal"
     );
 
+    // Keep the emitted plan bytes at their real historical origin while moving the linked
+    // checkout twice through the normal relocation and Git worktree operations.
+    let plan_bytes = fs::read(current.join("check-plan.json")).map_err(|e| e.to_string())?;
+    let mut source = source;
+    for name in ["terminal-intermediate", "terminal-final"] {
+        let target = worktrees.join(name);
+        let copy = world.call(
+            "project.checkout.get",
+            json!({"project_id":project,"worktree_id":checkout["worktree_id"]}),
+        )?;
+        let prepared = world.call("project.checkout.relocate.prepare", json!({
+            "project_id":project, "repository_id":repository, "worktree_id":checkout["worktree_id"],
+            "old_path":source, "new_path":target, "expected_checkout_revision":data(&copy)?["revision"],
+            "idempotency_key":format!("move-{name}")
+        }))?;
+        let prepared = data(&prepared)?;
+        let reference = json!({"relocation_id":prepared["relocation_id"],"expected_fingerprint":prepared["fingerprint"]});
+        world.git(&[
+            "worktree",
+            "move",
+            source.to_str().ok_or("invalid old fixture path")?,
+            target.to_str().ok_or("invalid new fixture path")?,
+        ])?;
+        data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
+        let completed = world.call("project.checkout.relocate.commit", reference)?;
+        ensure!(
+            data(&completed)?["state"] == "committed" && !source.exists(),
+            "worktree relocation did not commit"
+        );
+        source = target;
+    }
+    let current = source.join(".devcoordinator/test/current");
+    ensure!(
+        fs::read(current.join("check-plan.json")).map_err(|e| e.to_string())? == plan_bytes,
+        "relocation changed the original run plan"
+    );
     retire_empty_interrupted_fixture(world, &source, now)?;
 
     let private_input = current.join("scratch/operator-input.txt");
@@ -3492,11 +3528,11 @@ fn terminal_checkout_retirement(
         world.harness.caller_gid,
     )?;
     ensure!(
-        blocked(&review("unrecognized")?) && private_input.is_file(),
+        blocked(&review(&source, "unrecognized")?) && private_input.is_file(),
         "unrecognized scratch input became disposable"
     );
     fs::remove_file(private_input).map_err(|e| e.to_string())?;
-    let plan = review("aged")?;
+    let plan = review(&source, "aged")?;
     ensure!(
         !blocked(&plan),
         "aged generated checkout remained protected: {}",
@@ -3704,13 +3740,113 @@ fn native_backup_retirement(world: &mut World, repo: &str) -> Result<(), String>
             "native backup exception admitted authority state or another root kind"
         );
     }
-    data(&world.call("storage.roots.set", json!({"repository_id":repo,
-        "expected_revision":0,"label":"Native recovery generations","path":cutover,"kind":"backup"}))?)?;
-
+    let registered = world.call("storage.roots.set", json!({"repository_id":repo,
+        "expected_revision":0,"label":"Native recovery generations","path":cutover,"kind":"backup"}))?;
+    let registered = data(&registered)?;
+    let selection =
+        json!({"root_id":registered["root_id"],"expected_revision":registered["revision"]});
+    // Registering a root also asks the ordinary scheduler for a scan.
+    // Let existing scans finish before taking the independent-source baseline.
+    let history = world.call("storage.history", json!({"limit":100}))?;
+    for job in data(&history)?["jobs"]
+        .as_array()
+        .ok_or("missing storage history")?
+    {
+        if job["kind"] == "scan"
+            && matches!(
+                job["state"].as_str(),
+                Some("queued" | "running" | "cancelling")
+            )
+        {
+            wait_job(
+                world,
+                job["job_id"]
+                    .as_str()
+                    .ok_or("missing prior scan identity")?,
+            )?;
+        }
+    }
+    let before = world.call(
+        "storage.inventory",
+        json!({"repository_id":repo,"limit":100}),
+    )?;
+    let peer = data(&before)?["artifacts"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["group_id"] != registered["root_id"])
+        })
+        .cloned()
+        .ok_or("missing independent source fixture")?;
+    let undiscovered = world
+        .repo
+        .join("outside-selected-storage-root")
+        .join("node_modules");
+    fs::create_dir_all(&undiscovered).map_err(|e| e.to_string())?;
     // An open file is real current use, even for a finalized old snapshot.
     let active = File::open(cutover.join("native-active/authority-before.sqlite3"))
         .map_err(|e| e.to_string())?;
-    let inventory = scanned(world, repo, "native-backup-inventory")?;
+    let admitted = world.call(
+        "storage.scan",
+        json!({"repository_id":repo,"root":selection,"idempotency_key":"native-backup-inventory"}),
+    )?;
+    let completed = wait_job(
+        world,
+        data(&admitted)?["job_id"]
+            .as_str()
+            .ok_or("missing root scan job")?,
+    )?;
+    ensure!(
+        completed["state"] == "completed",
+        "registered-root scan failed: {}",
+        bounded_json(&completed)
+    );
+    let inventory = world.call(
+        "storage.inventory",
+        json!({"repository_id":repo,"limit":100}),
+    )?;
+    let inventory = data(&inventory)?;
+    ensure!(
+        inventory["artifacts"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|r| r["artifact_id"] == peer["artifact_id"]
+                && r["revision"] == peer["revision"]
+                && r["verified_at_ms"] == peer["verified_at_ms"])
+            && !rows
+                .iter()
+                .any(|r| r["name"] == "outside-selected-storage-root/node_modules")),
+        "scoped scan modified or discovered an independent source"
+    );
+    let selected_id = registered["root_id"]
+        .as_str()
+        .ok_or("missing registered root")?;
+    let database = world.authority()?;
+    let (observed,outside):(i64,i64)=database.read(|db|Ok(db.query_row(
+        "WITH selected AS (SELECT (record_json->>'update_sequence')::bigint seq
+          FROM storage_artifacts WHERE record_json#>>'{artifact,group_id}'=$1
+            AND record_json#>>'{artifact,name}'='native-old' AND removed_at_ms IS NULL)
+         SELECT count(*), count(*) FILTER(WHERE a.record_json#>>'{artifact,group_id}' IS DISTINCT FROM $1)
+         FROM storage_artifacts a JOIN selected ON (a.record_json->>'update_sequence')::bigint=selected.seq",
+        [selected_id],|row|Ok((row.get(0)?,row.get(1)?))
+    )?)).map_err(|e|e.to_string())?;
+    database.close().map_err(|e| e.to_string())?;
+    ensure!(
+        observed >= 13 && outside == 0,
+        "registered-root transaction published unrelated catalogue rows"
+    );
+    fs::remove_dir(&undiscovered).map_err(|e| e.to_string())?;
+    fs::remove_dir(undiscovered.parent().unwrap()).map_err(|e| e.to_string())?;
+    let stale=world.call("storage.scan",json!({"repository_id":repo,"root":{"root_id":registered["root_id"],"expected_revision":0},"idempotency_key":"native-backup-stale-registration"}))?;
+    let stale = wait_job(
+        world,
+        data(&stale)?["job_id"]
+            .as_str()
+            .ok_or("missing stale scan job")?,
+    )?;
+    ensure!(
+        stale["state"] == "failed" && stale["error_code"] == "root_changed",
+        "stale registered scan was accepted"
+    );
     let rows = inventory["artifacts"]
         .as_array()
         .ok_or("native inventory missing")?;

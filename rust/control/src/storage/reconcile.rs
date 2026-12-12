@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 pub(super) struct ReconcileCursor {
     discovery: Discovery,
+    pages: Option<super::scan_pages::ScanPass>,
+    after_staged: String,
     sequence: u64,
     now: u64,
     existing: BTreeMap<String, Record>,
@@ -33,8 +35,14 @@ impl ReconcileCursor {
         discovery: Discovery,
         sequence: u64,
     ) -> Result<Self, ProtocolError> {
+        let context = service.context_for_root(
+            discovery.scan_root.as_ref(),
+            discovery.repository_id.as_deref(),
+        )?;
         Ok(Self {
             discovery,
+            pages: None,
+            after_staged: String::new(),
             sequence,
             now: service.now_ms(),
             ids: Vec::new(),
@@ -43,7 +51,7 @@ impl ReconcileCursor {
             after_existing: None,
             absence_cursor: None,
             live_finished: false,
-            context: service.context()?,
+            context,
             seen: BTreeSet::new(),
             missing: BTreeSet::new(),
             unavailable: BTreeSet::new(),
@@ -52,6 +60,11 @@ impl ReconcileCursor {
             phase: 0,
             index: 0,
         })
+    }
+
+    pub(super) fn use_pages(&mut self, pass: super::scan_pages::ScanPass) {
+        self.pages = Some(pass);
+        self.phase = 8;
     }
 
     pub(super) fn step(
@@ -81,7 +94,12 @@ impl ReconcileCursor {
                     self.discovery.records.retain(|record| {
                         self.existing
                             .get(&record.artifact.artifact_id)
-                            .is_none_or(|old| old.update_sequence < self.sequence)
+                            .is_none_or(|old| {
+                                old.update_sequence < self.sequence
+                                    && self.discovery.scan_root.as_ref().is_none_or(|scope| {
+                                        old.artifact.group_id.as_ref() == Some(&scope.root_id)
+                                    })
+                            })
                     });
                     self.seen = self
                         .discovery
@@ -90,7 +108,7 @@ impl ReconcileCursor {
                         .map(|record| record.artifact.artifact_id.clone())
                         .collect();
                     self.existing.retain(|id, _| self.seen.contains(id));
-                    self.phase = 1;
+                    self.phase = if self.pages.is_some() { 2 } else { 1 };
                     self.index = 0;
                 }
             }
@@ -98,6 +116,10 @@ impl ReconcileCursor {
                 if self.existing_page.is_empty() && !self.live_finished {
                     let page = service.reconcile_live_page(
                         self.discovery.repository_id.as_deref(),
+                        self.discovery
+                            .scan_root
+                            .as_ref()
+                            .map(|r| r.root_id.as_str()),
                         self.after_existing.as_deref(),
                     )?;
                     self.live_finished = page.len() < 32;
@@ -109,7 +131,15 @@ impl ReconcileCursor {
                     }
                     let id = old.artifact.artifact_id.clone();
                     rows += 1;
-                    if old.update_sequence >= self.sequence || self.seen.contains(&id) {
+                    if old.update_sequence >= self.sequence
+                        || self.seen.contains(&id)
+                        || self
+                            .pages
+                            .as_ref()
+                            .map(|p| p.seen(&service.database, &id))
+                            .transpose()?
+                            .unwrap_or(false)
+                    {
                         self.after_existing = Some(id);
                         self.absence_cursor = None;
                         self.existing_page.pop_front();
@@ -119,7 +149,7 @@ impl ReconcileCursor {
                         && matches!(
                             &old.locator,
                             super::model::Locator::Directory { path, .. }
-                                if self.discovery.tracked_source_directories.contains(path)
+                                if self.discovery.tracked_source_directories.contains(path) || self.pages.as_ref().map(|p|p.tracked(&service.database,path)).transpose()?.unwrap_or(false)
                         )
                         && !old.artifact.protected
                         && !super::resource_is_covered(
@@ -196,8 +226,11 @@ impl ReconcileCursor {
                         self.existing.insert(id, old);
                     }
                 }
-                if self.live_finished && self.existing_page.is_empty() {
-                    self.phase = 2;
+                if self.pages.is_some() && !self.ids.is_empty() {
+                    self.phase = 6;
+                    self.index = 0;
+                } else if self.live_finished && self.existing_page.is_empty() {
+                    self.phase = if self.pages.is_some() { 7 } else { 2 };
                     self.index = 0;
                 }
             }
@@ -207,6 +240,12 @@ impl ReconcileCursor {
                         break;
                     }
                     rows += 1;
+                    if let Some(pass) = &self.pages
+                        && !record.blockers.iter().any(|b| b == "required_recovery")
+                        && pass.required(service, record)?
+                    {
+                        record.blockers.push("required_recovery".into());
+                    }
                     record.update_sequence = self.sequence;
                     if record.blockers.iter().any(|reason| {
                         matches!(
@@ -278,7 +317,7 @@ impl ReconcileCursor {
                 }
                 self.index += rows as usize;
                 if self.index >= self.discovery.records.len() {
-                    self.phase = 3;
+                    self.phase = if self.pages.is_some() { 5 } else { 3 };
                     self.index = 0;
                 }
             }
@@ -346,6 +385,7 @@ impl ReconcileCursor {
                     ));
                 }
                 service.database.maintenance_transaction(|connection| {
+                    super::scan_pages::verify_publication_root(connection,&self.context,&self.discovery.scan_root)?;
                     for (record,encoded,expected) in batch {
                         match super::locks::ensure_editable(connection,&record.resource_key,None) {
                             Ok(())=>{},Err(crate::database::DatabaseError::Domain(error)) if error.code==devcoordinator2_api::ErrorCode::Busy=>continue,Err(error)=>return Err(error),
@@ -356,7 +396,7 @@ impl ReconcileCursor {
                 }).map_err(db_error)?;
                 self.index += rows as usize;
                 if self.index >= self.discovery.records.len() {
-                    self.phase = 6;
+                    self.phase = if self.pages.is_some() { 9 } else { 6 };
                     self.index = 0;
                 }
             }
@@ -392,6 +432,7 @@ impl ReconcileCursor {
                     batch.push((old, encoded, removal));
                 }
                 service.database.maintenance_transaction(|connection| {
+                    super::scan_pages::verify_publication_root(connection,&self.context,&self.discovery.scan_root)?;
                     for (record,encoded,removal) in batch {
                         match super::locks::ensure_editable(connection,&record.resource_key,None) {
                             Ok(())=>{},Err(crate::database::DatabaseError::Domain(error)) if error.code==devcoordinator2_api::ErrorCode::Busy=>continue,Err(error)=>return Err(error),
@@ -406,10 +447,77 @@ impl ReconcileCursor {
                 }).map_err(db_error)?;
                 self.index += rows as usize;
                 if self.index >= self.ids.len() {
-                    self.phase = 7;
+                    if self.pages.is_some() {
+                        self.ids.clear();
+                        self.missing.clear();
+                        self.unavailable.clear();
+                        self.existing.clear();
+                        self.phase = 1;
+                    } else {
+                        self.phase = 7;
+                    }
                 }
             }
+            8 => {
+                // Evidence and container providers retain their own per-provider
+                // limits. Feed their records into the same all-source recovery
+                // ordering before publishing any source page.
+                let pass = self.pages.as_ref().expect("paged scan");
+                let end = (self.index + super::scan_pages::PAGE).min(self.discovery.records.len());
+                let page = &self.discovery.records[self.index..end];
+                rows = page.len() as u64;
+                let tracked = self
+                    .discovery
+                    .tracked_source_directories
+                    .iter()
+                    .take(super::scan_pages::PAGE)
+                    .cloned()
+                    .collect();
+                pass.save(&service.database, None, page, &tracked, &BTreeMap::new())?;
+                for path in tracked {
+                    self.discovery.tracked_source_directories.remove(&path);
+                }
+                self.index = end;
+                if self.index == self.discovery.records.len()
+                    && self.discovery.tracked_source_directories.is_empty()
+                {
+                    self.discovery.records = Vec::new();
+                    self.phase = 9;
+                    self.index = 0;
+                }
+            }
+            9 => {
+                self.existing.clear();
+                self.seen.clear();
+                self.discovery.records = self
+                    .pages
+                    .as_ref()
+                    .expect("paged scan")
+                    .page(&service.database, &self.after_staged)?;
+                if let Some(last) = self.discovery.records.last() {
+                    self.after_staged = last.artifact.artifact_id.clone();
+                    self.phase = 0;
+                } else {
+                    self.phase = 1;
+                }
+                self.index = 0;
+            }
+            10 => {
+                let pass = self.pages.as_ref().expect("paged scan cleanup");
+                return Ok((
+                    super::scan_pages::discard(&service.database, &pass.job)?,
+                    rows,
+                    bytes,
+                ));
+            }
             _ => {
+                if self.discovery.scan_root.is_some() {
+                    if self.pages.is_some() {
+                        self.phase = 10;
+                        return Ok((false, rows, bytes));
+                    }
+                    return Ok((true, rows, bytes));
+                }
                 let filesystems = json(&self.discovery.filesystems)?;
                 let coverage = json(&self.discovery.coverage_gaps)?;
                 bytes = (filesystems.len() + coverage.len()) as u64;
@@ -417,6 +525,10 @@ impl ReconcileCursor {
                     connection.execute("UPDATE storage_scan_state SET last_scan_at_ms=$1,filesystem_json=$2,coverage_json=$3 WHERE singleton=1 AND revision=$4",crate::database::params![self.now as i64,filesystems,coverage,self.sequence as i64])?;
                     Ok(())
                 }).map_err(db_error)?;
+                if self.pages.is_some() {
+                    self.phase = 10;
+                    return Ok((false, 1, bytes));
+                }
                 return Ok((true, 1, bytes));
             }
         }

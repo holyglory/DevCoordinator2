@@ -215,7 +215,17 @@ pub struct Roots {
 #[serde(deny_unknown_fields)]
 pub struct Scan {
     pub repository_id: Option<String>,
+    /// Discover only this registered root at the reviewed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ScanRoot>,
     pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRoot {
+    pub root_id: String,
+    pub expected_revision: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

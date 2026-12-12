@@ -1,5 +1,7 @@
 //! Retire only explicit old test outputs from a pinned terminal current directory.
 
+pub(crate) mod producer_tree;
+
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 
@@ -24,7 +26,8 @@ const CURRENT: &[&str] = &[".devcoordinator", "test", "current"];
 
 pub(crate) fn validate(request: &RetireAgedCurrentScratch) -> Result<(), TestStateError> {
     validate_run_id(&request.run_id)?;
-    if !(1..=128).contains(&request.files.len())
+    if request.files.is_empty() != request.directory.is_some()
+        || request.files.len() > 128
         || request.summary_sha256.len() != 64
         || !request
             .summary_sha256
@@ -32,6 +35,13 @@ pub(crate) fn validate(request: &RetireAgedCurrentScratch) -> Result<(), TestSta
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
         return Err(invalid_selection());
+    }
+    if let Some(tree) = &request.directory {
+        validate_atom(&tree.name)?;
+        validate_atom(&tree.decision_id)?;
+        if !producer_tree::producer_name(&tree.name) || tree.decision_id.len() > 128 {
+            return Err(invalid_selection());
+        }
     }
     let mut names = BTreeSet::new();
     for target in &request.files {
@@ -75,21 +85,38 @@ pub(crate) fn file_status(target: &AgedCurrentScratchFile, status: Status) -> Fi
     }
 }
 
+pub(crate) fn selection_status(
+    request: &RetireAgedCurrentScratch,
+    status: Status,
+) -> (Vec<FileResult>, Option<String>) {
+    if let Some(tree) = &request.directory {
+        return (
+            vec![FileResult {
+                relative_path: tree.name.clone(),
+                status,
+                retired_bytes: 0,
+            }],
+            None,
+        );
+    }
+    (
+        request
+            .files
+            .iter()
+            .map(|file| file_status(file, status))
+            .collect(),
+        None,
+    )
+}
+
 pub(crate) fn retire(
     request: &RetireAgedCurrentScratch,
     owner_uid: u32,
     cutoff_ms: u64,
+    reviewed: Option<&producer_tree::Assessment>,
+    review_current: impl Fn() -> bool,
 ) -> Result<(Vec<FileResult>, Option<String>), TestStateError> {
-    let all = |status| {
-        (
-            request
-                .files
-                .iter()
-                .map(|file| file_status(file, status))
-                .collect(),
-            None,
-        )
-    };
+    let all = |status| selection_status(request, status);
     let path = Path::new(&request.path);
     let Some(root) = open_worktree_if_present(path)? else {
         return Ok(all(Status::Missing));
@@ -149,6 +176,35 @@ pub(crate) fn retire(
         Some(Err(status)) => return Ok(all(status)),
         None => None,
     };
+    if let Some(tree) = &request.directory {
+        let Some(review) = reviewed else {
+            return Ok(all(Status::Unverified));
+        };
+        let (status, recovery) = producer_tree::retire(
+            review,
+            request,
+            &root,
+            &test,
+            &current,
+            &scratch,
+            &summary,
+            owner_uid,
+            cutoff_ms.min(finished.saturating_add(1000)),
+            review_current,
+        )?;
+        return Ok((
+            vec![FileResult {
+                relative_path: tree.name.clone(),
+                status,
+                retired_bytes: if status == Status::Retired {
+                    review.logical_bytes
+                } else {
+                    0
+                },
+            }],
+            recovery,
+        ));
+    }
     let staging_name = format!(
         ".aged-scratch-{}",
         crate::ids::bug_id().map_err(|error| TestStateError::Filesystem(error.to_string()))?

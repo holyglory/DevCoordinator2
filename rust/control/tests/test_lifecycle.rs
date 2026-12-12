@@ -1840,6 +1840,7 @@ fn retire_old_terminal_current_scratch_keeps_source_younger_and_replaced_files()
         }
     };
     let request = RetireAgedCurrentScratch {
+        directory: None,
         path: world.worktree.to_string_lossy().into_owned(),
         run_id: run_id.into(),
         worktree: directory_identity(&world.worktree),
@@ -2007,6 +2008,7 @@ fn verify_aged_scratch_after_markerless_relocation(
     let ns = |sec: i64, ns: i64| (sec * 1_000_000_000 + ns).to_string();
     let saved_summary = std::fs::read(prepared.current_path.join("summary.json")).unwrap();
     let mut request = RetireAgedCurrentScratch {
+        directory: None,
         path: original_path,
         run_id: summary.run_id.clone(),
         worktree: identity(&original),
@@ -5415,3 +5417,4 @@ fn reconciler_interrupts_unsupervised_state_once_and_preserves_history() {
     assert_ne!(status.status, TestStatus::Running);
     assert_eq!(store.read_history(&world.worktree).unwrap().len(), 1);
 }
+include!("test_lifecycle/producer_scratch_retention.rs");

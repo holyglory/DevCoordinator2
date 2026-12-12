@@ -62,7 +62,9 @@ struct SourceCursor {
     roots: VecDeque<SourceRoot>,
     current: Option<SourceTraversal>,
     pending: Option<(Candidate, fs::MeasurementCursor, u64)>,
-    candidates: usize,
+    capture: Option<String>,
+    measurements: std::collections::BTreeMap<String, String>,
+    resume: Option<(String, String)>,
     traced_dependencies: Option<Candidate>,
     had_gap: bool,
 }
@@ -96,7 +98,11 @@ impl SourceCursor {
     fn new(context: &Context) -> Self {
         let mut roots = VecDeque::new();
         let mut visited = BTreeSet::new();
-        for repository in &context.repositories {
+        for repository in context
+            .repositories
+            .iter()
+            .filter(|_| context.scan_root.is_none())
+        {
             if context
                 .scan_repository_id
                 .as_ref()
@@ -126,7 +132,12 @@ impl SourceCursor {
                 });
             }
         }
-        for root in &context.roots {
+        for root in context.roots.iter().filter(|r| {
+            context
+                .scan_root
+                .as_ref()
+                .is_none_or(|s| s.root_id == r.root.root_id)
+        }) {
             if context
                 .scan_repository_id
                 .as_ref()
@@ -153,7 +164,9 @@ impl SourceCursor {
             roots,
             current: None,
             pending: None,
-            candidates: 0,
+            capture: None,
+            measurements: Default::default(),
+            resume: None,
             traced_dependencies: None,
             had_gap: false,
         }
@@ -161,11 +174,35 @@ impl SourceCursor {
 
     fn gap(&mut self, out: &mut Discovery, message: &str) {
         self.had_gap = true;
-        out.coverage_gaps.push(message.into());
+        if !out.coverage_gaps.iter().any(|old| old == message) {
+            out.coverage_gaps.push(message.into());
+        }
+    }
+
+    fn flush(
+        &mut self,
+        backend: &HostBackend,
+        context: &Context,
+        out: &mut Discovery,
+    ) -> Result<(), ProtocolError> {
+        if let Some(pass) = &context.scan_pass
+            && (!out.records.is_empty() || !out.tracked_source_directories.is_empty())
+        {
+            pass.save(
+                &backend.database,
+                self.capture.as_deref(),
+                &out.records,
+                &out.tracked_source_directories,
+                &self.measurements,
+            )?;
+            self.measurements.clear();
+            out.records.clear();
+            out.tracked_source_directories.clear();
+        }
+        Ok(())
     }
 
     fn prepare(&mut self, candidate: Candidate, out: &mut Discovery, observed_at_ms: u64) {
-        self.candidates += 1;
         match fs::MeasurementCursor::new(&candidate.path) {
             Ok(measurement) => self.pending = Some((candidate, measurement, observed_at_ms)),
             Err(_) => self.gap(out, "source_discovery_incomplete"),
@@ -182,6 +219,25 @@ impl SourceCursor {
         let started = Instant::now();
         let mut entries = 0;
         loop {
+            if context.scan_pass.is_some()
+                && (out.records.len() >= crate::storage::scan_pages::PAGE
+                    || out.tracked_source_directories.len() >= crate::storage::scan_pages::PAGE)
+            {
+                self.flush(backend, context, out)?;
+                return Ok(false);
+            }
+            if let Some((root, after)) = &mut self.resume {
+                match context
+                    .scan_pass
+                    .as_ref()
+                    .expect("resuming durable scan")
+                    .adopt_root(&backend.database, root, after)?
+                {
+                    Some(next) => *after = next,
+                    None => self.resume = None,
+                }
+                return Ok(false);
+            }
             if entries >= budget.entries.max(1)
                 || (entries > 0 && started.elapsed() >= budget.elapsed)
             {
@@ -195,6 +251,43 @@ impl SourceCursor {
                 match measured {
                     Ok(None) => return Ok(false),
                     Ok(Some(measured)) => {
+                        // Only ordinary flat, registered directories can reuse a
+                        // half-finished pass. Rewalk and hash every filesystem
+                        // measurement and keep the original verification time.
+                        // Git source and verified recovery records are freshly
+                        // observed when an interrupted root is replayed.
+                        let stamp = if let (Some(pass), Some(root)) =
+                            (&context.scan_pass, &self.capture)
+                            && matches!(
+                                candidate.kind,
+                                api::Kind::BuildOutput
+                                    | api::Kind::DependencyCache
+                                    | api::Kind::Unknown
+                            )
+                            && candidate.root.git.is_none()
+                        {
+                            let stamp = crate::storage::hash(
+                                crate::storage::json(&(
+                                    &candidate.path,
+                                    &measured,
+                                    candidate.kind,
+                                    candidate.recognized,
+                                ))?
+                                .as_bytes(),
+                            );
+                            if pass.resume_measurement(
+                                &backend.database,
+                                root,
+                                &stamp,
+                                context.now_ms,
+                            )? {
+                                self.pending = None;
+                                return Ok(false);
+                            }
+                            Some(stamp)
+                        } else {
+                            None
+                        };
                         context
                             .discovery_measurements
                             .insert(candidate.path.clone(), measured);
@@ -212,8 +305,7 @@ impl SourceCursor {
                                 if candidate.next_output.is_some()
                                     && candidate.next_output != record.next_output_baseline =>
                             {
-                                self.had_gap = true;
-                                out.coverage_gaps.push("next_build_inputs_changed".into());
+                                self.gap(out, "next_build_inputs_changed");
                             }
                             Ok(mut record) => {
                                 record.artifact.verified_at_ms = record
@@ -229,22 +321,24 @@ impl SourceCursor {
                                 if record.artifact.kind == api::Kind::Backup
                                     && backend.observe_backup(&mut record, context).is_err()
                                 {
-                                    self.had_gap = true;
-                                    out.coverage_gaps
-                                        .push("backup_observation_incomplete".into());
+                                    self.gap(out, "backup_observation_incomplete");
+                                }
+                                if context.scan_pass.is_some() {
+                                    finalize_ancestors(&mut record);
+                                }
+                                if let Some(stamp) = stamp {
+                                    self.measurements
+                                        .insert(record.artifact.artifact_id.clone(), stamp);
                                 }
                                 out.records.push(record);
                             }
                             Err(_) => {
-                                self.had_gap = true;
-                                out.coverage_gaps.push("source_discovery_incomplete".into());
+                                self.gap(out, "source_discovery_incomplete");
                             }
                         }
                     }
                     Err(_) => {
-                        self.had_gap = true;
-                        out.coverage_gaps
-                            .push("source_measurement_incomplete".into());
+                        self.gap(out, "source_measurement_incomplete");
                     }
                 }
                 self.pending = None;
@@ -253,9 +347,6 @@ impl SourceCursor {
                 return Ok(false);
             }
             if let Some(child) = self.traced_dependencies.take() {
-                if self.candidates >= 10_000 {
-                    return Err(blocked("source_discovery_limit"));
-                }
                 self.prepare(child, out, context.now_ms);
                 continue;
             }
@@ -286,12 +377,62 @@ impl SourceCursor {
                     &root.path,
                     context.now_ms,
                     root.group_name.as_deref().unwrap_or("Project storage"),
-                ) {
+                ) && !out
+                    .filesystems
+                    .iter()
+                    .any(|old| old.filesystem_id == filesystem.filesystem_id)
+                {
                     out.filesystems.push(filesystem);
+                }
+                // A registered flat root has no Git-tracked-path exceptions. Its
+                // stable registration, actual directory identity and timestamps
+                // bind the checkpoint; nested measurements retain their original
+                // timestamps and all ordinary fresh removal checks.
+                if let Some(pass) = &context.scan_pass
+                    && let Some(group) = root.group_id.as_ref()
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(stat) = std::fs::symlink_metadata(&root.path) {
+                        let revision = context
+                            .roots
+                            .iter()
+                            .find(|r| &r.root.root_id == group)
+                            .map(|r| r.root.revision);
+                        let key = crate::storage::hash(
+                            crate::storage::json(&(
+                                group,
+                                revision,
+                                &root.path,
+                                stat.dev(),
+                                stat.ino(),
+                                stat.mtime(),
+                                stat.mtime_nsec(),
+                            ))?
+                            .as_bytes(),
+                        );
+                        let checkpoint =
+                            match pass.resume_root(&backend.database, &key, context.now_ms) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    self.roots.push_front(root);
+                                    return Err(error);
+                                }
+                            };
+                        if let Some(gaps) = checkpoint {
+                            self.had_gap |= !gaps.is_empty();
+                            for gap in gaps {
+                                self.gap(out, &gap);
+                            }
+                            self.resume = Some((key, String::new()));
+                            return Ok(false);
+                        }
+                        self.capture = Some(key);
+                    }
                 }
                 let directory = match std::fs::read_dir(&root.path) {
                     Ok(directory) => directory,
                     Err(_) => {
+                        self.capture = None;
                         self.gap(out, "source_discovery_unavailable");
                         continue;
                     }
@@ -316,8 +457,18 @@ impl SourceCursor {
             let (root, parent, depth, entry) = {
                 let (root, stack) = self.current.as_mut().expect("selected source root");
                 let Some((parent, directory, depth)) = stack.last_mut() else {
+                    self.flush(backend, context, out)?;
+                    if let (Some(key), Some(pass)) = (self.capture.as_ref(), &context.scan_pass) {
+                        pass.finish_root(
+                            &backend.database,
+                            key,
+                            &out.coverage_gaps,
+                            context.now_ms,
+                        )?;
+                    }
+                    self.capture = None;
                     self.current = None;
-                    continue;
+                    return Ok(false);
                 };
                 let Some(entry) = directory.next() else {
                     stack.pop();
@@ -329,8 +480,7 @@ impl SourceCursor {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => {
-                    self.had_gap = true;
-                    out.coverage_gaps.push("source_discovery_incomplete".into());
+                    self.gap(out, "source_discovery_incomplete");
                     continue;
                 }
             };
@@ -338,6 +488,19 @@ impl SourceCursor {
                 continue;
             }
             let entry_path = entry.path();
+            if let Some(selected) = context.scan_root.as_ref() {
+                let encloses = |path: &std::path::Path| path.starts_with(&entry_path);
+                let nested_registration = context
+                    .roots
+                    .iter()
+                    .any(|r| r.root.root_id != selected.root_id && encloses(&r.path))
+                    || context.repositories.iter().any(|r| encloses(&r.root))
+                    || context.worktrees.iter().any(|(_, p)| encloses(p));
+                if nested_registration {
+                    self.gap(out, "nested_registered_source");
+                    continue;
+                }
+            }
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if root.kind.is_none()
@@ -425,9 +588,6 @@ impl SourceCursor {
                         .find(|repository| entry_path.starts_with(&repository.root))
                         .map(|repository| repository.root.clone());
                 }
-                if self.candidates >= 10_000 {
-                    return Err(blocked("source_discovery_limit"));
-                }
                 self.prepare(
                     Candidate {
                         root: selected_root,
@@ -451,12 +611,26 @@ impl SourceCursor {
                     stack.push((entry_path, directory, child_depth));
                 }
                 Err(_) => {
-                    self.had_gap = true;
-                    out.coverage_gaps.push("source_discovery_incomplete".into());
+                    self.gap(out, "source_discovery_incomplete");
                 }
             }
         }
     }
+}
+
+fn finalize_ancestors(record: &mut crate::storage::model::Record) {
+    let mut ancestors = BTreeSet::new();
+    for alias in &record.private_aliases {
+        for parent in alias
+            .ancestors()
+            .skip(usize::from(record.artifact.kind != api::Kind::Evidence))
+        {
+            if let Ok((device, inode)) = fs::identity(parent) {
+                ancestors.insert(format!("fs:{device}:{inode}"));
+            }
+        }
+    }
+    record.ancestor_keys = ancestors.into_iter().collect();
 }
 
 impl HostBackend {
@@ -475,6 +649,7 @@ impl HostBackend {
             HostScan {
                 sources: SourceCursor::new(&context),
                 result: Discovery {
+                    scan_root: context.scan_root.clone(),
                     repository_id: context.scan_repository_id.clone(),
                     ..Discovery::default()
                 },
@@ -514,7 +689,11 @@ impl HostBackend {
                     .sources
                     .step(self, &mut state.context, &mut state.result, budget)?
                 {
-                    state.phase = 2;
+                    state.phase = if state.context.scan_root.is_some() {
+                        5
+                    } else {
+                        2
+                    };
                 }
             }
             2 => {
@@ -557,18 +736,7 @@ impl HostBackend {
                     if processed >= 32 || (processed > 0 && started.elapsed() >= budget.elapsed) {
                         break;
                     }
-                    let mut ancestors = BTreeSet::new();
-                    for alias in &record.private_aliases {
-                        for parent in alias
-                            .ancestors()
-                            .skip(usize::from(record.artifact.kind != api::Kind::Evidence))
-                        {
-                            if let Ok((device, inode)) = fs::identity(parent) {
-                                ancestors.insert(format!("fs:{device}:{inode}"));
-                            }
-                        }
-                    }
-                    record.ancestor_keys = ancestors.into_iter().collect();
+                    finalize_ancestors(record);
                     processed += 1;
                 }
                 state.finalize_index += processed;
@@ -604,6 +772,182 @@ mod tests {
                 .success(),
             "git {:?}",
             args
+        );
+    }
+
+    #[test]
+    fn configured_source_scan_continues_past_ten_thousand_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        let count = 10_003;
+        for i in 0..count {
+            std::fs::create_dir(root.path().join(i.to_string())).unwrap();
+        }
+        let (device, inode) = fs::identity(root.path()).unwrap();
+        let mut context = Context {
+            roots: vec![crate::storage::model::RootRecord {
+                root: api::Root {
+                    root_id: "bounded-fixture".into(),
+                    repository_id: None,
+                    label: "large fixture".into(),
+                    kind: api::Kind::Unknown,
+                    revision: 1,
+                },
+                path: root.path().into(),
+                device,
+                inode,
+            }],
+            discovering: true,
+            docker_snapshot: Some(std::sync::Arc::new(vec![])),
+            ..Context::default()
+        };
+        let fixture = Fixture::new();
+        let backend = HostBackend::new(fixture.config.clone(), fixture.database.clone());
+        let service = crate::storage::read_tests::service(&fixture);
+        let caller = crate::storage::worker::system_caller();
+        let declared = service
+            .set_root(
+                api::RootSet {
+                    root_id: Some("bounded-fixture".into()),
+                    repository_id: None,
+                    expected_revision: 0,
+                    label: "large fixture".into(),
+                    path: root.path().to_str().unwrap().into(),
+                    kind: api::Kind::Unknown,
+                },
+                &caller,
+            )
+            .unwrap();
+        let selection = api::ScanRoot {
+            root_id: declared.root_id,
+            expected_revision: declared.revision,
+        };
+        context.scan_root = Some(selection.clone());
+        context.now_ms = 1000;
+        let peer = crate::storage::read_tests::record("unrelated-existing", 1000);
+        crate::storage::read_tests::save(&service, &peer);
+        let peer_before =
+            crate::storage::json(&service.record("unrelated-existing").unwrap()).unwrap();
+        let receipt = service
+            .scan(
+                api::Scan {
+                    root: Some(selection.clone()),
+                    repository_id: None,
+                    idempotency_key: "over-ten-thousand".into(),
+                },
+                &crate::storage::worker::system_caller(),
+            )
+            .unwrap();
+        let pass = crate::storage::scan_pages::ScanPass::open(&service, &receipt.job_id).unwrap();
+        let budget = DiscoveryBudget {
+            entries: 16,
+            elapsed: Duration::from_millis(25),
+        };
+        let mut result = Discovery {
+            scan_root: Some(selection),
+            ..Discovery::default()
+        };
+        context.scan_pass = Some(pass.clone());
+        let mut source = SourceCursor::new(&context);
+        for _ in 0..80 {
+            assert!(
+                !source
+                    .step(&backend, &mut context, &mut result, budget)
+                    .unwrap()
+            );
+        }
+        let prior=service.database.read(|c|{
+            let mut query=c.prepare("SELECT record_json#>>'{locator,path}' FROM storage_scan_pages WHERE job_id=$1 ORDER BY artifact_id LIMIT 2")?;
+            Ok(query.query_map([&receipt.job_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
+        }).unwrap();
+        assert_eq!(prior.len(), 2);
+        // This changes a child while retaining the registered root inode.
+        std::fs::write(PathBuf::from(&prior[0]).join("changed"), b"after restart").unwrap();
+        context.now_ms = 2000;
+        context.scan_pass =
+            Some(crate::storage::scan_pages::ScanPass::open(&service, &receipt.job_id).unwrap());
+        source = SourceCursor::new(&context);
+        result.records.clear();
+        let mut slices = 0;
+        while !source
+            .step(&backend, &mut context, &mut result, budget)
+            .unwrap()
+        {
+            assert!(result.records.len() <= crate::storage::scan_pages::PAGE);
+            slices += 1;
+            assert!(slices < 3 * count + 10);
+        }
+        assert!(slices > count && result.coverage_gaps.is_empty());
+        assert!(result.records.is_empty());
+        // A restart after a full root checkpoint reopens the same durable job,
+        // including a second restart partway through reattaching those pages.
+        for interrupted in [true, false] {
+            let resumed =
+                crate::storage::scan_pages::ScanPass::open(&service, &receipt.job_id).unwrap();
+            assert_eq!(resumed.sequence, pass.sequence);
+            context.scan_pass = Some(resumed);
+            let mut source = SourceCursor::new(&context);
+            let mut turns = 0;
+            loop {
+                turns += 1;
+                if source
+                    .step(&backend, &mut context, &mut result, budget)
+                    .unwrap()
+                {
+                    break;
+                }
+                assert!(turns < count / 16);
+                if interrupted && turns == 4 {
+                    break;
+                }
+            }
+        }
+        let resumed = context.scan_pass.unwrap();
+        let mut after = String::new();
+        let mut observed = 0;
+        loop {
+            let rows = resumed.page(&service.database, &after).unwrap();
+            assert!(rows.len() <= crate::storage::scan_pages::PAGE);
+            let Some(last) = rows.last() else {
+                break;
+            };
+            assert!(last.artifact.artifact_id > after);
+            after = last.artifact.artifact_id.clone();
+            observed += rows.len();
+        }
+        assert_eq!(observed, count);
+        for (i, path) in prior.iter().enumerate() {
+            let at:i64=service.database.read(|c|Ok(c.query_row("SELECT (record_json#>>'{artifact,verified_at_ms}')::bigint FROM storage_scan_pages WHERE job_id=$1 AND record_json#>>'{locator,path}'=$2",crate::database::params![receipt.job_id,path],|r|r.get(0))?)).unwrap();
+            assert_eq!(at, if i == 0 { 2000 } else { 1000 });
+        }
+        let mut reconciliation =
+            crate::storage::reconcile::ReconcileCursor::new(&service, result, pass.sequence)
+                .unwrap();
+        reconciliation.use_pages(resumed);
+        let mut turns = 0;
+        loop {
+            let (done, rows, _) = reconciliation.step(&service, budget.elapsed).unwrap();
+            assert!(rows <= 32);
+            turns += 1;
+            if done {
+                break;
+            }
+            assert!(turns < count * 3);
+        }
+        let published: i64=service.database.read(|c|Ok(c.query_row("SELECT count(*) FROM storage_artifacts WHERE record_json#>>'{artifact,group_id}'='bounded-fixture'",[],|r|r.get(0))?)).unwrap();
+        assert_eq!(published, count as i64);
+        assert_eq!(
+            crate::storage::json(&service.record("unrelated-existing").unwrap()).unwrap(),
+            peer_before
+        );
+        assert!(
+            service
+                .database
+                .read(|c| Ok(c.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM storage_scan_passes WHERE job_id=$1)",
+                    [&receipt.job_id],
+                    |r| r.get::<_, bool>(0)
+                )?))
+                .unwrap()
         );
     }
 

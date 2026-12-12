@@ -1,6 +1,5 @@
 //! Checkout-only exceptions for proven outputs of the selected terminal test run.
 use super::{CheckoutBinding, Context, HostBackend, SourceScope};
-use crate::database::{DatabaseError, params};
 use crate::storage::{db_error, evidence, fs};
 use crate::test_state::{
     CONTAINER_CREATION_CLOSED_FILE, TestRunStore, container_creation_seal_bytes,
@@ -180,8 +179,6 @@ impl HostBackend {
         }
         Ok(())
     }
-    /// The original execution plan survives relocation unchanged. Bind it
-    /// through the registry without opening a historical path.
     pub(super) fn matches_current_plan_origin(
         &self,
         binding: &CheckoutBinding,
@@ -189,24 +186,13 @@ impl HostBackend {
     ) -> Result<bool, ProtocolError> {
         self.database
             .read(|connection| {
-                connection
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM worktrees w
-                 WHERE w.worktree_id=$1 AND w.repository_id=$2 AND w.worktree_path=$3
-                 AND (w.worktree_path=$4 OR EXISTS(
-                   SELECT 1 FROM registry_path_aliases a JOIN repository_relocations m
-                     ON m.relocation_id=a.relocation_id AND m.state='committed'
-                   WHERE a.worktree_id=w.worktree_id AND a.repository_id=w.repository_id
-                     AND a.old_path=$4 AND a.new_path=w.worktree_path)))",
-                        params![
-                            binding.worktree_id,
-                            binding.physical_repository_id,
-                            binding.path.to_string_lossy().as_ref(),
-                            origin.to_string_lossy().as_ref()
-                        ],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(DatabaseError::from)
+                crate::repository::relocation::terminal_origin_matches(
+                    connection,
+                    &binding.worktree_id,
+                    &binding.physical_repository_id,
+                    binding.path.to_string_lossy().as_ref(),
+                    origin.to_string_lossy().as_ref(),
+                )
             })
             .map_err(db_error)
     }

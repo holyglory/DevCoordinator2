@@ -1078,6 +1078,7 @@ mod tests {
         let scan = service
             .scan(
                 api::Scan {
+                    root: None,
                     repository_id: None,
                     idempotency_key: "retention-lock-retry".into(),
                 },

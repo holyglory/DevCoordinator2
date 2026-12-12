@@ -317,6 +317,32 @@ links and younger files. Each requested file has a separate result and logical
 bytes retired. If a raced replacement cannot be returned to its original name,
 the result identifies its private recovery directory beneath `.devcoordinator/test`.
 
+A separately reviewed directory can be selected with `files: []` and
+`directory: {"name": "...", "decision_id": "..."}`. The current run must have
+one native Python pytest check. Its plan, report, history and producing
+`tests/conftest.py` must match the independent review. Supported directories
+are the pytest user temporary directory and the `airfoilfoam-tests-` directory
+created by that fixture. Each call stages one complete directory on the same
+filesystem. It checks the full content and link manifest before and after the
+rename. Changes, external links, active or protected runs preserve the data.
+An interrupted staging directory is reported again when the same selection
+is retried.
+
+The independent data decision title is
+`Verify terminal scratch directory <name> for <worktree_id>`. Its technical
+note binds `kind: terminal_pytest_scratch_tree_v1`, the worktree and run IDs,
+name, original plan root (`origin`), SHA-256 values for the plan, report,
+summary, conftest and manifest, `user_consent_source`, device, inode and total
+regular-file `logical_bytes`. The manifest hashes a compact UTF-8 JSON pair
+of relative path and metadata, followed by LF, for every entry in bytewise
+path order. The root path is the empty string. Metadata keys in order are
+`dev`, `ino`, `mode`, `uid`, `gid`, `nlink`, `size`, `mtime_ns`, `ctime_ns` and
+`content`. Times are signed decimal strings. Root ctime is the empty string
+because the staging rename changes it. Content is a lowercase SHA-256 for a
+regular file, the stored target for a symlink, and the empty string for a
+directory. Regular files and links must predate both the cutoff and the end
+of the run's final timestamp second.
+
 ## test.log.retention.get | test.log.retention.set
 
 `get` takes no arguments. `set` requires positive `max_age_seconds` and
@@ -607,6 +633,12 @@ journey. The typed registry is the schema authority:
 - `storage.inventory`, `storage.artifact.get`, `storage.history` return bounded
   cached inventory and receipts. No filesystem walk runs in an ordinary read.
 - `storage.scan` and `storage.legacy.register` return a durable job immediately.
+  To scan one registered root, read its ID and revision with
+  `storage.roots.list`, then pass
+  `"root": {"root_id": "<id>", "expected_revision": <revision>}` to
+  `storage.scan` with an idempotency key. A changed root requires a fresh
+  registration read. Omitting `root` scans the configured scope. Scan progress
+  is saved between discovery batches and resumes after a daemon restart.
 - `storage.register`, `storage.protection.set`, `storage.policy.get|set`,
   `storage.roots.list|set`, and `storage.lease.set|release` manage ownership,
   protection, retention settings, declared storage roots and current use.
