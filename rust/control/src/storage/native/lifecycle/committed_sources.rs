@@ -60,10 +60,7 @@ pub(super) fn observe(
         let proof = match probe.source_proofs.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                if probe.used {
-                    return Err(blocked(GIT_PENDING));
-                }
-                probe.used = true;
+                probe.slice.take_operation()?;
                 // Truncated or unreadable output retains protection. Raw
                 // catalog bytes are discarded after the proof is computed.
                 let proof = git_bytes_with_stderr_limit(

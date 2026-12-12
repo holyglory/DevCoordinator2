@@ -388,7 +388,7 @@ impl StorageService {
         &self,
         id: &str,
         cursor: &mut Option<CheckoutReviewCursor>,
-        budget: super::native::DiscoveryBudget,
+        budget: super::native::CheckoutReviewBudget,
     ) -> Result<bool, ProtocolError> {
         let (job, request) = self.checkout_review(id)?;
         if matches!(

@@ -1455,7 +1455,9 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
     let mut cursor = None;
     let mut steps = 0;
     loop {
-        let budget = crate::storage::native::DiscoveryBudget {
+        let budget = crate::storage::native::CheckoutReviewBudget {
+            bytes: 256 * 1024,
+            git_operations: 1,
             entries: 512,
             elapsed: std::time::Duration::from_millis(100),
         };
@@ -1710,10 +1712,7 @@ fn independent_history_clone(fixture: &CheckoutFixture, name: &str) -> PathBuf {
     clone
 }
 
-#[test]
-#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
-fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
-    let fixture = CheckoutFixture::new();
+fn add_second_checkout(fixture: &CheckoutFixture) -> PathBuf {
     let second = fixture.fixture._temporary.path().join("second-feature");
     git(
         &fixture.fixture.repository,
@@ -1730,6 +1729,14 @@ fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
     fixture.fixture.database.call(|connection| {
         connection.execute("INSERT INTO project_checkouts(project_id,repository_id,physical_repository_id,worktree_id,absolute_path,role,branch_name,head,dirty,exists_on_disk,lifecycle,revision,record_json,updated_at,updated_by) VALUES('product','project-alpha','project-alpha','second-checkout',$1,'worktree','feature-two',$2,false,true,'active',1,'{}','t','fixture')",params![second.to_string_lossy().into_owned(),git(&second,&["rev-parse","HEAD"])])?;Ok(())
     }).unwrap();
+    second
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
+    let fixture = CheckoutFixture::new();
+    let second = add_second_checkout(&fixture);
     let plan = fixture
         .review(
             removal::Plan {
@@ -2475,7 +2482,9 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
         .begin_checkout_review_for_fixture(&review.job.job_id)
         .unwrap();
     let mut cursor = None;
-    let budget = || crate::storage::native::DiscoveryBudget {
+    let budget = || crate::storage::native::CheckoutReviewBudget {
+        bytes: 256 * 1024,
+        git_operations: 1,
         entries: 8,
         elapsed: std::time::Duration::from_millis(25),
     };
@@ -3512,3 +3521,6 @@ mod manual_interrupted_tests;
 
 #[path = "expired_database_tests.rs"]
 mod expired_database_tests;
+
+#[path = "review_throughput_tests.rs"]
+mod review_throughput_tests;
