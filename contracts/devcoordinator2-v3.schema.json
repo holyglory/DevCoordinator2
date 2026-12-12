@@ -2272,6 +2272,26 @@
       },
       "description": "Queue storage discovery and return a durable job.",
       "inputSchema": {
+        "$defs": {
+          "ScanRoot": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "root_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "root_id",
+              "expected_revision"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -2283,6 +2303,17 @@
               "string",
               "null"
             ]
+          },
+          "root": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanRoot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Discover only this registered root at the reviewed revision."
           }
         },
         "required": [
@@ -2295,6 +2326,26 @@
       "mcpTools": [
         {
           "inputSchema": {
+            "$defs": {
+              "ScanRoot": {
+                "additionalProperties": false,
+                "properties": {
+                  "expected_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "root_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "root_id",
+                  "expected_revision"
+                ],
+                "type": "object"
+              }
+            },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
@@ -2306,6 +2357,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "root": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanRoot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Discover only this registered root at the reviewed revision."
               }
             },
             "required": [

@@ -633,6 +633,12 @@ journey. The typed registry is the schema authority:
 - `storage.inventory`, `storage.artifact.get`, `storage.history` return bounded
   cached inventory and receipts. No filesystem walk runs in an ordinary read.
 - `storage.scan` and `storage.legacy.register` return a durable job immediately.
+  To scan one registered root, read its ID and revision with
+  `storage.roots.list`, then pass
+  `"root": {"root_id": "<id>", "expected_revision": <revision>}` to
+  `storage.scan` with an idempotency key. A changed root requires a fresh
+  registration read. Omitting `root` scans the configured scope. Scan progress
+  is saved between discovery batches and resumes after a daemon restart.
 - `storage.register`, `storage.protection.set`, `storage.policy.get|set`,
   `storage.roots.list|set`, and `storage.lease.set|release` manage ownership,
   protection, retention settings, declared storage roots and current use.
