@@ -270,8 +270,8 @@ pub(super) fn retire(
     if directory_key(&latest)? != directory_key(current)?
         || directory_key(&latest_scratch)? != directory_key(scratch)?
         || !matches_directory(&reopened, &request.worktree, owner)?
-        || !read_json_bytes(&latest, SUMMARY_FILE)?
-            .is_some_and(|p| crate::storage::hash(&p) == request.summary_sha256)
+        || read_json_bytes(&latest, SUMMARY_FILE)?
+            .is_none_or(|p| crate::storage::hash(&p) != request.summary_sha256)
         || crate::storage::ensure_relocation_inactive(&[
             Path::new(&request.path).join(".devcoordinator/test/current/scratch")
         ])
