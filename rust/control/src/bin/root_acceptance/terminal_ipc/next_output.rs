@@ -99,9 +99,22 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
         old_child.len() == 1 && old_child[0]["effect"] == "unknown",
         "prior registry must own exactly the unrecognized nested package tree"
     );
+    let shared = world.base.join("shared-turbopack");
+    fs::create_dir(&shared).map_err(|e| e.to_string())?;
+    fs::write(shared.join("keep"), b"independent cache").map_err(|e| e.to_string())?;
+    let cache_dir = world.repo.join(&folder).join("cache");
+    fs::create_dir(&cache_dir).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(&shared, cache_dir.join("turbopack")).map_err(|e| e.to_string())?;
     let manifest = generated_markers(world, OUTPUT)?;
     generated_markers(world, ".next-delivery")?;
     generated_markers(world, ".next-tracked")?;
+    generated_markers(world, ".next-linked")?;
+    let symlink_marker = world
+        .repo
+        .join("frontend/.next-linked/required-server-files.json");
+    let borrowed_marker = world.base.join("borrowed-next-manifest.json");
+    fs::rename(&symlink_marker, &borrowed_marker).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(&borrowed_marker, &symlink_marker).map_err(|e| e.to_string())?;
     world.write_owned(
         "frontend/.next-tracked/source.txt",
         "this is a tracked source input",
@@ -120,6 +133,10 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
     ensure!(
         artifacts(world, repo, "build_output", ".next-tracked")?.is_empty(),
         "tracked source under generated markers acquired a disposal record"
+    );
+    ensure!(
+        artifacts(world, repo, "build_output", ".next-linked")?.is_empty(),
+        "borrowed manifest conferred ownership"
     );
     let parents = artifacts(world, repo, "build_output", &folder)?;
     ensure!(
@@ -204,6 +221,10 @@ pub(super) fn governed_retirement(world: &World, registered: &Value) -> Result<(
                 .is_file(),
         "configured output was not removed at the public boundary: {}",
         bounded_json(&result)
+    );
+    ensure!(
+        fs::read(shared.join("keep")).is_ok_and(|bytes| bytes == b"independent cache"),
+        "retirement followed the generated cache symlink"
     );
     // A qualification can be published after discovery. Exercise the normal
     // storage RPC against a real projected release row in this private authority.
