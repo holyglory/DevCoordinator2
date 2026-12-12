@@ -1825,6 +1825,78 @@ mod tests {
             })
             .expect("persisted");
         assert_eq!(persisted, 6);
+        check_review_turn_under_foreground_churn(&broker);
+    }
+
+    fn check_review_turn_under_foreground_churn(broker: &CapacityBroker) {
+        let uid = 1000;
+        broker.set_cap(Some(1), "fixture").unwrap();
+        broker.register_run("occupied", uid).unwrap();
+        let initial = broker.enqueue("occupied", "holder", uid).unwrap();
+        let Some(PendingOutcome::Granted(held)) = broker.take_outcome(initial).unwrap() else {
+            panic!("sole permit was unavailable");
+        };
+        // Six long-lived foreground registrations and two continuously replaced
+        // peers compete with four separate, backlogged checkout reviews.
+        let mut pending = BTreeMap::new();
+        for (class, count) in [("foreground", 6), ("churn", 2), ("review", 4)] {
+            for i in 0..count {
+                let run = format!("{class}-{i}");
+                if class == "review" {
+                    broker.register_checkout_review(&run, uid).unwrap();
+                } else {
+                    broker.register_run(&run, uid).unwrap();
+                }
+                let request = broker.enqueue(&run, "next", uid).unwrap();
+                pending.insert(run, request);
+            }
+        }
+        broker.release(&held.permit_id).unwrap();
+        broker.unregister_run("occupied").unwrap();
+        let mut counts = BTreeMap::<String, usize>::new();
+        let mut review_turns = Vec::new();
+        for turn in 0..144 {
+            let (run, grant) = pending
+                .iter()
+                .find_map(
+                    |(id, request)| match broker.take_outcome(*request).unwrap() {
+                        Some(PendingOutcome::Granted(grant)) => Some((id.clone(), grant)),
+                        Some(PendingOutcome::Waiting) => None,
+                        _ => panic!("accepted request vanished"),
+                    },
+                )
+                .expect("one waiter owns the available permit");
+            pending.remove(&run);
+            *counts.entry(run.clone()).or_default() += 1;
+            if run.starts_with("review-") {
+                review_turns.push(turn);
+            }
+            let replacement = if run.starts_with("churn-") {
+                let name = format!("churn-new-{turn}");
+                broker.register_run(&name, uid).unwrap();
+                name
+            } else {
+                run.clone()
+            };
+            let next = broker.enqueue(&replacement, "next", uid).unwrap();
+            pending.insert(replacement, next);
+            broker.release(&grant.permit_id).unwrap();
+            if run.starts_with("churn-") {
+                broker.unregister_run(&run).unwrap();
+            }
+        }
+        assert_eq!(review_turns.len(), 16);
+        assert!(review_turns.windows(2).all(|pair| pair[1] - pair[0] == 9));
+        for i in 0..4 {
+            assert_eq!(counts[&format!("review-{i}")], 4);
+        }
+        for i in 0..6 {
+            assert_eq!(counts[&format!("foreground-{i}")], 16);
+        }
+        for run in pending.keys() {
+            broker.unregister_run(run).unwrap();
+        }
+        assert_eq!(broker.snapshot().unwrap().active, 0);
     }
 
     #[test]
