@@ -1727,45 +1727,59 @@ impl TestLifecycle {
             Err(error) => return Err(error),
         };
         let scope = self.registered_log_maintenance_scope(worktree, registration, uid)?;
-        let all = |status| {
-            (
-                params
-                    .files
-                    .iter()
-                    .map(|file| current_scratch::file_status(file, status))
-                    .collect(),
-                None,
+        let all = |status| current_scratch::selection_status(&params, status);
+        let (mut files, recovery_directory) =
+            if self.log_run_active(worktree, &scope, &params.run_id) {
+                all(Status::Active)
+            } else if crate::storage::evidence::run_is_protected(
+                &self.inner.database,
+                worktree,
+                &params.run_id,
             )
-        };
-        let (files, recovery_directory) = if self.log_run_active(worktree, &scope, &params.run_id) {
-            all(Status::Active)
-        } else if crate::storage::evidence::run_is_protected(
-            &self.inner.database,
-            worktree,
-            &params.run_id,
-        )
-        .map_err(|_| {
-            ProtocolError::new(
-                ErrorCode::TestLogUnavailable,
-                "The selected run protection is unavailable.",
-            )
-        })? {
-            all(Status::Protected)
-        } else if let Err(error) = crate::storage::ensure_relocation_inactive(&[
-            worktree.join(".devcoordinator/test/current/scratch")
-        ]) {
-            all(match error.message.as_str() {
-                "active_process" => Status::Active,
-                "mounted_path" => Status::Protected,
-                _ => Status::Unverified,
-            })
-        } else {
-            let retention = self.inner.logs.retention()?;
-            let cutoff =
-                self.aged_retention_cutoff(params.finished_before_ms, retention.max_age_seconds);
-            current_scratch::retire(&params, scope.uid, cutoff).map_err(state_error)?
-        };
+            .map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::TestLogUnavailable,
+                    "The selected run protection is unavailable.",
+                )
+            })? {
+                all(Status::Protected)
+            } else if let Err(error) = crate::storage::ensure_relocation_inactive(&[
+                worktree.join(".devcoordinator/test/current/scratch")
+            ]) {
+                all(match error.message.as_str() {
+                    "active_process" => Status::Active,
+                    "mounted_path" => Status::Protected,
+                    _ => Status::Unverified,
+                })
+            } else {
+                let retention = self.inner.logs.retention()?;
+                let cutoff = self
+                    .aged_retention_cutoff(params.finished_before_ms, retention.max_age_seconds);
+                let proof = current_scratch::producer_tree::assessment(
+                    &self.inner.database,
+                    &scope.registration,
+                    &params,
+                )?;
+                current_scratch::retire(&params, scope.uid, cutoff, proof.as_ref(), || {
+                    !self.log_run_active(worktree, &scope, &params.run_id)
+                        && crate::storage::evidence::run_is_protected(
+                            &self.inner.database,
+                            worktree,
+                            &params.run_id,
+                        )
+                        .is_ok_and(|protected| !protected)
+                        && current_scratch::producer_tree::assessment(
+                            &self.inner.database,
+                            &scope.registration,
+                            &params,
+                        )
+                        .is_ok_and(|latest| latest == proof)
+                })
+                .map_err(state_error)?
+            };
+        let directory = params.directory.as_ref().and_then(|_| files.pop());
         Ok(AgedCurrentScratch {
+            directory,
             worktree_id: scope.registration.worktree_id,
             run_id: params.run_id,
             files,

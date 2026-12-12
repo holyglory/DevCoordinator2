@@ -322,6 +322,13 @@ pub struct AgedCurrentScratchFile {
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ReviewedScratchDirectory {
+    pub name: String,
+    pub decision_id: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetireAgedCurrentScratch {
     #[schemars(length(min = 1, max = 4096))]
     pub path: String,
@@ -331,8 +338,11 @@ pub struct RetireAgedCurrentScratch {
     #[schemars(regex(pattern = r"^[a-f0-9]{64}$"))]
     pub summary_sha256: String,
     pub finished_before_ms: u64,
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(max = 128))]
     pub files: Vec<AgedCurrentScratchFile>,
+    /// An alternative to individual files, scoped to one reviewed terminal producer output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<ReviewedScratchDirectory>,
 }
 
 fn default_test_history_limit() -> u16 {

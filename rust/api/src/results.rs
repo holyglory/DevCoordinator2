@@ -1167,6 +1167,8 @@ pub struct AgedCurrentScratch {
     pub worktree_id: String,
     pub run_id: String,
     pub files: Vec<AgedCurrentScratchFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<AgedCurrentScratchFile>,
     /// A private directory relative to the test state, retained if a replacement needs recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_directory: Option<String>,
