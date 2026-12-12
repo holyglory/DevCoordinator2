@@ -3745,6 +3745,27 @@ fn native_backup_retirement(world: &mut World, repo: &str) -> Result<(), String>
     let registered = data(&registered)?;
     let selection =
         json!({"root_id":registered["root_id"],"expected_revision":registered["revision"]});
+    // Registering a root also asks the ordinary scheduler for a scan.
+    // Let existing scans finish before taking the independent-source baseline.
+    let history = world.call("storage.history", json!({"limit":100}))?;
+    for job in data(&history)?["jobs"]
+        .as_array()
+        .ok_or("missing storage history")?
+    {
+        if job["kind"] == "scan"
+            && matches!(
+                job["state"].as_str(),
+                Some("queued" | "running" | "cancelling")
+            )
+        {
+            wait_job(
+                world,
+                job["job_id"]
+                    .as_str()
+                    .ok_or("missing prior scan identity")?,
+            )?;
+        }
+    }
     let before = world.call(
         "storage.inventory",
         json!({"repository_id":repo,"limit":100}),
@@ -3795,6 +3816,23 @@ fn native_backup_retirement(world: &mut World, repo: &str) -> Result<(), String>
                 .iter()
                 .any(|r| r["name"] == "outside-selected-storage-root/node_modules")),
         "scoped scan modified or discovered an independent source"
+    );
+    let selected_id = registered["root_id"]
+        .as_str()
+        .ok_or("missing registered root")?;
+    let database = world.authority()?;
+    let (observed,outside):(i64,i64)=database.read(|db|Ok(db.query_row(
+        "WITH selected AS (SELECT (record_json->>'update_sequence')::bigint seq
+          FROM storage_artifacts WHERE record_json#>>'{artifact,group_id}'=$1
+            AND record_json#>>'{artifact,name}'='native-old' AND removed_at_ms IS NULL)
+         SELECT count(*), count(*) FILTER(WHERE a.record_json#>>'{artifact,group_id}' IS DISTINCT FROM $1)
+         FROM storage_artifacts a JOIN selected ON (a.record_json->>'update_sequence')::bigint=selected.seq",
+        [selected_id],|row|Ok((row.get(0)?,row.get(1)?))
+    )?)).map_err(|e|e.to_string())?;
+    database.close().map_err(|e| e.to_string())?;
+    ensure!(
+        observed >= 13 && outside == 0,
+        "registered-root transaction published unrelated catalogue rows"
     );
     fs::remove_dir(&undiscovered).map_err(|e| e.to_string())?;
     fs::remove_dir(undiscovered.parent().unwrap()).map_err(|e| e.to_string())?;
