@@ -208,6 +208,9 @@ impl StorageService {
             api::JobState::Cancelling | api::JobState::Cancelled
         ) {
             if matches!(job.state, api::JobState::Cancelling) {
+                if !super::scan_pages::discard(&self.database, id)? {
+                    return Ok(false);
+                }
                 self.finish(id, api::JobState::Cancelled, None)?;
             }
             *cursor = None;
@@ -225,12 +228,12 @@ impl StorageService {
                 })
                 .map_err(db_error)?;
             let request: api::Scan = parse(&raw)?;
-            let mut context = self.context()?;
+            let mut context =
+                self.context_for_root(request.root.as_ref(), request.repository_id.as_deref())?;
             context.scan_repository_id = request.repository_id;
-            let sequence = self
-                .database
-                .maintenance_transaction(super::next_sequence)
-                .map_err(db_error)?;
+            let pass = super::scan_pages::ScanPass::open(self, id)?;
+            let sequence = pass.sequence;
+            context.scan_pass = Some(pass);
             *cursor = Some(ScanCursor {
                 job_id: id.into(),
                 context,
@@ -260,7 +263,9 @@ impl StorageService {
                 return Err(error);
             }
             self.finish(id, api::JobState::Completed, None)?;
-            self.queue_due_cleanup(state.context.scan_repository_id.as_deref())?;
+            if state.context.scan_root.is_none() {
+                self.queue_due_cleanup(state.context.scan_repository_id.as_deref())?;
+            }
             *cursor = None;
             return Ok(true);
         }
@@ -273,13 +278,14 @@ impl StorageService {
         let result = match result {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(false),
-            // Retry transient ownership contention with the current scan
-            // intact. Reconciliation below is only for permanent failures.
-            Err(error) if error.code == devcoordinator2_api::ErrorCode::Busy => return Err(error),
+            // Resume the same observation page after temporary ownership
+            // contention or loss of the authority connection.
+            Err(error) if ScanJob::is_transient_error(&error) => return Err(error),
             Err(error) => {
                 state.reconciliation = Some(super::reconcile::ReconcileCursor::new(
                     self,
                     Discovery {
+                        scan_root: state.context.scan_root.clone(),
                         repository_id: state.context.scan_repository_id.clone(),
                         coverage_gaps: vec!["discovery_failed".into()],
                         ..Discovery::default()
@@ -310,11 +316,9 @@ impl StorageService {
                 }
             }
         }
-        state.reconciliation = Some(super::reconcile::ReconcileCursor::new(
-            self,
-            result,
-            state.sequence,
-        )?);
+        let mut reconcile = super::reconcile::ReconcileCursor::new(self, result, state.sequence)?;
+        reconcile.use_pages(state.context.scan_pass.clone().expect("durable scan pass"));
+        state.reconciliation = Some(reconcile);
         Ok(false)
     }
     fn has_intent(&self, job: &str, record: &super::model::Record) -> Result<bool, ProtocolError> {
@@ -437,6 +441,35 @@ impl StorageService {
     }
 
     pub(crate) fn context(&self) -> Result<Context, ProtocolError> {
+        self.context_for_root(None, None)
+    }
+
+    pub(super) fn context_for_root(
+        &self,
+        selected: Option<&api::ScanRoot>,
+        repository: Option<&str>,
+    ) -> Result<Context, ProtocolError> {
+        let roots = self.root_records()?;
+        let root_path = selected
+            .map(|scope| {
+                let registered = roots
+                    .iter()
+                    .find(|r| r.root.root_id == scope.root_id)
+                    .ok_or_else(|| super::not_found("storage_root_not_found"))?;
+                if registered.root.revision != scope.expected_revision
+                    || repository
+                        .is_some_and(|id| registered.root.repository_id.as_deref() != Some(id))
+                {
+                    return Err(conflict("root_changed"));
+                }
+                if super::fs::identity(&registered.path)? != (registered.device, registered.inode) {
+                    return Err(blocked("configured_root_identity_changed"));
+                }
+                Ok(registered.path.clone())
+            })
+            .transpose()?;
+        let overlaps_root =
+            |path: &std::path::Path| root_path.as_ref().is_none_or(|root| root.starts_with(path));
         let now = self.now_ms();
         let (repositories,worktrees,deployments,generations,source_origins,components,observed,containers,leases)=self.database.read(move|c|{
             let repositories={let mut q=c.prepare("SELECT repository_id,display_name,root_path,registered_by_uid FROM repositories ORDER BY repository_id")?;q.query_map([],|r|Ok(Repository {id:r.get(0)?,name:r.get(1)?,root:PathBuf::from(r.get::<_,String>(2)?),execution_uid:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?};
@@ -453,7 +486,8 @@ impl StorageService {
         let mut context = Context {
             repositories,
             worktrees,
-            roots: self.root_records()?,
+            roots,
+            scan_root: selected.cloned(),
             observed,
             recorded_containers: containers,
             now_ms: now,
@@ -461,10 +495,10 @@ impl StorageService {
         };
         let reviewed = self.database.read(|connection| {
             let mut query = connection.prepare(
-                "SELECT record_json FROM storage_artifacts WHERE kind='worktree' AND removed_at_ms IS NULL AND jsonb_typeof(record_json->'ignored_review')='object' ORDER BY artifact_id LIMIT 1025",
+                "SELECT record_json FROM storage_artifacts WHERE kind='worktree' AND removed_at_ms IS NULL AND jsonb_typeof(record_json->'ignored_review')='object' AND ($1::text IS NULL OR record_json#>>'{locator,path}'=$1 OR starts_with(record_json#>>'{locator,path}',$1||'/') OR starts_with($1,(record_json#>>'{locator,path}')||'/')) ORDER BY artifact_id LIMIT 1025",
             )?;
             Ok(query
-                .query_map([], |row| row.get::<_, String>(0))?
+                .query_map(crate::database::params![root_path.as_ref().and_then(|p|p.to_str())], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?)
         }).map_err(db_error)?;
         if reviewed.len() > 1024 {
@@ -478,7 +512,12 @@ impl StorageService {
         }
         // Git also knows linked worktrees that have never run a Coordinator
         // command. Inspect it under the registered repository owner's identity.
-        for repository in context.repositories.clone() {
+        for repository in context
+            .repositories
+            .clone()
+            .into_iter()
+            .filter(|r| overlaps_root(&r.root))
+        {
             if let Ok(bytes) = super::native::git_worktree_bytes(&repository.root, &context) {
                 use std::os::unix::ffi::OsStringExt;
                 for field in bytes.split(|b| *b == 0) {
@@ -509,16 +548,22 @@ impl StorageService {
         let (age,depth)=self.database.read(|c|c.query_row("SELECT max_age_seconds,case_depth FROM test_log_retention_state WHERE singleton=1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).map_err(DatabaseError::from)).map_err(db_error)?;
         context.retention_age_seconds = age.max(1) as u64;
         context.retention_depth = depth.max(1) as u64;
-        for (_, path) in &context.worktrees {
+        for (_, path) in context
+            .worktrees
+            .iter()
+            .filter(|(_, path)| overlaps_root(path))
+        {
             if !matches!(crate::test_logs::active_run_id(path), Ok(None)) {
                 context.active_worktrees.push(path.clone());
             }
         }
         for (id, repo, name, source, spec, path) in deployments {
             // Missing or unreadable declarations do not prove retirement.
-            let current = crate::repository_config::list_deployment_names(&path)
-                .map(|names| names.contains(&name))
-                .unwrap_or(true);
+            // An unvisited deployment keeps its stored protections without opening its checkout.
+            let current = !overlaps_root(&path)
+                || crate::repository_config::list_deployment_names(&path)
+                    .map(|names| names.contains(&name))
+                    .unwrap_or(true);
             if !current {
                 continue;
             }
@@ -642,7 +687,7 @@ impl StorageService {
                 let now = self.now_ms();
                 last_scan_started = Some(now);
                 let caller = system_caller();
-                let scanning = self.blocking(|service| service.database.read(|c| c.query_row("SELECT EXISTS(SELECT 1 FROM storage_jobs WHERE kind='scan' AND state IN ('queued','running') AND (request_json::jsonb->>'repository_id') IS NULL)",[],|r|r.get::<_,bool>(0)).map_err(DatabaseError::from)).map_err(db_error)).await.unwrap_or(true);
+                let scanning = self.blocking(|service| service.database.read(|c| c.query_row("SELECT EXISTS(SELECT 1 FROM storage_jobs WHERE kind='scan' AND state IN ('queued','running') AND (request_json::jsonb->>'repository_id') IS NULL AND (request_json->>'root') IS NULL)",[],|r|r.get::<_,bool>(0)).map_err(DatabaseError::from)).map_err(db_error)).await.unwrap_or(true);
                 if scanning {
                     rescan_requested = true;
                 } else {
@@ -650,6 +695,7 @@ impl StorageService {
                         .blocking(move |service| {
                             service.scan(
                                 api::Scan {
+                                    root: None,
                                     repository_id: None,
                                     idempotency_key: format!(
                                         "scheduled-{now}-{}",
@@ -1416,6 +1462,13 @@ impl StorageService {
     }
 
     fn pending_jobs(&self) -> Result<Vec<(api::Job, u32)>, ProtocolError> {
+        // A terminal backend failure or a cancellation before admission may
+        // leave private pages. Reclaim one bounded batch on this worker wake.
+        let retired=self.database.maintenance(|c|c.query_row("SELECT p.job_id FROM storage_scan_passes p JOIN storage_jobs j USING(job_id) WHERE j.state NOT IN ('running','queued','cancelling') ORDER BY p.job_id LIMIT 1",[],|r|r.get::<_,String>(0)).optional().map_err(DatabaseError::from)).map_err(db_error)?;
+        if let Some(id) = retired {
+            super::scan_pages::discard(&self.database, &id)?;
+            self.wake.notify_one();
+        }
         let rows=self.database.read(|c|{let mut q=c.prepare("SELECT job_json,caller_uid FROM storage_jobs WHERE state IN ('queued','cancelling') ORDER BY created_at_ms")?;Ok(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?)))?.collect::<Result<Vec<_>,_>>()?)}).map_err(db_error)?;
         rows.into_iter()
             .map(|(r, uid)| parse(&r).map(|r| (r, uid)))
@@ -1612,7 +1665,7 @@ fn collect_declared(v: &serde_json::Value, root: &std::path::Path, context: &mut
         }
     }
 }
-fn system_caller() -> Caller {
+pub(super) fn system_caller() -> Caller {
     Caller {
         via_edge: false,
         pid: std::process::id(),
@@ -1796,6 +1849,7 @@ mod tests {
         let scan = service
             .scan(
                 api::Scan {
+                    root: None,
                     repository_id: Some("project-alpha".into()),
                     idempotency_key: "cancel-initialized-scan".into(),
                 },
@@ -1857,6 +1911,7 @@ mod tests {
         let scan = service
             .scan(
                 api::Scan {
+                    root: None,
                     repository_id: None,
                     idempotency_key: "permanent-discovery-error".into(),
                 },
@@ -1904,6 +1959,7 @@ mod tests {
         let scan = service
             .scan(
                 api::Scan {
+                    root: None,
                     repository_id: None,
                     idempotency_key: "database-unavailable-scan".into(),
                 },
@@ -1956,6 +2012,7 @@ mod tests {
         let scan = service
             .scan(
                 api::Scan {
+                    root: None,
                     repository_id: Some("project-alpha".into()),
                     idempotency_key: "yield-scan-capacity".into(),
                 },

@@ -609,6 +609,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
         .storage
         .scan(
             storage_api::Scan {
+                root: None,
                 repository_id: Some("project-alpha".into()),
                 idempotency_key: "scan-after-large-relocation".into(),
             },
