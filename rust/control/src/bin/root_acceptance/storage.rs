@@ -3363,7 +3363,7 @@ fn terminal_checkout_retirement(
         "the real run did not create its framework directories"
     );
 
-    let review = |key: &str| -> Result<Value, String> {
+    let review = |source: &Path, key: &str| -> Result<Value, String> {
         let copy = data(&world.call(
             "project.checkout.get",
             json!({"project_id":project,"worktree_id":checkout["worktree_id"]}),
@@ -3411,7 +3411,7 @@ fn terminal_checkout_retirement(
             || plan["error_code"] == "ignored_files_unverified"
     };
     ensure!(
-        blocked(&review("recent")?),
+        blocked(&review(&source, "recent")?),
         "a recent test checkout became disposable"
     );
 
@@ -3435,7 +3435,7 @@ fn terminal_checkout_retirement(
     let pin=world.call("storage.protection.set",json!({"artifact_id":row["artifact_id"],"expected_revision":row["revision"],"protected":true}))?;
     set_clock(world, now + 180 * 86_400_000)?;
     ensure!(
-        blocked(&review("pinned")?) && current.join("summary.json").is_file(),
+        blocked(&review(&source, "pinned")?) && current.join("summary.json").is_file(),
         "a pinned old run lost its checkout protection"
     );
     data(&world.call("storage.protection.set",json!({"artifact_id":row["artifact_id"],"expected_revision":data(&pin)?["revision"],"protected":false}))?)?;
@@ -3482,6 +3482,42 @@ fn terminal_checkout_retirement(
         "sealed payload survived its removal"
     );
 
+    // Keep the emitted plan bytes at their real historical origin while moving the linked
+    // checkout twice through the normal relocation and Git worktree operations.
+    let plan_bytes = fs::read(current.join("check-plan.json")).map_err(|e| e.to_string())?;
+    let mut source = source;
+    for name in ["terminal-intermediate", "terminal-final"] {
+        let target = worktrees.join(name);
+        let copy = world.call(
+            "project.checkout.get",
+            json!({"project_id":project,"worktree_id":checkout["worktree_id"]}),
+        )?;
+        let prepared = world.call("project.checkout.relocate.prepare", json!({
+            "project_id":project, "repository_id":repository, "worktree_id":checkout["worktree_id"],
+            "old_path":source, "new_path":target, "expected_checkout_revision":data(&copy)?["revision"],
+            "idempotency_key":format!("move-{name}")
+        }))?;
+        let prepared = data(&prepared)?;
+        let reference = json!({"relocation_id":prepared["relocation_id"],"expected_fingerprint":prepared["fingerprint"]});
+        world.git(&[
+            "worktree",
+            "move",
+            source.to_str().ok_or("invalid old fixture path")?,
+            target.to_str().ok_or("invalid new fixture path")?,
+        ])?;
+        data(&world.call("project.checkout.relocate.verify", reference.clone())?)?;
+        let completed = world.call("project.checkout.relocate.commit", reference)?;
+        ensure!(
+            data(&completed)?["state"] == "committed" && !source.exists(),
+            "worktree relocation did not commit"
+        );
+        source = target;
+    }
+    let current = source.join(".devcoordinator/test/current");
+    ensure!(
+        fs::read(current.join("check-plan.json")).map_err(|e| e.to_string())? == plan_bytes,
+        "relocation changed the original run plan"
+    );
     retire_empty_interrupted_fixture(world, &source, now)?;
 
     let private_input = current.join("scratch/operator-input.txt");
@@ -3492,11 +3528,11 @@ fn terminal_checkout_retirement(
         world.harness.caller_gid,
     )?;
     ensure!(
-        blocked(&review("unrecognized")?) && private_input.is_file(),
+        blocked(&review(&source, "unrecognized")?) && private_input.is_file(),
         "unrecognized scratch input became disposable"
     );
     fs::remove_file(private_input).map_err(|e| e.to_string())?;
-    let plan = review("aged")?;
+    let plan = review(&source, "aged")?;
     ensure!(
         !blocked(&plan),
         "aged generated checkout remained protected: {}",

@@ -3501,6 +3501,101 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
         c.execute("UPDATE review_policies SET active=0 WHERE repository_id='project-alpha' AND workstream_key='current-output'",[])?;
         Ok(())
     }).unwrap();
+    // A terminal plan keeps its original paths across successive registered moves.
+    let origin = "/historical/terminal-original";
+    let middle = "/historical/terminal-intermediate";
+    let current_path = worktree.to_str().unwrap();
+    let add_edge = |id: &str, old: &str, new: &str, revision: i64| {
+        fixture.fixture.database.transaction(|c| {
+            c.execute("INSERT INTO repository_relocations(relocation_id,project_id,repository_id,worktree_id,old_path,new_path,moves_repository_root,idempotency_key,request_json,fingerprint,native_json,state,checkout_revision,actor_uid,prepared_at,verified_at,committed_at)
+                VALUES($1,'product','project-alpha','feature-checkout',$2,$3,false,$1,'{}',repeat('a',64),'{}','committed',$4,1000,'t','t','t')", params![id,old,new,revision])?;
+            c.execute("INSERT INTO registry_path_aliases(old_path,repository_id,worktree_id,new_path,relocation_id,created_at)
+                VALUES($1,'project-alpha','feature-checkout',$2,$3,'t')", params![old,new,id])?;
+            Ok(())
+        }).unwrap();
+    };
+    add_edge("first-move", origin, middle, 2);
+    add_edge("second-move", middle, current_path, 3);
+    let at_origin = |from: &str| {
+        let mut plan = declared_plan.clone();
+        plan.worktree_root = from.into();
+        plan.current_dir = format!("{from}/.devcoordinator/test/current");
+        plan.log_dir = format!("{from}/.devcoordinator/test/logs/runs/{}", summary.run_id);
+        let held = store.open_current(worktree).unwrap().unwrap();
+        store
+            .write_plan(&held, &plan, actor.uid, actor.gid)
+            .unwrap();
+    };
+    at_origin(middle);
+    assert!(
+        fixture
+            .review_checkout_with_current_owners()
+            .plan
+            .unwrap()
+            .targets[0]
+            .blockers
+            .is_empty()
+    );
+    at_origin(origin);
+    let change = |sql: &str| {
+        fixture
+            .fixture
+            .database
+            .transaction(|c| {
+                c.execute(sql, [])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    change("UPDATE repository_relocations SET state='verified' WHERE relocation_id='first-move'");
+    assert_protected("uncommitted-first-move");
+    change("UPDATE repository_relocations SET state='committed' WHERE relocation_id='first-move'");
+    change(
+        "UPDATE repository_relocations SET checkout_revision=2 WHERE relocation_id='second-move'",
+    );
+    assert_protected("unordered-moves");
+    change(
+        "UPDATE repository_relocations SET checkout_revision=3 WHERE relocation_id='second-move'",
+    );
+
+    add_edge("ambiguous-move", "/historical/other-origin", middle, 2);
+    assert_protected("two-predecessors");
+    change("DELETE FROM registry_path_aliases WHERE relocation_id='ambiguous-move'");
+    change("DELETE FROM repository_relocations WHERE relocation_id='ambiguous-move'");
+    add_edge("cycle", current_path, origin, 4);
+    assert_protected("cycle-through-registered-checkout");
+    change("DELETE FROM registry_path_aliases WHERE relocation_id='cycle'");
+    change("DELETE FROM repository_relocations WHERE relocation_id='cycle'");
+
+    change(
+        "INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at)
+            VALUES('foreign-checkout','project-alpha','/historical/terminal-original','t','t')",
+    );
+    assert_protected("foreign-registered-path");
+    change(
+        "UPDATE worktrees SET worktree_path='/historical/foreign-path' WHERE worktree_id='foreign-checkout'",
+    );
+    change(
+        "UPDATE repository_relocations SET worktree_id='foreign-checkout' WHERE relocation_id='first-move'",
+    );
+    assert_protected("foreign-relocation-receipt");
+    change(
+        "UPDATE repository_relocations SET worktree_id='feature-checkout' WHERE relocation_id='first-move'",
+    );
+    change(
+        "UPDATE repository_relocations SET new_path='/historical/foreign-path' WHERE relocation_id='first-move'",
+    );
+    assert_protected("contradictory-relocation-destination");
+    change(
+        "UPDATE repository_relocations SET new_path='/historical/terminal-intermediate' WHERE relocation_id='first-move'",
+    );
+
+    let measured = fixture.review_checkout_with_current_owners();
+    assert!(
+        measured.plan.unwrap().targets[0].blockers.is_empty(),
+        "two committed moves must preserve the bound terminal plan"
+    );
     let plan = fixture.plan();
     assert!(
         plan.targets[0].blockers.is_empty(),
