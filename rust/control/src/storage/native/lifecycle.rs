@@ -34,17 +34,73 @@ struct GitState {
     source_scope: SourceScope,
 }
 
-/// One native command or one bounded index read per maintenance step. Cached
-/// responses are private observation state, never returned as repository data.
+/// Cached responses are private observation state and never leave the review.
 type GitProbeKey = (PathBuf, Vec<String>, bool);
 type GitProbeResult = Result<(Vec<u8>, Vec<u8>), (devcoordinator2_api::ErrorCode, String, String)>;
+/// Maximum fresh work within one checkout-review permit. An individual Git
+/// command retains its existing process timeout. Check the deadline between
+/// commands so one expensive command yields before the next one starts.
+#[derive(Clone, Copy)]
+pub struct CheckoutReviewBudget {
+    pub entries: usize,
+    pub bytes: usize,
+    pub elapsed: Duration,
+    pub git_operations: usize,
+}
+
+impl Default for CheckoutReviewBudget {
+    fn default() -> Self {
+        Self {
+            entries: 8192,
+            bytes: 64 * 1024 * 1024,
+            elapsed: Duration::from_millis(250),
+            git_operations: 32,
+        }
+    }
+}
+
 #[derive(Default)]
 struct GitProbe {
     results: std::collections::BTreeMap<GitProbeKey, GitProbeResult>,
     source_proofs: committed_sources::Proofs,
     files: std::collections::BTreeMap<PathBuf, fs::CheckoutIndexCursor>,
     file_results: std::collections::BTreeMap<PathBuf, Option<String>>,
-    used: bool,
+    slice: GitSlice,
+}
+
+struct GitSlice {
+    budget: CheckoutReviewBudget,
+    deadline: std::time::Instant,
+    operations: usize,
+    bytes: usize,
+}
+
+impl Default for GitSlice {
+    fn default() -> Self {
+        Self::new(CheckoutReviewBudget::default())
+    }
+}
+
+impl GitSlice {
+    fn new(budget: CheckoutReviewBudget) -> Self {
+        Self {
+            deadline: std::time::Instant::now() + budget.elapsed,
+            budget,
+            operations: 0,
+            bytes: 0,
+        }
+    }
+
+    fn take_operation(&mut self) -> Result<(), ProtocolError> {
+        if self.operations >= self.budget.git_operations
+            || self.bytes >= self.budget.bytes
+            || (self.operations > 0 && std::time::Instant::now() >= self.deadline)
+        {
+            return Err(blocked(GIT_PENDING));
+        }
+        self.operations += 1;
+        Ok(())
+    }
 }
 const GIT_PENDING: &str = "checkout_git_observation_pending";
 impl GitProbe {
@@ -68,10 +124,7 @@ impl GitProbe {
                 }
             };
         }
-        if self.used {
-            return Err(blocked(GIT_PENDING));
-        }
-        self.used = true;
+        self.slice.take_operation()?;
         // Only complete inventories scale with repository contents. Identity
         // and ancestry probes retain the generic bound, with overflow rejected.
         let limit = if worktrees {
@@ -176,10 +229,7 @@ impl GitProbe {
         if let Some(result) = self.file_results.get(path) {
             return Ok(result.clone());
         }
-        if self.used {
-            return Err(blocked(GIT_PENDING));
-        }
-        self.used = true;
+        self.slice.take_operation()?;
         if let std::collections::btree_map::Entry::Vacant(entry) = self.files.entry(path.to_owned())
         {
             entry.insert(if reflog {
@@ -188,12 +238,20 @@ impl GitProbe {
                 fs::CheckoutIndexCursor::new(path)?
             });
         }
-        match self
+        let cursor = self
             .files
             .get_mut(path)
-            .expect("private Git file cursor initialized")
-            .step(256 * 1024, Duration::from_millis(25))?
-        {
+            .expect("private Git file cursor initialized");
+        let before = cursor.bytes_hashed();
+        let result = cursor.step(
+            self.slice.budget.bytes.saturating_sub(self.slice.bytes),
+            self.slice
+                .deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_millis(1)),
+        )?;
+        self.slice.bytes += cursor.bytes_hashed().saturating_sub(before) as usize;
+        match result {
             Some(result) => {
                 self.file_results.insert(path.to_owned(), result.clone());
                 Ok(result)
@@ -211,8 +269,9 @@ impl GitProbe {
         binding: &CheckoutBinding,
         integration: Option<&IntegrationProof>,
         context: &Context,
+        budget: CheckoutReviewBudget,
     ) -> Result<Option<GitState>, ProtocolError> {
-        self.used = false;
+        self.slice = GitSlice::new(budget);
         match git_state_probed(binding, integration, context, self) {
             Err(error) if error.message == GIT_PENDING => Ok(None),
             result => result.map(Some),
@@ -254,7 +313,7 @@ impl HostBackend {
                 integration.clone(),
                 context,
                 &mut cursor,
-                DiscoveryBudget::default(),
+                CheckoutReviewBudget::default(),
             )? {
                 return Ok(result);
             }
@@ -267,14 +326,15 @@ impl HostBackend {
         integration: Option<IntegrationProof>,
         context: &Context,
         cursor: &mut CheckoutObservationCursor,
-        budget: DiscoveryBudget,
+        budget: CheckoutReviewBudget,
     ) -> Result<Option<(Record, BoundCheckout)>, ProtocolError> {
         validate_path(&binding.path, &self.config, false, &self.database)?;
         self.checkout_binding_current(binding)?;
         if cursor.before.is_none() {
-            cursor.before = cursor
-                .git_before
-                .step(binding, integration.as_ref(), context)?;
+            cursor.before =
+                cursor
+                    .git_before
+                    .step(binding, integration.as_ref(), context, budget)?;
             cursor.bytes_hashed = cursor.git_before.bytes_hashed();
             return Ok(None);
         }
@@ -298,7 +358,7 @@ impl HostBackend {
                 .snapshot
                 .as_mut()
                 .expect("checkout snapshot initialized");
-            cursor.content = walk.step(budget.entries, 256 * 1024, budget.elapsed)?;
+            cursor.content = walk.step(budget.entries, budget.bytes, budget.elapsed)?;
             let (entries, bytes, _) = walk.progress();
             cursor.entries_hashed = entries;
             cursor.bytes_hashed = cursor.git_before.bytes_hashed().saturating_add(bytes);
@@ -306,7 +366,7 @@ impl HostBackend {
         }
         let state = cursor
             .git_after
-            .step(binding, integration.as_ref(), context)?;
+            .step(binding, integration.as_ref(), context, budget)?;
         cursor.bytes_hashed = cursor
             .git_before
             .bytes_hashed()
@@ -812,7 +872,12 @@ fn git_state(
 ) -> Result<GitState, ProtocolError> {
     let mut probe = GitProbe::default();
     loop {
-        if let Some(state) = probe.step(binding, integration, context)? {
+        if let Some(state) = probe.step(
+            binding,
+            integration,
+            context,
+            CheckoutReviewBudget::default(),
+        )? {
             return Ok(state);
         }
     }

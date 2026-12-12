@@ -25,7 +25,7 @@ use crate::{
 };
 use devcoordinator2_api::{ProtocolError, storage as api};
 pub use discovery::{DiscoveryBudget, DiscoveryCursor};
-pub use lifecycle::CheckoutObservationCursor;
+pub use lifecycle::{CheckoutObservationCursor, CheckoutReviewBudget};
 pub(crate) use mounts::execute as run_mount_helper;
 pub use revalidate::ReobserveCursor;
 pub(crate) use revalidate::supports_revalidation;
@@ -42,7 +42,7 @@ pub trait Backend: Send + Sync {
         _integration: Option<super::lifecycle::IntegrationProof>,
         _context: &Context,
         _cursor: &mut CheckoutObservationCursor,
-        _budget: DiscoveryBudget,
+        _budget: CheckoutReviewBudget,
     ) -> Result<Option<(Record, super::lifecycle::BoundCheckout)>, ProtocolError> {
         Err(blocked("checkout_provider_unsupported"))
     }
@@ -162,7 +162,7 @@ impl Backend for HostBackend {
         integration: Option<super::lifecycle::IntegrationProof>,
         context: &Context,
         cursor: &mut CheckoutObservationCursor,
-        budget: DiscoveryBudget,
+        budget: CheckoutReviewBudget,
     ) -> Result<Option<(Record, super::lifecycle::BoundCheckout)>, ProtocolError> {
         self.observe_checkout_target_step(binding, integration, context, cursor, budget)
     }

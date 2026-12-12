@@ -158,6 +158,12 @@ struct Inner {
     min_epoch_seconds: f64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SchedulingTurn {
+    Run(String),
+    CheckoutReviews,
+}
+
 #[derive(Debug)]
 struct State {
     learned: u32,
@@ -166,7 +172,9 @@ struct State {
     resources: BTreeMap<String, BTreeMap<String, Vec<ResourceClaim>>>,
     reservations: BTreeMap<u64, Reservation>,
     queues: BTreeMap<String, VecDeque<u64>>,
-    round_robin: VecDeque<String>,
+    round_robin: VecDeque<SchedulingTurn>,
+    checkout_reviews: BTreeSet<String>,
+    waiting_reviews: VecDeque<String>,
     pending: BTreeMap<u64, Pending>,
     active: BTreeMap<String, ActivePermit>,
     next_pending_id: u64,
@@ -419,15 +427,30 @@ impl CapacityBroker {
     }
 
     pub fn register_run(&self, run_id: &str, uid: u32) -> Result<(), ProtocolError> {
+        self.register(run_id, uid, false)
+    }
+
+    pub(crate) fn register_checkout_review(
+        &self,
+        run_id: &str,
+        uid: u32,
+    ) -> Result<(), ProtocolError> {
+        self.register(run_id, uid, true)
+    }
+
+    fn register(&self, run_id: &str, uid: u32, checkout_review: bool) -> Result<(), ProtocolError> {
         validate_run_id(run_id)?;
         let mut state = self.state()?;
         if let Some(existing) = state.registered_runs.get(run_id)
-            && *existing != uid
+            && (*existing != uid || state.checkout_reviews.contains(run_id) != checkout_review)
         {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
-                format!("run {run_id} is already registered to another uid"),
+                format!("run {run_id} registration has a different owner or scheduling class"),
             ));
+        }
+        if checkout_review {
+            state.checkout_reviews.insert(run_id.to_owned());
         }
         state.registered_runs.insert(run_id.to_owned(), uid);
         Ok(())
@@ -490,7 +513,8 @@ impl CapacityBroker {
                     }
                 }
             }
-            state.round_robin.retain(|candidate| candidate != run_id);
+            state.remove_turn(run_id);
+            state.checkout_reviews.remove(run_id);
             state.active.retain(|_, permit| permit.run_id != run_id);
             state.finish_run(run_id, now);
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
@@ -960,7 +984,7 @@ impl CapacityBroker {
             let pending_id = state.next_pending_id;
             state.next_pending_id = state.next_pending_id.wrapping_add(1).max(1);
             if state.queues.get(run_id).is_none_or(VecDeque::is_empty) {
-                state.round_robin.push_back(run_id.to_owned());
+                state.schedule_turn(run_id);
             }
             state
                 .queues
@@ -1017,9 +1041,7 @@ impl CapacityBroker {
             queue.retain(|candidate| *candidate != pending_id);
             if queue.is_empty() {
                 state.queues.remove(&pending.run_id);
-                state
-                    .round_robin
-                    .retain(|candidate| candidate != &pending.run_id);
+                state.remove_turn(&pending.run_id);
             }
         }
         state.finish_run(&pending.run_id, now);
@@ -1068,6 +1090,7 @@ impl CapacityBroker {
             }
             state.queues.clear();
             state.round_robin.clear();
+            state.waiting_reviews.clear();
             state.active.clear();
             state.reservations.clear();
             state.resources.clear();
@@ -1130,6 +1153,8 @@ impl State {
             reservations: BTreeMap::new(),
             queues: BTreeMap::new(),
             round_robin: VecDeque::new(),
+            checkout_reviews: BTreeSet::new(),
+            waiting_reviews: VecDeque::new(),
             pending: BTreeMap::new(),
             active: BTreeMap::new(),
             next_pending_id: 1,
@@ -1170,9 +1195,49 @@ impl State {
         self.run_started.entry(run_id.to_owned()).or_insert(now);
     }
 
+    // A burst of read-only checkout reviews has one place in the outer rotation.
+    // Inside that turn, individual job registrations rotate independently.
+    fn schedule_turn(&mut self, run_id: &str) {
+        if self.checkout_reviews.contains(run_id) {
+            if self.waiting_reviews.is_empty() {
+                self.round_robin.push_back(SchedulingTurn::CheckoutReviews);
+            }
+            self.waiting_reviews.push_back(run_id.to_owned());
+        } else {
+            self.round_robin
+                .push_back(SchedulingTurn::Run(run_id.to_owned()));
+        }
+    }
+
+    fn remove_turn(&mut self, run_id: &str) {
+        if self.checkout_reviews.contains(run_id) {
+            self.waiting_reviews.retain(|id| id != run_id);
+            if self.waiting_reviews.is_empty() {
+                self.round_robin
+                    .retain(|turn| *turn != SchedulingTurn::CheckoutReviews);
+            }
+        } else {
+            self.round_robin
+                .retain(|turn| !matches!(turn, SchedulingTurn::Run(id) if id == run_id));
+        }
+    }
+
+    fn next_run(&mut self) -> Option<String> {
+        match self.round_robin.pop_front()? {
+            SchedulingTurn::Run(id) => Some(id),
+            SchedulingTurn::CheckoutReviews => {
+                let id = self.waiting_reviews.pop_front()?;
+                if !self.waiting_reviews.is_empty() {
+                    self.round_robin.push_back(SchedulingTurn::CheckoutReviews);
+                }
+                Some(id)
+            }
+        }
+    }
+
     fn grant_ready(&mut self, random: &dyn RandomSource) -> Result<(), ProtocolError> {
         while !self.paused && self.active.len() < self.effective() as usize {
-            let Some(run_id) = self.round_robin.pop_front() else {
+            let Some(run_id) = self.next_run() else {
                 break;
             };
             let Some(queue) = self.queues.get_mut(&run_id) else {
@@ -1185,7 +1250,7 @@ impl State {
             if queue.is_empty() {
                 self.queues.remove(&run_id);
             } else {
-                self.round_robin.push_back(run_id.clone());
+                self.schedule_turn(&run_id);
             }
             if !self.registered_runs.contains_key(&run_id) {
                 if let Some(pending) = self.pending.get_mut(&pending_id) {
@@ -1760,6 +1825,78 @@ mod tests {
             })
             .expect("persisted");
         assert_eq!(persisted, 6);
+        check_review_turn_under_foreground_churn(&broker);
+    }
+
+    fn check_review_turn_under_foreground_churn(broker: &CapacityBroker) {
+        let uid = 1000;
+        broker.set_cap(Some(1), "fixture").unwrap();
+        broker.register_run("occupied", uid).unwrap();
+        let initial = broker.enqueue("occupied", "holder", uid).unwrap();
+        let Some(PendingOutcome::Granted(held)) = broker.take_outcome(initial).unwrap() else {
+            panic!("sole permit was unavailable");
+        };
+        // Six long-lived foreground registrations and two continuously replaced
+        // peers compete with four separate, backlogged checkout reviews.
+        let mut pending = BTreeMap::new();
+        for (class, count) in [("foreground", 6), ("churn", 2), ("review", 4)] {
+            for i in 0..count {
+                let run = format!("{class}-{i}");
+                if class == "review" {
+                    broker.register_checkout_review(&run, uid).unwrap();
+                } else {
+                    broker.register_run(&run, uid).unwrap();
+                }
+                let request = broker.enqueue(&run, "next", uid).unwrap();
+                pending.insert(run, request);
+            }
+        }
+        broker.release(&held.permit_id).unwrap();
+        broker.unregister_run("occupied").unwrap();
+        let mut counts = BTreeMap::<String, usize>::new();
+        let mut review_turns = Vec::new();
+        for turn in 0..144 {
+            let (run, grant) = pending
+                .iter()
+                .find_map(
+                    |(id, request)| match broker.take_outcome(*request).unwrap() {
+                        Some(PendingOutcome::Granted(grant)) => Some((id.clone(), grant)),
+                        Some(PendingOutcome::Waiting) => None,
+                        _ => panic!("accepted request vanished"),
+                    },
+                )
+                .expect("one waiter owns the available permit");
+            pending.remove(&run);
+            *counts.entry(run.clone()).or_default() += 1;
+            if run.starts_with("review-") {
+                review_turns.push(turn);
+            }
+            let replacement = if run.starts_with("churn-") {
+                let name = format!("churn-new-{turn}");
+                broker.register_run(&name, uid).unwrap();
+                name
+            } else {
+                run.clone()
+            };
+            let next = broker.enqueue(&replacement, "next", uid).unwrap();
+            pending.insert(replacement, next);
+            broker.release(&grant.permit_id).unwrap();
+            if run.starts_with("churn-") {
+                broker.unregister_run(&run).unwrap();
+            }
+        }
+        assert_eq!(review_turns.len(), 16);
+        assert!(review_turns.windows(2).all(|pair| pair[1] - pair[0] == 9));
+        for i in 0..4 {
+            assert_eq!(counts[&format!("review-{i}")], 4);
+        }
+        for i in 0..6 {
+            assert_eq!(counts[&format!("foreground-{i}")], 16);
+        }
+        for run in pending.keys() {
+            broker.unregister_run(run).unwrap();
+        }
+        assert_eq!(broker.snapshot().unwrap().active, 0);
     }
 
     #[test]

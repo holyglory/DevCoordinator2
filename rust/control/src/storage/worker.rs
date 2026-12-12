@@ -100,9 +100,15 @@ impl crate::maintenance::Job for ScanJob {
                 .review_cursor
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let result =
-                self.service
-                    .execute_checkout_review_step(&self.id, &mut review, native_budget);
+            let limits = super::native::CheckoutReviewBudget::default();
+            let result = self.service.execute_checkout_review_step(
+                &self.id,
+                &mut review,
+                super::native::CheckoutReviewBudget {
+                    elapsed: budget.remaining().min(limits.elapsed),
+                    ..limits
+                },
+            );
             if let Some(state) = review.as_ref() {
                 budget.consume(state.last_rows, state.last_bytes);
             }
@@ -743,7 +749,12 @@ impl StorageService {
 
     async fn run_job(&self, mut job: api::Job, uid: u32, mut shutdown: watch::Receiver<bool>) {
         let run = format!("storage-{}", job.job_id);
-        if self.capacity.register_run(&run, uid).is_err() {
+        let registration = if job.kind == "checkout_review" {
+            self.capacity.register_checkout_review(&run, uid)
+        } else {
+            self.capacity.register_run(&run, uid)
+        };
+        if registration.is_err() {
             return;
         }
         let admitted = self
@@ -812,16 +823,22 @@ impl StorageService {
                                         },
                                     };
                                     retry_events.borrow_and_update();
-                                    let reply = scheduler
-                                        .submit_async(
-                                            scan.clone(),
-                                            crate::maintenance::Budget::new(
-                                                Duration::from_millis(25),
-                                                256,
-                                                256 * 1024,
-                                            ),
-                                            continuation.clone(),
+                                    let budget = if scan.checkout_review {
+                                        let review = super::native::CheckoutReviewBudget::default();
+                                        crate::maintenance::Budget::new(
+                                            review.elapsed,
+                                            review.entries as u64,
+                                            review.bytes as u64,
                                         )
+                                    } else {
+                                        crate::maintenance::Budget::new(
+                                            Duration::from_millis(25),
+                                            256,
+                                            256 * 1024,
+                                        )
+                                    };
+                                    let reply = scheduler
+                                        .submit_async(scan.clone(), budget, continuation.clone())
                                         .await;
                                     // A resumable scan owns capacity only for this
                                     // batch, including when maintenance defers it.
@@ -1032,7 +1049,7 @@ impl StorageService {
                     match self.execute_checkout_review_step(
                         id,
                         &mut cursor,
-                        super::native::DiscoveryBudget::default(),
+                        super::native::CheckoutReviewBudget::default(),
                     ) {
                         Ok(true) => break,
                         Ok(false) => {}
