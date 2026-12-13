@@ -1211,7 +1211,62 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         "Scoped",
         vec![source("project-alpha", &["project-alpha", "private-clone"])],
     );
+    // Both clients request a copy outside the source root. The second parent
+    // points at a managed build directory, so Git records that physical path.
+    let client = tempfile::tempdir().unwrap();
+    let external = client.path().join("unmanaged-parent/copy");
+    fs::create_dir(external.parent().unwrap()).unwrap();
+    let build = fixture._temporary.path().join("build");
+    fs::create_dir_all(build.join("managed-parent")).unwrap();
+    let alias = client.path().join("alias");
+    std::os::unix::fs::symlink(build.join("managed-parent"), &alias).unwrap();
+    for path in [&external, &alias.join("copy")] {
+        git(
+            &fixture.repository,
+            &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+        );
+    }
+    let project = &product.project.project_id;
+    fixture
+        .database
+        .transaction(|c| {
+            c.execute(
+                "INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path)
+                 VALUES($1,'build-root','build','Build',$2)",
+                params![project, build.to_string_lossy().into_owned()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     drain(&service, &product.project.project_id, "scope-snapshot");
+    // Refresh must persist the distinction. Reproduce the original cached
+    // label and verify subsequent reads correct it without a second refresh.
+    let external_id = fixture
+        .database
+        .transaction(|c| {
+            let (id, kind, relative) = c.query_row(
+                "SELECT worktree_id,record_json->>'root_kind',record_json->>'relative_path'
+                 FROM project_checkouts WHERE project_id=$1 AND absolute_path=$2",
+                params![project, external.to_string_lossy().into_owned()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            assert_eq!(kind, "outside");
+            assert_eq!(relative, "copy");
+            c.execute(
+                "UPDATE project_checkouts
+                 SET record_json=(record_json - 'absolute_path') || '{\"root_kind\":\"source\"}'::jsonb
+                 WHERE project_id=$1 AND worktree_id=$2",
+                params![project, id],
+            )?;
+            Ok(id)
+        })
+        .unwrap();
     let public = |who: &str| Caller {
         via_edge: true,
         client_kind: ClientKind::Edge,
@@ -1224,8 +1279,8 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
     let status = service
         .status(reference(&product.project.project_id), &viewer)
         .unwrap();
-    assert_eq!(status.checkouts.len(), 1);
-    assert_eq!(status.project.checkout_count, 1);
+    assert_eq!(status.checkouts.len(), 3);
+    assert_eq!(status.project.checkout_count, 3);
     assert_eq!(status.project.branch_count, 1);
     assert!(
         status
@@ -1234,6 +1289,35 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
             .all(|b| b.branch_name != "private-only")
     );
     assert!(status.checkouts.iter().all(|c| c.absolute_path.is_none()));
+    assert!(
+        status
+            .checkouts
+            .iter()
+            .any(|c| c.root_kind == "build" && c.relative_path == "managed-parent/copy")
+    );
+    let checkout = status
+        .checkouts
+        .iter()
+        .find(|c| c.worktree_id == external_id)
+        .unwrap();
+    assert_eq!(checkout.root_kind, "outside");
+    assert_eq!(checkout.relative_path, "copy");
+    assert_eq!(checkout.registration_state, "registered");
+    let listed = service.checkouts(page(project, 10), &viewer).unwrap();
+    assert!(listed.checkouts.iter().any(|c| c.worktree_id == external_id
+        && c.root_kind == "outside"
+        && c.absolute_path.is_none()));
+    let detail = service
+        .checkout(
+            api::CheckoutItem {
+                project_id: project.clone(),
+                worktree_id: external_id.clone(),
+            },
+            &operator,
+        )
+        .unwrap();
+    assert_eq!(detail.root_kind, "outside");
+    assert!(detail.absolute_path.is_none());
     assert!(!status.permissions.edit);
     assert!(!status.checkouts[0].permissions.edit);
     let operator_status = service
@@ -1243,6 +1327,7 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
     assert!(operator_status.checkouts[0].permissions.edit);
     assert!(operator_status.checkouts[0].permissions.cleanup);
     let serialized = serde_json::to_string(&status).unwrap();
+    assert!(!serialized.contains("unmanaged-parent"));
     assert!(!serialized.contains(fixture._temporary.path().to_str().unwrap()));
     assert!(!serialized.contains("private-checkout"));
     assert!(
@@ -1257,7 +1342,6 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
             .memberships
             .is_empty()
     );
-    let checkout = &status.checkouts[0];
     let patch = |revision| {
         serde_json::from_value::<api::CheckoutUpdate>(serde_json::json!({"project_id":product.project.project_id,"worktree_id":checkout.worktree_id,"expected_revision":revision,"intent":"Resume source"})).unwrap()
     };
@@ -1272,6 +1356,7 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         .update_checkout(patch(checkout.revision), &operator)
         .unwrap();
     assert_eq!(edited.intent.as_deref(), Some("Resume source"));
+    assert_eq!(edited.root_kind, "outside");
     assert!(edited.permissions.edit);
     assert!(edited.absolute_path.is_none());
     // A source-wide branch edit requires operator authority for all physical
@@ -1285,7 +1370,12 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
     let full = service
         .status(reference(&product.project.project_id), &admin)
         .unwrap();
-    assert_eq!(full.checkouts.len(), 2);
+    assert_eq!(full.checkouts.len(), 4);
+    assert!(
+        full.checkouts.iter().any(
+            |c| c.worktree_id == external_id && c.absolute_path.as_deref() == external.to_str()
+        )
+    );
     assert!(
         full.branches
             .iter()
@@ -1298,6 +1388,7 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         .iter()
         .find(|row| row.absolute_path.as_deref() == fixture.repository.to_str())
         .unwrap();
+    assert_eq!(public_checkout.root_kind, "source");
     let public_output = fixture._temporary.path().join("public-output");
     let private_output = fixture._temporary.path().join("private-output");
     save_project_artifact(&fixture, &public_output, "public-artifact", "project-alpha");

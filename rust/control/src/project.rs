@@ -383,10 +383,16 @@ impl ProjectService {
         let actor = caller.actor();
         let result=self.database.transaction(|c|{
             let target=canonical_checkout_id(c,&p.project_id,&p.worktree_id)?;
-            let (revision,physical,protected,raw)=c.query_row("SELECT revision,physical_repository_id,protected_role,record_json::text FROM project_checkouts WHERE project_id=$1 AND worktree_id=$2 FOR UPDATE",params![p.project_id,target],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?))).optional()?.ok_or_else(not_found_db)?;
+            let (revision, physical, protected, raw, path) = c.query_row(
+                "SELECT revision, physical_repository_id, protected_role, record_json::text, absolute_path
+                 FROM project_checkouts WHERE project_id=$1 AND worktree_id=$2 FOR UPDATE",
+                params![p.project_id, target],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+                         r.get::<_, String>(3)?, r.get::<_, String>(4)?)),
+            ).optional()?.ok_or_else(not_found_db)?;
             if !scope.edits(&physical){return Err(denied("operator on this checkout's repository is required").into());}
             if revision!=p.expected_revision{return Err(conflict().into());}
-            let mut row:api::Checkout=from_json(&raw)?;
+            let mut row = checkout_from_record(&raw, path, &root_inputs(c, &p.project_id)?)?;
             if row.immutable_generation&&p.lifecycle.is_some(){return Err(invalid("immutable deployment generation lifecycle is observed from its owner").into());}
             if let Some(role)=&p.role{if protected.as_ref().is_some_and(|v|v!=role)||matches!(role.as_str(),"primary"|"deployment"){return Err(invalid("primary and deployment roles are assigned from protected ownership and cannot be changed").into());}row.role=role.clone();}
             apply_patch(&mut row.intent,&p.intent);apply_patch(&mut row.outcome,&p.outcome);apply_patch(&mut row.owner,&p.owner);apply_patch(&mut row.next_action,&p.next_action);apply_patch(&mut row.task_id,&p.task_id);if let Some(lifecycle)=&p.lifecycle{row.lifecycle=lifecycle.clone();}row.revision=revision+1;validate_task(c,&p.project_id,row.task_id.as_deref())?;
@@ -572,6 +578,18 @@ fn load_sources(
 fn load_roots(c: &Connection, id: &str, scope: &Scope) -> Result<Vec<api::Root>, DatabaseError> {
     c.prepare("SELECT r.kind,r.label,r.absolute_path FROM project_roots r WHERE r.project_id=$1 AND ($2::jsonb IS NULL OR EXISTS(SELECT 1 FROM project_checkouts c WHERE c.project_id=r.project_id AND c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)) AND (c.absolute_path=r.absolute_path OR left(c.absolute_path,length(r.absolute_path)+1)=r.absolute_path||'/'))) ORDER BY r.kind,r.label,r.root_id LIMIT 64")?.query_map(params![id,scope.visible_json()],|r|{let path:String=r.get(2)?;Ok(api::Root{kind:r.get(0)?,label:r.get(1)?,relative_path:".".into(),absolute_path:scope.admin.then_some(path)})})?.collect::<crate::database::Result<_>>().map_err(DatabaseError::from)
 }
+fn root_inputs(c: &Connection, id: &str) -> Result<Vec<api::RootInput>, DatabaseError> {
+    c.prepare("SELECT kind,label,absolute_path FROM project_roots WHERE project_id=$1 ORDER BY root_id LIMIT 64")?
+        .query_map([id], |r| {
+            Ok(api::RootInput {
+                kind: r.get(0)?,
+                label: r.get(1)?,
+                path: r.get(2)?,
+            })
+        })?
+        .collect::<crate::database::Result<Vec<_>>>()
+        .map_err(DatabaseError::from)
+}
 fn source_editable(
     c: &Connection,
     id: &str,
@@ -708,11 +726,26 @@ fn checkout_page(
     target: Option<&str>,
 ) -> Result<api::CheckoutPage, DatabaseError> {
     let after = decode_cursor(p, "checkout").map_err(DatabaseError::Domain)?;
-    let rows=c.prepare("SELECT record_json::text,physical_repository_id FROM project_checkouts WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) AND worktree_id>$3 AND ($4::text IS NULL OR strpos(lower(coalesce(branch_name,'')),lower($4))>0 OR strpos(lower(coalesce(intent,'')),lower($4))>0 OR strpos(lower(record_json->>'relative_path'),lower($4))>0) AND ($5::text IS NULL OR lifecycle=$5) AND ($7::text IS NULL OR worktree_id=$7) ORDER BY worktree_id LIMIT $6")?.query_map(params![p.project_id,scope.visible_json(),after,p.query,p.lifecycle,i64::from(p.limit)+1,target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
+    let roots = root_inputs(c, &p.project_id)?;
+    let rows = c.prepare(
+        "SELECT record_json::text, physical_repository_id, absolute_path
+         FROM project_checkouts WHERE project_id=$1
+           AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))
+           AND worktree_id>$3
+           AND ($4::text IS NULL OR strpos(lower(coalesce(branch_name,'')),lower($4))>0
+                OR strpos(lower(coalesce(intent,'')),lower($4))>0
+                OR strpos(lower(record_json->>'relative_path'),lower($4))>0)
+           AND ($5::text IS NULL OR lifecycle=$5)
+           AND ($7::text IS NULL OR worktree_id=$7)
+         ORDER BY worktree_id LIMIT $6",
+    )?.query_map(
+        params![p.project_id, scope.visible_json(), after, p.query, p.lifecycle, i64::from(p.limit)+1, target],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    )?.collect::<crate::database::Result<Vec<_>>>()?;
     let more = rows.len() > usize::from(p.limit);
     let mut checkouts = Vec::new();
-    for (raw, physical) in rows.into_iter().take(usize::from(p.limit)) {
-        let mut row = from_json(&raw)?;
+    for (raw, physical, path) in rows.into_iter().take(usize::from(p.limit)) {
+        let mut row = checkout_from_record(&raw, path, &roots)?;
         redact_checkout(&mut row, scope, &physical);
         checkouts.push(row);
     }
@@ -732,6 +765,24 @@ fn checkout_page(
         checkouts,
         next_cursor,
     })
+}
+fn checkout_from_record(
+    raw: &str,
+    path: String,
+    roots: &[api::RootInput],
+) -> Result<api::Checkout, DatabaseError> {
+    let mut row: api::Checkout = from_json(raw)?;
+    // Older inventories labeled unmatched paths as source. Derive placement
+    // from the recorded physical path before redaction, without probing disk.
+    (row.relative_path, row.root_kind) = display_path(roots, &path);
+    row.absolute_path = Some(path);
+    for location in &mut row.locations {
+        if location.kind == "generation" {
+            location.relative_path.clone_from(&row.relative_path);
+            location.root_kind.clone_from(&row.root_kind);
+        }
+    }
+    Ok(row)
 }
 fn redact_checkout(row: &mut api::Checkout, scope: &Scope, physical: &str) {
     row.permissions = api::Permissions {
@@ -937,7 +988,7 @@ fn display_path(roots: &[api::RootInput], path: &str) -> (String, String) {
             path.file_name()
                 .map(|v| v.to_string_lossy().into())
                 .unwrap_or_else(|| "checkout".into()),
-            "source".into(),
+            "outside".into(),
         )
     }
 }

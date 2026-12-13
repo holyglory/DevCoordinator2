@@ -22,6 +22,23 @@
   task's appropriate working copy across sessions. Record branch intent,
   outcome, responsible owner and next action; keep human progress distinct
   from observed dirty, remote-preserved and integrated states.
+- Create new copies inside the project's approved checkout area, including
+  short-lived repair and verification worktrees. Check the resolved parent
+  against the declared roots before creation. A registration or a source
+  label alone cannot establish physical placement.
+- If an attachment client requires a different path, use its supported
+  location setting where available. Where permitted, a dedicated parent
+  link can preserve the required path. Create a fresh private directory
+  inside the approved worktree area. Under a trusted client directory,
+  link only an unused per-worktree name to that directory. Verify the
+  resolved target before creating the checkout through the required path.
+  Never replace an existing entry or redirect the shared worktree root.
+  If neither approach works, resolve the conflict before creating the copy.
+- After creation, verify that Git's top level and worktree inventory point
+  to the managed directory and that any required attachment resolves to
+  the same checkout. Confirm the physical path on project refresh. Keep
+  the link while consumers need it. At retirement remove only the link
+  created for that copy after rechecking its target and releasing consumers.
 - Keep active copies claimed while they are needed. Commit and verify pushed
   checkpoints before handoff or parking when publication is authorized.
   A missing heartbeat prompts inspection or transfer; it never proves that

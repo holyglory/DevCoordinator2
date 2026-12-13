@@ -122,6 +122,9 @@ earlier model messages or reload unchanged instructions.
   independent work remains. Resume the deferred checks after recovery;
   unverified changes are not complete. Preserve mandatory gates and never
   bypass a refusal or create a competing scheduler.
+- Before creating a clone or worktree for a managed project, resolve its
+  approved physical location. Keep even temporary and attached copies there.
+  Follow `modules/preservation.md` when a client requires a different path.
 - Preserve canonical sources, valuable dirty work, shared services, credentials,
   and recoverable data. Mutate derived/install copies only by reviewed source
   workflows. Keep user-visible behavior real and verify the original affected
