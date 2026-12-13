@@ -1278,6 +1278,12 @@ async function main() {
         } else {
           check('a failed breakdown keeps the measured total and explains how to retry', await status.isHidden() &&
             /usage details.*try again/i.test(await page.locator('.usage-coverage').innerText()));
+          await page.setViewportSize({width:1001, height:925});
+          check('a long status cannot push the range controls over the page title', await page.locator('.usage-title h1').evaluate(title => {
+            const heading = title.getBoundingClientRect();
+            const tools = document.querySelector('.usage-range-tools').getBoundingClientRect();
+            return heading.right <= tools.left || heading.bottom <= tools.top;
+          }));
         }
       }
       await context.close();
