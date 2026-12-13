@@ -334,6 +334,8 @@
   "agent_no_repositories": "No repositories are available for an override.",
   "usageLoadingTokens": "Loading token usage…",
   "usageLoadingDetails": "Loading usage details…",
+  "usageThrough": "Usage through {value}",
+  "usagePartialThrough": "Some usage only through {value}",
   "usageLoadingReviews": "Loading review history…",
   "usageEstimateExceeded": "Taking longer than estimated",
   "usageEstimateSeconds": "Estimated remaining: about {count} sec",

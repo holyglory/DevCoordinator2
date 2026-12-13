@@ -437,7 +437,7 @@ function dashboardUsageDisplay(usage, canOperate, sourceError = null, resolving 
   const coverage = usage?.coverage;
   if (totals?.total_tokens != null) {
     return {
-      value: `${compactNumber(totals.total_tokens)} tokens · ${Number(totals.model_requests || 0).toLocaleString(window.DevCoordinatorI18n.locale)} requests`,
+      value: `${compactNumber(totals.total_tokens)} tokens` + (totals.model_requests == null ? '' : ` · ${Number(totals.model_requests).toLocaleString(window.DevCoordinatorI18n.locale)} requests`),
       note: coverage?.snapshot ? usageSnapshotText(coverage) : coverage ? coverageText(coverage, true) : '',
     };
   }
@@ -3068,6 +3068,20 @@ function utcBucket(ms, includeDate = false) {
   return `${day}, ${time}`;
 }
 
+// A cache refresh can succeed long after the last measurement was published.
+// Only report a cutoff for a source that says its publication is behind.
+function usageThroughText(coverage) {
+  const sources = coverage.sources || [];
+  const times = sources
+    .filter(source => source.pending_entries > 0 || ['stale', 'failed'].includes(source.freshness))
+    .map(source => source.watermark_at_ms)
+    .filter(time => Number.isSafeInteger(time) && time > 0 && time <= Date.now());
+  if (!times.length) return '';
+  const i18n = window.DevCoordinatorI18n;
+  return i18n.t(sources.length > 1 ? 'common.usagePartialThrough' : 'common.usageThrough',
+    { value: i18n.date(Math.min(...times), { dateStyle:'medium', timeStyle:'short' }) });
+}
+
 function usageSnapshotText(coverage) {
   const snapshot = coverage?.snapshot;
   if (!snapshot) return '';
@@ -3075,6 +3089,12 @@ function usageSnapshotText(coverage) {
   if (pending && snapshot.progress_total > 0 && Number(snapshot.progress_completed || 0) < Number(snapshot.progress_total)) {
     const percent = Math.min(100, Math.round((Number(snapshot.progress_completed || 0) / Number(snapshot.progress_total)) * 100));
     return `Indexing usage cache · ${percent}%`;
+  }
+  const through = usageThroughText(coverage);
+  if (through) {
+    const status = snapshot.refresh_failed ? window.DevCoordinatorI18n.t('common.saved_usage_refresh_failed_c2c289')
+      : pending ? window.DevCoordinatorI18n.t('common.saved_usage_updating_35ffa5') : '';
+    return [through, status].filter(Boolean).join(' · ');
   }
   if (!snapshot.updated_at_ms) return (pending ? window.DevCoordinatorI18n.t("common.loading_usage_0134e9") : window.DevCoordinatorI18n.t("common.usage_unavailable_refresh_failed_a2ed62"));
   const saved = ago(new Date(snapshot.updated_at_ms).toISOString());
@@ -3603,7 +3623,8 @@ const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null) => 
   const pending = window.DevCoordinatorUsageLoading.pending(data.coverage);
   const noMeasurements = data.coverage.state === 'unavailable' && data.totals.total_tokens == null;
   const showMeasurements = !scope?.unavailable && !noMeasurements;
-  const caption = data.coverage.unavailable_reasons?.detail_unavailable ? (pending ? '' : coverageText(data.coverage))
+  const caption = data.coverage.unavailable_reasons?.detail_unavailable
+    ? [usageThroughText(data.coverage), !pending && coverageText(data.coverage)].filter(Boolean).join(' · ')
     : noMeasurements && (pending || !data.coverage.snapshot?.refresh_failed) ? ''
     : data.coverage.snapshot ? usageSnapshotText(data.coverage)
     : data.coverage.freshest_at_ms ? 'Data current ' + ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '';

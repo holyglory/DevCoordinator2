@@ -39,6 +39,7 @@ const pw = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || proc
 const DEP = 'd0123456789abcdef';
 const OBS = 'd3333333333333333';
 const REPO = 'r0123456789abcdef';
+const PUBLICATION_WATERMARK = Date.UTC(2026, 8, 2, 12);
 const LONG = 'a-very-long-deployment-name-that-keeps-going-and-going-for-quite-a-while';
 const V_EARLY = 'v0000000000000001'; const V_DONE = 'v0000000000000002';
 const V_R1 = 'v0000000000000003'; const V_R2 = 'v0000000000000004';
@@ -614,6 +615,10 @@ async function startFakeDaemon(dir) {
           if (scenario.usageTokens) {
             Object.assign(coverage, { state:'partial', configured_collectors:1, available_collectors:1, contributing_collectors:1 });
             coverage.unavailable_reasons.detail_unavailable = 1;
+            // A new HTTP response can contain measurements from an older
+            // publication. The displayed time must come from the measurements.
+            coverage.sources = [{ contract_version:1, format_version:3, source_watermark:'usage-v2:fixture:g12:w34',
+              freshness:'stale', pending_entries:97, watermark_at_ms:Date.now() - 6 * 3600000 }];
             Object.assign(payload.data.totals, { total_tokens:120, input_tokens:100, cached_input_tokens:80,
               output_tokens:20, reasoning_tokens:5, model_requests:null, tool_calls:null, operations:null });
             payload.data.series = Array.from({length:24}, () => ({ coverage:'partial', total_tokens:null, phases:{ coding:0 } }));
@@ -654,7 +659,7 @@ async function startFakeDaemon(dir) {
               loading: null, unavailable_reasons: {}, database_schemas: [3],
               sources: [{ source: 'fixture-collector', contract_version: 1, format_version: 3,
                 source_watermark: 'usage-v2:fixture:g12:w34', generated_at_ms: snapshot.updated_at_ms,
-                generation: 12, watermark: 34, journal_watermark: 131, watermark_at_ms: snapshot.updated_at_ms,
+                generation: 12, watermark: 34, journal_watermark: 131, watermark_at_ms: PUBLICATION_WATERMARK,
                 updated_at_ms: snapshot.updated_at_ms, freshness: 'stale', pending_entries: 97, pending_corrections: 0, refresh_id: null }],
             });
             if (cold) {
@@ -1264,8 +1269,13 @@ async function main() {
       for (const scenario of [SCENARIOS.usageTokens, SCENARIOS.usageTokensFailed]) {
         const reason = scenario.usageReason;
         await isolateScenario(page, daemon, scenario);
+        const firstRead = page.waitForResponse(response => response.url().endsWith('/api/v3/usage.repository'));
         await page.goto(`http://${HOST}:${port}/#/projects/project-repo-one?view=usage&repository=${REPO}`);
         await page.waitForSelector('.usage-metrics');
+        const through = (await (await firstRead).json()).data.coverage.sources[0].watermark_at_ms;
+        const measuredAt = await page.evaluate(time => window.DevCoordinatorI18n.date(time, {dateStyle:'medium',timeStyle:'short'}), through);
+        check(reason + ' dates the token summary by its source, even on a newly completed read',
+          (await page.locator('.usage-coverage').innerText()).includes(measuredAt));
         const status = page.locator('[data-usage-loading]');
         const values = await page.locator('.usage-metric .v').allTextContents();
         check(reason + ' displays measured tokens and cache efficiency without invented details',
@@ -1404,16 +1414,25 @@ async function main() {
           for (const cacheState of ['loading', 'stale', 'failed', 'unavailable', 'publication', 'publication_refresh']) {
             try {
             daemon.setScenario({ ...SCENARIOS.populated, cacheState });
-            const operation = route === 'usage' ? 'usage.repositories' : route.startsWith('progress') ? 'progress.repository' : 'usage.repository';
+            const renderedOperation = route.startsWith('progress') ? 'progress.repository' : 'usage.repository';
             const failed = ['failed', 'unavailable'].includes(cacheState);
             const publication = ['publication', 'publication_refresh'].includes(cacheState);
+            const url = 'http://' + HOST + ':' + port + '/?cache=' + cacheState + '#/' + route;
+            // A bare Usage bookmark requires a project choice. Measure the
+            // continuation from that choice, just as a direct link starts at navigation.
+            const choice = route === 'usage' ? page.locator('[data-choose-project][data-project-id="project-repo-one"]') : null;
+            if (choice) {
+              await page.goto(url);
+              await choice.waitFor();
+              check('cache ' + viewport.width + ' ' + cacheState + ': project choice retains Usage', (await choice.getAttribute('href')).includes('view=usage'));
+            }
             const navigationStarted = Date.now();
-            const waitRequest = failed || cacheState === 'publication' ? null : page.waitForRequest(request => [operation, ...(route === 'usage' ? ['usage.repository'] : [])].some(name => request.url().endsWith('/api/v3/' + name)) && request.postDataJSON()?.wait_for_refresh === true).then(request => ({ request, elapsed_ms: Date.now() - navigationStarted })).catch(error => ({ error }));
-            await page.goto('http://' + HOST + ':' + port + '/?cache=' + cacheState + '#/' + route);
-            await page.waitForFunction(() => /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache|Saved usage|Usage snapshot|Refresh failed/i.test(document.querySelector('main').innerText));
+            const waitRequest = failed || cacheState === 'publication' ? null : page.waitForRequest(request => request.url().endsWith('/api/v3/' + renderedOperation) && request.postDataJSON()?.wait_for_refresh === true).then(request => ({ request, elapsed_ms: Date.now() - navigationStarted })).catch(error => ({ error }));
+            if (choice) await choice.click();
+            else await page.goto(url);
+            await page.waitForFunction(() => /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache|Saved usage|Usage snapshot|Usage through|Refresh failed/i.test(document.querySelector('main').innerText));
             const before = await page.locator('main').innerText();
-            const renderedOperation = page.url().includes('#/usage/') ? 'usage.repository' : operation;
-            check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': truthful snapshot label', cacheState === 'loading' ? /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache/.test(before) : failed ? /refresh failed/i.test(before) : cacheState === 'publication' ? /Usage snapshot/i.test(before) && !/Updating saved usage|Saved usage · updating/i.test(before) : /saved usage/i.test(before));
+            check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': truthful snapshot label', cacheState === 'loading' ? /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache/.test(before) : failed ? /refresh failed/i.test(before) : cacheState === 'publication' ? /Usage through/i.test(before) && !/Updating saved usage|Saved usage · updating/i.test(before) : /saved usage/i.test(before));
             if (cacheState === 'unavailable' && route === 'usage/' + REPO) check('empty usage failure is shown once', (before.match(/refresh failed/gi) || []).length === 1 && await page.locator('.usage-metrics').count() === 0);
             if (cacheState === 'loading' && route === 'usage/' + REPO) check('cache cold detail hides unmeasured metrics', await page.locator('.usage-metrics').count() === 0);
             if (cacheState === 'loading' && route === 'usage/' + REPO) check('cache cold detail shows rebuild progress', await page.locator('.usage-rebuild-progress').count() === 1 && /3,426/.test(await page.locator('.usage-rebuild-progress').innerText()));
@@ -1444,6 +1463,10 @@ async function main() {
               // Advance the browser's clock across the retry interval; no wall-clock sleep is required.
               await page.clock.fastForward(15000);
               await waitForRenderFrame(page);
+              const measuredAt = await page.evaluate(time => window.DevCoordinatorI18n.date(time,
+                { dateStyle:'medium', timeStyle:'short' }), PUBLICATION_WATERMARK);
+              check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': settled publication dates the measurement instead of the refresh',
+                (await page.locator('main').innerText()).includes('Usage through ' + measuredAt));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': publication backlog does not repeat completed reads', continuations() === (cacheState === 'publication_refresh' ? 1 : 0));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': settled publication does not retain page-read status', !/Updating saved usage|Saved usage · updating|Loading token usage/i.test(await page.locator('main').innerText()) && await page.locator('.usage-coverage-indicator.indexing').count() === 0);
               if (renderedOperation === 'progress.repository') check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads retain measured token evidence', /\d/.test(await page.locator('[data-progress-evidence="tokens"] > strong').innerText()));
