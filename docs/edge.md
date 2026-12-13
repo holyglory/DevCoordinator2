@@ -31,7 +31,11 @@ values and diagnostics remain escaped data and never enter catalogs.
   host (`console.<base domain>` by default) serves `/auth/*`, `/healthz`,
   the Console (Phase 7), and the `/api/v3/<operation>` bridge. A deployment
   host keeps its own route namespace, including application-owned `/auth/*`
-  sign-in, provider callback, and sign-out paths.
+  sign-in, provider callback, and sign-out paths. A signed-out request to a
+  protected deployment redirects to the Console's sign-in page. The return
+  address uses the matched deployment domain and the edge listener's scheme
+  and port, preserving the requested path and query. The edge checks the
+  deployment grant on return.
 - Authorization per request: `auth: public` routes proxy without sign-in;
   authenticated routes require a session whose identity is an owner or
   holds any grant for that exact `deployment_id`. Revocation is effective on
