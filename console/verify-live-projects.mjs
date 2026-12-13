@@ -26,41 +26,68 @@ export async function verifyLiveProjectUsage({root,base,check}) {
   const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
   try {
     const page = await browser.newPage({viewport:{width:832,height:925},colorScheme:'dark'});
-    let errors = 0;
-    page.on('pageerror', () => errors++);
-    await page.goto(base.href);
-    await page.locator('.health-dashboard .hi-host').waitFor();
-    const option = page.locator(`[data-project-option][data-project-id="${project}"]`);
-    check('Health opens alongside a single project list', await option.count() === 1 && await page.locator('[data-choose-project]').count() === 0);
-    await option.click();
-    const link = page.locator('.pe-overview article a').first();
-    await link.waitFor();
-    check('Overview leaves room for the source URL', await link.evaluate(element => {
-      const box = element.getBoundingClientRect();
-      const row = element.closest('article').getBoundingClientRect();
-      return box.width >= Math.min(180, row.width * 0.4) && box.height < 100 && row.right <= innerWidth + 1;
-    }));
-    await page.goBack();
-    await page.locator('.health-dashboard .hi-host').waitFor();
-    await page.setViewportSize({width:1303,height:925});
-    const detailed = page.waitForResponse(async response => {
-      if (new URL(response.url()).pathname !== '/api/v3/usage.repository' || !response.ok()) return false;
+    await verifyProjectUsageJourney({page, base, check, project, repository});
+  } finally { await browser.close(); }
+}
+
+export async function verifyProjectUsageJourney({page, base, check, project, repository, timeout = 120000}) {
+  let errors = 0;
+  page.on('pageerror', () => errors++);
+  await page.goto(base.href);
+  await page.locator('.health-dashboard .hi-host').waitFor();
+  const option = page.locator(`[data-project-option][data-project-id="${project}"]`);
+  await option.waitFor();
+  check('Health opens alongside a single project list', await option.count() === 1 && await page.locator('[data-choose-project]').count() === 0);
+  await option.click();
+  const link = page.locator('.pe-overview article a').first();
+  await link.waitFor();
+  check('Overview leaves room for the source URL', await link.evaluate(element => {
+    const box = element.getBoundingClientRect();
+    const row = element.closest('article').getBoundingClientRect();
+    return box.width >= Math.min(180, row.width * 0.4) && box.height < 100 && row.right <= innerWidth + 1;
+  }));
+  await page.goBack();
+  await page.locator('.health-dashboard .hi-host').waitFor();
+  await page.setViewportSize({width:1303,height:925});
+  const visit = view => page.goto(`${base.href}#/projects/${project}?view=${view}&repository=${repository}`);
+  const measure = async (view, period, action) => {
+    const completed = page.waitForResponse(async response => {
+      if (new URL(response.url()).pathname !== `/api/v3/${view}.repository` || !response.ok()) return false;
       const {data} = await response.json();
-      const coverage = data?.coverage;
-      return data?.repository_id === repository && data.range === '24h' && data.totals.total_tokens > 0 &&
-        data.totals.model_requests != null && coverage.available_collectors > 0 &&
-        !coverage.loading && !coverage.snapshot?.refresh_failed && !coverage.unavailable_reasons?.detail_unavailable;
-    }, {timeout:120000});
-    const [response] = await Promise.all([detailed,page.goto(`${base.href}#/projects/${project}?view=usage&repository=${repository}`)]);
-    const {data} = await response.json();
+      if (data?.repository_id !== repository || (data.range ?? data.period) !== period) return false;
+      const usage = view === 'usage';
+      const coverage = usage ? data.coverage : data.coverage.tokens;
+      if (!coverage.available_collectors || coverage.loading || coverage.snapshot?.refresh_failed ||
+          coverage.unavailable_reasons?.detail_unavailable || ['cache_refresh','source_read'].includes(coverage.snapshot?.progress_stage)) return false;
+      return usage ? data.totals.total_tokens > 0 && data.totals.model_requests != null
+        : data.series.some(point => point.total_tokens > 0);
+    }, {timeout});
+    const [response] = await Promise.all([completed, action()]);
+    return (await response.json()).data;
+  };
+  for (const range of ['24h','7d','30d']) {
+    const data = await measure('usage', range, () => range === '24h'
+      ? visit('usage') : page.locator(`[data-codex-range="${range}"]`).click());
     await page.locator('.usage-trend-row').waitFor();
     await page.locator('[data-usage-loading]').waitFor({state:'hidden'});
     const matches = await page.locator('.usage-metric .v').first().evaluate((element, count) =>
       element.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), data.totals.total_tokens);
-    check('Usage shows the measured provider total and the completed breakdown', matches && await page.locator('.usage-lower').isVisible());
-    check('No unavailable notice or speculative estimate remains', !await page.locator('.usage-unavailable-summary, [data-usage-loading-estimate]:visible').count());
-    check('No browser exceptions or horizontal overflow', errors === 0 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-  } finally { await browser.close(); }
+    check(`Usage shows the measured ${range} provider total and breakdown`, matches && await page.locator('.usage-lower').isVisible());
+    check(`No unavailable notice, speculative estimate or overflow remains for ${range}`,
+      !await page.locator('.usage-unavailable-summary, [data-usage-loading-estimate]:visible').count() &&
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  }
+  for (const period of ['day','hour','week']) {
+    const data = await measure('progress', period, () => period === 'day'
+      ? visit('progress') : page.locator(`[data-progress-period="${period}"]`).click());
+    await page.locator('.progress-exact summary').click();
+    const matches = await page.locator('.progress-exact tbody tr').evaluateAll((rows, counts) =>
+      rows.length === counts.length && rows.every((row, i) => row.cells[7].textContent ===
+        (counts[i] == null ? '—' : counts[i].toLocaleString(window.DevCoordinatorI18n.locale))),
+      data.series.map(point => point.total_tokens));
+    check(`Progress shows the measured tokens for each ${period} bucket`, matches);
+  }
+  check('No browser exceptions or horizontal overflow', errors === 0 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
 }
 
 export async function verifyLiveProjects({root,out,base,request,check,checks}) {

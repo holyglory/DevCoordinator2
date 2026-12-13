@@ -22,6 +22,7 @@ import { canonicalJson } from '../edge/lib/routes-store.mjs';
 import { chooseRepository, revealTestRows, revealTestSettings, verifyTestsDesign } from './verify-tests-pane.mjs';
 import { artifactResponse, verifyTestArtifacts } from './verify-artifacts.mjs';
 import { verifyProgressCharts } from './verify-progress-charts.mjs';
+import { verifyProjectUsageJourney } from './verify-live-projects.mjs';
 import { performanceFixture, verifyPerformance } from './verify-performance.mjs';
 import { verifyTranslatedConsole } from './verify-translated-console.mjs';
 import { verifyLocalization } from './verify-localization.mjs';
@@ -1377,6 +1378,11 @@ async function main() {
       await page.reload();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: narrow phase chart also fits without horizontal scrolling', await page.locator('.usage-chart-scroll').evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+      await isolateScenario(page, daemon, {...SCENARIOS.populated, sourceWarning:true});
+      await page.setViewportSize({width:832, height:925});
+      await verifyProjectUsageJourney({
+        page, base:new URL(`http://${HOST}:${port}/`), check, project:'project-repo-one', repository:REPO, timeout:10000,
+      });
       await context.close();
     } catch (error) { check('usage-only journey', false, error.message); }
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
