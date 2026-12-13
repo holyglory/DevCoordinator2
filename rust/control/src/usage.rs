@@ -311,34 +311,19 @@ impl UsageService {
             self.usage.now_ms()?,
             None,
         )?;
-        // Paint the indexed token projection first. Large collectors can take
-        // much longer to assemble activity, outcome, tool, and timing joins;
-        // starting that full query on the first request would block the cache
-        // worker and leave the user with an all-empty detail page. The client
-        // follows the refreshing snapshot with wait_for_refresh=true, which
-        // then requests the full projection.
-        let mut report = if params.wait_for_refresh {
-            self.usage.repository_full_with_selection(
-                &repository,
-                params.range.clone(),
-                selection.clone(),
-            )?
-        } else {
+        // Usage-v2 supplies the full report on the chart's token read. Keep
+        // the initial read and its continuation on the same display entry so
+        // a moving clock cannot start a second rich query at a later cutoff.
+        let read = || {
             self.usage.repository_projection(
                 &repository,
                 params.range.clone(),
                 Projection::Tokens,
                 Some(selection.clone()),
-            )?
+            )
         };
-        if !params.wait_for_refresh
-            && report.coverage.available_collectors > 0
-            && let Some(snapshot) = report.coverage.snapshot.as_mut()
-        {
-            snapshot.refreshing = true;
-        }
-        if !params.wait_for_refresh
-            && params.worktree_ids.is_none()
+        let mut report = read()?;
+        let cold_default = params.worktree_ids.is_none()
             && params.include_unassigned
             && self
                 .usage
@@ -350,43 +335,12 @@ impl UsageService {
                 .coverage
                 .snapshot
                 .as_ref()
-                .is_some_and(|s| s.updated_at_ms.is_none() && s.refreshing)
-        {
+                .is_some_and(|s| s.updated_at_ms.is_none() && s.refreshing);
+        if params.wait_for_refresh || cold_default {
             self.usage.wait_for_refresh(Some(&repository.repository_id));
-            report = self.usage.repository_full_with_selection(
-                &repository,
-                params.range.clone(),
-                selection.clone(),
-            )?;
+            report = read()?;
         }
         self.attach_outcome_titles(&mut report)?;
-        if params.wait_for_refresh {
-            self.usage.wait_for_refresh(Some(&repository.repository_id));
-            let mut report = self.usage.repository_full_with_selection(
-                &repository,
-                params.range.clone(),
-                selection.clone(),
-            )?;
-            if report.coverage.available_collectors == 0 && report.totals.total_tokens.is_none() {
-                let fast = self.usage.repository_projection(
-                    &repository,
-                    params.range,
-                    Projection::Tokens,
-                    Some(selection),
-                )?;
-                if fast.coverage.available_collectors > 0 || fast.totals.total_tokens.is_some() {
-                    report = fast;
-                    report.coverage.has_gaps = true;
-                    increment(
-                        &mut report.coverage.unavailable_reasons,
-                        "detail_unavailable",
-                    );
-                    report.coverage.state = CoverageState::Partial;
-                }
-            }
-            self.attach_outcome_titles(&mut report)?;
-            return Ok(report);
-        }
         Ok(report)
     }
 
@@ -605,15 +559,6 @@ impl CodexUsage {
         self.repository_projection(repository, range, Projection::Tokens, None)
     }
 
-    pub(crate) fn repository_full_with_selection(
-        &self,
-        repository: &RepositoryRecord,
-        range: UsageRange,
-        selection: WorktreeSelection,
-    ) -> Result<UsageRepository, ProtocolError> {
-        self.repository_projection(repository, range, Projection::Full, Some(selection))
-    }
-
     fn repository_projection(
         &self,
         repository: &RepositoryRecord,
@@ -817,6 +762,7 @@ impl CodexUsage {
     ) -> Result<UsageRepository, ProtocolError> {
         let mut reports = Vec::new();
         let mut failures = BTreeMap::new();
+        let mut detail_unavailable = 0;
         let mut loading = None;
         let mut progress = Vec::new();
         let source_deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
@@ -953,6 +899,31 @@ impl CodexUsage {
                                     (existing, None) => existing,
                                 };
                             }
+                            // The compact contract has no worktree attribution. A
+                            // measured repository prefix may stand in for delayed
+                            // detail, but must keep the original status and cutoff.
+                            if matches!(projection, Projection::Tokens)
+                                && selection.as_ref().is_some_and(|selection| {
+                                    selection.scope.selected_worktree_ids.is_none()
+                                        && selection.include_unassigned
+                                })
+                                && (collector_api::is_pending(&reason)
+                                    || reason == "api_source_unavailable")
+                                && let Some(mut headline) = self.api.detail_headline(
+                                    source,
+                                    &key,
+                                    start_ms,
+                                    end_ms,
+                                    bucket_count,
+                                    source_deadline,
+                                )
+                            {
+                                if let Some(snapshot) = &mut headline.snapshot {
+                                    snapshot.refresh_failed |= !collector_api::is_pending(&reason);
+                                }
+                                reports.push((source.uid, headline));
+                                detail_unavailable += 1;
+                            }
                             increment(&mut failures, &reason)
                         }
                     }
@@ -972,6 +943,14 @@ impl CodexUsage {
             loading,
             self.config.codex_usage_sources.len(),
         );
+        if detail_unavailable > 0 {
+            // This labels the sources that supplied only tokens. The original
+            // error already counts each unavailable cost source exactly once.
+            report
+                .coverage
+                .unavailable_reasons
+                .insert("detail_unavailable".into(), detail_unavailable);
+        }
         if let Some(mut selection) = selection {
             selection.scope.attribution_available = reports
                 .iter()

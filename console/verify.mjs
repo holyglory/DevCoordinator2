@@ -22,6 +22,7 @@ import { canonicalJson } from '../edge/lib/routes-store.mjs';
 import { chooseRepository, revealTestRows, revealTestSettings, verifyTestsDesign } from './verify-tests-pane.mjs';
 import { artifactResponse, verifyTestArtifacts } from './verify-artifacts.mjs';
 import { verifyProgressCharts } from './verify-progress-charts.mjs';
+import { verifyProjectUsageJourney } from './verify-live-projects.mjs';
 import { performanceFixture, verifyPerformance } from './verify-performance.mjs';
 import { verifyTranslatedConsole } from './verify-translated-console.mjs';
 import { verifyLocalization } from './verify-localization.mjs';
@@ -38,6 +39,7 @@ const pw = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || proc
 const DEP = 'd0123456789abcdef';
 const OBS = 'd3333333333333333';
 const REPO = 'r0123456789abcdef';
+const PUBLICATION_WATERMARK = Date.UTC(2026, 8, 2, 12);
 const LONG = 'a-very-long-deployment-name-that-keeps-going-and-going-for-quite-a-while';
 const V_EARLY = 'v0000000000000001'; const V_DONE = 'v0000000000000002';
 const V_R1 = 'v0000000000000003'; const V_R2 = 'v0000000000000004';
@@ -414,6 +416,9 @@ const SCENARIOS = {
   applying: { identity: 'owner@example.test', admin: true, applying: true },
   usageComplete: { identity: 'owner@example.test', admin: true, usageComplete: true, targetedOnly: true },
   usageUnavailable: { identity: 'owner@example.test', admin: true, usageUnavailable: true, targetedOnly: true },
+  usageBusy: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_busy', sourceWarning:true, targetedOnly:true },
+  usageTokens: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_busy', usageTokens:true, targetedOnly:true },
+  usageTokensFailed: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_unavailable', usageTokens:true, targetedOnly:true },
   usageIndexing: { identity: 'owner@example.test', admin: true, usageIndexing: true, targetedOnly: true },
   dashboardUsagePending: { identity: 'owner@example.test', admin: true, dashboardUsagePending: true, targetedOnly: true },
   dashboardUsageUnobserved: { identity: 'owner@example.test', admin: true, dashboardUsageUnobserved: true, targetedOnly: true },
@@ -491,6 +496,10 @@ function projectFixture(operation, params, scenario) {
   if (!row) return {ok:false,error:{code:'permission_denied',message:'Project unavailable',detail:''}};
   const permissions={admin:!!scenario.admin,edit:!!scenario.admin,cleanup:!!scenario.admin};
   const source={repository_id:row.source,name:row.name,refresh_state:'fresh',primary_checkout_id:null,permissions};
+  if (scenario.sourceWarning) Object.assign(source, {
+    github_url:'https://github.com/example/project-repository', default_branch:'main', refresh_state:'failed',
+    error:'One or more source observations failed; previous data retained',
+  });
   return {ok:true,data:{project:summary(row),revision:1,roots:[],repositories:[source],branches:[],checkouts:[],activity:[],storage:{unmeasured_count:1},permissions,refreshing:false}};
 }
 
@@ -599,6 +608,27 @@ async function startFakeDaemon(dir) {
         }
       };
       const reply = (payload) => {
+        if (scenario.usageReason && payload.ok && req.operation === 'usage.repository' && !req.params.wait_for_refresh) {
+          payload = structuredClone(payload);
+          const { coverage } = payload.data;
+          coverage.unavailable_reasons = { [scenario.usageReason]: 1 };
+          if (scenario.usageTokens) {
+            Object.assign(coverage, { state:'partial', configured_collectors:1, available_collectors:1, contributing_collectors:1 });
+            coverage.unavailable_reasons.detail_unavailable = 1;
+            // A new HTTP response can contain measurements from an older
+            // publication. The displayed time must come from the measurements.
+            coverage.sources = [{ contract_version:1, format_version:3, source_watermark:'usage-v2:fixture:g12:w34',
+              freshness:'stale', pending_entries:97, watermark_at_ms:Date.now() - 6 * 3600000 }];
+            Object.assign(payload.data.totals, { total_tokens:120, input_tokens:100, cached_input_tokens:80,
+              output_tokens:20, reasoning_tokens:5, model_requests:null, tool_calls:null, operations:null });
+            payload.data.series = Array.from({length:24}, () => ({ coverage:'partial', total_tokens:null, phases:{ coding:0 } }));
+            coverage.snapshot = { refreshing:false, refresh_failed:true, updated_at_ms:Date.now() - 60000 };
+          }
+          if (scenario.usageReason === 'api_source_busy') {
+            coverage.snapshot = { refreshing: true, progress_stage: 'cache_refresh', updated_at_ms: coverage.snapshot?.updated_at_ms ?? null };
+            coverage.loading = { state: 'waiting_for_source' };
+          }
+        }
         if (scenario.usageUnknownMeasurements && payload.ok && req.operation === 'usage.repository') {
           payload = structuredClone(payload);
           for (const row of payload.data.models.slice(0, 2)) row.cost.unknown_observations = null;
@@ -629,7 +659,7 @@ async function startFakeDaemon(dir) {
               loading: null, unavailable_reasons: {}, database_schemas: [3],
               sources: [{ source: 'fixture-collector', contract_version: 1, format_version: 3,
                 source_watermark: 'usage-v2:fixture:g12:w34', generated_at_ms: snapshot.updated_at_ms,
-                generation: 12, watermark: 34, journal_watermark: 131, watermark_at_ms: snapshot.updated_at_ms,
+                generation: 12, watermark: 34, journal_watermark: 131, watermark_at_ms: PUBLICATION_WATERMARK,
                 updated_at_ms: snapshot.updated_at_ms, freshness: 'stale', pending_entries: 97, pending_corrections: 0, refresh_id: null }],
             });
             if (cold) {
@@ -653,7 +683,7 @@ async function startFakeDaemon(dir) {
         const repositoryIds = Array.isArray(req.params.repository_ids) ? req.params.repository_ids : [];
         if (repositoryIds.includes(scenario.projectContextErrorRepository)) return reply({ ok: false, error: { code: 'internal_error', message: 'Fixture project membership unavailable', detail: '' } });
       }
-      if ((scenario.cacheState || scenario.usageIndexing) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
+      if ((scenario.cacheState || scenario.usageIndexing || scenario.usageReason) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
       if (cmd === 'user.whoami' && process.env.CONSOLE_VERIFY_RESET_PLAN_ON_SESSION === '1') {
         mutable.taskUpdates.clear();
         mutable.createdTasks.length = 0;
@@ -662,6 +692,7 @@ async function startFakeDaemon(dir) {
       }
       if (scenario.error && cmd !== 'user.whoami') return reply({ ok: false, error: { code: 'internal_error', message: 'simulated daemon fault', detail: '' } });
       if (['project.list','project.status','project.context'].includes(cmd)) return reply(projectFixture(cmd,req.params,scenario));
+      if (cmd === 'project.refresh' && scenario.sourceWarning) return reply({ok:true,data:{job_id:'fixture-refresh',state:'partial'}});
       if (cmd === 'design.sketch.search' || cmd === 'design.sketch.list') return reply({ok:true,data:{sketches:[],nodes:[],has_more:false}});
       if (cmd === 'test.log.catalog' && mutable.failNextLogCatalog) {
         mutable.failNextLogCatalog = false;
@@ -963,6 +994,7 @@ async function startFakeDaemon(dir) {
       if (cmd === 'usage.repository') {
         if (scenario.dashboardUsagePending) await new Promise((resolve) => delayedReplies.add(resolve));
         const result = structuredClone(fixtures({ ...scenario, stopped: mutable.stopped,
+          usageUnavailable: scenario.usageUnavailable && !(scenario.usageReason && req.params.wait_for_refresh),
           serviceStopped: mutable.serviceStopped })['usage.repository']);
         result.range = req.params.range || '24h';
         const count = result.range === '30d' ? 30 : result.range === '7d' ? 28 : 24;
@@ -1209,6 +1241,62 @@ async function main() {
       check('usage-only: unavailable collectors explain the actual recovery condition', /Usage data unavailable/.test(await page.locator('.usage-unavailable-summary').innerText())
         && /not mapped/.test(await page.locator('.usage-unavailable-summary').innerText())
         && /could not be read/.test(await page.locator('.usage-unavailable-summary').innerText()));
+      await page.setViewportSize({width:1303, height:925});
+      for (const reason of ['api_source_unavailable', 'api_source_busy', 'api_refresh_pending']) {
+        await isolateScenario(page, daemon, { ...SCENARIOS.usageBusy, usageReason:reason });
+        await page.goto(`http://${HOST}:${port}/#/projects/project-repo-one?view=usage&repository=${REPO}`);
+        await page.waitForSelector('.usage-dashboard');
+        if (reason === 'api_source_unavailable') {
+          const message = await page.locator('.usage-unavailable-summary').innerText();
+          check('a failed source read offers recovery without suggesting a mapping problem', /try again/i.test(message) && !/api source|mapped|Git root/i.test(message));
+          continue;
+        }
+        const status = page.locator('[data-usage-loading]');
+        await status.waitFor({state:'visible'});
+        check(reason + ' shows only a loading state without a speculative estimate',
+          /Loading token usage/.test(await status.innerText()) && !/unknown|estimated remaining/i.test(await status.innerText())
+          && !await page.locator('.usage-unavailable-summary, .usage-metrics, .usage-trend-row, .usage-lower').count());
+        await page.click('[data-usage-coverage-hint-toggle]');
+        check(reason + ' explains pending coverage without reporting a failure', !/could not supply/i.test(await page.locator('.usage-coverage-popover').innerText()));
+        await page.keyboard.press('Escape');
+        const scopeReads = () => daemon.calls.filter(call => call.operation === 'repository.list').length;
+        const before = scopeReads();
+        daemon.releaseDelayed();
+        await page.locator('.usage-metrics').waitFor();
+        check(reason + ' reuses the loaded worktree list during the continuation', before > 0 && scopeReads() === before);
+        check(reason + ' clears loading and displays the completed measurement', await status.isHidden() && !await page.locator('.usage-unavailable-summary').count());
+      }
+      for (const scenario of [SCENARIOS.usageTokens, SCENARIOS.usageTokensFailed]) {
+        const reason = scenario.usageReason;
+        await isolateScenario(page, daemon, scenario);
+        const firstRead = page.waitForResponse(response => response.url().endsWith('/api/v3/usage.repository'));
+        await page.goto(`http://${HOST}:${port}/#/projects/project-repo-one?view=usage&repository=${REPO}`);
+        await page.waitForSelector('.usage-metrics');
+        const through = (await (await firstRead).json()).data.coverage.sources[0].watermark_at_ms;
+        const measuredAt = await page.evaluate(time => window.DevCoordinatorI18n.date(time, {dateStyle:'medium',timeStyle:'short'}), through);
+        check(reason + ' dates the token summary by its source, even on a newly completed read',
+          (await page.locator('.usage-coverage').innerText()).includes(measuredAt));
+        const status = page.locator('[data-usage-loading]');
+        const values = await page.locator('.usage-metric .v').allTextContents();
+        check(reason + ' displays measured tokens and cache efficiency without invented details',
+          values.join('|') === '120|80.0%' && !await page.locator('.usage-unavailable-summary, .usage-trend-row, .usage-lower, .usage-outcome-pulse').count(), values);
+        if (reason === 'api_source_busy') {
+          await status.waitFor({state:'visible'});
+          check('the token summary waits only for the breakdown', /Loading usage details/.test(await status.innerText()) && !/unknown/i.test(await status.innerText()));
+          daemon.releaseDelayed();
+          await page.locator('.usage-trend-row').waitFor();
+          check('the completed breakdown replaces the summary', await status.isHidden() && await page.locator('.usage-metric').count() === 4);
+        } else {
+          check('a failed breakdown keeps the measured total and explains how to retry', await status.isHidden() &&
+            /usage details.*try again/i.test(await page.locator('.usage-coverage').innerText()));
+          await page.setViewportSize({width:1001, height:925});
+          check('a long status cannot push the range controls over the page title', await page.locator('.usage-title h1').evaluate(title => {
+            const heading = title.getBoundingClientRect();
+            const tools = document.querySelector('.usage-range-tools').getBoundingClientRect();
+            return heading.right <= tools.left || heading.bottom <= tools.top;
+          }));
+        }
+      }
       await context.close();
     } catch (error) { check('usage-unavailable-only journey', false, error.message); }
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
@@ -1231,9 +1319,47 @@ async function main() {
       await delayedUsageRequest;
       await page.locator('[data-usage-loading]').waitFor({ state: 'visible', timeout: 5000 });
       check('usage-only: slow repository reads show progress after one second', await page.locator('[data-usage-loading]').isVisible() && (await page.locator('[data-usage-loading]').innerText()).includes('Loading token usage'));
+      await page.evaluate(() => {
+        const original = Intl.DateTimeFormat;
+        let count = 0;
+        Intl.DateTimeFormat = new Proxy(original, {
+          construct(target, args) {
+            if (args[1]?.timeZone === 'UTC') count++;
+            return Reflect.construct(target, args);
+          },
+        });
+        window.finishCountingDates = () => {
+          Intl.DateTimeFormat = original;
+          return count;
+        };
+      });
       daemon.releaseDelayed();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: repository progress clears after completion', await page.locator('[data-usage-loading]').isHidden());
+      const chart = await page.locator('[data-usage-chart-point]').evaluateAll(points => {
+        const count = window.finishCountingDates();
+        const locale = window.DevCoordinatorI18n.locale;
+        const date = new Intl.DateTimeFormat(locale, { month:'short', day:'numeric', timeZone:'UTC' });
+        const time = new Intl.DateTimeFormat(locale, { hour:'numeric', minute:'2-digit', timeZone:'UTC' });
+        const usd = new Intl.NumberFormat(locale, { style:'currency', currency:'USD' });
+        return { count, points:points.length, matches:points.every(point => {
+          const { usageChartStart, usageChartTokens, usageChartCost } = point.dataset;
+          const stamp = Number(usageChartStart);
+          const title = point.querySelector('title').textContent;
+          return title.startsWith(`${date.format(stamp)}, ${time.format(stamp)} · `)
+            && title.includes(Number(usageChartTokens).toLocaleString(locale) + ' tokens')
+            && title.includes(usageChartCost === '' ? 'cost unavailable' : usd.format(Number(usageChartCost)));
+        }) };
+      });
+      check('usage-only: all stacked bars keep UTC dates, measured tokens and proportional costs', chart.points > 24 && chart.matches);
+      check('usage-only: all stacked bars share a bounded set of UTC date formatters', chart.count <= 4, String(chart.count));
+      for (const width of [761, 832, 1303]) {
+        await page.setViewportSize({width, height:925});
+        check('usage-only: measured values stay on one line at ' + width, await page.locator('.usage-metric .v').evaluateAll(values =>
+          values.length === 4 && values.every(value => value.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(value).lineHeight))
+            && value.scrollWidth <= value.clientWidth + 1)));
+      }
+      await page.setViewportSize(VIEWPORTS.wide);
       await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: scope control renders for the canonical repository', await page.locator('[data-usage-worktree-scope-toggle]').innerText() === 'Worktree scope · All worktrees');
@@ -1293,6 +1419,11 @@ async function main() {
       await page.reload();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: narrow phase chart also fits without horizontal scrolling', await page.locator('.usage-chart-scroll').evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+      await isolateScenario(page, daemon, {...SCENARIOS.populated, sourceWarning:true});
+      await page.setViewportSize({width:832, height:925});
+      await verifyProjectUsageJourney({
+        page, base:new URL(`http://${HOST}:${port}/`), check, project:'project-repo-one', repository:REPO, timeout:10000,
+      });
       await context.close();
     } catch (error) { check('usage-only journey', false, error.message); }
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
@@ -1314,16 +1445,25 @@ async function main() {
           for (const cacheState of ['loading', 'stale', 'failed', 'unavailable', 'publication', 'publication_refresh']) {
             try {
             daemon.setScenario({ ...SCENARIOS.populated, cacheState });
-            const operation = route === 'usage' ? 'usage.repositories' : route.startsWith('progress') ? 'progress.repository' : 'usage.repository';
+            const renderedOperation = route.startsWith('progress') ? 'progress.repository' : 'usage.repository';
             const failed = ['failed', 'unavailable'].includes(cacheState);
             const publication = ['publication', 'publication_refresh'].includes(cacheState);
+            const url = 'http://' + HOST + ':' + port + '/?cache=' + cacheState + '#/' + route;
+            // A bare Usage bookmark requires a project choice. Measure the
+            // continuation from that choice, just as a direct link starts at navigation.
+            const choice = route === 'usage' ? page.locator('[data-choose-project][data-project-id="project-repo-one"]') : null;
+            if (choice) {
+              await page.goto(url);
+              await choice.waitFor();
+              check('cache ' + viewport.width + ' ' + cacheState + ': project choice retains Usage', (await choice.getAttribute('href')).includes('view=usage'));
+            }
             const navigationStarted = Date.now();
-            const waitRequest = failed || cacheState === 'publication' ? null : page.waitForRequest(request => [operation, ...(route === 'usage' ? ['usage.repository'] : [])].some(name => request.url().endsWith('/api/v3/' + name)) && request.postDataJSON()?.wait_for_refresh === true).then(request => ({ request, elapsed_ms: Date.now() - navigationStarted })).catch(error => ({ error }));
-            await page.goto('http://' + HOST + ':' + port + '/?cache=' + cacheState + '#/' + route);
-            await page.waitForFunction(() => /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache|Saved usage|Usage snapshot|Refresh failed/i.test(document.querySelector('main').innerText));
+            const waitRequest = failed || cacheState === 'publication' ? null : page.waitForRequest(request => request.url().endsWith('/api/v3/' + renderedOperation) && request.postDataJSON()?.wait_for_refresh === true).then(request => ({ request, elapsed_ms: Date.now() - navigationStarted })).catch(error => ({ error }));
+            if (choice) await choice.click();
+            else await page.goto(url);
+            await page.waitForFunction(() => /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache|Saved usage|Usage snapshot|Usage through|Refresh failed/i.test(document.querySelector('main').innerText));
             const before = await page.locator('main').innerText();
-            const renderedOperation = page.url().includes('#/usage/') ? 'usage.repository' : operation;
-            check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': truthful snapshot label', cacheState === 'loading' ? /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache/.test(before) : failed ? /refresh failed/i.test(before) : cacheState === 'publication' ? /Usage snapshot/i.test(before) && !/Updating saved usage|Saved usage · updating/i.test(before) : /saved usage/i.test(before));
+            check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': truthful snapshot label', cacheState === 'loading' ? /Loading (token )?usage|Rebuilding usage cache|Indexing usage cache/.test(before) : failed ? /refresh failed/i.test(before) : cacheState === 'publication' ? /Usage through/i.test(before) && !/Updating saved usage|Saved usage · updating/i.test(before) : /saved usage/i.test(before));
             if (cacheState === 'unavailable' && route === 'usage/' + REPO) check('empty usage failure is shown once', (before.match(/refresh failed/gi) || []).length === 1 && await page.locator('.usage-metrics').count() === 0);
             if (cacheState === 'loading' && route === 'usage/' + REPO) check('cache cold detail hides unmeasured metrics', await page.locator('.usage-metrics').count() === 0);
             if (cacheState === 'loading' && route === 'usage/' + REPO) check('cache cold detail shows rebuild progress', await page.locator('.usage-rebuild-progress').count() === 1 && /3,426/.test(await page.locator('.usage-rebuild-progress').innerText()));
@@ -1354,6 +1494,10 @@ async function main() {
               // Advance the browser's clock across the retry interval; no wall-clock sleep is required.
               await page.clock.fastForward(15000);
               await waitForRenderFrame(page);
+              const measuredAt = await page.evaluate(time => window.DevCoordinatorI18n.date(time,
+                { dateStyle:'medium', timeStyle:'short' }), PUBLICATION_WATERMARK);
+              check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': settled publication dates the measurement instead of the refresh',
+                (await page.locator('main').innerText()).includes('Usage through ' + measuredAt));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': publication backlog does not repeat completed reads', continuations() === (cacheState === 'publication_refresh' ? 1 : 0));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': settled publication does not retain page-read status', !/Updating saved usage|Saved usage · updating|Loading token usage/i.test(await page.locator('main').innerText()) && await page.locator('.usage-coverage-indicator.indexing').count() === 0);
               if (renderedOperation === 'progress.repository') check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads retain measured token evidence', /\d/.test(await page.locator('[data-progress-evidence="tokens"] > strong').innerText()));

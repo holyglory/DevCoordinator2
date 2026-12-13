@@ -28,7 +28,8 @@ window.DevCoordinatorUsageLoading = (() => {
       if (host) {
         host.hidden = !visible;
         if (visible) {
-          const title = entries.every(row => row.history) ? 'usageLoadingReviews' : 'usageLoadingTokens';
+          const title = entries.every(row => row.history) ? 'usageLoadingReviews'
+            : entries.every(row => row.details) ? 'usageLoadingDetails' : 'usageLoadingTokens';
           const remaining = entries.map(row => {
             const value = row.loading?.estimated_remaining_ms;
             // Source elapsed time is already deducted; only age the received estimate.
@@ -37,13 +38,14 @@ window.DevCoordinatorUsageLoading = (() => {
               && Number.isFinite(value) && value > 0 ? value - (now - row.observed) : null;
           });
           const overrun = entries.some(row => row.loading?.state === 'estimate_exceeded') || remaining.some(value => value != null && value <= 0);
-          let estimate = text(overrun ? 'usageEstimateExceeded' : 'usageEstimateUnknown');
+          let estimate = overrun ? text('usageEstimateExceeded') : '';
           if (!overrun && remaining.every(value => value != null)) {
             const ms = Math.max(...remaining);
             estimate = text(ms < 60000 ? 'usageEstimateSeconds' : 'usageEstimateMinutes', { count: ms < 60000 ? Math.max(5, Math.ceil(ms / 5000) * 5) : Math.ceil(ms / 60000) });
           }
           const label = host.querySelector('[data-usage-loading-label]');
           const detail = host.querySelector('[data-usage-loading-estimate]');
+          detail.hidden = !estimate;
           if (label.textContent !== text(title)) label.textContent = text(title);
           if (detail.textContent !== estimate) detail.textContent = estimate;
         }
@@ -66,7 +68,8 @@ window.DevCoordinatorUsageLoading = (() => {
         const loading = known.some(value => !value || value.state === 'waiting_for_source') ? null
           : known.find(value => value.state === 'estimate_exceeded')
             || (known.every(value => value.estimated_remaining_ms != null) ? known.reduce((a, b) => a.estimated_remaining_ms >= b.estimated_remaining_ms ? a : b) : null);
-        reads.set(key, { started: previous?.started ?? performance.now(), observed: performance.now(), loading, history: previous?.history ?? false });
+        const details = waiting.every(coverage => coverage.unavailable_reasons?.detail_unavailable > 0);
+        reads.set(key, { started: previous?.started ?? performance.now(), observed: performance.now(), loading, history: previous?.history ?? false, details });
       }
       paint();
     }

@@ -13,7 +13,10 @@ contains Projects, Health, Storage, Bugs, Feature requests, Agent hub, the share
 glossary, and Administration. These destinations are global and never inherit a
 project or repository identity.
 
-Projects opens a searchable list in the left rail. Select a project to open its
+The Console root opens Health beside the searchable Projects rail for
+administrators. Select **DevCoordinator2** to return there. Other accounts
+start with the project chooser. Explicit
+Projects links still open the chooser. Select a project to open its
 Overview. Its directory links directly to each permitted feature. From any
 project page on desktop, Sketches is one click away. On compact screens, open
 **Project views** and choose **Sketches**. The project list becomes a keyboard
@@ -299,6 +302,16 @@ the earlier caching policy, so a normal refresh can load the redesigned code.
    plain-language **Data included** status. A neutral
    status means setup is not connected everywhere; amber means measured data is
    partial, green means complete, and red is reserved for a real read failure.
+   While a read is queued or running, saved measurements stay visible. A
+   first read displays loading until measurements arrive or the request fails.
+   Remaining time appears only when comparable reads support an estimate.
+   When Codex has a measured repository total before the breakdown is ready,
+   the page shows that total and any measured cache efficiency. Charts and
+   request counts appear when Codex supplies the detailed report. A failed
+   detail read keeps the measured summary visible. When a Codex environment
+   falls behind, the timestamp shows how far its measurements extend, even
+   after a successful page refresh. Selecting only some
+   worktrees never substitutes the whole repository's total.
    Repository details lead with one
    continuous total/request/tool/execution strip and a stacked UTC token chart
    whose only additive basis is provider `total_tokens`, grouped by work phase.

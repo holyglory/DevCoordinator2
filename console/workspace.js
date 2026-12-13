@@ -185,10 +185,6 @@ window.DevCoordinatorWorkspace = (() => {
       return result.context.repository_id;
     }
 
-    function replace(href) {
-      if (location.hash !== href) history.replaceState(history.state, '', href);
-    }
-
     async function branchOrCopyOwner(route, status, signal) {
       const copyId = route.params.get('checkout');
       const branchId = route.params.get('branch');
@@ -266,6 +262,14 @@ window.DevCoordinatorWorkspace = (() => {
     }
 
     async function resolve(signal, parsed = nav.parse()) {
+      // Location changes before the hashchange handler can abort a pending
+      // request. Only normalize the URL that started this resolution.
+      const requestedHash = location.hash;
+      function replace(href) {
+        signal.throwIfAborted();
+        if (location.hash !== requestedHash) throw fault('stale', 'common.error_request');
+        if (location.hash !== href) history.replaceState(history.state, '', href);
+      }
       retainedEvidence = null;
       currentRun = null;
       deployment = null;
@@ -363,13 +367,13 @@ window.DevCoordinatorWorkspace = (() => {
       route.sourceRepositoryId = source?.repository_id || '';
       route.needsRepository = nav.ownRepository(route.view) && !requested;
       if (requested) route.params.set('repository', requested);
+      replace(nav.projectHref(route.projectId,route.view,route.params));
       nav.rememberMembership(route.projectId,route.repositories.map(row => row.repository_id));
       if (route.view === 'tests' && route.arg) route.arg += '?' + route.params;
       else if (nav.ownRepository(route.view) && !['tests','deployments'].includes(route.view)) route.arg = requested || '';
       activeRoute = route;
       const record = route.repositories.find(row => row.repository_id === requested);
       currentGroup = {name:status.project.name, projectId:route.projectId, repositoryId:requested, records:record ? [record] : []};
-      replace(nav.projectHref(route.projectId,route.view,route.params));
       remember(route);
       if (route.view === 'tests' && requested && requested === source?.repository_id && !route.arg && identity()?.administrator) {
         catalogueComplete = false;

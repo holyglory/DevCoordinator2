@@ -16,9 +16,9 @@
 @media(max-width:540px) { [data-project-shell] .deployment-record { grid-template-columns: minmax(0,1fr); } }
 [data-project-shell] .deployments-dashboard, [data-project-shell] .usage-dashboard, [data-project-shell] .progress-dashboard { min-height: 0; padding: 0; }
 [data-project-shell] .usage-context { display: flex; flex-wrap: wrap; gap: 14px; }
-[data-project-shell] .usage-title { min-width: 0; flex: 1; }
-[data-project-shell] .usage-coverage { flex-basis: 100%; }
-[data-project-shell] .usage-coverage { flex: 0 0 auto; flex-basis: auto; margin-left: auto; }
+[data-project-shell] .usage-title { flex: 1 0 auto; max-width: 100%; }
+[data-project-shell] .usage-title h1 { white-space: normal; overflow-wrap: anywhere; }
+[data-project-shell] .usage-coverage { flex: 0 1 auto; max-width: 100%; margin-left: auto; }
 [data-project-shell] .usage-coverage-status { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }
 [data-project-shell] .usage-lower { grid-template-columns: repeat(2, minmax(0,1fr)); }
 [data-project-shell] .usage-lower > section:nth-child(2) { border-right: 0; }

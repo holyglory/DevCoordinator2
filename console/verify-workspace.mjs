@@ -106,6 +106,52 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
       JSON.stringify({project, repository:params.get('repository'), paintMs, box}, null, 2) + '\n', {mode:0o600});
     return;
   }
+  if (viewport.width === 927) {
+    await isolateScenario(page, daemon, { ...scenario, sourceWarning: true });
+    await page.setViewportSize({width:832, height:925});
+    await page.goto(baseUrl);
+    await page.locator('.hi-host, [data-project-choices]').first().waitFor();
+    await page.locator('[data-project-option][data-project-id="project-repo-one"]').waitFor();
+    verify('home opens Health beside one Projects list', !!await page.locator('.health-dashboard').count()
+      && !await page.locator('[data-project-choices]').count());
+    verify('startup reuses the main script fetched alongside the language files', await page.evaluate(() =>
+      performance.getEntriesByName(new URL('/app.js', location.href).href, 'resource').length === 1));
+    await page.setViewportSize({width:1001, height:925});
+    const splitter = page.locator('.project-rail-resize');
+    await splitter.press('End');
+    await page.locator('.hi-repo-row').first().waitFor();
+    verify('Health fits beside the widest rail', await page.evaluate(() =>
+      document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.hi-repo-row')].every(row => row.scrollWidth <= row.clientWidth + 1)));
+    await page.setViewportSize({width:832, height:925});
+    await page.locator('[data-project-option][data-project-id="project-repo-one"]').click();
+    const source = page.locator('.pe-overview article a');
+    await source.waitFor();
+    for (const width of [832, 761, 390, 1440, 999, 1000, 1001, 832]) {
+      await page.setViewportSize({width, height:925});
+      if (width === 999) await splitter.press('Home');
+      verify('a long warning leaves the repository address and short branch readable at ' + width, await source.evaluate(link => {
+        const article = link.closest('article');
+        const branch = article.querySelector(':scope > span');
+        return link.offsetWidth > 200 && link.offsetHeight <= 3 * parseFloat(getComputedStyle(link).lineHeight)
+          && branch.innerText === 'main' && branch.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(branch).lineHeight))
+          && article.scrollWidth <= article.clientWidth + 1 && article.innerText.includes('previous data retained');
+      }));
+    }
+    await page.goBack();
+    await page.locator('.hi-host').waitFor();
+    verify('Back restores the populated home dashboard', await page.locator('[data-project-search]').isVisible());
+    await page.goto(baseUrl + '#/projects');
+    await page.locator('[data-project-choices] a').first().waitFor();
+    await page.locator('.brand').click();
+    await page.locator('.hi-host').waitFor();
+    verify('the Console name returns from the explicit directory to Health', !await page.locator('[data-project-choices]').count());
+    await isolateScenario(page, daemon, { ...scenario, admin:false, denied:true });
+    await page.goto(baseUrl);
+    await page.locator('[data-project-choices] a').first().waitFor();
+    verify('restricted accounts keep project access without requesting host data', !daemon.calls.some(call => call.operation.startsWith('health.')));
+    await page.evaluate(() => localStorage.removeItem('dc2-project-rail-width'));
+    await page.setViewportSize(viewport);
+  }
   await page.addInitScript(() => {
     window.workspaceTiming = { lcp: 0, longTasks: [] };
     const ready = new MutationObserver(() => {
@@ -394,6 +440,27 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   daemon.releaseDelayed();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   verify('navigation away aborts pending Plan data without overwriting the new route', page.url().endsWith('#/health') && await page.locator('.hi-host').isVisible() && await page.locator('.plan-context').count() === 0 && !await page.locator('[data-project-context]').isVisible());
+  // Change the URL as the last metadata response resolves, before the browser
+  // dispatches hashchange and aborts the old view. A late canonical URL rewrite
+  // must not take the user back to the project they just left.
+  const rapidNavigation = await page.evaluate(async (repository) => {
+    const read = Response.prototype.json;
+    let navigated = false;
+    Response.prototype.json = async function (...args) {
+      const body = await read.apply(this, args);
+      if (!navigated && this.url.endsWith('/api/v3/plan.overview') && body.data?.repository_id === repository) {
+        navigated = true;
+        location.hash = '#/health';
+      }
+      return body;
+    };
+    try {
+      history.replaceState(null, '', '#/deployments?repository=' + repository);
+      await window.render();
+      return { navigated, hash: location.hash };
+    } finally { Response.prototype.json = read; }
+  }, repositoryId);
+  verify('a project resolution finishing before hashchange preserves the latest navigation', rapidNavigation.navigated && rapidNavigation.hash === '#/health', JSON.stringify(rapidNavigation));
   verify('no uncaught browser errors', errors.length === 0, errors.join('; '));
 }
 

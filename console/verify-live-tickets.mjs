@@ -16,7 +16,7 @@ import {createRequire} from 'node:module';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {constants} from 'node:fs';
-import {verifyLiveProjects} from './verify-live-projects.mjs';
+import {verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
 import {verifyLiveAgentHub} from './verify-live-agent-hub.mjs';
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
 
@@ -191,7 +191,7 @@ async function observeNative({root,out,source,base,request,check,target,expected
 }
 
 async function main(){
-if(!['tickets','postgres-v3','projects','agent-hub','project-shell'].includes(mode))fail('mode');
+if(!['tickets','postgres-v3','projects','agent-hub','project-shell','project-usage'].includes(mode))fail('mode');
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const base=new URL(process.env.CONSOLE_VERIFY_BASE_URL);
@@ -213,9 +213,12 @@ if(mode==='postgres-v3'){
   await verifyV3({root,out,source,base,request,check});
 }else if(mode==='project-shell'){
   await verifyLiveProjectShell({root,out,source,base,request,check,observeNative});
-}else if(mode==='projects'||mode==='agent-hub'){
-  const verifyJourney=mode==='projects'?verifyLiveProjects:verifyLiveAgentHub;
-  const target=mode==='projects'?'project-explorer':'agent-hub-console';
+}else if(mode==='projects'||mode==='agent-hub'||mode==='project-usage'){
+  const [verifyJourney,target]={
+    projects:[verifyLiveProjects,'project-explorer'],
+    'agent-hub':[verifyLiveAgentHub,'agent-hub-console'],
+    'project-usage':[verifyLiveProjectUsage,'console-project-usage'],
+  }[mode];
   await verifyJourney({root,out,base,request,check,checks});
   await fs.writeFile(path.join(out,'delivery.json'),JSON.stringify(await observeNative({root,out,source,base,request,check,target,expectedCommit:process.env.CONSOLE_VERIFY_SOURCE_COMMIT})),{mode:0o600,flag:'wx'});
   if(!process.env.CONSOLE_VERIFY_COMPLETION)throw new Error('A reviewed capability inventory is required');

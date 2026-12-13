@@ -2009,22 +2009,196 @@ fn cold_waiter_hints_are_bounded_expire_and_preserve_source_isolation() {
     assert!(api.0.0.lock().unwrap().cold_waiters.is_empty());
 }
 
+struct MovingClock(Arc<std::sync::atomic::AtomicU64>);
+impl crate::platform::Clock for MovingClock {
+    fn now_utc(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(self.0.load(std::sync::atomic::Ordering::SeqCst)) * 1_000_000,
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
+    use crate::automation_test_support::{Fixture, START, WEEK};
+    use crate::usage_api_fixture::{Peer, headline_response};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut fixture = Fixture::new();
+    for mode in [
+        "measured",
+        "old_empty",
+        "old_prefix",
+        "unknown",
+        "duplicate",
+        "unsupported",
+        "filtered",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut cap = capability();
+        cap["supportsTokenHeadlines"] = json!(mode != "unsupported");
+        let clock = Arc::new(AtomicU64::new(START + WEEK));
+        let source_clock = clock.clone();
+        let peer = Peer::with_reply_mode(
+            root,
+            &root.join("source"),
+            Some(cap),
+            true,
+            move |params| {
+                if params["includeReview"] == true {
+                    source_clock.store(START + WEEK + 10_000, Ordering::SeqCst);
+                    return json!({"id":2,"error":{"code":-32603,"message":"private-source-message","data":"private-source-detail"}});
+                }
+                let mut value = headline_response(params, START + WEEK);
+                if matches!(mode, "old_empty" | "old_prefix") {
+                    value["snapshot"]["watermarkAtMs"] = json!(START);
+                    value["snapshot"]["updatedAtMs"] = json!(START);
+                    value["snapshot"]["freshness"] = json!("stale");
+                    value["snapshot"]["pendingEntries"] = json!(100);
+                }
+                if mode == "old_empty" {
+                    value["report"]["coverage"]["state"] = json!("unobserved");
+                    value["report"]["coverage"]["hasGaps"] = json!(true);
+                    for token in value["report"]["providerTokens"].as_array_mut().unwrap() {
+                        token["observationCount"] = json!(0);
+                        token["unknownObservations"] = json!(0);
+                        token["measuredTokens"] = json!(0);
+                        token["exactTokens"] = Value::Null;
+                    }
+                } else if mode == "unknown" {
+                    value["report"]["providerTokens"][0]["exactTokens"] = Value::Null;
+                    value["report"]["providerTokens"][0]["unknownObservations"] = json!(1);
+                } else if mode == "duplicate" {
+                    let tokens = value["report"]["providerTokens"].as_array_mut().unwrap();
+                    tokens.push(tokens[0].clone());
+                }
+                json!({"id":2,"result":value})
+            },
+        );
+        fixture.config.codex_usage_sources = vec![peer.source.clone()];
+        let service = UsageService::with_clock(
+            fixture.config.clone(),
+            fixture.database.clone(),
+            Registry::new(fixture.database.clone()),
+            Arc::new(MovingClock(clock)),
+        );
+        let read = |wait_for_refresh| {
+            service
+                .repository(devcoordinator2_api::params::UsageRepository {
+                    repository_id: "project-alpha".into(),
+                    range: UsageRange::Hours24,
+                    worktree_ids: None,
+                    include_unassigned: mode != "filtered",
+                    wait_for_refresh,
+                })
+                .unwrap()
+        };
+        read(false);
+        let report = read(true);
+        assert!(
+            service
+                .usage
+                .cache
+                .wait_until_idle(Instant::now() + Duration::from_secs(3))
+        );
+        assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
+        let coverage = &report.coverage;
+        assert_eq!(
+            coverage.unavailable_reasons.get("api_source_unavailable"),
+            Some(&1),
+            "{mode}"
+        );
+        assert!(coverage.loading.is_none());
+        assert!(coverage.snapshot.as_ref().unwrap().refresh_failed);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert!(!wire.to_string().contains("private-source"));
+        if mode == "measured" {
+            assert_eq!(report.totals.total_tokens, Some(120));
+            assert_eq!(report.totals.input_tokens, Some(100));
+            assert_eq!(report.totals.model_requests, None);
+            assert_eq!(report.totals.operations, None);
+            assert_eq!(report.totals.tool_calls, None);
+            assert_eq!(report.totals.cost.estimated_usd_micros, None);
+            assert_eq!(report.totals.cost.status, "unavailable");
+            assert_eq!(
+                report.totals.cost.unavailable_reasons["unavailable_collectors"],
+                1
+            );
+            assert_eq!(report.totals.cost.cache_write_tokens, None);
+            assert_eq!(report.totals.cost.uncached_input_tokens, Some(20));
+            for (name, value) in [
+                ("input_tokens", 100),
+                ("cached_input_tokens", 80),
+                ("output_tokens", 20),
+                ("reasoning_tokens", 5),
+            ] {
+                assert_eq!(wire["totals"][name], value);
+                assert_eq!(wire["totals"]["cost"][name], value);
+            }
+            assert_eq!(coverage.available_collectors, 1);
+            assert_eq!(report.series.len(), 24);
+            assert!(report.activities.is_empty());
+            assert!(report.models.is_empty() && report.outcomes.is_empty());
+            assert!(report.tools.outcomes.is_empty() && report.tools.families.is_empty());
+            assert_eq!(report.time.execution_wall.unknown_intervals, 1);
+            assert!(
+                report
+                    .series
+                    .iter()
+                    .all(|point| point.total_tokens.is_none()
+                        && point.coverage == CoverageState::Partial)
+            );
+            assert_eq!(
+                coverage.unavailable_reasons.get("detail_unavailable"),
+                Some(&1)
+            );
+            assert_eq!(coverage.state, CoverageState::Partial);
+            assert!(coverage.has_gaps);
+        } else {
+            assert_eq!(report.totals.total_tokens, None, "{mode}");
+            assert_eq!(coverage.state, CoverageState::Unavailable, "{mode}");
+        }
+        let requests = peer.requests.lock().unwrap();
+        let summaries = requests
+            .iter()
+            .filter(|request| request["method"] == "localUsage/summary")
+            .map(|request| &request["params"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summaries.len(),
+            if matches!(mode, "unsupported" | "filtered") {
+                1
+            } else {
+                2
+            },
+            "{mode}"
+        );
+        for (index, request) in summaries.iter().enumerate() {
+            assert_eq!(request["includeReview"], index == 0);
+            assert_eq!(request["repositoryKey"], KEY);
+            assert_eq!(
+                request["fromAt"],
+                usage_window(&UsageRange::Hours24, START + WEEK).0
+            );
+            assert_eq!(request["toAt"], START + WEEK);
+        }
+    }
+}
+
 #[test]
 fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
     use crate::automation_test_support::{Fixture, START, WEEK};
     use crate::usage_api_fixture::{Peer, ResponseGate};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    struct MovingClock(Arc<AtomicU64>);
-    impl crate::platform::Clock for MovingClock {
-        fn now_utc(&self) -> time::OffsetDateTime {
-            time::OffsetDateTime::from_unix_timestamp_nanos(
-                i128::from(self.0.load(Ordering::SeqCst)) * 1_000_000,
-            )
-            .unwrap()
-        }
-    }
-    for range in [UsageRange::Hours24, UsageRange::Days7, UsageRange::Days30] {
+    for (range, supports_headlines) in [
+        (UsageRange::Hours24, false),
+        (UsageRange::Days7, false),
+        (UsageRange::Days30, false),
+        (UsageRange::Hours24, true),
+    ] {
         let mut fixture = Fixture::new();
         let root = fixture._temporary.path();
         let first = ResponseGate::default();
@@ -2033,14 +2207,26 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         let later_response = later.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let peer = Peer::start(root, &root.join("usage-source"), move |params| {
-            if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-                first_response.wait();
-            } else {
-                later_response.wait();
-            }
-            response(params, START + WEEK, 135)
-        });
+        let mut cap = capability();
+        if supports_headlines {
+            cap["supportsTokenHeadlines"] = json!(true);
+        }
+        let peer = Peer::with_capability_concurrent(
+            root,
+            &root.join("usage-source"),
+            Some(cap),
+            move |params| {
+                if params["includeReview"] == false {
+                    return crate::usage_api_fixture::headline_response(params, START + WEEK);
+                }
+                if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_response.wait();
+                } else {
+                    later_response.wait();
+                }
+                response(params, START + WEEK, 135)
+            },
+        );
         let release_first = first.release_on_drop();
         let release_later = later.release_on_drop();
         fixture.config.codex_usage_sources = vec![peer.source.clone()];
@@ -2059,7 +2245,12 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
             wait_for_refresh,
         };
         let cold = service.repository(params(false)).unwrap();
-        assert_eq!(cold.totals.total_tokens, None);
+        if supports_headlines && cold.totals.total_tokens.is_some() {
+            assert_eq!(cold.totals.total_tokens, Some(120));
+            assert_eq!(cold.coverage.state, CoverageState::Partial);
+        } else {
+            assert_eq!(cold.totals.total_tokens, None);
+        }
         assert!(
             service
                 .usage
@@ -2067,6 +2258,26 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
                 .wait_until_idle(Instant::now() + Duration::from_secs(3))
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if supports_headlines {
+            let pending = service.repository(params(false)).unwrap();
+            assert_eq!(pending.totals.total_tokens, Some(120));
+            assert_eq!(pending.totals.model_requests, None);
+            assert_eq!(pending.coverage.state, CoverageState::Partial);
+            assert!(pending.coverage.loading.is_some());
+            assert!(pending.coverage.snapshot.as_ref().unwrap().refreshing);
+            assert!(
+                pending
+                    .coverage
+                    .unavailable_reasons
+                    .contains_key("api_refresh_pending")
+            );
+            assert!(
+                service
+                    .usage
+                    .cache
+                    .wait_until_idle(Instant::now() + Duration::from_secs(3))
+            );
+        }
         release_first.release();
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
         clock.store(START + WEEK + 10_000, Ordering::SeqCst);
@@ -2137,14 +2348,16 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let requests = peer.requests.lock().unwrap();
-        for request in requests
+        let summaries = requests
             .iter()
             .filter(|request| request["method"] == "localUsage/summary")
-        {
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), if supports_headlines { 2 } else { 1 });
+        for (index, request) in summaries.iter().enumerate() {
             assert_eq!(request["params"]["repositoryKey"], KEY);
             assert_eq!(request["params"]["fromAt"], start);
             assert_eq!(request["params"]["toAt"], START + WEEK);
-            assert_eq!(request["params"]["includeReview"], true);
+            assert_eq!(request["params"]["includeReview"], index == 0);
             assert_eq!(request["params"]["includeUnassigned"], true);
         }
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));

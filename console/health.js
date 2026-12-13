@@ -252,7 +252,7 @@
       history.clear();
       drawDashboard();
       const settle = (promise, apply) => promise.then(value=>({status:'fulfilled',value}),reason=>({status:'rejected',reason})).then(result=>{
-        if(epoch!==s.epoch||!location.hash.startsWith('#/health')||location.hash.includes('/containers'))return;
+        if(epoch!==s.epoch||!main()?.querySelector('.health-dashboard'))return;
         return apply(result);
       });
       await Promise.all([
@@ -290,7 +290,7 @@
       if(s.reports||s.reportError)drawIncidents();
     }
     document.addEventListener('dc2:localechange', () => {
-      if(!main()?.querySelector('.health-dashboard')||!location.hash.startsWith('#/health')||location.hash.includes('/containers'))return;
+      if(!main()?.querySelector('.health-dashboard'))return;
       const root=main(), focused=document.activeElement, scroll={x:scrollX,y:scrollY};
       const inputs=[...root.querySelectorAll('input[data-hi-search],input[data-hi-repo-search]')];
       const expanded=[...root.querySelectorAll('details[open]')].map(node=>node.dataset.hiRepo ? `[data-hi-repo="${CSS.escape(node.dataset.hiRepo)}"]` : node.classList.contains('hi-attribution') ? '.hi-attribution' : '.hi-technical');

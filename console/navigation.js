@@ -76,12 +76,14 @@ window.DevCoordinatorNavigation = (() => {
   }
 
   function parse(hash = location.hash) {
-    const text = hash || '#/projects';
+    const home = !hash || hash === '#' || hash === '#/';
+    const text = hash || '';
     const split = text.indexOf('?');
     const path = split < 0 ? text : text.slice(0, split);
     const params = new URLSearchParams(split < 0 ? '' : text.slice(split + 1));
     const [page = '', id = '', child = ''] = path.replace(/^#\/?/, '').split('/').map(decode);
     const base = { projectId: '', repositoryId: '', arg: '', params };
+    if (home) return { ...base, kind: 'global', view: 'health', home: true };
     if (!page || page === 'projects') {
       // Existing bare project bookmarks opened Copies. New links specify their view.
       const view = params.get('view') || (id ? 'copies' : 'overview');

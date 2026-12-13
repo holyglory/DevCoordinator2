@@ -216,7 +216,7 @@ window.DevCoordinatorProjectShell = (() => {
         const current = id === route.projectId;
         const attributes = chooser ? ' data-choose-project' : ' data-project-option';
         const extra = chooser && Number.isInteger(project.repository_count) ? `<small>${i18n.markup('shell.repositories_1e32af')} · ${i18n.formatted('number', project.repository_count)}</small>` : '';
-        const target = route.kind === 'chooser'
+        const target = route.home ? nav.projectHref(id, 'overview') : route.kind === 'chooser'
           ? nav.projectHref(id, route.view, route.params)
           : destination(route.view, id);
         return `<a${attributes} data-project-id="${esc(id)}" href="${esc(target)}" title="${esc(project.name)}"${current ? ' aria-current="page"' : ''}>${folder()}<span>${esc(project.name)}</span>${extra}</a>`;
@@ -234,7 +234,7 @@ window.DevCoordinatorProjectShell = (() => {
     }
 
     function drawList() {
-      if (!route || (route.kind !== 'project' && route.kind !== 'chooser')) return;
+      if (!route || (!route.home && route.kind !== 'project' && route.kind !== 'chooser')) return;
       const candidates = route.candidates ? new Map(Array.from(route.candidates, item => [
         typeof item === 'string' ? item : item.project_id, item,
       ])) : null;
@@ -394,7 +394,7 @@ window.DevCoordinatorProjectShell = (() => {
       routeSignal = signal;
       setDrawer(false);
       setDirectory(false);
-      const scoped = next.kind === 'project' || next.kind === 'chooser';
+      const scoped = next.home || next.kind === 'project' || next.kind === 'chooser';
       const standalone = next.kind === 'unassigned' && next.repository;
       shell.toggleAttribute('data-project-shell', scoped || standalone);
       rail.hidden = !scoped;
