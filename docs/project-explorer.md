@@ -80,6 +80,16 @@ and the verified rollback generation are retained while they are needed.
 Temporary copies have explicit ownership and a removal path; naming a directory
 `scratch` does not by itself make its contents disposable.
 
+Git records the physical checkout path. For a client that requires
+`<attachments>/<name>/<repo>`, a dedicated `<name>` link can point to a
+new private directory under the project's worktree area. Verify the link
+before adding the worktree and compare the resulting Git inventory with the
+project's configured folders. Keep the shared attachment directory intact.
+
+Copies outside all configured roots appear in a separate group. Their
+relative display name is the final path component. Registration preserves
+ownership and history without moving the files.
+
 ## Branch lifecycle
 
 | State | Meaning |

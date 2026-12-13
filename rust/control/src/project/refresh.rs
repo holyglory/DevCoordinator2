@@ -416,7 +416,9 @@ impl ProjectService {
         Ok(true)
     }
     fn root_inputs(&self, id: &str) -> Result<Vec<api::RootInput>, ProtocolError> {
-        self.database.read(|c|{c.prepare("SELECT kind,label,absolute_path FROM project_roots WHERE project_id=$1 ORDER BY root_id LIMIT 64")?.query_map([id],|r|Ok(api::RootInput{kind:r.get(0)?,label:r.get(1)?,path:r.get(2)?}))?.collect::<crate::database::Result<Vec<_>>>().map_err(DatabaseError::from)}).map_err(database_error)
+        self.database
+            .read(|c| root_inputs(c, id))
+            .map_err(database_error)
     }
     fn refresh_checkout(
         &self,
