@@ -114,6 +114,8 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     await page.locator('[data-project-option][data-project-id="project-repo-one"]').waitFor();
     verify('home opens Health beside one Projects list', !!await page.locator('.health-dashboard').count()
       && !await page.locator('[data-project-choices]').count());
+    verify('startup reuses the main script fetched alongside the language files', await page.evaluate(() =>
+      performance.getEntriesByName(new URL('/app.js', location.href).href, 'resource').length === 1));
     await page.setViewportSize({width:1001, height:925});
     const splitter = page.locator('.project-rail-resize');
     await splitter.press('End');
@@ -138,6 +140,11 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     await page.goBack();
     await page.locator('.hi-host').waitFor();
     verify('Back restores the populated home dashboard', await page.locator('[data-project-search]').isVisible());
+    await page.goto(baseUrl + '#/projects');
+    await page.locator('[data-project-choices] a').first().waitFor();
+    await page.locator('.brand').click();
+    await page.locator('.hi-host').waitFor();
+    verify('the Console name returns from the explicit directory to Health', !await page.locator('[data-project-choices]').count());
     await isolateScenario(page, daemon, { ...scenario, admin:false, denied:true });
     await page.goto(baseUrl);
     await page.locator('[data-project-choices] a').first().waitFor();
@@ -433,6 +440,27 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   daemon.releaseDelayed();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   verify('navigation away aborts pending Plan data without overwriting the new route', page.url().endsWith('#/health') && await page.locator('.hi-host').isVisible() && await page.locator('.plan-context').count() === 0 && !await page.locator('[data-project-context]').isVisible());
+  // Change the URL as the last metadata response resolves, before the browser
+  // dispatches hashchange and aborts the old view. A late canonical URL rewrite
+  // must not take the user back to the project they just left.
+  const rapidNavigation = await page.evaluate(async (repository) => {
+    const read = Response.prototype.json;
+    let navigated = false;
+    Response.prototype.json = async function (...args) {
+      const body = await read.apply(this, args);
+      if (!navigated && this.url.endsWith('/api/v3/plan.overview') && body.data?.repository_id === repository) {
+        navigated = true;
+        location.hash = '#/health';
+      }
+      return body;
+    };
+    try {
+      history.replaceState(null, '', '#/deployments?repository=' + repository);
+      await window.render();
+      return { navigated, hash: location.hash };
+    } finally { Response.prototype.json = read; }
+  }, repositoryId);
+  verify('a project resolution finishing before hashchange preserves the latest navigation', rapidNavigation.navigated && rapidNavigation.hash === '#/health', JSON.stringify(rapidNavigation));
   verify('no uncaught browser errors', errors.length === 0, errors.join('; '));
 }
 

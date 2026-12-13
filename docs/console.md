@@ -14,7 +14,8 @@ glossary, and Administration. These destinations are global and never inherit a
 project or repository identity.
 
 The Console root opens Health beside the searchable Projects rail for
-administrators. Other accounts start with the project chooser. Explicit
+administrators. Select **DevCoordinator2** to return there. Other accounts
+start with the project chooser. Explicit
 Projects links still open the chooser. Select a project to open its
 Overview. Its directory links directly to each permitted feature. From any
 project page on desktop, Sketches is one click away. On compact screens, open

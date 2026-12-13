@@ -5069,12 +5069,13 @@ async function render(event) {
   beginRouteTransition(event);
   viewAbort = new AbortController();
   const signal = viewAbort.signal;
-  let parsed = navigation.parse();
+  const requestedHash = location.hash;
+  let parsed = navigation.parse(requestedHash);
   // Host health is administrator-only. Keep the project chooser for other users.
   if (parsed.home && !state.who?.administrator) parsed = navigation.parse('#/projects');
   await languageReady;
   await window.DevCoordinatorI18n.route(parsed);
-  if (signal.aborted) return;
+  if (signal.aborted || location.hash !== requestedHash) return;
   closeGlossaryDialog?.();
   document.body.classList.remove('sketch-drawer-open');
   const preparedPerformance = parsed.view === 'performance' && parsed.kind === 'legacy'
