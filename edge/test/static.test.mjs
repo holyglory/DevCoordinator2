@@ -70,7 +70,16 @@ test('unversioned Console assets revalidate and reload changed source', async ()
       await fresh.prepare();
       server.removeAllListeners('request');
       server.on('request', (request, response) => fresh.handle(request, response));
-      assert.equal(await (await fetch(`${origin}/`)).text(), original);
+      // Reuse a group of live connections so several navigation requests
+      // revalidate the same prepared entry after the file changes.
+      const readEntries = () => Promise.all(Array.from({ length: 24 }, async (_, i) => {
+        const response = await fetch(i % 2 ? `${origin}/` : `${origin}/index.html`);
+        return { status: response.status, text: await response.text() };
+      }));
+      for (const entry of await readEntries()) {
+        assert.equal(entry.status, 200);
+        assert.equal(entry.text, original);
+      }
       const before = await fs.stat(indexFile);
       if (mutation === 'overwrite') {
         await fs.writeFile(indexFile, changed);
@@ -90,9 +99,10 @@ test('unversioned Console assets revalidate and reload changed source', async ()
       } else {
         assert.notEqual(after.ino, before.ino);
       }
-      const latest = await fetch(`${origin}/index.html`);
-      assert.equal(latest.status, 200, mutation);
-      assert.equal(await latest.text(), changed, mutation);
+      for (const entry of await readEntries()) {
+        assert.equal(entry.status, 200, mutation);
+        assert.equal(entry.text, changed, mutation);
+      }
     }
   } finally {
     server.closeAllConnections();

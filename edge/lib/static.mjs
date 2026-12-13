@@ -151,9 +151,13 @@ export function createStaticServer({ dir, log, sourceRevision = '' } = {}) {
         return;
       }
 
-      let st;
+      // Another navigation can invalidate the prepared entry while these
+      // independent lookups are in flight. Validate the same entry we saw.
+      const candidate = abs === index ? preparedIndex : null;
+      let st, directory;
       try {
-        st = await stat(abs);
+        if (candidate) [st, directory] = await Promise.all([stat(abs), stat(root)]);
+        else st = await stat(abs);
       } catch (err) {
         if (err.code === 'ENOENT' || err.code === 'ENOTDIR' || err.code === 'EACCES') {
           sendText(res, 404, 'not found');
@@ -167,11 +171,10 @@ export function createStaticServer({ dir, log, sourceRevision = '' } = {}) {
       }
 
       let prepared = null;
-      if (abs === index && preparedIndex) {
-        const directory = await stat(root);
-        if (sameFile(st, preparedIndex.file)
-            && directory.dev === preparedIndex.directory.dev && directory.ino === preparedIndex.directory.ino) {
-          prepared = preparedIndex;
+      if (candidate && candidate === preparedIndex) {
+        if (sameFile(st, candidate.file)
+            && directory.dev === candidate.directory.dev && directory.ino === candidate.directory.ino) {
+          prepared = candidate;
         } else {
           preparedIndex = null;
         }
