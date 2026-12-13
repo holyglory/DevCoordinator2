@@ -333,6 +333,7 @@
   "agent_updated": "Updated {value}",
   "agent_no_repositories": "No repositories are available for an override.",
   "usageLoadingTokens": "Loading token usage…",
+  "usageLoadingDetails": "Loading usage details…",
   "usageLoadingReviews": "Loading review history…",
   "usageEstimateExceeded": "Taking longer than estimated",
   "usageEstimateSeconds": "Estimated remaining: about {count} sec",

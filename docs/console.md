@@ -304,6 +304,11 @@ the earlier caching policy, so a normal refresh can load the redesigned code.
    While a read is queued or running, saved measurements stay visible. A
    first read displays loading until measurements arrive or the request fails.
    Remaining time appears only when comparable reads support an estimate.
+   When Codex has a measured repository total before the breakdown is ready,
+   the page shows that total and any measured cache efficiency. Charts and
+   request counts appear when Codex supplies the detailed report. A failed
+   detail read keeps the measured summary visible. Selecting only some
+   worktrees never substitutes the whole repository's total.
    Repository details lead with one
    continuous total/request/tool/execution strip and a stacked UTC token chart
    whose only additive basis is provider `total_tokens`, grouped by work phase.

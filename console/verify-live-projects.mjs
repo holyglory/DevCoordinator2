@@ -14,6 +14,55 @@ export function hasFreshGithubObservation(repository, now=Date.now()) {
   return Boolean(repository.github_url && ['fresh','refreshing'].includes(observation?.state) && observation.job_id && Number.isFinite(observed) && observed<=now && now-observed<=10*60*1000);
 }
 
+// Use a real project with recorded activity. A loading screen or a partial
+// token summary is useful during a refresh, but cannot prove a detailed read.
+export async function verifyLiveProjectUsage({root,base,check}) {
+  const project = process.env.CONSOLE_VERIFY_PROJECT_ID;
+  const repository = process.env.CONSOLE_VERIFY_REPOSITORY_ID;
+  assert.match(project || '', /^project-[a-f0-9]{32}$/);
+  assert.match(repository || '', /^r[a-f0-9]{16}$/);
+  assert.match(process.env.CONSOLE_VERIFY_SOURCE_COMMIT || '', /^[a-f0-9]{40}$/);
+  const {chromium} = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root,'ci/playwright'),'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  try {
+    const page = await browser.newPage({viewport:{width:832,height:925},colorScheme:'dark'});
+    let errors = 0;
+    page.on('pageerror', () => errors++);
+    await page.goto(base.href);
+    await page.locator('.health-dashboard .hi-host').waitFor();
+    const option = page.locator(`[data-project-option][data-project-id="${project}"]`);
+    check('Health opens alongside a single project list', await option.count() === 1 && await page.locator('[data-choose-project]').count() === 0);
+    await option.click();
+    const link = page.locator('.pe-overview article a').first();
+    await link.waitFor();
+    check('Overview leaves room for the source URL', await link.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      const row = element.closest('article').getBoundingClientRect();
+      return box.width >= Math.min(180, row.width * 0.4) && box.height < 100 && row.right <= innerWidth + 1;
+    }));
+    await page.goBack();
+    await page.locator('.health-dashboard .hi-host').waitFor();
+    await page.setViewportSize({width:1303,height:925});
+    const detailed = page.waitForResponse(async response => {
+      if (new URL(response.url()).pathname !== '/api/v3/usage.repository' || !response.ok()) return false;
+      const {data} = await response.json();
+      const coverage = data?.coverage;
+      return data?.repository_id === repository && data.range === '24h' && data.totals.total_tokens > 0 &&
+        data.totals.model_requests != null && coverage.available_collectors > 0 &&
+        !coverage.loading && !coverage.snapshot?.refresh_failed && !coverage.unavailable_reasons?.detail_unavailable;
+    }, {timeout:120000});
+    const [response] = await Promise.all([detailed,page.goto(`${base.href}#/projects/${project}?view=usage&repository=${repository}`)]);
+    const {data} = await response.json();
+    await page.locator('.usage-trend-row').waitFor();
+    await page.locator('[data-usage-loading]').waitFor({state:'hidden'});
+    const matches = await page.locator('.usage-metric .v').first().evaluate((element, count) =>
+      element.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), data.totals.total_tokens);
+    check('Usage shows the measured provider total and the completed breakdown', matches && await page.locator('.usage-lower').isVisible());
+    check('No unavailable notice or speculative estimate remains', !await page.locator('.usage-unavailable-summary, [data-usage-loading-estimate]:visible').count());
+    check('No browser exceptions or horizontal overflow', errors === 0 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  } finally { await browser.close(); }
+}
+
 export async function verifyLiveProjects({root,out,base,request,check,checks}) {
   const projectId=process.env.CONSOLE_VERIFY_PROJECT_ID;
   const branchId=process.env.CONSOLE_VERIFY_BRANCH_ID;

@@ -38,6 +38,7 @@
   "explain_codex_usage_data_completeness_63247d": "Explain Codex usage data completeness",
   "tokens_a039df": "Tokens",
   "sourceReadFailed": "Codex could not load usage for this period. Reload the page to try again.",
+  "detailsFailed": "Some usage details couldn’t load. Reload the page to try again.",
   "sourceNotMapped": "This repository is not mapped in every configured Codex environment.",
   "sourceMappingPending": "This repository is waiting for a connection to a Codex environment.",
   "environmentUnreadable": "A configured Codex environment could not be read."

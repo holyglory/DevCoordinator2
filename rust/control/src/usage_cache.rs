@@ -235,10 +235,19 @@ impl UsageCache {
             });
             let usable = room
                 && result.as_ref().is_ok_and(|report| {
-                    !report
-                        .coverage
-                        .unavailable_reasons
-                        .contains_key("source_unavailable")
+                    // A partial token headline helps on a cold read. It must
+                    // never evict a saved report that also has rich detail.
+                    let loses_detail = entry.report.totals.model_requests.is_some()
+                        && entry.report.totals.total_tokens.is_some()
+                        && report
+                            .coverage
+                            .unavailable_reasons
+                            .contains_key("detail_unavailable");
+                    !loses_detail
+                        && !report
+                            .coverage
+                            .unavailable_reasons
+                            .contains_key("source_unavailable")
                         && report.coverage.available_collectors
                             >= entry.report.coverage.available_collectors
                         && (report.coverage.available_collectors > 0
@@ -270,7 +279,24 @@ impl UsageCache {
             }
             entry.refresh_failed = !usable && !pending;
             if !pending && !usable {
-                entry.report.coverage.loading = None;
+                let coverage = &mut entry.report.coverage;
+                coverage.loading = None;
+                coverage
+                    .unavailable_reasons
+                    .retain(|key, _| !super::collector_api::is_pending(key));
+                coverage
+                    .events
+                    .retain(|key, _| !super::collector_api::is_pending(key));
+                if let Some(snapshot) = &mut coverage.snapshot
+                    && snapshot.progress_stage.as_deref() == Some("source_read")
+                {
+                    snapshot.progress_stage = None;
+                    snapshot.refreshing = coverage.sources.iter().any(|source| {
+                        source.freshness == "refreshing"
+                            || source.pending_entries > 0
+                            || source.pending_corrections > 0
+                    });
+                }
             }
             entry.refreshing = false;
             // A foreground pending response is not a completed display
@@ -514,12 +540,21 @@ mod tests {
             estimate_samples: 3,
             estimate_basis: Some("recent_comparable_source_reads".into()),
         };
-        cache.get("key".into(), report(None), || Ok(report(Some(100))));
+        cache.get("key".into(), report(None), || {
+            let mut rich = report(Some(100));
+            rich.totals.model_requests = Some(3);
+            Ok(rich)
+        });
         cache.wait(None);
         expire(&cache, "key");
         cache.get("key".into(), report(None), move || {
-            let mut pending = report(None);
+            let mut pending = report(Some(120));
             pending.coverage.configured_collectors = 1;
+            pending.coverage.available_collectors = 1;
+            pending
+                .coverage
+                .unavailable_reasons
+                .insert("detail_unavailable".into(), 1);
             pending
                 .coverage
                 .unavailable_reasons
@@ -538,6 +573,7 @@ mod tests {
             Ok(failed)
         });
         assert_eq!(saved.totals.total_tokens, Some(100));
+        assert_eq!(saved.totals.model_requests, Some(3));
         assert!(
             saved.coverage.loading.is_some(),
             "retaining measurements must not drop newer pending metadata"
@@ -556,7 +592,7 @@ mod tests {
         assert_eq!(completed.totals.total_tokens, Some(200));
         assert_eq!(completed.coverage.loading, None);
 
-        cache.get_window("saved-pending".into(), 100, report(None), move |cutoff| {
+        let saved_pending = move |cutoff| {
             assert_eq!(cutoff, 100);
             let mut pending = report(Some(100));
             pending.coverage.configured_collectors = 1;
@@ -579,7 +615,8 @@ mod tests {
                 progress_stage: Some("source_read".into()),
             });
             Ok(pending)
-        });
+        };
+        cache.get_window("saved-pending".into(), 100, report(None), saved_pending);
         cache.wait(None);
         let saved = cache.get_window("saved-pending".into(), 200, report(None), |cutoff| {
             assert_eq!(
@@ -614,6 +651,48 @@ mod tests {
         let snapshot = completed.coverage.snapshot.unwrap();
         assert!(snapshot.refreshing, "publication backlog remains explicit");
         assert!(!snapshot.refresh_failed);
+        assert_eq!(snapshot.progress_stage, None);
+
+        // A terminal failure must also clear the prior source stage and
+        // pending reason when the display retains an earlier headline.
+        cache.get_window("headline".into(), 100, report(None), move |cutoff| {
+            let mut headline = saved_pending(cutoff)?;
+            headline
+                .coverage
+                .unavailable_reasons
+                .insert("detail_unavailable".into(), 1);
+            headline
+                .coverage
+                .unavailable_reasons
+                .insert("api_source_busy".into(), 1);
+            Ok(headline)
+        });
+        cache.wait(None);
+        cache.get("headline".into(), report(None), || {
+            let mut failed = report(None);
+            failed.coverage.configured_collectors = 1;
+            failed
+                .coverage
+                .unavailable_reasons
+                .insert("api_source_unavailable".into(), 1);
+            Ok(failed)
+        });
+        cache.wait(None);
+        let retained = cache.get("headline".into(), report(None), || {
+            panic!("failure cooldown")
+        });
+        assert_eq!(retained.totals.total_tokens, Some(100));
+        assert!(retained.coverage.loading.is_none());
+        assert!(
+            !retained
+                .coverage
+                .unavailable_reasons
+                .contains_key("api_source_busy")
+        );
+        assert!(!retained.coverage.events.contains_key("api_refresh_pending"));
+        let snapshot = retained.coverage.snapshot.unwrap();
+        assert!(snapshot.refresh_failed);
+        assert!(!snapshot.refreshing);
         assert_eq!(snapshot.progress_stage, None);
     }
 

@@ -415,6 +415,8 @@ const SCENARIOS = {
   usageComplete: { identity: 'owner@example.test', admin: true, usageComplete: true, targetedOnly: true },
   usageUnavailable: { identity: 'owner@example.test', admin: true, usageUnavailable: true, targetedOnly: true },
   usageBusy: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_busy', sourceWarning:true, targetedOnly:true },
+  usageTokens: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_busy', usageTokens:true, targetedOnly:true },
+  usageTokensFailed: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_unavailable', usageTokens:true, targetedOnly:true },
   usageIndexing: { identity: 'owner@example.test', admin: true, usageIndexing: true, targetedOnly: true },
   dashboardUsagePending: { identity: 'owner@example.test', admin: true, dashboardUsagePending: true, targetedOnly: true },
   dashboardUsageUnobserved: { identity: 'owner@example.test', admin: true, dashboardUsageUnobserved: true, targetedOnly: true },
@@ -608,8 +610,16 @@ async function startFakeDaemon(dir) {
           payload = structuredClone(payload);
           const { coverage } = payload.data;
           coverage.unavailable_reasons = { [scenario.usageReason]: 1 };
+          if (scenario.usageTokens) {
+            Object.assign(coverage, { state:'partial', configured_collectors:1, available_collectors:1, contributing_collectors:1 });
+            coverage.unavailable_reasons.detail_unavailable = 1;
+            Object.assign(payload.data.totals, { total_tokens:120, input_tokens:100, cached_input_tokens:80,
+              output_tokens:20, reasoning_tokens:5, model_requests:null, tool_calls:null, operations:null });
+            payload.data.series = Array.from({length:24}, () => ({ coverage:'partial', total_tokens:null, phases:{ coding:0 } }));
+            coverage.snapshot = { refreshing:false, refresh_failed:true, updated_at_ms:Date.now() - 60000 };
+          }
           if (scenario.usageReason === 'api_source_busy') {
-            coverage.snapshot = { refreshing: true, progress_stage: 'cache_refresh', updated_at_ms: null };
+            coverage.snapshot = { refreshing: true, progress_stage: 'cache_refresh', updated_at_ms: coverage.snapshot?.updated_at_ms ?? null };
             coverage.loading = { state: 'waiting_for_source' };
           }
         }
@@ -1249,6 +1259,26 @@ async function main() {
         await page.locator('.usage-metrics').waitFor();
         check(reason + ' reuses the loaded worktree list during the continuation', before > 0 && scopeReads() === before);
         check(reason + ' clears loading and displays the completed measurement', await status.isHidden() && !await page.locator('.usage-unavailable-summary').count());
+      }
+      for (const scenario of [SCENARIOS.usageTokens, SCENARIOS.usageTokensFailed]) {
+        const reason = scenario.usageReason;
+        await isolateScenario(page, daemon, scenario);
+        await page.goto(`http://${HOST}:${port}/#/projects/project-repo-one?view=usage&repository=${REPO}`);
+        await page.waitForSelector('.usage-metrics');
+        const status = page.locator('[data-usage-loading]');
+        const values = await page.locator('.usage-metric .v').allTextContents();
+        check(reason + ' displays measured tokens and cache efficiency without invented details',
+          values.join('|') === '120|80.0%' && !await page.locator('.usage-unavailable-summary, .usage-trend-row, .usage-lower, .usage-outcome-pulse').count(), values);
+        if (reason === 'api_source_busy') {
+          await status.waitFor({state:'visible'});
+          check('the token summary waits only for the breakdown', /Loading usage details/.test(await status.innerText()) && !/unknown/i.test(await status.innerText()));
+          daemon.releaseDelayed();
+          await page.locator('.usage-trend-row').waitFor();
+          check('the completed breakdown replaces the summary', await status.isHidden() && await page.locator('.usage-metric').count() === 4);
+        } else {
+          check('a failed breakdown keeps the measured total and explains how to retry', await status.isHidden() &&
+            /usage details.*try again/i.test(await page.locator('.usage-coverage').innerText()));
+        }
       }
       await context.close();
     } catch (error) { check('usage-unavailable-only journey', false, error.message); }

@@ -845,6 +845,51 @@ pub(super) struct Activity {
 }
 
 impl CollectorApi {
+    /// Only a negotiated, measured repository headline can substitute for
+    /// missing detail. A second rich query here would repeat the failed read.
+    pub(super) fn detail_headline(
+        &self,
+        source: &CodexUsageSource,
+        repository: &str,
+        start: u64,
+        end: u64,
+        buckets: usize,
+        deadline: Instant,
+    ) -> Option<SourceReport> {
+        let summary = self
+            .summary_with_projection(
+                source,
+                Some(repository),
+                None,
+                true,
+                None,
+                &[],
+                start,
+                end,
+                deadline,
+                QueryProjection::Headline,
+                true,
+            )
+            .ok()?;
+        let report = &summary.report;
+        let mut totals = report
+            .provider_tokens
+            .iter()
+            .filter(|token| token.category == "total_tokens");
+        let total = totals.next()?;
+        if !matches!(report.counts, Counts::Deferred)
+            || report.coverage.state != "complete"
+            || report.coverage.has_gaps
+            || totals.next().is_some()
+            || total.observation_count == 0
+            || total.exact_tokens.is_none()
+            || u64::try_from(summary.snapshot.as_ref()?.watermark_at_ms?).ok()? < start
+        {
+            return None;
+        }
+        Some(summary.source_report(Some(repository), buckets, None, true))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Headline requests retain explicit exact repository scope"
@@ -870,6 +915,7 @@ impl CollectorApi {
             end,
             deadline,
             QueryProjection::Headline,
+            false,
         )
     }
     #[expect(
@@ -926,6 +972,7 @@ impl CollectorApi {
             end,
             deadline,
             QueryProjection::Rich,
+            false,
         )
     }
 
@@ -945,6 +992,7 @@ impl CollectorApi {
         end: u64,
         deadline: Instant,
         projection: QueryProjection,
+        require_headline: bool,
     ) -> Result<SummaryRead, String> {
         let deadline = deadline.min(Instant::now() + API_BUDGET);
         let path = source.api_socket.as_ref().ok_or("api_not_configured")?;
@@ -987,6 +1035,9 @@ impl CollectorApi {
         let mut state = guard.lock().map_err(|_| "api_busy")?;
         let mut waited_for_source = false;
         loop {
+            if require_headline && state.supports_headlines(path, source_identity) != Some(true) {
+                return Err("api_contract_unsupported".into());
+            }
             state
                 .failed_until
                 .retain(|_, (until, _)| *until > Instant::now());
@@ -1107,6 +1158,7 @@ impl CollectorApi {
                                     start,
                                     end,
                                     projection,
+                                    require_headline,
                                 },
                                 move |supports| {
                                     capability_cache.note_headline_capability(
@@ -1406,6 +1458,7 @@ struct SummaryQuery<'a> {
     start: u64,
     end: u64,
     projection: QueryProjection,
+    require_headline: bool,
 }
 
 fn fetch(
@@ -1423,10 +1476,14 @@ fn fetch(
         start,
         end,
         projection,
+        require_headline,
     } = query;
     let (mut socket, supports_headlines) = connect(source, deadline)?;
     let rich_read_is_occupied = note_capability(supports_headlines);
-    if projection == QueryProjection::Headline && !supports_headlines && rich_read_is_occupied {
+    if projection == QueryProjection::Headline
+        && !supports_headlines
+        && (require_headline || rich_read_is_occupied)
+    {
         // A changed or false capability cannot silently turn the compact lane
         // into a second rich query. The next ordinary retry will use the
         // single heavy lane after the existing read completes.

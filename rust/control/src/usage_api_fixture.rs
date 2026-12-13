@@ -283,7 +283,7 @@ impl Peer {
             },
         }
     }
-    fn with_reply_mode(
+    pub(crate) fn with_reply_mode(
         root: &Path,
         home: &Path,
         cap: Option<Value>,

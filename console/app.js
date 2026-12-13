@@ -3234,6 +3234,9 @@ function coverageKind(value) {
 
 function coverageText(coverage, compact = false) {
   const pending = window.DevCoordinatorUsageLoading.pending(coverage);
+  if (coverage.unavailable_reasons?.detail_unavailable) {
+    return window.DevCoordinatorI18n.t(pending ? 'common.usageLoadingDetails' : 'usage.detailsFailed');
+  }
   if (pending || coverage.snapshot?.refresh_failed) {
     if (!coverage.snapshot?.updated_at_ms) return (pending ? window.DevCoordinatorI18n.t("common.loading_usage_0134e9") : window.DevCoordinatorI18n.t("common.usage_refresh_failed_51e310"));
     return (coverage.snapshot.refresh_failed ? window.DevCoordinatorI18n.t("common.saved_usage_refresh_failed_c2c289") : window.DevCoordinatorI18n.t("common.saved_usage_updating_35ffa5"));
@@ -3264,6 +3267,7 @@ function coverageText(coverage, compact = false) {
 
 function coverageExplanation(coverage) {
   const introduction = window.DevCoordinatorI18n.t("common.a_codex_environment_is_a_separately_configured_l_2a80d8");
+  if (coverage.unavailable_reasons?.detail_unavailable) return coverageText(coverage);
   if (window.DevCoordinatorUsageLoading.pending(coverage) && coverage.state === 'unavailable') {
     return introduction + ' ' + coverageText(coverage);
   }
@@ -3555,7 +3559,18 @@ function toolOutcomeRows(data) {
 }
 
 function usageMeasurements(data) {
-  return `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${usageMetric('Total tokens', compactNumber(data.totals.total_tokens), 'Provider-reported')}${usageMetric('API-equivalent estimate', costAmount(data.totals.cost), costBasis(data.totals.cost))}${usageMetric('Model requests', compactNumber(data.totals.model_requests))}${usageMetric('Cache efficiency', data.totals.input_tokens > 0 && data.totals.cached_input_tokens != null && data.totals.cached_input_tokens >= 0 && data.totals.cached_input_tokens <= data.totals.input_tokens ? `${((data.totals.cached_input_tokens / data.totals.input_tokens) * 100).toFixed(1)}%` : '—', 'Cached input / input tokens')}</div>
+  const { coverage, totals } = data;
+  const total = usageMetric('Total tokens', compactNumber(totals.total_tokens), 'Provider-reported');
+  const cache = totals.input_tokens > 0 && totals.cached_input_tokens != null && totals.cached_input_tokens >= 0 && totals.cached_input_tokens <= totals.input_tokens
+    ? `${((totals.cached_input_tokens / totals.input_tokens) * 100).toFixed(1)}%` : null;
+  const efficiency = usageMetric('Cache efficiency', cache ?? '—', 'Cached input / input tokens');
+  // Token summaries have no measured time buckets, costs or request counts.
+  // Keep the breakdown when any source supplied a detailed report.
+  const summaries = coverage.unavailable_reasons?.detail_unavailable;
+  if (summaries > 0 && summaries === coverage.available_collectors) {
+    return `<div class="usage-metrics usage-token-summary" data-ui-verify-min-content-inset="12">${total}${cache ? efficiency : ''}</div>`;
+  }
+  return `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${total}${usageMetric('API-equivalent estimate', costAmount(totals.cost), costBasis(totals.cost))}${usageMetric('Model requests', compactNumber(totals.model_requests))}${efficiency}</div>
     <div class="usage-trend-row"><section class="usage-primary" data-ui-region="usage-primary-trend"><div class="usage-section-title"><h2><span data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</span></h2></div>${phaseLegend()}${usagePhaseChart(data.series, data.totals.cost)}</section>${modelCostPulse(data)}</div>
     ${outcomeCostPulse(data)}
     <div class="usage-lower"><section><h2><span data-i18n="usage.activity_breakdown_7ebc89">Activity breakdown</span></h2>${activityRows(data)}</section><section><h2><span data-i18n="usage.time_breakdown_ca0aca">Time breakdown</span> <span class="muted"><span data-i18n="usage.separate_not_added_together_6dbbe5">(separate, not added together)</span></span></h2>${timeRails(data)}</section><section><h2><span data-i18n="usage.tool_outcomes_3a7a68">Tool outcomes</span></h2>${toolOutcomeRows(data)}</section></div>`;
@@ -3588,7 +3603,8 @@ const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null) => 
   const pending = window.DevCoordinatorUsageLoading.pending(data.coverage);
   const noMeasurements = data.coverage.state === 'unavailable' && data.totals.total_tokens == null;
   const showMeasurements = !scope?.unavailable && !noMeasurements;
-  const caption = noMeasurements && (pending || !data.coverage.snapshot?.refresh_failed) ? ''
+  const caption = data.coverage.unavailable_reasons?.detail_unavailable ? (pending ? '' : coverageText(data.coverage))
+    : noMeasurements && (pending || !data.coverage.snapshot?.refresh_failed) ? ''
     : data.coverage.snapshot ? usageSnapshotText(data.coverage)
     : data.coverage.freshest_at_ms ? 'Data current ' + ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '';
   main.innerHTML = `<section class="usage-dashboard" data-ui-region="codex-usage-dashboard">
