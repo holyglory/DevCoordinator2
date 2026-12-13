@@ -3264,6 +3264,9 @@ function coverageText(coverage, compact = false) {
 
 function coverageExplanation(coverage) {
   const introduction = window.DevCoordinatorI18n.t("common.a_codex_environment_is_a_separately_configured_l_2a80d8");
+  if (window.DevCoordinatorUsageLoading.pending(coverage) && coverage.state === 'unavailable') {
+    return introduction + ' ' + coverageText(coverage);
+  }
   if (coverage.unavailable_reasons?.indexing) {
     return window.DevCoordinatorI18n.t("common.value1_this_range_is_still_being_prepared_from_t_7849f1", {value1: introduction});
   }
@@ -3465,22 +3468,19 @@ function activityRows(data) {
   }).join('')}</div>`;
 }
 
+function usageUnavailableSummary(coverage) {
+  const reasons = coverage.unavailable_reasons || {};
+  const messages = [];
+  if (reasons.mapping_unavailable) messages.push('usage.sourceNotMapped');
+  if (reasons.mapping_pending) messages.push('usage.sourceMappingPending');
+  if (reasons.source_unavailable) messages.push('usage.environmentUnreadable');
+  if (!messages.length || messages.length < Object.keys(reasons).length) messages.push('usage.sourceReadFailed');
+  const { markup } = window.DevCoordinatorI18n;
+  return `<section class="notice usage-unavailable-summary" role="status"><strong>${markup('common.usage_data_unavailable_53ff18')}</strong><p>${messages.map(key => markup(key)).join(' ')}</p></section>`;
+}
+
 function outcomeCostPulse(data) {
   const rows = [...(data.outcomes || [])].sort((a, b) => (b.cost?.estimated_usd_micros || 0) - (a.cost?.estimated_usd_micros || 0)).slice(0, 8);
-  if (!rows.length && data.coverage?.state === 'unavailable') {
-    const reasons = Object.entries(data.coverage.unavailable_reasons || {}).map(([reason, count]) => {
-      const label = reason === 'mapping_unavailable'
-        ? 'this repository is not mapped in one configured Codex environment'
-        : reason === 'source_unavailable'
-          ? 'one configured Codex environment could not be read'
-          : reason === 'mapping_pending'
-            ? 'this repository is still waiting for environment mapping'
-            : reason.replaceAll('_', ' ');
-      return `${label}${count > 1 ? ` (${count})` : ''}`;
-    });
-    const detail = reasons.length ? reasons.join('; ') : 'the configured Codex environments returned no usable measurements';
-    return `<section class="notice usage-unavailable-summary" role="status"><strong>Usage data unavailable</strong><p>No provider measurements or outcome costs were returned for this repository because ${esc(detail)}.</p><p class="muted">Historical usage from a different Git root is not reassigned automatically. New usage will appear after this checkout is mapped and its Codex environment is readable.</p></section>`;
-  }
   if (!rows.length) return '<p class="muted">No outcome-attributed cost measurements are available in this window.</p>';
   return `<section class="usage-outcome-pulse"><div class="usage-section-title"><div><h2>Outcome cost pulse</h2><p class="muted">Outcomes ranked by API-equivalent estimate from provider-reported usage.</p></div><details class="usage-cost-basis"><summary>Rate-card basis</summary><p>Standard public API rates are used for an API-equivalent estimate. This is operational insight, not a bill or subscription summary.</p></details></div><div class="tablewrap"><table><thead><tr><th>#</th><th>Outcome</th><th>Tokens</th><th>API-equivalent estimate</th><th>Coverage</th><th>Share</th></tr></thead><tbody>${rows.map((row, index) => { const share = data.totals?.total_tokens ? (Number(row.total_tokens) / Number(data.totals.total_tokens) * 100) : null; return `<tr><td>${index + 1}</td><td class="wrap"><strong>${esc(row.title || row.outcome_id)}</strong></td><td>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })}</td><td><strong>${esc(costAmount(row.cost))}</strong><small class="muted">${esc(costBasis(row.cost))}</small></td><td>${row.cost?.status === 'complete' ? '<span class="badge ok">Complete</span>' : row.cost?.status === 'partial' ? '<span class="badge warn">Partial</span>' : '<span class="badge">Unavailable</span>'}</td><td>${share == null ? '—' : `${share.toFixed(1)}%`}</td></tr>`; }).join('')}</tbody></table></div></section>`;
 }
@@ -3554,7 +3554,15 @@ function toolOutcomeRows(data) {
   return `<div class="usage-outcomes">${rows.map((row) => `<div><span><i class="usage-outcome-${esc(row.outcome)}" aria-hidden="true"></i>${esc(row.outcome[0].toUpperCase() + row.outcome.slice(1))}</span><strong>${window.DevCoordinatorI18n.formatted('number', row.count)}</strong><span>${total ? `${((row.count / total) * 100).toFixed(1)}%` : '—'}</span></div>`).join('')}<div class="usage-outcome-total"><span><span data-i18n="usage.total_c9b3c3">Total</span></span><strong>${window.DevCoordinatorI18n.formatted('number', total)}</strong><span>${total ? '100%' : '—'}</span></div></div>`;
 }
 
-const viewCodexUsage = guard(async (repositoryId, waitForRefresh = false) => {
+function usageMeasurements(data) {
+  return `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${usageMetric('Total tokens', compactNumber(data.totals.total_tokens), 'Provider-reported')}${usageMetric('API-equivalent estimate', costAmount(data.totals.cost), costBasis(data.totals.cost))}${usageMetric('Model requests', compactNumber(data.totals.model_requests))}${usageMetric('Cache efficiency', data.totals.input_tokens > 0 && data.totals.cached_input_tokens != null && data.totals.cached_input_tokens >= 0 && data.totals.cached_input_tokens <= data.totals.input_tokens ? `${((data.totals.cached_input_tokens / data.totals.input_tokens) * 100).toFixed(1)}%` : '—', 'Cached input / input tokens')}</div>
+    <div class="usage-trend-row"><section class="usage-primary" data-ui-region="usage-primary-trend"><div class="usage-section-title"><h2><span data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</span></h2></div>${phaseLegend()}${usagePhaseChart(data.series, data.totals.cost)}</section>${modelCostPulse(data)}</div>
+    ${outcomeCostPulse(data)}
+    <div class="usage-lower"><section><h2><span data-i18n="usage.activity_breakdown_7ebc89">Activity breakdown</span></h2>${activityRows(data)}</section><section><h2><span data-i18n="usage.time_breakdown_ca0aca">Time breakdown</span> <span class="muted"><span data-i18n="usage.separate_not_added_together_6dbbe5">(separate, not added together)</span></span></h2>${timeRails(data)}</section><section><h2><span data-i18n="usage.tool_outcomes_3a7a68">Tool outcomes</span></h2>${toolOutcomeRows(data)}</section></div>`;
+}
+
+const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null) => {
+  const waitForRefresh = loadedRepositories !== null;
   const identity = usageViewIdentity();
   const loading = currentUsageLoadingController();
   const loadingKey = `usage.repository:${repositoryId}`;
@@ -3562,12 +3570,13 @@ const viewCodexUsage = guard(async (repositoryId, waitForRefresh = false) => {
   loading.begin(loadingKey);
   const [data, repositoryList] = await Promise.all([
     api('usage.repository', { repository_id: repositoryId, range: state.codexUsageRange, ...usageWorktreeRequest(repositoryId), ...(waitForRefresh ? { wait_for_refresh: true } : {}) }).catch(error => { loading.finish(loadingKey); throw error; }),
-    api('repository.list', { repository_id: repositoryId }).catch(error => {
+    // A continuation reads the same selection. Do not fetch every page of
+    // worktrees again while waiting for the measurements.
+    loadedRepositories ?? api('repository.list', { repository_id: repositoryId }).catch(error => {
       if (error.code === 'permission_denied') return { repositories: [] };
       throw error;
     }),
   ]);
-  loading.update(loadingKey, data.coverage);
   const scope = usageWorktreeScope(repositoryId, repositoryList, workspace.current()?.name || data.display_name);
   if (scope && data.worktree_scope) {
     const reported = new Map((data.worktree_scope.worktrees || []).map((row) => [row.worktree_id, row]));
@@ -3576,24 +3585,25 @@ const viewCodexUsage = guard(async (repositoryId, waitForRefresh = false) => {
   }
   if (identity !== usageViewIdentity()) return;
   const restore = usageRefreshContext(waitForRefresh);
+  const pending = window.DevCoordinatorUsageLoading.pending(data.coverage);
+  const noMeasurements = data.coverage.state === 'unavailable' && data.totals.total_tokens == null;
+  const showMeasurements = !scope?.unavailable && !noMeasurements;
+  const caption = noMeasurements && (pending || !data.coverage.snapshot?.refresh_failed) ? ''
+    : data.coverage.snapshot ? usageSnapshotText(data.coverage)
+    : data.coverage.freshest_at_ms ? 'Data current ' + ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '';
   main.innerHTML = `<section class="usage-dashboard" data-ui-region="codex-usage-dashboard">
-    <div class="usage-context"><div class="usage-title"><span class="usage-repo-mark" aria-hidden="true">${planIcon('focus-centered')}</span><h1>${destinationLink('Codex Usage', navigation.featureHref('usage', workspace.repositoryId))}</h1></div><div class="usage-range"><div class="usage-range-tools">${usageWorktreeScopeMarkup(scope)}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div></div><div class="usage-coverage">${coverageHint(data.coverage)}${window.DevCoordinatorUsageLoading.markup()}<span class="muted">${data.coverage.snapshot ? esc(usageSnapshotText(data.coverage)) : `Data current ${data.coverage.freshest_at_ms ? ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '—'}`}</span>${usageRebuildProgress(data.coverage)}</div></div>
+    <div class="usage-context"><div class="usage-title"><span class="usage-repo-mark" aria-hidden="true">${planIcon('focus-centered')}</span><h1>${destinationLink('Codex Usage', navigation.featureHref('usage', workspace.repositoryId))}</h1></div><div class="usage-range"><div class="usage-range-tools">${usageWorktreeScopeMarkup(scope)}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div></div><div class="usage-coverage">${coverageHint(data.coverage)}${window.DevCoordinatorUsageLoading.markup()}${caption ? `<span class="muted">${esc(caption)}</span>` : ''}${usageRebuildProgress(data.coverage)}</div></div>
     ${usageWorktreeUnavailable(scope)}
-    ${scope?.unavailable ? '' : `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${usageMetric('Total tokens', compactNumber(data.totals.total_tokens), 'Provider-reported')}${usageMetric('API-equivalent estimate', costAmount(data.totals.cost), costBasis(data.totals.cost))}${usageMetric('Model requests', compactNumber(data.totals.model_requests))}${usageMetric('Cache efficiency', data.totals.input_tokens > 0 && data.totals.cached_input_tokens != null && data.totals.cached_input_tokens >= 0 && data.totals.cached_input_tokens <= data.totals.input_tokens ? `${((data.totals.cached_input_tokens / data.totals.input_tokens) * 100).toFixed(1)}%` : '—', 'Cached input / input tokens')}</div>`}
-    ${scope?.unavailable ? '' : `<div class="usage-trend-row"><section class="usage-primary" data-ui-region="usage-primary-trend"><div class="usage-section-title"><h2><span data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</span></h2></div>${phaseLegend()}${usagePhaseChart(data.series, data.totals.cost)}</section>${modelCostPulse(data)}</div>
-    ${outcomeCostPulse(data)}
-    <div class="usage-lower"><section><h2><span data-i18n="usage.activity_breakdown_7ebc89">Activity breakdown</span></h2>${activityRows(data)}</section><section><h2><span data-i18n="usage.time_breakdown_ca0aca">Time breakdown</span> <span class="muted"><span data-i18n="usage.separate_not_added_together_6dbbe5">(separate, not added together)</span></span></h2>${timeRails(data)}</section><section><h2><span data-i18n="usage.tool_outcomes_3a7a68">Tool outcomes</span></h2>${toolOutcomeRows(data)}</section></div>`}
+    ${!scope?.unavailable && noMeasurements ? (pending ? skeleton(4) : usageUnavailableSummary(data.coverage)) : ''}
+    ${showMeasurements ? usageMeasurements(data) : ''}
   </section>`;
+  loading.update(loadingKey, data.coverage);
   bindCoverageHint(main);
   bindUsageWorktreeScope(main, repositoryId, scope);
   bindUsageModelLedger(main, data);
   bindUsageChartTooltip(main);
-  if (data.coverage.snapshot && (!data.coverage.snapshot.updated_at_ms || !data.coverage.available_collectors)) {
-    main.querySelectorAll('.usage-metrics, .usage-primary, .usage-lower').forEach((element) => element.remove());
-    if (!data.coverage.snapshot.refresh_failed) main.querySelector('.usage-coverage > .muted')?.remove();
-  }
   restore();
-  continueUsageRefresh([data.coverage], () => viewCodexUsage(repositoryId, true), waitForRefresh);
+  continueUsageRefresh([data.coverage], () => viewCodexUsage(repositoryId, repositoryList), waitForRefresh);
   bindSeg(main, 'codex-range', (range) => {
     state.codexUsageRange = range;
     render().then(() => $(`[data-codex-range="${range}"]`, main)?.focus());
@@ -5043,7 +5053,9 @@ async function render(event) {
   beginRouteTransition(event);
   viewAbort = new AbortController();
   const signal = viewAbort.signal;
-  const parsed = navigation.parse();
+  let parsed = navigation.parse();
+  // Host health is administrator-only. Keep the project chooser for other users.
+  if (parsed.home && !state.who?.administrator) parsed = navigation.parse('#/projects');
   await languageReady;
   await window.DevCoordinatorI18n.route(parsed);
   if (signal.aborted) return;

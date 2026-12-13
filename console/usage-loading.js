@@ -37,13 +37,14 @@ window.DevCoordinatorUsageLoading = (() => {
               && Number.isFinite(value) && value > 0 ? value - (now - row.observed) : null;
           });
           const overrun = entries.some(row => row.loading?.state === 'estimate_exceeded') || remaining.some(value => value != null && value <= 0);
-          let estimate = text(overrun ? 'usageEstimateExceeded' : 'usageEstimateUnknown');
+          let estimate = overrun ? text('usageEstimateExceeded') : '';
           if (!overrun && remaining.every(value => value != null)) {
             const ms = Math.max(...remaining);
             estimate = text(ms < 60000 ? 'usageEstimateSeconds' : 'usageEstimateMinutes', { count: ms < 60000 ? Math.max(5, Math.ceil(ms / 5000) * 5) : Math.ceil(ms / 60000) });
           }
           const label = host.querySelector('[data-usage-loading-label]');
           const detail = host.querySelector('[data-usage-loading-estimate]');
+          detail.hidden = !estimate;
           if (label.textContent !== text(title)) label.textContent = text(title);
           if (detail.textContent !== estimate) detail.textContent = estimate;
         }

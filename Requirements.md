@@ -476,8 +476,10 @@ not contradict them.
   header remains one row at every supported width. Host destinations remain
   ordinary links and move into the accessible Console menu at compact widths,
   with truthful expanded state, keyboard dismissal, and focus restoration.
-- **REQ-CONSOLE-02** (2026-08-30, amended 2026-12-02, done): Projects is the
-  single project chooser. A persistent searchable project rail and a project
+- **REQ-CONSOLE-02** (2026-08-30, amended 2026-12-13, done): Projects is the
+  single project chooser. The Console root shows Health beside the project rail
+  for administrators and keeps the chooser for users without host Health access.
+  A persistent searchable project rail and a project
   directory expose Overview, Copies, Branches, Storage, History, Plan,
   Progress, Codex Usage, Performance, Deployments, Tests, Sketches, Decisions,
   and Project glossary without a second repository picker. Every feature link

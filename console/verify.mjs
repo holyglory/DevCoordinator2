@@ -414,6 +414,7 @@ const SCENARIOS = {
   applying: { identity: 'owner@example.test', admin: true, applying: true },
   usageComplete: { identity: 'owner@example.test', admin: true, usageComplete: true, targetedOnly: true },
   usageUnavailable: { identity: 'owner@example.test', admin: true, usageUnavailable: true, targetedOnly: true },
+  usageBusy: { identity: 'owner@example.test', admin: true, usageUnavailable:true, usageReason:'api_source_busy', sourceWarning:true, targetedOnly:true },
   usageIndexing: { identity: 'owner@example.test', admin: true, usageIndexing: true, targetedOnly: true },
   dashboardUsagePending: { identity: 'owner@example.test', admin: true, dashboardUsagePending: true, targetedOnly: true },
   dashboardUsageUnobserved: { identity: 'owner@example.test', admin: true, dashboardUsageUnobserved: true, targetedOnly: true },
@@ -491,6 +492,10 @@ function projectFixture(operation, params, scenario) {
   if (!row) return {ok:false,error:{code:'permission_denied',message:'Project unavailable',detail:''}};
   const permissions={admin:!!scenario.admin,edit:!!scenario.admin,cleanup:!!scenario.admin};
   const source={repository_id:row.source,name:row.name,refresh_state:'fresh',primary_checkout_id:null,permissions};
+  if (scenario.sourceWarning) Object.assign(source, {
+    github_url:'https://github.com/example/project-repository', default_branch:'main',
+    error:'One or more source observations failed; previous data retained',
+  });
   return {ok:true,data:{project:summary(row),revision:1,roots:[],repositories:[source],branches:[],checkouts:[],activity:[],storage:{unmeasured_count:1},permissions,refreshing:false}};
 }
 
@@ -599,6 +604,15 @@ async function startFakeDaemon(dir) {
         }
       };
       const reply = (payload) => {
+        if (scenario.usageReason && payload.ok && req.operation === 'usage.repository' && !req.params.wait_for_refresh) {
+          payload = structuredClone(payload);
+          const { coverage } = payload.data;
+          coverage.unavailable_reasons = { [scenario.usageReason]: 1 };
+          if (scenario.usageReason === 'api_source_busy') {
+            coverage.snapshot = { refreshing: true, progress_stage: 'cache_refresh', updated_at_ms: null };
+            coverage.loading = { state: 'waiting_for_source' };
+          }
+        }
         if (scenario.usageUnknownMeasurements && payload.ok && req.operation === 'usage.repository') {
           payload = structuredClone(payload);
           for (const row of payload.data.models.slice(0, 2)) row.cost.unknown_observations = null;
@@ -653,7 +667,7 @@ async function startFakeDaemon(dir) {
         const repositoryIds = Array.isArray(req.params.repository_ids) ? req.params.repository_ids : [];
         if (repositoryIds.includes(scenario.projectContextErrorRepository)) return reply({ ok: false, error: { code: 'internal_error', message: 'Fixture project membership unavailable', detail: '' } });
       }
-      if ((scenario.cacheState || scenario.usageIndexing) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
+      if ((scenario.cacheState || scenario.usageIndexing || scenario.usageReason) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
       if (cmd === 'user.whoami' && process.env.CONSOLE_VERIFY_RESET_PLAN_ON_SESSION === '1') {
         mutable.taskUpdates.clear();
         mutable.createdTasks.length = 0;
@@ -963,6 +977,7 @@ async function startFakeDaemon(dir) {
       if (cmd === 'usage.repository') {
         if (scenario.dashboardUsagePending) await new Promise((resolve) => delayedReplies.add(resolve));
         const result = structuredClone(fixtures({ ...scenario, stopped: mutable.stopped,
+          usageUnavailable: scenario.usageUnavailable && !(scenario.usageReason && req.params.wait_for_refresh),
           serviceStopped: mutable.serviceStopped })['usage.repository']);
         result.range = req.params.range || '24h';
         const count = result.range === '30d' ? 30 : result.range === '7d' ? 28 : 24;
@@ -1209,6 +1224,31 @@ async function main() {
       check('usage-only: unavailable collectors explain the actual recovery condition', /Usage data unavailable/.test(await page.locator('.usage-unavailable-summary').innerText())
         && /not mapped/.test(await page.locator('.usage-unavailable-summary').innerText())
         && /could not be read/.test(await page.locator('.usage-unavailable-summary').innerText()));
+      await page.setViewportSize({width:1303, height:925});
+      for (const reason of ['api_source_unavailable', 'api_source_busy', 'api_refresh_pending']) {
+        await isolateScenario(page, daemon, { ...SCENARIOS.usageBusy, usageReason:reason });
+        await page.goto(`http://${HOST}:${port}/#/projects/project-repo-one?view=usage&repository=${REPO}`);
+        await page.waitForSelector('.usage-dashboard');
+        if (reason === 'api_source_unavailable') {
+          const message = await page.locator('.usage-unavailable-summary').innerText();
+          check('a failed source read offers recovery without suggesting a mapping problem', /try again/i.test(message) && !/api source|mapped|Git root/i.test(message));
+          continue;
+        }
+        const status = page.locator('[data-usage-loading]');
+        await status.waitFor({state:'visible'});
+        check(reason + ' shows only a loading state without a speculative estimate',
+          /Loading token usage/.test(await status.innerText()) && !/unknown|estimated remaining/i.test(await status.innerText())
+          && !await page.locator('.usage-unavailable-summary, .usage-metrics, .usage-trend-row, .usage-lower').count());
+        await page.click('[data-usage-coverage-hint-toggle]');
+        check(reason + ' explains pending coverage without reporting a failure', !/could not supply/i.test(await page.locator('.usage-coverage-popover').innerText()));
+        await page.keyboard.press('Escape');
+        const scopeReads = () => daemon.calls.filter(call => call.operation === 'repository.list').length;
+        const before = scopeReads();
+        daemon.releaseDelayed();
+        await page.locator('.usage-metrics').waitFor();
+        check(reason + ' reuses the loaded worktree list during the continuation', before > 0 && scopeReads() === before);
+        check(reason + ' clears loading and displays the completed measurement', await status.isHidden() && !await page.locator('.usage-unavailable-summary').count());
+      }
       await context.close();
     } catch (error) { check('usage-unavailable-only journey', false, error.message); }
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
