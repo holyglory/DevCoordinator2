@@ -1,0 +1,436 @@
+//! First-apply runtime placement, persistent lookup and removal for a registered project.
+use super::*;
+use devcoordinator2_control::deployment_state::DeploymentStore;
+use std::os::fd::AsRawFd;
+
+const SLUG: &str = "runtime-fixture";
+
+pub(super) struct Runtime {
+    native: PathBuf,
+    backing: PathBuf,
+    lookup: PathBuf,
+    unit: String,
+    fragment: PathBuf,
+}
+
+fn identity(path: &Path) -> Result<(u64, u64), String> {
+    let st = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((st.dev(), st.ino()))
+}
+
+// A namespace can expose several mounts at the same path. Inspect the row
+// selected by an open file descriptor, not the first matching textual path.
+fn mount_id(path: &Path) -> Result<String, String> {
+    let dir = File::open(path).map_err(|e| e.to_string())?;
+    fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))
+        .map_err(|e| e.to_string())?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:").map(|id| id.trim().to_owned()))
+        .ok_or_else(|| "directory mount ID missing".to_owned())
+}
+
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+impl Runtime {
+    fn new(world: &World, id: &str) -> Result<Self, String> {
+        let native = world.state.join("deployments").join(id);
+        let unit = command_stdout(
+            "systemd-escape",
+            &[
+                "--path",
+                "--suffix=mount",
+                native.to_str().ok_or("invalid fixture path")?,
+            ],
+        )?;
+        let projects = world.state.join("projects");
+        let fixture = Self {
+            native,
+            backing: projects
+                .join(".deployments")
+                .join(SLUG)
+                .join("runtime")
+                .join(id),
+            lookup: projects.join(SLUG).join("deployments/web"),
+            fragment: world.state.join("deployments/.mount-units").join(&unit),
+            unit,
+        };
+        fixture.check_absent()?;
+        Ok(fixture)
+    }
+
+    fn links(&self) -> [PathBuf; 2] {
+        let system = Path::new("/etc/systemd/system");
+        [
+            system.join(&self.unit),
+            system.join("local-fs.target.wants").join(&self.unit),
+        ]
+    }
+
+    fn check_absent(&self) -> Result<(), String> {
+        for p in [&self.native, &self.backing, &self.lookup, &self.fragment]
+            .into_iter()
+            .chain(self.links().iter())
+        {
+            ensure!(absent(p), "unexpected deployment entry {}", p.display());
+        }
+        Ok(())
+    }
+
+    fn mounted(&self) -> Result<bool, String> {
+        if absent(&self.native) {
+            return Ok(false);
+        }
+        ensure!(
+            self.native.is_dir() && !self.native.is_symlink(),
+            "invalid native directory"
+        );
+        let parent = self.native.parent().ok_or("missing native parent")?;
+        Ok(mount_id(&self.native)? != mount_id(parent)?)
+    }
+
+    // Only undo the mount for this fresh, marker-owned world if a check failed
+    // before deployment.remove. Never operate on a pre-existing or changed unit.
+    pub(super) fn cleanup(&self, base: &Path) -> Result<(), String> {
+        let linked = self.links().iter().any(|p| !absent(p));
+        let mounted = self.mounted()?;
+        if !linked && !mounted {
+            return Ok(());
+        }
+        ensure!(
+            fs::read(base.join(OWNERSHIP_MARKER)).is_ok_and(|b| b == b"schema=1\n")
+                && self
+                    .fragment
+                    .starts_with(base.join("state/deployments/.mount-units"))
+                && self
+                    .links()
+                    .iter()
+                    .all(|p| absent(p) || p.canonicalize().is_ok_and(|x| x == self.fragment)),
+            "fixture mount unit ownership changed"
+        );
+        if mounted {
+            ensure!(
+                self.native.canonicalize().is_ok_and(|p| p == self.native)
+                    && self.backing.canonicalize().is_ok_and(|p| p == self.backing)
+                    && identity(&self.native)? == identity(&self.backing)?,
+                "fixture mount backing changed"
+            );
+        }
+        if linked || !absent(&self.fragment) {
+            ensure!(
+                self.fragment
+                    .canonicalize()
+                    .is_ok_and(|p| p == self.fragment),
+                "fixture mount fragment changed"
+            );
+            let config = fs::read_to_string(&self.fragment).map_err(|e| e.to_string())?;
+            for line in [
+                format!("What={}", self.backing.display()),
+                format!("Where={}", self.native.display()),
+            ] {
+                ensure!(
+                    config.lines().any(|s| s == line),
+                    "fixture mount path changed"
+                );
+            }
+        }
+        if linked {
+            run_status("systemctl", &["disable", "--now", &self.unit])?;
+        } else if mounted {
+            run_status("systemctl", &["stop", &self.unit])?;
+        }
+        ensure!(
+            self.links().iter().all(|p| absent(p)) && !self.mounted()?,
+            "fixture mount or links remain"
+        );
+        Ok(())
+    }
+
+    fn check_mount(&self) -> Result<(u64, u64), String> {
+        let id = identity(&self.native)?;
+        ensure!(
+            self.native.is_dir()
+                && !self.native.is_symlink()
+                && self.backing.is_dir()
+                && !self.backing.is_symlink()
+                && identity(&self.backing)? == id,
+            "first deployment did not use the project runtime directory"
+        );
+        ensure!(
+            fs::read_link(&self.lookup).is_ok_and(|p| p == self.native)
+                && identity(&self.lookup)? == id,
+            "project lookup did not reach the native deployment"
+        );
+        ensure!(
+            self.links()
+                .iter()
+                .all(|p| p.canonicalize().is_ok_and(|x| x == self.fragment))
+                && command_stdout("systemctl", &["is-enabled", &self.unit])? == "enabled",
+            "deployment mount was not enabled persistently"
+        );
+        let mount = mount_id(&self.native)?;
+        let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+        let flags = mounts
+            .lines()
+            .find(|line| line.split_ascii_whitespace().next() == Some(mount.as_str()))
+            .and_then(|line| line.split_ascii_whitespace().nth(5))
+            .ok_or("deployment mount row missing")?;
+        ensure!(
+            mount_id(&self.backing)? != mount && flags.split(',').any(|flag| flag == "nosuid"),
+            "deployment does not have a dedicated nosuid mount"
+        );
+        Ok(id)
+    }
+}
+
+fn check_generation(
+    world: &World,
+    native: &Path,
+    status: &Value,
+    version: &str,
+    dir: &str,
+) -> Result<(), String> {
+    let api = component(status, "api")?;
+    let unit = api["binding"]["identity"]
+        .as_str()
+        .ok_or("fixture unit is missing")?;
+    let port = api["port"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or("fixture port is missing")?;
+    let path = native.join(dir);
+    let pid = command_stdout("systemctl", &["show", "-P", "MainPID", unit])?
+        .parse::<u32>()
+        .map_err(|e| e.to_string())?;
+    let cwd = PathBuf::from(format!("/proc/{pid}/cwd"));
+    ensure!(
+        http_get_json(port)?["version"] == version
+            && identity(&cwd)? == identity(&path)?
+            && command_stdout("systemctl", &["show", "-P", "WorkingDirectory", unit])?
+                == path.to_string_lossy(),
+        "managed process did not serve its expected native generation"
+    );
+    let admin = command_stdout_as(
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+        &path,
+        "/usr/bin/git",
+        &["rev-parse", "--absolute-git-dir"],
+        &world.base,
+    )?;
+    let admin = Path::new(&admin);
+    ensure!(
+        admin.starts_with(world.repo.join(".git/worktrees"))
+            && fs::read_to_string(admin.join("gitdir"))
+                .is_ok_and(|referrer| Path::new(referrer.trim()) == path.join(".git")),
+        "generation lost its Git worktree backreference"
+    );
+    Ok(())
+}
+
+fn check_git_removal(world: &World) -> Result<(), String> {
+    let list = command_stdout_as(
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+        &world.repo,
+        "/usr/bin/git",
+        &["worktree", "list", "--porcelain"],
+        &world.base,
+    )?;
+    let mut paths = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "));
+    ensure!(
+        paths.next().map(Path::new) == Some(world.repo.as_path()) && paths.next().is_none(),
+        "removed deployment left registered Git worktrees"
+    );
+    Ok(())
+}
+
+pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {
+    let projects = world.state.join("projects");
+    let project = projects.join(SLUG);
+    fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+    fs::set_permissions(&projects, fs::Permissions::from_mode(0o751)).map_err(|e| e.to_string())?;
+    chown_path(&project, world.harness.caller_uid, world.harness.caller_gid)?;
+    let command = command_json(&fixture_command(world, &["http-server-file", "marker.txt"]))?;
+    world.write_config(&format!(
+        r#"schema=2
+[deployment.web]
+source="checkout"
+domain="app"
+components=["api"]
+[deployment.web.component.api]
+type="process"
+command={command}
+port=true
+route=true
+health={{path="/healthz",timeout_seconds=30}}
+"#
+    ))?;
+    world.write_owned("marker.txt", "v1\n")?;
+    world.git(&["add", "."])?;
+    world.git(&["commit", "-qm", "first runtime"])?;
+    let registered = world.call("repository.register", json!({"path":world.repo}))?;
+    let repo = data(&registered)?;
+    let repository = &repo["repository_id"];
+    data(&world.call("project.configure",json!({
+        "expected_revision":0,"name":"Runtime fixture","slug":SLUG,
+        "roots":[{"kind":"source","label":"Primary","path":project}],
+        "repositories":[{"name":"Fixture","repository_id":repository,"physical_repository_ids":[repository]}]
+    }))?)?;
+    let id = DeploymentStore::deployment_id(
+        repo["worktree_id"].as_str().ok_or("missing worktree")?,
+        "web",
+        "checkout",
+    );
+    world.project_runtime = Some(Runtime::new(world, &id)?);
+    let rt = world.project_runtime.as_ref().unwrap();
+    let target = json!({"path":world.repo,"name":"web@checkout"});
+    let first = world.call("deployment.apply", target.clone())?;
+    let first = data(&first)?;
+    ensure!(
+        first["deployment_id"] == id && first["current_generation"] == 1,
+        "wrong initial generation"
+    );
+    let inode = rt.check_mount()?;
+    check_generation(world, &rt.native, first, "v1", "gen-1")?;
+    world.write_owned("marker.txt", "v2\n")?;
+    world.git(&["commit", "-qam", "second runtime"])?;
+    let second = world.call("deployment.apply", target.clone())?;
+    let second = data(&second)?;
+    ensure!(
+        second["current_generation"] == 2
+            && second["previous_generation"] == 1
+            && rt.check_mount()? == inode,
+        "second apply replaced runtime or lost rollback"
+    );
+    check_generation(world, &rt.native, second, "v2", "gen-2")?;
+    let rolled = world.call("deployment.rollback", target.clone())?;
+    let rolled = data(&rolled)?;
+    ensure!(
+        rolled["current_generation"] == 3
+            && rolled["rolled_back_from"] == 2
+            && rt.check_mount()? == inode,
+        "rollback replaced runtime or changed generation identity"
+    );
+    check_generation(world, &rt.native, rolled, "v1", "gen-1")?;
+
+    // Interrupt the boot binding after a clean stop. A native file written
+    // while unmounted must never be covered, even on a manual restart.
+    let by_id = json!({"deployment_id":id});
+    data(&world.call("deployment.stop", by_id.clone())?)?;
+    run_status("systemctl", &["disable", "--now", &rt.unit])?;
+    ensure!(
+        !rt.mounted()? && rt.links().iter().all(|p| absent(p)),
+        "fixture binding is still active"
+    );
+    let unexpected = rt.native.join("unrelated");
+    fs::write(&unexpected, b"preserve").map_err(|e| e.to_string())?;
+    let conflict = world.call("deployment.start", by_id.clone())?;
+    ensure!(
+        error_code(&conflict) == Some("configuration_conflict"),
+        "restart with an occupied mountpoint returned {:?}",
+        error_code(&conflict)
+    );
+    ensure!(
+        !rt.mounted()?
+            && fs::read(&unexpected).is_ok_and(|bytes| bytes == b"preserve")
+            && identity(&rt.backing)? == inode,
+        "restart concealed native data"
+    );
+    fs::remove_file(unexpected).map_err(|e| e.to_string())?;
+    let resumed = world.call("deployment.start", by_id)?;
+    let resumed = data(&resumed)?;
+    ensure!(rt.check_mount()? == inode, "retry replaced the backing");
+    check_generation(world, &rt.native, resumed, "v1", "gen-1")?;
+    data(&world.call(
+        "deployment.remove",
+        json!({"deployment_id":id,"delete_data":true}),
+    )?)?;
+    rt.check_absent()?;
+    check_git_removal(world)?;
+    check_lookup_conflict(world, rt, &project, target)
+}
+
+fn check_lookup_conflict(
+    world: &World,
+    rt: &Runtime,
+    project: &Path,
+    target: Value,
+) -> Result<(), String> {
+    let outside = world.base.join("unrelated");
+    fs::create_dir(&outside).map_err(|e| e.to_string())?;
+    let lookups = project.join("deployments");
+    if absent(&lookups) {
+        fs::create_dir(&lookups).map_err(|e| e.to_string())?;
+    }
+    ensure!(
+        lookups.is_dir() && !lookups.is_symlink(),
+        "invalid lookup parent"
+    );
+    chown_path(&lookups, world.harness.caller_uid, world.harness.caller_gid)?;
+    run_as(
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+        &lookups,
+        "/usr/bin/ln",
+        &[
+            "-sT",
+            outside.to_str().ok_or("invalid fixture path")?,
+            "web",
+        ],
+        &world.base,
+    )?;
+    let mut shared = vec![
+        world.repo.clone(),
+        world.repo.join("marker.txt"),
+        world.state.join("deployments"),
+        lookups,
+        PathBuf::from("/etc/systemd/system"),
+    ];
+    for parent in [
+        world.state.join("deployments/.mount-units"),
+        PathBuf::from("/etc/systemd/system/local-fs.target.wants"),
+    ] {
+        if !absent(&parent) {
+            shared.push(parent);
+        }
+    }
+    let before = shared
+        .iter()
+        .map(|p| identity(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let link_inode = fs::symlink_metadata(&rt.lookup)
+        .map_err(|e| e.to_string())?
+        .ino();
+    let outside_inode = identity(&outside)?;
+    let collision = world.call("deployment.apply", target)?;
+    ensure!(
+        error_code(&collision) == Some("configuration_conflict"),
+        "expected lookup conflict, got {:?}",
+        error_code(&collision)
+    );
+    for (path, old) in shared.iter().zip(before) {
+        ensure!(
+            identity(path)? == old && !path.is_symlink(),
+            "lookup conflict replaced {}",
+            path.display()
+        );
+    }
+    ensure!(
+        fs::read_to_string(world.repo.join("marker.txt")).is_ok_and(|s| s == "v2\n")
+            && fs::symlink_metadata(&rt.lookup).is_ok_and(|st| st.ino() == link_inode)
+            && identity(&outside)? == outside_inode
+            && fs::read_link(&rt.lookup).is_ok_and(|p| p == outside)
+            && fs::read_dir(&outside)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_none(),
+        "a conflicting deployment lookup was followed or overwritten"
+    );
+    fs::remove_file(&rt.lookup).map_err(|e| e.to_string())?;
+    rt.check_absent()?;
+    check_git_removal(world)
+}

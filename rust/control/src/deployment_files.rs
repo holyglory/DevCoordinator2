@@ -184,18 +184,34 @@ impl DeploymentFiles {
 
     /// Only these paths are managed frozen source, independent of source mode.
     pub fn owned_generation(&self, deployment_id: &str, path: &Path) -> Option<u32> {
+        self.checked_generation(deployment_id, path).ok().flatten()
+    }
+
+    /// Missing paths are expected on a retry after partial removal. Invalid
+    /// paths and substituted links must never be treated as already removed.
+    pub(crate) fn checked_generation(
+        &self,
+        deployment_id: &str,
+        path: &Path,
+    ) -> Result<Option<u32>, DeploymentFileError> {
         let generation = path
-            .file_name()?
-            .to_str()?
-            .strip_prefix("gen-")?
-            .parse::<u32>()
-            .ok()?;
-        self.generation_path(deployment_id, generation)
-            .ok()
-            .filter(|expected| expected == path)?;
-        let deployment = self.open_deployment(deployment_id, false).ok()??;
-        open_child_directory(&deployment, path.file_name()?.to_str()?, false, 0o755).ok()??;
-        Some(generation)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("gen-"))
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| {
+                DeploymentFileError::Invalid("invalid recorded generation path".into())
+            })?;
+        if self.generation_path(deployment_id, generation)?.as_os_str() != path.as_os_str() {
+            return Err(DeploymentFileError::Invalid(
+                "recorded generation is outside its deployment".into(),
+            ));
+        }
+        let Some(deployment) = self.open_deployment(deployment_id, false)? else {
+            return Ok(None);
+        };
+        let name = format!("gen-{generation}");
+        Ok(open_child_directory(&deployment, &name, false, 0o755)?.map(|_| generation))
     }
 
     pub fn environment_path(
@@ -777,6 +793,19 @@ impl DeploymentFiles {
             .map_err(|error| DeploymentFileError::Io(error.to_string()))
     }
 
+    /// Static project mounts are retained across boot. Keep both the mount
+    /// root and its environment directory in place, but no deployment data.
+    pub(crate) fn cleanup_mounted_runtime_files(
+        &self,
+        deployment_id: &str,
+    ) -> Result<(), DeploymentFileError> {
+        let deployment = self.open_deployment(deployment_id, false)?.ok_or_else(|| {
+            DeploymentFileError::Io("mounted deployment directory is unavailable".into())
+        })?;
+        open_child_directory(&deployment, "env", true, 0o755)?;
+        clear_directory(&deployment, true)
+    }
+
     pub fn cleanup_runtime_files(&self, deployment_id: &str) -> Result<(), DeploymentFileError> {
         validate_deployment_id(deployment_id)?;
         let Some(root) = open_directory_path(&self.deployments_root, false, 0o755)? else {
@@ -1340,6 +1369,10 @@ fn read_secret(
 }
 
 fn remove_contents(directory: &File) -> Result<(), DeploymentFileError> {
+    clear_directory(directory, false)
+}
+
+fn clear_directory(directory: &File, retain_env: bool) -> Result<(), DeploymentFileError> {
     let mut names = Vec::new();
     let mut entries =
         Dir::read_from(directory).map_err(|error| io_error("list deployment directory", error))?;
@@ -1366,6 +1399,9 @@ fn remove_contents(directory: &File) -> Result<(), DeploymentFileError> {
             Ok(descriptor) => {
                 let child = File::from(descriptor);
                 remove_contents(&child)?;
+                if retain_env && name.as_bytes() == b"env" {
+                    continue;
+                }
                 unix_fs::unlinkat(directory, name.as_c_str(), AtFlags::REMOVEDIR)
                     .map_err(|error| io_error("remove deployment subdirectory", error))?;
             }
@@ -1380,7 +1416,7 @@ fn remove_contents(directory: &File) -> Result<(), DeploymentFileError> {
         .map_err(|error| DeploymentFileError::Io(error.to_string()))
 }
 
-fn fchown(file: &File, uid: u32, gid: u32) -> Result<(), DeploymentFileError> {
+pub(crate) fn fchown(file: &File, uid: u32, gid: u32) -> Result<(), DeploymentFileError> {
     // SAFETY: `file` owns a valid descriptor and fchown does not retain it.
     let result = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
     if result == 0 {
@@ -1574,6 +1610,19 @@ mod tests {
             files.deployment_dir(deployment).unwrap().join("logs/link"),
         )
         .unwrap();
+        let runtime = files.deployment_dir(deployment).unwrap();
+        fs::write(runtime.join("env/old.env"), "stale").unwrap();
+        fs::create_dir(runtime.join("tmp/env")).unwrap();
+        files.cleanup_mounted_runtime_files(deployment).unwrap();
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(runtime.join("env")).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_to_string(outside.join("preserved")).unwrap(),
+            "yes"
+        );
+
+        files.ensure_layout(deployment, uid, gid).unwrap();
+        symlink(&outside, runtime.join("logs/link")).unwrap();
         files.cleanup_runtime_files(deployment).unwrap();
         assert_eq!(
             fs::read_to_string(outside.join("preserved")).unwrap(),

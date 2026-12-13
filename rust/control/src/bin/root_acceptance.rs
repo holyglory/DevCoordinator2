@@ -88,6 +88,7 @@ struct World {
     route_consumer: Option<Child>,
     cleanup_volumes: Vec<String>,
     cleanup_storage_mount_units: Vec<String>,
+    project_runtime: Option<project_runtime::Runtime>,
     cleanup_fixture_units: Vec<String>,
     builder_runtime: Option<tempfile::TempDir>,
     isolated_docker_network: Option<String>,
@@ -138,6 +139,8 @@ mod deployment_diagnostics;
 mod directory_revalidation;
 #[path = "root_acceptance/expired_fixture.rs"]
 mod expired_fixture;
+#[path = "root_acceptance/project_runtime.rs"]
+mod project_runtime;
 #[path = "root_acceptance/request_responsiveness.rs"]
 mod request_responsiveness;
 #[path = "root_acceptance/storage.rs"]
@@ -232,6 +235,7 @@ impl World {
             route_consumer: None,
             cleanup_volumes: Vec::new(),
             cleanup_storage_mount_units: Vec::new(),
+            project_runtime: None,
             cleanup_fixture_units: Vec::new(),
             builder_runtime: None,
             isolated_docker_network: None,
@@ -707,6 +711,11 @@ impl World {
             if let Err(error) = run_status_allow_absent("systemctl", &["stop", &unit]) {
                 failures.push(error);
             }
+        }
+        if let Some(runtime) = self.project_runtime.take()
+            && let Err(error) = runtime.cleanup(&self.base)
+        {
+            failures.push(error);
         }
         for volume in std::mem::take(&mut self.cleanup_volumes) {
             let output = Command::new("docker")
@@ -7606,6 +7615,10 @@ fn cases() -> Vec<Case> {
         (
             "checkout_generations_and_rollback",
             case_checkout_generations_and_rollback,
+        ),
+        (
+            "managed_deployment_runtime",
+            project_runtime::managed_deployment_runtime,
         ),
         (
             "exact_candidate_keeps_data_route_and_rollback",

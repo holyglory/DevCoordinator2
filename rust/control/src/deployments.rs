@@ -1,4 +1,5 @@
 //! Deployment resolution, truthful status, observed control, and route changes.
+mod project_runtime;
 mod recovery;
 mod routing_recovery;
 pub(crate) mod source_rebind;
@@ -1055,6 +1056,7 @@ impl Deployments {
             if matches!(status.state.as_str(), "running" | "completed")
                 && (!route_expected || route_healthy)
             {
+                self.ensure_project_runtime(&target)?;
                 status.unchanged = Some(true);
                 self.refresh_readiness(&target, &mut status)?;
                 return Ok(status);
@@ -1208,6 +1210,7 @@ impl Deployments {
                 "no previous generation retained",
             )
         })?;
+        self.ensure_project_runtime(&target)?;
         let retained = self
             .store
             .generation(&target.deployment_id, previous)?
@@ -1427,6 +1430,9 @@ impl Deployments {
             return Err(ProtocolError::new(blocker.code, blocker.message));
         }
         if matches!(action, "start" | "restart") {
+            // Recover a disabled boot binding before opening saved environments
+            // and before a restart stops any running component.
+            self.ensure_project_runtime(&target)?;
             let stored = self.store.components(&target.deployment_id)?;
             for component in &components {
                 if component.kind == ComponentKind::Process {
@@ -1744,6 +1750,21 @@ impl Deployments {
             ));
         }
         let _busy = self.acquire_busy(&target.deployment_id)?;
+        let runtime = self.verify_runtime_removal(&target)?;
+        let mut generations = self.store.generations(&target.deployment_id)?;
+        // Rollback can give one path several generation numbers. Keep the
+        // latest reference, removing older paths first and the live one last.
+        generations.reverse();
+        let mut seen = HashSet::new();
+        generations.retain(|generation| {
+            !(target.source == "worktree" && generation.path == target.worktree)
+                && seen.insert(generation.path.clone())
+        });
+        for generation in &generations {
+            self.files
+                .checked_generation(&target.deployment_id, &generation.path)
+                .map_err(file_action_error)?;
+        }
         let mut components = target.specification.components.clone();
         components.reverse();
         self.stop_components(&target, &row, &components)?;
@@ -1799,19 +1820,19 @@ impl Deployments {
                     .map_err(runtime_error)?;
             }
         }
-        for generation in self.store.generations(&target.deployment_id)? {
-            self.remove_recorded_generation_path(&target, &generation.path);
+        // Git retains absolute generation paths. Remove the registered
+        // worktrees while the original lookup is still mounted and verified.
+        for generation in generations.into_iter().rev() {
+            self.remove_recorded_generation_path(&target, &generation.path)?;
         }
-        self.store.delete_rows(&target.deployment_id)?;
-        self.routes.publish_current()?;
+        self.cleanup_project_runtime(&target, &runtime)?;
         if delete_data {
             self.files
                 .delete_secrets(&target.deployment_id)
                 .map_err(file_action_error)?;
         }
-        self.files
-            .cleanup_runtime_files(&target.deployment_id)
-            .map_err(file_action_error)?;
+        self.store.delete_rows(&target.deployment_id)?;
+        self.routes.publish_current()?;
         Ok(devcoordinator2_api::results::DeploymentRemoved {
             deployment_id: target.deployment_id,
             removed: true,
@@ -2115,6 +2136,9 @@ impl Deployments {
                     format!("Compose component {component_name:?} has no managed project"),
                 )
             })?;
+        if matches!(action, "start" | "restart") {
+            self.ensure_project_runtime(target)?;
+        }
         let result = (|| {
             if matches!(action, "stop" | "restart") {
                 self.docker
@@ -2681,18 +2705,25 @@ impl Deployments {
         commit: Option<&str>,
         freeze_source: bool,
     ) -> Result<PathBuf, ProtocolError> {
-        self.files
-            .ensure_layout(&target.deployment_id, target.caller_uid, target.caller_gid)
-            .map_err(file_apply_error)?;
-        if target.source == "worktree" && !freeze_source {
+        let checkout = if target.source == "worktree" && !freeze_source {
+            None
+        } else {
+            Some(commit.ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::DeploymentApplyFailed,
+                    "checkout source needs a committed HEAD",
+                )
+            })?)
+        };
+        // The layout helpers create env, logs and scratch space. Bind first,
+        // after preflight and source validation, for both deployment modes.
+        self.ensure_project_runtime(target)?;
+        let Some(commit) = checkout else {
+            self.files
+                .ensure_layout(&target.deployment_id, target.caller_uid, target.caller_gid)
+                .map_err(file_apply_error)?;
             return Ok(target.worktree.clone());
-        }
-        let commit = commit.ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::DeploymentApplyFailed,
-                "checkout source needs a committed HEAD",
-            )
-        })?;
+        };
         self.files
             .allow_checkout_generation_creation(
                 &target.deployment_id,
@@ -2737,16 +2768,24 @@ impl Deployments {
             .remove_generation_tree(&target.deployment_id, generation);
     }
 
-    fn remove_recorded_generation_path(&self, target: &DeploymentTarget, path: &Path) {
-        let Some(generation) = self.files.owned_generation(&target.deployment_id, path) else {
-            return;
-        };
-        let _ =
-            self.git
-                .remove_worktree(&target.worktree, path, target.caller_uid, target.caller_gid);
-        let _ = self
+    fn remove_recorded_generation_path(
+        &self,
+        target: &DeploymentTarget,
+        path: &Path,
+    ) -> Result<(), ProtocolError> {
+        let Some(generation) = self
             .files
-            .remove_generation_tree(&target.deployment_id, generation);
+            .checked_generation(&target.deployment_id, path)
+            .map_err(file_action_error)?
+        else {
+            return Ok(());
+        };
+        self.git
+            .remove_worktree(&target.worktree, path, target.caller_uid, target.caller_gid)
+            .map_err(runtime_error)?;
+        self.files
+            .remove_generation_tree(&target.deployment_id, generation)
+            .map_err(file_action_error)
     }
 
     fn run_build(
@@ -3290,7 +3329,7 @@ impl Deployments {
         if let Some(previous) = retained_previous {
             keep.insert(previous);
         }
-        let protected_paths = self
+        let mut protected_paths = self
             .store
             .generations(&target.deployment_id)?
             .into_iter()
@@ -3298,8 +3337,10 @@ impl Deployments {
             .map(|row| row.path)
             .collect::<HashSet<_>>();
         for stale in self.store.prune_generations(&target.deployment_id, &keep)? {
-            if !protected_paths.contains(&stale.path) {
-                self.remove_recorded_generation_path(target, &stale.path);
+            // Never prune a path reused by a retained rollback. Attempt other
+            // paths only once even if multiple obsolete rows share them.
+            if protected_paths.insert(stale.path.clone()) {
+                let _ = self.remove_recorded_generation_path(target, &stale.path);
             }
         }
         self.store
@@ -6734,6 +6775,7 @@ mod tests {
     }
 
     struct CheckoutGit {
+        fail_removal: Mutex<Option<PathBuf>>,
         snapshot: Mutex<crate::deployment_git::GitSnapshot>,
         snapshots: Mutex<BTreeMap<PathBuf, crate::deployment_git::GitSnapshot>>,
         actions: Mutex<Vec<String>>,
@@ -6743,6 +6785,7 @@ mod tests {
     impl CheckoutGit {
         fn new() -> Self {
             Self {
+                fail_removal: Mutex::new(None),
                 snapshot: Mutex::new(crate::deployment_git::GitSnapshot {
                     commit: Some("a".repeat(40)),
                     dirty: false,
@@ -6813,6 +6856,11 @@ mod tests {
             _caller_uid: u32,
             _caller_gid: u32,
         ) -> Result<(), crate::deployment_git::DeploymentGitError> {
+            if self.fail_removal.lock().unwrap().as_deref() == Some(target) {
+                return Err(crate::deployment_git::DeploymentGitError::Command(
+                    "worktree removal failed".into(),
+                ));
+            }
             self.actions
                 .lock()
                 .unwrap()
@@ -7766,17 +7814,101 @@ image="cache:1"
         );
 
         std::fs::remove_file(&declaration).unwrap();
-        deployments
+
+        // A late assignment to two managed projects must refuse removal
+        // before deleting the live checkout or its generation records.
+        let projects = config.state_dir.join("projects");
+        deployments.database.transaction(|tx| {
+            for slug in ["runtime-a", "runtime-b"] {
+                tx.execute(
+                    "INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by)
+                     VALUES($1,$1,$1,'t','t','test')", [slug],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_sources(project_id,repository_id,name) VALUES($1,$2,'test')",
+                    crate::database::params![slug, first.repository_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id)
+                     VALUES($1,$2,$2)",
+                    crate::database::params![slug, first.repository_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path)
+                     VALUES($1,'main','source','Main',$2),($1,'extra','source','Extra',$3)",
+                    crate::database::params![slug, projects.join(slug).to_str().unwrap(), worktree.to_str().unwrap()],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        let error = deployments
             .remove(None, None, Some(&first.deployment_id), false, &caller)
-            .unwrap();
-        assert!(!first_path.exists());
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfigurationConflict);
+        assert!(first_path.is_dir());
         assert!(
-            git.actions
-                .lock()
+            deployments
+                .store
+                .get(&first.deployment_id)
                 .unwrap()
-                .iter()
-                .any(|action| action.contains("gen-1"))
+                .is_some()
         );
+        // Build roots and source roots outside the project anchor must not
+        // change the original unmounted deployment's cleanup behavior.
+        deployments.database.transaction(|tx| {
+            tx.execute(
+                "UPDATE project_roots SET kind='build' WHERE project_id IN ('runtime-a','runtime-b') AND root_id='main'",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+        // An interrupted second rollback can leave another row using gen-1.
+        // Fail after gen-2 is removed, then retry with and without a changed path.
+        let second_path = first_path.with_file_name("gen-2");
+        assert!(second_path.is_dir());
+        deployments
+            .store
+            .add_generation(
+                &first.deployment_id,
+                4,
+                Some(&"a".repeat(40)),
+                false,
+                &first_path,
+                "rollback",
+            )
+            .unwrap();
+        *git.fail_removal.lock().unwrap() = Some(first_path.clone());
+        let remove = || deployments.remove(None, None, Some(&first.deployment_id), false, &caller);
+        assert!(remove().is_err());
+        assert!(!second_path.exists());
+        assert!(first_path.is_dir());
+        assert!(
+            deployments
+                .store
+                .get(&first.deployment_id)
+                .unwrap()
+                .is_some()
+        );
+        *git.fail_removal.lock().unwrap() = None;
+        std::os::unix::fs::symlink(&first_path, &second_path).unwrap();
+        assert!(remove().is_err());
+        assert!(first_path.is_dir());
+        std::fs::remove_file(&second_path).unwrap();
+        remove().unwrap();
+        assert!(!projects.exists());
+        assert!(!first_path.exists());
+        for path in [&first_path, &second_path] {
+            let removed = format!("remove:{}", path.display());
+            assert_eq!(
+                git.actions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|action| **action == removed)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

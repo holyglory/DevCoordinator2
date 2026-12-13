@@ -66,7 +66,13 @@ relative to those roots, is:
 <source-root>/<project>/
   repos/<repo>/primary/
   repos/<repo>/worktrees/<id>-<intent>/
-  deployments/<deployment>/<generation>/<repo>/
+  deployments/<deployment> -> <state>/deployments/<id>
+
+<source-root>/.deployments/<project>/runtime/<id>/
+  gen-<number>/
+  env/
+  logs/
+  tmp/
 
 <build-root>/<project>/
   builds/
@@ -79,6 +85,32 @@ edits. Feature work belongs in separate worktrees. Current deployment sources
 and the verified rollback generation are retained while they are needed.
 Temporary copies have explicit ownership and a removal path; naming a directory
 `scratch` does not by itself make its contents disposable.
+
+### Managed deployment storage
+
+The installed daemon resolves the physical repository's project membership
+and its registered source root. On first apply it
+creates the runtime under a root-controlled parent outside the writable
+project folder. A persistent `bind,nosuid` mount at the native state path keeps
+Git worktree records, working directories and saved generations valid.
+The project folder contains a shortcut to that path. Two checkouts deploying
+the same name can use an ID suffix to distinguish verified siblings.
+
+The daemon saves each new boot unit under `<state>/deployments/.mount-units/`
+and enables it for `local-fs.target`. An interrupted enable can be retried
+by applying or starting the deployment again. The daemon checks the exact
+unit, backing directory, mount ID and shortcut. It refuses to cover files
+written while a mount was down or replace unrelated project entries.
+Removal unregisters the Git generations before releasing daemon-created
+mounts. Existing host-managed units retain their mount and
+empty environment directory.
+
+Existing nonempty runtimes without a binding still require a separately
+verified relocation. Repositories without a managed project root continue
+using their native runtime. Isolated instances use `<state>/projects` for
+their own project roots.
+
+### Client checkout paths
 
 Git records the physical checkout path. For a client that requires
 `<attachments>/<name>/<repo>`, a dedicated `<name>` link can point to a

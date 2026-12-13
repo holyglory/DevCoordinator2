@@ -504,14 +504,18 @@ Reference args on every command except `list`: `path` (required) plus
   exact missing grant; preflight never supplies it automatically.
 - `deployment.apply` → status (below) after: validate all environment-file
   prerequisites, fingerprint (spec + commit + dirty flag + source digest),
-  reserve ports/domain transactionally, prepare the
-  candidate (clean repository worktree + optional build), start components in
+  reserve ports/domain transactionally, bind the
+  [managed project runtime](project-explorer.md#managed-deployment-storage)
+  before creating files, prepare the candidate (clean repository worktree +
+  optional build) and start components in
   declared order (blue/green for generation-scoped components, in-place for
   stable data-owning ones), prove health, publish the route atomically,
   retire the previous generation in reverse order. Errors:
   `deployment_apply_failed` (detail = JSON of component states; candidate
   components are stopped and removed; nothing is routed), `busy`,
-  `repository_config_invalid`. An identical running specification returns
+  `repository_config_invalid`. Ambiguous project storage, a conflicting
+  lookup or a changed mount returns `configuration_conflict`.
+  An identical running specification returns
   the status with `unchanged: true`.
   Native Compose applies validate every declared service. Finite services are
   recreated for a changed candidate, must exit 0, and produce bounded

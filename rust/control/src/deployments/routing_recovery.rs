@@ -192,6 +192,9 @@ pub(crate) fn restore_route(
                 "saved generation path is missing",
             )
         })?;
+    if state.active_state != "active" {
+        deployments.ensure_project_runtime(&target)?;
+    }
     let environment_file = deployments
         .files
         .environment_path(deployment_id, &component_name, generation)
