@@ -124,11 +124,14 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
     await page.locator('[data-project-option][data-project-id="project-repo-one"]').click();
     const source = page.locator('.pe-overview article a');
     await source.waitFor();
-    for (const width of [832, 761, 390, 1440, 832]) {
+    for (const width of [832, 761, 390, 1440, 999, 1000, 1001, 832]) {
       await page.setViewportSize({width, height:925});
-      verify('a long warning leaves the repository address readable at ' + width, await source.evaluate(link => {
+      if (width === 999) await splitter.press('Home');
+      verify('a long warning leaves the repository address and short branch readable at ' + width, await source.evaluate(link => {
         const article = link.closest('article');
+        const branch = article.querySelector(':scope > span');
         return link.offsetWidth > 200 && link.offsetHeight <= 3 * parseFloat(getComputedStyle(link).lineHeight)
+          && branch.innerText === 'main' && branch.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(branch).lineHeight))
           && article.scrollWidth <= article.clientWidth + 1 && article.innerText.includes('previous data retained');
       }));
     }

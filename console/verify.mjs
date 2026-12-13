@@ -493,7 +493,7 @@ function projectFixture(operation, params, scenario) {
   const permissions={admin:!!scenario.admin,edit:!!scenario.admin,cleanup:!!scenario.admin};
   const source={repository_id:row.source,name:row.name,refresh_state:'fresh',primary_checkout_id:null,permissions};
   if (scenario.sourceWarning) Object.assign(source, {
-    github_url:'https://github.com/example/project-repository', default_branch:'main',
+    github_url:'https://github.com/example/project-repository', default_branch:'main', refresh_state:'failed',
     error:'One or more source observations failed; previous data retained',
   });
   return {ok:true,data:{project:summary(row),revision:1,roots:[],repositories:[source],branches:[],checkouts:[],activity:[],storage:{unmeasured_count:1},permissions,refreshing:false}};
@@ -676,6 +676,7 @@ async function startFakeDaemon(dir) {
       }
       if (scenario.error && cmd !== 'user.whoami') return reply({ ok: false, error: { code: 'internal_error', message: 'simulated daemon fault', detail: '' } });
       if (['project.list','project.status','project.context'].includes(cmd)) return reply(projectFixture(cmd,req.params,scenario));
+      if (cmd === 'project.refresh' && scenario.sourceWarning) return reply({ok:true,data:{job_id:'fixture-refresh',state:'partial'}});
       if (cmd === 'design.sketch.search' || cmd === 'design.sketch.list') return reply({ok:true,data:{sketches:[],nodes:[],has_more:false}});
       if (cmd === 'test.log.catalog' && mutable.failNextLogCatalog) {
         mutable.failNextLogCatalog = false;
@@ -1274,6 +1275,13 @@ async function main() {
       daemon.releaseDelayed();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: repository progress clears after completion', await page.locator('[data-usage-loading]').isHidden());
+      for (const width of [761, 832, 1303]) {
+        await page.setViewportSize({width, height:925});
+        check('usage-only: measured values stay on one line at ' + width, await page.locator('.usage-metric .v').evaluateAll(values =>
+          values.length === 4 && values.every(value => value.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(value).lineHeight))
+            && value.scrollWidth <= value.clientWidth + 1)));
+      }
+      await page.setViewportSize(VIEWPORTS.wide);
       await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: scope control renders for the canonical repository', await page.locator('[data-usage-worktree-scope-toggle]').innerText() === 'Worktree scope · All worktrees');

@@ -85,10 +85,11 @@
 .pe-overview article>*{min-width:0;overflow-wrap:anywhere}
 .pe-overview article>div{flex:1 1 50%}
 .pe-overview article>span{max-width:40%}
+.pe-overview article>div+span{flex-shrink:0;max-width:25%}
 @container (max-width:760px){
   .pe-overview article{flex-wrap:wrap;gap:10px}
   .pe-overview article>div{flex-basis:100%}
-  .pe-overview article>span{max-width:100%}
+  .pe-overview article>div+span,.pe-overview article>span:last-child{max-width:100%}
   .pe-overview article>span:last-child{flex:1 1 16em}
 }
 .pe-overview h3{font-size:16px;margin:0 0 4px}
