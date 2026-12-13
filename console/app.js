@@ -3057,14 +3057,13 @@ function durationMs(value) {
 }
 
 function utcBucket(ms, includeDate = false) {
-  const date = new Date(ms);
-  const time = new Intl.DateTimeFormat(window.DevCoordinatorI18n.locale, {
+  const time = window.DevCoordinatorI18n.date(ms, {
     hour: 'numeric', minute: '2-digit', timeZone: 'UTC',
-  }).format(date);
+  });
   if (!includeDate) return time;
-  const day = new Intl.DateTimeFormat(window.DevCoordinatorI18n.locale, {
+  const day = window.DevCoordinatorI18n.date(ms, {
     month: 'short', day: 'numeric', timeZone: 'UTC',
-  }).format(date);
+  });
   return `${day}, ${time}`;
 }
 
@@ -3392,11 +3391,14 @@ function usagePhaseChart(series, totalCost = null) {
     let y = top + ih;
     const pointTokens = Number(point.total_tokens || 0);
     const proportionalCost = overallCost != null && allTokens > 0 ? overallCost * pointTokens / allTokens : null;
+    const bucket = utcBucket(point.bucket_start_ms, true);
+    const estimate = proportionalCost == null ? 'cost unavailable'
+      : `${window.DevCoordinatorI18n.number(proportionalCost, { style: 'currency', currency: 'USD' })} proportional estimate`;
     return USAGE_PHASES.map((phase) => {
       const value = Number(point.phases?.[phase] || 0);
       if (!value) return '';
       const h = (value / roundedMax) * ih; y -= h;
-      const tooltip = `${utcBucket(point.bucket_start_ms, true)} · ${window.DevCoordinatorI18n.t("common.phase_" + phase)} · ${Number(value).toLocaleString(window.DevCoordinatorI18n.locale)} tokens · ${proportionalCost == null ? 'cost unavailable' : `${new Intl.NumberFormat(window.DevCoordinatorI18n.locale, { style: 'currency', currency: 'USD' }).format(proportionalCost)} proportional estimate`}`;
+      const tooltip = `${bucket} · ${window.DevCoordinatorI18n.t("common.phase_" + phase)} · ${window.DevCoordinatorI18n.number(value)} tokens · ${estimate}`;
       return `<rect tabindex="0" role="button" data-usage-chart-point="${index}" data-usage-chart-start="${point.bucket_start_ms}" data-usage-chart-phase="${esc(phase)}" data-usage-chart-tokens="${value}" data-usage-chart-total="${pointTokens}" data-usage-chart-cost="${proportionalCost == null ? '' : proportionalCost}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${Math.max(.5, h).toFixed(2)}" class="usage-phase-${phase}"><title>${esc(tooltip)}</title></rect>`;
     }).join('');
   }).join('');
@@ -3451,10 +3453,10 @@ function costValue(cost) {
 function costAmount(cost, options = {}) {
   const value = costValue(cost);
   if (value == null || cost?.status === 'unavailable') return '—';
-  return new Intl.NumberFormat(window.DevCoordinatorI18n.locale, {
+  return window.DevCoordinatorI18n.number(value, {
     style: 'currency', currency: 'USD', minimumFractionDigits: value < 0.01 ? 4 : 2,
     maximumFractionDigits: value < 0.01 ? 4 : 2, ...options,
-  }).format(value);
+  });
 }
 
 function costBasis(cost) {

@@ -1319,9 +1319,40 @@ async function main() {
       await delayedUsageRequest;
       await page.locator('[data-usage-loading]').waitFor({ state: 'visible', timeout: 5000 });
       check('usage-only: slow repository reads show progress after one second', await page.locator('[data-usage-loading]').isVisible() && (await page.locator('[data-usage-loading]').innerText()).includes('Loading token usage'));
+      await page.evaluate(() => {
+        const original = Intl.DateTimeFormat;
+        let count = 0;
+        Intl.DateTimeFormat = new Proxy(original, {
+          construct(target, args) {
+            if (args[1]?.timeZone === 'UTC') count++;
+            return Reflect.construct(target, args);
+          },
+        });
+        window.finishCountingDates = () => {
+          Intl.DateTimeFormat = original;
+          return count;
+        };
+      });
       daemon.releaseDelayed();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: repository progress clears after completion', await page.locator('[data-usage-loading]').isHidden());
+      const chart = await page.locator('[data-usage-chart-point]').evaluateAll(points => {
+        const count = window.finishCountingDates();
+        const locale = window.DevCoordinatorI18n.locale;
+        const date = new Intl.DateTimeFormat(locale, { month:'short', day:'numeric', timeZone:'UTC' });
+        const time = new Intl.DateTimeFormat(locale, { hour:'numeric', minute:'2-digit', timeZone:'UTC' });
+        const usd = new Intl.NumberFormat(locale, { style:'currency', currency:'USD' });
+        return { count, points:points.length, matches:points.every(point => {
+          const { usageChartStart, usageChartTokens, usageChartCost } = point.dataset;
+          const stamp = Number(usageChartStart);
+          const title = point.querySelector('title').textContent;
+          return title.startsWith(`${date.format(stamp)}, ${time.format(stamp)} · `)
+            && title.includes(Number(usageChartTokens).toLocaleString(locale) + ' tokens')
+            && title.includes(usageChartCost === '' ? 'cost unavailable' : usd.format(Number(usageChartCost)));
+        }) };
+      });
+      check('usage-only: all stacked bars keep UTC dates, measured tokens and proportional costs', chart.points > 24 && chart.matches);
+      check('usage-only: all stacked bars share a bounded set of UTC date formatters', chart.count <= 4, String(chart.count));
       for (const width of [761, 832, 1303]) {
         await page.setViewportSize({width, height:925});
         check('usage-only: measured values stay on one line at ' + width, await page.locator('.usage-metric .v').evaluateAll(values =>
