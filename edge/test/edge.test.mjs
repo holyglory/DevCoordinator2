@@ -61,16 +61,18 @@ function cookieOf(res, name) {
   return raw ? raw.split(';')[0] : null;
 }
 
-async function signIn() {
-  const start = await get(`/auth/start?rt=${encodeURIComponent('/')}`);
+async function signIn(returnTo = '/') {
+  const start = await get(`/auth/start?${new URLSearchParams({ rt: returnTo })}`);
   assert.equal(start.status, 302);
   const flow = cookieOf(start, 'dc_flow');
   const authorize = await fetch(start.headers.location, { redirect: 'manual' });
   assert.equal(authorize.status, 302);
   const callback = new URL(authorize.headers.get('location'));
+  assert.equal(callback.origin, edge.consoleOrigin);
   const done = await get(`${callback.pathname}${callback.search}`, { cookie: flow });
   assert.equal(done.status, 302, done.body);
-  return cookieOf(done, 'dc2_session');
+  assert.equal(done.headers.location, returnTo);
+  return done;
 }
 
 before(async () => {
@@ -149,7 +151,7 @@ test('missing edge catalog fragments preserve the selected locale and English pl
   assert.equal(request.t('googleSignIn'),'Sign in with Google');
 });
 
-test('public route proxies without sign-in; authenticated route demands sign-in', async () => {
+test('public route proxies directly and protected deployment returns from Console sign-in', async () => {
   await publish([
     { deployment_id: 'd0123456789abcd01', component: 'api', label: 'app', domain: `app.${BASE}`, port: upstreamPort, scheme: 'http', auth: 'authenticated', generation: 1 },
     { deployment_id: 'd0123456789abcd02', component: 'api', label: 'open', domain: `open.${BASE}`, port: upstreamPort, scheme: 'http', auth: 'public', generation: 1 },
@@ -157,9 +159,30 @@ test('public route proxies without sign-in; authenticated route demands sign-in'
   const open = await get('/x?y=1', { host: `open.${BASE}` });
   assert.equal(open.status, 200);
   assert.equal(JSON.parse(open.body).path, '/x?y=1');
-  const closed = await get('/', { host: `app.${BASE}` });
+  const path = '/project/a%20b?view=rtl&path=src%2Ftop.sv&tag=a+b&tag=b';
+  const destination = `http://app.${BASE}:${port}${path}`;
+  const closed = await get(path, { host: `app.${BASE}:${port}` });
   assert.equal(closed.status, 302);
-  assert.match(closed.headers.location, /^\/auth\/login/);
+  const login = new URL(closed.headers.location, destination);
+  const page = await get(login.pathname + login.search, { host: login.host });
+  assert.equal(page.status, 200, 'A signed-out browser must reach the form in one redirect');
+  assert.equal(login.origin, edge.consoleOrigin);
+  assert.equal(login.pathname, '/auth/login');
+  assert.equal(login.searchParams.get('rt'), destination);
+  assert.match(page.body, /<form method="get" action="\/auth\/start">/);
+  const field = page.body.match(/<input type="hidden" name="rt" value="([^"]+)">/);
+  assert.ok(field, 'The form carries the deployment return address');
+  const returnTo = field[1].replaceAll('&amp;', '&');
+  assert.equal(returnTo, destination);
+  const done = await signIn(returnTo);
+  const back = new URL(done.headers.location);
+  const reply = await get(back.pathname + back.search, { host: back.host, cookie: cookieOf(done, 'dc2_session') });
+  assert.equal(reply.status, 200);
+  assert.equal(JSON.parse(reply.body).path, path);
+  assert.equal(JSON.parse(reply.body).who, 'dev@example.test');
+  const alternatePort = port === 8080 ? 8888 : 8080;
+  const otherHost = await get('/', { host: `app.${BASE}:${alternatePort}` });
+  assert.equal(new URL(otherHost.headers.location).searchParams.get('rt'), `http://app.${BASE}:${port}/`);
   const missing = await get('/', { host: `nope.${BASE}` });
   assert.equal(missing.status, 404);
   assert.ok(missing.body.includes(`<code>nope.${BASE}</code>`));
@@ -170,7 +193,7 @@ test('sign-in admits the invited identity via the daemon and enforces grants per
   const anonymousConsole = await get('/');
   assert.equal(anonymousConsole.status, 302);
   assert.ok(!anonymousConsole.body.includes(CONSOLE_DOCUMENT));
-  const session = await signIn();
+  const session = cookieOf(await signIn(), 'dc2_session');
   assert.ok(session, 'session cookie issued');
   const consoleDocument = await get('/', { cookie: session });
   assert.equal(consoleDocument.status, 200);
@@ -295,7 +318,7 @@ test('malformed, stale, or tampered route documents never clear served routes', 
 });
 
 test('disconnecting a Console event wait closes the daemon subscription', async () => {
-  const session = await signIn();
+  const session = cookieOf(await signIn(), 'dc2_session');
   let receivedResolve; let closedResolve;
   const received = new Promise((resolve) => { receivedResolve = resolve; });
   const closed = new Promise((resolve) => { closedResolve = resolve; });

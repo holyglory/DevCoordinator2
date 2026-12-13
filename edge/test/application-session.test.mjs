@@ -88,16 +88,19 @@ test('PWA static assets bypass the edge redirect while application routes stay p
   }
   const protectedResponse = await request('/api/auth/me', { edgeCookie: '' });
   assert.equal(protectedResponse.status, 302);
-  assert.match(protectedResponse.headers.location, /^\/auth\/login/);
+  assert.equal(protectedResponse.headers.location,
+    `${edge.consoleOrigin}/auth/login?rt=${encodeURIComponent(`http://app.example.test:${port}/api/auth/me`)}`);
 });
 
-test('public application authentication routes reach the application', async () => {
+test('public and authorized protected application authentication routes reach the application', async () => {
   for (const route of ['/auth/google/start', '/auth/google/callback', '/auth/sign-out']) {
-    const response = await request(route, { host: 'public.example.test', edgeCookie: '' });
-    assert.equal(response.status, 200, `${route}: ${response.body}`);
-    assert.deepEqual(JSON.parse(response.body), { applicationRoute: route });
-    assert.equal(response.headers.location, undefined);
-    assert.deepEqual(response.headers['set-cookie'], ['kaizen_session=application-owned; Path=/']);
+    for (const options of [{ host: 'public.example.test', edgeCookie: '' }, { host: 'app.example.test' }]) {
+      const response = await request(route, options);
+      assert.equal(response.status, 200, `${route}: ${response.body}`);
+      assert.deepEqual(JSON.parse(response.body), { applicationRoute: route });
+      assert.equal(response.headers.location, undefined);
+      assert.deepEqual(response.headers['set-cookie'], ['kaizen_session=application-owned; Path=/']);
+    }
   }
 });
 
@@ -132,5 +135,7 @@ test('application denial and public-route challenges keep their original meaning
 
 test('an application session alone cannot bypass the edge access boundary', async () => {
   const response = await request('/api/auth/me', { edgeCookie: '', appCookie: 'kaizen_session=valid' });
-  assert.equal(response.status, 302); assert.match(response.headers.location, /^\/auth\/login/);
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.location,
+    `${edge.consoleOrigin}/auth/login?rt=${encodeURIComponent(`http://app.example.test:${port}/api/auth/me`)}`);
 });

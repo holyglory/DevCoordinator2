@@ -54,7 +54,7 @@ test('ordinary browser reload replaces assets and manifest-mapped auth messages'
     // intercepted requests or message substitutes. Namespace IDs stay stable
     // when the manifest maps them to a credential-safe asset basename.
     await fs.cp(new URL('../../console/locales/', import.meta.url), path.join(directory, 'locales'), { recursive: true });
-    for (const file of ['i18n.mjs', 'i18n-core.mjs']) {
+    for (const file of ['i18n.mjs', 'i18n-core.mjs', 'navigation.js']) {
       await fs.copyFile(new URL('../../console/' + file, import.meta.url), path.join(directory, file));
     }
     await fs.writeFile(path.join(directory, 'index.html'), '<!doctype html><meta charset="utf-8"><title>Auth message fixture</title><header><div class="who"></div></header><main id="message"></main><script type="module">import { i18n } from "/i18n.mjs"; await i18n.ready; await i18n.ensure("auth"); i18n.text(document.querySelector("#message"), "auth.googleSignIn"); window.authReady = true;</script>');

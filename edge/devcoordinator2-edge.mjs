@@ -356,7 +356,15 @@ export async function createEdge(config, { log = console } = {}) {
       ? { allowed: true, role: 'static-asset' }
       : authorize(doc, route, identity?.email || null, localAgent);
     if (!decision.allowed) {
-      if (!identity) return redirect(res, `/auth/login?rt=${encodeURIComponent(url.pathname + url.search)}`);
+      if (!identity) {
+        // Only the Console serves edge sign-in. Return to the matched deployment
+        // on this listener, even if the request supplied a different Host port.
+        const back = new URL(consoleOrigin);
+        back.hostname = route.domain;
+        back.pathname = url.pathname;
+        back.search = url.search;
+        return redirect(res, `${consoleOrigin}/auth/login?rt=${encodeURIComponent(back.href)}`);
+      }
       return writePage(res, pages.forRequest(req).renderDenied({ email: identity.email, resource: host, sessionSet: true }));
     }
     return proxy.forward(req, res, target(route, host, identity, localAgent, publicProjectAsset));
