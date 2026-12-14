@@ -1118,26 +1118,44 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
 
     // Queue admission does not freeze the expiry. The last instant of validity
     // also cannot authorize deletion after the native probes consume it.
-    for offset in [1, 0] {
+    // The third case reproduces a measured delay after successful admission.
+    let freshness = crate::storage::SAFETY_FRESH_MS;
+    for (admission_delay_ms, queue_delay_ms) in
+        [(0, freshness + 1), (0, freshness), (46_658, 1_672_930)]
+    {
         let queued = CheckoutFixture::new();
         fs::write(queued.checkout.join("draft"), "unfinished").unwrap();
         let plan = queued.plan();
         let approval = queued.approve(&plan);
+        let admitted_at = plan.created_at_ms + admission_delay_ms;
+        queued.now.store(admitted_at, Ordering::SeqCst);
         let job = queued
             .service
             .checkout_remove_start(queued.start(&plan, Some(approval.receipt_id)), &caller())
             .unwrap();
-        queued
-            .now
-            .store(plan.expires_at_ms + offset, Ordering::SeqCst);
+        assert_eq!(job.job.created_at_ms, admitted_at);
+        assert!(job.job.started_at_ms.is_none());
+        let executed_at = admitted_at + queue_delay_ms;
+        queued.now.fetch_add(queue_delay_ms, Ordering::SeqCst);
         queued
             .storage
             .execute_queued_job_for_fixture(&job.job.job_id)
             .unwrap();
-        let (completed, _) = queued
+        let (completed, original) = queued
             .storage
             .checkout_job("product", &job.job.job_id)
             .unwrap();
+        assert_eq!(completed.job_id, job.job.job_id);
+        assert_eq!(completed.plan_id.as_ref(), Some(&plan.plan_id));
+        assert_eq!(original.public.created_at_ms, plan.created_at_ms);
+        assert_eq!(original.public.expires_at_ms, plan.expires_at_ms);
+        assert_eq!(completed.created_at_ms, admitted_at);
+        assert_eq!(completed.started_at_ms, Some(executed_at));
+        assert_eq!(completed.completed_at_ms, Some(executed_at));
+        assert_eq!(completed.reclaimed_bytes, 0);
+        assert_eq!(completed.receipts.len(), 1);
+        assert_ne!(completed.receipts[0].status, "removed");
+        assert!(completed.receipts[0].removed_at_ms.is_none());
         assert_eq!(completed.receipts[0].code.as_deref(), Some("plan_expired"));
         assert_eq!(
             fs::read_to_string(queued.checkout.join("draft")).unwrap(),
