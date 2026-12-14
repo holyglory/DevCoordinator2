@@ -164,6 +164,8 @@ enum TokenField {
 #[derive(Default)]
 struct SourceReport {
     counts_deferred: bool,
+    // A compact fallback belongs to the same source as its pending detail.
+    pending_detail: bool,
     loading: Option<UsageLoading>,
     source_snapshot: Option<devcoordinator2_api::results::UsageSourceSnapshot>,
     supplied_cost: Option<UsageCost>,
@@ -836,40 +838,6 @@ impl CodexUsage {
                             .map(|selection| selection.include_unassigned),
                     ) {
                         Ok(report) => reports.push((source.uid, report)),
-                        Err(reason) if reason == "mapping_unavailable" && resolve_missing => {
-                            self.delete_link(source.uid, &repository.repository_id)?;
-                            match self
-                                .repository_key_until(
-                                    source,
-                                    repository,
-                                    now_ms,
-                                    true,
-                                    source_deadline,
-                                )
-                                .and_then(|key| {
-                                    self.read_source(
-                                        source,
-                                        &key,
-                                        start_ms,
-                                        end_ms,
-                                        bucket_ms,
-                                        bucket_count,
-                                        deadline,
-                                        projection,
-                                        &rate_cards.cards,
-                                        selection.as_ref().and_then(|selection| {
-                                            selection.source_keys.get(&source.uid)
-                                        }),
-                                        selection
-                                            .as_ref()
-                                            .map(|selection| selection.include_unassigned),
-                                    )
-                                    .map_err(source_error)
-                                }) {
-                                Ok(report) => reports.push((source.uid, report)),
-                                Err(error) => increment(&mut failures, &error.message),
-                            }
-                        }
                         Err(reason) => {
                             if collector_api::is_pending(&reason) {
                                 let candidate = if matches!(projection, Projection::Headline) {
@@ -899,21 +867,7 @@ impl CodexUsage {
                                         end_ms,
                                     )
                                 };
-                                loading = match (loading.take(), candidate) {
-                                    (None, candidate) => candidate,
-                                    (Some(existing), Some(candidate)) => Some(UsageLoading {
-                                        state: if existing.state == candidate.state {
-                                            existing.state
-                                        } else {
-                                            "reading".into()
-                                        },
-                                        elapsed_ms: existing.elapsed_ms.max(candidate.elapsed_ms),
-                                        estimated_remaining_ms: None,
-                                        estimate_samples: 0,
-                                        estimate_basis: None,
-                                    }),
-                                    (existing, None) => existing,
-                                };
+                                merge_loading(&mut loading, candidate);
                             }
                             // The compact contract has no worktree attribution. A
                             // measured repository prefix may stand in for delayed
@@ -937,8 +891,9 @@ impl CodexUsage {
                                     source_deadline,
                                 )
                             {
+                                headline.pending_detail = collector_api::is_pending(&reason);
                                 if let Some(snapshot) = &mut headline.snapshot {
-                                    snapshot.refresh_failed |= !collector_api::is_pending(&reason);
+                                    snapshot.refresh_failed |= !headline.pending_detail;
                                 }
                                 reports.push((source.uid, headline));
                                 detail_unavailable += 1;
@@ -1025,51 +980,53 @@ impl CodexUsage {
         &self,
         source: &CodexUsageSource,
         repository: &RepositoryRecord,
-        now_ms: u64,
+        _now_ms: u64,
         resolve_missing: bool,
         deadline: Instant,
     ) -> Result<String, ProtocolError> {
         if !has_usage_v2_manifest(source) {
             return Err(source_error("legacy_source_unsupported"));
         }
-        let uid = source.uid;
-        let repository_id = repository.repository_id.clone();
-        let cached = self.authority.read(move |connection| {
-            connection.query_row("SELECT codex_repository_id FROM codex_usage_repository_links WHERE source_uid=$1 AND repository_id=$2 AND source_schema=3 AND taxonomy_version=1", crate::database::params![uid,repository_id], |row| row.get::<_,String>(0)).optional().map_err(DatabaseError::from)
-        }).map_err(database_error)?.filter(|key| valid_repository_key(key));
-        if let Some(key) = cached {
-            return Ok(key);
-        }
-        if !resolve_missing {
-            return Err(source_error("mapping_pending"));
-        }
-        let key = collector_api::repository_identity(
-            source,
-            &repository.root_path,
-            deadline.min(Instant::now() + collector_api::API_BUDGET),
-        )
-        .map_err(source_error)?;
-        let resolved_at = self.timestamp()?;
-        let repository_id = repository.repository_id.clone();
-        self.authority.transaction(|tx| {
-            tx.execute("INSERT INTO codex_usage_repository_links(source_uid,repository_id,codex_repository_id,source_schema,taxonomy_version,resolved_at) VALUES($1,$2,$3,3,1,$4) ON CONFLICT(source_uid,repository_id) DO UPDATE SET codex_repository_id=EXCLUDED.codex_repository_id,source_schema=3,taxonomy_version=1,resolved_at=EXCLUDED.resolved_at", crate::database::params![uid,repository_id,key,resolved_at])?;
-            Ok(())
-        }).map_err(database_error)?;
-        let _ = now_ms;
-        Ok(key)
+        self.api
+            .verified_repository_key(source, repository, resolve_missing, deadline, |key| {
+                self.save_repository_link(source.uid, repository, key)
+            })
     }
 
-    fn delete_link(&self, uid: u32, repository_id: &str) -> Result<(), ProtocolError> {
-        let repository_id = repository_id.to_owned();
-        self.authority
-            .transaction(move |transaction| {
-                transaction.execute(
-                    "DELETE FROM codex_usage_repository_links WHERE source_uid=$1 AND repository_id=$2",
-                    crate::database::params![uid,repository_id],
-                )?;
-                Ok(())
-            })
-            .map_err(database_error)
+    fn save_repository_link(
+        &self,
+        uid: u32,
+        repository: &RepositoryRecord,
+        key: &str,
+    ) -> Result<(), ProtocolError> {
+        let repository_id = repository.repository_id.clone();
+        let cached = self.authority.read(move |connection| {
+            connection.query_row(
+                "SELECT codex_repository_id FROM codex_usage_repository_links
+                 WHERE source_uid=$1 AND repository_id=$2 AND source_schema=3 AND taxonomy_version=1",
+                crate::database::params![uid,repository_id], |row| row.get::<_,String>(0)
+            ).optional().map_err(DatabaseError::from)
+        }).map_err(database_error)?;
+        if cached.as_deref() == Some(key) {
+            return Ok(());
+        }
+        let resolved_at = self.timestamp()?;
+        let repository_id = repository.repository_id.clone();
+        // A relocation can finish while the identity RPC is in flight.
+        // Never let an old request replace the new root's link.
+        let root = repository.root_path.to_string_lossy();
+        let changed = self.authority.transaction(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO codex_usage_repository_links(source_uid,repository_id,codex_repository_id,source_schema,taxonomy_version,resolved_at)
+                 SELECT $1,repository_id,$3,3,1,$4 FROM repositories WHERE repository_id=$2 AND root_path=$5
+                 ON CONFLICT(source_uid,repository_id) DO UPDATE SET codex_repository_id=EXCLUDED.codex_repository_id,source_schema=3,taxonomy_version=1,resolved_at=EXCLUDED.resolved_at",
+                crate::database::params![uid,repository_id,key,resolved_at,root.as_ref()],
+            )?)
+        }).map_err(database_error)?;
+        if changed == 0 {
+            return Err(source_error("mapping_unavailable"));
+        }
+        Ok(())
     }
 
     fn resolve_worktree_selection(
@@ -1578,6 +1535,18 @@ fn add_coverage(
     Ok(())
 }
 
+fn merge_loading(loading: &mut Option<UsageLoading>, candidate: Option<UsageLoading>) {
+    let Some(candidate) = candidate else { return };
+    if let Some(existing) = loading {
+        if existing.state != candidate.state {
+            existing.state = "reading".into();
+        }
+        existing.elapsed_ms = existing.elapsed_ms.max(candidate.elapsed_ms);
+    } else {
+        *loading = Some(candidate);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn combine(
     repository: &RepositoryRecord,
@@ -1588,7 +1557,7 @@ fn combine(
     bucket_count: usize,
     reports: &[(u32, SourceReport)],
     failures: BTreeMap<String, u64>,
-    loading: Option<UsageLoading>,
+    mut loading: Option<UsageLoading>,
     configured: usize,
 ) -> UsageRepository {
     let mut tokens = BTreeMap::new();
@@ -1621,9 +1590,25 @@ fn combine(
     let mut freshest = None;
     let mut contributed = 0_usize;
     let mut report_has_gaps = false;
+    // Count pending reads even when an identity or timing lookup is missing.
+    let mut pending_sources = failures
+        .iter()
+        .filter(|(reason, _)| collector_api::is_pending(reason))
+        .map(|(_, count)| *count)
+        .sum::<u64>();
     let mut schemas = BTreeSet::new();
     let mut taxonomies = BTreeSet::new();
     for (uid, report) in reports {
+        // A saved report can be refreshing even though it supplied data.
+        if !report.pending_detail
+            && report
+                .coverage_events
+                .keys()
+                .any(|reason| collector_api::is_pending(reason))
+        {
+            pending_sources += 1;
+            merge_loading(&mut loading, report.loading.clone());
+        }
         schemas.insert(report.database_schema);
         taxonomies.insert(report.taxonomy_version);
         for category in &report.unavailable_tokens {
@@ -2009,9 +1994,18 @@ fn combine(
         .iter()
         .filter_map(|(_, report)| report.snapshot.as_ref())
         .collect::<Vec<_>>();
-    let pending = failures
-        .keys()
-        .any(|reason| collector_api::is_pending(reason));
+    let pending = pending_sources != 0;
+    if pending_sources > 1
+        && let Some(progress) = &mut loading
+    {
+        // One source's timing profile cannot predict completion for the set.
+        progress.estimated_remaining_ms = None;
+        progress.estimate_samples = 0;
+        progress.estimate_basis = None;
+        if progress.state == "estimate_exceeded" {
+            progress.state = "reading".into();
+        }
+    }
     let snapshot =
         (!snapshots.is_empty() || pending).then(|| devcoordinator2_api::results::UsageSnapshot {
             updated_at_ms: snapshots.iter().filter_map(|s| s.updated_at_ms).min(),
@@ -2036,11 +2030,7 @@ fn combine(
                 .filter_map(|(_, report)| report.source_snapshot.clone())
                 .collect(),
             snapshot,
-            loading: loading.or_else(|| {
-                reports
-                    .iter()
-                    .find_map(|(_, report)| report.loading.clone())
-            }),
+            loading,
             state: coverage_state.clone(),
             has_gaps: coverage_state != CoverageState::Complete,
             configured_collectors: u32::try_from(configured).unwrap_or(u32::MAX),

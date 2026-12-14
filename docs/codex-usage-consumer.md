@@ -15,10 +15,15 @@ a collector available: the response must also have the negotiated version,
 format, scope, exact UTC window and consistent snapshot metadata.
 
 `localUsage/repositoryIdentity` resolves the producer's opaque repository key
-for a registered local checkout. The path travels only as private IPC input;
-it is not retained in normal usage records or returned in reports. Existing
-repository mappings may be refreshed through this API. A retired source or an
-unsupported capability remains a separately identified unavailable collector.
+for a registered local checkout. The path stays private and never appears in
+normal usage records or reports. On the first read after a restart or a
+checkout move, the consumer confirms the key for the current root with the
+producer. A saved key can still return a valid report for an old root.
+The consumer reuses a recent confirmation only for the same source, repository
+and root. If confirmation fails, the read stays unavailable. Updating a link
+leaves the observations for the old root under their original key.
+A retired source or an unsupported capability remains a separately identified
+unavailable collector.
 
 The summary keeps the existing `generatedAt`, `report` and `snapshot` envelope.
 Its additive fields identify contract version 1 and source `usage-v2`. The
@@ -132,6 +137,10 @@ phases or outcomes. Diagnostic operation-interval sums remain separate snapshot
 metadata and are never substituted for any union.
 
 Cost availability reasons retain their bounded content-free labels and counts.
+A producer can return an unknown processing tier for an empty period. This is
+valid only when pricing is unavailable and there are no prices, priced
+observations or rate card references. A successful read with no observations
+leaves the period unobserved, with null token and cost totals.
 Pricing observations and unique model requests remain distinct units: the
 repository request total comes from its matching rich report, while unknown
 priced/unpriced request counts are null when only observation counts exist.
@@ -270,13 +279,18 @@ refresh. Only a failed source state or an actual refresh error marks failure.
 
 While an owned source query is running, `coverage.loading` may report
 `waiting_for_source`, `reading`, or `estimate_exceeded`, with elapsed time and
-an optional `estimated_remaining_ms`. The estimate is present only after three
-recent successful reads with the same source, repository, selection, binding,
-workstream, and window class; it uses a bounded median and is labeled with
-`recent_comparable_source_reads`. A first read, a queued read, or an unrelated
-scope keeps the estimate unknown. The five-minute source deadline is a timeout
-boundary, never an ETA. Loading clears when the owned read completes, even when
-the producer reports stale publication or partial coverage.
+an optional `estimated_remaining_ms`. A single pending source can supply an
+estimate after three recent successful reads with the same source, repository,
+selection, binding, workstream, and window class. The estimate uses a bounded
+median labeled `recent_comparable_source_reads`. Each repository confirmation
+belongs to a specific account, source socket and checkout root. If several
+sources are still reading, the response omits the estimate even when only one
+timing profile is available.
+A compact summary and its pending detailed read count as one source.
+A first read, a queued read, or an unrelated scope also has no estimate.
+The five-minute deadline limits how long the source may take. Loading clears
+when the owned read completes, even if the producer reports stale publication
+or partial coverage.
 
 An outer display-cache refresh uses the existing snapshot stage
 `cache_refresh` while its owned loader is active. This distinguishes it from

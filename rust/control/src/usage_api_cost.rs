@@ -36,6 +36,13 @@ struct WireSourceCost {
 impl<'de> Deserialize<'de> for SourceCost {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = WireSourceCost::deserialize(deserializer)?;
+        // Check the original shape before decoding inexact zeroes into
+        // missing prices or dropping the separate reasoning component.
+        let has_component_prices = value.input_usd_micros.is_some()
+            || value.cached_input_usd_micros.is_some()
+            || value.cache_write_usd_micros.is_some()
+            || value.output_usd_micros.is_some()
+            || value.reasoning_usd_micros.is_some();
         let [input, cached, write, output] = decode_cost_components(
             &value.status,
             [
@@ -56,6 +63,7 @@ impl<'de> Deserialize<'de> for SourceCost {
             currency: value.currency,
             status: value.status,
             processing_tier: value.processing_tier,
+            has_component_prices,
             estimated_usd_micros: value.estimated_usd_micros,
             input_usd_micros: input,
             cached_input_usd_micros: cached,

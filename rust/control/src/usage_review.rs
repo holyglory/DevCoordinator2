@@ -91,23 +91,7 @@ impl CodexUsage {
                             start_ms,
                             end_ms,
                         );
-                        loading = match (loading.take(), candidate) {
-                            (None, candidate) => candidate,
-                            (Some(existing), Some(candidate)) => {
-                                Some(devcoordinator2_api::results::UsageLoading {
-                                    state: if existing.state == candidate.state {
-                                        existing.state
-                                    } else {
-                                        "reading".into()
-                                    },
-                                    elapsed_ms: existing.elapsed_ms.max(candidate.elapsed_ms),
-                                    estimated_remaining_ms: None,
-                                    estimate_samples: 0,
-                                    estimate_basis: None,
-                                })
-                            }
-                            (existing, None) => existing,
-                        };
+                        merge_loading(&mut loading, candidate);
                     }
                     increment(&mut failures, &reason)
                 }

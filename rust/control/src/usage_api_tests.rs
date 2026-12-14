@@ -586,6 +586,19 @@ fn repository_continuations_wake_after_short_occupied_source() {
             display_name: "Project Alpha".into(),
             root_path: fixture.repository.clone(),
         };
+        // Simulate a request whose checkout moved before the lookup finished.
+        // A refused write must leave the next reader with no confirmed link.
+        let obsolete = RepositoryRecord {
+            root_path: root.join("before-move"),
+            ..repository.clone()
+        };
+        for (resolve, expected) in [(true, "mapping_unavailable"), (false, "mapping_pending")] {
+            let error = usage
+                .usage
+                .repository_key(&peer.source, &obsolete, START + WEEK, resolve)
+                .unwrap_err();
+            assert_eq!(error.message, expected);
+        }
         usage
             .usage
             .repository_key(&peer.source, &repository, START + WEEK, true)
@@ -754,6 +767,37 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     mixed["report"]["cost"] = mixed_source_cost;
     let mixed_summary: Summary = serde_json::from_value(mixed).unwrap();
     validate(&mixed_summary, Some(KEY), 10, 20).unwrap();
+    let empty = crate::usage_api_fixture::empty_response(
+        &json!({"repositoryKey":KEY,"fromAt":0,"toAt":20}),
+        20,
+    );
+    for (field, bad) in [
+        ("status", json!("complete")),
+        ("status", json!("partial")),
+        ("processingTier", json!("unsupported")),
+        ("pricedObservations", json!(1)),
+        ("rateCardRefs", json!(["fixture-standard"])),
+        ("estimatedUsdMicros", json!(0)),
+        ("inputUsdMicros", json!(0)),
+        ("cachedInputUsdMicros", json!(0)),
+        ("cacheWriteUsdMicros", json!(0)),
+        ("outputUsdMicros", json!(0)),
+        ("reasoningUsdMicros", json!(1)),
+        (
+            "reasoningUsdMicros",
+            json!({"exact":null,"measured":0,"unknown":1}),
+        ),
+    ] {
+        let mut malformed = empty.clone();
+        malformed["report"]["cost"][field] = bad;
+        if let Ok(summary) = serde_json::from_value::<Summary>(malformed) {
+            assert_eq!(
+                validate(&summary, Some(KEY), 0, 20).unwrap_err(),
+                "api_contract_unsupported",
+                "{field}"
+            );
+        }
+    }
     let review_cost = serde_json::to_value(UsageCost {
         status: "partial".into(),
         basis: "api_equivalent".into(),
@@ -1551,7 +1595,40 @@ fn source_loading_reports_unknown_estimate_overrun_and_completion_for_exact_scop
     )
     .unwrap()
     .source_report(Some(KEY), TokenBuckets::Aggregate, None, true);
-    assert_eq!(displayed.loading, Some(estimated));
+    assert_eq!(displayed.loading, Some(estimated.clone()));
+    let repository = RepositoryRecord {
+        repository_id: "project-alpha".into(),
+        display_name: "Project Alpha".into(),
+        root_path: directory.path().into(),
+    };
+    let mut reports = [(peer.source.uid, displayed)];
+    for fallback in [false, true] {
+        // A saved read plus a second pending peer has no combined estimate.
+        // A prefix and its own pending detail count as a single source.
+        reports[0].1.pending_detail = fallback;
+        let progress = combine(
+            &repository,
+            UsageRange::Hours24,
+            20,
+            10,
+            10,
+            1,
+            &reports,
+            BTreeMap::from([("api_refresh_pending".into(), 1)]),
+            fallback.then_some(estimated.clone()),
+            2,
+        )
+        .coverage
+        .loading
+        .unwrap();
+        if fallback {
+            assert_eq!(progress, estimated);
+        } else {
+            assert_eq!(progress.estimated_remaining_ms, None);
+            assert_eq!(progress.estimate_samples, 0);
+            assert!(progress.estimate_basis.is_none());
+        }
+    }
     assert!(
         api.loading_for(&peer.source, Some(KEY), None, true, None, &[], 11, 20)
             .is_none()
@@ -1873,6 +1950,20 @@ fn performance_loading_keeps_unknown_sources_unknown_and_clears_after_publicatio
         },
     );
     let pending = read();
+    // The two peers have distinct sockets under one UID. Evict one
+    // confirmation while the busy peer cannot accept another identity RPC.
+    {
+        let mut state = usage.usage.api.0.0.lock().unwrap();
+        assert_eq!(state.repository_links.len(), 2);
+        let sibling = &peers[1].source;
+        let key = (
+            sibling.uid,
+            sibling.api_socket.clone().unwrap(),
+            repository.repository_id.clone(),
+        );
+        assert!(state.repository_links.remove(&key).is_some());
+    }
+    let missing = read();
     for release in releases {
         release.release();
     }
@@ -1883,6 +1974,14 @@ fn performance_loading_keeps_unknown_sources_unknown_and_clears_after_publicatio
         "one trained source cannot establish completion for an untrained sibling"
     );
     assert_eq!(loading.estimate_samples, 0);
+    assert_eq!(missing.coverage.unavailable_reasons["api_source_busy"], 1);
+    let missing = missing.coverage.loading.unwrap();
+    assert_eq!(
+        missing.estimated_remaining_ms, None,
+        "a missing timing lookup must not expose the other source's estimate"
+    );
+    assert_eq!(missing.estimate_samples, 0);
+    assert!(missing.estimate_basis.is_none());
     let complete = read();
     assert_eq!(complete.totals.total_tokens, Some(270));
     assert!(
