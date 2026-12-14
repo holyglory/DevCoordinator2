@@ -103,7 +103,7 @@ struct State {
     cold_waiters: HashMap<String, ColdWaiter>,
     profiles: HashMap<String, ProfileHistory>,
     headline_capabilities: HashMap<PathBuf, HeadlineCapability>,
-    repository_links: HashMap<(u32, String), ConfirmedLink>,
+    repository_links: HashMap<(u32, PathBuf, String), ConfirmedLink>,
 }
 struct ConfirmedLink {
     socket: SocketIdentity,
@@ -892,7 +892,7 @@ impl CollectorApi {
             .as_ref()
             .ok_or_else(|| source_error("api_not_configured"))?;
         let socket = socket_identity(path).ok_or_else(|| source_error("api_socket_unavailable"))?;
-        let id = (source.uid, repository.repository_id.clone());
+        let id = (source.uid, path.clone(), repository.repository_id.clone());
         {
             let mut state = self.0.0.lock().map_err(|_| source_error("api_busy"))?;
             if let Some(link) = state.repository_links.get(&id)

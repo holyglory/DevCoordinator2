@@ -164,6 +164,8 @@ enum TokenField {
 #[derive(Default)]
 struct SourceReport {
     counts_deferred: bool,
+    // A compact fallback belongs to the same source as its pending detail.
+    pending_detail: bool,
     loading: Option<UsageLoading>,
     source_snapshot: Option<devcoordinator2_api::results::UsageSourceSnapshot>,
     supplied_cost: Option<UsageCost>,
@@ -865,21 +867,7 @@ impl CodexUsage {
                                         end_ms,
                                     )
                                 };
-                                loading = match (loading.take(), candidate) {
-                                    (None, candidate) => candidate,
-                                    (Some(existing), Some(candidate)) => Some(UsageLoading {
-                                        state: if existing.state == candidate.state {
-                                            existing.state
-                                        } else {
-                                            "reading".into()
-                                        },
-                                        elapsed_ms: existing.elapsed_ms.max(candidate.elapsed_ms),
-                                        estimated_remaining_ms: None,
-                                        estimate_samples: 0,
-                                        estimate_basis: None,
-                                    }),
-                                    (existing, None) => existing,
-                                };
+                                merge_loading(&mut loading, candidate);
                             }
                             // The compact contract has no worktree attribution. A
                             // measured repository prefix may stand in for delayed
@@ -903,8 +891,9 @@ impl CodexUsage {
                                     source_deadline,
                                 )
                             {
+                                headline.pending_detail = collector_api::is_pending(&reason);
                                 if let Some(snapshot) = &mut headline.snapshot {
-                                    snapshot.refresh_failed |= !collector_api::is_pending(&reason);
+                                    snapshot.refresh_failed |= !headline.pending_detail;
                                 }
                                 reports.push((source.uid, headline));
                                 detail_unavailable += 1;
@@ -1546,6 +1535,18 @@ fn add_coverage(
     Ok(())
 }
 
+fn merge_loading(loading: &mut Option<UsageLoading>, candidate: Option<UsageLoading>) {
+    let Some(candidate) = candidate else { return };
+    if let Some(existing) = loading {
+        if existing.state != candidate.state {
+            existing.state = "reading".into();
+        }
+        existing.elapsed_ms = existing.elapsed_ms.max(candidate.elapsed_ms);
+    } else {
+        *loading = Some(candidate);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn combine(
     repository: &RepositoryRecord,
@@ -1556,7 +1557,7 @@ fn combine(
     bucket_count: usize,
     reports: &[(u32, SourceReport)],
     failures: BTreeMap<String, u64>,
-    loading: Option<UsageLoading>,
+    mut loading: Option<UsageLoading>,
     configured: usize,
 ) -> UsageRepository {
     let mut tokens = BTreeMap::new();
@@ -1589,9 +1590,25 @@ fn combine(
     let mut freshest = None;
     let mut contributed = 0_usize;
     let mut report_has_gaps = false;
+    // Count pending reads even when an identity or timing lookup is missing.
+    let mut pending_sources = failures
+        .iter()
+        .filter(|(reason, _)| collector_api::is_pending(reason))
+        .map(|(_, count)| *count)
+        .sum::<u64>();
     let mut schemas = BTreeSet::new();
     let mut taxonomies = BTreeSet::new();
     for (uid, report) in reports {
+        // A saved report can be refreshing even though it supplied data.
+        if !report.pending_detail
+            && report
+                .coverage_events
+                .keys()
+                .any(|reason| collector_api::is_pending(reason))
+        {
+            pending_sources += 1;
+            merge_loading(&mut loading, report.loading.clone());
+        }
         schemas.insert(report.database_schema);
         taxonomies.insert(report.taxonomy_version);
         for category in &report.unavailable_tokens {
@@ -1977,9 +1994,18 @@ fn combine(
         .iter()
         .filter_map(|(_, report)| report.snapshot.as_ref())
         .collect::<Vec<_>>();
-    let pending = failures
-        .keys()
-        .any(|reason| collector_api::is_pending(reason));
+    let pending = pending_sources != 0;
+    if pending_sources > 1
+        && let Some(progress) = &mut loading
+    {
+        // One source's timing profile cannot predict completion for the set.
+        progress.estimated_remaining_ms = None;
+        progress.estimate_samples = 0;
+        progress.estimate_basis = None;
+        if progress.state == "estimate_exceeded" {
+            progress.state = "reading".into();
+        }
+    }
     let snapshot =
         (!snapshots.is_empty() || pending).then(|| devcoordinator2_api::results::UsageSnapshot {
             updated_at_ms: snapshots.iter().filter_map(|s| s.updated_at_ms).min(),
@@ -2004,11 +2030,7 @@ fn combine(
                 .filter_map(|(_, report)| report.source_snapshot.clone())
                 .collect(),
             snapshot,
-            loading: loading.or_else(|| {
-                reports
-                    .iter()
-                    .find_map(|(_, report)| report.loading.clone())
-            }),
+            loading,
             state: coverage_state.clone(),
             has_gaps: coverage_state != CoverageState::Complete,
             configured_collectors: u32::try_from(configured).unwrap_or(u32::MAX),

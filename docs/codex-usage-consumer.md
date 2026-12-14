@@ -279,13 +279,18 @@ refresh. Only a failed source state or an actual refresh error marks failure.
 
 While an owned source query is running, `coverage.loading` may report
 `waiting_for_source`, `reading`, or `estimate_exceeded`, with elapsed time and
-an optional `estimated_remaining_ms`. The estimate is present only after three
-recent successful reads with the same source, repository, selection, binding,
-workstream, and window class; it uses a bounded median and is labeled with
-`recent_comparable_source_reads`. A first read, a queued read, or an unrelated
-scope keeps the estimate unknown. The five-minute source deadline is a timeout
-boundary, never an ETA. Loading clears when the owned read completes, even when
-the producer reports stale publication or partial coverage.
+an optional `estimated_remaining_ms`. A single pending source can supply an
+estimate after three recent successful reads with the same source, repository,
+selection, binding, workstream, and window class. The estimate uses a bounded
+median labeled `recent_comparable_source_reads`. Each repository confirmation
+belongs to a specific account, source socket and checkout root. If several
+sources are still reading, the response omits the estimate even when only one
+timing profile is available.
+A compact summary and its pending detailed read count as one source.
+A first read, a queued read, or an unrelated scope also has no estimate.
+The five-minute deadline limits how long the source may take. Loading clears
+when the owned read completes, even if the producer reports stale publication
+or partial coverage.
 
 An outer display-cache refresh uses the existing snapshot stage
 `cache_refresh` while its owned loader is active. This distinguishes it from
