@@ -586,6 +586,19 @@ fn repository_continuations_wake_after_short_occupied_source() {
             display_name: "Project Alpha".into(),
             root_path: fixture.repository.clone(),
         };
+        // Simulate a request whose checkout moved before the lookup finished.
+        // A refused write must leave the next reader with no confirmed link.
+        let obsolete = RepositoryRecord {
+            root_path: root.join("before-move"),
+            ..repository.clone()
+        };
+        for (resolve, expected) in [(true, "mapping_unavailable"), (false, "mapping_pending")] {
+            let error = usage
+                .usage
+                .repository_key(&peer.source, &obsolete, START + WEEK, resolve)
+                .unwrap_err();
+            assert_eq!(error.message, expected);
+        }
         usage
             .usage
             .repository_key(&peer.source, &repository, START + WEEK, true)
@@ -754,6 +767,37 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     mixed["report"]["cost"] = mixed_source_cost;
     let mixed_summary: Summary = serde_json::from_value(mixed).unwrap();
     validate(&mixed_summary, Some(KEY), 10, 20).unwrap();
+    let empty = crate::usage_api_fixture::empty_response(
+        &json!({"repositoryKey":KEY,"fromAt":0,"toAt":20}),
+        20,
+    );
+    for (field, bad) in [
+        ("status", json!("complete")),
+        ("status", json!("partial")),
+        ("processingTier", json!("unsupported")),
+        ("pricedObservations", json!(1)),
+        ("rateCardRefs", json!(["fixture-standard"])),
+        ("estimatedUsdMicros", json!(0)),
+        ("inputUsdMicros", json!(0)),
+        ("cachedInputUsdMicros", json!(0)),
+        ("cacheWriteUsdMicros", json!(0)),
+        ("outputUsdMicros", json!(0)),
+        ("reasoningUsdMicros", json!(1)),
+        (
+            "reasoningUsdMicros",
+            json!({"exact":null,"measured":0,"unknown":1}),
+        ),
+    ] {
+        let mut malformed = empty.clone();
+        malformed["report"]["cost"][field] = bad;
+        if let Ok(summary) = serde_json::from_value::<Summary>(malformed) {
+            assert_eq!(
+                validate(&summary, Some(KEY), 0, 20).unwrap_err(),
+                "api_contract_unsupported",
+                "{field}"
+            );
+        }
+    }
     let review_cost = serde_json::to_value(UsageCost {
         status: "partial".into(),
         basis: "api_equivalent".into(),

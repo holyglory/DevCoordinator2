@@ -1246,6 +1246,211 @@ fn performance_activity_breakdowns_fail_explicitly_beyond_display_bound() {
 }
 
 #[test]
+fn usage_identity_empty_window_is_unobserved_without_fabricated_tokens_or_prices() {
+    let mut fixture = Fixture::new();
+    let root = fixture._temporary.path();
+    let peer = Peer::start(root, &root.join("usage-home"), |params| {
+        crate::usage_api_fixture::empty_response(params, START + WEEK)
+    });
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let detail = plane
+        .execute(
+            "usage.repository",
+            json!({"repository_id":"project-alpha","wait_for_refresh":true}),
+            &Caller {
+                work: None,
+                ..caller()
+            },
+        )
+        .unwrap();
+    assert_eq!(detail["coverage"]["state"], "unobserved");
+    assert_eq!(detail["coverage"]["available_collectors"], 1);
+    assert_eq!(detail["coverage"]["unavailable_reasons"], json!({}));
+    assert_eq!(detail["totals"]["total_tokens"], Value::Null);
+    assert_eq!(detail["totals"]["input_tokens"], Value::Null);
+    assert_eq!(detail["totals"]["cost"]["status"], "unavailable");
+    assert_eq!(detail["totals"]["cost"]["processing_tier"], "unknown");
+    assert_eq!(
+        detail["totals"]["cost"]["estimated_usd_micros"],
+        Value::Null
+    );
+    let series = detail["series"].as_array().unwrap();
+    assert_eq!(series.len(), 24);
+    assert!(series.iter().all(|point| point["total_tokens"].is_null()));
+}
+
+#[test]
+fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readable() {
+    let mut fixture = Fixture::new();
+    let root = fixture._temporary.path();
+    let peer = Peer::with_identity(
+        root,
+        &root.join("usage-home"),
+        Some(capability()),
+        Vec::new(),
+        |path| match path.file_name().unwrap().to_str().unwrap() {
+            "repo" => Ok(KEY.to_owned()),
+            "moved" => Ok(KEY.replace('b', "c")),
+            _ => Err(json!({"code":-32603})),
+        },
+        |params| {
+            let tokens = if params["repositoryKey"] == KEY {
+                135
+            } else {
+                270
+            };
+            let mut result = response(params, START + WEEK, tokens);
+            if params["fromAt"].as_u64().unwrap().is_multiple_of(3_600_000) {
+                result["report"]["providerTokenHours"] = json!([{
+                    "startMs":WEEK,"measuredTokens":tokens,"observationCount":2,"unknownObservations":0
+                }]);
+            }
+            Ok(result)
+        },
+    );
+    let uid = peer.source.uid;
+    let other_key = KEY.replace('b', "c");
+    fixture.database.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO codex_usage_repository_links(source_uid,repository_id,codex_repository_id,source_schema,taxonomy_version,resolved_at)
+             VALUES($1,'project-alpha',$2,3,1,'t')", crate::database::params![uid,other_key],
+        )?;
+        Ok(())
+    }).unwrap();
+    let link = || {
+        fixture
+            .database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT codex_repository_id FROM codex_usage_repository_links
+                 WHERE repository_id='project-alpha' AND source_uid=$1",
+                        [uid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(crate::database::DatabaseError::from)
+            })
+            .unwrap()
+    };
+    let relocate = |name: &str| {
+        let next = root.join(name);
+        std::fs::create_dir(&next).unwrap();
+        fixture
+            .database
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE repositories SET root_path=$1 WHERE repository_id='project-alpha'",
+                    [next.to_str().unwrap()],
+                )?;
+                tx.execute(
+                    "UPDATE worktrees SET worktree_path=$1 WHERE repository_id='project-alpha'",
+                    [next.to_str().unwrap()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let authorized = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |operation| {
+        plane
+            .execute(
+                operation,
+                json!({"repository_id":"project-alpha","wait_for_refresh":true}),
+                &authorized,
+            )
+            .unwrap()
+    };
+    assert!(peer.requests.lock().unwrap().is_empty(), "no startup probe");
+    let detail = read("usage.repository");
+    assert_eq!(detail["totals"]["total_tokens"], 135);
+    assert_eq!(link(), KEY);
+    assert_eq!(
+        read("progress.repository")["comparison"]["current"]["total_tokens"],
+        135
+    );
+
+    relocate("moved");
+    let collection = plane
+        .execute(
+            "usage.repositories",
+            json!({"range":"24h","wait_for_refresh":true}),
+            &authorized,
+        )
+        .unwrap();
+    assert_eq!(collection["repositories"][0]["total_tokens"], 270);
+    assert_eq!(link(), other_key);
+    assert_eq!(read("usage.repository")["totals"]["total_tokens"], 270);
+    assert_eq!(
+        read("progress.repository")["comparison"]["current"]["total_tokens"],
+        270
+    );
+    let summaries = || {
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "localUsage/summary")
+            .count()
+    };
+    let before = summaries();
+    relocate("unreachable");
+    let failed = plane
+        .execute(
+            "review.prepare",
+            serde_json::to_value(input()).unwrap(),
+            &authorized,
+        )
+        .unwrap();
+    assert_eq!(
+        failed["usage"]["coverage"]["unavailable_reasons"]["api_source_unavailable"],
+        1
+    );
+    assert_eq!(failed["usage"]["totals"]["total_tokens"], Value::Null);
+    assert_eq!(
+        link(),
+        other_key,
+        "a failed probe must not overwrite the link"
+    );
+    assert_eq!(
+        summaries(),
+        before,
+        "never query the previous root on a failed probe"
+    );
+    let requests = peer.requests.lock().unwrap();
+    let paths = requests
+        .iter()
+        .filter(|r| r["method"] == "localUsage/repositoryIdentity")
+        .map(|r| r["params"]["path"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            json!(fixture.repository),
+            json!(root.join("moved")),
+            json!(root.join("unreachable"))
+        ]
+    );
+}
+
+#[test]
 fn performance_and_repository_totals_resolve_cold_identity_without_sibling_requests() {
     use crate::usage_api_fixture::ResponseGate;
 

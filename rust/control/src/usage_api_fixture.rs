@@ -144,6 +144,30 @@ pub(crate) fn response(params: &Value, generated: u64, tokens: u64) -> Value {
     value
 }
 
+pub(crate) fn empty_response(params: &Value, generated: u64) -> Value {
+    let mut value = response(params, generated, 0);
+    let report = &mut value["report"];
+    report["providerTokens"] = json!([]);
+    report["providerTokenHours"] = json!([]);
+    report["providerTokensByActivity"] = json!([]);
+    report["counts"] = json!({"operations":0,"modelRequests":0,"tools":0});
+    report["coverage"] = json!({"state":"unobserved","hasGaps":false});
+    report["cost"] = json!({
+        "basis":"api_equivalent","currency":"USD","status":"unavailable","processingTier":"unknown",
+        "estimatedUsdMicros":null,"inputUsdMicros":null,"cachedInputUsdMicros":null,
+        "cacheWriteUsdMicros":null,"outputUsdMicros":null,"reasoningUsdMicros":null,
+        "inputTokens":0,"uncachedInputTokens":0,"cachedInputTokens":0,"cacheWriteTokens":0,
+        "outputTokens":0,"reasoningTokens":0,"providerTotalTokens":0,
+        "pricedObservations":0,"unknownObservations":0,"rateCardRefs":[],"unavailableReasons":{}
+    });
+    value["review"]["totals"]["total_tokens"] = Value::Null;
+    value["review"]["activities"] = json!([]);
+    value["review"]["outcomes"]["totals"] = json!(OutcomeEffort::default());
+    value["review"]["outcomes"]["unattributed"] = json!(OutcomeEffort::default());
+    value["review"]["outcomes"]["unattributedReasons"] = json!({});
+    value
+}
+
 pub(crate) fn headline_response(params: &Value, generated: u64) -> Value {
     let mut value: Value = serde_json::from_str(include_str!(
         "../../../test-fixtures/usage-v2-token-headline-response.json"
@@ -210,6 +234,18 @@ impl Peer {
         messages: Vec<Message>,
         respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_identity(root, home, cap, messages, |_| Ok(KEY.into()), respond)
+    }
+
+    pub(crate) fn with_identity(
+        root: &Path,
+        home: &Path,
+        cap: Option<Value>,
+        messages: Vec<Message>,
+        identity: impl Fn(&Path) -> Result<String, Value> + Send + Sync + 'static,
+        respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> Self {
+        let resolver = Arc::new(identity);
         let messages = Arc::new(messages);
         std::fs::create_dir_all(home.join("usage-v2")).unwrap();
         std::fs::write(home.join("usage-v2/manifest.json"), "fixture-v3").unwrap();
@@ -238,6 +274,7 @@ impl Peer {
                 let peer_home = peer_home.clone();
                 let observed = observed.clone();
                 let responder = responder.clone();
+                let resolver = resolver.clone();
                 let messages = messages.clone();
                 child_handles.lock().unwrap().push(std::thread::spawn(move || {
                     stream
@@ -265,8 +302,9 @@ impl Peer {
                     let identity = request["method"] == "localUsage/repositoryIdentity";
                     let response = if identity {
                         assert_eq!(request["params"]["contractVersion"], 1);
-                        assert!(PathBuf::from(request["params"]["path"].as_str().unwrap()).is_absolute());
-                        Ok(json!({"contractVersion":1,"source":"usage-v2","repositoryId":KEY,"formatVersion":3}))
+                        let path = Path::new(request["params"]["path"].as_str().unwrap());
+                        assert!(path.is_absolute());
+                        resolver(path).map(|key| json!({"contractVersion":1,"source":"usage-v2","repositoryId":key,"formatVersion":3}))
                     } else {
                         assert_eq!(request["method"], "localUsage/summary");
                         assert_eq!(request["params"]["contractVersion"], 1);

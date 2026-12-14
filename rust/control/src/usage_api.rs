@@ -103,6 +103,13 @@ struct State {
     cold_waiters: HashMap<String, ColdWaiter>,
     profiles: HashMap<String, ProfileHistory>,
     headline_capabilities: HashMap<PathBuf, HeadlineCapability>,
+    repository_links: HashMap<(u32, String), ConfirmedLink>,
+}
+struct ConfirmedLink {
+    socket: SocketIdentity,
+    root: PathBuf,
+    key: String,
+    checked: Instant,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SocketIdentity {
@@ -690,6 +697,7 @@ pub(super) struct SourceCost {
     pub currency: String,
     pub status: String,
     pub processing_tier: String,
+    has_component_prices: bool,
     pub estimated_usd_micros: Option<u64>,
     pub input_usd_micros: Option<u64>,
     pub cached_input_usd_micros: Option<u64>,
@@ -869,6 +877,73 @@ pub(super) struct Activity {
 }
 
 impl CollectorApi {
+    /// Persistent links predate checkout moves. Only a recent confirmation
+    /// from this producer for this root can authorize their use.
+    pub(super) fn verified_repository_key(
+        &self,
+        source: &CodexUsageSource,
+        repository: &RepositoryRecord,
+        resolve: bool,
+        deadline: Instant,
+        save: impl FnOnce(&str) -> Result<(), ProtocolError>,
+    ) -> Result<String, ProtocolError> {
+        let path = source
+            .api_socket
+            .as_ref()
+            .ok_or_else(|| source_error("api_not_configured"))?;
+        let socket = socket_identity(path).ok_or_else(|| source_error("api_socket_unavailable"))?;
+        let id = (source.uid, repository.repository_id.clone());
+        {
+            let mut state = self.0.0.lock().map_err(|_| source_error("api_busy"))?;
+            if let Some(link) = state.repository_links.get(&id)
+                && link.root == repository.root_path
+                && link.socket == socket
+                && link.checked.elapsed() < SOURCE_READ_BUDGET
+            {
+                return Ok(link.key.clone());
+            }
+            if !resolve {
+                return Err(source_error("mapping_pending"));
+            }
+            // A single-lane peer may not even accept another handshake.
+            if state.inflight.values().any(|flight| &flight.source == path)
+                && state.supports_headlines(path, Some(socket)) != Some(true)
+            {
+                return Err(source_error("api_source_busy"));
+            }
+        }
+        let key = repository_identity(
+            source,
+            &repository.root_path,
+            deadline.min(Instant::now() + API_BUDGET),
+        )
+        .map_err(source_error)?;
+        // No cache lock spans the socket call or the authority transaction.
+        // A failed save must be retried from a fresh producer confirmation.
+        save(&key)?;
+        let mut state = self.0.0.lock().map_err(|_| source_error("api_busy"))?;
+        if state.repository_links.len() >= MAX_CACHED
+            && !state.repository_links.contains_key(&id)
+            && let Some(oldest) = state
+                .repository_links
+                .iter()
+                .min_by_key(|(_, link)| link.checked)
+                .map(|(id, _)| id.clone())
+        {
+            state.repository_links.remove(&oldest);
+        }
+        state.repository_links.insert(
+            id,
+            ConfirmedLink {
+                socket,
+                root: repository.root_path.clone(),
+                key: key.clone(),
+                checked: Instant::now(),
+            },
+        );
+        Ok(key)
+    }
+
     /// Only a negotiated, measured repository headline can substitute for
     /// missing detail. A second rich query here would repeat the failed read.
     pub(super) fn detail_headline(
@@ -2028,9 +2103,20 @@ fn validate_projection(
             .iter()
             .flatten()
             .try_fold(0u64, |sum, v| sum.checked_add(*v));
+        let valid_tier = match cost.processing_tier.as_str() {
+            "standard" | "mixed" => true,
+            "unknown" => {
+                cost.status == "unavailable"
+                    && cost.estimated_usd_micros.is_none()
+                    && !cost.has_component_prices
+                    && cost.priced_observations == 0
+                    && cost.rate_card_refs.is_empty()
+            }
+            _ => false,
+        };
         if cost.basis != "api_equivalent"
             || cost.currency != "USD"
-            || !matches!(cost.processing_tier.as_str(), "standard" | "mixed")
+            || !valid_tier
             || !matches!(cost.status.as_str(), "complete" | "partial" | "unavailable")
             || (cost.status == "complete"
                 && (components.iter().any(Option::is_none)
@@ -2381,7 +2467,13 @@ pub(super) fn merge_costs(costs: &[UsageCost], source_gaps: bool) -> UsageCost {
     let mut result = UsageCost {
         basis: "api_equivalent".into(),
         currency: "USD".into(),
-        processing_tier: "standard".into(),
+        processing_tier: if !costs.is_empty()
+            && costs.iter().all(|cost| cost.processing_tier == "unknown")
+        {
+            "unknown".into()
+        } else {
+            "standard".into()
+        },
         ..Default::default()
     };
     let mut partial = source_gaps;

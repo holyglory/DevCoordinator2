@@ -15,10 +15,15 @@ a collector available: the response must also have the negotiated version,
 format, scope, exact UTC window and consistent snapshot metadata.
 
 `localUsage/repositoryIdentity` resolves the producer's opaque repository key
-for a registered local checkout. The path travels only as private IPC input;
-it is not retained in normal usage records or returned in reports. Existing
-repository mappings may be refreshed through this API. A retired source or an
-unsupported capability remains a separately identified unavailable collector.
+for a registered local checkout. The path stays private and never appears in
+normal usage records or reports. On the first read after a restart or a
+checkout move, the consumer confirms the key for the current root with the
+producer. A saved key can still return a valid report for an old root.
+The consumer reuses a recent confirmation only for the same source, repository
+and root. If confirmation fails, the read stays unavailable. Updating a link
+leaves the observations for the old root under their original key.
+A retired source or an unsupported capability remains a separately identified
+unavailable collector.
 
 The summary keeps the existing `generatedAt`, `report` and `snapshot` envelope.
 Its additive fields identify contract version 1 and source `usage-v2`. The
@@ -132,6 +137,10 @@ phases or outcomes. Diagnostic operation-interval sums remain separate snapshot
 metadata and are never substituted for any union.
 
 Cost availability reasons retain their bounded content-free labels and counts.
+A producer can return an unknown processing tier for an empty period. This is
+valid only when pricing is unavailable and there are no prices, priced
+observations or rate card references. A successful read with no observations
+leaves the period unobserved, with null token and cost totals.
 Pricing observations and unique model requests remain distinct units: the
 repository request total comes from its matching rich report, while unknown
 priced/unpriced request counts are null when only observation counts exist.
