@@ -894,7 +894,10 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
         );
         let plan = masked.plan();
         assert!(plan.ready && !plan.requires_approval, "{:?}", plan.targets);
-        let status = git(&masked.checkout, &["status", "--porcelain=v1"]);
+        let status = git(
+            &masked.checkout,
+            &["--no-optional-locks", "status", "--porcelain=v1"],
+        );
         assert!(status.is_empty());
         let index = PathBuf::from(git(
             &masked.checkout,
@@ -903,7 +906,13 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
         let index_before = crate::storage::fs::checkout_index_fingerprint(&index).unwrap();
         let private = "fixture private working data after the clean plan\n";
         fs::write(&route, private).unwrap();
-        assert_eq!(git(&masked.checkout, &["status", "--porcelain=v1"]), status);
+        assert_eq!(
+            git(
+                &masked.checkout,
+                &["--no-optional-locks", "status", "--porcelain=v1"]
+            ),
+            status
+        );
         assert_eq!(
             crate::storage::fs::checkout_index_fingerprint(&index).unwrap(),
             index_before
@@ -1154,7 +1163,9 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
         assert_eq!(completed.completed_at_ms, Some(executed_at));
         assert_eq!(completed.reclaimed_bytes, 0);
         assert_eq!(completed.receipts.len(), 1);
-        assert_ne!(completed.receipts[0].status, "removed");
+        assert!(matches!(completed.state, storage_api::JobState::Failed));
+        assert_eq!(completed.receipts[0].status, "blocked");
+        assert!(completed.receipts[0].space_change.is_none());
         assert!(completed.receipts[0].removed_at_ms.is_none());
         assert_eq!(completed.receipts[0].code.as_deref(), Some("plan_expired"));
         assert_eq!(
@@ -1673,7 +1684,7 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
     git(&clone, &["add", "source.txt"]);
     git(&clone, &["commit", "--amend", "--no-edit", "-q"]);
     git(&clone, &["push", "-q", "origin", "feature"]);
-    assert!(git(&clone, &["status", "--porcelain=v1"]).is_empty());
+    assert!(git(&clone, &["--no-optional-locks", "status", "--porcelain=v1"]).is_empty());
     let reflog = history.plan();
     assert!(
         reflog.targets[0]
@@ -3069,7 +3080,10 @@ fn staged_only_change_with_unchanged_mm_status_invalidates_exact_loss_approval()
         "unchanged working bytes\n",
     )
     .unwrap();
-    let original = git(&fixture.checkout, &["status", "--porcelain=v1"]);
+    let original = git(
+        &fixture.checkout,
+        &["--no-optional-locks", "status", "--porcelain=v1"],
+    );
     assert!(original.starts_with("MM "), "{original}");
     let plan = fixture.plan();
     let approval = fixture.approve(&plan);
@@ -3091,7 +3105,10 @@ fn staged_only_change_with_unchanged_mm_status_invalidates_exact_loss_approval()
         ],
     );
     assert_eq!(
-        git(&fixture.checkout, &["status", "--porcelain=v1"]),
+        git(
+            &fixture.checkout,
+            &["--no-optional-locks", "status", "--porcelain=v1"]
+        ),
         original
     );
     assert_eq!(

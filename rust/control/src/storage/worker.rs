@@ -1284,8 +1284,21 @@ impl StorageService {
                             .map(|f| (parent.to_path_buf(), f))
                     });
                 attempted = true;
-                self.backend
-                    .remove(&record, &context, &selected, &job.job_id)?;
+                if let Err(error) = self
+                    .backend
+                    .remove(&record, &context, &selected, &job.job_id)
+                {
+                    // The last checkout deadline and cancellation checks run after
+                    // the space probe but before the first unlink. Any space freed
+                    // during those checks belongs to other filesystem activity.
+                    if context.checkout_removals.contains_key(id)
+                        && matches!(error.message.as_str(), "plan_expired" | "cleanup_cancelled")
+                    {
+                        attempted = false;
+                        space_before = None;
+                    }
+                    return Err(error);
+                }
                 #[cfg(feature = "root-acceptance")]
                 if self
                     .config
