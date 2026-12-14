@@ -178,7 +178,7 @@ impl CodexUsage {
                 end_ms,
                 deadline.min(Instant::now() + super::collector_api::API_BUDGET),
             )?;
-            let mut report = summary.source_report(Some(&key), 1, None, true);
+            let mut report = summary.source_report(Some(&key), TokenBuckets::Aggregate, None, true);
             let mut groups = summary
                 .review
                 .as_ref()

@@ -73,6 +73,28 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
     const matches = await page.locator('.usage-metric .v').first().evaluate((element, count) =>
       element.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), data.totals.total_tokens);
     check(`Usage shows the measured ${range} provider total and breakdown`, matches && await page.locator('.usage-lower').isVisible());
+    const bars = await page.locator('.usage-phase-chart [data-usage-chart-point]').evaluateAll((points, series) => {
+      const expected = new Map();
+      for (const [index, bucket] of series.entries()) {
+        let total = 0;
+        for (const [phase, tokens] of Object.entries(bucket.phases)) {
+          if (!tokens) continue;
+          expected.set(`${index}/${phase}`, tokens);
+          total += tokens;
+        }
+        if (total !== (bucket.total_tokens ?? 0)) return false;
+      }
+      if (!points.length || points.length !== expected.size) return false;
+      return points.every(({dataset: point}) => {
+        const key = `${point.usageChartPoint}/${point.usageChartPhase}`;
+        const bucket = series[Number(point.usageChartPoint)];
+        return expected.get(key) === Number(point.usageChartTokens) && expected.delete(key)
+          && bucket.bucket_start_ms === Number(point.usageChartStart)
+          && bucket.total_tokens === Number(point.usageChartTotal);
+      });
+    }, data.series);
+    check(`Usage chart accounts for the measured ${range} provider total by time and phase`,
+      bars && data.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0) === data.totals.total_tokens);
     check(`No unavailable notice, speculative estimate or overflow remains for ${range}`,
       !await page.locator('.usage-unavailable-summary, [data-usage-loading-estimate]:visible').count() &&
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -80,7 +102,9 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
   for (const period of ['day','hour','week']) {
     const data = await measure('progress', period, () => period === 'day'
       ? visit('progress') : page.locator(`[data-progress-period="${period}"]`).click());
-    await page.locator('.progress-exact summary').click();
+    const details = page.locator('.progress-exact');
+    if (!await details.evaluate(element => element.open)) await details.locator('summary').click();
+    await details.locator('tbody').waitFor();
     const matches = await page.locator('.progress-exact tbody tr').evaluateAll((rows, counts) =>
       rows.length === counts.length && rows.every((row, i) => row.cells[7].textContent ===
         (counts[i] == null ? '—' : counts[i].toLocaleString(window.DevCoordinatorI18n.locale))),

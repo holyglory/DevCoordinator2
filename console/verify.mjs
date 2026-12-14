@@ -1004,6 +1004,12 @@ async function startFakeDaemon(dir) {
           const start = Date.UTC(2026, 7, 29) - (count - index) * step;
           return { ...source, bucket_start_ms: start, bucket_end_ms: start + step };
         });
+        if (scenario.measuredIntervals) {
+          // Exercise a gap and an observed zero alongside the measured bars.
+          Object.assign(result.series[1], {total_tokens:null, coverage:'unobserved', phases:{}});
+          Object.assign(result.series[2], {total_tokens:0, phases:{}});
+          result.totals.total_tokens = result.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0);
+        }
         return reply({ ok: true, data: result });
       }
       if (cmd === 'usage.repositories') {
@@ -1419,7 +1425,7 @@ async function main() {
       await page.reload();
       await page.waitForSelector('.usage-phase-chart');
       check('usage-only: narrow phase chart also fits without horizontal scrolling', await page.locator('.usage-chart-scroll').evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
-      await isolateScenario(page, daemon, {...SCENARIOS.populated, sourceWarning:true});
+      await isolateScenario(page, daemon, {...SCENARIOS.populated, sourceWarning:true, measuredIntervals:true});
       await page.setViewportSize({width:832, height:925});
       await verifyProjectUsageJourney({
         page, base:new URL(`http://${HOST}:${port}/`), check, project:'project-repo-one', repository:REPO, timeout:10000,

@@ -71,6 +71,13 @@ enum Projection {
     PerformanceFast,
     Headline,
 }
+
+#[derive(Clone, Copy)]
+enum TokenBuckets {
+    Aggregate,
+    Series { width_ms: u64, count: usize },
+}
+
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const PROCESS_POLL: Duration = Duration::from_millis(10);
 #[cfg(test)]
@@ -623,6 +630,15 @@ impl CodexUsage {
         let start = aligned_end_ms.saturating_sub(
             bucket_ms.saturating_mul(u64::try_from(bucket_count).unwrap_or(u64::MAX)),
         );
+        // A chart matching Usage can reuse its rich read, including the
+        // original cutoff. Progress spans a second comparison period, and
+        // needs only the measured token series for that wider window.
+        let (usage_start, _, width, count) = usage_window(&range, now_ms);
+        let projection = if (start, bucket_ms, bucket_count) == (usage_start, width, count) {
+            Projection::Tokens
+        } else {
+            Projection::Headline
+        };
         let rate_cards = self.rate_cards()?;
         self.cached_window(
             repository,
@@ -633,7 +649,7 @@ impl CodexUsage {
             bucket_ms,
             bucket_count,
             resolve_missing,
-            Projection::Tokens,
+            projection,
             rate_cards,
             None,
         )
@@ -914,7 +930,10 @@ impl CodexUsage {
                                     &key,
                                     start_ms,
                                     end_ms,
-                                    bucket_count,
+                                    TokenBuckets::Series {
+                                        width_ms: bucket_ms,
+                                        count: bucket_count,
+                                    },
                                     source_deadline,
                                 )
                             {
@@ -1244,7 +1263,7 @@ impl CodexUsage {
         let include_unassigned = include_unassigned.unwrap_or(true);
         let filtered = selected_keys.is_some() || !include_unassigned;
         let deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
-        let _ = (bucket_ms, projection, rate_cards);
+        let _ = rate_cards;
         if Instant::now() >= deadline {
             return Err("query_budget_exhausted".into());
         }
@@ -1293,8 +1312,11 @@ impl CodexUsage {
             }
             return Ok(summary.source_report(
                 None,
-                bucket_count,
-                worktree_keys.and_then(Option::as_deref),
+                TokenBuckets::Series {
+                    width_ms: bucket_ms,
+                    count: bucket_count,
+                },
+                selected_keys,
                 include_unassigned,
             ));
         }
@@ -2272,9 +2294,8 @@ fn range_name(range: &UsageRange) -> &'static str {
     }
 }
 
-#[cfg(test)]
 fn bucket_index(at: u64, start: u64, bucket: u64, count: usize) -> Option<usize> {
-    let index = at.checked_sub(start)? / bucket;
+    let index = at.checked_sub(start)?.checked_div(bucket)?;
     usize::try_from(index).ok().filter(|index| *index < count)
 }
 

@@ -16,6 +16,9 @@ use tungstenite::{Message, WebSocket, protocol::WebSocketConfig};
 mod cost_wire;
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+const TOKEN_HOUR_MS: u64 = 3_600_000;
+// Eight Monday weeks each for the current and previous Progress periods.
+const MAX_TOKEN_HOURS: u64 = 2 * 8 * 7 * 24;
 const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED: usize = 96;
 const FRESH_FOR: Duration = Duration::from_secs(5);
@@ -267,7 +270,7 @@ impl SummaryRead {
     pub(super) fn source_report(
         &self,
         repository: Option<&str>,
-        buckets: usize,
+        buckets: TokenBuckets,
         worktree_keys: Option<&[String]>,
         include_unassigned: bool,
     ) -> SourceReport {
@@ -497,6 +500,7 @@ struct HeadlineReport {
     coverage: HeadlineCoverage,
     counts: Value,
     provider_tokens: Vec<Token>,
+    provider_token_hours: Option<Vec<ProviderTokenHour>>,
     provider_tokens_by_activity: Value,
     measured_execution_interval_sum_ms: Value,
     cost: Value,
@@ -574,6 +578,7 @@ impl HeadlineSummary {
                 coverage: r.coverage.tokens,
                 counts: Counts::Deferred,
                 provider_tokens: tokens,
+                provider_token_hours: r.provider_token_hours,
                 provider_tokens_by_activity: Vec::new(),
                 measured_execution_interval_sum_ms: None,
                 cost: None,
@@ -624,6 +629,7 @@ pub(super) struct Report {
     pub coverage: Coverage,
     pub counts: Counts,
     pub provider_tokens: Vec<Token>,
+    provider_token_hours: Option<Vec<ProviderTokenHour>>,
     pub provider_tokens_by_activity: Vec<Activity>,
     #[serde(default)]
     pub measured_execution_interval_sum_ms: Option<u64>,
@@ -741,6 +747,17 @@ pub(super) struct TimeRange {
     pub start_ms: u64,
     pub end_ms: u64,
 }
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderTokenHour {
+    start_ms: u64,
+    measured_tokens: u64,
+    observation_count: u64,
+    unknown_observations: u64,
+    phases: Option<BTreeMap<String, u64>>,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Coverage {
@@ -853,7 +870,7 @@ impl CollectorApi {
         repository: &str,
         start: u64,
         end: u64,
-        buckets: usize,
+        buckets: TokenBuckets,
         deadline: Instant,
     ) -> Option<SourceReport> {
         let summary = self
@@ -1776,6 +1793,77 @@ fn validate(
     validate_projection(summary, repository, start, end, QueryProjection::Rich)
 }
 
+// A sparse series is evidence for this exact scope and snapshot only. Do
+// not publish even a prefix if its provider totals or observation counts
+// disagree with the summary. Older peers can omit the series altogether.
+fn valid_token_hours(
+    report: &Report,
+    repository: Option<&str>,
+    start: u64,
+    end: u64,
+    projection: QueryProjection,
+) -> bool {
+    let Some(hours) = &report.provider_token_hours else {
+        return true;
+    };
+    let window_hours = end.saturating_sub(start).div_ceil(TOKEN_HOUR_MS);
+    if !start.is_multiple_of(TOKEN_HOUR_MS)
+        || !(1..=MAX_TOKEN_HOURS).contains(&window_hours)
+        || hours.len() > window_hours as usize
+    {
+        return false;
+    }
+
+    // The hour limit bounds each sum to at most 2,688 u64 values. Widen
+    // before addition so an overflow cannot match a smaller reported total.
+    let mut measured = 0i128;
+    let mut observations = 0u128;
+    let mut unknown = 0u128;
+    let mut previous = None;
+    for hour in hours {
+        if !(start..end).contains(&hour.start_ms)
+            || !hour.start_ms.is_multiple_of(TOKEN_HOUR_MS)
+            || previous.is_some_and(|at| at >= hour.start_ms)
+            || hour.observation_count == 0
+            || hour.unknown_observations > hour.observation_count
+            || (hour.unknown_observations == hour.observation_count && hour.measured_tokens != 0)
+        {
+            return false;
+        }
+        if let Some(phases) = &hour.phases
+            && (projection == QueryProjection::Headline
+                || phases.keys().any(|name| !PHASES.contains(&name.as_str()))
+                || phases
+                    .values()
+                    .copied()
+                    .try_fold(0u64, u64::checked_add)
+                    .is_none_or(|sum| sum > hour.measured_tokens))
+        {
+            return false;
+        }
+        previous = Some(hour.start_ms);
+        measured += i128::from(hour.measured_tokens);
+        observations += u128::from(hour.observation_count);
+        unknown += u128::from(hour.unknown_observations);
+    }
+    let mut totals = report
+        .provider_tokens
+        .iter()
+        .filter(|token| token.category == "total_tokens");
+    let Some(total) = totals.next() else {
+        return hours.is_empty();
+    };
+    totals.next().is_none()
+        && total.repository_bucket == repository.unwrap_or("all")
+        && total.measurement_provenance == "provider_reported"
+        && total.measured_tokens == measured
+        && u128::from(total.observation_count) == observations
+        && u128::from(total.unknown_observations) == unknown
+        && total
+            .exact_tokens
+            .is_none_or(|exact| exact == measured && unknown == 0)
+}
+
 fn validate_projection(
     summary: &Summary,
     repository: Option<&str>,
@@ -1832,6 +1920,7 @@ fn validate_projection(
                 "all"
             }
         || r.scope.id.as_deref() != repository
+        || !valid_token_hours(r, repository, start, end, projection)
         || !matches!(
             r.coverage.state.as_str(),
             "complete" | "partial" | "unknown" | "unobserved" | "unavailable"
@@ -1927,11 +2016,15 @@ impl Summary {
     pub(super) fn source_report(
         &self,
         repository: Option<&str>,
-        buckets: usize,
+        layout: TokenBuckets,
         worktree_keys: Option<&[String]>,
         include_unassigned: bool,
     ) -> SourceReport {
         let r = &self.report;
+        let buckets = match layout {
+            TokenBuckets::Aggregate => 1,
+            TokenBuckets::Series { count, .. } => count,
+        };
         let headline = matches!(r.counts, Counts::Deferred);
         let source_partial = self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.freshness != "fresh"
@@ -2034,7 +2127,12 @@ impl Summary {
                 continue;
             }
             result.evidence |= t.observation_count > 0;
-            if t.observation_count > 0 && (t.exact_tokens.is_some() || t.measured_tokens != 0) {
+            let observed_total = t.category == "total_tokens"
+                && r.provider_token_hours.is_some()
+                && t.observation_count > t.unknown_observations;
+            if t.observation_count > 0
+                && (t.exact_tokens.is_some() || t.measured_tokens != 0 || observed_total)
+            {
                 add_token_quantity(
                     &mut result.tokens,
                     &mut result.unavailable_tokens,
@@ -2107,6 +2205,38 @@ impl Summary {
             } else {
                 CoverageState::Complete
             };
+        } else if let TokenBuckets::Series { width_ms, count } = layout
+            && width_ms.is_multiple_of(TOKEN_HOUR_MS)
+            && let Some(hours) = &r.provider_token_hours
+            && let Some(window) = &r.time_range
+            && repository.is_none_or(|key| r.scope.id.as_deref() == Some(key))
+        {
+            // Anchor to the requested start, including Monday weeks. The
+            // final hour can be short, so deriving a width from the elapsed
+            // time would move measurements across interval boundaries.
+            for hour in hours {
+                let Some(index) = bucket_index(hour.start_ms, window.start_ms, width_ms, count)
+                else {
+                    continue;
+                };
+                let coverage = &mut result.bucket_coverage[index];
+                if partial || hour.unknown_observations != 0 {
+                    *coverage = CoverageState::Partial;
+                } else if *coverage == CoverageState::Unobserved {
+                    *coverage = CoverageState::Complete;
+                }
+                if hour.observation_count == hour.unknown_observations {
+                    continue;
+                }
+                result.token_buckets_observed[index] = true;
+                let phases = &mut result.phase_series[index];
+                let mut remainder = hour.measured_tokens;
+                for (phase, amount) in hour.phases.iter().flatten() {
+                    *phases.entry(phase.clone()).or_default() += amount;
+                    remainder -= amount;
+                }
+                *phases.entry("unattributed".into()).or_default() += remainder;
+            }
         }
         result
     }
@@ -2148,7 +2278,15 @@ impl CodexUsage {
                         {
                             Ok(summary) => reports.push((
                                 source.uid,
-                                summary.source_report(Some(&key), count, None, true),
+                                summary.source_report(
+                                    Some(&key),
+                                    TokenBuckets::Series {
+                                        width_ms: bucket,
+                                        count,
+                                    },
+                                    None,
+                                    true,
+                                ),
                             )),
                             Err(_) => return Ok(None),
                         }
