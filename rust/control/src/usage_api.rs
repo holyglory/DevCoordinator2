@@ -14,6 +14,8 @@ use tungstenite::{Message, WebSocket, protocol::WebSocketConfig};
 
 #[path = "usage_api_cost.rs"]
 mod cost_wire;
+#[path = "usage_api_notifications.rs"]
+mod notifications;
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_REPLY_MESSAGES: usize = 64;
@@ -21,14 +23,6 @@ const MAX_REPLY_MESSAGES: usize = 64;
 // Bound both the number of notifications and their cumulative payload bytes.
 const MAX_NOTIFICATIONS: usize = 4_096;
 const MAX_NOTIFICATION_BYTES: usize = MAX_RESPONSE;
-const OPT_OUT_NOTIFICATION_METHODS: &[&str] = &[
-    "thread/goal/updated",
-    "thread/status/changed",
-    "thread/closed",
-    "thread/goal/cleared",
-    "thread/readState/changed",
-    "remoteControl/status/changed",
-];
 const TOKEN_HOUR_MS: u64 = 3_600_000;
 // Eight Monday weeks each for the current and previous Progress periods.
 const MAX_TOKEN_HOURS: u64 = 2 * 8 * 7 * 24;
@@ -1611,7 +1605,7 @@ fn connect(
             "clientInfo":{"name":"devcoordinator2-usage","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{
                 "experimentalApi":true,
-                "optOutNotificationMethods":OPT_OUT_NOTIFICATION_METHODS
+                "optOutNotificationMethods":notifications::OPT_OUT_METHODS
             }
         }),
         deadline,

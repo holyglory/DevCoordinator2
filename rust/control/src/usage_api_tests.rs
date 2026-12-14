@@ -2582,18 +2582,33 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         let requests = peer.requests.lock().unwrap();
         let capabilities = &requests[0]["params"]["capabilities"];
         assert_eq!(capabilities["experimentalApi"], true);
-        let opt_out = capabilities["optOutNotificationMethods"]
+        let opt_out: Vec<_> = capabilities["optOutNotificationMethods"]
             .as_array()
-            .unwrap();
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap())
+            .collect();
+        assert_eq!(opt_out.len(), 91);
+        assert!(opt_out.windows(2).all(|pair| pair[0] < pair[1]));
         for method in [
-            "thread/goal/updated",
-            "thread/status/changed",
+            "account/login/completed",
+            "command/exec/outputDelta",
+            "error",
+            "item/agentMessage/delta",
+            "item/commandExecution/outputDelta",
+            "item/reasoning/textDelta",
+            "rawResponse/completed",
+            "rawResponseItem/completed",
+            "remoteControl/status/changed",
             "thread/closed",
             "thread/goal/cleared",
+            "thread/goal/updated",
             "thread/readState/changed",
-            "remoteControl/status/changed",
+            "thread/started",
+            "thread/status/changed",
+            "thread/tokenUsage/updated",
         ] {
-            assert!(opt_out.iter().any(|entry| entry == method), "{method}");
+            assert!(opt_out.contains(&method), "{method}");
         }
         let summaries = requests
             .iter()
