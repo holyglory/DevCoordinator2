@@ -5,7 +5,7 @@ use crate::database::OptionalExtension;
 use crate::repository::{GIT_AUDIT_OUTPUT_LIMIT, PROCESS_OUTPUT_CAP};
 use crate::storage::checkout_sources::SourceScope;
 use crate::storage::db_error;
-use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, IntegrationProof};
+use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, CheckoutMember, IntegrationProof};
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
 
 mod committed_sources;
@@ -29,6 +29,7 @@ struct GitState {
     unpublished: Vec<String>,
     remote_recoverable: bool,
     fingerprint: String,
+    member: Option<CheckoutMember>,
     merge_commit: Option<String>,
     locked: bool,
     source_scope: SourceScope,
@@ -582,6 +583,7 @@ impl HostBackend {
             independent: state.independent,
             observed,
             git_fingerprint: state.fingerprint,
+            member: state.member,
             integration,
             expires_at_ms: context.now_ms + super::super::SAFETY_FRESH_MS,
             data_loss_approved: false,
@@ -688,7 +690,9 @@ impl HostBackend {
         context: &Context,
         job_id: &str,
     ) -> Result<(), ProtocolError> {
-        let started = std::time::Instant::now();
+        let started = context
+            .checkout_sampled_at
+            .ok_or_else(|| blocked("plan_expired"))?;
         let sources = self.validate_checkout_source_scope(record, target, context)?;
         let running = self
             .database
@@ -883,6 +887,76 @@ fn git_state(
     }
 }
 
+/// Bind every byte of each NUL-delimited Git worktree record, its observed
+/// directory identity and the order of the records. At execution only a
+/// committed removal in this same job may supply an absent record. Reinserting
+/// its reviewed digest must reproduce the target's entire original roster.
+fn reviewed_roster(
+    path: &Path,
+    mut listing: &[u8],
+    context: &Context,
+) -> Result<(Vec<u8>, CheckoutMember), ProtocolError> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut paths = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut selected = None;
+    while !listing.is_empty() {
+        let end = listing
+            .windows(2)
+            .position(|pair| pair == b"\0\0")
+            .ok_or_else(|| blocked("worktree_membership_changed"))?
+            + 2;
+        let (row, rest) = listing.split_at(end);
+        listing = rest;
+        let name = row
+            .split(|byte| *byte == 0)
+            .next()
+            .and_then(|field| field.strip_prefix(b"worktree "))
+            .ok_or_else(|| blocked("worktree_membership_changed"))?;
+        let member = Path::new(std::ffi::OsStr::from_bytes(name));
+        if !member.is_absolute() || !paths.insert(member) {
+            return Err(blocked("worktree_membership_changed"));
+        }
+        let identity = fs::identity(member).ok();
+        let digest = hash(json(&(row, identity))?.as_bytes());
+        if member == path {
+            if identity.is_none() {
+                return Err(blocked("identity_changed"));
+            }
+            selected = Some(CheckoutMember {
+                position: rows.len(),
+                digest: digest.clone(),
+            });
+        }
+        rows.push(digest);
+    }
+    let mut removed = std::collections::BTreeMap::new();
+    for id in &context.checkout_removed {
+        let target = context
+            .checkout_removals
+            .get(id)
+            .ok_or_else(|| blocked("checkout_git_changed"))?;
+        let proof = target
+            .member
+            .as_ref()
+            .ok_or_else(|| blocked("checkout_git_changed"))?;
+        if paths.contains(target.binding.path.as_path())
+            || !fs::absent(&target.binding.path)?
+            || removed.insert(proof.position, &proof.digest).is_some()
+        {
+            return Err(blocked("checkout_git_changed"));
+        }
+    }
+    for (position, digest) in removed {
+        if position > rows.len() {
+            return Err(blocked("checkout_git_changed"));
+        }
+        rows.insert(position, digest.clone());
+    }
+    let selected = selected.ok_or_else(|| blocked("worktree_membership_changed"))?;
+    Ok((json(&rows)?.into_bytes(), selected))
+}
+
 fn git_state_probed(
     binding: &CheckoutBinding,
     integration: Option<&IntegrationProof>,
@@ -974,12 +1048,26 @@ fn git_state_probed(
     let mut selected_member = false;
     let mut locked = false;
     let mut other_member_exists = false;
+    // Pre-upgrade plans fingerprinted all other heads. Keep comparing that
+    // exact list, but never trust a selected sibling for history survival.
+    // Any newly unpreserved commit changes the reviewed fingerprint.
+    let legacy_paths = context
+        .checkout_removals
+        .values()
+        .filter(|target| target.member.is_none())
+        .map(|target| target.binding.path.as_path())
+        .collect::<BTreeSet<_>>();
+    let mut legacy_sibling = false;
+    let mut recovery_heads = Vec::new();
     let mut retained_worktree_heads = Vec::new();
     for field in membership.split(|byte| *byte == 0) {
         if let Some(member) = field.strip_prefix(b"worktree ") {
             selected_member = member == path.as_os_str().as_bytes();
+            let member_path = Path::new(std::ffi::OsStr::from_bytes(member));
+            legacy_sibling = legacy_paths.contains(member_path);
             other_member_exists = !selected_member
-                && fs::identity(Path::new(std::ffi::OsStr::from_bytes(member))).is_ok();
+                && !context.checkout_selection.contains(member_path)
+                && fs::identity(member_path).is_ok();
         } else if let Some(head) = field.strip_prefix(b"HEAD ") {
             let head = std::str::from_utf8(head)
                 .map_err(|_| blocked("checkout_worktree_history_unverified"))?;
@@ -988,6 +1076,9 @@ fn git_state_probed(
             }
             if other_member_exists {
                 retained_worktree_heads.push(head.to_owned());
+                if !legacy_sibling {
+                    recovery_heads.push(head.to_owned());
+                }
             }
         } else if selected_member && (field == b"locked" || field.starts_with(b"locked ")) {
             locked = true;
@@ -1019,6 +1110,14 @@ fn git_state_probed(
             return Err(blocked("worktree_membership_changed"));
         }
     }
+    // Single-target, independent and pre-upgrade plans retain their strict
+    // raw comparison. New batches can account for their own completed steps.
+    let (membership, member) = if !independent && context.checkout_selection.contains(path) {
+        let (roster, member) = reviewed_roster(path, &membership, context)?;
+        (roster, Some(member))
+    } else {
+        (membership, None)
+    };
     let status = probe.observed(
         path,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -1238,7 +1337,7 @@ fn git_state_probed(
         local
             .iter()
             .map(|(_, oid)| oid.clone())
-            .chain(retained_worktree_heads.iter().cloned())
+            .chain(recovery_heads)
             .collect::<Vec<_>>()
     };
     if integrated {
@@ -1310,6 +1409,7 @@ fn git_state_probed(
         unpublished,
         remote_recoverable,
         fingerprint,
+        member,
         merge_commit,
         locked,
         source_scope,

@@ -52,6 +52,85 @@ pub(crate) struct LocalBranchRetirement {
     pub receipt_id: String,
 }
 
+/// Only a trusted local request can carry an unchanged selection through
+/// unrelated edits while the worker is still observing it. This digest is
+/// private to the queued request. It cannot authorize execution or approval.
+/// The worker recomputes it under the project lock before *first* issuance.
+pub(crate) fn local_review_witness(
+    connection: &Connection,
+    request: &removal::Plan,
+    bindings: &[CheckoutBinding],
+    paths: &BTreeMap<String, (String, bool)>,
+    uid: u32,
+) -> Result<Option<String>, DatabaseError> {
+    let ids = request
+        .targets
+        .iter()
+        .map(|target| &target.worktree_id)
+        .collect::<Vec<_>>();
+    // Compare configuration and exact operator-owned metadata, leaving out
+    // refresh timestamps, estimates and unrelated branches/checkouts. Check
+    // both the logical source and the actual Git owner (also for archived clones).
+    // project_branches.head may be from a different physical clone.
+    let (count, projection) = connection.query_row(
+        "WITH selected AS (
+             SELECT c.worktree_id, jsonb_build_array(
+                 c.repository_id,c.physical_repository_id,c.absolute_path,c.role,c.protected_role,
+                 c.revision,c.lifecycle,c.task_id,c.branch_id,c.branch_name,c.head,c.exists_on_disk,
+                 c.dirty,c.registration_state,c.record_json->'deployment_references',
+                 b.branch_id,b.revision,b.lifecycle,b.remote_head,b.remote_present,
+                 local_observation.head,local_observation.upstream,local_observation.local_present,
+                 r.root_path,r.registered_by_uid,r.archived_at,r.merged_into_repository_id,
+                 logical.root_path,logical.registered_by_uid,logical.archived_at,logical.merged_into_repository_id,
+                 w.repository_id,w.worktree_path,primary_copy.absolute_path,
+                 EXISTS(SELECT 1 FROM project_repository_memberships m
+                         WHERE m.physical_repository_id=c.physical_repository_id AND m.project_id<>c.project_id),
+                 EXISTS(SELECT 1 FROM project_checkouts x
+                         WHERE x.absolute_path=c.absolute_path AND x.project_id<>c.project_id)
+             ) AS facts
+             FROM project_checkouts c
+             JOIN project_repository_memberships USING(project_id,repository_id,physical_repository_id)
+             JOIN project_sources s USING(project_id,repository_id)
+             JOIN repositories r ON r.repository_id=c.physical_repository_id
+             JOIN repositories logical ON logical.repository_id=c.repository_id
+             LEFT JOIN worktrees w ON w.worktree_id=c.worktree_id
+             LEFT JOIN project_checkouts primary_copy ON primary_copy.project_id=c.project_id
+                 AND primary_copy.worktree_id=s.primary_checkout_id
+             LEFT JOIN project_branches b ON b.project_id=c.project_id AND b.repository_id=c.repository_id
+                 AND b.branch_name=c.branch_name
+             LEFT JOIN project_branch_observations local_observation
+                 ON local_observation.project_id=c.project_id AND local_observation.branch_id=b.branch_id
+                 AND local_observation.physical_repository_id=c.physical_repository_id
+             WHERE c.project_id=$1 AND c.worktree_id IN (SELECT jsonb_array_elements_text($2::jsonb))
+               AND (c.branch_id IS NULL OR c.branch_id=b.branch_id)
+         )
+         SELECT (SELECT count(*) FROM selected), jsonb_build_array(
+             p.name,p.slug,p.created_at,
+             (SELECT jsonb_agg(jsonb_build_array(root_id,kind,label,absolute_path) ORDER BY root_id)
+                FROM project_roots WHERE project_id=p.project_id),
+             (SELECT jsonb_agg(jsonb_build_array(repository_id,name,github_url,default_branch,primary_checkout_id)
+                               ORDER BY repository_id) FROM project_sources WHERE project_id=p.project_id),
+             (SELECT jsonb_agg(jsonb_build_array(repository_id,physical_repository_id) ORDER BY physical_repository_id)
+                FROM project_repository_memberships WHERE project_id=p.project_id),
+             (SELECT jsonb_agg(jsonb_build_array(worktree_id,facts) ORDER BY worktree_id) FROM selected)
+         )::text FROM projects p WHERE p.project_id=$1",
+        params![request.project_id, json(&ids)?],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    if count != ids.len() as i64 {
+        return Ok(None);
+    }
+    let input = json(&(
+        "checkout-local-v1",
+        uid,
+        request,
+        bindings,
+        paths,
+        projection,
+    ))?;
+    Ok(Some(crate::storage::hash(input.as_bytes())))
+}
+
 impl ProjectService {
     pub fn checkout_remove_plan(
         &self,
@@ -75,7 +154,8 @@ impl ProjectService {
                 return Err(invalid("checkout selection contains duplicates"));
             }
         }
-        let (bindings,paths)=self.database.read_transaction(|connection| {
+        let (bindings,paths,local_witness)=self.database.read_transaction(|connection| {
+            connection.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
             let revision:u64=connection.query_row("SELECT revision FROM projects WHERE project_id=$1",[&request.project_id],|row|row.get(0)).optional()?.ok_or_else(||DatabaseError::Domain(missing("project is not registered")))?;
             if revision!=request.expected_project_revision {return Err(DatabaseError::Domain(conflict("project changed; refresh before removing checkouts")));}
             let roots=connection.prepare("SELECT absolute_path FROM project_roots WHERE project_id=$1 ORDER BY length(absolute_path) DESC,root_id")?.query_map([&request.project_id],|row|row.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?.into_iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -94,13 +174,19 @@ impl ProjectService {
                 paths.insert(binding.worktree_id.clone(),display);
                 bindings.push(binding);
             }
-            Ok((bindings,paths))
+            let local_witness = if caller.is_local() && !caller.via_edge {
+                local_review_witness(connection, &request, &bindings, &paths, caller.uid)?
+            } else {
+                None
+            };
+            Ok((bindings,paths,local_witness))
         }).map_err(database_error)?;
         let target_count = bindings.len() as u32;
         let review = crate::storage::lifecycle::CheckoutReviewRequest {
             plan: request.clone(),
             bindings,
             paths,
+            local_witness,
             progress: removal::ReviewProgress {
                 targets_total: target_count,
                 ..Default::default()

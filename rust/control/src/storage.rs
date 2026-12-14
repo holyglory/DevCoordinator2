@@ -1252,7 +1252,11 @@ impl StorageService {
     ) -> Result<api::Job, ProtocolError> {
         text(key, 200)?;
         let encoded = json(request)?;
-        let digest = hash(encoded.as_bytes());
+        let digest = if kind == "checkout_review" {
+            lifecycle::checkout_review_digest(&encoded)?
+        } else {
+            hash(encoded.as_bytes())
+        };
         let actor = caller.actor();
         let kind = kind.to_owned();
         let key = key.to_owned();
@@ -1279,14 +1283,20 @@ impl StorageService {
                 return parse(&prior).map_err(DatabaseError::Domain);
             }
             if kind=="cleanup" && let Some(plan_id)=&job.plan_id {
-                    let project=c.query_row("SELECT plan_json#>>'{checkout_removal,public,project_id}' FROM storage_plans WHERE plan_id=$1",[plan_id],|row|row.get::<_,Option<String>>(0)).optional()?.flatten();
-                    if let Some(project)=project {
-                        // Association edits take this same project-row lock and
-                        // reject an active exact-checkout cleanup reservation.
-                        c.query_row("SELECT project_id FROM projects WHERE project_id=$1 FOR UPDATE",[project],|_|Ok(()))?;
-
+                    let removal = c.query_row(
+                        "SELECT plan_json#>>'{checkout_removal,public}' FROM storage_plans WHERE plan_id=$1",
+                        [plan_id], |row| row.get::<_,Option<String>>(0),
+                    )?.map(|raw| parse::<devcoordinator2_api::project::cleanup::RemovalPlan>(&raw))
+                      .transpose().map_err(DatabaseError::Domain)?;
+                    if let Some(removal) = &removal {
+                        // Association edits use this same lock. Always lock the
+                        // project before its ordered repository set.
+                        Self::lock_checkout_project(c, removal)?;
                     }
                     c.prepare("SELECT repository_id FROM repositories WHERE repository_id IN(SELECT target->'binding'->>'physical_repository_id' FROM storage_plans p CROSS JOIN LATERAL jsonb_array_elements(p.plan_json#>'{checkout_removal,targets}') target WHERE p.plan_id=$1 UNION ALL SELECT record->'artifact'->>'repository_id' FROM storage_plans p CROSS JOIN LATERAL jsonb_array_elements(p.plan_json->'records') record WHERE p.plan_id=$1) ORDER BY repository_id FOR UPDATE")?.query_map([plan_id],|row|row.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
+                    if removal.is_some_and(|plan| self.now_ms() > plan.expires_at_ms) {
+                        return Err(DatabaseError::Domain(conflict("plan_expired")));
+                    }
             }
             c.execute("INSERT INTO storage_jobs VALUES($1,$2,'queued',$3,$4,$5,$6,$7,$8,$9)",crate::database::params![job.job_id,kind,key,digest,actor,uid,value,encoded,now as i64])?;Ok(job)
         }).map_err(db_error)?;

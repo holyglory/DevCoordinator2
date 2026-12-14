@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const CHECKOUT_EFFECT: &str = "Remove the selected local checkout directories and their Git worktree registrations; retain project tasks and their recorded history, deployment data and remote branches.";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckoutBinding {
     pub project_id: String,
     pub repository_id: String,
@@ -34,6 +34,14 @@ pub struct IntegrationProof {
     pub verified_at_ms: u64,
 }
 
+/// Only the digest and position of this checkout's own Git row are retained.
+/// The ordered roster is bound into the private Git fingerprint as a whole.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CheckoutMember {
+    pub position: usize,
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundCheckout {
     pub binding: CheckoutBinding,
@@ -43,6 +51,8 @@ pub struct BoundCheckout {
     pub independent: bool,
     pub observed: checkout::CheckoutEffect,
     pub git_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) member: Option<CheckoutMember>,
     pub integration: Option<IntegrationProof>,
     pub expires_at_ms: u64,
     #[serde(default)]
@@ -63,8 +73,19 @@ pub(crate) struct CheckoutReviewRequest {
     pub plan: checkout::Plan,
     pub bindings: Vec<CheckoutBinding>,
     pub paths: BTreeMap<String, (String, bool)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_witness: Option<String>,
     #[serde(default)]
     pub progress: checkout::ReviewProgress,
+}
+
+/// The server's private snapshot can change after a pure refresh. Preserve
+/// the exact original queue digest, including all submitted and resolved
+/// targets and display paths, across refreshes and pre-upgrade retries.
+pub(super) fn checkout_review_digest(encoded: &str) -> Result<String, ProtocolError> {
+    let mut request: CheckoutReviewRequest = parse(encoded)?;
+    request.local_witness = None;
+    Ok(hash(json(&request)?.as_bytes()))
 }
 
 pub(crate) struct CheckoutReviewCursor {
@@ -446,12 +467,10 @@ impl StorageService {
         state.last_bytes = 0;
         let Some(binding) = state.request.bindings.get(state.targets.len()).cloned() else {
             let plan = self.checkout_store_review(
-                &state.request.plan,
+                &state.request,
                 state.records.clone(),
                 state.targets.clone(),
-                &job.actor,
                 id,
-                &state.request.progress,
             )?;
             *cursor = None;
             return Ok(plan.is_some());
@@ -587,16 +606,79 @@ impl StorageService {
         }).map_err(db_error)
     }
 
-    fn checkout_store_review(
-        &self,
-        request: &checkout::Plan,
-        records: Vec<Record>,
-        mut targets: Vec<BoundCheckout>,
+    // The enqueue revision remains immutable, including on retries and
+    // restart. Only before the *first* plan may a trusted local request
+    // demonstrate that a newer revision has exactly the same selection.
+    fn checkout_issuance_revision(
+        connection: &crate::database::Connection,
+        request: &CheckoutReviewRequest,
+        targets: &[BoundCheckout],
         actor: &str,
-        job_id: &str,
-        progress: &checkout::ReviewProgress,
-    ) -> Result<Option<checkout::RemovalPlan>, ProtocolError> {
-        let now = self.now_ms();
+        caller_uid: u32,
+    ) -> Result<u64, DatabaseError> {
+        let submitted = request.plan.expected_project_revision;
+        // Hold the project revision through publication. All configuration
+        // and selection facts are compared in one statement under this lock.
+        // Leave storage writes at READ COMMITTED so unrelated writers can
+        // advance the shared scan sequence without serialization failures.
+        let current = connection.query_row(
+            "SELECT revision FROM projects WHERE project_id=$1 FOR SHARE",
+            [&request.plan.project_id],
+            |row| row.get::<_, u64>(0),
+        )?;
+        if current == submitted {
+            return Ok(current);
+        }
+        let changed = || DatabaseError::Domain(conflict("project_changed"));
+        let Some(expected) = &request.local_witness else {
+            // Console, edge and legacy requests keep their original binding.
+            // A stale plan cannot be approved or started.
+            return Ok(submitted);
+        };
+        if current < submitted
+            || actor != format!("uid:{caller_uid}")
+            || targets.len() != request.bindings.len()
+            || targets.len() != request.plan.targets.len()
+            || crate::project::cleanup::local_review_witness(
+                connection,
+                &request.plan,
+                &request.bindings,
+                &request.paths,
+                caller_uid,
+            )?
+            .as_ref()
+                != Some(expected)
+        {
+            return Err(changed());
+        }
+        for (binding, target) in request.bindings.iter().zip(targets) {
+            let effect = &target.observed;
+            if binding != &target.binding
+                || binding.branch_name != effect.branch_name
+                || Self::checkout_integration_in(connection, binding)? != target.integration
+                || checkout_artifact_retention(connection, binding)?
+                    != (
+                        effect.retained_external_artifacts,
+                        effect.retained_external_bytes,
+                        effect
+                            .blockers
+                            .iter()
+                            .any(|b| b == "shared_artifact_inside_checkout"),
+                    )
+            {
+                return Err(changed());
+            }
+        }
+        Ok(current)
+    }
+
+    fn checkout_build_review(
+        request: &checkout::Plan,
+        project_revision: u64,
+        records: &[Record],
+        mut targets: Vec<BoundCheckout>,
+        now: u64,
+    ) -> Result<(StoredPlan, checkout::RemovalPlan), ProtocolError> {
         let expires = now.saturating_add(SAFETY_FRESH_MS);
         for target in &mut targets {
             target.expires_at_ms = expires;
@@ -623,7 +705,7 @@ impl StorageService {
         let fingerprint = hash(
             json(&(
                 &request.project_id,
-                request.expected_project_revision,
+                project_revision,
                 &effects,
                 CHECKOUT_EFFECT,
             ))?
@@ -631,7 +713,7 @@ impl StorageService {
         );
         let public = checkout::RemovalPlan {
             project_id: request.project_id.clone(),
-            project_revision: request.expected_project_revision,
+            project_revision,
             plan_id: new_id("sp")?,
             fingerprint,
             created_at_ms: now,
@@ -669,19 +751,33 @@ impl StorageService {
                     })
                     .collect(),
             },
-            records: records.clone(),
+            records: records.to_vec(),
             policies: BTreeMap::new(),
             checkout_removal: Some(CheckoutPlanData {
                 public: public.clone(),
                 targets,
             }),
         };
-        let value = json(&plan)?;
-        self.database.transaction(move |connection| {
-            let raw=connection.query_row("SELECT job_json FROM storage_jobs WHERE job_id=$1 FOR UPDATE",[job_id],|row|row.get::<_,String>(0))?;
+        Ok((plan, public))
+    }
+
+    fn checkout_store_review(
+        &self,
+        request: &CheckoutReviewRequest,
+        records: Vec<Record>,
+        targets: Vec<BoundCheckout>,
+        job_id: &str,
+    ) -> Result<Option<checkout::RemovalPlan>, ProtocolError> {
+        let now = self.now_ms();
+        let issued = self.database.transaction(move |connection| {
+            let (raw,uid)=connection.query_row("SELECT job_json,caller_uid FROM storage_jobs WHERE job_id=$1 FOR UPDATE",[job_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?)))?;
             let mut job:api::Job=parse(&raw).map_err(DatabaseError::Domain)?;
-            if matches!(job.state,api::JobState::Cancelling|api::JobState::Cancelled) {return Ok(false);}
-            if !matches!(job.state,api::JobState::Running) {return Err(DatabaseError::Domain(blocked("checkout_review_not_running")));}
+            if matches!(job.state,api::JobState::Cancelling|api::JobState::Cancelled) {return Ok(None);}
+            if !matches!(job.state,api::JobState::Running) || job.plan_id.is_some() {return Err(DatabaseError::Domain(blocked("checkout_review_not_running")));}
+            let actor = &job.actor;
+            let revision = Self::checkout_issuance_revision(connection, request, &targets, actor, uid)?;
+            let (plan, public) = Self::checkout_build_review(&request.plan, revision, &records, targets, now).map_err(DatabaseError::Domain)?;
+            let value = json(&plan).map_err(DatabaseError::Domain)?;
             for mut record in records {
                 locks::ensure_tree_editable(connection,&record.resource_key,&record.ancestor_keys,None)?;
                 record.update_sequence=next_sequence(connection)?;
@@ -697,12 +793,36 @@ impl StorageService {
             job.plan_id=Some(plan.public.plan_id.clone());
             job.state=api::JobState::Completed;
             job.completed_at_ms=Some(now);
-            let mut completed=progress.clone();completed.current_worktree_id=None;
+            let mut completed=request.progress.clone();completed.current_worktree_id=None;
             connection.execute("UPDATE storage_jobs SET state='completed',job_json=$1,request_json=jsonb_set(request_json,'{progress}',$2::jsonb) WHERE job_id=$3",crate::database::params![json(&job).map_err(DatabaseError::Domain)?,json(&completed).map_err(DatabaseError::Domain)?,job_id])?;
-            Ok(true)
-        }).map_err(db_error).and_then(|committed| {
-            if committed {self.publish(&self.job(job_id)?,"finished");Ok(Some(public))} else {self.finish(job_id,api::JobState::Cancelled,None)?;Ok(None)}
-        })
+            Ok(Some(public))
+        }).map_err(db_error)?;
+        if issued.is_some() {
+            self.publish(&self.job(job_id)?, "finished");
+        } else {
+            self.finish(job_id, api::JobState::Cancelled, None)?;
+        }
+        Ok(issued)
+    }
+
+    /// Recheck the revision at the actual approval or start write. The
+    /// caller checks for an existing same-key result before taking this
+    /// lock, and checks expiry again after all its locks are acquired.
+    pub(super) fn lock_checkout_project(
+        connection: &crate::database::Connection,
+        plan: &checkout::RemovalPlan,
+    ) -> Result<(), DatabaseError> {
+        let revision = connection
+            .query_row(
+                "SELECT revision FROM projects WHERE project_id=$1 FOR UPDATE",
+                [&plan.project_id],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?;
+        if revision != Some(plan.project_revision) {
+            return Err(DatabaseError::Domain(conflict("project_changed")));
+        }
+        Ok(())
     }
 
     pub(crate) fn checkout_approve(
@@ -725,14 +845,13 @@ impl StorageService {
             self.checkout_validate_request(&plan, &request.project_id, &request.fingerprint)?;
         self.checkout_validate_records(&plan, data)?;
         let consent_source = self.checkout_consent(caller, &request, data)?;
-        let now = self.now_ms();
         let mut approval = StoredApproval {
             receipt: checkout::ApprovalReceipt {
                 receipt_id: String::new(),
                 project_id: request.project_id.clone(),
                 plan_id: request.plan_id.clone(),
                 fingerprint: request.fingerprint.clone(),
-                approved_at_ms: now,
+                approved_at_ms: 0,
                 expires_at_ms: data.public.expires_at_ms,
                 effect: CHECKOUT_EFFECT.into(),
                 consent_decision_id: request.consent_decision_id.clone(),
@@ -751,6 +870,12 @@ impl StorageService {
                 if prior.request_sha256!=digest { return Err(DatabaseError::Domain(conflict("idempotency_key_reused"))); }
                 return Ok(prior.receipt);
             }
+            Self::lock_checkout_project(connection, &data.public)?;
+            let now = self.now_ms();
+            if now > data.public.expires_at_ms {
+                return Err(DatabaseError::Domain(conflict("plan_expired")));
+            }
+            approval.receipt.approved_at_ms = now;
             let sequence:i64=connection.query_row("INSERT INTO storage_changes(artifact_id,kind,actor,created_at_ms,change_json) VALUES(NULL,'checkout_loss_approved',$1,$2,'{}') RETURNING sequence",crate::database::params![approval.actor,now as i64],|row|row.get(0))?;
             approval.receipt.receipt_id=format!("ca{sequence}");
             connection.execute("UPDATE storage_changes SET change_json=$1 WHERE sequence=$2",crate::database::params![json(&approval).map_err(DatabaseError::Domain)?,sequence])?;
@@ -815,6 +940,9 @@ impl StorageService {
     ) -> Result<Context, ProtocolError> {
         let mut context = self.context()?;
         for binding in bindings {
+            if bindings.len() > 1 {
+                context.checkout_selection.insert(binding.path.clone());
+            }
             self.bind_archived_clone_owner(&mut context, binding)?;
         }
         Ok(context)
@@ -884,11 +1012,16 @@ impl StorageService {
         &self,
         plan: &StoredPlan,
         job: &api::Job,
+        artifact_id: &str,
         context: &mut Context,
     ) -> Result<(), ProtocolError> {
         let Some(data) = &plan.checkout_removal else {
             return Ok(());
         };
+        // Include all pre-intent and post-intent validation in the elapsed
+        // time checked at the last reversible step.
+        context.checkout_sampled_at = Some(std::time::Instant::now());
+        context.now_ms = self.now_ms();
         let job_id = job.job_id.clone();
         let request = self
             .database
@@ -902,6 +1035,7 @@ impl StorageService {
             .map_err(db_error)?;
         let request: checkout::Start = parse(&request)?;
         if request.plan_id != plan.public.plan_id
+            || job.plan_id.as_ref() != Some(&request.plan_id)
             || request.project_id != data.public.project_id
             || request.fingerprint != data.public.fingerprint
         {
@@ -911,7 +1045,30 @@ impl StorageService {
         // after a crash. Native validation still enforces plan expiry before
         // any new file deletion; only exact absent-path Git repair can resume.
         let approved = self.checkout_approval_for_start(data, &request, true)?;
-        for target in &data.targets {
+        let current = data
+            .targets
+            .iter()
+            .position(|target| target.artifact_id == artifact_id)
+            .ok_or_else(|| conflict("checkout_plan_changed"))?;
+        let binding = &data.targets[current].binding;
+        for (index, target) in data.targets.iter().enumerate() {
+            if target.member.is_some() && !target.independent {
+                context
+                    .checkout_selection
+                    .insert(target.binding.path.clone());
+                if index < current
+                    && target.binding.physical_repository_id == binding.physical_repository_id
+                    && target.binding.canonical_path == binding.canonical_path
+                    && job.receipts.iter().any(|receipt| {
+                        receipt.artifact_id == target.artifact_id
+                            && receipt.status == "removed"
+                            && receipt.code.is_none()
+                            && receipt.removed_at_ms.is_some()
+                    })
+                {
+                    context.checkout_removed.insert(target.artifact_id.clone());
+                }
+            }
             self.bind_archived_clone_owner(context, &target.binding)?;
             let mut target = target.clone();
             target.data_loss_approved = approved;
@@ -1104,9 +1261,27 @@ impl StorageService {
         &self,
         binding: &CheckoutBinding,
     ) -> Result<Option<IntegrationProof>, ProtocolError> {
-        let repository = binding.physical_repository_id.clone();
-        let branch = binding.branch_name.clone();
-        let value=self.database.read(move |connection|Ok(connection.query_row("SELECT change_json->>'proof' FROM storage_changes WHERE kind='checkout_integration_verified' AND change_json->>'repository_id'=$1 AND change_json->>'branch_name'=$2 ORDER BY sequence DESC LIMIT 1",crate::database::params![repository,branch],|row|row.get::<_,String>(0)).optional()?)).map_err(db_error)?;
-        value.map(|value| parse(&value)).transpose()
+        self.database
+            .read(|connection| Self::checkout_integration_in(connection, binding))
+            .map_err(db_error)
+    }
+
+    fn checkout_integration_in(
+        connection: &crate::database::Connection,
+        binding: &CheckoutBinding,
+    ) -> Result<Option<IntegrationProof>, DatabaseError> {
+        let value = connection
+            .query_row(
+                "SELECT change_json->>'proof' FROM storage_changes
+             WHERE kind='checkout_integration_verified' AND change_json->>'repository_id'=$1
+               AND change_json->>'branch_name'=$2 ORDER BY sequence DESC LIMIT 1",
+                crate::database::params![binding.physical_repository_id, binding.branch_name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        value
+            .map(|value| parse(&value))
+            .transpose()
+            .map_err(DatabaseError::Domain)
     }
 }

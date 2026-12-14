@@ -409,7 +409,7 @@ impl StorageService {
         self.database
             .transaction(move |c| {
                 let value = c.query_row(
-                    "SELECT job_json FROM storage_jobs WHERE job_id=$1",
+                    "SELECT job_json FROM storage_jobs WHERE job_id=$1 FOR UPDATE",
                     [&id],
                     |r| r.get::<_, String>(0),
                 )?;
@@ -795,8 +795,22 @@ impl StorageService {
 
     async fn run_job(&self, mut job: api::Job, uid: u32, mut shutdown: watch::Receiver<bool>) {
         let run = format!("storage-{}", job.job_id);
+        // Generic storage cleanup shares the job kind. Only a removal from
+        // a retained checkout plan gets a time-sensitive native turn. All
+        // execution-time authorization and expiry checks still apply.
+        let checkout_removal = if job.kind == "cleanup"
+            && let Some(id) = job.plan_id.clone()
+        {
+            self.blocking(move |service| Ok(service.stored_plan(&id)?.checkout_removal.is_some()))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let registration = if job.kind == "checkout_review" {
             self.capacity.register_checkout_review(&run, uid)
+        } else if checkout_removal {
+            self.capacity.register_checkout_removal(&run, uid)
         } else {
             self.capacity.register_run(&run, uid)
         };
@@ -886,11 +900,6 @@ impl StorageService {
                                     let reply = scheduler
                                         .submit_async(scan.clone(), budget, continuation.clone())
                                         .await;
-                                    // A resumable scan owns capacity only for this
-                                    // batch, including when maintenance defers it.
-                                    // Existing queued cleanup and tests get a turn
-                                    // before the next discovery batch is admitted.
-                                    drop(step_permit);
                                     let retry_at = match reply {
                                         Ok(reply) => match reply.status {
                                             crate::maintenance::JobStatus::Complete => {
@@ -901,6 +910,16 @@ impl StorageService {
                                             } => Some(not_before_ms),
                                             crate::maintenance::JobStatus::Continue { cursor } => {
                                                 continuation = Some(cursor);
+                                                // Keep the original permit only for an
+                                                // overdue review's bounded turn. Every
+                                                // step still goes through maintenance.
+                                                if scan.checkout_review
+                                                    && step_permit
+                                                        .wait_checkout_review_step(&mut shutdown)
+                                                        .await
+                                                {
+                                                    permit = Some(step_permit);
+                                                }
                                                 continue;
                                             }
                                             crate::maintenance::JobStatus::Retry { .. } => None,
@@ -921,6 +940,8 @@ impl StorageService {
                                             None
                                         }
                                     };
+                                    // Never hold a slot across a deferral or retry.
+                                    drop(step_permit);
                                     if !scheduler
                                         .wait_retry(&mut retry_events, retry_at, &mut shutdown)
                                         .await
@@ -1189,7 +1210,7 @@ impl StorageService {
                     return Err(conflict("artifact_changed"));
                 }
                 let mut context = self.context()?;
-                self.checkout_job_context(&plan, job, &mut context)?;
+                self.checkout_job_context(&plan, &latest, id, &mut context)?;
                 if (completed_resources.contains(&record.resource_key)
                     || record
                         .ancestor_keys
@@ -1263,8 +1284,21 @@ impl StorageService {
                             .map(|f| (parent.to_path_buf(), f))
                     });
                 attempted = true;
-                self.backend
-                    .remove(&record, &context, &selected, &job.job_id)?;
+                if let Err(error) = self
+                    .backend
+                    .remove(&record, &context, &selected, &job.job_id)
+                {
+                    // The last checkout deadline and cancellation checks run after
+                    // the space probe but before the first unlink. Any space freed
+                    // during those checks belongs to other filesystem activity.
+                    if context.checkout_removals.contains_key(id)
+                        && matches!(error.message.as_str(), "plan_expired" | "cleanup_cancelled")
+                    {
+                        attempted = false;
+                        space_before = None;
+                    }
+                    return Err(error);
+                }
                 #[cfg(feature = "root-acceptance")]
                 if self
                     .config
@@ -1897,6 +1931,52 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+
+        // Hold the normal queued cancellation write open while the maintenance
+        // worker tries to start the same job. Commit only when PostgreSQL
+        // confirms the worker is waiting on this transaction's row lock.
+        let mut queued = service
+            .scan(
+                api::Scan {
+                    root: None,
+                    repository_id: Some("project-alpha".into()),
+                    idempotency_key: "cancel-during-admission".into(),
+                },
+                &caller,
+            )
+            .unwrap();
+        let id = queued.job_id.clone();
+        let cancelled_at = service.now_ms();
+        queued.state = api::JobState::Cancelled;
+        queued.completed_at_ms = Some(cancelled_at);
+        let worker = service.clone();
+        let admission = std::thread::scope(|scope| {
+            let attempt = fixture.database.transaction(move |connection| {
+                assert_eq!(connection.execute(
+                    "UPDATE storage_jobs SET state='cancelled',job_json=$1 WHERE job_id=$2 AND state='queued'",
+                    crate::database::params![json(&queued).map_err(DatabaseError::Domain)?, queued.job_id],
+                )?, 1);
+                let attempt = scope.spawn(move || {
+                    crate::database::maintenance_context(|| worker.begin_job(&queued.job_id))
+                });
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while !connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                    [], |row| row.get::<_, bool>(0),
+                )? {
+                    assert!(std::time::Instant::now() < until && !attempt.is_finished(),
+                        "admission did not wait for the pending cancellation");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(attempt)
+            }).unwrap();
+            attempt.join().unwrap().unwrap()
+        });
+        assert!(admission.is_none(), "worker revived a cancelled queued job");
+        let cancelled = service.job(&id).unwrap();
+        assert!(matches!(cancelled.state, api::JobState::Cancelled));
+        assert_eq!(cancelled.completed_at_ms, Some(cancelled_at));
+        assert_eq!(cancelled.started_at_ms, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

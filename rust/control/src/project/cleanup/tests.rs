@@ -894,7 +894,10 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
         );
         let plan = masked.plan();
         assert!(plan.ready && !plan.requires_approval, "{:?}", plan.targets);
-        let status = git(&masked.checkout, &["status", "--porcelain=v1"]);
+        let status = git(
+            &masked.checkout,
+            &["--no-optional-locks", "status", "--porcelain=v1"],
+        );
         assert!(status.is_empty());
         let index = PathBuf::from(git(
             &masked.checkout,
@@ -903,7 +906,13 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
         let index_before = crate::storage::fs::checkout_index_fingerprint(&index).unwrap();
         let private = "fixture private working data after the clean plan\n";
         fs::write(&route, private).unwrap();
-        assert_eq!(git(&masked.checkout, &["status", "--porcelain=v1"]), status);
+        assert_eq!(
+            git(
+                &masked.checkout,
+                &["--no-optional-locks", "status", "--porcelain=v1"]
+            ),
+            status
+        );
         assert_eq!(
             crate::storage::fs::checkout_index_fingerprint(&index).unwrap(),
             index_before
@@ -1115,6 +1124,62 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
             .is_err()
     );
     assert!(expired.checkout.exists());
+
+    // Queue admission does not freeze the expiry. The last instant of validity
+    // also cannot authorize deletion after the native probes consume it.
+    // The third case reproduces a measured delay after successful admission.
+    let freshness = crate::storage::SAFETY_FRESH_MS;
+    for (admission_delay_ms, queue_delay_ms) in
+        [(0, freshness + 1), (0, freshness), (46_658, 1_672_930)]
+    {
+        let queued = CheckoutFixture::new();
+        fs::write(queued.checkout.join("draft"), "unfinished").unwrap();
+        let plan = queued.plan();
+        let approval = queued.approve(&plan);
+        let admitted_at = plan.created_at_ms + admission_delay_ms;
+        queued.now.store(admitted_at, Ordering::SeqCst);
+        let job = queued
+            .service
+            .checkout_remove_start(queued.start(&plan, Some(approval.receipt_id)), &caller())
+            .unwrap();
+        assert_eq!(job.job.created_at_ms, admitted_at);
+        assert!(job.job.started_at_ms.is_none());
+        let executed_at = admitted_at + queue_delay_ms;
+        queued.now.fetch_add(queue_delay_ms, Ordering::SeqCst);
+        queued
+            .storage
+            .execute_queued_job_for_fixture(&job.job.job_id)
+            .unwrap();
+        let (completed, original) = queued
+            .storage
+            .checkout_job("product", &job.job.job_id)
+            .unwrap();
+        assert_eq!(completed.job_id, job.job.job_id);
+        assert_eq!(completed.plan_id.as_ref(), Some(&plan.plan_id));
+        assert_eq!(original.public.created_at_ms, plan.created_at_ms);
+        assert_eq!(original.public.expires_at_ms, plan.expires_at_ms);
+        assert_eq!(completed.created_at_ms, admitted_at);
+        assert_eq!(completed.started_at_ms, Some(executed_at));
+        assert_eq!(completed.completed_at_ms, Some(executed_at));
+        assert_eq!(completed.reclaimed_bytes, 0);
+        assert_eq!(completed.receipts.len(), 1);
+        assert!(matches!(completed.state, storage_api::JobState::Failed));
+        assert_eq!(completed.receipts[0].status, "blocked");
+        assert!(completed.receipts[0].space_change.is_none());
+        assert!(completed.receipts[0].removed_at_ms.is_none());
+        assert_eq!(completed.receipts[0].code.as_deref(), Some("plan_expired"));
+        assert_eq!(
+            fs::read_to_string(queued.checkout.join("draft")).unwrap(),
+            "unfinished"
+        );
+        assert!(
+            git(
+                &queued.fixture.repository,
+                &["worktree", "list", "--porcelain"]
+            )
+            .contains(queued.checkout.to_str().unwrap())
+        );
+    }
 }
 
 #[test]
@@ -1619,7 +1684,7 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
     git(&clone, &["add", "source.txt"]);
     git(&clone, &["commit", "--amend", "--no-edit", "-q"]);
     git(&clone, &["push", "-q", "origin", "feature"]);
-    assert!(git(&clone, &["status", "--porcelain=v1"]).is_empty());
+    assert!(git(&clone, &["--no-optional-locks", "status", "--porcelain=v1"]).is_empty());
     let reflog = history.plan();
     assert!(
         reflog.targets[0]
@@ -1714,7 +1779,11 @@ fn independent_history_clone(fixture: &CheckoutFixture, name: &str) -> PathBuf {
 }
 
 fn add_second_checkout(fixture: &CheckoutFixture) -> PathBuf {
-    let second = fixture.fixture._temporary.path().join("second-feature");
+    add_sibling(fixture, "second-feature", "feature-two", "second-checkout")
+}
+
+fn add_sibling(fixture: &CheckoutFixture, name: &str, branch: &str, id: &str) -> PathBuf {
+    let second = fixture.fixture._temporary.path().join(name);
     git(
         &fixture.fixture.repository,
         &[
@@ -1722,23 +1791,23 @@ fn add_second_checkout(fixture: &CheckoutFixture) -> PathBuf {
             "add",
             "-q",
             "-b",
-            "feature-two",
+            branch,
             second.to_str().unwrap(),
         ],
     );
-    git(&second, &["push", "-q", "-u", "origin", "feature-two"]);
+    git(&second, &["push", "-q", "-u", "origin", branch]);
     fixture.fixture.database.call(|connection| {
-        connection.execute("INSERT INTO project_checkouts(project_id,repository_id,physical_repository_id,worktree_id,absolute_path,role,branch_name,head,dirty,exists_on_disk,lifecycle,revision,record_json,updated_at,updated_by) VALUES('product','project-alpha','project-alpha','second-checkout',$1,'worktree','feature-two',$2,false,true,'active',1,'{}','t','fixture')",params![second.to_string_lossy().into_owned(),git(&second,&["rev-parse","HEAD"])])?;Ok(())
+        connection.execute("INSERT INTO project_checkouts(project_id,repository_id,physical_repository_id,worktree_id,absolute_path,role,branch_name,head,dirty,exists_on_disk,lifecycle,revision,record_json,updated_at,updated_by) VALUES('product','project-alpha','project-alpha',$3,$1,'worktree',$4,$2,false,true,'active',1,'{}','t','fixture')",params![second.to_string_lossy().into_owned(),git(&second,&["rev-parse","HEAD"]),id,branch])?;Ok(())
     }).unwrap();
     second
 }
 
-#[test]
-#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
-fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
-    let fixture = CheckoutFixture::new();
-    let second = add_second_checkout(&fixture);
-    let plan = fixture
+fn review_siblings(fixture: &CheckoutFixture) -> removal::RemovalPlan {
+    review_group(fixture, &["feature-checkout", "second-checkout"])
+}
+
+fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan {
+    fixture
         .review(
             removal::Plan {
                 project_id: "product".into(),
@@ -1747,22 +1816,224 @@ fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
                     REVIEW_KEY.fetch_add(1, Ordering::Relaxed)
                 ),
                 expected_project_revision: 1,
-                targets: vec![
-                    removal::Target {
-                        worktree_id: "feature-checkout".into(),
+                targets: ids
+                    .iter()
+                    .map(|id| removal::Target {
+                        worktree_id: (*id).into(),
                         expected_revision: 1,
-                    },
-                    removal::Target {
-                        worktree_id: "second-checkout".into(),
-                        expected_revision: 1,
-                    },
-                ],
+                    })
+                    .collect(),
                 include_absolute_paths: false,
             },
             &caller(),
         )
         .plan
-        .expect("completed fixture review");
+        .expect("completed fixture review")
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
+    for triple in [false, true] {
+        let fixture = CheckoutFixture::new();
+        let second = add_second_checkout(&fixture);
+        let mut paths = vec![fixture.checkout.clone(), second];
+        let plan = if triple {
+            // Git lists alpha-third first among the linked worktrees and
+            // second-feature last. Remove last, first, then the middle one.
+            paths.push(add_sibling(
+                &fixture,
+                "alpha-third",
+                "feature-three",
+                "third-checkout",
+            ));
+            review_group(
+                &fixture,
+                &["second-checkout", "third-checkout", "feature-checkout"],
+            )
+        } else {
+            review_siblings(&fixture)
+        };
+        assert!(plan.ready, "{:?}", plan);
+        if !triple {
+            validate_legacy_first_target(&fixture, &plan).unwrap();
+        }
+        let result = fixture.execute(fixture.start(&plan, None));
+        assert!(
+            matches!(result.job.state, storage_api::JobState::Completed),
+            "{:?}",
+            result.job
+        );
+        assert_eq!(result.targets.len(), paths.len());
+        assert!(result.targets.iter().all(|target| target.fully_removed));
+        assert!(paths.iter().all(|path| !path.exists()));
+        let retained = git(
+            &fixture.fixture.repository,
+            &["worktree", "list", "--porcelain"],
+        );
+        assert_eq!(retained.matches("worktree ").count(), 1);
+        assert!(fixture.fixture.repository.exists());
+    }
+}
+
+// A pre-upgrade batch used separate single-checkout observations. Recreate
+// those raw Git digests, then validate with the complete legacy selection.
+fn validate_legacy_first_target(
+    fixture: &CheckoutFixture,
+    plan: &removal::RemovalPlan,
+) -> Result<(), ProtocolError> {
+    let stored = fixture.storage.stored_plan(&plan.plan_id).unwrap();
+    let mut context = fixture.storage.context().unwrap();
+    let mut reviewed = Vec::new();
+    for target in stored.checkout_removal.unwrap().targets {
+        let (_, legacy) = fixture
+            .storage
+            .backend
+            .observe_checkout(&target.binding, target.integration, &context)
+            .unwrap();
+        assert!(legacy.member.is_none());
+        reviewed.push((legacy.artifact_id.clone(), legacy));
+    }
+    context.checkout_removals.extend(reviewed);
+    fixture
+        .storage
+        .backend
+        .validate(&stored.records[0], &context, &[])
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn reviewed_sibling_is_not_a_recovery_root_for_another_target() {
+    let fixture = CheckoutFixture::new();
+    let second = add_second_checkout(&fixture);
+    let tree = git(&fixture.checkout, &["rev-parse", "HEAD^{tree}"]);
+    let old = git(
+        &fixture.checkout,
+        &["commit-tree", &tree, "-m", "private work"],
+    );
+    git(&fixture.checkout, &["switch", "-q", "--detach", &old]);
+    git(&fixture.checkout, &["switch", "-q", "feature"]);
+    git(&second, &["switch", "-q", "--detach", &old]);
+    // The second checkout is the only retained HEAD in a single-target review.
+    let entry = format!("commit:{old}");
+    assert!(
+        !fixture.plan().targets[0]
+            .unpreserved_git_history
+            .contains(&entry)
+    );
+    let plan = review_siblings(&fixture);
+    let first = plan
+        .targets
+        .iter()
+        .find(|t| t.worktree_id == "feature-checkout")
+        .unwrap();
+    assert!(first.unpreserved_git_history.contains(&entry));
+    assert!(
+        first
+            .possible_data_loss
+            .iter()
+            .any(|r| r == "unpreserved_local_history")
+    );
+    assert!(plan.requires_approval && !plan.ready);
+    assert_eq!(
+        validate_legacy_first_target(&fixture, &plan)
+            .unwrap_err()
+            .message,
+        "checkout_git_changed"
+    );
+    fixture.assert_rejected(fixture.start(&plan, None));
+    assert!(fixture.checkout.exists() && second.exists());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn reviewed_siblings_still_reject_external_membership_branch_and_archive_changes() {
+    for change in ["missing", "extra", "locked", "branch", "archive"] {
+        let fixture = CheckoutFixture::new();
+        let second = add_second_checkout(&fixture);
+        let root = &fixture.fixture.repository;
+        let archive = second.join("ignored.bin");
+        if change == "archive" {
+            fs::write(&archive, "reviewed evidence").unwrap();
+            own_fixture_tree(fixture.fixture._temporary.path());
+        }
+        let plan = review_siblings(&fixture);
+        let approval = if change == "archive" {
+            assert!(plan.requires_approval);
+            Some(fixture.approve(&plan).receipt_id)
+        } else {
+            assert!(plan.ready, "{:?}", plan);
+            None
+        };
+        match change {
+            "missing" => {
+                git(
+                    root,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--",
+                        fixture.checkout.to_str().unwrap(),
+                    ],
+                );
+            }
+            "extra" => {
+                let extra = fixture.fixture._temporary.path().join("unreviewed");
+                git(
+                    root,
+                    &["worktree", "add", "-q", "--detach", extra.to_str().unwrap()],
+                );
+            }
+            "locked" => {
+                git(root, &["worktree", "lock", second.to_str().unwrap()]);
+            }
+            "branch" => {
+                git(root, &["branch", "unreviewed"]);
+            }
+            "archive" => fs::write(&archive, "new evidence").unwrap(),
+            _ => unreachable!(),
+        }
+        let result = fixture.execute(fixture.start(&plan, approval));
+        assert!(second.exists(), "{change}: {:?}", result.job);
+        assert!(
+            result
+                .targets
+                .iter()
+                .any(|t| t.worktree_id == "second-checkout" && !t.fully_removed)
+        );
+        if change == "archive" {
+            assert!(!fixture.checkout.exists());
+            assert_eq!(fs::read_to_string(&archive).unwrap(), "new evidence");
+            assert!(
+                result
+                    .job
+                    .receipts
+                    .iter()
+                    .any(|r| r.code.as_deref() == Some("checkout_contents_changed")),
+                "{:?}",
+                result.job
+            );
+        } else {
+            assert!(!result.targets.iter().any(|t| t.fully_removed));
+            assert!(
+                result
+                    .job
+                    .receipts
+                    .iter()
+                    .any(|r| r.code.as_deref() == Some("checkout_git_changed")),
+                "{change}: {:?}",
+                result.job
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
+    let fixture = CheckoutFixture::new();
+    let second = add_second_checkout(&fixture);
+    let plan = review_siblings(&fixture);
     assert!(plan.ready, "{:?}", plan);
     let queued = fixture
         .service
@@ -2809,7 +3080,10 @@ fn staged_only_change_with_unchanged_mm_status_invalidates_exact_loss_approval()
         "unchanged working bytes\n",
     )
     .unwrap();
-    let original = git(&fixture.checkout, &["status", "--porcelain=v1"]);
+    let original = git(
+        &fixture.checkout,
+        &["--no-optional-locks", "status", "--porcelain=v1"],
+    );
     assert!(original.starts_with("MM "), "{original}");
     let plan = fixture.plan();
     let approval = fixture.approve(&plan);
@@ -2831,7 +3105,10 @@ fn staged_only_change_with_unchanged_mm_status_invalidates_exact_loss_approval()
         ],
     );
     assert_eq!(
-        git(&fixture.checkout, &["status", "--porcelain=v1"]),
+        git(
+            &fixture.checkout,
+            &["--no-optional-locks", "status", "--porcelain=v1"]
+        ),
         original
     );
     assert_eq!(

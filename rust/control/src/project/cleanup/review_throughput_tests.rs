@@ -368,3 +368,367 @@ async fn accepted_checkout_review_batches_full_bytes_and_yields_to_another_run()
     worker.await.unwrap();
     scheduler.shutdown_and_join();
 }
+
+fn prepare_branch_edits(fixture: &CheckoutFixture) {
+    fixture.fixture.database.transaction(|connection| {
+        for name in ["feature", "other"] {
+            let branch = empty_branch(name, "project-alpha", name);
+            connection.execute(
+                "INSERT INTO project_branches(project_id,branch_id,repository_id,branch_name,record_json,updated_at,updated_by)
+                 VALUES('product',$1,'project-alpha',$1,$2::jsonb,'t','fixture')",
+                params![name, json(&branch)?],
+            )?;
+        }
+        connection.execute("INSERT INTO project_branch_observations(project_id,branch_id,physical_repository_id,head,upstream,local_present,observed_at)
+            SELECT project_id,'feature',physical_repository_id,head,'origin/feature',true,'t'
+            FROM project_checkouts WHERE worktree_id='feature-checkout'", [])?;
+        Ok(())
+    }).unwrap();
+}
+
+fn edit_branch_intent(fixture: &CheckoutFixture, name: &str, expected_revision: u32) {
+    fixture
+        .service
+        .update_branch(
+            api::BranchUpdate {
+                project_id: "product".into(),
+                branch_id: name.into(),
+                expected_revision,
+                intent: Some(Some(format!("Updated intent {expected_revision}"))),
+                outcome: None,
+                owner: None,
+                next_action: None,
+                task_id: None,
+                lifecycle: None,
+            },
+            &caller(),
+        )
+        .unwrap();
+}
+
+// Let the real worker finish its filesystem and Git walk. Interleave an editor
+// before the final maintenance turn, while there is still no plan to approve.
+fn finish_observed_review(
+    fixture: &CheckoutFixture,
+    id: &str,
+    before_issue: impl FnOnce(),
+) -> Result<removal::RemovalPlan, ProtocolError> {
+    fixture.storage.begin_checkout_review_for_fixture(id)?;
+    let mut cursor = None;
+    for _ in 0..128 {
+        assert!(!fixture.storage.execute_checkout_review_step(
+            id,
+            &mut cursor,
+            Default::default()
+        )?);
+        let (job, request) = fixture.storage.checkout_review(id)?;
+        if request.progress.targets_done == 1 {
+            assert!(job.plan_id.is_none());
+            before_issue();
+            assert!(fixture.storage.execute_checkout_review_step(
+                id,
+                &mut cursor,
+                Default::default()
+            )?);
+            let (_, saved) = fixture.storage.checkout_review(id)?;
+            assert_eq!(saved.plan, request.plan);
+            assert_eq!(saved.progress.bytes_hashed, request.progress.bytes_hashed);
+            let status = || {
+                fixture.service.checkout_remove_plan_status(
+                    removal::JobReference {
+                        project_id: "product".into(),
+                        job_id: id.into(),
+                    },
+                    &caller(),
+                )
+            };
+            let issued = status()?.plan.unwrap();
+            assert_eq!(status()?.plan.as_ref(), Some(&issued));
+            return Ok(issued);
+        }
+    }
+    panic!("native review never finished the selected checkout");
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn first_checkout_plan_survives_an_unrelated_branch_edit_during_review() {
+    let fixture = CheckoutFixture::new();
+    prepare_branch_edits(&fixture);
+    let id = queued_review(&fixture, "unrelated-branch").job.job_id;
+    assert_eq!(queued_review(&fixture, "unrelated-branch").job.job_id, id);
+    let plan = finish_observed_review(&fixture, &id, || {
+        edit_branch_intent(&fixture, "other", 1);
+        // Refresh can leave a sibling clone's HEAD on the logical branch.
+        fixture
+            .fixture
+            .database
+            .transaction(|connection| {
+                connection.execute(
+                    "UPDATE project_branches SET head=repeat('a',40) WHERE branch_id='feature'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    })
+    .unwrap();
+    assert_eq!(plan.project_revision, 2);
+    assert_eq!(plan.targets[0].revision, 1);
+    assert_eq!(plan.expires_at_ms - plan.created_at_ms, 300_000);
+    assert!(plan.ready && !plan.requires_approval);
+    let removed = fixture.execute(fixture.start(&plan, None));
+    assert!(removed.targets[0].fully_removed);
+    assert!(!fixture.checkout.exists());
+    assert!(fixture.fixture.repository.join("source.txt").is_file());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn first_checkout_plan_rejects_selected_metadata_changes() {
+    for case in [
+        "branch",
+        "source",
+        "target",
+        "membership",
+        "proof",
+        "root",
+        "remote",
+        "local",
+        "dirty",
+    ] {
+        let fixture = CheckoutFixture::new();
+        prepare_branch_edits(&fixture);
+        let id = queued_review(&fixture, "scope-change").job.job_id;
+        let error = finish_observed_review(&fixture, &id, || {
+            if case == "branch" {
+                edit_branch_intent(&fixture, "feature", 1);
+                return;
+            }
+            edit_branch_intent(&fixture, "other", 1);
+            // Change one fact even when the checkout revision itself has not changed.
+            fixture.fixture.database.transaction(|connection| {
+                let sql = match case {
+                    "source" => "UPDATE project_sources SET default_branch='release' WHERE project_id='product'",
+                    "remote" => "UPDATE project_branches SET remote_present=false WHERE branch_id='feature'",
+                    "local" => "UPDATE project_branch_observations SET upstream=NULL WHERE branch_id='feature'",
+                    "dirty" => "UPDATE project_checkouts SET dirty=true WHERE worktree_id='feature-checkout'",
+                    "target" => "UPDATE project_checkouts SET protected_role='deployment' WHERE worktree_id='feature-checkout'",
+                    "membership" => "DELETE FROM project_repository_memberships WHERE project_id='product'",
+                    "root" => "UPDATE project_roots SET label='New root' WHERE project_id='product'",
+                    "proof" => {
+                        let proof = IntegrationProof {
+                            branch_name: "feature".into(),
+                            original_head: "a".repeat(40),
+                            merge_commit: "b".repeat(40),
+                            integration_branch: "main".into(),
+                            integration_head: "c".repeat(40),
+                            remote_identity: "d".repeat(64),
+                            verified_at_ms: 10,
+                        };
+                        let value = serde_json::json!({
+                            "repository_id":"project-alpha","branch_name":"feature","proof":json(&proof)?
+                        });
+                        connection.execute("INSERT INTO storage_changes(artifact_id,kind,actor,created_at_ms,change_json)
+                          VALUES(NULL,'checkout_integration_verified','fixture',10,$1::jsonb)", [value.to_string()])?;
+                        return Ok(());
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(connection.execute(sql, [])?, 1);
+                Ok(())
+            }).unwrap();
+        }).unwrap_err();
+        assert_eq!(error.code, ErrorCode::StorageConflict, "{case}");
+        assert_eq!(error.message, "project_changed", "{case}");
+        assert!(fixture.storage.job(&id).unwrap().plan_id.is_none());
+        assert!(fixture.checkout.join("source.txt").is_file());
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn first_checkout_plan_keeps_remote_and_legacy_requests_on_the_submitted_revision() {
+    let fixture = CheckoutFixture::new();
+    prepare_branch_edits(&fixture);
+    let legacy = queued_review(&fixture, "legacy-issuance").job.job_id;
+    let mut before_upgrade = fixture.storage.checkout_review(&legacy).unwrap().1;
+    before_upgrade.local_witness = None;
+    let legacy_bytes = serde_json::to_vec(&before_upgrade).unwrap();
+    assert!(!String::from_utf8_lossy(&legacy_bytes).contains("local_witness"));
+    fixture
+        .fixture
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE storage_jobs SET request_json=request_json-'local_witness',request_sha256=$2 WHERE job_id=$1",
+                params![legacy,crate::storage::hash(&legacy_bytes)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        queued_review(&fixture, "legacy-issuance").job.job_id,
+        legacy
+    );
+    let unchanged = fixture.storage.checkout_review(&legacy).unwrap().1;
+    assert!(unchanged.local_witness.is_none());
+    let mut remote_request = unchanged.plan;
+    remote_request.idempotency_key = "remote-issuance".into();
+    let remote = fixture
+        .service
+        .checkout_remove_plan(remote_request, &administrator())
+        .unwrap()
+        .job
+        .job_id;
+    for (index, id) in [legacy, remote].iter().enumerate() {
+        let plan = finish_observed_review(&fixture, id, || {
+            edit_branch_intent(&fixture, "other", index as u32 + 1)
+        })
+        .unwrap();
+        assert_eq!(plan.project_revision, 1);
+        let rejected = fixture
+            .service
+            .checkout_remove_start(fixture.start(&plan, None), &caller())
+            .unwrap_err();
+        assert_eq!(rejected.message, "project_changed");
+        assert!(fixture.checkout.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn first_checkout_plan_never_renews_a_loss_approval_after_issuance() {
+    let fixture = CheckoutFixture::new();
+    prepare_branch_edits(&fixture);
+    fs::write(fixture.checkout.join("ignored.bin"), "local result").unwrap();
+    let id = queued_review(&fixture, "first-loss").job.job_id;
+    let plan =
+        finish_observed_review(&fixture, &id, || edit_branch_intent(&fixture, "other", 1)).unwrap();
+    assert!(plan.requires_approval && !plan.ready);
+    assert_eq!(plan.project_revision, 2);
+    let missing = fixture
+        .service
+        .checkout_remove_start(fixture.start(&plan, None), &caller())
+        .unwrap_err();
+    assert_eq!(missing.message, "exact_data_loss_approval_required");
+    let approval = fixture.approve(&plan);
+    assert_eq!(approval.expires_at_ms, plan.created_at_ms + 300_000);
+    edit_branch_intent(&fixture, "other", 2);
+    let repeated = fixture.approve(&plan);
+    assert_eq!(repeated.receipt_id, approval.receipt_id);
+    assert_eq!(repeated.expires_at_ms, approval.expires_at_ms);
+    let rejected = fixture
+        .service
+        .checkout_remove_start(fixture.start(&plan, Some(approval.receipt_id)), &caller())
+        .unwrap_err();
+    assert_eq!(rejected.message, "project_changed");
+    assert!(fixture.checkout.join("ignored.bin").is_file());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn first_checkout_plan_replay_after_refresh_keeps_the_original_observations() {
+    let fixture = CheckoutFixture::new();
+    prepare_branch_edits(&fixture);
+    let id = queued_review(&fixture, "refresh-replay").job.job_id;
+    let original = fixture.storage.checkout_review(&id).unwrap().1;
+    assert!(original.local_witness.is_some());
+    fixture
+        .fixture
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE project_branch_observations SET upstream=NULL WHERE branch_id='feature'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(queued_review(&fixture, "refresh-replay").job.job_id, id);
+    let retained = fixture.storage.checkout_review(&id).unwrap().1;
+    assert_eq!(retained.local_witness, original.local_witness);
+    let mut changed = original.plan;
+    changed.include_absolute_paths = true;
+    let error = fixture
+        .service
+        .checkout_remove_plan(changed, &caller())
+        .unwrap_err();
+    assert_eq!(error.message, "idempotency_key_reused");
+    let error = finish_observed_review(&fixture, &id, || edit_branch_intent(&fixture, "other", 1))
+        .unwrap_err();
+    assert_eq!(error.message, "project_changed");
+    assert!(fixture.checkout.exists());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn first_checkout_plan_rechecks_revision_and_expiry_at_approval_and_start_writes() {
+    for approve in [true, false] {
+        for expire in [true, false] {
+            let fixture = CheckoutFixture::new();
+            fs::write(fixture.checkout.join("ignored.bin"), "local result").unwrap();
+            let plan = fixture.plan();
+            let receipt = fixture.approve(&plan);
+            let start = fixture.start(&plan, Some(receipt.receipt_id.clone()));
+            let approval = removal::Approve {
+                project_id: plan.project_id.clone(),
+                plan_id: plan.plan_id.clone(),
+                fingerprint: plan.fingerprint.clone(),
+                idempotency_key: "second-approval".into(),
+                consent_decision_id: None,
+            };
+            let service = fixture.service.clone();
+            let now = fixture.now.clone();
+            let database = &fixture.fixture.database;
+            let deadline = plan.expires_at_ms;
+            // Keep the project row locked until the normal service has passed
+            // preflight and is waiting to commit its new receipt or job.
+            let error = std::thread::scope(|scope| {
+                let attempt = database.maintenance_transaction(move |connection| {
+                    connection.query_row("SELECT revision FROM projects WHERE project_id='product' FOR UPDATE", [], |_| Ok(()))?;
+                    let attempt = scope.spawn(move || {
+                        if approve {
+                            service.checkout_remove_approve(approval, &administrator()).map(|_| ())
+                        } else {
+                            service.checkout_remove_start(start, &caller()).map(|_| ())
+                        }
+                    });
+                    let until = Instant::now() + Duration::from_secs(2);
+                    while !connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                        [], |row| row.get::<_,bool>(0),
+                    )? {
+                        assert!(Instant::now() < until && !attempt.is_finished(), "operation did not wait for the project lock");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if expire {
+                        now.store(deadline + 1, Ordering::SeqCst);
+                    } else {
+                        connection.execute("UPDATE projects SET revision=revision+1 WHERE project_id='product'", [])?;
+                    }
+                    Ok(attempt)
+                }).unwrap();
+                attempt.join().unwrap().unwrap_err()
+            });
+            assert_eq!(
+                error.message,
+                if expire {
+                    "plan_expired"
+                } else {
+                    "project_changed"
+                }
+            );
+            assert_eq!(fixture.approve(&plan), receipt);
+            let writes = database.read(|connection| {
+                connection.query_row(
+                    "SELECT (SELECT count(*) FROM storage_changes WHERE kind='checkout_loss_approved'),
+                            (SELECT count(*) FROM storage_jobs WHERE kind='cleanup')",
+                    [], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)),
+                ).map_err(Into::into)
+            }).unwrap();
+            assert_eq!(writes, (1, 0));
+            assert!(fixture.checkout.join("ignored.bin").is_file());
+        }
+    }
+}
