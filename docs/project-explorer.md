@@ -52,6 +52,25 @@ its recovery history. Those commits require the same explicit loss approval.
 For linked worktrees, the review distinguishes their private history from the
 shared Git history that remains available in other copies.
 
+Reviews share capacity with tests. After a long wait, one review can use a
+bounded turn for several small steps. It gives up the slot when the host pauses
+work, capacity falls, or an approved checkout removal needs a turn. Tests
+continue to receive turns even when many reviews are waiting.
+
+A trusted local request must name the current project revision. If another
+operator edits an unrelated branch during inspection, the first plan can use
+the newer revision only after the Coordinator confirms the same caller, project
+settings, memberships, selected copies, branches, recovery evidence and retained
+outputs. Requests through the Console and older requests keep their original
+revision. Once issued, a plan keeps its revision and expiry. A later project
+edit requires a fresh review.
+
+When a job removes several linked worktrees, none of the selected copies counts
+as a place to recover another copy's history. Before removing the next copy,
+the worker checks the full Git inventory. It accounts for an earlier removal
+only when the same job recorded success and both the directory and its Git
+registration are gone. Any other change to the inventory stops that removal.
+
 Recorded build outputs outside the selected checkout remain in place. The
 review lists their retained count and measured size; removing a source copy
 does not silently remove its external outputs. Shared outputs inside a removal

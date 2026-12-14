@@ -13,6 +13,8 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
 
+pub(crate) const CONTINUATION_DELAY: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Debug)]
 pub struct Budget {
     deadline: Instant,
@@ -470,12 +472,9 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> Result<J
             None,
             Duration::from_millis(not_before_ms.saturating_sub(now_ms())),
         ),
-        JobStatus::Continue { cursor } => (
-            "continuing",
-            Some(cursor.clone()),
-            None,
-            Duration::from_millis(100),
-        ),
+        JobStatus::Continue { cursor } => {
+            ("continuing", Some(cursor.clone()), None, CONTINUATION_DELAY)
+        }
         JobStatus::Retry { .. } => (
             "retry",
             request.job.checkpoint().or(cursor),

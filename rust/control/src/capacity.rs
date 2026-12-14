@@ -29,6 +29,12 @@ pub const CAPACITY_PROTOCOL_SCHEMA: u8 = 1;
 pub const CAP_MIN: u32 = 1;
 pub const CAP_MAX: u32 = 65_535;
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
+// After a long queue wait, make one checkout review turn useful even when
+// foreground leaves run for minutes. The original maintenance budgets still
+// apply to every step. Only one permit can continue across steps at a time.
+const REVIEW_WAIT_SECONDS: f64 = 15.0;
+const REVIEW_TURN_SECONDS: f64 = 30.0;
+const SOLE_SLOT_REVIEW_SECONDS: f64 = 2.0;
 pub const MIN_EPOCH_SECONDS: f64 = 600.0;
 const PRESSURE_PERCENT: f64 = 98.0;
 const RECOVERY_PERCENT: f64 = 95.0;
@@ -158,10 +164,22 @@ struct Inner {
     min_epoch_seconds: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckoutClass {
+    Review,
+    Removal,
+}
+
+#[derive(Debug, Default)]
+struct CheckoutQueue {
+    waiting: VecDeque<String>,
+    served_since_regular: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SchedulingTurn {
     Run(String),
-    CheckoutReviews,
+    Checkout(CheckoutClass),
 }
 
 #[derive(Debug)]
@@ -173,8 +191,9 @@ struct State {
     reservations: BTreeMap<u64, Reservation>,
     queues: BTreeMap<String, VecDeque<u64>>,
     round_robin: VecDeque<SchedulingTurn>,
-    checkout_reviews: BTreeSet<String>,
-    waiting_reviews: VecDeque<String>,
+    checkout_runs: BTreeMap<String, CheckoutClass>,
+    reviews: CheckoutQueue,
+    removals: CheckoutQueue,
     pending: BTreeMap<u64, Pending>,
     active: BTreeMap<String, ActivePermit>,
     next_pending_id: u64,
@@ -198,6 +217,7 @@ struct Pending {
     run_id: String,
     leaf_id: String,
     waited: bool,
+    queued_at: f64,
     outcome: PendingOutcome,
 }
 
@@ -220,6 +240,13 @@ struct Grant {
 struct ActivePermit {
     run_id: String,
     leaf_id: String,
+    review_turn: Option<ReviewTurn>,
+}
+
+#[derive(Clone, Debug)]
+struct ReviewTurn {
+    deadline: f64,
+    capacity: u32,
 }
 
 #[derive(Debug)]
@@ -252,7 +279,59 @@ struct ConnectionPermit {
 /// Native maintenance uses the same admission queue as governed executor leaves.
 /// The owner registers and retires its run; dropping a leaf releases only its permit.
 pub(crate) struct NativePermit {
-    _ownership: ConnectionPermit,
+    ownership: ConnectionPermit,
+}
+
+impl NativePermit {
+    /// Check the live broker again between independently cancellable steps.
+    /// The deadline belongs to the original grant and cannot be renewed.
+    fn can_continue_checkout_review(&self) -> bool {
+        let broker = &self.ownership.broker;
+        let Ok(state) = broker.state() else {
+            return false;
+        };
+        let Some(turn) = self
+            .ownership
+            .permit_id
+            .as_ref()
+            .and_then(|id| state.active.get(id))
+            .and_then(|permit| permit.review_turn.as_ref())
+        else {
+            return false;
+        };
+        !state.stopping
+            && !state.paused
+            && state.removals.waiting.is_empty()
+            && state.effective() >= turn.capacity
+            && state.active.len() <= state.effective() as usize
+            && broker.inner.monotonic.seconds() < turn.deadline
+    }
+
+    /// Continue is durably paced. Submitting immediately would be deferred,
+    /// while an unrelated maintenance completion cannot make our cursor due.
+    /// Keep a single deadline and yield promptly on broker changes or shutdown.
+    pub(crate) async fn wait_checkout_review_step(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let delay = tokio::time::sleep(crate::maintenance::CONTINUATION_DELAY);
+        tokio::pin!(delay);
+        loop {
+            let notified = self.ownership.broker.inner.notify.notified();
+            if *shutdown.borrow() || !self.can_continue_checkout_review() {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut delay => return !*shutdown.borrow() && self.can_continue_checkout_review(),
+                _ = notified => {},
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ConnectionPermit {
@@ -321,9 +400,7 @@ impl CapacityBroker {
             match self.take_outcome(pending_id)? {
                 Some(PendingOutcome::Granted(grant)) => {
                     ownership.permit_id = Some(grant.permit_id);
-                    return Ok(NativePermit {
-                        _ownership: ownership,
-                    });
+                    return Ok(NativePermit { ownership });
                 }
                 Some(PendingOutcome::Denied(_)) => {
                     return Err(ProtocolError::new(
@@ -427,7 +504,7 @@ impl CapacityBroker {
     }
 
     pub fn register_run(&self, run_id: &str, uid: u32) -> Result<(), ProtocolError> {
-        self.register(run_id, uid, false)
+        self.register(run_id, uid, None)
     }
 
     pub(crate) fn register_checkout_review(
@@ -435,22 +512,35 @@ impl CapacityBroker {
         run_id: &str,
         uid: u32,
     ) -> Result<(), ProtocolError> {
-        self.register(run_id, uid, true)
+        self.register(run_id, uid, Some(CheckoutClass::Review))
     }
 
-    fn register(&self, run_id: &str, uid: u32, checkout_review: bool) -> Result<(), ProtocolError> {
+    pub(crate) fn register_checkout_removal(
+        &self,
+        run_id: &str,
+        uid: u32,
+    ) -> Result<(), ProtocolError> {
+        self.register(run_id, uid, Some(CheckoutClass::Removal))
+    }
+
+    fn register(
+        &self,
+        run_id: &str,
+        uid: u32,
+        checkout: Option<CheckoutClass>,
+    ) -> Result<(), ProtocolError> {
         validate_run_id(run_id)?;
         let mut state = self.state()?;
         if let Some(existing) = state.registered_runs.get(run_id)
-            && (*existing != uid || state.checkout_reviews.contains(run_id) != checkout_review)
+            && (*existing != uid || state.checkout_runs.get(run_id).copied() != checkout)
         {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
                 format!("run {run_id} registration has a different owner or scheduling class"),
             ));
         }
-        if checkout_review {
-            state.checkout_reviews.insert(run_id.to_owned());
+        if let Some(class) = checkout {
+            state.checkout_runs.insert(run_id.to_owned(), class);
         }
         state.registered_runs.insert(run_id.to_owned(), uid);
         Ok(())
@@ -514,11 +604,11 @@ impl CapacityBroker {
                 }
             }
             state.remove_turn(run_id);
-            state.checkout_reviews.remove(run_id);
+            state.checkout_runs.remove(run_id);
             state.active.retain(|_, permit| permit.run_id != run_id);
             state.finish_run(run_id, now);
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
-            state.grant_ready(self.inner.random.as_ref())?;
+            state.grant_ready(self.inner.random.as_ref(), now)?;
             (adjustment, state.learned, state.cap)
         };
         if let Some(adjustment) = adjustment {
@@ -608,7 +698,7 @@ impl CapacityBroker {
                     state.cap = prior_cap;
                     return Err(error);
                 }
-                state.grant_ready(self.inner.random.as_ref())?;
+                state.grant_ready(self.inner.random.as_ref(), self.inner.monotonic.seconds())?;
                 true
             }
         };
@@ -627,7 +717,7 @@ impl CapacityBroker {
             );
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
             if !state.paused {
-                let _ = state.grant_ready(self.inner.random.as_ref());
+                let _ = state.grant_ready(self.inner.random.as_ref(), now);
             }
             adjustment.map(|adjustment| (adjustment, state.learned, state.cap))
         } else {
@@ -866,13 +956,14 @@ impl CapacityBroker {
             timeout(WRITE_DEADLINE, stream.write_all(&encoded)).await??;
             return Ok(());
         }
-        let pending_id = match self.enqueue(&request.run_id, &request.leaf_id, peer_uid) {
-            Ok(pending_id) => pending_id,
-            Err(_) => {
-                send_denied(&mut stream, "run identity is unavailable").await;
-                return Ok(());
-            }
-        };
+        let pending_id =
+            match self.enqueue_request(&request.run_id, &request.leaf_id, peer_uid, false) {
+                Ok(pending_id) => pending_id,
+                Err(_) => {
+                    send_denied(&mut stream, "run identity is unavailable").await;
+                    return Ok(());
+                }
+            };
         let mut early_input = [0_u8; 4096];
         let mut ownership = ConnectionPermit {
             broker: self.clone(),
@@ -985,10 +1076,25 @@ impl CapacityBroker {
     }
 
     fn enqueue(&self, run_id: &str, leaf_id: &str, uid: u32) -> Result<u64, ProtocolError> {
+        self.enqueue_request(run_id, leaf_id, uid, true)
+    }
+
+    fn enqueue_request(
+        &self,
+        run_id: &str,
+        leaf_id: &str,
+        uid: u32,
+        native: bool,
+    ) -> Result<u64, ProtocolError> {
         let now = self.inner.monotonic.seconds();
         let pending_id = {
             let mut state = self.state()?;
-            if state.stopping || state.registered_runs.get(run_id) != Some(&uid) {
+            // A peer cannot borrow a native storage registration, even under
+            // the same UID and with the exact job and leaf identifiers.
+            if state.stopping
+                || state.registered_runs.get(run_id) != Some(&uid)
+                || (!native && state.checkout_runs.contains_key(run_id))
+            {
                 return Err(ProtocolError::new(
                     ErrorCode::PermissionDenied,
                     "run identity is unavailable",
@@ -1010,11 +1116,12 @@ impl CapacityBroker {
                     run_id: run_id.to_owned(),
                     leaf_id: leaf_id.to_owned(),
                     waited: false,
+                    queued_at: now,
                     outcome: PendingOutcome::Waiting,
                 },
             );
             state.start_epoch(run_id, now);
-            state.grant_ready(self.inner.random.as_ref())?;
+            state.grant_ready(self.inner.random.as_ref(), now)?;
             if let Some(pending) = state.pending.get_mut(&pending_id)
                 && matches!(pending.outcome, PendingOutcome::Waiting)
             {
@@ -1058,7 +1165,7 @@ impl CapacityBroker {
             }
         }
         state.finish_run(&pending.run_id, now);
-        state.grant_ready(self.inner.random.as_ref())?;
+        state.grant_ready(self.inner.random.as_ref(), now)?;
         let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
         let learned = state.learned;
         let cap = state.cap;
@@ -1078,7 +1185,7 @@ impl CapacityBroker {
                 return Ok(());
             };
             state.finish_run(&permit.run_id, now);
-            state.grant_ready(self.inner.random.as_ref())?;
+            state.grant_ready(self.inner.random.as_ref(), now)?;
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
             (adjustment, state.learned, state.cap)
         };
@@ -1103,7 +1210,8 @@ impl CapacityBroker {
             }
             state.queues.clear();
             state.round_robin.clear();
-            state.waiting_reviews.clear();
+            state.reviews.waiting.clear();
+            state.removals.waiting.clear();
             state.active.clear();
             state.reservations.clear();
             state.resources.clear();
@@ -1166,8 +1274,9 @@ impl State {
             reservations: BTreeMap::new(),
             queues: BTreeMap::new(),
             round_robin: VecDeque::new(),
-            checkout_reviews: BTreeSet::new(),
-            waiting_reviews: VecDeque::new(),
+            checkout_runs: BTreeMap::new(),
+            reviews: CheckoutQueue::default(),
+            removals: CheckoutQueue::default(),
             pending: BTreeMap::new(),
             active: BTreeMap::new(),
             next_pending_id: 1,
@@ -1208,14 +1317,22 @@ impl State {
         self.run_started.entry(run_id.to_owned()).or_insert(now);
     }
 
-    // A burst of read-only checkout reviews has one place in the outer rotation.
-    // Inside that turn, individual job registrations rotate independently.
+    fn checkout_queue(&mut self, class: CheckoutClass) -> &mut CheckoutQueue {
+        match class {
+            CheckoutClass::Review => &mut self.reviews,
+            CheckoutClass::Removal => &mut self.removals,
+        }
+    }
+
+    // Each native checkout class has one place in the outer rotation.
+    // Individual job registrations rotate independently inside that turn.
     fn schedule_turn(&mut self, run_id: &str) {
-        if self.checkout_reviews.contains(run_id) {
-            if self.waiting_reviews.is_empty() {
-                self.round_robin.push_back(SchedulingTurn::CheckoutReviews);
+        if let Some(&class) = self.checkout_runs.get(run_id) {
+            let waiting = &mut self.checkout_queue(class).waiting;
+            waiting.push_back(run_id.to_owned());
+            if waiting.len() == 1 {
+                self.round_robin.push_back(SchedulingTurn::Checkout(class));
             }
-            self.waiting_reviews.push_back(run_id.to_owned());
         } else {
             self.round_robin
                 .push_back(SchedulingTurn::Run(run_id.to_owned()));
@@ -1223,11 +1340,12 @@ impl State {
     }
 
     fn remove_turn(&mut self, run_id: &str) {
-        if self.checkout_reviews.contains(run_id) {
-            self.waiting_reviews.retain(|id| id != run_id);
-            if self.waiting_reviews.is_empty() {
+        if let Some(&class) = self.checkout_runs.get(run_id) {
+            let waiting = &mut self.checkout_queue(class).waiting;
+            waiting.retain(|id| id != run_id);
+            if waiting.is_empty() {
                 self.round_robin
-                    .retain(|turn| *turn != SchedulingTurn::CheckoutReviews);
+                    .retain(|turn| *turn != SchedulingTurn::Checkout(class));
             }
         } else {
             self.round_robin
@@ -1235,22 +1353,60 @@ impl State {
         }
     }
 
-    fn next_run(&mut self) -> Option<String> {
-        match self.round_robin.pop_front()? {
-            SchedulingTurn::Run(id) => Some(id),
-            SchedulingTurn::CheckoutReviews => {
-                let id = self.waiting_reviews.pop_front()?;
-                if !self.waiting_reviews.is_empty() {
-                    self.round_robin.push_back(SchedulingTurn::CheckoutReviews);
+    fn overdue_review(&self, now: f64) -> bool {
+        self.reviews
+            .waiting
+            .front()
+            .and_then(|id| self.queues.get(id))
+            .and_then(VecDeque::front)
+            .and_then(|id| self.pending.get(id))
+            .is_some_and(|request| now - request.queued_at >= REVIEW_WAIT_SECONDS)
+            && !self
+                .active
+                .values()
+                .any(|permit| permit.review_turn.is_some())
+    }
+
+    fn next_run(&mut self, now: f64) -> Option<(String, bool)> {
+        // Time-sensitive removals and an overdue review may each advance
+        // once between regular turns. Keep the existing FIFO order within
+        // each class and leave the order of ordinary registrations intact.
+        let overdue = self.overdue_review(now);
+        let advance = if !self.removals.waiting.is_empty() && !self.removals.served_since_regular {
+            Some(CheckoutClass::Removal)
+        } else if overdue && !self.reviews.served_since_regular {
+            Some(CheckoutClass::Review)
+        } else {
+            None
+        };
+        let index = advance
+            .and_then(|class| {
+                self.round_robin
+                    .iter()
+                    .position(|turn| *turn == SchedulingTurn::Checkout(class))
+            })
+            .unwrap_or(0);
+        match self.round_robin.remove(index)? {
+            SchedulingTurn::Run(id) => {
+                self.reviews.served_since_regular = false;
+                self.removals.served_since_regular = false;
+                Some((id, false))
+            }
+            SchedulingTurn::Checkout(class) => {
+                let queue = self.checkout_queue(class);
+                queue.served_since_regular = true;
+                let id = queue.waiting.pop_front()?;
+                if !queue.waiting.is_empty() {
+                    self.round_robin.push_back(SchedulingTurn::Checkout(class));
                 }
-                Some(id)
+                Some((id, class == CheckoutClass::Review && overdue))
             }
         }
     }
 
-    fn grant_ready(&mut self, random: &dyn RandomSource) -> Result<(), ProtocolError> {
+    fn grant_ready(&mut self, random: &dyn RandomSource, now: f64) -> Result<(), ProtocolError> {
         while !self.paused && self.active.len() < self.effective() as usize {
-            let Some(run_id) = self.next_run() else {
+            let Some((run_id, extend_review)) = self.next_run(now) else {
                 break;
             };
             let Some(queue) = self.queues.get_mut(&run_id) else {
@@ -1285,6 +1441,15 @@ impl State {
                     ActivePermit {
                         run_id: pending.run_id.clone(),
                         leaf_id: pending.leaf_id.clone(),
+                        review_turn: extend_review.then_some(ReviewTurn {
+                            deadline: now
+                                + if effective_capacity == 1 {
+                                    SOLE_SLOT_REVIEW_SECONDS
+                                } else {
+                                    REVIEW_TURN_SECONDS
+                                },
+                            capacity: effective_capacity,
+                        }),
                     },
                 );
                 pending.outcome = PendingOutcome::Granted(grant);
@@ -1778,8 +1943,8 @@ mod tests {
         assert_eq!(handler.0.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn caps_fairness_pressure_recovery_and_learning_are_deterministic() {
+    #[tokio::test]
+    async fn caps_fairness_pressure_recovery_and_learning_are_deterministic() {
         let temporary = tempdir().expect("tempdir");
         let database = Database::open(temporary.path().join("authority.sqlite3")).expect("db");
         let monotonic = Arc::new(ManualMonotonic::new());
@@ -1838,10 +2003,135 @@ mod tests {
             })
             .expect("persisted");
         assert_eq!(persisted, 6);
-        check_review_turn_under_foreground_churn(&broker);
+        check_review_turn_under_foreground_churn(&broker, &monotonic).await;
+        check_overlapping_review_turns(&broker, &monotonic);
     }
 
-    fn check_review_turn_under_foreground_churn(broker: &CapacityBroker) {
+    fn claim_native(broker: &CapacityBroker, request: u64) -> NativePermit {
+        let Some(PendingOutcome::Granted(grant)) = broker.take_outcome(request).unwrap() else {
+            panic!("pending request {request} missed its expected turn");
+        };
+        NativePermit {
+            ownership: ConnectionPermit {
+                broker: broker.clone(),
+                pending_id: request,
+                permit_id: Some(grant.permit_id),
+            },
+        }
+    }
+
+    fn check_overlapping_review_turns(broker: &CapacityBroker, clock: &ManualMonotonic) {
+        let uid = 1000;
+        broker.set_cap(Some(2), "fixture").unwrap();
+        broker.register_run("regular", uid).unwrap();
+        let enroll = || broker.enqueue("regular", "test", uid).unwrap();
+        let first = claim_native(broker, enroll());
+        let second = claim_native(broker, enroll());
+        let review = |id| {
+            broker.register_checkout_review(id, uid).unwrap();
+            assert!(broker.enqueue_request(id, "storage", uid, false).is_err());
+            broker.enqueue(id, "storage", uid).unwrap()
+        };
+        let a = review("review-a");
+        let b = review("review-b");
+        let fg1 = enroll();
+        let fg2 = enroll();
+        clock.advance(47 * 60);
+        drop(first);
+        let a = claim_native(broker, a);
+        drop(second);
+        drop(claim_native(broker, fg1));
+        let b = claim_native(broker, b);
+        assert!(a.can_continue_checkout_review());
+        assert!(!b.can_continue_checkout_review());
+        drop(b);
+        let foreground = claim_native(broker, fg2);
+        clock.advance(29);
+        assert!(a.can_continue_checkout_review());
+        broker.set_cap(Some(1), "fixture").unwrap();
+        assert!(!a.can_continue_checkout_review());
+        drop(foreground);
+        assert!(!a.can_continue_checkout_review());
+        clock.advance(1);
+        broker.set_cap(Some(2), "fixture").unwrap();
+        assert!(!a.can_continue_checkout_review());
+        drop(a);
+
+        // A cancelled queue head leaves no stale priority. Pressure and a
+        // revoked registration both invalidate a live grant between steps.
+        let first = claim_native(broker, enroll());
+        let second = claim_native(broker, enroll());
+        let cancelled = review("cancelled-review");
+        let next = review("next-review");
+        clock.advance(60);
+        broker.cancel_pending(cancelled).unwrap();
+        drop(first);
+        let next = claim_native(broker, next);
+        assert!(next.can_continue_checkout_review());
+        broker.record_sample(Some(20.0), Some(91.0));
+        assert!(!next.can_continue_checkout_review());
+        broker.record_sample(Some(20.0), Some(20.0));
+        broker.record_sample(Some(20.0), Some(20.0));
+        broker.unregister_run("next-review").unwrap();
+        assert!(!next.can_continue_checkout_review());
+        drop(next);
+        drop(second);
+        for id in ["regular", "review-a", "review-b", "cancelled-review"] {
+            broker.unregister_run(id).unwrap();
+        }
+        assert_eq!(broker.snapshot().unwrap().active, 0);
+        assert_eq!(broker.snapshot().unwrap().waiting, 0);
+    }
+
+    async fn check_paced_review(
+        broker: &CapacityBroker,
+        permit: &NativePermit,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        use crate::maintenance::{Budget, Job, JobResult, JobStatus, Scheduler};
+        struct Pages;
+        impl Job for Pages {
+            fn name(&self) -> &'static str {
+                "checkout-review-pages"
+            }
+            fn run(&self, _: &mut Budget, cursor: Option<String>) -> JobResult {
+                if cursor.as_deref() == Some("next-page") {
+                    return JobResult::complete();
+                }
+                JobResult {
+                    status: JobStatus::Continue {
+                        cursor: "next-page".into(),
+                    },
+                    rows: 1,
+                    bytes: 32,
+                }
+            }
+        }
+
+        // Exercise the real durable scheduler. The second page has to run
+        // on this same grant, with the original foreground queue still waiting.
+        let scheduler = Scheduler::new(broker.inner.database.clone(), 1, 2).unwrap();
+        let budget = || Budget::new(Duration::from_millis(250), 8192, 64 * 1024 * 1024);
+        let first = scheduler
+            .submit_async(Arc::new(Pages), budget(), None)
+            .await
+            .unwrap();
+        assert!(matches!(first.status, JobStatus::Continue { .. }));
+        assert!(permit.wait_checkout_review_step(shutdown).await);
+        let second = scheduler
+            .submit_async(Arc::new(Pages), budget(), None)
+            .await
+            .unwrap();
+        assert_eq!(second, JobResult::complete());
+        assert_eq!(broker.snapshot().unwrap().active, 1);
+        assert!(broker.snapshot().unwrap().waiting > 0);
+        scheduler.shutdown_and_join();
+    }
+
+    async fn check_review_turn_under_foreground_churn(
+        broker: &CapacityBroker,
+        clock: &ManualMonotonic,
+    ) {
         let uid = 1000;
         broker.set_cap(Some(1), "fixture").unwrap();
         broker.register_run("occupied", uid).unwrap();
@@ -1906,6 +2196,58 @@ mod tests {
         for i in 0..6 {
             assert_eq!(counts[&format!("foreground-{i}")], 16);
         }
+
+        // A foreground leaf may hold the permit for far longer than a review
+        // step. One overdue class turn should use the first released slot.
+        let Some(PendingOutcome::Granted(held)) =
+            broker.take_outcome(pending["foreground-0"]).unwrap()
+        else {
+            panic!("expected first foreground waiter");
+        };
+        clock.advance(47 * 60);
+        broker.release(&held.permit_id).unwrap();
+        let review = claim_native(broker, pending["review-0"]);
+        let (stop, mut shutdown) = watch::channel(false);
+        check_paced_review(broker, &review, &mut shutdown).await;
+        assert!(review.can_continue_checkout_review());
+        clock.advance(1);
+        assert!(review.can_continue_checkout_review());
+        clock.advance(1);
+        assert!(!review.can_continue_checkout_review());
+        drop(review);
+        drop(claim_native(broker, pending["foreground-1"]));
+        let next = claim_native(broker, pending["review-1"]);
+        assert!(next.can_continue_checkout_review());
+
+        // Reviewed removals receive a prompt turn even if they arrive after
+        // the overdue review started. A second cannot bypass the next test.
+        let (keep, ()) = tokio::join!(
+            biased;
+            next.wait_checkout_review_step(&mut shutdown),
+            async {
+                for run in ["removal-a", "removal-b"] {
+                    broker.register_checkout_removal(run, uid).unwrap();
+                    assert!(broker.register_run(run, uid).is_err());
+                    assert!(broker.enqueue_request(run, "storage", uid, false).is_err());
+                    pending.insert(run.into(), broker.enqueue(run, "storage", uid).unwrap());
+                }
+            }
+        );
+        assert!(!keep);
+        drop(next);
+        drop(claim_native(broker, pending["removal-a"]));
+        drop(claim_native(broker, pending["foreground-2"]));
+        drop(claim_native(broker, pending["removal-b"]));
+        let cancelled = claim_native(broker, pending["review-2"]);
+        assert!(cancelled.can_continue_checkout_review());
+        let (keep, ()) = tokio::join!(
+            biased;
+            cancelled.wait_checkout_review_step(&mut shutdown),
+            async { stop.send(true).unwrap() }
+        );
+        assert!(!keep);
+        drop(cancelled);
+        drop(claim_native(broker, pending["foreground-3"]));
         for run in pending.keys() {
             broker.unregister_run(run).unwrap();
         }

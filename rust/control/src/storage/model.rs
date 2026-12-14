@@ -152,6 +152,11 @@ pub struct Repository {
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub(crate) checkout_removals: BTreeMap<String, super::lifecycle::BoundCheckout>,
+    /// Reviewed siblings cannot be counted on to retain each other's history.
+    pub(crate) checkout_selection: BTreeSet<PathBuf>,
+    /// Earlier exact removals proved by this job's durable item receipts.
+    pub(crate) checkout_removed: BTreeSet<String>,
+    pub(crate) checkout_sampled_at: Option<std::time::Instant>,
     /// Nonroot execution identities proven for the selected archived independent clones.
     pub(crate) archived_clone_owners: BTreeMap<PathBuf, u32>,
     pub(crate) scan_pass: Option<super::scan_pages::ScanPass>,
