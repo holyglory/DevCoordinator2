@@ -13,7 +13,12 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
 
-pub(crate) const CONTINUATION_DELAY: Duration = Duration::from_millis(100);
+const CONTINUATION_DELAY: Duration = Duration::from_millis(100);
+
+/// Wait for the same delay recorded for a successful, resumable step.
+pub(crate) async fn wait_for_continuation() {
+    tokio::time::sleep(CONTINUATION_DELAY).await;
+}
 
 #[derive(Clone, Debug)]
 pub struct Budget {

@@ -314,7 +314,7 @@ impl NativePermit {
         &self,
         shutdown: &mut watch::Receiver<bool>,
     ) -> bool {
-        let delay = tokio::time::sleep(crate::maintenance::CONTINUATION_DELAY);
+        let delay = crate::maintenance::wait_for_continuation();
         tokio::pin!(delay);
         loop {
             let notified = self.ownership.broker.inner.notify.notified();
