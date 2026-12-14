@@ -167,6 +167,13 @@ producer worker already executing a bounded query. Failed capability checks,
 expired snapshots, incomplete bindings and pending publication remain explicit
 coverage states.
 
+The collector asks the app server to skip thread, goal, read-state and remote
+control notifications on its usage connection. If a server still sends updates,
+the collector discards well-formed notifications without an ID while it waits
+for the matching reply. Each request allows up to 4,096 such notifications
+and 2 MiB of notification data in total. Other frames keep their existing
+64-frame limit. No update extends the deadline or enters the report.
+
 A cold exact-window read may take longer than the foreground review budget.
 The collector coalesces it in the existing cache, returns explicit refreshing
 coverage when the foreground wait expires, and retains the bounded background

@@ -199,6 +199,18 @@ impl Peer {
         cap: Option<Value>,
         respond: impl Fn(&Value) -> Value + Send + Sync + 'static,
     ) -> Self {
+        Self::with_interleaved_messages(root, home, cap, Vec::new(), move |params| {
+            Ok(respond(params))
+        })
+    }
+    pub(crate) fn with_interleaved_messages(
+        root: &Path,
+        home: &Path,
+        cap: Option<Value>,
+        messages: Vec<Message>,
+        respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> Self {
+        let messages = Arc::new(messages);
         std::fs::create_dir_all(home.join("usage-v2")).unwrap();
         std::fs::write(home.join("usage-v2/manifest.json"), "fixture-v3").unwrap();
         let socket = root.join("usage-api.sock");
@@ -211,7 +223,7 @@ impl Peer {
         let child_handles = children.clone();
         let observed = requests.clone();
         let peer_home = home.to_path_buf();
-        let responder: Arc<dyn Fn(&Value) -> Value + Send + Sync> = Arc::new(respond);
+        let responder = Arc::new(respond);
         let worker = std::thread::spawn(move || {
             while !ending.load(Ordering::SeqCst) {
                 let stream = match listener.accept() {
@@ -226,6 +238,7 @@ impl Peer {
                 let peer_home = peer_home.clone();
                 let observed = observed.clone();
                 let responder = responder.clone();
+                let messages = messages.clone();
                 child_handles.lock().unwrap().push(std::thread::spawn(move || {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -234,6 +247,7 @@ impl Peer {
                     let init: Value =
                         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
                     assert_eq!(init["method"], "initialize");
+                    observed.lock().unwrap().push(init.clone());
                     let mut result = json!({"codexHome":peer_home});
                     if let Some(cap) = &cap {
                         result["localUsageAccounting"] = cap.clone();
@@ -252,7 +266,7 @@ impl Peer {
                     let response = if identity {
                         assert_eq!(request["params"]["contractVersion"], 1);
                         assert!(PathBuf::from(request["params"]["path"].as_str().unwrap()).is_absolute());
-                        json!({"contractVersion":1,"source":"usage-v2","repositoryId":KEY,"formatVersion":3})
+                        Ok(json!({"contractVersion":1,"source":"usage-v2","repositoryId":KEY,"formatVersion":3}))
                     } else {
                         assert_eq!(request["method"], "localUsage/summary");
                         assert_eq!(request["params"]["contractVersion"], 1);
@@ -265,7 +279,15 @@ impl Peer {
                         }
                         responder(&request["params"])
                     };
-                    let reply = json!({"id":request["id"],"result":response});
+                    for message in messages.iter() {
+                        if ws.send(message.clone()).is_err() {
+                            return;
+                        }
+                    }
+                    let reply = match response {
+                        Ok(result) => json!({"id":request["id"],"result":result}),
+                        Err(error) => json!({"id":request["id"],"error":error}),
+                    };
                     let _ = ws.send(Message::Text(reply.to_string().into()));
                 }));
             }
@@ -318,6 +340,7 @@ impl Peer {
                 let init: Value =
                     serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
                 assert_eq!(init["method"], "initialize");
+                observed.lock().unwrap().push(init.clone());
                 let mut result = json!({"codexHome":peer_home});
                 if let Some(cap) = &cap {
                     result["localUsageAccounting"] = cap.clone();
