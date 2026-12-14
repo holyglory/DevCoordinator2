@@ -931,6 +931,91 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     assert!(serde_json::from_value::<UsageCost>(unknown_cost_field).is_err());
 }
 
+fn rpc_text(value: Value) -> Message {
+    Message::Text(value.to_string().into())
+}
+
+fn notification_burst() -> Vec<Message> {
+    // The local peer deliberately ignores the opt-out request.
+    let update = rpc_text(json!({
+        "method":"thread/goal/updated",
+        "params":{"private":"fixture-update"}
+    }));
+    vec![update; 112]
+}
+
+#[test]
+fn repository_identity_limits_interleaved_traffic() {
+    use crate::usage_api_fixture::Peer;
+    let identify = |messages| {
+        let directory = tempfile::tempdir().unwrap();
+        let peer = Peer::with_interleaved_messages(
+            directory.path(),
+            &directory.path().join("home"),
+            Some(capability()),
+            messages,
+            |_| panic!("identity lookup must not request a summary"),
+        );
+        repository_identity(
+            &peer.source,
+            directory.path(),
+            Instant::now() + Duration::from_secs(5),
+        )
+    };
+
+    let other_reply = rpc_text(json!({"id":3,"error":{"code":-32602,"message":"fixture-private"}}));
+    let notification = rpc_text(json!({"jsonrpc":"2.0","method":"future/update","params":[]}));
+    let mut mixed = vec![other_reply.clone(); 63];
+    mixed.extend(vec![notification.clone(); MAX_NOTIFICATIONS]);
+    assert_eq!(
+        identify(mixed).unwrap(),
+        KEY,
+        "the 64th reply can still match"
+    );
+
+    for (case, message) in [
+        ("wrong id", other_reply),
+        ("request", rpc_text(json!({"id":7,"method":"other"}))),
+        ("null id", rpc_text(json!({"id":null,"method":"other"}))),
+        ("result", rpc_text(json!({"method":"other","result":{}}))),
+        ("error", rpc_text(json!({"method":"other","error":null}))),
+        ("params", rpc_text(json!({"method":"other","params":false}))),
+        ("empty method", rpc_text(json!({"method":" "}))),
+        (
+            "version",
+            rpc_text(json!({"jsonrpc":"1.0","method":"other"})),
+        ),
+        ("control", Message::Pong(Vec::new().into())),
+    ] {
+        assert_eq!(
+            identify(vec![message; 64]).unwrap_err(),
+            "api_contract_unsupported",
+            "{case}"
+        );
+    }
+    assert_eq!(
+        identify(vec![notification; MAX_NOTIFICATIONS + 1]).unwrap_err(),
+        "api_contract_unsupported"
+    );
+    assert_eq!(
+        identify(vec![Message::Text("{".into())]).unwrap_err(),
+        "api_contract_unsupported",
+        "malformed JSON still fails before any matching reply"
+    );
+    let large_update =
+        |bytes| rpc_text(json!({"method":"other","params":{"data":"x".repeat(bytes)}}));
+    assert_eq!(
+        identify(vec![large_update(MAX_NOTIFICATION_BYTES / 2); 2]).unwrap_err(),
+        "api_contract_unsupported",
+        "two individually acceptable messages exceed the cumulative byte limit"
+    );
+    assert_eq!(
+        identify(vec![large_update(MAX_RESPONSE)]).unwrap_err(),
+        "api_identity_failed",
+        "the individual WebSocket frame limit still applies"
+    );
+}
+
 #[test]
 fn collector_rpc_errors_use_fixed_numeric_categories_without_private_text() {
     use crate::usage_api_fixture::Peer;
@@ -970,10 +1055,12 @@ fn collector_rpc_errors_use_fixed_numeric_categories_without_private_text() {
     ];
     for (error, expected) in cases {
         let directory = tempfile::tempdir().unwrap();
-        let peer = Peer::start_rpc(
+        let peer = Peer::with_interleaved_messages(
             directory.path(),
             &directory.path().join("home"),
-            move |_| json!({"id":2,"error":error}),
+            Some(capability()),
+            notification_burst(),
+            move |_| Err(error.clone()),
         );
         let actual = CollectorApi::default()
             .summary(
@@ -2318,10 +2405,11 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         if supports_headlines {
             cap["supportsTokenHeadlines"] = json!(true);
         }
-        let peer = Peer::with_capability_concurrent(
+        let peer = Peer::with_interleaved_messages(
             root,
             &root.join("usage-source"),
             Some(cap),
+            notification_burst(),
             move |params| {
                 let first_hour = params["fromAt"].as_u64().unwrap();
                 let last_hour = (START + WEEK) / 3_600_000 * 3_600_000;
@@ -2331,7 +2419,7 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
                     value["report"]["providerTokenHours"] = json!([{
                         "startMs":last_hour, "measuredTokens":120, "observationCount":1, "unknownObservations":0
                     }]);
-                    return value;
+                    return Ok(value);
                 }
                 if observed.fetch_add(1, Ordering::SeqCst) == 0 {
                     first_response.wait();
@@ -2344,7 +2432,7 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
                     {"startMs":last_hour, "measuredTokens":135, "observationCount":1, "unknownObservations":0,
                      "phases":{"implementation":110,"testing":20}}
                 ]);
-                value
+                Ok(value)
             },
         );
         let release_first = first.release_on_drop();
@@ -2407,6 +2495,11 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
 
         let refreshed = service.repository(params(true)).unwrap();
         release_later.release();
+        assert!(
+            !serde_json::to_string(&refreshed)
+                .unwrap()
+                .contains("fixture-update")
+        );
         assert_eq!(
             refreshed.totals.total_tokens,
             Some(135),
@@ -2487,6 +2580,36 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let requests = peer.requests.lock().unwrap();
+        let capabilities = &requests[0]["params"]["capabilities"];
+        assert_eq!(capabilities["experimentalApi"], true);
+        let opt_out: Vec<_> = capabilities["optOutNotificationMethods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap())
+            .collect();
+        assert_eq!(opt_out.len(), 91);
+        assert!(opt_out.windows(2).all(|pair| pair[0] < pair[1]));
+        for method in [
+            "account/login/completed",
+            "command/exec/outputDelta",
+            "error",
+            "item/agentMessage/delta",
+            "item/commandExecution/outputDelta",
+            "item/reasoning/textDelta",
+            "rawResponse/completed",
+            "rawResponseItem/completed",
+            "remoteControl/status/changed",
+            "thread/closed",
+            "thread/goal/cleared",
+            "thread/goal/updated",
+            "thread/readState/changed",
+            "thread/started",
+            "thread/status/changed",
+            "thread/tokenUsage/updated",
+        ] {
+            assert!(opt_out.contains(&method), "{method}");
+        }
         let summaries = requests
             .iter()
             .filter(|request| request["method"] == "localUsage/summary")

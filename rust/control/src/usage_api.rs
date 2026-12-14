@@ -14,8 +14,15 @@ use tungstenite::{Message, WebSocket, protocol::WebSocketConfig};
 
 #[path = "usage_api_cost.rs"]
 mod cost_wire;
+#[path = "usage_api_notifications.rs"]
+mod notifications;
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+const MAX_REPLY_MESSAGES: usize = 64;
+// A busy server can broadcast hundreds of updates during one source read.
+// Bound both the number of notifications and their cumulative payload bytes.
+const MAX_NOTIFICATIONS: usize = 4_096;
+const MAX_NOTIFICATION_BYTES: usize = MAX_RESPONSE;
 const TOKEN_HOUR_MS: u64 = 3_600_000;
 // Eight Monday weeks each for the current and previous Progress periods.
 const MAX_TOKEN_HOURS: u64 = 2 * 8 * 7 * 24;
@@ -1594,7 +1601,13 @@ fn connect(
         &mut socket,
         1,
         "initialize",
-        json!({"clientInfo":{"name":"devcoordinator2-usage","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
+        json!({
+            "clientInfo":{"name":"devcoordinator2-usage","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{
+                "experimentalApi":true,
+                "optOutNotificationMethods":notifications::OPT_OUT_METHODS
+            }
+        }),
         deadline,
     )?;
     // Do not route a configured source to another account's daemon.
@@ -1727,6 +1740,24 @@ fn transport_error(error: &tungstenite::Error, stage: &str) -> String {
     }
 }
 
+fn is_notification(message: &Value) -> bool {
+    // The app-server omits the JSON-RPC version. Requests (even with a null
+    // ID), other replies and malformed envelopes keep the normal reply limit.
+    message.get("id").is_none()
+        && message.get("result").is_none()
+        && message.get("error").is_none()
+        && message
+            .get("jsonrpc")
+            .is_none_or(|version| version == "2.0")
+        && message
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| !method.trim().is_empty())
+        && message
+            .get("params")
+            .is_none_or(|params| params.is_object() || params.is_array())
+}
+
 fn exchange(
     socket: &mut WebSocket<DeadlineStream>,
     id: u64,
@@ -1747,7 +1778,10 @@ fn exchange(
                 .into(),
         ))
         .map_err(|error| transport_error(&error, stage))?;
-    for _ in 0..64 {
+    let mut remaining = MAX_REPLY_MESSAGES;
+    let mut notifications = 0;
+    let mut notification_bytes = 0;
+    while remaining > 0 {
         set_deadline(socket.get_ref(), deadline)?;
         match socket
             .read()
@@ -1776,11 +1810,23 @@ fn exchange(
                         _ => Err("api_contract_unsupported".into()),
                     };
                 }
-                // Ignore unrelated notifications; never copy raw content or errors into results.
+                // Opt-out is advisory. Discard broadcasts without retaining
+                // their contents or restarting the absolute read deadline.
+                if is_notification(&response) {
+                    notifications += 1;
+                    notification_bytes += text.len();
+                    if notifications > MAX_NOTIFICATIONS
+                        || notification_bytes > MAX_NOTIFICATION_BYTES
+                    {
+                        return Err("api_contract_unsupported".into());
+                    }
+                    continue;
+                }
             }
             Message::Ping(_) | Message::Pong(_) => {}
             _ => return Err("api_contract_unsupported".into()),
         }
+        remaining -= 1;
     }
     Err("api_contract_unsupported".into())
 }
