@@ -1274,8 +1274,9 @@ mod tests {
             codex_usage_sources: Vec::new(),
         };
         let clock = Arc::new(FixedClock(datetime!(2026-09-04 12:00 UTC)));
-        let usage = CodexUsage::with_clock(config, database.clone(), clock.clone());
-        let progress = ProgressService::with_clock(database, registry, usage, clock);
+        let usage = CodexUsage::with_clock(config.clone(), database.clone(), clock.clone());
+        let progress =
+            ProgressService::with_clock(database.clone(), registry.clone(), usage, clock);
         let report = progress
             .repository(ProgressRepositoryParams {
                 wait_for_refresh: false,
@@ -1306,5 +1307,100 @@ mod tests {
             compact.repositories[0].next_release.as_ref().unwrap().name,
             "September"
         );
+
+        use crate::usage_api_fixture::{Peer, capability, headline_response, response};
+        use serde_json::json;
+        let clock = Arc::new(FixedClock(datetime!(2026-09-04 12:37 UTC)));
+        let now = u64::try_from(clock.now_utc().unix_timestamp_nanos() / 1_000_000).unwrap();
+        let mut cap = capability();
+        cap["supportsTokenHeadlines"] = json!(true);
+        let peer = Peer::with_capability(
+            temporary.path(),
+            &temporary.path().join("source"),
+            Some(cap),
+            move |params| {
+                let start = params["fromAt"].as_u64().unwrap();
+                let window = [
+                    ProgressPeriod::Hour,
+                    ProgressPeriod::Day,
+                    ProgressPeriod::Week,
+                ]
+                .into_iter()
+                .map(|period| progress_window(&period, now))
+                .find(|window| window.start_ms == start)
+                .unwrap();
+                let current = window.current_start_ms;
+                let bucket = window.bucket_ms;
+                let mut value = if params["includeReview"] == false {
+                    headline_response(params, now)
+                } else {
+                    response(params, now, 120)
+                };
+                let report = &mut value["report"];
+                report["coverage"]["state"] = json!("partial");
+                report["coverage"]["hasGaps"] = json!(true);
+                let total = &mut report["providerTokens"][0];
+                total["observationCount"] = json!(5);
+                total["unknownObservations"] = json!(1);
+                total["exactTokens"] = serde_json::Value::Null;
+                report["providerTokenHours"] = json!([
+                    {"startMs":current-HOUR_MS, "measuredTokens":20, "observationCount":1, "unknownObservations":0},
+                    {"startMs":current, "measuredTokens":0, "observationCount":1, "unknownObservations":0},
+                    {"startMs":current+bucket, "measuredTokens":0, "observationCount":1, "unknownObservations":1},
+                    {"startMs":current+3*bucket, "measuredTokens":40, "observationCount":1, "unknownObservations":0},
+                    {"startMs":now/HOUR_MS*HOUR_MS, "measuredTokens":60, "observationCount":1, "unknownObservations":0}
+                ]);
+                if bucket > HOUR_MS {
+                    // A second observation in the same day or Monday week
+                    // must add to the first, without filling adjacent gaps.
+                    report["providerTokens"][0]["observationCount"] = json!(6);
+                    let hours = report["providerTokenHours"].as_array_mut().unwrap();
+                    hours[3]["measuredTokens"] = json!(15);
+                    hours.insert(
+                        4,
+                        json!({
+                            "startMs":current+3*bucket+HOUR_MS, "measuredTokens":25,
+                            "observationCount":1, "unknownObservations":0
+                        }),
+                    );
+                }
+                value
+            },
+        );
+        let mut config = config;
+        config.codex_usage_sources = vec![peer.source.clone()];
+        let usage = CodexUsage::with_clock(config, database.clone(), clock.clone());
+        let progress = ProgressService::with_clock(database, registry, usage, clock);
+        for period in [
+            ProgressPeriod::Hour,
+            ProgressPeriod::Day,
+            ProgressPeriod::Week,
+        ] {
+            let report = progress
+                .repository(ProgressRepositoryParams {
+                    wait_for_refresh: true,
+                    repository_id: registered.repository_id.clone(),
+                    period,
+                })
+                .unwrap();
+            assert_eq!(report.comparison.previous.total_tokens, Some(20));
+            assert_eq!(report.comparison.current.total_tokens, Some(100));
+            assert_eq!(report.series[0].total_tokens, Some(0));
+            assert_eq!(report.series[1].total_tokens, None);
+            assert_eq!(report.series[1].token_coverage, CoverageState::Partial);
+            assert_eq!(report.series[2].total_tokens, None);
+            assert_eq!(report.series[3].total_tokens, Some(40));
+            assert_eq!(report.series.last().unwrap().total_tokens, Some(60));
+        }
+        let requests = peer.requests.lock().unwrap();
+        let summaries = requests
+            .iter()
+            .filter(|request| request["method"] == "localUsage/summary")
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 3);
+        for request in summaries {
+            assert_eq!(request["params"]["toAt"], now);
+            assert_eq!(request["params"]["includeReview"], false);
+        }
     }
 }

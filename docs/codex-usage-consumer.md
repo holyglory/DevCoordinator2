@@ -92,6 +92,27 @@ unavailable rather than zero. A selected stored review remains readable even
 when headline attempts are still pending. The first pending continuation is
 immediate; the inline progress indicator is independently delayed one second.
 
+## Chart intervals
+
+Repository Usage groups provider totals by hour for 24 hours, by six hours
+for seven days and by day for 30 days. Progress also includes the previous
+comparison period in its request. It uses the compact token report when the
+producer supports it, with one request for 48 hours, 14 days or 16 weeks.
+Weekly intervals start on Monday at midnight UTC.
+
+The optional `report.providerTokenHours` array supplies the measurements for
+these charts. Each row gives the UTC hour start in `startMs`, the known
+provider total in `measuredTokens`, the number of observations in
+`observationCount` and the number missing a total in `unknownObservations`.
+The last hour ends at the report cutoff. A detailed report can include a
+`phases` map. Any measured remainder stays unattributed.
+
+The consumer checks the order, hour boundaries and totals against the same
+report before combining rows. An observed zero stays zero. An hour with
+no known provider total stays blank. When a producer lacks hourly evidence
+or retained data spans several hours without a reliable split, the period
+total alone cannot establish values for individual intervals.
+
 ## Coverage, timing and privacy
 
 Unavailable collectors are excluded, never counted as synthetic zeroes.

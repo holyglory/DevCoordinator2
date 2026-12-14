@@ -699,7 +699,7 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     assert_eq!(later.snapshot.as_ref().unwrap().generated_at, 20);
     assert_eq!(
         later
-            .source_report(Some(KEY), 1, None, true)
+            .source_report(Some(KEY), TokenBuckets::Aggregate, None, true)
             .source_snapshot
             .unwrap()
             .generated_at_ms,
@@ -1050,7 +1050,8 @@ fn headline_negotiation_falls_back_to_strict_rich_for_older_producers() {
             )
             .unwrap();
         assert_eq!(
-            read.source_report(Some(KEY), 1, None, true).tokens["total_tokens"],
+            read.source_report(Some(KEY), TokenBuckets::Aggregate, None, true)
+                .tokens["total_tokens"],
             135
         );
         assert!(read.review.is_some());
@@ -1171,6 +1172,88 @@ fn headline_parser_rejects_rich_deferred_and_wrong_scope_or_provenance_confusion
 }
 
 #[test]
+fn provider_token_hours_reconcile_with_one_bounded_scope_before_caching() {
+    let end = 3 * TOKEN_HOUR_MS;
+    let params = json!({"repositoryKey":KEY, "fromAt":0, "toAt":end});
+    let mut value = response(&params, end, 135);
+    value["report"]["providerTokenHours"] = json!([
+        {"startMs":0, "measuredTokens":35, "observationCount":1, "unknownObservations":0},
+        {"startMs":TOKEN_HOUR_MS, "measuredTokens":100, "observationCount":1, "unknownObservations":0,
+         "phases":{"planning":25,"unattributed":25}}
+    ]);
+    let check = |value: Value, repository, start, end| {
+        let summary: Summary = serde_json::from_value(value).unwrap();
+        validate(&summary, repository, start, end)
+    };
+    check(value.clone(), Some(KEY), 0, end).unwrap();
+    let mut global = value.clone();
+    global["report"]["scope"] = json!({"type":"all", "id":null});
+    for token in global["report"]["providerTokens"].as_array_mut().unwrap() {
+        token["repositoryBucket"] = json!("all");
+    }
+    check(global, None, 0, end).unwrap();
+    for (start, cutoff) in [(0, MAX_TOKEN_HOURS * TOKEN_HOUR_MS + 1), (1, end)] {
+        let mut invalid = value.clone();
+        invalid["report"]["timeRange"] = json!({"startMs":start,"endMs":cutoff});
+        assert_eq!(
+            check(invalid, Some(KEY), start, cutoff).unwrap_err(),
+            "api_contract_unsupported"
+        );
+    }
+    let total = &value["report"]["providerTokens"][0];
+    for (path, bad) in [
+        ("/providerTokenHours", json!([])),
+        ("/providerTokenHours/0/startMs", json!(1)),
+        ("/providerTokenHours/0/startMs", json!(TOKEN_HOUR_MS)),
+        ("/providerTokenHours/0/startMs", json!(2 * TOKEN_HOUR_MS)),
+        ("/providerTokenHours/1/startMs", json!(end)),
+        ("/providerTokenHours/0/measuredTokens", json!(34)),
+        ("/providerTokenHours/0/measuredTokens", json!(u64::MAX)),
+        ("/providerTokenHours/0/observationCount", json!(0)),
+        ("/providerTokenHours/0/observationCount", json!(2)),
+        ("/providerTokenHours/0/observationCount", json!(u64::MAX)),
+        ("/providerTokenHours/0/unknownObservations", json!(1)),
+        ("/providerTokenHours/0/unknownObservations", json!(2)),
+        ("/providerTokenHours/1/phases", json!({"other":100})),
+        ("/providerTokenHours/1/phases", json!({"testing":101})),
+        (
+            "/providerTokenHours/1/phases",
+            json!({"testing":u64::MAX,"deployment":1}),
+        ),
+        ("/providerTokens", json!([])),
+        ("/providerTokens", json!([total, total])),
+        ("/providerTokens/0/exactTokens", json!(134)),
+        ("/providerTokens/0/repositoryBucket", json!("all")),
+        (
+            "/providerTokens/0/measurementProvenance",
+            json!("estimated"),
+        ),
+    ] {
+        let mut invalid = value.clone();
+        *invalid["report"].pointer_mut(path).unwrap() = bad;
+        assert_eq!(
+            check(invalid, Some(KEY), 0, end).unwrap_err(),
+            "api_contract_unsupported",
+            "{path}"
+        );
+    }
+
+    let mut compact = crate::usage_api_fixture::headline_response(&params, end);
+    compact["report"]["providerTokenHours"] = json!([{
+        "startMs":0, "measuredTokens":120, "observationCount":1, "unknownObservations":0,
+        "phases":{"testing":120}
+    }]);
+    let compact = serde_json::from_value::<HeadlineSummary>(compact)
+        .unwrap()
+        .into_summary()
+        .unwrap();
+    assert_eq!(
+        validate_projection(&compact, Some(KEY), 0, end, QueryProjection::Headline).unwrap_err(),
+        "api_contract_unsupported"
+    );
+}
+
+#[test]
 fn provider_token_quantity_ranges_are_category_aware_in_both_projections() {
     use crate::usage_api_fixture::{Peer, headline_response};
     for headline in [false, true] {
@@ -1238,7 +1321,7 @@ fn provider_token_quantity_ranges_are_category_aware_in_both_projections() {
             if valid {
                 let read = result
                     .unwrap_or_else(|reason| panic!("{category} / headline={headline}: {reason}"));
-                let report = read.source_report(Some(KEY), 1, None, true);
+                let report = read.source_report(Some(KEY), TokenBuckets::Aggregate, None, true);
                 let normalized = if category == "cache_write_input_tokens" {
                     "input_tokens_details.cache_write_tokens"
                 } else {
@@ -1298,7 +1381,7 @@ fn headline_provider_unknown_total_is_not_reconstructed_from_components() {
             Instant::now() + API_BUDGET,
         )
         .unwrap();
-    let report = read.source_report(Some(KEY), 1, None, true);
+    let report = read.source_report(Some(KEY), TokenBuckets::Aggregate, None, true);
     assert_eq!(report.tokens.get("total_tokens"), None);
     assert_eq!(report.tokens["input_tokens"], 100);
     assert_eq!(report.tokens["output_tokens"], 20);
@@ -1380,7 +1463,7 @@ fn source_loading_reports_unknown_estimate_overrun_and_completion_for_exact_scop
         Some(estimated.clone()),
     )
     .unwrap()
-    .source_report(Some(KEY), 1, None, true);
+    .source_report(Some(KEY), TokenBuckets::Aggregate, None, true);
     assert_eq!(displayed.loading, Some(estimated));
     assert!(
         api.loading_for(&peer.source, Some(KEY), None, true, None, &[], 11, 20)
@@ -1726,7 +1809,7 @@ fn performance_loading_keeps_unknown_sources_unknown_and_clears_after_publicatio
 fn source_projection_keeps_unknown_only_tokens_unknown_and_preserves_snapshot() {
     let mut value = response(&json!({"repositoryKey":KEY,"fromAt":10,"toAt":20}), 20, 135);
     let summary: Summary = serde_json::from_value(value.clone()).unwrap();
-    let report = summary.source_report(Some(KEY), 1, None, true);
+    let report = summary.source_report(Some(KEY), TokenBuckets::Aggregate, None, true);
     assert_eq!(report.tokens["total_tokens"], 135);
     let metadata = report.source_snapshot.unwrap();
     assert_eq!(metadata.generation, 7);
@@ -1735,7 +1818,7 @@ fn source_projection_keeps_unknown_only_tokens_unknown_and_preserves_snapshot() 
     stale["snapshot"]["freshness"] = json!("stale");
     stale["snapshot"]["pendingEntries"] = json!(97);
     let summary: Summary = serde_json::from_value(stale.clone()).unwrap();
-    let report = summary.source_report(Some(KEY), 1, None, true);
+    let report = summary.source_report(Some(KEY), TokenBuckets::Aggregate, None, true);
     let snapshot = report.snapshot.unwrap();
     assert!(snapshot.refreshing);
     assert!(
@@ -1747,7 +1830,7 @@ fn source_projection_keeps_unknown_only_tokens_unknown_and_preserves_snapshot() 
         SummaryRead::cached_or_error(Some(Arc::new(summary)), "api_contract_unsupported").unwrap();
     assert!(
         failed
-            .source_report(Some(KEY), 1, None, true)
+            .source_report(Some(KEY), TokenBuckets::Aggregate, None, true)
             .snapshot
             .unwrap()
             .refresh_failed
@@ -1756,7 +1839,7 @@ fn source_projection_keeps_unknown_only_tokens_unknown_and_preserves_snapshot() 
     let failed: Summary = serde_json::from_value(stale).unwrap();
     assert!(
         failed
-            .source_report(Some(KEY), 1, None, true)
+            .source_report(Some(KEY), TokenBuckets::Aggregate, None, true)
             .snapshot
             .unwrap()
             .refresh_failed
@@ -1766,13 +1849,37 @@ fn source_projection_keeps_unknown_only_tokens_unknown_and_preserves_snapshot() 
         token["exactTokens"] = Value::Null;
         token["unknownObservations"] = json!(2);
     }
-    let summary: Summary = serde_json::from_value(value).unwrap();
+    let summary: Summary = serde_json::from_value(value.clone()).unwrap();
     assert!(
         !summary
-            .source_report(Some(KEY), 1, None, true)
+            .source_report(Some(KEY), TokenBuckets::Aggregate, None, true)
             .tokens
             .contains_key("total_tokens")
     );
+    value["report"]["timeRange"]["startMs"] = json!(0);
+    for (unknown, expected) in [(2, None), (1, Some(0))] {
+        value["report"]["providerTokens"][0]["unknownObservations"] = json!(unknown);
+        value["report"]["providerTokenHours"] = json!([{
+            "startMs":0, "measuredTokens":0, "observationCount":2, "unknownObservations":unknown
+        }]);
+        let summary: Summary = serde_json::from_value(value.clone()).unwrap();
+        validate(&summary, Some(KEY), 0, 20).unwrap();
+        let report = summary.source_report(
+            Some(KEY),
+            TokenBuckets::Series {
+                width_ms: TOKEN_HOUR_MS,
+                count: 2,
+            },
+            None,
+            true,
+        );
+        assert_eq!(report.tokens.get("total_tokens").copied(), expected);
+        assert_eq!(report.token_buckets_observed, [expected.is_some(), false]);
+        assert_eq!(
+            report.bucket_coverage,
+            [CoverageState::Partial, CoverageState::Unobserved]
+        );
+    }
 }
 
 #[test]
@@ -2216,15 +2323,28 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
             &root.join("usage-source"),
             Some(cap),
             move |params| {
+                let first_hour = params["fromAt"].as_u64().unwrap();
+                let last_hour = (START + WEEK) / 3_600_000 * 3_600_000;
                 if params["includeReview"] == false {
-                    return crate::usage_api_fixture::headline_response(params, START + WEEK);
+                    let mut value =
+                        crate::usage_api_fixture::headline_response(params, START + WEEK);
+                    value["report"]["providerTokenHours"] = json!([{
+                        "startMs":last_hour, "measuredTokens":120, "observationCount":1, "unknownObservations":0
+                    }]);
+                    return value;
                 }
                 if observed.fetch_add(1, Ordering::SeqCst) == 0 {
                     first_response.wait();
                 } else {
                     later_response.wait();
                 }
-                response(params, START + WEEK, 135)
+                let mut value = response(params, START + WEEK, 135);
+                value["report"]["providerTokenHours"] = json!([
+                    {"startMs":first_hour, "measuredTokens":0, "observationCount":1, "unknownObservations":0},
+                    {"startMs":last_hour, "measuredTokens":135, "observationCount":1, "unknownObservations":0,
+                     "phases":{"implementation":110,"testing":20}}
+                ]);
+                value
             },
         );
         let release_first = first.release_on_drop();
@@ -2261,6 +2381,9 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         if supports_headlines {
             let pending = service.repository(params(false)).unwrap();
             assert_eq!(pending.totals.total_tokens, Some(120));
+            let last = pending.series.last().unwrap();
+            assert_eq!(last.total_tokens, Some(120));
+            assert_eq!(last.phases["unattributed"], 120);
             assert_eq!(pending.totals.model_requests, None);
             assert_eq!(pending.coverage.state, CoverageState::Partial);
             assert!(pending.coverage.loading.is_some());
@@ -2301,6 +2424,21 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
             "producer generation time is independent of a later report assembly"
         );
         let (start, _, bucket, count) = usage_window(&range, START + WEEK);
+        let last = usize::try_from((START + WEEK - 1 - start) / bucket).unwrap();
+        assert_eq!(refreshed.series[0].total_tokens, Some(0), "observed zero");
+        assert_eq!(refreshed.series[1].total_tokens, None, "absent hour");
+        assert_eq!(refreshed.series[last].total_tokens, Some(135));
+        assert_eq!(refreshed.series[last].phases["implementation"], 110);
+        assert_eq!(refreshed.series[last].phases["testing"], 20);
+        assert_eq!(refreshed.series[last].phases["unattributed"], 5);
+        assert_eq!(
+            refreshed
+                .series
+                .iter()
+                .filter_map(|row| row.total_tokens)
+                .sum::<u64>(),
+            135
+        );
         let record = RepositoryRecord {
             repository_id: "project-alpha".into(),
             display_name: "Project Alpha".into(),
@@ -2341,6 +2479,7 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
             )
             .unwrap();
         assert_eq!(bucketed.totals.total_tokens, Some(135));
+        assert_eq!(bucketed.series, refreshed.series);
         assert_eq!(bucketed.generated_at_ms, now);
         assert_eq!(
             bucketed.coverage.snapshot.as_ref().unwrap().updated_at_ms,
