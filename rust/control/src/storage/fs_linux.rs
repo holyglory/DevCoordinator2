@@ -933,7 +933,9 @@ mod cursor_tests {
         // Lower the descriptor limit only in the isolated test process.
         const CHILD: &str = "DC2_TEST_CARGO_LINKS_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            // A concurrent Cargo rebuild may replace the executable's name.
+            // Re-exec this exact Linux test image even after that unlink.
+            let status = std::process::Command::new("/proc/self/exe")
                 .arg("cargo_links_fit_a_small_descriptor_budget")
                 .arg("--nocapture")
                 .env(CHILD, "1")
