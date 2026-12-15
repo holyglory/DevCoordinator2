@@ -27,6 +27,7 @@ pub mod review;
 pub mod review_policy;
 pub mod runtime_recovery;
 pub mod storage;
+pub mod storage_capacity;
 pub mod test_containers;
 pub mod tickets;
 pub mod work_context;
@@ -807,6 +808,8 @@ macro_rules! operation_catalog {
 
 operation_catalog! {
     Ping, "ping", "Report daemon, schema, protocol, source, and socket identity.", READ_PUBLIC, Protocol, [], EmptyParams, PingData;
+    StorageCapacity, "storage.capacity", "Report live build filesystem pressure, inventory gaps and stalled storage work.", READ_SERVER_ADMIN, Protocol, ["storage_capacity"], EmptyParams, storage_capacity::Report;
+    StorageBuild, "storage.build", "Bind a generated Cargo target to a build and manage its lease and retirement.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_build"], storage::BuildRequest, storage::Artifact;
     StorageInventory, "storage.inventory", "List measured artifacts and evidence-backed deletion safety.", READ_SERVER_ADMIN, Protocol, ["storage_inventory"], storage::List, storage::Inventory;
     AgentSettingsGet, "agent.settings.get", "Read the effective harness routing rules and capability freshness.", READ_SERVER_ADMIN, Protocol, ["agent_settings_get"], params::AgentSettingsGet, agent_routing::Settings;
     AgentSettingsSave, "agent.settings.save", "Save global or repository harness routing rules with revision checks.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_settings_save"], params::AgentSettingsSave, agent_routing::Settings;
@@ -1376,8 +1379,17 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 232);
-        assert_eq!(tools.len(), 202);
+        assert_eq!(OPERATIONS.len(), 234);
+        assert_eq!(tools.len(), 204);
+        for name in ["storage.build", "storage.capacity"] {
+            let definition = operation(name).expect("managed build operation");
+            assert_eq!(definition.policy.scope, Scope::Server);
+            assert_eq!(definition.policy.role, Role::Administrator);
+            assert_eq!(
+                mcp_tool(&name.replace('.', "_")).map(|tool| tool.operation.name),
+                Some(name)
+            );
+        }
         for name in ["agent.hub.console.rooms", "agent.hub.console.file"] {
             let definition = operation(name).expect("Console hub read operation");
             assert_eq!(definition.policy.scope, Scope::Server);

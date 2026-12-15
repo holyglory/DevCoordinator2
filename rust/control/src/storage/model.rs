@@ -79,6 +79,8 @@ pub struct Record {
     /// Effective build manifest plus its tracked Next.js project inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_output_baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cargo_build: Option<super::builds::ManagedBuild>,
 }
 
 impl Record {

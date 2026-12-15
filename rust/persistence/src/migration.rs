@@ -776,10 +776,9 @@ fn assert_pristine(connection: &Connection) -> Result<Vec<String>> {
         }
     }
     for table in defaults.keys() {
-        // The bootstrap snapshot was captured at schema 35. Later migrations
-        // intentionally advance only meta.schema_version. Keep row identity
-        // and every other default value in the comparison, and require the
-        // version declared by the complete current migration set.
+        // The immutable bootstrap snapshot predates the schema version bumps
+        // and the independent scan counter. Compare the entire current row,
+        // including its identity, against the expected migrated defaults.
         let matches: bool = if *table == "meta" {
             let current: serde_json::Value = connection.query_row(
                 "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY rowid),'[]'::jsonb) FROM meta t",
@@ -804,6 +803,14 @@ fn assert_pristine(connection: &Connection) -> Result<Vec<String>> {
                 }
             }
             version_rows == 1 && current == original
+        } else if *table == "storage_scan_state" {
+            connection.query_row(
+                "SELECT jsonb_set(rows_json, '{0,last_global_sequence}', '0'::jsonb)
+                      = (SELECT jsonb_agg(to_jsonb(t) ORDER BY rowid) FROM storage_scan_state t)
+                 FROM dc2_bootstrap_defaults WHERE table_name=$1",
+                [*table],
+                |r| r.get(0),
+            )?
         } else {
             connection.query_row(&format!("SELECT (SELECT rows_json FROM dc2_bootstrap_defaults WHERE table_name=$1) = (SELECT jsonb_agg(to_jsonb(t) ORDER BY rowid) FROM {} t)",quoted(table)),[*table],|r|r.get(0))?
         };

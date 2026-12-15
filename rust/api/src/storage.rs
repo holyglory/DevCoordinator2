@@ -372,3 +372,32 @@ pub struct Lease {
 pub struct LeaseRelease {
     pub lease_id: String,
 }
+
+/// Only a disposable one-off build authorizes removal upon success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildPurpose {
+    OneOff,
+    Reusable,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildAction {
+    Begin,
+    Renew,
+    Succeeded,
+    Failed,
+    Superseded,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildRequest {
+    pub repository_id: String,
+    pub path: String,
+    pub run_id: String,
+    pub purpose: BuildPurpose,
+    pub action: BuildAction,
+}

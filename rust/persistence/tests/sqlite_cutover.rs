@@ -94,6 +94,14 @@ fn full_schema_copy_preserves_ids_history_json_numbers_blobs_and_restart() {
             "changed_default_identity",
             "UPDATE meta SET rowid=rowid+100 WHERE key<>'schema_version'",
         ),
+        (
+            "changed_scan_sequence",
+            "UPDATE storage_scan_state SET last_global_sequence=1",
+        ),
+        (
+            "changed_scan_observation",
+            "UPDATE storage_scan_state SET last_scan_at_ms=1",
+        ),
     ] {
         let changed = Persistence::connect(&cluster.create_database(name).unwrap()).unwrap();
         changed.migrate().unwrap();

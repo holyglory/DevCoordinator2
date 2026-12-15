@@ -329,7 +329,7 @@ fn context_signature(context: &Context, record: &Record) -> Result<String, Proto
     Ok(hash(json(&value)?.as_bytes()))
 }
 
-fn ancestors(record: &Record) -> Result<Vec<String>, ProtocolError> {
+pub(in crate::storage) fn ancestors(record: &Record) -> Result<Vec<String>, ProtocolError> {
     let mut keys = BTreeSet::new();
     for alias in &record.private_aliases {
         for parent in alias.ancestors().skip(1) {
@@ -372,6 +372,10 @@ impl HostBackend {
             let main = git.ok_or_else(|| blocked("git_owner_unknown"))?;
             self.revalidation_membership(record, path, main, context)?;
             return self.worktree_baseline(path, main, context);
+        }
+        if let Some(build) = &record.cargo_build {
+            super::super::builds::validate(&self.database, record, context)?;
+            return Ok(hash(json(build)?.as_bytes()));
         }
         if record.next_output_baseline.is_some() || record.approved_legacy_next() {
             return self.validate_next_output(record, path, root, git, context);
@@ -562,6 +566,9 @@ impl HostBackend {
                 return Err(blocked("revalidation_inputs_changed"));
             }
             let mut result = state.candidate.take().expect("candidate measured");
+            if result.cargo_build.as_ref().is_some_and(|b| b.retained()) {
+                result.blockers.push("retained_release".into());
+            }
             result.artifact.verified_at_ms = Some(fresh.now_ms);
             state.phase = 4;
             return Ok(Some(result));
@@ -599,7 +606,12 @@ impl HostBackend {
             }
             if candidate.locator != record.locator
                 || candidate.resource_key != record.resource_key
-                || candidate.artifact.artifact_id != record.artifact.artifact_id
+                || candidate.artifact.artifact_id
+                    != *record
+                        .cargo_build
+                        .as_ref()
+                        .map(|b| &b.native_id)
+                        .unwrap_or(&record.artifact.artifact_id)
             {
                 return Err(blocked("identity_changed"));
             }
@@ -617,6 +629,7 @@ impl HostBackend {
                 ..record.artifact.clone()
             };
             candidate.private_aliases = record.private_aliases.clone();
+            candidate.cargo_build = record.cargo_build.clone();
             candidate.disposal_approved = record.disposal_approved;
             candidate.disposal_reason = record.disposal_reason.clone();
             candidate.ignored_review = record.ignored_review.clone();

@@ -5,6 +5,8 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 
+mod cargo_build;
+
 const SOURCE_COMMIT: &str = match option_env!("DEVCOORDINATOR2_SOURCE_COMMIT") {
     Some(value) => value,
     None => "development",
@@ -19,6 +21,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run Cargo in a Coordinator-managed target directory with a renewable lease.
+    Cargo(cargo_build::Options),
     Audit {
         #[command(subcommand)]
         command: AuditCommand,
@@ -842,6 +846,9 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     match cli.command {
+        Command::Cargo(options) => {
+            cargo_build::run(options).unwrap_or_else(|error| tooling_error(&error, 2))
+        }
         Command::Check {
             command: CheckCommand::PreCommit { root, tree },
         } => match devcoordinator2_tooling::pre_commit::check(&root, tree.as_deref()) {
@@ -1565,7 +1572,7 @@ fn run_ui_implementation(command: UiImplementationCommand) -> ExitCode {
                     .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
                 let run_id = match run_id {
                     Some(run_id) => queue::run_id_token(&run_id)?,
-                    None => random_audit_run_id()?,
+                    None => random_run_id()?,
                 };
                 let stamp = audit_archive_stamp()?;
                 let out = match out {
@@ -1774,7 +1781,7 @@ fn run_test_coverage(command: TestCoverageCommand) -> ExitCode {
                     .map_err(|error| format!("Repo path is not a directory: {error}"))?;
                 let run_id = match run_id {
                     Some(run_id) => devcoordinator2_tooling::audit_queue::run_id_token(&run_id)?,
-                    None => random_audit_run_id()?,
+                    None => random_run_id()?,
                 };
                 let stamp = audit_archive_stamp()?;
                 let out = match out {
@@ -2045,7 +2052,7 @@ fn run_full_repo_build(
             .map_err(|error| format!("Repo path is not a directory: {error}"))?;
         let run_id = match run_id {
             Some(run_id) => queue::run_id_token(&run_id)?,
-            None => random_audit_run_id()?,
+            None => random_run_id()?,
         };
         let generated_at = timestamp()?;
         let archive_stamp = audit_archive_stamp()?;
@@ -2132,7 +2139,7 @@ fn run_full_repo_build(
     }
 }
 
-fn random_audit_run_id() -> Result<String, String> {
+fn random_run_id() -> Result<String, String> {
     use std::fmt::Write as _;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|error| format!("cannot generate run id: {error}"))?;

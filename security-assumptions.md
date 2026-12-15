@@ -438,6 +438,14 @@ untracked `instance/` directory and in the installed instance configuration
   Current deployment declarations protect their data even when stopped.
   Unknown history begins an observation period; age alone is not proof of
   safe deletion (DC2-STORAGE-CLEANUP-SCOPE-20261002).
+- On 2026-12-15 the owner approved the managed Cargo exception for
+  temporary compilation output. A producer may retire a successful disposable
+  run after checkout-independent evidence has been retained. Reusable caches
+  require 24 inactive hours. Failed, interrupted and explicitly superseded
+  output requires 12 hours. Successful releases stay retained pending
+  supersession. Disk pressure changes priority only. The exact-target,
+  ownership, usage and protection checks in DC2-STORAGE-CLEANUP-SCOPE-20261002
+  and DC2-STORAGE-SAFE-DELETE-OPTION1-20261002 still apply.
 - Trusted local callers and authenticated Console administrators use the same
   exact-target cleanup authority. A reviewed legacy resource can acquire
   cleanup ownership without acquiring authority to recreate its deployment.

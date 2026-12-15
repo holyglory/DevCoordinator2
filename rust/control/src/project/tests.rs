@@ -2170,6 +2170,7 @@ fn save_project_artifact(
         retention_eligible: false,
         ignored_review: None,
         next_output_baseline: None,
+        cargo_build: None,
     };
     fixture.database.transaction(|c|{c.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES($1,$2,'build_output',1,$3::jsonb,1)",params![id,repository,json(&record)?])?;Ok(())}).unwrap();
     record

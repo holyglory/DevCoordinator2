@@ -1962,7 +1962,7 @@ fn wait_automatic_receipt(world: &World, id: &str) -> Result<(), String> {
         {
             // These fixtures submit manual operations as caller_uid; only the
             // service's maintenance caller schedules automatic cleanup.
-            if job["actor"] != "uid:0" {
+            if job["actor"] != "uid:0" || job["kind"] != "cleanup" {
                 continue;
             }
             ensure!(
@@ -2116,6 +2116,67 @@ pub(super) fn automatic_policy_boundaries(world: &mut World) -> Result<(), Strin
         overridden["artifact_id"].as_str().unwrap(),
         &world.repo.join("cache/override"),
     )?;
+    managed_cargo(world, &repo)
+}
+
+// Exercise registration, lease protection and automatic deletion over the
+// daemon socket without submitting another broad scan or manual cleanup.
+fn managed_cargo(world: &World, repo: &str) -> Result<(), String> {
+    let build_root = world.base.join("build-area");
+    let target = build_root.join("builds/isolated-test");
+    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    for dir in [&build_root, target.parent().unwrap(), &target] {
+        chown_path(dir, world.harness.caller_uid, world.harness.caller_gid)?;
+    }
+    data(&world.call("project.configure",json!({
+        "expected_revision":0,"name":"Cargo lifecycle","slug":"cargo-lifecycle",
+        "roots":[{"kind":"source","label":"Primary","path":world.repo},
+                 {"kind":"build","label":"Build","path":build_root}],
+        "repositories":[{"name":"Fixture","repository_id":repo,"physical_repository_ids":[repo]}]
+    }))?)?;
+    let request = |action: &str| {
+        world.call(
+            "storage.build",
+            json!({
+                "repository_id":repo,"path":target,"purpose":"one_off",
+                "run_id":"ace00000123456789abcdef012345678","action":action
+            }),
+        )
+    };
+    let started = data(&request("begin")?)?.clone();
+    let id = started["artifact_id"]
+        .as_str()
+        .ok_or("missing managed build")?;
+    ensure!(
+        started["safety"] == "in_use" && started["deletable"] == false,
+        "build lease missing"
+    );
+    let deps = target.join("debug/deps");
+    fs::create_dir_all(&deps).map_err(|e| e.to_string())?;
+    fs::write(deps.join("test-abc"), vec![41; 16384]).map_err(|e| e.to_string())?;
+    fs::hard_link(deps.join("test-abc"), target.join("debug/test")).map_err(|e| e.to_string())?;
+    let renewed = data(&request("renew")?)?.clone();
+    ensure!(
+        renewed["artifact_id"] == id && renewed["safety"] == "in_use",
+        "lost active build"
+    );
+    let report = data(&world.call("storage.capacity", json!({}))?)?.clone();
+    ensure!(
+        report["filesystems"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty()),
+        "build device missing"
+    );
+    let finished = data(&request("succeeded")?)?.clone();
+    ensure!(
+        finished["artifact_id"] == id,
+        "completion changed the target"
+    );
+    wait_automatic_removal(world, id, &target)?;
+    ensure!(
+        world.repo.join("cache/pinned/output").exists(),
+        "lost protected sibling"
+    );
     Ok(())
 }
 

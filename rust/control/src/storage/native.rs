@@ -29,6 +29,7 @@ pub use discovery::{DiscoveryBudget, DiscoveryCursor};
 pub use lifecycle::{CheckoutObservationCursor, CheckoutReviewBudget};
 pub(crate) use mounts::execute as run_mount_helper;
 pub use revalidate::ReobserveCursor;
+pub(super) use revalidate::ancestors;
 pub(crate) use revalidate::supports_revalidation;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -332,6 +333,7 @@ impl Backend for HostBackend {
                 root,
                 git_root,
             } => {
+                super::builds::validate(&self.database, r, context)?;
                 let adopted_generated = revalidate::adopted_generated(r, context);
                 if r.artifact.kind != api::Kind::Worktree
                     && supports_revalidation(r)
@@ -362,8 +364,11 @@ impl Backend for HostBackend {
                 if next_output {
                     self.validate_next_output(r, path, root, git_root.as_deref(), context)?;
                 }
-                let closed_links_allowed =
-                    adopted_generated || cargo_target || node_install || next_output;
+                let closed_links_allowed = r.cargo_build.is_some()
+                    || adopted_generated
+                    || cargo_target
+                    || node_install
+                    || next_output;
                 let native_backup =
                     native_backup_generation(path, root, r.artifact.kind, &self.config);
                 validate_path(path, &self.config, native_backup, &self.database)?;
@@ -537,6 +542,9 @@ impl Backend for HostBackend {
         selected: &[String],
         job_id: &str,
     ) -> Result<(), ProtocolError> {
+        if r.cargo_build.as_ref().is_some_and(|b| b.retained()) {
+            return Err(blocked("retained_release"));
+        }
         self.validate(r, context, selected)?;
         match &r.locator {
             Locator::Directory {
@@ -576,7 +584,8 @@ impl Backend for HostBackend {
                     )
                 } else {
                     #[cfg(target_os = "linux")]
-                    if r.next_output_baseline.is_some()
+                    if r.cargo_build.is_some()
+                        || r.next_output_baseline.is_some()
                         || revalidate::adopted_generated(r, context)
                         || revalidate::adopted_cargo_target(r)
                         || revalidate::adopted_node_install(r)
@@ -818,6 +827,7 @@ impl HostBackend {
             retention_eligible: false,
             ignored_review: None,
             next_output_baseline: None,
+            cargo_build: None,
         })
     }
 }

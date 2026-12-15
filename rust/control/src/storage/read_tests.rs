@@ -59,6 +59,7 @@ pub(super) fn record(id: &str, now: u64) -> Record {
         retention_eligible: false,
         ignored_review: None,
         next_output_baseline: None,
+        cargo_build: None,
     }
 }
 

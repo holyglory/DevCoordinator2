@@ -307,7 +307,7 @@ impl MeasurementCursor {
                 }
                 unix::FileType::RegularFile | unix::FileType::Symlink => {
                     if let Some(proof) = &mut self.links {
-                        proof.entry(directory, &name, &stat)?;
+                        proof.entry(&stat)?;
                     }
                     self.value.multiply_linked |=
                         stat.st_nlink > 1 && kind == unix::FileType::RegularFile;
@@ -616,6 +616,9 @@ fn remove_tree_checked(
                 .map_err(|_| unavailable("directory_remove_failed"))?;
         }
     } else {
+        if let Some(hardlinks::GeneratedUnlinkGuard::Closed(proof)) = guards.links.as_deref_mut() {
+            proof.remove_shared()?;
+        }
         remove_children(
             &child,
             expected.0,
@@ -894,7 +897,8 @@ mod cursor_tests {
         let package = temp.path().join("node_modules");
         std::fs::create_dir(&package).unwrap();
         let directories = 1_024;
-        let files_per_directory = 24;
+        // More than 65,536 distinct inodes, with just one shared inode.
+        let files_per_directory = 64;
         for group in 0..directories {
             let dir = package.join(format!("dependency-{group}"));
             std::fs::create_dir(&dir).unwrap();
@@ -922,6 +926,95 @@ mod cursor_tests {
         })
         .unwrap();
         assert!(absent(&package).unwrap());
+    }
+
+    #[test]
+    fn cargo_links_fit_a_small_descriptor_budget() {
+        // Lower the descriptor limit only in the isolated test process.
+        const CHILD: &str = "DC2_TEST_CARGO_LINKS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A concurrent Cargo rebuild may replace the executable's name.
+            // Re-exec this exact Linux test image even after that unlink.
+            let status = std::process::Command::new("/proc/self/exe")
+                .arg("cargo_links_fit_a_small_descriptor_budget")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(48);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("cargo");
+        let deps = target.join("debug/deps");
+        let previous = target.join("debug/incremental/previous");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::create_dir_all(&previous).unwrap();
+        let count = 16_385;
+        for i in 0..count {
+            let name = format!("part-{i}.o");
+            File::create(deps.join(&name)).unwrap();
+            std::fs::hard_link(deps.join(&name), previous.join(&name)).unwrap();
+        }
+        std::fs::hard_link(deps.join("part-0.o"), deps.join("alias.o")).unwrap();
+        let expected = identity(&target).unwrap();
+        remove_generated_tree(&target, expected, |identities| {
+            assert_eq!(identities.len(), count + 5);
+            Ok(())
+        })
+        .unwrap();
+        assert!(absent(&target).unwrap());
+    }
+
+    #[test]
+    fn cargo_links_recheck_use_and_all_names_before_the_first_unlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let deps = target.join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let first = deps.join("a");
+        let second = deps.join("b");
+        let alias = target.join("debug/b");
+        for file in [&first, &second] {
+            File::create(file).unwrap();
+            std::fs::hard_link(file, target.join("debug").join(file.file_name().unwrap())).unwrap();
+        }
+        let expected = identity(&target).unwrap();
+        let held = File::open(&alias).unwrap();
+        let stat = held.metadata().unwrap();
+        let result = remove_generated_tree(&target, expected, |identities| {
+            assert!(identities.contains(&(stat.dev(), stat.ino())));
+            Err(blocked("active_process"))
+        });
+        assert_eq!(result.unwrap_err().message, "active_process");
+        drop(held);
+        let external = temp.path().join("outside");
+        let result = remove_generated_tree(&target, expected, |_| {
+            std::fs::hard_link(&alias, &external).unwrap();
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().message, "external_alias");
+        assert!(first.exists() && second.exists() && alias.exists() && external.exists());
+        std::fs::remove_file(external).unwrap();
+        let result = remove_generated_tree(&target, expected, |_| {
+            std::fs::write(&alias, b"new output").unwrap();
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().message, "activity_changed");
+        assert!(first.exists() && second.exists() && alias.exists());
+
+        let protected = deps.join("auth.json");
+        File::create(&protected).unwrap();
+        let result = remove_generated_tree(&target, expected, |_| Ok(()));
+        assert_eq!(
+            result.unwrap_err().message,
+            "protected_source_or_credentials"
+        );
+        assert!(first.exists() && second.exists() && alias.exists() && protected.exists());
     }
 
     #[test]

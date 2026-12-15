@@ -131,7 +131,9 @@ impl ReconcileCursor {
                     }
                     let id = old.artifact.artifact_id.clone();
                     rows += 1;
-                    if old.update_sequence >= self.sequence
+                    if (old.cargo_build.is_some()
+                        && !self.discovery.complete_kinds.contains(&old.artifact.kind))
+                        || old.update_sequence >= self.sequence
                         || self.seen.contains(&id)
                         || self
                             .pages
@@ -276,6 +278,7 @@ impl ReconcileCursor {
                         if record.ignored_review.is_none() {
                             record.ignored_review = old.ignored_review.clone();
                         }
+                        record.cargo_build = old.cargo_build.clone();
                         record.disposal_approved = old.disposal_approved;
                         record.disposal_reason = old.disposal_reason.clone();
                         if old.disposal_approved {
@@ -511,7 +514,7 @@ impl ReconcileCursor {
                 ));
             }
             _ => {
-                if self.discovery.scan_root.is_some() {
+                if self.discovery.scan_root.is_some() || self.discovery.repository_id.is_some() {
                     if self.pages.is_some() {
                         self.phase = 10;
                         return Ok((false, rows, bytes));
@@ -522,7 +525,7 @@ impl ReconcileCursor {
                 let coverage = json(&self.discovery.coverage_gaps)?;
                 bytes = (filesystems.len() + coverage.len()) as u64;
                 service.database.maintenance_transaction(|connection| {
-                    connection.execute("UPDATE storage_scan_state SET last_scan_at_ms=$1,filesystem_json=$2,coverage_json=$3 WHERE singleton=1 AND revision=$4",crate::database::params![self.now as i64,filesystems,coverage,self.sequence as i64])?;
+                    connection.execute("UPDATE storage_scan_state SET last_scan_at_ms=$1,filesystem_json=$2,coverage_json=$3,last_global_sequence=$4 WHERE singleton=1 AND last_global_sequence<$4",crate::database::params![self.now as i64,filesystems,coverage,self.sequence as i64])?;
                     Ok(())
                 }).map_err(db_error)?;
                 if self.pages.is_some() {
@@ -541,6 +544,38 @@ mod tests {
     use super::*;
     use crate::automation_test_support::Fixture;
     use crate::storage::read_tests::{record, save, service};
+
+    #[test]
+    fn unrelated_writes_do_not_suppress_global_health_or_allow_old_scans_to_replace_it() {
+        let fixture = Fixture::new();
+        let service = service(&fixture);
+        let seq = || {
+            service
+                .database
+                .transaction(crate::storage::next_sequence)
+                .unwrap()
+        };
+        let first = seq();
+        let second = seq();
+        let scoped = seq();
+        let revision = seq();
+        for (sequence, marker, repo) in [
+            (second, "newest", None),
+            (first, "older", None),
+            (scoped, "scoped", Some("project-alpha".into())),
+        ] {
+            let discovery = Discovery {
+                repository_id: repo,
+                coverage_gaps: vec![marker.into()],
+                ..Discovery::default()
+            };
+            let mut cursor = ReconcileCursor::new(&service, discovery, sequence).unwrap();
+            while !cursor.step(&service, Duration::from_millis(100)).unwrap().0 {}
+            let inventory = service.inventory(api::List::default()).unwrap();
+            assert_eq!(inventory.revision, revision);
+            assert_eq!(inventory.coverage_gaps, ["newest"]);
+        }
+    }
 
     #[test]
     fn paged_reconciliation_preserves_newer_tombstones_and_ignores_removed_history() {
