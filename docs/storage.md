@@ -51,7 +51,12 @@ artifact ID works with `storage.artifact.get` and `storage.history`.
 
 As a fallback, every five minutes Coordinator checks the direct children of
 unambiguous project build directories for Cargo cache markers and standard
-profile contents. A bare Cargo invocation has no confirmed finish event.
+profile contents. For a build root shared by multiple repositories, use
+the reserved target name `cargo--<repository_id>--<name>` to identify a
+registered owner, for example `CARGO_TARGET_DIR="$BUILD_ROOT/builds/cargo--${REPOSITORY_ID}--checks"`.
+Names with this prefix must match the registration, even in a single-source
+project. Missing or conflicting ownership prevents automatic adoption.
+A bare Cargo invocation has no confirmed finish event.
 Its debug cache receives the reusable policy, and a release is held for
 explicit supersession. This fallback excludes mixed roots, paths outside
 the configured project, and conflicting registrations. Use the producer for

@@ -1379,8 +1379,17 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 232);
-        assert_eq!(tools.len(), 202);
+        assert_eq!(OPERATIONS.len(), 234);
+        assert_eq!(tools.len(), 204);
+        for name in ["storage.build", "storage.capacity"] {
+            let definition = operation(name).expect("managed build operation");
+            assert_eq!(definition.policy.scope, Scope::Server);
+            assert_eq!(definition.policy.role, Role::Administrator);
+            assert_eq!(
+                mcp_tool(&name.replace('.', "_")).map(|tool| tool.operation.name),
+                Some(name)
+            );
+        }
         for name in ["agent.hub.console.rooms", "agent.hub.console.file"] {
             let definition = operation(name).expect("Console hub read operation");
             assert_eq!(definition.policy.scope, Scope::Server);

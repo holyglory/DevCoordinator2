@@ -89,7 +89,9 @@ devcoordinator2 call test.start --params '{"path":"/absolute/repository","test":
   The default is reusable. Select `--purpose one_off` only when successful
   exit makes the whole target disposable. Use `--purpose release` to retain
   required output until superseded. Preserve the direct validation workflow
-  for the Coordinator's own source. Inspect `storage.capacity` for gaps and
+  for the Coordinator's own source. For direct Cargo in a shared build
+  root, name each dedicated target `builds/cargo--<repository_id>--<name>`
+  so discovery can establish ownership. Inspect `storage.capacity` for gaps and
   pressure before large builds.
 - Use `config.get`, `config.env.set` and `config.reload` for exact declared Compose
   environment-file grants in the existing private policy. Apply recorded

@@ -14,7 +14,10 @@ use devcoordinator2_api::{
     storage::{self as api, BuildAction as Action, BuildPurpose as Purpose},
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 const LEASE_MS: u64 = 15 * 60_000;
 const HOUR: u64 = 3600;
@@ -87,31 +90,71 @@ impl ManagedBuild {
     }
 }
 
-fn build_roots(db: &Database) -> Result<Vec<(PathBuf, String, String)>, ProtocolError> {
+type Sources = BTreeMap<String, String>;
+type BuildRoots = BTreeMap<PathBuf, Sources>;
+
+fn build_roots(db: &Database) -> Result<BuildRoots, ProtocolError> {
     db.read(|c| {
         let mut q = c.prepare(
             "SELECT DISTINCT r.absolute_path,s.repository_id,s.name
             FROM project_roots r JOIN project_sources s USING(project_id)
             WHERE r.kind='build' ORDER BY r.absolute_path,s.repository_id",
         )?;
-        Ok(q.query_map([], |r| {
+        let rows = q.query_map([], |r| {
             Ok((
                 PathBuf::from(r.get::<_, String>(0)?).join("builds"),
-                r.get(1)?,
-                r.get(2)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
             ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?)
+        })?;
+        let mut roots = BuildRoots::new();
+        for row in rows {
+            let (path, id, name) = row?;
+            roots.entry(path).or_default().insert(id, name);
+        }
+        Ok(roots)
     })
     .map_err(db_error)
 }
 
-fn owner(db: &Database, root: &Path, repo: &str) -> Result<String, ProtocolError> {
-    build_roots(db)?
-        .into_iter()
-        .find(|(path, id, _)| path == root && id == repo)
-        .map(|(_, _, name)| name)
-        .ok_or_else(|| blocked("outside_project_build_root"))
+// A reserved target name lets a bare producer select one registered source
+// in a shared project. Never infer that source from binaries or dependencies.
+fn source<'a>(
+    path: &Path,
+    sources: &'a Sources,
+    producer: Option<&str>,
+) -> Option<(&'a String, &'a String)> {
+    let name = path.file_name()?.to_str()?;
+    if let Some(binding) = name.strip_prefix("cargo--") {
+        let (id, suffix) = binding.split_once("--")?;
+        if suffix.is_empty() || producer.is_some_and(|p| p != id) {
+            return None;
+        }
+        sources.get_key_value(id)
+    } else if let Some(id) = producer {
+        sources.get_key_value(id)
+    } else if sources.len() == 1 {
+        sources.first_key_value()
+    } else {
+        None
+    }
+}
+
+fn owner(
+    db: &Database,
+    path: &Path,
+    repo: &str,
+    discovered: bool,
+) -> Result<String, ProtocolError> {
+    let roots = build_roots(db)?;
+    let sources = path
+        .parent()
+        .and_then(|root| roots.get(root))
+        .ok_or_else(|| blocked("outside_project_build_root"))?;
+    source(path, sources, (!discovered).then_some(repo))
+        .filter(|(id, _)| id.as_str() == repo)
+        .map(|(_, name)| name.clone())
+        .ok_or_else(|| blocked("build_owner_changed"))
 }
 
 /// Called during both targeted observations and the final native deletion check.
@@ -134,7 +177,7 @@ pub(super) fn validate(db: &Database, r: &Record, context: &Context) -> Result<(
         .repository_id
         .as_deref()
         .ok_or_else(|| blocked("ownership_unknown"))?;
-    owner(db, root, repo)?;
+    owner(db, path, repo, build.discovered)?;
     if path.parent() != Some(root)
         || fs::identity(root)? != build.parent
         || r.private_aliases.as_slice() != std::slice::from_ref(path)
@@ -190,7 +233,7 @@ impl StorageService {
         let root = path
             .parent()
             .ok_or_else(|| invalid("invalid_storage_path"))?;
-        let name = owner(&self.database, root, &p.repository_id)?;
+        let name = owner(&self.database, path, &p.repository_id, discovered)?;
         let parent = fs::identity(root)?;
         let (device, inode) = fs::identity(path)?;
         if device != parent.0
@@ -370,15 +413,13 @@ fn cargo_layout(path: &Path) -> Option<Purpose> {
 }
 
 impl StorageService {
-    fn discover_builds(&self, roots: &[(PathBuf, String, String)]) -> Result<(), ProtocolError> {
+    fn discover_builds(&self, roots: &BuildRoots) -> Result<(), ProtocolError> {
         let known=self.database.read(|c|{
             let mut q=c.prepare("SELECT record_json#>>'{locator,path}' FROM storage_artifacts WHERE kind='build_output' AND removed_at_ms IS NULL AND record_json ? 'cargo_build'")?;
             Ok(q.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<std::collections::BTreeSet<_>,_>>()?)
         }).map_err(db_error)?;
-        for (root, repo, _) in roots {
-            if roots.iter().filter(|(p, _, _)| p == root).count() != 1
-                || fs::identity(root).is_err()
-            {
+        for (root, sources) in roots {
+            if fs::identity(root).is_err() {
                 continue;
             }
             let Ok(entries) = std::fs::read_dir(root) else {
@@ -392,6 +433,9 @@ impl StorageService {
                 if known.contains(path) {
                     continue;
                 }
+                let Some((repo, _)) = source(&target, sources, None) else {
+                    continue;
+                };
                 let Some(purpose) = cargo_layout(&target) else {
                     continue;
                 };
@@ -418,8 +462,8 @@ impl StorageService {
             self.discover_builds(&roots)?;
         }
         let pressures = roots
-            .iter()
-            .filter_map(|(p, _, _)| Some((p, super::capacity::pressure(p).ok()?)))
+            .keys()
+            .filter_map(|p| Some((p, super::capacity::pressure(p).ok()?)))
             .collect::<std::collections::BTreeMap<_, _>>();
         let pressure = pressures.values().copied().max().unwrap_or_default();
         let now = self.now_ms();
@@ -699,6 +743,33 @@ mod tests {
         assert_eq!(
             service.build(p, &caller).unwrap().eligible_at_ms,
             Some(service.now_ms() + 43_200_000)
+        );
+
+        // Adding a second repository invalidates earlier implicit ownership.
+        // A producer can still name an exact repository in a shared root.
+        let second = builds.parent().unwrap().join("beta");
+        service.database.transaction(|db| {
+            db.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES('project-beta',$1,'Project Beta','t',1,'t')", [second.to_str().unwrap()])?;
+            db.execute("INSERT INTO project_sources(project_id,repository_id,name) VALUES('cargo','project-beta','Project Beta')",[])?;
+            Ok(())
+        }).unwrap();
+        assert!(owner(&service.database, &target, "project-alpha", true).is_err());
+        let bound = builds.join("cargo--project-beta--workspace");
+        assert!(owner(&service.database, &bound, "project-alpha", false).is_err());
+        for name in ["ambiguous", "cargo--unknown--job", "cargo--project-alpha--"] {
+            profile(&builds.join(name));
+        }
+        profile(&bound);
+        service
+            .discover_builds(&build_roots(&service.database).unwrap())
+            .unwrap();
+        let inv = service.inventory(api::List::default()).unwrap();
+        assert_eq!(inv.total, 2);
+        assert!(
+            inv.artifacts
+                .iter()
+                .any(|a| a.name == "cargo--project-beta--workspace"
+                    && a.repository_id.as_deref() == Some("project-beta"))
         );
         let release = builds.join("release-1");
         disk::create_dir(&release).unwrap();
