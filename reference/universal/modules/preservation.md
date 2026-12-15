@@ -6,6 +6,13 @@
   for latency-insensitive archives, release staging, large snapshots, and
   inactive worktree material. Reserve memory-backed temporary filesystems for
   small, short-lived scratch; free space on another mount does not enlarge them.
+- For projects using Coordinator-managed Cargo builds, use a dedicated
+  target per run or reusable cache under the project's declared build root.
+  Where `storage.build` is available, follow the dev-coordinator skill to
+  register custom targets before compiling and renew active leases. Keep
+  deliverables and evidence outside disposable targets. Reserve one-off
+  retirement for builds whose output is disposable at successful exit.
+  Preserve repository-specific direct validation and bootstrap paths.
 - Keep latency-sensitive hot work on appropriate storage. Do not globally
   redirect temporary files, relocate canonical source, or move active builds
   and services merely to use a larger disk. Preserve ownership, credentials,

@@ -777,7 +777,10 @@ mod tests {
 
     #[test]
     fn configured_source_scan_continues_past_ten_thousand_candidates() {
-        let root = tempfile::tempdir().unwrap();
+        // The default /tmp/<name> is a protected root. Use a real child
+        // directory without relying on a host-specific nested TMPDIR.
+        let parent = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(parent.path()).unwrap();
         let count = 10_003;
         for i in 0..count {
             std::fs::create_dir(root.path().join(i.to_string())).unwrap();

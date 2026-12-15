@@ -1,4 +1,6 @@
 //! One authority for discovery, safety, policy, manual and automatic cleanup.
+mod builds;
+mod capacity;
 mod checkout_sources;
 pub(crate) mod evidence;
 pub mod fs;
@@ -120,6 +122,8 @@ struct ProjectedStorageRow {
 
 #[derive(Deserialize)]
 struct ProjectionInput {
+    #[serde(default)]
+    cargo_build: Option<builds::ManagedBuild>,
     artifact: api::Artifact,
     resource_key: String,
     #[serde(default)]
@@ -133,6 +137,7 @@ impl From<Record> for ProjectionInput {
     fn from(record: Record) -> Self {
         Self {
             artifact: record.artifact,
+            cargo_build: record.cargo_build,
             resource_key: record.resource_key,
             ancestor_keys: record.ancestor_keys,
             discovered_effect: record.discovered_effect,
@@ -245,7 +250,7 @@ WITH RECURSIVE base AS NOT MATERIALIZED (
 
 fn storage_read_columns(safety: &'static str) -> String {
     format!(
-        "CASE WHEN p.artifact_id IS NULL THEN NULL ELSE jsonb_build_object('artifact',p.record_json->'artifact','resource_key',p.projection_resource_key,'ancestor_keys',p.projection_ancestors,'discovered_effect',p.projection_effect,'disposal_approved',p.projection_disposal_approved,'blockers',p.projection_blockers) END,p.shared_protection,p.active_lease,p.lease_used,p.base_safety,{safety}"
+        "CASE WHEN p.artifact_id IS NULL THEN NULL ELSE jsonb_build_object('artifact',p.record_json->'artifact','resource_key',p.projection_resource_key,'ancestor_keys',p.projection_ancestors,'discovered_effect',p.projection_effect,'disposal_approved',p.projection_disposal_approved,'blockers',p.projection_blockers,'cargo_build',p.record_json->'cargo_build') END,p.shared_protection,p.active_lease,p.lease_used,p.base_safety,{safety}"
     )
 }
 
@@ -270,7 +275,7 @@ fn resource_is_covered(
 
 fn storage_eligibility_projection() -> String {
     format!(
-        "{}, eligibility AS NOT MATERIALIZED (SELECT b.artifact_id,b.kind,b.removed_at_ms,b.base_safety,b.projection_repository_id,COALESCE((policy.value->>'automatic')::boolean,true) automatic,CASE WHEN b.kind='evidence' THEN NULL ELSE LEAST(18446744073709551615::numeric,GREATEST(COALESCE((b.record_json#>>'{{artifact,last_used_at_ms}}')::numeric,0),COALESCE(b.lease_used::numeric,0),(b.record_json#>>'{{artifact,observed_since_ms}}')::numeric)+LEAST(18446744073709551615::numeric,CASE WHEN b.kind IN ('build_output','dependency_cache','build_cache') THEN COALESCE((policy.value->>'cache_idle_seconds')::numeric,{cache}) ELSE COALESCE((policy.value->>'data_idle_seconds')::numeric,{data}) END*1000)) END eligible_at_ms FROM base b LEFT JOIN storage_policies local ON local.scope=b.projection_repository_id LEFT JOIN storage_policies global ON global.scope='' CROSS JOIN LATERAL(SELECT COALESCE(local.policy_json,global.policy_json) value) policy)",
+        "{}, eligibility AS NOT MATERIALIZED (SELECT b.artifact_id,b.kind,b.removed_at_ms,b.base_safety,b.projection_repository_id,COALESCE((policy.value->>'automatic')::boolean,true) automatic,CASE WHEN b.kind='evidence' OR b.record_json ? 'cargo_build' THEN NULL ELSE LEAST(18446744073709551615::numeric,GREATEST(COALESCE((b.record_json#>>'{{artifact,last_used_at_ms}}')::numeric,0),COALESCE(b.lease_used::numeric,0),(b.record_json#>>'{{artifact,observed_since_ms}}')::numeric)+LEAST(18446744073709551615::numeric,CASE WHEN b.kind IN ('build_output','dependency_cache','build_cache') THEN COALESCE((policy.value->>'cache_idle_seconds')::numeric,{cache}) ELSE COALESCE((policy.value->>'data_idle_seconds')::numeric,{data}) END*1000)) END eligible_at_ms FROM base b LEFT JOIN storage_policies local ON local.scope=b.projection_repository_id LEFT JOIN storage_policies global ON global.scope='' CROSS JOIN LATERAL(SELECT COALESCE(local.policy_json,global.policy_json) value) policy)",
         storage_read_projection(),
         cache = api::CACHE_IDLE_SECONDS,
         data = api::DATA_IDLE_SECONDS
@@ -330,6 +335,7 @@ pub struct StorageService {
     pub(crate) capacity: CapacityBroker,
     pub(crate) events: EventService,
     pub(crate) wake: Arc<Notify>,
+    build_requested: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) discovery_requested: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) maintenance_scheduler:
         Arc<std::sync::Mutex<std::sync::Weak<crate::maintenance::Scheduler>>>,
@@ -363,6 +369,7 @@ impl StorageService {
             capacity,
             events,
             wake: Arc::new(Notify::new()),
+            build_requested: Arc::default(),
             discovery_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_scheduler: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
         }
@@ -382,6 +389,12 @@ impl StorageService {
     pub fn with_fixture_backend(mut self, backend: Arc<dyn native::Backend>) -> Self {
         self.backend = backend;
         self
+    }
+
+    fn request_build_check(&self) {
+        self.build_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.wake.notify_one();
     }
 
     fn request_discovery(&self) {
@@ -755,6 +768,9 @@ impl StorageService {
         }
         if r.artifact.removed_at_ms.is_some() {
             return Err(blocked("already_removed"));
+        }
+        if r.cargo_build.is_some() {
+            return Err(blocked("build_already_managed"));
         }
         if p.effect == api::Effect::Unknown {
             return Err(invalid("disposal_effect_required"));
@@ -1596,7 +1612,9 @@ impl StorageService {
             .max(projection.lease_use.get(&a.artifact_id).copied())
             .max(shared_use);
         a.accounting_id = hash(r.resource_key.as_bytes());
-        let idle = if matches!(
+        let idle = if let Some(build) = &r.cargo_build {
+            build.idle_seconds()
+        } else if matches!(
             a.kind,
             api::Kind::BuildOutput | api::Kind::DependencyCache | api::Kind::BuildCache
         ) {

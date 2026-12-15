@@ -136,6 +136,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "storage_scan_pages",
         include_str!("../migrations/0026_storage_scan_pages.sql"),
     ),
+    (
+        27,
+        "managed_builds",
+        include_str!("../migrations/0027_managed_builds.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

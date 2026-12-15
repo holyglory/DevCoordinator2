@@ -1570,6 +1570,26 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "storage.build": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "storage.capacity": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "storage.cleanup.plan": {
       "passiveWait": false,
       "policy": {

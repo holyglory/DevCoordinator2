@@ -83,6 +83,14 @@ devcoordinator2 call test.start --params '{"path":"/absolute/repository","test":
   use `storage.legacy.register`; do not recreate their deployment to delete them.
   Read [the storage contract](../../docs/storage.md) for that journey and its
   shared CLI, MCP and Console operations.
+  For governed Cargo builds on hosts offering `storage.build`, use
+  `devcoordinator2-tooling cargo --repository-id ID --target-dir DIR -- ARGS`
+  with a dedicated direct child of the project's build root under `builds/`.
+  The default is reusable. Select `--purpose one_off` only when successful
+  exit makes the whole target disposable. Use `--purpose release` to retain
+  required output until superseded. Preserve the direct validation workflow
+  for the Coordinator's own source. Inspect `storage.capacity` for gaps and
+  pressure before large builds.
 - Use `config.get`, `config.env.set` and `config.reload` for exact declared Compose
   environment-file grants in the existing private policy. Apply recorded
   standing owner authority for trusted local development configuration: when

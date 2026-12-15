@@ -2,41 +2,45 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_PINNED_HARDLINKS: usize = 16_384;
-const MAX_REVIEWED_INODES: usize = 65_536;
 type Identity = (u64, u64);
-type Snapshot = [i128; 11];
+type Binding = (Identity, OsString);
+
+// Preserve the native bits, including signed timestamps. The proof holds one
+// snapshot per inode, bounded by the measurement cursor's MAX_ENTRIES.
+type Snapshot = [u64; 11];
 
 fn snapshot(stat: &unix::Stat) -> Snapshot {
+    // Rustix uses architecture-specific integer widths for link counts and
+    // subsecond timestamps, all at most 64 bits on Linux.
+    fn bits(value: impl Into<i128>) -> u64 {
+        value.into() as u64
+    }
     [
-        stat.st_dev as i128,
-        stat.st_ino as i128,
-        stat.st_mode as i128,
-        stat.st_uid as i128,
-        stat.st_gid as i128,
-        stat.st_nlink as i128,
-        stat.st_size as i128,
-        stat.st_mtime as i128,
-        stat.st_mtime_nsec as i128,
-        stat.st_ctime as i128,
-        stat.st_ctime_nsec as i128,
+        stat.st_dev,
+        stat.st_ino,
+        u64::from(stat.st_mode),
+        u64::from(stat.st_uid),
+        u64::from(stat.st_gid),
+        bits(stat.st_nlink),
+        bits(stat.st_size),
+        bits(stat.st_mtime),
+        bits(stat.st_mtime_nsec),
+        bits(stat.st_ctime),
+        bits(stat.st_ctime_nsec),
     ]
 }
 
 struct MeasuredInode {
-    // Shared names need a stable inode across separate unlink operations.
-    hardlink: Option<File>,
     expected: Snapshot,
     names: usize,
     entries: Option<BTreeMap<OsString, Identity>>,
 }
 
-/// The root and multiply linked files are pinned. A fresh no-follow walk
-/// revalidates the names and snapshots of all other inodes under that root.
+/// Pin the root, recheck every binding with a no-follow walk, then pin one
+/// shared inode at a time across the unlink of *all* its measured names.
 pub struct LinkClosure {
     root: File,
     inodes: BTreeMap<Identity, MeasuredInode>,
-    pinned_hardlinks: usize,
 }
 
 fn file_stat(file: &File) -> Result<unix::Stat, ProtocolError> {
@@ -70,19 +74,14 @@ impl LinkClosure {
                 .try_clone()
                 .map_err(|_| unavailable("hardlink_pin_unavailable"))?,
             inodes: BTreeMap::new(),
-            pinned_hardlinks: 0,
         };
         let stat = file_stat(root)?;
         value.directory(root, &stat)?;
         Ok(value)
     }
 
-    fn insert(&mut self, stat: &unix::Stat, hardlink: Option<File>) -> Result<(), ProtocolError> {
-        if self.inodes.len() >= MAX_REVIEWED_INODES {
-            return Err(blocked("hardlink_review_limit"));
-        }
+    fn insert(&mut self, stat: &unix::Stat) -> Result<(), ProtocolError> {
         let inode = MeasuredInode {
-            hardlink,
             expected: snapshot(stat),
             names: 1,
             entries: (unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::Directory)
@@ -106,7 +105,7 @@ impl LinkClosure {
         if snapshot(&file_stat(directory)?) != snapshot(stat) {
             return Err(blocked("directory_changed"));
         }
-        self.insert(stat, None)
+        self.insert(stat)
     }
 
     pub(super) fn record_name(
@@ -130,33 +129,15 @@ impl LinkClosure {
         Ok(())
     }
 
-    pub(super) fn entry(
-        &mut self,
-        parent: &File,
-        name: &std::ffi::OsStr,
-        stat: &unix::Stat,
-    ) -> Result<(), ProtocolError> {
+    pub(super) fn entry(&mut self, stat: &unix::Stat) -> Result<(), ProtocolError> {
         if let Some(inode) = self.inodes.get_mut(&(stat.st_dev, stat.st_ino)) {
-            let file = inode
-                .hardlink
-                .as_ref()
-                .ok_or_else(|| blocked("activity_changed"))?;
-            if inode.expected != snapshot(stat) || inode.expected != snapshot(&file_stat(file)?) {
+            if stat.st_nlink <= 1 || inode.expected != snapshot(stat) {
                 return Err(blocked("activity_changed"));
             }
             inode.names += 1;
             return Ok(());
         }
-        let hardlink = if stat.st_nlink > 1 {
-            if self.pinned_hardlinks >= MAX_PINNED_HARDLINKS {
-                return Err(blocked("hardlink_review_limit"));
-            }
-            self.pinned_hardlinks += 1;
-            Some(pin_name(parent, name, stat)?)
-        } else {
-            None
-        };
-        self.insert(stat, hardlink)
+        self.insert(stat)
     }
 
     pub fn identities(&self) -> BTreeSet<Identity> {
@@ -164,17 +145,6 @@ impl LinkClosure {
     }
 
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        for inode in self.inodes.values() {
-            if let Some(file) = &inode.hardlink {
-                let stat = file_stat(file)?;
-                if usize::try_from(stat.st_nlink).ok() != Some(inode.names) {
-                    return Err(blocked("external_alias"));
-                }
-                if snapshot(&stat) != inode.expected {
-                    return Err(blocked("activity_changed"));
-                }
-            }
-        }
         self.validate_directory_entries(&self.root)
     }
 
@@ -254,12 +224,116 @@ impl LinkClosure {
         Ok(())
     }
 
-    fn before_unlink(
+    // Reopen only through measured parents, one component at a time. This
+    // cannot cross a mount, follow a substituted link or exhaust PATH_MAX.
+    fn open_parent(
+        &self,
+        mut id: Identity,
+        parents: &BTreeMap<Identity, Binding>,
+    ) -> Result<File, ProtocolError> {
+        let mut path = Vec::new();
+        while let Some((parent, name)) = parents.get(&id) {
+            path.push((name, id));
+            id = *parent;
+        }
+        let mut dir = self
+            .root
+            .try_clone()
+            .map_err(|_| unavailable("hardlink_pin_unavailable"))?;
+        if snapshot(&file_stat(&dir)?) != self.inodes[&id].expected {
+            return Err(blocked("activity_changed"));
+        }
+        for (name, child) in path.into_iter().rev() {
+            dir = File::from(
+                unix::openat2(
+                    &dir,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    unix::ResolveFlags::BENEATH
+                        | unix::ResolveFlags::NO_SYMLINKS
+                        | unix::ResolveFlags::NO_XDEV,
+                )
+                .map_err(|_| blocked("directory_changed"))?,
+            );
+            if snapshot(&file_stat(&dir)?) != self.inodes[&child].expected {
+                return Err(blocked("activity_changed"));
+            }
+        }
+        Ok(dir)
+    }
+
+    // Walking in directory order can require one open file for *every*
+    // artifact in two successive Cargo incremental directories. Instead hold
+    // one pin from the first through the final unlink of each shared inode.
+    pub(super) fn remove_shared(&mut self) -> Result<(), ProtocolError> {
+        let mut parents = BTreeMap::new();
+        let mut groups = BTreeMap::<Identity, Vec<Binding>>::new();
+        for (&parent, inode) in &self.inodes {
+            let Some(entries) = &inode.entries else {
+                continue;
+            };
+            for (name, &id) in entries {
+                let child = &self.inodes[&id];
+                if child.entries.is_some() {
+                    parents.insert(id, (parent, name.clone()));
+                } else if child.names > 1 {
+                    // The ordered cache-marker checks in remove_children
+                    // cannot safely be reordered with a linked sentinel.
+                    if name == ".git" || name == "CACHEDIR.TAG" {
+                        return Err(blocked("protected_source_or_credentials"));
+                    }
+                    groups.entry(id).or_default().push((parent, name.clone()));
+                }
+            }
+        }
+        for (id, names) in groups {
+            let mut pin: Option<File> = None;
+            for (parent, name) in names {
+                let dir = self.open_parent(parent, &parents)?;
+                let stat = unix::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| blocked("directory_changed"))?;
+                self.check_unlink(&dir, &name, &stat)?;
+                if let Some(file) = &pin {
+                    if snapshot(&file_stat(file)?) != snapshot(&stat) {
+                        return Err(blocked("activity_changed"));
+                    }
+                } else {
+                    pin = Some(pin_name(&dir, &name, &stat)?);
+                }
+                unix::unlinkat(&dir, &name, AtFlags::empty())
+                    .map_err(|_| unavailable("directory_remove_failed"))?;
+                self.after_unlink(&stat, pin.as_ref())?;
+                let directory = self
+                    .inodes
+                    .get_mut(&parent)
+                    .ok_or_else(|| blocked("directory_changed"))?;
+                let after = snapshot(&file_stat(&dir)?);
+                // Removing a file may change directory size and times only.
+                if after[..6] != directory.expected[..6] {
+                    return Err(blocked("activity_changed"));
+                }
+                directory.expected = after;
+                directory
+                    .entries
+                    .as_mut()
+                    .expect("measured parent")
+                    .remove(&name);
+            }
+            if self.inodes[&id].names != 0 {
+                return Err(blocked("external_alias"));
+            }
+            self.inodes.remove(&id);
+        }
+        self.validate()
+    }
+
+    fn check_unlink(
         &self,
         dir: &File,
         name: &std::ffi::OsStr,
         stat: &unix::Stat,
-    ) -> Result<Option<File>, ProtocolError> {
+    ) -> Result<(), ProtocolError> {
         self.check_binding(dir, name, stat)?;
         let inode = self
             .inodes
@@ -277,13 +351,8 @@ impl LinkClosure {
             if snapshot(stat) != inode.expected {
                 return Err(blocked("activity_changed"));
             }
-            if inode.hardlink.is_none() {
-                // Keep this one-link inode alive just across its own unlink; thousands of
-                // unrelated package files do not consume thousands of daemon descriptors.
-                return pin_name(dir, name, stat).map(Some);
-            }
         }
-        Ok(None)
+        Ok(())
     }
 
     fn after_unlink(
@@ -302,11 +371,7 @@ impl LinkClosure {
             .names
             .checked_sub(1)
             .ok_or_else(|| blocked("directory_changed"))?;
-        let file = pin
-            .hardlink
-            .as_ref()
-            .or(transient)
-            .ok_or_else(|| blocked("directory_changed"))?;
+        let file = transient.ok_or_else(|| blocked("directory_changed"))?;
         let after = file_stat(file)?;
         let metadata = snapshot(&after);
         if usize::try_from(after.st_nlink).ok() != Some(pin.names) {
@@ -333,7 +398,13 @@ impl GeneratedUnlinkGuard {
         stat: &unix::Stat,
     ) -> Result<Option<File>, ProtocolError> {
         match self {
-            Self::Closed(proof) => proof.before_unlink(dir, name, stat),
+            Self::Closed(proof) => {
+                proof.check_unlink(dir, name, stat)?;
+                if unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::Directory {
+                    return Ok(None);
+                }
+                pin_name(dir, name, stat).map(Some)
+            }
             Self::Single
                 if unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::RegularFile
                     && stat.st_nlink != 1 =>
@@ -396,6 +467,12 @@ pub fn remove_generated_tree(
     let observed = measure(path)?;
     if (observed.device, observed.inode) != expected {
         return Err(blocked("identity_changed"));
+    }
+    if observed.protected_metadata {
+        return Err(blocked("protected_source_or_credentials"));
+    }
+    if observed.nested_git {
+        return Err(blocked("nested_repository"));
     }
     let mut guard = if observed.multiply_linked {
         let (fresh, proof) = measure_closed_links(path)?;

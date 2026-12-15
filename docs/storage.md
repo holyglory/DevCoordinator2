@@ -6,6 +6,82 @@ has a concrete reason. An old timestamp or stopped deployment is never enough
 to authorize deletion. Current declarations protect their resources even when
 their services are stopped.
 
+## Managed Cargo builds
+
+Use a separate directory for each Cargo target, directly under `builds` in
+the project's registered build root. Keep sources, logs, published binaries,
+databases and retained evidence outside that target. For other repositories'
+governed jobs, use the following producer inside the normal execution plan.
+DevCoordinator2 continues to build and validate itself directly.
+
+```bash
+devcoordinator2-tooling cargo --repository-id "$REPOSITORY_ID" \
+  --target-dir "$BUILD_ROOT/builds/check-$RUN_ID" --purpose one_off -- test --locked
+```
+
+The command also accepts `CARGO_TARGET_DIR` or Cargo's own `--target-dir`.
+All supplied paths must agree. Use an existing, real `builds` parent.
+A new managed target must be empty. Only use `one_off` when successful
+completion means nothing in the target needs to be saved. If another step
+will copy or run a binary later, retain the output through that step.
+
+| Producer state | Earliest automatic retirement |
+| --- | --- |
+| Running | Protected by a renewable 15-minute lease |
+| Successful `one_off` | After exit and a fresh safety check |
+| Failed or interrupted | 12 hours from failure or lease expiry |
+| Successful `reusable` (default) | 24 inactive hours |
+| Successful `release` | Retained until explicitly superseded, then 12 inactive hours |
+
+After publishing a replacement and retaining all required evidence, supersede
+the previous target explicitly. This keeps independent platforms and release
+lines separate.
+
+```bash
+devcoordinator2-tooling cargo --repository-id "$REPOSITORY_ID" \
+  --target-dir "$BUILD_ROOT/builds/previous-release" --purpose release --supersede
+```
+
+Other trusted producers can send `storage.build` with `repository_id`, absolute
+`path`, a unique 32-hex-digit `run_id`, `purpose` and `action`. Send `begin`
+before starting the process. Renew with `renew` before expiry, then send
+`succeeded` or `failed` for the same run. Use `superseded` for a retained
+release. Registration and lease changes commit together. The returned
+artifact ID works with `storage.artifact.get` and `storage.history`.
+
+As a fallback, every five minutes Coordinator checks the direct children of
+unambiguous project build directories for Cargo cache markers and standard
+profile contents. A bare Cargo invocation has no confirmed finish event.
+Its debug cache receives the reusable policy, and a release is held for
+explicit supersession. This fallback excludes mixed roots, paths outside
+the configured project, and conflicting registrations. Use the producer for
+cross-compilation targets or nonstandard layouts. Never declare a mixed
+parent directory disposable.
+
+The same storage worker queues individual measurements and cleanup plans
+independently of global discovery. A disabled automatic policy still prevents
+automatic deletion. Current consumers, leases, protected metadata, live
+deployments, mount checks and hard-link validation apply at removal.
+A failed observation leaves the target in place and is retried after backoff.
+
+## Capacity and discovery health
+
+Run `devcoordinator2 call storage.capacity` to see live used and available
+bytes per project build filesystem, fresh and expired inventory, pending
+scans, coverage gaps, and recent failed or partial jobs. Each filesystem is
+counted once. The estimate subtracts fresh, distinct measurements from
+filesystem usage. It includes unrelated and unmeasured files as well as
+filesystem overhead. It is not a deletion estimate. Overcount is reported
+separately. A global scan is overdue after one hour and stale after two.
+
+At 75% utilization the worker checks eligible builds every 30 seconds instead
+of every minute. At 85%, or below a 2 TB reserve on filesystems of at least
+8 TB, it checks every 10 seconds and prioritizes larger obsolete targets on
+the affected filesystem. Pressure increases the batch size from four to
+twelve or twenty-four. These are scheduling thresholds. Free space depends
+on how much data can safely expire. No threshold overrides a safety check
+or shortens an active lease.
+
 ## Inspect and remove
 
 Discover operations with `devcoordinator2 operations --prefix storage.` and
@@ -56,11 +132,12 @@ files, external hard links, mounts, live consumers, pins and leases retain their
 normal safety refusals. Unrelated directories are neither traversed nor updated.
 For these adopted generated directories, multiply-linked files may be observed
 only when a complete bounded walk proves that every native link is named inside
-the same target. The proof pins regular-file and directory identities, checks
-stable inode/link counts and metadata, and rejects open descriptors or mapped
-files even through a deleted external name. Ordinary measurements keep their
-existing multiply-linked classification. A missing observation or more than
-16,384 distinct pinned inodes blocks this additional proof.
+the same target. The proof verifies directory entries, file identities, link counts and
+metadata. It rejects open descriptors or mapped files even through a deleted
+external name. Ordinary measurements keep their existing multiply-linked
+classification. Removal holds one shared file open across all its unlinks,
+then verifies the remaining tree. Missing observations or more than one
+million entries block the proof.
 
 Ordinary cleanup repeats the closed-link and live-use checks before removal and
 checks each remaining native link count around its own unlink operations. A new

@@ -81,6 +81,599 @@
         "routes": [
           {
             "dispatch": "protocol",
+            "route": "call storage.capacity"
+          }
+        ]
+      },
+      "description": "Report live build filesystem pressure, inventory gaps and stalled storage work.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "EmptyParams",
+            "type": "object"
+          },
+          "name": "storage_capacity",
+          "transform": "identity"
+        }
+      ],
+      "name": "storage.capacity",
+      "outputSchema": {
+        "$defs": {
+          "Failure": {
+            "additionalProperties": false,
+            "properties": {
+              "completed_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "job_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "job_id",
+              "kind",
+              "state",
+              "completed_at_ms"
+            ],
+            "type": "object"
+          },
+          "Filesystem": {
+            "additionalProperties": false,
+            "properties": {
+              "available_bytes": {
+                "description": "Space available to unprivileged builds, excluding the filesystem reserve.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "build_roots": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expired_resources": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "filesystem_id": {
+                "type": "string"
+              },
+              "fresh_measured_bytes": {
+                "description": "Fresh measurements only. Both totals exclude measured descendants of measured parents.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_measured_bytes": {
+                "description": "Latest measured sizes per distinct resource, including expired observations.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "overcount_bytes": {
+                "description": "Amount by which fresh measurements exceed current filesystem usage.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pressure": {
+                "$ref": "#/$defs/Pressure"
+              },
+              "unaccounted_bytes_estimate": {
+                "description": "Used space outside fresh inventory. Includes data unrelated to builds.\nApproximate because measurements are asynchronous and can share physical blocks.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unmeasured_resources": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "used_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "filesystem_id",
+              "build_roots",
+              "capacity_bytes",
+              "used_bytes",
+              "available_bytes",
+              "pressure",
+              "last_measured_bytes",
+              "fresh_measured_bytes",
+              "expired_resources",
+              "unmeasured_resources",
+              "unaccounted_bytes_estimate",
+              "overcount_bytes"
+            ],
+            "type": "object"
+          },
+          "Pressure": {
+            "enum": [
+              "normal",
+              "accelerated",
+              "urgent"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "coverage_gaps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filesystems": {
+            "items": {
+              "$ref": "#/$defs/Filesystem"
+            },
+            "type": "array"
+          },
+          "last_scan_at_ms": {
+            "description": "Timestamp published by discovery. Check coverage_gaps before relying on it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "measured_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "oldest_pending_scan_age_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "overdue_scans": {
+            "description": "Unfinished scans older than the inventory freshness period.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queued_scans": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recent_failures": {
+            "description": "Latest 20 failed or partial cleanup, revalidation and scan jobs within 24 hours.",
+            "items": {
+              "$ref": "#/$defs/Failure"
+            },
+            "type": "array"
+          },
+          "running_scans": {
+            "description": "Includes scans that are cancelling.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scan_age_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scan_overdue": {
+            "description": "No discovery timestamp within the hourly cadence.",
+            "type": "boolean"
+          },
+          "scan_stale": {
+            "description": "The timestamp itself is outside the inventory freshness window.",
+            "type": "boolean"
+          },
+          "unavailable_build_roots": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "measured_at_ms",
+          "filesystems",
+          "unavailable_build_roots",
+          "scan_overdue",
+          "scan_stale",
+          "coverage_gaps",
+          "queued_scans",
+          "running_scans",
+          "overdue_scans",
+          "recent_failures"
+        ],
+        "title": "Report",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call storage.build"
+          }
+        ]
+      },
+      "description": "Bind a generated Cargo target to a build and manage its lease and retirement.",
+      "inputSchema": {
+        "$defs": {
+          "BuildAction": {
+            "enum": [
+              "begin",
+              "renew",
+              "succeeded",
+              "failed",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "BuildPurpose": {
+            "description": "Only a disposable one-off build authorizes removal upon success.",
+            "enum": [
+              "one_off",
+              "reusable",
+              "release"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/$defs/BuildAction"
+          },
+          "path": {
+            "type": "string"
+          },
+          "purpose": {
+            "$ref": "#/$defs/BuildPurpose"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "path",
+          "run_id",
+          "purpose",
+          "action"
+        ],
+        "title": "BuildRequest",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "BuildAction": {
+                "enum": [
+                  "begin",
+                  "renew",
+                  "succeeded",
+                  "failed",
+                  "superseded"
+                ],
+                "type": "string"
+              },
+              "BuildPurpose": {
+                "description": "Only a disposable one-off build authorizes removal upon success.",
+                "enum": [
+                  "one_off",
+                  "reusable",
+                  "release"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/BuildAction"
+              },
+              "path": {
+                "type": "string"
+              },
+              "purpose": {
+                "$ref": "#/$defs/BuildPurpose"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "path",
+              "run_id",
+              "purpose",
+              "action"
+            ],
+            "title": "BuildRequest",
+            "type": "object"
+          },
+          "name": "storage_build",
+          "transform": "identity"
+        }
+      ],
+      "name": "storage.build",
+      "outputSchema": {
+        "$defs": {
+          "Effect": {
+            "enum": [
+              "rebuildable",
+              "permanent_data",
+              "source_worktree",
+              "recovery_copy",
+              "retained_evidence",
+              "runtime_resource",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "Kind": {
+            "enum": [
+              "container",
+              "image",
+              "build_cache",
+              "network",
+              "volume",
+              "mount",
+              "backing_directory",
+              "build_output",
+              "dependency_cache",
+              "worktree",
+              "backup",
+              "evidence",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "Safety": {
+            "enum": [
+              "safe",
+              "in_use",
+              "protected",
+              "needs_review",
+              "observing"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "accounting_id": {
+            "default": "",
+            "type": "string"
+          },
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "allocated_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "artifact_id": {
+            "type": "string"
+          },
+          "automatic_eligible": {
+            "type": "boolean"
+          },
+          "deletable": {
+            "type": "boolean"
+          },
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "effect": {
+            "$ref": "#/$defs/Effect"
+          },
+          "eligible_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "filesystem_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/Kind"
+          },
+          "last_used_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "observed_since_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ownership": {
+            "type": "string"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "safety": {
+            "$ref": "#/$defs/Safety"
+          },
+          "verified_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "artifact_id",
+          "revision",
+          "name",
+          "kind",
+          "effect",
+          "ownership",
+          "observed_since_ms",
+          "safety",
+          "reasons",
+          "protected",
+          "deletable",
+          "automatic_eligible",
+          "dependencies",
+          "aliases"
+        ],
+        "title": "Artifact",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
             "route": "call storage.inventory"
           }
         ]

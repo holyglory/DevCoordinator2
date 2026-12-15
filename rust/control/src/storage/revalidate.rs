@@ -230,7 +230,10 @@ impl StorageService {
                             record
                         }
                     };
-                    if refreshed && record.last_activity_signature != bound.last_activity_signature {
+                    // First measurement after a managed run includes that run's own writes.
+                    // Further changes always restart the inactivity period.
+                    if refreshed && record.last_activity_signature != bound.last_activity_signature
+                        && (bound.cargo_build.is_none() || !bound.last_activity_signature.is_empty()) {
                         record.artifact.last_used_at_ms = Some(now);
                     }
                     record.artifact.revision = bound.artifact.revision + 1;
@@ -264,6 +267,9 @@ impl StorageService {
             connection.execute("DELETE FROM storage_resource_locks WHERE job_id=$1", [id])?;
             Ok(job)
         }).map_err(db_error)?;
+        if bound.cargo_build.is_some() && matches!(job.state, api::JobState::Completed) {
+            self.request_build_check();
+        }
         self.publish(
             &job,
             if matches!(job.state, api::JobState::Failed) {

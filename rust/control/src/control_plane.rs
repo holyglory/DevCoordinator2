@@ -820,6 +820,8 @@ macro_rules! handlers {
     };
 }
 handlers! { self,params,caller,now,actor,administrator,repository,operation;
+    StorageCapacity => self.storage.capacity();
+    StorageBuild => self.storage.build(params,caller);
     StorageInventory => self.storage.inventory(params);
     StorageArtifactGet => {
                 let p: devcoordinator2_api::storage::Reference = params;

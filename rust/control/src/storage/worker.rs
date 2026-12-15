@@ -59,6 +59,10 @@ pub(super) fn scan_job_for_test(
     })
 }
 
+// A continuation is paced by the maintenance scheduler. Amortize admission
+// for cached entries without extending the wall-clock slice or holding a slot.
+const DISCOVERY_ENTRIES: usize = 4096;
+
 impl crate::maintenance::Job for ScanJob {
     fn name(&self) -> &'static str {
         if self.checkout_review {
@@ -92,7 +96,7 @@ impl crate::maintenance::Job for ScanJob {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let native_budget = super::native::DiscoveryBudget {
-            entries: 256,
+            entries: DISCOVERY_ENTRIES,
             elapsed: budget.remaining().min(Duration::from_millis(25)),
         };
         let result = if self.checkout_review {
@@ -668,6 +672,8 @@ impl StorageService {
         // start one during daemon initialization, and never immediately chain
         // another global scan after a slow run or an event burst.
         let mut next_scan = self.now_ms().saturating_add(super::STORAGE_SCAN_MIN_GAP_MS);
+        let mut next_build = self.now_ms();
+        let mut next_discovery = self.now_ms();
         let mut last_scan_started: Option<u64> = None;
         let mut event_cursor = None;
         let mut event_retry = Duration::from_secs(1);
@@ -682,6 +688,24 @@ impl StorageService {
             {
                 let now = self.now_ms();
                 next_scan = next_scan.min(scan_after_request(now, last_scan_started));
+            }
+            let now = self.now_ms();
+            let build_event = self
+                .build_requested
+                .swap(false, std::sync::atomic::Ordering::AcqRel);
+            if now >= next_build || build_event {
+                let discover = now >= next_discovery;
+                let delay = self
+                    .blocking(move |service| service.maintain_builds(discover))
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(code=%error.message, "Build storage checks deferred");
+                        60_000
+                    });
+                next_build = now.saturating_add(delay);
+                if discover {
+                    next_discovery = now.saturating_add(5 * 60_000);
+                }
             }
             if self.now_ms() >= next_scan {
                 let now = self.now_ms();
@@ -734,6 +758,7 @@ impl StorageService {
             }
             let delay = Duration::from_millis(
                 next_scan
+                    .min(next_build)
                     .saturating_sub(self.now_ms())
                     .clamp(100, 3_600_000),
             );
@@ -893,7 +918,7 @@ impl StorageService {
                                     } else {
                                         crate::maintenance::Budget::new(
                                             Duration::from_millis(25),
-                                            256,
+                                            DISCOVERY_ENTRIES as u64,
                                             256 * 1024,
                                         )
                                     };
@@ -1464,7 +1489,10 @@ impl StorageService {
         Ok(())
     }
 
-    fn cleanup_claimed(&self, ids: &[String]) -> Result<BTreeSet<String>, ProtocolError> {
+    pub(super) fn cleanup_claimed(
+        &self,
+        ids: &[String],
+    ) -> Result<BTreeSet<String>, ProtocolError> {
         let encoded = json(ids)?;
         self.database.maintenance(|connection| {
             let mut query=connection.prepare("SELECT candidate.id FROM jsonb_array_elements_text($1::jsonb) candidate(id) WHERE EXISTS(SELECT 1 FROM storage_jobs j JOIN storage_plans p ON p.plan_id=j.job_json->>'plan_id' WHERE j.state IN ('queued','running','cancelling') AND p.plan_json @> jsonb_build_object('public',jsonb_build_object('items',jsonb_build_array(jsonb_build_object('artifact_id',candidate.id)))))")?;
