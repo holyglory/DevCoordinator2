@@ -8,8 +8,9 @@
   small, short-lived scratch; free space on another mount does not enlarge them.
 - For projects using Coordinator-managed Cargo builds, use a dedicated
   target per run or reusable cache under the project's declared build root.
-  Where `storage.build` is available, follow the dev-coordinator skill to
-  register custom targets before compiling and renew active leases. Keep
+  Where `storage.build` is available, follow the configured Coordinator's
+  build instructions to register custom targets before compiling and renew
+  active leases. Keep
   deliverables and evidence outside disposable targets. Reserve one-off
   retirement for builds whose output is disposable at successful exit.
   Preserve repository-specific direct validation and bootstrap paths.
