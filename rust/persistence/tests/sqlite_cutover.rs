@@ -38,6 +38,7 @@ fn source(path: &std::path::Path) {
       INSERT INTO feature_tickets VALUES('ticket1','https://fixture.invalid','local','Fixture','Ticket title','Body',0,0,1,'request1','fingerprint','t','t');
       INSERT INTO ticket_attachments VALUES('attachment1','ticket1',NULL,0,'fixture.bin','application/octet-stream',4,'fixture-hash',x'0001feff');
       INSERT INTO ticket_history VALUES('ticket1',1,'created','fixture','Fixture','t');
+      INSERT INTO agent_hub_settings VALUES(1,17,1,0,'fixture-current-digest','t','fixture-previous-digest','future');
       INSERT INTO agent_hub_agents(agent_id,handle,space,display_name,token_hash,lease_expires_at,created_at,last_seen_at) VALUES('a1','fixture-agent','private','Fixture','token-digest','future','t','t');
       INSERT INTO agent_hub_rooms VALUES('room1','private','Fixture room','a1','t',NULL);
       INSERT INTO agent_hub_room_members VALUES('room1','a1','t');
@@ -140,6 +141,14 @@ fn full_schema_copy_preserves_ids_history_json_numbers_blobs_and_restart() {
                 )?,
                 devcoordinator2_persistence::schema::DATABASE_SCHEMA_VERSION.to_string()
             );
+            assert!(c.query_row(
+                "SELECT revision=17 AND key_name IS NULL
+                   AND current_key_hash='fixture-current-digest' AND current_key_created_at='t'
+                   AND previous_key_hash='fixture-previous-digest' AND previous_key_expires_at='future'
+                 FROM agent_hub_settings WHERE singleton=1",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
             for table in [
                 "projects",
                 "project_checkouts",

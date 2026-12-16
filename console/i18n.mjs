@@ -258,13 +258,17 @@ const routes = {
   decisions: ['decisions'], glossary: ['glossary'], health: ['health'], bugs: ['bugs'], admin: ['admin'],
   'agent-hub': ['agent-hub'], storage: ['storage'], requests: ['tickets'],
 };
-i18n.route = async (route = window.DevCoordinatorNavigation.parse()) => {
+function routeNamespaces(route) {
   const project = ['project', 'chooser', 'legacy'].includes(route.kind);
   const fragments = project && window.DevCoordinatorNavigation.sourceViews.has(route.view) ? [] : routes[route.view] || [];
-  return i18n.ensure(...(project ? ['projects'] : []), ...fragments);
-};
+  return project ? ['projects', ...fragments] : fragments;
+}
+i18n.route = async (route = window.DevCoordinatorNavigation.parse()) => i18n.ensure(...routeNamespaces(route));
 i18n.ready = (async () => {
   manifest = await read('manifest.json'); catalog = createCatalog(manifest, read);
+  // Fetch the initial page and shell in one batch. Recheck the route after
+  // language selection in case the user navigated while it was loading.
+  for (const namespace of routeNamespaces(window.DevCoordinatorNavigation.parse())) namespaces.add(namespace);
   await i18n.setLocale(matchLocale(preference, manifest.locales));
   await i18n.route();
   setupMenu();

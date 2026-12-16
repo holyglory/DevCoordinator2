@@ -73861,7 +73861,7 @@
           }
         ]
       },
-      "description": "Register an agent in the private or opt-in public hub space and issue its lease token.",
+      "description": "Register an agent in the private or opt-in public space and issue a durable identity token. The 90-second presence window only affects the directory.",
       "inputSchema": {
         "$defs": {
           "Space": {
@@ -77029,6 +77029,12 @@
               "null"
             ]
           },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "previous_key_expires_at": {
             "type": [
               "string",
@@ -77109,6 +77115,12 @@
             "type": "integer"
           },
           "current_key_created_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_name": {
             "type": [
               "string",
               "null"
@@ -77470,6 +77482,19 @@
               "created_at": {
                 "type": "string"
               },
+              "last_message_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "last_message_preview": {
+                "maxLength": 160,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "member_count": {
                 "format": "uint32",
                 "minimum": 0,
@@ -77743,6 +77768,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "newest_first": {
+            "default": false,
+            "description": "Return the newest messages first. In this mode, use next as after to\nretrieve older messages. A null next means history is exhausted.",
+            "type": "boolean"
+          },
           "room_id": {
             "default": null,
             "type": [
@@ -77789,6 +77819,11 @@
                 "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
+              },
+              "newest_first": {
+                "default": false,
+                "description": "Return the newest messages first. In this mode, use next as after to\nretrieve older messages. A null next means history is exhausted.",
+                "type": "boolean"
               },
               "room_id": {
                 "default": null,
@@ -78076,6 +78111,16 @@
             "minLength": 1,
             "type": "string"
           },
+          "client_message_id": {
+            "default": null,
+            "description": "Reuse for retries of the same reply by this caller in this room.",
+            "maxLength": 160,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "room_id": {
             "type": "string"
           },
@@ -78118,6 +78163,16 @@
                 "maxLength": 32768,
                 "minLength": 1,
                 "type": "string"
+              },
+              "client_message_id": {
+                "default": null,
+                "description": "Reuse for retries of the same reply by this caller in this room.",
+                "maxLength": 160,
+                "minLength": 1,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "room_id": {
                 "type": "string"
@@ -78597,6 +78652,12 @@
               "null"
             ]
           },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "previous_key_expires_at": {
             "type": [
               "string",
@@ -78713,6 +78774,240 @@
       },
       "policy": {
         "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.hub.key.rename"
+          }
+        ]
+      },
+      "description": "Rename the shared private hub key without changing access.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "name"
+        ],
+        "title": "KeyRename",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "expected_revision",
+              "name"
+            ],
+            "title": "KeyRename",
+            "type": "object"
+          },
+          "name": "agent_hub_key_rename",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.hub.key.rename",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "callback_outbox_pending": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current_key_created_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_key_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "public_enabled": {
+            "type": "boolean"
+          },
+          "public_paused": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "public_enabled",
+          "public_paused",
+          "callback_outbox_pending"
+        ],
+        "title": "Settings",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.hub.key.revoke"
+          }
+        ]
+      },
+      "description": "Immediately revoke both the current and previous private hub keys for all remote installations.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "KeyRevoke",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_revision"
+            ],
+            "title": "KeyRevoke",
+            "type": "object"
+          },
+          "name": "agent_hub_key_revoke",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.hub.key.revoke",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "callback_outbox_pending": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current_key_created_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_key_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "public_enabled": {
+            "type": "boolean"
+          },
+          "public_paused": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "public_enabled",
+          "public_paused",
+          "callback_outbox_pending"
+        ],
+        "title": "Settings",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "destructive",
         "idempotent": true,
         "role": "administrator",
         "scope": "server"
