@@ -3354,6 +3354,7 @@ mod tests {
         backup_verification_failure: Option<crate::install::CommandOutput>,
         no_prior: bool,
         retryable_ping_failures: AtomicUsize,
+        timeout_guard_read: AtomicBool,
         requests: Mutex<Vec<CommandRequest>>,
     }
 
@@ -3361,6 +3362,17 @@ mod tests {
         fn run(&self, request: &CommandRequest) -> Result<crate::install::CommandOutput, String> {
             self.requests.lock().unwrap().push(request.clone());
             if request.program == Path::new("/usr/bin/busctl") {
+                if request.args.last().is_some_and(|v| v == "DropInPaths")
+                    && self.timeout_guard_read.swap(false, Ordering::SeqCst)
+                {
+                    return Ok(crate::install::CommandOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "Failed to get property DropInPaths on interface org.freedesktop.systemd1.Unit: Connection timed out\n".into(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                    });
+                }
                 if self.no_prior
                     && request.args.iter().any(|a| a == "LoadUnit")
                     && request
@@ -4765,7 +4777,30 @@ mod tests {
         }
         cold.backup_database().unwrap();
         cold.capture_installation().unwrap();
+        // A systemd property read timed out after our backup was verified in
+        // the canonical handoff rehearsal. Never replay a mutation to recover.
+        let before_install = runner.requests.lock().unwrap().len();
+        runner.timeout_guard_read.store(true, Ordering::SeqCst);
         cold.install_rust().unwrap();
+        assert!(!runner.timeout_guard_read.load(Ordering::SeqCst));
+        {
+            let requests = runner.requests.lock().unwrap();
+            let install = &requests[before_install..];
+            assert_eq!(
+                install
+                    .iter()
+                    .filter(|r| r.args.first().is_some_and(|arg| arg == "--mode"))
+                    .map(|r| r.args[1].to_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "restore-candidate",
+                    "verify-backup",
+                    "migrate",
+                    "backup",
+                    "verify-backup"
+                ]
+            );
+        }
         assert_ne!(
             std::fs::read(&cold_config.postgres.config_path).unwrap(),
             prior_config

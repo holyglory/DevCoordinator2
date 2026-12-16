@@ -1561,16 +1561,30 @@ impl Fixture {
         edge_before: &std::fs::Metadata,
         error: &str,
     ) -> Result<(), String> {
-        let edge_log_path = self.input.work_root.join("service-logs/edge.log");
+        Self::verify_edge_rollback(
+            error,
+            Self::read_edge_fault(
+                &self.input.work_root.join("service-logs/edge.log"),
+                edge_before,
+            ),
+        )
+    }
+
+    fn read_edge_fault(
+        edge_log_path: &Path,
+        edge_before: &std::fs::Metadata,
+    ) -> Result<bool, String> {
         let mut edge_log = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&edge_log_path)
+            .open(edge_log_path)
             .map_err(|_| "native edge fault evidence is unavailable")?;
         let edge_after = edge_log
             .metadata()
             .map_err(|_| "native edge log identity is unavailable")?;
-        if (edge_before.dev(), edge_before.ino()) != (edge_after.dev(), edge_after.ino())
+        if !edge_after.is_file()
+            || edge_after.uid() != edge_before.uid()
+            || (edge_before.dev(), edge_before.ino()) != (edge_after.dev(), edge_after.ino())
             || edge_after.len() < edge_before.len()
         {
             return Err("native edge log changed identity during the fault".into());
@@ -1583,14 +1597,20 @@ impl Fixture {
             .take(1024 * 1024)
             .read_to_string(&mut fault)
             .map_err(|_| "native edge fault evidence is invalid")?;
-        if !error.contains("without replacing the intact database")
-            || !fault.contains("EDGE_BASE_DOMAIN is required")
-        {
-            return Err(format!(
-                "native candidate failed outside the injected edge startup boundary: {error}"
-            ));
-        }
-        Ok(())
+        Ok(fault.contains("EDGE_BASE_DOMAIN is required"))
+    }
+
+    fn verify_edge_rollback(error: &str, observed: Result<bool, String>) -> Result<(), String> {
+        let problem = match observed {
+            Ok(true) if error.contains("without replacing the intact database") => return Ok(()),
+            Ok(true) => "the prior service and intact database were not proven restored".into(),
+            Ok(false) => "the injected edge startup failure was not observed".into(),
+            Err(reason) => reason,
+        };
+        // Only retained in the private rehearsal report. Do not copy the log.
+        Err(format!(
+            "The native rollback check failed because {problem}. {error:.2048}"
+        ))
     }
 
     pub fn exercise_native(&mut self, report: &mut Report) -> Result<(), String> {
@@ -1934,6 +1954,33 @@ fn copy_cold(source: &Path, destination: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_reports_an_earlier_activation_failure_even_without_edge_evidence() {
+        let fixture = tempfile::tempdir().unwrap();
+        let log = fixture.path().join("edge.log");
+        let fault = "EDGE_BASE_DOMAIN is required";
+        std::fs::write(&log, format!("old {fault}\n")).unwrap();
+        let before = log.symlink_metadata().unwrap();
+        let refused = "Coordinator start-guard systemd observation failed; rollback restored the prior service without replacing the intact database";
+        let verify =
+            |error| Fixture::verify_edge_rollback(error, Fixture::read_edge_fault(&log, &before));
+        let failure = verify(refused).unwrap_err();
+        assert!(failure.contains("systemd observation failed"));
+        assert!(failure.contains("injected edge startup failure was not observed"));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(file, "{fault}").unwrap();
+        assert!(verify("rollback incomplete").is_err());
+        assert!(verify("restored the prior service without replacing the intact database").is_ok());
+        std::fs::remove_file(&log).unwrap();
+        let missing = verify(refused).unwrap_err();
+        assert!(missing.contains("systemd observation failed"));
+        assert!(missing.contains("native edge fault evidence is unavailable"));
+        let replacement = fixture.path().join("replacement");
+        std::fs::write(&replacement, format!("old {fault}\n{fault}\n")).unwrap();
+        std::os::unix::fs::symlink(replacement, &log).unwrap();
+        assert!(verify(refused).is_err());
+    }
 
     #[test]
     #[ignore = "requires the root-owned installer fixture driver"]
