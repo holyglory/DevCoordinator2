@@ -1,6 +1,9 @@
 //! Bind the existing absolute runtime path before any generation files are
 //! written. The backing and boot recipe live under root-controlled parents.
 //! The caller-writable project tree contains only a convenience symlink.
+#[cfg(target_os = "linux")]
+#[path = "legacy.rs"]
+pub(super) mod legacy;
 mod unit;
 
 use crate::deployment_files::{open_child_directory, open_directory_path, remove_contents};

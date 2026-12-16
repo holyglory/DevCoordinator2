@@ -118,6 +118,12 @@ impl Unit {
         })
     }
 
+    /// Expected deterministic recipe; this is not historical authenticity proof.
+    #[cfg(target_os = "linux")]
+    pub(super) fn recipe_sha256(&self) -> String {
+        crate::storage::hash(self.text.as_bytes())
+    }
+
     pub fn owner(&self) -> Result<Owner> {
         if let Some(dir) = super::directory(self.file.parent().unwrap())? {
             trusted(&dir)?;

@@ -1697,6 +1697,19 @@ impl Deployments {
         } else {
             self.resolve_target(path, name, None, caller)?
         };
+        let locked_id = target.deployment_id.clone();
+        let _busy = self.acquire_busy(&locked_id)?;
+        let target = if deployment_id.is_some() {
+            self.resolve_recorded_target(&locked_id, caller)?
+        } else {
+            self.resolve_target_readonly(path, name, None, caller)?
+        };
+        if target.deployment_id != locked_id {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfigurationConflict,
+                "deployment identity changed while acquiring the removal guard",
+            ));
+        }
         self.registry.ensure_deployment_execution_available(
             &target.repository_id,
             &target.worktree_id,
@@ -1749,8 +1762,13 @@ impl Deployments {
                 ),
             ));
         }
-        let _busy = self.acquire_busy(&target.deployment_id)?;
-        let runtime = self.verify_runtime_removal(&target)?;
+        let allow_legacy = deployment_id == Some(target.deployment_id.as_str())
+            && path.is_none()
+            && name.is_none()
+            && !delete_data
+            && !caller.via_edge
+            && caller.identity.is_none();
+        let runtime = self.verify_runtime_removal(&target, allow_legacy)?;
         let mut generations = self.store.generations(&target.deployment_id)?;
         // Rollback can give one path several generation numbers. Keep the
         // latest reference, removing older paths first and the live one last.
@@ -1767,7 +1785,9 @@ impl Deployments {
         }
         let mut components = target.specification.components.clone();
         components.reverse();
-        self.stop_components(&target, &row, &components)?;
+        if !self.recheck_preserved_runtime(&target, &runtime)? {
+            self.stop_components(&target, &row, &components)?;
+        }
         if self.config.edge_uid.is_some() {
             self.routes.publish_current()?;
             let edge_state = self.config.state_dir.with_file_name("devcoordinator2-edge");
@@ -1809,6 +1829,12 @@ impl Deployments {
             } else if let Some(specification) = specification
                 && specification.kind == ComponentKind::Compose
             {
+                // Preservation requires a fresh complete native absence proof.
+                // There is no Compose resource left to take down or private
+                // interpolation input to open in this failed-first-apply state.
+                if self.recheck_preserved_runtime(&target, &runtime)? {
+                    continue;
+                }
                 let generation = self.runtime_generation(&row, &component)?;
                 let path = self
                     .store
