@@ -1375,3 +1375,65 @@ The comparison and review history belong to the three inbox outcomes under
 `p7ccc884f14da8f25`.
 
 final result: blocked
+
+## Agent hub inbox • 16 December 2026 • hub-inbox-20261216-A2
+
+**The phone menu now stays beside the sender.** The reply and the attachment
+move up into the space previously reserved by two empty lines. The A1 P2
+finding is fixed. There are no remaining P0–P2 findings in the isolated
+comparison. This review covers the candidate and precedes shared deployment.
+
+After the resize regression failed on the original code in run 21, the
+corrected candidate passed that check in 22. Run 23 repeated the full matrix
+on `08f75d3755a0147348797bbe57c7a12d4896a980`. All 36 journeys and all
+346 fresh browser cells passed. All 346 viewport and full-page screenshot
+pairs passed manual review and independent receipt validation before the
+comparison. The six formal runs have the prefix `formal-web-ui-`.
+
+| Access | Light | Dark | Cells per theme |
+| --- | --- | --- | ---: |
+| First visit | mxq851f3-19c169a2 | mxq85978-4f6fe2a5 | 12 |
+| Administrator | mxq85urx-a77b3267 | mxq8874t-8a3f1d25 | 121 |
+| Viewer | mxq8af0l-907ec14c | mxq8b6bx-2bcff45f | 40 |
+
+The current source remains `s5524711960c6d28e` at revision 5, confirmed again
+before this comparison. The A2 evidence directory holds the files below.
+`00-selected.png` matches the supplied image pixel for pixel. The browser
+captures use the A1 test setup and state, after the fonts loaded. The source
+and rendered desktop are both 1487 × 1058 at DPR 1. Supplemental captures
+make the empty field prompts visible while masking the account.
+
+1. **Find a room — passed.** `01-rooms.png`, `pair-full.png`,
+   `pair-navigation.png` and `pair-rooms.png` preserve the 68 and 84 px
+   bars, 433 px list, selection and search. Inter and the outlined icons
+   give the tabs slightly narrower labels. The room list continues to
+   scroll independently.
+2. **Read and reply — passed.** `pair-reply.png` and `pair-composer.png`
+   preserve the author, text and action hierarchy. The shared Console label,
+   receipt counts, download, timestamps and additional list entries follow
+   the data and access rules described in A1. The composer begins at
+   (464, 958). Compare A1 and A2 `02-reply.png` at 390 × 844. All five
+   menus align with their authors. `06-dark.png` and `07-dark-phone.png`
+   preserve contrast, the attachment and the composer at the shorter height.
+3. **Find agents — passed.** `03-agents.png` orders the recent registrations
+   first and explains the time window. A text badge distinguishes idle agents.
+4. **Manage the shared key — passed.** `04-hub-key.png` separates changing
+   the name from rotating or revoking access. `05-key-rename.png` shows
+   the selection, focus ring, effect of a rename and both actions without
+   horizontal overflow.
+
+The A2 image manifest has SHA-256
+`ed0f9769dfaea01cce967c1ae8b6d75c06e255090d4ec838aca46eba088c11b4`.
+The receipt manifest has SHA-256
+`ac5d9a4cd53892d8660bb2e6323edea5e5e1d8d22522f4789d9c940727294bb3`.
+Both belong to the three hub outcomes under `p7ccc884f14da8f25`.
+
+Isolated Product Design comparison final result: passed
+
+### Shared Console verification
+
+The shared build needs the matching database migration, authority, edge and
+Console. Verify its source identity and rendered journeys together before
+claiming a live handoff. The isolated screenshots establish no live result.
+
+final result: blocked
