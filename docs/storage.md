@@ -187,6 +187,13 @@ native safety evidence for all known members and grants cleanup ownership as
 one transaction; it does not recreate or adopt the deployment as an application.
 New or unrecorded consumers must be resolved by discovery before removal.
 
+If a container disappears between listing and inspection, the daemon discards
+the partial inventory. It retries the entire inventory once only when Docker
+identifies each missing container by its full ID and the new list confirms
+the same removals. The second inspection includes every new consumer. A missing
+or changed cleanup target, an incomplete result or another race blocks cleanup.
+The retry never repeats a removal command.
+
 The cleanup graph removes stopped container consumers, retires matching bind
 and automount entries, removes Docker volumes, then removes their backing
 directories. Docker forbids removing a volume still referenced by a container

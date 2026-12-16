@@ -1,6 +1,6 @@
 use super::{HostBackend, processes_reference};
 use crate::database::OptionalExtension;
-use crate::docker::DockerInvocation;
+use crate::docker::{DockerInvocation, DockerOutput, ExactContainerId};
 use crate::storage::{
     blocked, fs,
     model::{Context, Discovery, Locator, Record},
@@ -28,6 +28,97 @@ fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 }
 fn inactive(v: &Value) -> bool {
     matches!(s(v, "state"), "exited" | "dead" | "created")
+}
+
+fn mount_identity(mount: &Value) -> (&str, &str, &str) {
+    (s(mount, "type"), s(mount, "name"), s(mount, "source"))
+}
+
+// Missing mount and ownership fields cannot mean "no consumers". The CLI
+// template emits an empty list and explicit null labels when appropriate.
+fn complete_container(row: &Value) -> bool {
+    ["id", "name", "created", "state", "image"]
+        .iter()
+        .all(|key| !s(row, key).is_empty())
+        && ["instance", "repository", "deployment", "project"]
+            .iter()
+            .all(|key| {
+                row.get(key)
+                    .is_some_and(|field| field.is_string() || field.is_null())
+            })
+        && row
+            .get("mounts")
+            .and_then(Value::as_array)
+            .is_some_and(|mounts| {
+                mounts.iter().all(|mount| match s(mount, "type") {
+                    "" => false,
+                    "volume" => !s(mount, "name").is_empty() && !s(mount, "source").is_empty(),
+                    "bind" => !s(mount, "source").is_empty(),
+                    _ => true,
+                })
+            })
+}
+
+// Keep diagnostics independent of the private invocation and engine output.
+fn observation_kind(args: &[String]) -> &'static str {
+    let first = args.first().map(String::as_str);
+    let second = args.get(1).map(String::as_str);
+    match (first, second) {
+        (Some("ps"), _) => "container_list",
+        (Some("container"), Some("inspect")) => "container_inspect",
+        (Some("volume"), Some("inspect")) => "volume_inspect",
+        (Some("image"), Some("inspect")) => "image_inspect",
+        (Some("network"), Some("inspect")) => "network_inspect",
+        (Some("volume"), Some("ls")) => "volume_list",
+        (Some("image"), Some("ls")) => "image_list",
+        (Some("network"), Some("ls")) => "network_list",
+        (Some("context"), Some("inspect")) => "context_inspect",
+        _ => "other",
+    }
+}
+
+fn observation_failure(stderr: &str) -> &'static str {
+    if stderr.contains("template parsing error") || stderr.contains("template:") {
+        "invalid_template"
+    } else if stderr.contains("No such container") || stderr.contains("No such object") {
+        "object_missing"
+    } else if stderr.contains("no such volume") || stderr.contains("No such volume") {
+        "volume_missing"
+    } else if stderr.contains("permission denied") {
+        "permission_denied"
+    } else if stderr.contains("Cannot connect") || stderr.contains("connection refused") {
+        "engine_unavailable"
+    } else {
+        "unknown"
+    }
+}
+
+// Only the CLI's exact absence diagnostics for full IDs in this failed batch
+// can justify starting a new observation. Never trust its partial stdout.
+fn vanished_containers(batch: &[String], output: &DockerOutput) -> Option<BTreeSet<String>> {
+    if output.exit_code != 1 || output.stderr_truncated || output.stdout_truncated {
+        return None;
+    }
+    let mut missing = BTreeSet::new();
+    for line in output.stderr.lines() {
+        let detail = line
+            .strip_prefix("Error response from daemon: ")
+            .or_else(|| line.strip_prefix("Error: "))?;
+        let id = detail
+            .strip_prefix("No such container: ")
+            .or_else(|| detail.strip_prefix("No such object: "))?;
+        if !batch.iter().any(|listed| listed == id) || !missing.insert(id.to_owned()) {
+            return None;
+        }
+    }
+    (!missing.is_empty()).then_some(missing)
+}
+
+fn complete_output(output: DockerOutput) -> Result<String, ProtocolError> {
+    if !output.success() || output.stdout_truncated || output.stderr_truncated {
+        return Err(unavailable("docker_observation_incomplete"));
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(feature = "root-acceptance")]
@@ -211,7 +302,12 @@ impl HostBackend {
         Ok(())
     }
 
-    pub(super) fn docker_output(&self, mut args: Vec<String>) -> Result<String, ProtocolError> {
+    pub(super) fn docker_output(&self, args: Vec<String>) -> Result<String, ProtocolError> {
+        complete_output(self.docker_attempt(args)?)
+    }
+
+    fn docker_attempt(&self, mut args: Vec<String>) -> Result<DockerOutput, ProtocolError> {
+        let operation = observation_kind(&args);
         if let Some(socket) = self.fixture_engine_socket()? {
             args.splice(
                 0..0,
@@ -227,23 +323,26 @@ impl HostBackend {
             .docker
             .invoke(request)
             .map_err(|error| {
-                tracing::error!(failure_category = ?error.kind(), "native Docker observation invocation failed");
+                tracing::error!(operation, failure_category = ?error.kind(), "native Docker observation invocation failed");
                 unavailable("docker_unavailable")
             })?;
-        if !output.success() || output.stdout_truncated {
+        if !output.success() || output.stdout_truncated || output.stderr_truncated {
             let category = if output.stdout_truncated {
                 "stdout_truncated"
+            } else if output.stderr_truncated {
+                "stderr_truncated"
             } else {
                 "command_failed"
             };
             tracing::error!(
+                operation,
+                reason = observation_failure(&output.stderr),
                 failure_category = category,
                 exit_code = output.exit_code,
                 "native Docker observation output failed"
             );
-            return Err(unavailable("docker_observation_incomplete"));
         }
-        Ok(output.stdout)
+        Ok(output)
     }
 
     fn inspect_rows(
@@ -251,6 +350,16 @@ impl HostBackend {
         kind: &str,
         ids: &[String],
         format: &str,
+    ) -> Result<Vec<Value>, ProtocolError> {
+        self.inspect_batches(kind, ids, format, false)
+    }
+
+    fn inspect_batches(
+        &self,
+        kind: &str,
+        ids: &[String],
+        format: &str,
+        refresh_roster: bool,
     ) -> Result<Vec<Value>, ProtocolError> {
         let mut result = Vec::new();
         for batch in ids.chunks(32) {
@@ -261,17 +370,59 @@ impl HostBackend {
                 format.into(),
             ];
             args.extend(batch.iter().cloned());
-            for line in self.docker_output(args)?.lines() {
-                result.push(
-                    serde_json::from_str(line)
-                        .map_err(|_| unavailable("docker_metadata_invalid"))?,
-                );
+            let output = self.docker_attempt(args)?;
+            // Only a full consumer inventory can restart, once. Exact target
+            // inspections and mutation commands never substitute other IDs.
+            if refresh_roster
+                && kind == "container"
+                && let Some(missing) = vanished_containers(batch, &output)
+            {
+                let fresh = self.container_ids()?;
+                let current = fresh.iter().collect::<BTreeSet<_>>();
+                let disappeared = ids
+                    .iter()
+                    .filter(|id| !current.contains(id))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                if disappeared != missing {
+                    return Err(unavailable("docker_observation_incomplete"));
+                }
+                return self.inspect_rows(kind, &fresh, format);
+            }
+            let start = result.len();
+            for line in complete_output(output)?.lines() {
+                let mut row: Value = serde_json::from_str(line)
+                    .map_err(|_| unavailable("docker_metadata_invalid"))?;
+                if kind == "container"
+                    && let Some(mounts) = row.get_mut("mounts").and_then(Value::as_array_mut)
+                {
+                    // Engine mount order can vary between otherwise identical inspections.
+                    mounts.sort_by(|a, b| mount_identity(a).cmp(&mount_identity(b)));
+                }
+                result.push(row);
+            }
+            if kind == "container" {
+                let inspected = &result[start..];
+                let returned = inspected
+                    .iter()
+                    .map(|row| s(row, "id"))
+                    .collect::<BTreeSet<_>>();
+                if inspected.len() != batch.len()
+                    || batch.iter().any(|id| !returned.contains(id.as_str()))
+                    || inspected.iter().any(|row| !complete_container(row))
+                {
+                    return Err(unavailable("docker_observation_incomplete"));
+                }
             }
         }
         Ok(result)
     }
 
     pub(super) fn container_rows(&self) -> Result<Vec<Value>, ProtocolError> {
+        self.inspect_batches("container", &self.container_ids()?, CONTAINER_FORMAT, true)
+    }
+
+    fn container_ids(&self) -> Result<Vec<String>, ProtocolError> {
         let text = self.docker_output(vec![
             "ps".into(),
             "--all".into(),
@@ -286,7 +437,14 @@ impl HostBackend {
         if ids.len() > 10_000 {
             return Err(unavailable("docker_inventory_limit"));
         }
-        self.inspect_rows("container", &ids, CONTAINER_FORMAT)
+        if ids
+            .iter()
+            .any(|id| ExactContainerId::parse(id.clone()).is_err())
+            || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(unavailable("docker_observation_incomplete"));
+        }
+        Ok(ids)
     }
 
     pub(super) fn discover_docker(
@@ -923,6 +1081,13 @@ impl HostBackend {
         }
         let containers = self.container_rows()?;
         if object_type == "container" {
+            let latest = containers
+                .iter()
+                .find(|row| s(row, "id") == identity)
+                .ok_or_else(|| blocked("identity_missing"))?;
+            if latest != value {
+                return Err(blocked("identity_changed"));
+            }
             if !inactive(value) {
                 return Err(blocked("active_consumer"));
             }
@@ -1143,6 +1308,10 @@ fn date_ms(value: &str) -> Option<u64> {
         .ok()
         .and_then(|d| u64::try_from(d.unix_timestamp_nanos() / 1_000_000).ok())
 }
+
+#[cfg(test)]
+#[path = "docker_snapshot_tests.rs"]
+mod snapshot_tests;
 
 #[cfg(all(test, feature = "root-acceptance"))]
 mod tests {
