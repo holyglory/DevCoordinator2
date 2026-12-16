@@ -75,6 +75,42 @@ function occlusions(report) {
   return report.findings.filter((finding) => ["occluded", "partially-occluded"].includes(finding.rule));
 }
 
+test("transparent keyboard regions do not turn closed help into covered text", async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    const helper = '<div style="display:none"><table><tr><td>Hidden keystroke helper</td></tr></table></div>';
+    const cases = [
+      '<div id="backing" tabindex="0" role="region">' + helper + '</div>',
+      '<div id="label" tabindex="0" role="region">Open map' + helper + '</div>',
+      '<div id="child" tabindex="0"><span>Visible action</span></div>',
+      '<div id="pseudo" tabindex="0"></div>',
+      '<div id="painted" tabindex="0"></div>',
+      '<div id="custom" tabindex="0" role="button" aria-label="Zoom in"></div>',
+      '<button id="native" tabindex="0" aria-label="Zoom out"></button>',
+    ];
+    await page.setContent(`<!doctype html><style>
+      body { background: white; color: black; }
+      section { position: relative; height: 88px; }
+      section > * { position: absolute; inset: 0; }
+      .surface { background: #cbe3ee; z-index: 1; }
+      #pseudo::before { content: "Help"; }
+      #painted { background: green; }
+    </style><main>${cases.map(markup => `<section>${markup}<div class="surface"></div></section>`).join("")}</main>`);
+    const backing = page.locator("#backing");
+    await backing.focus();
+    assert.equal(await backing.evaluate(el => document.activeElement === el), true);
+    assert.equal(await backing.innerText(), "");
+    await backing.evaluate(el => el.blur());
+    const report = await measure(page);
+    const covered = occlusions(report).filter(row => row.severity === "critical").map(row => row.selector);
+    for (const id of ["label", "child", "pseudo", "painted", "custom", "native"]) {
+      assert(covered.includes("#" + id), `Missed covered control #${id}`);
+    }
+    assert(!covered.includes("#backing"), "the empty backing has no visible content to cover");
+    assert(!JSON.stringify(report.findings).includes("Hidden keystroke helper"));
+  } finally { await page.close(); }
+});
+
 for (const width of [390, 1440]) {
   for (const covered of [false, true]) {
     test(`wrapped inline metadata samples painted text fragments: width ${width}, covered ${covered}`, async () => {

@@ -384,21 +384,16 @@ impl TestEvidenceService {
                     )
                 });
         }
-        let status = self
+        let (worktree, repository_id, worktree_id) = self
             .registry
-            .repository_status(path, Some((caller.uid, caller.gid)))
-            .map_err(|_| {
-                ProtocolError::new(
-                    ErrorCode::RepositoryNotFound,
-                    "The worktree is not registered.",
-                )
-            })?;
-        let worktree = status
-            .worktrees
-            .iter()
-            .find(|worktree| worktree.worktree_id == status.worktree_id)
-            .map(|worktree| PathBuf::from(&worktree.worktree_path))
-            .ok_or_else(|| {
+            .observed_worktree(path, Some((caller.uid, caller.gid)))
+            .map_err(|error| {
+                if matches!(error.code, ErrorCode::InternalError | ErrorCode::Busy) {
+                    return ProtocolError::new(
+                        error.code,
+                        "The registered worktree lookup is unavailable.",
+                    );
+                }
                 ProtocolError::new(
                     ErrorCode::RepositoryNotFound,
                     "The worktree is not registered.",
@@ -406,8 +401,8 @@ impl TestEvidenceService {
             })?;
         Ok(ResolvedWorktree {
             worktree,
-            repository_id: status.repository_id,
-            worktree_id: status.worktree_id,
+            repository_id,
+            worktree_id,
         })
     }
 }

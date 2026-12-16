@@ -25,7 +25,9 @@ earlier model messages or reload unchanged instructions.
 - Assign every new chat to its project automatically when the intended project
   is clear. A missing usage assignment calls for a lookup before any question.
   Honor explicit user choices, including leaving work unassigned. Keep an
-  existing or inherited assignment while the same job continues.
+  existing or inherited assignment while the same job continues. Pass it to
+  child agents working on that job and retain it on resume. An explicit
+  change or clear takes precedence.
 - Resolve a project named by the user against the Coordinator's `project.list`
   registry, including established short names. Use `project.context` for the
   explicit membership of a registered workspace when relevant. Prefer the

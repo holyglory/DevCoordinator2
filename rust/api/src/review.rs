@@ -5,6 +5,10 @@ use crate::results::{
     UsageActivity, UsageCoverage, UsageSemantics, UsageTime, UsageTools, UsageTotals,
 };
 
+pub const MAX_PAGE_OFFSET: u32 = 100_000;
+pub const MAX_PAGE_LIMIT: u8 = 10;
+pub const MAX_OUTCOME_LIMIT: u32 = 50;
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prepare {
@@ -13,16 +17,19 @@ pub struct Prepare {
     pub window_start_ms: u64,
     pub window_end_ms: u64,
     #[serde(default)]
+    #[schemars(range(min = 0, max = MAX_PAGE_OFFSET))]
     pub offset: u32,
     #[serde(default = "page_limit")]
+    #[schemars(range(min = 1, max = MAX_PAGE_LIMIT))]
     pub limit: u8,
     pub before_decision_seq: Option<u32>,
     pub outcome_cursor: Option<String>,
+    #[schemars(range(min = 1, max = MAX_OUTCOME_LIMIT))]
     pub outcome_limit: Option<u32>,
 }
 
 pub fn page_limit() -> u8 {
-    10
+    MAX_PAGE_LIMIT
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -39,8 +46,10 @@ pub struct Show {
     pub repository_id: String,
     pub record_id: Option<String>,
     #[serde(default)]
+    #[schemars(range(min = 0, max = MAX_PAGE_OFFSET))]
     pub offset: u32,
     #[serde(default = "page_limit")]
+    #[schemars(range(min = 1, max = MAX_PAGE_LIMIT))]
     pub limit: u8,
 }
 
@@ -97,6 +106,8 @@ pub struct Baseline {
     pub missing_measurements: Vec<String>,
 }
 
+/// Proposed and applied reviews are drafts. Retained and reverted reviews
+/// require post-baseline canonical measurements and verified quality evidence.
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
@@ -112,6 +123,7 @@ pub enum Disposition {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvidenceRef {
     pub kind: EvidenceKind,
+    /// For run evidence, use the complete worktree_id/run_id from review.prepare.
     pub reference: String,
 }
 

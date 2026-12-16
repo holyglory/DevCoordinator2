@@ -113,7 +113,9 @@ fn native_shared_ancestor_claims_agree_with_storage_admission_and_preserve_real_
         }
         for p in [&old, &source_b] {
             git(p, &["init", "-q", "-b", "main"], &caller);
-            std::fs::write(p.join("tracked"), "native source\n").unwrap();
+            let tracked = p.join("tracked");
+            std::fs::write(&tracked, "native source\n").unwrap();
+            std::os::unix::fs::chown(&tracked, Some(caller.uid), Some(caller.gid)).unwrap();
             git(p, &["add", "tracked"], &caller);
             git(p, &["commit", "-qm", "native fixture"], &caller);
         }

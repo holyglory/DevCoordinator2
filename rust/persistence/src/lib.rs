@@ -352,9 +352,7 @@ impl Persistence {
         let mut client = self
             .pool(lane)
             .get_timeout(self.pools.config.connection_timeout)?;
-        // SESSION settings apply to implicit and explicit transactions. SET
-        // LOCAL before BEGIN would silently do nothing.
-        client.batch_execute(&session_settings(&self.pools.config, lane))?;
+        self.reset_session(&mut client, lane)?;
         Ok(Connection::new(client))
     }
     /// Admit optional work only when this lane already has a connection.
@@ -366,8 +364,28 @@ impl Persistence {
         let Some(mut client) = self.pool(lane).try_get() else {
             return Ok(None);
         };
-        client.batch_execute(&session_settings(&self.pools.config, lane))?;
+        self.reset_session(&mut client, lane)?;
         Ok(Some(Connection::new(client)))
+    }
+
+    fn reset_session(&self, client: &mut PooledClient, lane: Lane) -> Result<()> {
+        use postgres::error::SqlState;
+        // DISCARD must be a standalone command. A blanket ROLLBACK here used
+        // to emit a server warning (and a log write) on every clean checkout.
+        // Handle both open and aborted transactions left by native callers.
+        if let Err(error) = client.batch_execute("DISCARD ALL") {
+            if !matches!(
+                error.code(),
+                Some(&SqlState::ACTIVE_SQL_TRANSACTION | &SqlState::IN_FAILED_SQL_TRANSACTION)
+            ) {
+                return Err(error.into());
+            }
+            client.batch_execute("ROLLBACK")?;
+            client.batch_execute("DISCARD ALL")?;
+        }
+        // SESSION settings apply to implicit and explicit transactions.
+        client.batch_execute(&session_settings(&self.pools.config, lane))?;
+        Ok(())
     }
     pub fn read<T, E, F>(&self, work: F) -> std::result::Result<T, E>
     where
@@ -453,7 +471,7 @@ impl Persistence {
 
 fn session_settings(config: &DatabaseConfig, lane: Lane) -> String {
     format!(
-        "ROLLBACK; SET SESSION statement_timeout = {}; SET SESSION lock_timeout = {}; SET SESSION idle_in_transaction_session_timeout = {}; SET SESSION default_transaction_read_only = {}; SET SESSION jit = off; SET SESSION TIME ZONE 'UTC';",
+        "SET SESSION statement_timeout = {}; SET SESSION lock_timeout = {}; SET SESSION idle_in_transaction_session_timeout = {}; SET SESSION default_transaction_read_only = {}; SET SESSION jit = off; SET SESSION TIME ZONE 'UTC';",
         config.statement_timeout.as_millis().min(i32::MAX as u128),
         config.lock_timeout.as_millis().min(i32::MAX as u128),
         config

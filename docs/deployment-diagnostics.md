@@ -65,6 +65,18 @@ qualification still compare the recorded candidate origin, so later candidate
 edits correctly require a new apply. Ordinary worktree applies continue using
 the developer's live source directory.
 
+If a process declares `persistent_paths`, a detached checkout would resolve
+those paths in a different directory, even at the same commit.
+`deployment.preflight` reports `configuration_conflict` for each affected
+process. Direct `deployment.apply` enforces the same check before replacing
+the running generation. Both commands inspect the saved deployment and the
+candidate, so removing the declaration in the candidate cannot bypass the check.
+
+For a worktree deployment, apply the declared worktree without a candidate
+to keep using its data. To use frozen releases, first migrate the data to
+storage independent of the checkout and verify an ordinary apply with that
+configuration. Managed PostgreSQL and named Docker volumes remain eligible.
+
 ## Docker and PostgreSQL bridge failures
 
 Before retrying a Docker or PostgreSQL deployment, run `deployment preflight`.
@@ -218,3 +230,51 @@ native content, mount, consumer, changed source stamp or review fails closed.
 Keep the review and preserved entries after success. This mechanism neither
 adopts, deletes nor restores their contents; further disposition requires a
 separate reviewed design.
+
+## Retire a superseded process
+
+`deployment.list` labels managed state as `recorded`. An earlier successful
+apply can still say `running` after the process has exited. Inspect
+`deployment.status` for the live component and confirm the exact application
+handover. A failed component alone never authorizes retirement.
+
+For a stopped predecessor use local `deployment.remove` with the exact
+`deployment_id`, `delete_data` set to false and a `retire_superseded` object.
+Set `expected_generation` to the predecessor's only current generation.
+Set `successor_deployment_id` and `successor_generation` to the final serving
+owner. Omit name and path selectors. Both must be private single-process
+worktree deployments of the same registered repository and non-root owner,
+with the same component name, distinct verified worktrees and exact unit
+bindings. The predecessor needs a stopped component, an empty process group,
+no live unit and no rollback or retained consumer. The successor must be
+healthy with a running process owned by its registered user. This request
+never stops either process.
+
+If an older keep-data removal already detached the mount and failed with
+`EXDEV`, the trusted local operator must also install the private JSON and
+digest described in [legacy preservation](#preserve-a-legacy-detached-first-apply).
+Use the same file protections, parent and entry pins, source revision,
+deployment specification digest and historical evidence, with `version` set
+to 2. In this version `evidence.failed_generation_commit` and
+`evidence.failed_generation_fingerprint` identify the successful generation
+whose **removal** failed. Its registered checkout must remain clean at that
+commit. Version 1 remains limited to the failed first Compose apply.
+
+Version 2 also requires a top-level `handover` object. Its
+`predecessor_generation` must match `expected_generation`. Its `successors`
+array contains one to sixteen distinct owners in handover order. Each entry
+has the exact `deployment_id`, current `generation`, 40-character lowercase
+Git `commit` and `transition_sha256`, the lowercase SHA-256 digest of the
+operator-reviewed evidence that the previous owner exited and this successor
+served. The last entry must match both successor fields in the request. The
+daemon checks every retained generation under mutation guards and rechecks
+the final serving process. The operator reviews historical handover evidence
+privately. Keep application records, packages and plans out of the request.
+
+The same collision-safe preservation renames retain the backing directory
+and shortcut. Keep them and the review files. A successful retirement clears
+only the former deployment's runtime records, keeps release evidence, stores
+a receipt and requests storage rediscovery. Repeating the exact completed
+request returns `removed=false`. A new deployment reusing the old ID blocks
+replay. Recheck the serving successor and refreshed storage inventory before
+planning any separate cache cleanup.

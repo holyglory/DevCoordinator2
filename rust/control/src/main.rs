@@ -336,7 +336,9 @@ async fn run_daemon(config: &Config) -> ExitCode {
             .map_err(|_| "initial empty route projection unavailable")?;
             let plane = ControlPlane::new(plane_config, database.clone())
                 .map_err(|error| error.to_string())?;
-            if !recovery_deferred && let Err(error) = plane.recover_tests() {
+            if recovery_deferred {
+                plane.tests().defer_recovery();
+            } else if let Err(error) = plane.recover_tests() {
                 tracing::error!(code=%error.code,"governed-test recovery incomplete");
             }
             // One controlled observation seeds candidate read-only health checks.

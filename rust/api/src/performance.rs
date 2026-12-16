@@ -16,6 +16,7 @@ pub struct Overview {
     #[serde(default)]
     pub outcome_cursor: Option<String>,
     #[serde(default)]
+    #[schemars(range(min = 1, max = crate::review::MAX_OUTCOME_LIMIT))]
     pub outcome_limit: Option<u32>,
     /// A separate lightweight request keeps lifetime totals from delaying the page.
     #[serde(default)]
@@ -33,6 +34,7 @@ pub struct Reviews {
     #[serde(default)]
     pub before: Option<u64>,
     #[serde(default = "crate::review::page_limit")]
+    #[schemars(range(min = 1, max = crate::review::MAX_PAGE_LIMIT))]
     pub limit: u8,
     #[serde(default)]
     pub record_id: Option<String>,
@@ -46,6 +48,7 @@ pub struct Review {
     #[serde(default)]
     pub outcome_cursor: Option<String>,
     #[serde(default)]
+    #[schemars(range(min = 1, max = crate::review::MAX_OUTCOME_LIMIT))]
     pub outcome_limit: Option<u32>,
 }
 

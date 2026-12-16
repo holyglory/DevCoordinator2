@@ -1,6 +1,7 @@
 //! Deployment resolution, truthful status, observed control, and route changes.
 mod project_runtime;
 mod recovery;
+mod retirement;
 mod routing_recovery;
 pub(crate) mod source_rebind;
 mod wait;
@@ -434,7 +435,7 @@ impl Deployments {
                 ));
             }
         }
-        let mut result = self.prerequisites(&target);
+        let mut result = self.prerequisites(&target, candidate.is_some())?;
         if let Some(candidate) = candidate {
             let snapshot = self
                 .git
@@ -499,8 +500,45 @@ impl Deployments {
     fn prerequisites(
         &self,
         target: &DeploymentTarget,
-    ) -> devcoordinator2_api::results::DeploymentPreflight {
+        explicit_candidate: bool,
+    ) -> Result<devcoordinator2_api::results::DeploymentPreflight, ProtocolError> {
         let mut blockers = Vec::new();
+        if explicit_candidate {
+            // Apply holds the deployment lock here. Re-read the active record in
+            // case it changed while we resolved the candidate. A candidate can
+            // remove a declaration, but it cannot move the running process's data.
+            let row = self
+                .store
+                .get(&target.deployment_id)?
+                .ok_or_else(|| not_found(&target.deployment_id))?;
+            let active = stored_deployment_specification(&row)?;
+            let mut reported = HashSet::new();
+            let recovery = if target.source == "worktree" {
+                "Apply the original worktree without a candidate or migrate to verified shared storage first."
+            } else {
+                "Keep the current generation until the data has been migrated to verified shared storage."
+            };
+            for component in active
+                .components
+                .iter()
+                .chain(&target.specification.components)
+            {
+                if component.kind == ComponentKind::Process
+                    && !component.persistent_paths.is_empty()
+                    && reported.insert(&component.name)
+                {
+                    blockers.push(devcoordinator2_api::results::DeploymentBlocker {
+                        component: component.name.clone(),
+                        code: ErrorCode::ConfigurationConflict,
+                        file: None,
+                        message: format!(
+                            "An explicit candidate runs in a new detached checkout. This process's persistent_paths would resolve outside the current {} directory. {recovery}",
+                            target.source
+                        ),
+                    });
+                }
+            }
+        }
         if let Some(blocker) = self.docker_preflight_blocker(&target.specification.components) {
             blockers.push(blocker);
         }
@@ -525,12 +563,12 @@ impl Deployments {
                 });
             }
         }
-        devcoordinator2_api::results::DeploymentPreflight {
+        Ok(devcoordinator2_api::results::DeploymentPreflight {
             repository_id: target.repository_id.clone(),
             name: target.specification.name.clone(),
             ready: blockers.is_empty(),
             blockers,
-        }
+        })
     }
 
     fn validate_compose_environment(
@@ -725,7 +763,7 @@ impl Deployments {
         };
         readiness
             .blockers
-            .extend(self.prerequisites(target).blockers);
+            .extend(self.prerequisites(target, false)?.blockers);
         match self
             .git
             .snapshot(&target.worktree, target.caller_uid, target.caller_gid)
@@ -953,7 +991,7 @@ impl Deployments {
                 "candidate source is dirty or no longer matches the expected commit",
             ));
         }
-        let prerequisites = self.prerequisites(&target);
+        let prerequisites = self.prerequisites(&target, candidate.is_some())?;
         if !prerequisites.ready {
             let code = prerequisites.blockers[0].code;
             let first = &prerequisites.blockers[0];
@@ -1689,6 +1727,33 @@ impl Deployments {
         delete_data: bool,
         caller: &Caller,
     ) -> Result<devcoordinator2_api::results::DeploymentRemoved, ProtocolError> {
+        self.remove_request(
+            &devcoordinator2_api::params::RemoveDeployment {
+                deployment_id: deployment_id.map(str::to_owned),
+                path: path.map(str::to_owned),
+                name: name.map(str::to_owned),
+                delete_data,
+                retire_superseded: None,
+            },
+            caller,
+        )
+    }
+
+    pub(crate) fn remove_request(
+        &self,
+        request: &devcoordinator2_api::params::RemoveDeployment,
+        caller: &Caller,
+    ) -> Result<devcoordinator2_api::results::DeploymentRemoved, ProtocolError> {
+        let path = request.path.as_deref();
+        let name = request.name.as_deref();
+        let deployment_id = request.deployment_id.as_deref();
+        let delete_data = request.delete_data;
+        let retiring = request.retire_superseded.as_ref();
+        if let Some(handover) = retiring
+            && let Some(result) = self.retirement_replay(request, handover, caller)?
+        {
+            return Ok(result);
+        }
         if let Some(deployment_id) = deployment_id {
             self.reject_observed_configuration(deployment_id)?;
         }
@@ -1768,7 +1833,15 @@ impl Deployments {
             && !delete_data
             && !caller.via_edge
             && caller.identity.is_none();
-        let runtime = self.verify_runtime_removal(&target, allow_legacy)?;
+        // Never stop a running predecessor or its successor as a side effect
+        // of a guarded retirement. The exact successor stays locked to commit.
+        let _successor = retiring
+            .map(|guard| self.acquire_busy(&guard.successor_deployment_id))
+            .transpose()?;
+        if let Some(guard) = retiring {
+            self.check_supersession(&target, guard)?;
+        }
+        let runtime = self.verify_runtime_removal(&target, allow_legacy, retiring)?;
         let mut generations = self.store.generations(&target.deployment_id)?;
         // Rollback can give one path several generation numbers. Keep the
         // latest reference, removing older paths first and the live one last.
@@ -1785,7 +1858,7 @@ impl Deployments {
         }
         let mut components = target.specification.components.clone();
         components.reverse();
-        if !self.recheck_preserved_runtime(&target, &runtime)? {
+        if !self.recheck_preserved_runtime(&target, &runtime)? && retiring.is_none() {
             self.stop_components(&target, &row, &components)?;
         }
         if self.config.edge_uid.is_some() {
@@ -1851,13 +1924,20 @@ impl Deployments {
         for generation in generations.into_iter().rev() {
             self.remove_recorded_generation_path(&target, &generation.path)?;
         }
+        if let Some(guard) = retiring {
+            self.check_supersession(&target, guard)?;
+        }
         self.cleanup_project_runtime(&target, &runtime)?;
         if delete_data {
             self.files
                 .delete_secrets(&target.deployment_id)
                 .map_err(file_action_error)?;
         }
-        self.store.delete_rows(&target.deployment_id)?;
+        if let Some(guard) = retiring {
+            self.store.delete_superseded(&row, guard, caller.uid)?;
+        } else {
+            self.store.delete_rows(&target.deployment_id)?;
+        }
         self.routes.publish_current()?;
         Ok(devcoordinator2_api::results::DeploymentRemoved {
             deployment_id: target.deployment_id,
@@ -5939,6 +6019,7 @@ fn truncate_tail(value: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod retirement;
     mod route_recovery;
     use super::*;
     use crate::deployment_state::{
@@ -7283,6 +7364,15 @@ tcp="127.0.0.1:25"
             .status(None, None, Some(&deployment_id), &World::caller())
             .unwrap();
         assert_eq!(partial.state, "degraded");
+        let listed = world
+            .deployments
+            .list(DeploymentListParams { path: None }, &World::caller())
+            .unwrap();
+        assert_eq!(listed.deployments[0].state, "failed");
+        assert_eq!(
+            listed.deployments[0].state_basis,
+            devcoordinator2_api::results::DeploymentStateBasis::Recorded
+        );
         assert!(
             partial
                 .components

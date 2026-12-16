@@ -765,6 +765,7 @@ impl GuardFixture {
             &self.layout,
             &self.manifest_for(&self.input.candidate_daemon)?,
             true,
+            None,
             &targets,
             self.runner.as_ref(),
             (0, 0),

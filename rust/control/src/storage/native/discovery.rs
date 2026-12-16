@@ -30,6 +30,24 @@ pub struct DiscoveryCursor {
     pub(super) complete: bool,
 }
 
+impl DiscoveryCursor {
+    pub(crate) fn phase(&self) -> &'static str {
+        match self
+            .host
+            .as_ref()
+            .map(|state| state.phase)
+            .unwrap_or_default()
+        {
+            0 => "container_snapshot",
+            1 => "source_roots",
+            2 => "test_evidence",
+            3 => "container_inventory",
+            4 => "retained_backing",
+            _ => "finalizing",
+        }
+    }
+}
+
 struct HostScan {
     context: Context,
     result: Discovery,

@@ -21,6 +21,40 @@ const PAGE_ROWS: i64 = 64;
 const PAGE_BYTES: usize = 256 * 1024;
 const OBSERVATION_BYTES: usize = 16 * 1024;
 
+fn reason(error: LogQueryError) -> &'static str {
+    match error {
+        LogQueryError::StoreMalformed | LogQueryError::ArgsInvalid => "malformed",
+        LogQueryError::CursorStale => "changed",
+        LogQueryError::LogNotFound | LogQueryError::LogExpired => "missing",
+        LogQueryError::MaintenanceBusy => "busy",
+        LogQueryError::Unavailable => "unavailable",
+    }
+}
+
+/// Keep the public code stable across upgrades. Only the server administrator
+/// sees this diagnostic, and never a filesystem path or log contents.
+pub(super) fn failure(code: &str) -> Option<devcoordinator2_api::results::RetentionFailure> {
+    let mut fields = code.strip_prefix("test_log_unavailable.")?.split('.');
+    let (stage, reason, target) = (fields.next()?, fields.next()?, fields.next()?);
+    let recovery = match reason {
+        "unsafe_path" => "Verify the worktree registration and restore the original directory",
+        "malformed" => "Preserve the evidence and restore valid metadata from a verified copy",
+        "changed" | "busy" => "Wait for active work to finish",
+        "missing" => "Verify the retained log catalogue and evidence",
+        "unavailable" => {
+            "Verify the registered directory and service access to the retained evidence"
+        }
+        _ => return None,
+    };
+    Some(devcoordinator2_api::results::RetentionFailure {
+        stage: stage.into(),
+        reason: reason.into(),
+        recovery: format!(
+            "{recovery} for worktree {target}. Request cleanup with test.log.retention.set using the current settings."
+        ),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -113,6 +147,31 @@ fn unavailable() -> ProtocolError {
         "Governed test log maintenance is unavailable.",
     )
 }
+
+fn busy(
+    service: &TestLogService,
+    worktree_id: &str,
+    stage: &'static str,
+) -> Result<MaintenanceStep, ProtocolError> {
+    // Never consume the cursor or mark the pass complete on lock contention.
+    // Report why a retry is pending without replacing an earlier hard error.
+    let code = super::maintenance_error_code(worktree_id, stage, "busy");
+    service
+        .database
+        .maintenance_transaction(|tx| {
+            tx.execute(
+                "UPDATE test_log_retention_state SET last_cleanup_error_code=$1
+             WHERE singleton=1 AND last_cleanup_error_code IS NULL",
+                [code],
+            )?;
+            Ok(())
+        })
+        .map_err(database_error)?;
+    Err(ProtocolError::new(
+        ErrorCode::Busy,
+        "Governed log retention will retry the busy worktree.",
+    ))
+}
 fn report() -> MaintenanceReport {
     MaintenanceReport {
         removed_leaf_folders: 0,
@@ -198,8 +257,13 @@ pub(super) fn step(
                 cursor.skip_filesystem = true;
                 cursor.phase = Phase::Cleanup;
             }
-            _ => {
-                push_maintenance_error(&mut result.errors, &mut 0, repository.clone());
+            entry => {
+                let reason = if entry.is_ok() {
+                    "unsafe_path"
+                } else {
+                    "unavailable"
+                };
+                push_maintenance_error(&mut result.errors, &repository, &id, "worktree", reason);
                 cursor.skip_filesystem = true;
                 cursor.phase = Phase::Cleanup;
             }
@@ -216,8 +280,14 @@ pub(super) fn step(
                 case_depth: u64::from(settings.case_depth),
                 active_run_id,
             }),
-            Err(_) => {
-                push_maintenance_error(&mut result.errors, &mut 0, repository.clone());
+            Err(error) => {
+                push_maintenance_error(
+                    &mut result.errors,
+                    &repository,
+                    &id,
+                    "active_run",
+                    reason(error),
+                );
                 cursor.skip_filesystem = true;
                 cursor.phase = Phase::Cleanup;
                 None
@@ -238,7 +308,7 @@ pub(super) fn step(
             devcoordinator2_executor_core::log_query::prune_empty_retention_containers(&worktree),
             Err(LogQueryError::MaintenanceBusy)
         ) {
-            return Err(unavailable());
+            return busy(service, &id, "empty_containers");
         }
     }
     match cursor.phase {
@@ -275,9 +345,15 @@ pub(super) fn step(
                         cursor.after_path.clear();
                     }
                 }
-                Err(LogQueryError::MaintenanceBusy) => return Err(unavailable()),
+                Err(LogQueryError::MaintenanceBusy) => return busy(service, &id, "discovery"),
                 Err(LogQueryError::CursorStale) => {
-                    push_maintenance_error(&mut result.errors, &mut 0, repository.clone());
+                    push_maintenance_error(
+                        &mut result.errors,
+                        &repository,
+                        &id,
+                        "discovery",
+                        "changed",
+                    );
                     cursor.start(
                         service,
                         id.clone(),
@@ -285,8 +361,14 @@ pub(super) fn step(
                         settings.case_depth,
                     )?;
                 }
-                Err(_) => {
-                    push_maintenance_error(&mut result.errors, &mut 0, repository.clone());
+                Err(error) => {
+                    push_maintenance_error(
+                        &mut result.errors,
+                        &repository,
+                        &id,
+                        "discovery",
+                        reason(error),
+                    );
                     cursor.phase = Phase::Cleanup;
                     cursor.skip_filesystem = true;
                 }
@@ -328,7 +410,7 @@ pub(super) fn step(
                 let outcome = if removed {
                     RetentionPruneOutcome::Missing
                 } else {
-                    prune_retention_observation(
+                    let result_for_leaf = prune_retention_observation(
                         &worktree,
                         request.as_ref().ok_or_else(unavailable)?,
                         &observation,
@@ -340,8 +422,24 @@ pub(super) fn step(
                             )
                             .map_err(|_| LogQueryError::Unavailable)
                         },
-                    )
-                    .map_err(super::log_error)?
+                    );
+                    match result_for_leaf {
+                        Ok(outcome) => outcome,
+                        Err(LogQueryError::MaintenanceBusy) => return busy(service, &id, "prune"),
+                        Err(error) => {
+                            // Leave the evidence intact. This worktree's
+                            // incomplete generation cannot be published.
+                            push_maintenance_error(
+                                &mut result.errors,
+                                &repository,
+                                &id,
+                                "prune",
+                                reason(error),
+                            );
+                            cursor.advance();
+                            return finish(service, cursor, result, first, false, visited, bytes);
+                        }
+                    }
                 };
                 match outcome {
                     RetentionPruneOutcome::Removed | RetentionPruneOutcome::Missing => {
@@ -421,10 +519,16 @@ pub(super) fn step(
                         cursor.phase = Phase::Garbage;
                     }
                 }
-                Err(LogQueryError::MaintenanceBusy) => return Err(unavailable()),
+                Err(LogQueryError::MaintenanceBusy) => return busy(service, &id, "containers"),
                 Err(LogQueryError::CursorStale) => cursor.filesystem = None,
-                Err(_) => {
-                    push_maintenance_error(&mut result.errors, &mut 0, repository);
+                Err(error) => {
+                    push_maintenance_error(
+                        &mut result.errors,
+                        &repository,
+                        &id,
+                        "containers",
+                        reason(error),
+                    );
                     cursor.advance();
                 }
             }
@@ -446,8 +550,7 @@ pub(super) fn step(
                         ) && !matches!(error, LogQueryError::LogNotFound) {
                             push_maintenance_error(
                                 &mut result.errors,
-                                &mut 0,
-                                repository.clone(),
+                                &repository, &id, "empty_containers", reason(error),
                             );
                         }
                         if cursor.restart_changed {
@@ -462,10 +565,16 @@ pub(super) fn step(
                         }
                     }
                 }
-                Err(LogQueryError::MaintenanceBusy) => return Err(unavailable()),
+                Err(LogQueryError::MaintenanceBusy) => return busy(service, &id, "garbage"),
                 Err(LogQueryError::CursorStale) => cursor.filesystem = None,
-                Err(_) => {
-                    push_maintenance_error(&mut result.errors, &mut 0, repository);
+                Err(error) => {
+                    push_maintenance_error(
+                        &mut result.errors,
+                        &repository,
+                        &id,
+                        "garbage",
+                        reason(error),
+                    );
                     cursor.advance();
                 }
             }

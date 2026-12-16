@@ -436,6 +436,12 @@ never enter repository configuration, Coordinator metadata, results, logs, or
 argv. Because ignored files are deliberately absent from immutable checkout
 generations, this exception is available only to worktree deployments.
 
+Process `persistent_paths` identify data relative to the repository. Explicit
+clean-commit candidates run in detached checkouts and cannot reuse these paths.
+When the saved or proposed configuration declares them, keep using the
+existing data directory. See [deployment diagnostics](deployment-diagnostics.md)
+for the migration steps.
+
 Use `deployment preflight` to inspect all missing environment authorizations
 before apply touches runtime resources. Use `config authorize` only after the
 exact grant is approved; it can activate an existing policy without a daemon

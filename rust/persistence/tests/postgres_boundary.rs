@@ -588,6 +588,35 @@ fn authority_schema_pools_timeouts_rollback_and_restart() {
     bounded.statement_timeout = Duration::from_millis(90);
     bounded.lock_timeout = Duration::from_millis(45);
     let bounded = Persistence::connect(&bounded).unwrap();
+    // Both checkout paths reuse the same backend without warning on every
+    // clean checkout. Raw native transactions still cannot leak to a caller.
+    let start_log = std::fs::metadata(cluster.log_path()).unwrap().len() as usize;
+    for _ in 0..3 {
+        drop(bounded.acquire(Lane::Write).unwrap());
+        drop(bounded.try_acquire(Lane::Write).unwrap().unwrap());
+    }
+    let log = std::fs::read_to_string(cluster.log_path()).unwrap();
+    assert!(!log[start_log..].contains("there is no transaction in progress"));
+    for abort in [false, true] {
+        let leaked = bounded.acquire(Lane::Write).unwrap();
+        leaked
+            .execute_batch("BEGIN; UPDATE meta SET value='uncommitted' WHERE key='durable'")
+            .unwrap();
+        if abort {
+            assert!(leaked.execute_batch("SELECT 1/0").is_err());
+        }
+        drop(leaked);
+        let clean = bounded.try_acquire(Lane::Write).unwrap().unwrap();
+        assert_eq!(
+            clean
+                .query_row("SELECT value FROM meta WHERE key='durable'", [], |r| r
+                    .get::<_, String>(
+                    0
+                ))
+                .unwrap(),
+            "kept"
+        );
+    }
     let start = Instant::now();
     let timeout =
         bounded.write::<_, Error, _>(|c| c.query_row("SELECT pg_sleep(1)", [], |_| Ok(())));

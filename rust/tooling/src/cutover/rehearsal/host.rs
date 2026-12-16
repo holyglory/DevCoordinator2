@@ -5,6 +5,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+#[path = "host/availability.rs"]
+mod availability;
 #[path = "host/startup_guard.rs"]
 mod guard_scenario;
 #[path = "host/source_handoff.rs"]
@@ -1539,6 +1541,55 @@ impl Fixture {
         self.edge_ping(3, &self.prior.source_commit)
     }
 
+    fn native_edge_log(&self) -> Result<std::fs::Metadata, String> {
+        let edge_log_path = self.input.work_root.join("service-logs/edge.log");
+        let edge_before = edge_log_path
+            .symlink_metadata()
+            .map_err(|_| "native edge log identity is unavailable")?;
+        if !edge_before.is_file() || edge_before.file_type().is_symlink() || edge_before.uid() != 0
+        {
+            return Err("native edge log is outside its owned evidence binding".into());
+        }
+        Ok(edge_before)
+    }
+
+    fn verify_native_edge_failure(
+        &self,
+        edge_before: &std::fs::Metadata,
+        error: &str,
+    ) -> Result<(), String> {
+        let edge_log_path = self.input.work_root.join("service-logs/edge.log");
+        let mut edge_log = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&edge_log_path)
+            .map_err(|_| "native edge fault evidence is unavailable")?;
+        let edge_after = edge_log
+            .metadata()
+            .map_err(|_| "native edge log identity is unavailable")?;
+        if (edge_before.dev(), edge_before.ino()) != (edge_after.dev(), edge_after.ino())
+            || edge_after.len() < edge_before.len()
+        {
+            return Err("native edge log changed identity during the fault".into());
+        }
+        edge_log
+            .seek(SeekFrom::Start(edge_before.len()))
+            .map_err(|_| "cannot inspect bounded native edge fault evidence")?;
+        let mut fault = String::new();
+        edge_log
+            .take(1024 * 1024)
+            .read_to_string(&mut fault)
+            .map_err(|_| "native edge fault evidence is invalid")?;
+        if !error.contains("without replacing the intact database")
+            || !fault.contains("EDGE_BASE_DOMAIN is required")
+        {
+            return Err(format!(
+                "native candidate failed outside the injected edge startup boundary: {error}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn exercise_native(&mut self, report: &mut Report) -> Result<(), String> {
         // Preserve the complete six-check legacy journey while bootstrapping
         // the actual prior normal release, not a current-schema synthetic DB.
@@ -1585,46 +1636,12 @@ impl Fixture {
             true,
         )?;
         let failed_database = failing.config.postgres.database_name.clone();
-        let edge_log_path = self.input.work_root.join("service-logs/edge.log");
-        let edge_before = edge_log_path
-            .symlink_metadata()
-            .map_err(|_| "native edge log identity is unavailable")?;
-        if !edge_before.is_file() || edge_before.file_type().is_symlink() || edge_before.uid() != 0
-        {
-            return Err("native edge log is outside its owned evidence binding".into());
-        }
+        let edge_before = self.native_edge_log()?;
         failing.rehearsal_fail_edge_start = true;
         let error = activate(&mut failing)
             .err()
             .ok_or("native candidate fault did not trigger rollback")?;
-        let mut edge_log = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&edge_log_path)
-            .map_err(|_| "native edge fault evidence is unavailable")?;
-        let edge_after = edge_log
-            .metadata()
-            .map_err(|_| "native edge log identity is unavailable")?;
-        if (edge_before.dev(), edge_before.ino()) != (edge_after.dev(), edge_after.ino())
-            || edge_after.len() < edge_before.len()
-        {
-            return Err("native edge log changed identity during the fault".into());
-        }
-        edge_log
-            .seek(SeekFrom::Start(edge_before.len()))
-            .map_err(|_| "cannot inspect bounded native edge fault evidence")?;
-        let mut fault = String::new();
-        edge_log
-            .take(1024 * 1024)
-            .read_to_string(&mut fault)
-            .map_err(|_| "native edge fault evidence is invalid")?;
-        if !error.contains("without replacing the intact database")
-            || !fault.contains("EDGE_BASE_DOMAIN is required")
-        {
-            return Err(format!(
-                "native candidate failed outside the injected edge startup boundary: {error}"
-            ));
-        }
+        self.verify_native_edge_failure(&edge_before, &error)?;
         let snapshot = read_snapshot(&failed_config.transaction_dir, 0)?;
         let verified = finalize::private(
             &failed_config

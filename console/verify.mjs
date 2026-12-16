@@ -26,7 +26,7 @@ import { verifyProjectUsageJourney } from './verify-live-projects.mjs';
 import { performanceFixture, verifyPerformance } from './verify-performance.mjs';
 import { verifyTranslatedConsole } from './verify-translated-console.mjs';
 import { verifyLocalization } from './verify-localization.mjs';
-import { currentDocumentRequest, documentEvidence, isolateScenario, relevantCalls, verifyWorkspace } from './verify-workspace.mjs';
+import { currentDocumentRequest, documentEvidence, isolateScenario, relevantCalls, verifyWorkspace, watchStartupAssets } from './verify-workspace.mjs';
 import { verifyAnnotations } from './verify-annotations.mjs';
 import { verifyEvidenceLayout } from './verify-evidence-layout.mjs';
 import { verifyAssetRefresh } from './verify-asset-refresh.mjs';
@@ -1537,6 +1537,7 @@ async function main() {
       await context.addCookies([{ name: 'dc2_session', value: nameValue.split('=')[1], domain: `.${BASE}`, path: '/' }]);
       const page = await context.newPage();
       page.on('dialog', (d) => d.accept());
+      const pendingAssets = watchStartupAssets(page);
       for (const view of VIEWS) {
         const label = `${scenarioName}-${view.replace(/[#/]+/g, '_').replace(/^_/, '')}-${vpName}`;
         const delayedOperations=view==='#/tests'?['test.list']:view.startsWith('#/tests/')?['test.evidence.get','test.evidence.lookup']:view.startsWith('#/decisions')?['decision.tail']:null;
@@ -1574,7 +1575,20 @@ async function main() {
           }
         }
         else {
-          await page.waitForFunction(() => !document.querySelector('.skeleton'), null, { timeout: 15000 }).catch(() => {});
+          try {
+            await page.waitForFunction(() => !document.querySelector('.skeleton'), null, { timeout: 15000 });
+          } catch (error) {
+            if (error.name !== 'TimeoutError') throw error;
+            // Hash navigation reuses a failed bootstrap. Keep the failing
+            // screenshot and require the next view to start a new document.
+            check(`${label}: page settled by the deadline`, false, JSON.stringify({
+              document: await documentEvidence(page), pendingAssets: pendingAssets(),
+              calls: relevantCalls(daemon.calls.slice(callsBeforeNavigation)),
+            }));
+            await page.screenshot({ path: path.join(OUT, `${label}.png`), fullPage: true });
+            await isolateScenario(page, daemon, scenario);
+            continue;
+          }
           if (scenarioName === 'populated' && view === '#/health') {
             // Capacity and incident data load independently. Wait for both
             // before observing the default disclosure state and their layout.

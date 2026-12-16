@@ -24,13 +24,14 @@ use devcoordinator2_api::results::{
     AgedCurrentScratch, AgedCurrentScratchStatus, AgedTestLogPayload, AgedTestLogPayloadStatus,
     AgedTestLogPayloads, ArtifactReceipt as ApiArtifactReceipt, CaseProjection, CheckProjection,
     DiagnosticExit as ApiDiagnosticExit, ExecutionCapacity, ExecutionLogStreamSummary,
-    ProofKind as ApiProofKind, StopTest, TestList, TestListRow, TestLogFinalization,
-    TestLogFinalizationRun, TestLogFinalizationStatus, TestStarted, TestStatus, TestSummary,
+    ProofKind as ApiProofKind, RunTerminationReason, StopTest, TestList, TestListRow,
+    TestLogFinalization, TestLogFinalizationRun, TestLogFinalizationStatus, TestStarted,
+    TestStatus, TestSummary,
 };
 use devcoordinator2_api::{ErrorCode, ProtocolError, recovery};
 use devcoordinator2_executor_protocol::{
     CheckPlan, CheckReport, ExecutionPlan, ExecutionReport, LeafStatus, ProofKind, RunStatus,
-    Schema2, ValidationTier,
+    STORAGE_EXHAUSTED_EXIT, Schema2, ValidationTier,
 };
 use time::{format_description::FormatItem, macros::format_description};
 
@@ -109,6 +110,7 @@ struct Inner {
     database: Database,
     registry: Registry,
     admission: TestAdmission,
+    recovering: tokio::sync::watch::Sender<bool>,
     capacity: CapacityBroker,
     logs: TestLogService,
     systemd: Arc<dyn SystemdControl>,
@@ -303,6 +305,7 @@ impl TestLifecycle {
                 database,
                 registry,
                 admission,
+                recovering: tokio::sync::watch::Sender::new(false),
                 capacity,
                 logs,
                 systemd,
@@ -691,6 +694,11 @@ impl TestLifecycle {
                 "repository code never runs as root; call as a non-root account",
             ));
         }
+        if *self.inner.recovering.borrow() {
+            return Err(admission_error(AdmissionError::TestsDraining {
+                reason: RECOVERY_REASON.into(),
+            }));
+        }
         let requester_uid = caller.uid;
         let (registered, execution_uid, execution_gid) = self.execution_source(path, caller)?;
         if retry.is_some() && requested.len() != 1 {
@@ -937,6 +945,10 @@ impl TestLifecycle {
             .admission
             .start_guard_for(&registered.worktree_id)
             .map_err(admission_error)?;
+        self.inner
+            .store
+            .check_start_storage(&worktree)
+            .map_err(state_start_error)?;
         let superseded_run_id = self.supersede_prior(&worktree, &registered.worktree_id)?;
         let run_id = self.run_id()?;
         let prepared = self
@@ -1273,26 +1285,45 @@ impl TestLifecycle {
     pub fn admission_status(
         &self,
     ) -> Result<devcoordinator2_api::results::TestAdmissionStatus, ProtocolError> {
+        let recovering = *self.inner.recovering.borrow();
         let snapshot = crate::test_admission::snapshot(self.inner.admission.runtime_dir())
             .map_err(admission_error)?;
         Ok(devcoordinator2_api::results::TestAdmissionStatus {
-            state: if snapshot.draining {
+            state: if recovering || snapshot.draining {
                 "draining"
             } else {
                 "open"
             }
             .into(),
-            reason: snapshot.reason,
+            reason: if recovering {
+                Some(RECOVERY_REASON.into())
+            } else {
+                snapshot.reason
+            },
             created_at: snapshot.created_at,
             lease_live: snapshot.lease_live,
             active_count: snapshot.active_runs.len() as u32,
             active_runs: snapshot.active_runs,
+            start_request_slots_available: None,
             safe_to_continue: true,
         })
     }
 
-    pub fn admission_runtime_dir(&self) -> PathBuf {
-        self.inner.admission.runtime_dir().to_path_buf()
+    pub(crate) async fn wait_for_admission_open(&self) -> Result<(), ProtocolError> {
+        self.inner
+            .recovering
+            .subscribe()
+            .wait_for(|recovering| !*recovering)
+            .await
+            .map_err(|_| {
+                ProtocolError::new(ErrorCode::DaemonUnavailable, "test recovery stopped")
+            })?;
+        crate::test_admission::wait_for_admission_open(self.inner.admission.runtime_dir())
+            .await
+            .map_err(|error| {
+                ProtocolError::new(ErrorCode::InternalError, "test admission watcher failed")
+                    .with_detail(error.to_string())
+            })
     }
 
     fn active_started(
@@ -2241,7 +2272,20 @@ impl TestLifecycle {
         })
     }
 
+    /// Called before exposing the candidate socket. Releasing the installation
+    /// fence must not admit new work into startup's orphan scan or activity reset.
+    pub fn defer_recovery(&self) {
+        self.inner.recovering.send_replace(true);
+    }
+
     pub fn recover(&self) -> Result<(), ProtocolError> {
+        self.defer_recovery();
+        let result = self.recover_previous_daemon();
+        self.inner.recovering.send_replace(false);
+        result
+    }
+
+    fn recover_previous_daemon(&self) -> Result<(), ProtocolError> {
         let pattern = format!("{}-*.service", self.inner.config.unit_prefix);
         for unit in self
             .inner
@@ -2727,6 +2771,16 @@ impl TestLifecycle {
                 None,
                 Some(devcoordinator2_api::results::RunTerminationReason::TimedOut),
             )
+        } else if exit.as_ref().and_then(ExitStatus::code) == Some(STORAGE_EXHAUSTED_EXIT)
+            || (property(&properties, "Result") == Some("exit-code")
+                && property(&properties, "ExecMainStatus").and_then(|code| code.parse().ok())
+                    == Some(STORAGE_EXHAUSTED_EXIT))
+        {
+            (
+                TestStatus::Failed,
+                Some(STORAGE_EXHAUSTED_EXIT),
+                Some(RunTerminationReason::StorageExhausted),
+            )
         } else if streams_complete
             && exit.as_ref().is_some_and(ExitStatus::success)
             && report
@@ -2954,9 +3008,11 @@ impl TestLifecycle {
                 (Some(report), issue)
             }
             Ok(None) => (None, terminal.then_some(TestReportIssue::Missing)),
-            Err(TestStateError::Filesystem(_) | TestStateError::Busy) => {
-                (None, Some(TestReportIssue::Unreadable))
-            }
+            Err(
+                TestStateError::Filesystem(_)
+                | TestStateError::StorageExhausted
+                | TestStateError::Busy,
+            ) => (None, Some(TestReportIssue::Unreadable)),
             Err(TestStateError::Json(_) | TestStateError::Invalid(_)) => {
                 (None, Some(TestReportIssue::Invalid))
             }
@@ -3400,8 +3456,10 @@ fn close_execution_observation(
 fn reconcile_terminal_checks(summary: &mut TestSummary) {
     use devcoordinator2_api::results::LeafStatus;
     if summary.report_issue.is_some()
-        || summary.termination_reason
-            == Some(devcoordinator2_api::results::RunTerminationReason::MemoryPressure)
+        || matches!(
+            summary.termination_reason,
+            Some(RunTerminationReason::MemoryPressure | RunTerminationReason::StorageExhausted)
+        )
     {
         summary.readiness_eligible = false;
     }
@@ -3696,6 +3754,8 @@ fn lower_hex(bytes: &[u8]) -> String {
     value
 }
 
+const RECOVERY_REASON: &str = "governed test recovery is in progress";
+
 fn admission_error(error: AdmissionError) -> ProtocolError {
     let code = if matches!(&error, AdmissionError::TestsDraining { .. }) {
         ErrorCode::TestsDraining
@@ -3711,8 +3771,7 @@ fn admission_error(error: AdmissionError) -> ProtocolError {
             id: "wait-for-admission".into(),
             action: recovery::Action::Wait,
             operation: Some("test.admission.wait".into()),
-            effect: "Wait for the cutover lease to finish, then decide whether to start again."
-                .into(),
+            effect: "Wait for test admission to reopen, then decide whether to start again.".into(),
             target: None,
             cost: Some("bounded by the supplied deadline".into()),
             risk: Some("none".into()),
@@ -3745,6 +3804,25 @@ fn command_start_error(error: crate::test_command::TestCommandError) -> Protocol
 }
 
 fn state_start_error(error: crate::test_state::TestStateError) -> ProtocolError {
+    if matches!(error, crate::test_state::TestStateError::StorageExhausted) {
+        let mut guidance = recovery::Guidance::transient(error.to_string(), "storage_exhausted");
+        guidance.class = recovery::Class::External;
+        guidance.waitable = false;
+        guidance.options.push(recovery::RecoveryOption {
+            id: "inspect-storage".into(),
+            action: recovery::Action::Inspect,
+            operation: Some("storage.capacity".into()),
+            effect: "Inspect filesystem pressure and restore writable space before submitting another test.".into(),
+            target: None,
+            cost: None,
+            risk: Some("none".into()),
+            prerequisites: vec![],
+            independent_work_safe: true,
+            user_action_required: false,
+        });
+        return ProtocolError::new(ErrorCode::StorageUnavailable, error.to_string())
+            .with_recovery(guidance);
+    }
     ProtocolError::new(ErrorCode::TestStartFailed, error.to_string())
 }
 

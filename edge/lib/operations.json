@@ -1868,7 +1868,7 @@
         "role": "administrator",
         "scope": "repository"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": 20
     },
     "test.artifact.file": {
       "passiveWait": false,
@@ -1878,7 +1878,7 @@
         "role": "administrator",
         "scope": "repository"
       },
-      "responseTimeoutSeconds": 10
+      "responseTimeoutSeconds": 20
     },
     "test.capacity.get": {
       "passiveWait": false,

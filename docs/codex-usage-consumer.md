@@ -97,12 +97,29 @@ unavailable rather than zero. A selected stored review remains readable even
 when headline attempts are still pending. The first pending continuation is
 immediate; the inline progress indicator is independently delayed one second.
 
+## Repository list
+
+`usage.repositories` uses compact token headlines when the source supports
+them. The first successful headline for a collection pins that source's view
+with `expectedSnapshot`. Subsequent rows use the same view and their own
+confirmed repository keys. The consumer verifies the returned snapshot for
+each row. An unavailable mapping or unmeasured total stays blank. Requests,
+tools, timing and pricing remain unavailable on a token-only response.
+Sources without the compact capability still use the validated rich response.
+
+The display cache admits a collection as one of its 32 pending requests.
+Each row owns one of the existing 128 display entries. The loader yields
+between rows to other waiting requests. A bounded continuation reads the
+same entries and keeps each unfinished window's original cutoff. The request
+thread never runs a separate scan of rich summaries before this refresh.
+
 ## Chart intervals
 
 Repository Usage groups provider totals by hour for 24 hours, by six hours
 for seven days and by day for 30 days. Progress also includes the previous
 comparison period in its request. It uses the compact token report when the
-producer supports it, with one request for 48 hours, 14 days or 16 weeks.
+producer supports it, starting with one request for 48 hours, 14 days or
+16 weeks.
 Weekly intervals start on Monday at midnight UTC.
 
 The optional `report.providerTokenHours` array supplies the measurements for
@@ -117,6 +134,17 @@ report before combining rows. An observed zero stays zero. An hour with
 no known provider total stays blank. When a producer lacks hourly evidence
 or retained data spans several hours without a reliable split, the period
 total alone cannot establish values for individual intervals.
+
+When a measured Progress headline lacks hours, the consumer asks for the
+current and previous periods separately, with the original snapshot pinned.
+It subdivides a measured span only until it has reliable hourly rows or one
+exact chart interval. A single observed week can therefore be shown even
+when the source cannot place those observations in individual hours. The
+final interval ends at the original cutoff. All spans must agree on source,
+repository and snapshot. Their measured totals, observation counts and
+unknown counts must reconcile to the original period before any points appear.
+An expired snapshot, unsupported boundary or mismatch keeps the series
+unavailable. The normal source deadline and request limits still apply.
 
 ## Coverage, timing and privacy
 

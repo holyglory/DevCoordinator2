@@ -218,7 +218,116 @@ pub(super) fn assert_frozen_worktree_candidate(world: &mut World) -> Result<(), 
         "--force",
         candidate.to_str().ok_or("invalid candidate path")?,
     ])?;
-    Ok(())
+    assert_candidate_preserves_relative_catalog(world)
+}
+
+fn assert_candidate_preserves_relative_catalog(world: &World) -> Result<(), String> {
+    let command = command_json(&fixture_command(
+        world,
+        &["http-server-file", "catalog/releases"],
+    ))?;
+    world.write_config(&format!(
+        r#"schema=2
+[deployment.catalog]
+source="worktree"
+domain="catalog"
+components=["api","worker"]
+[deployment.catalog.component.api]
+type="process"
+command={command}
+port=true
+route=true
+health={{path="/healthz",timeout_seconds=15}}
+persistent_paths=["catalog"]
+[deployment.catalog.component.worker]
+type="process"
+command={command}
+port=true
+health={{path="/healthz",timeout_seconds=15}}
+depends_on=["api"]
+"#
+    ))?;
+    world.git(&["add", ".devcoordinator.toml"])?;
+    world.git(&["commit", "-qm", "worktree catalog declaration"])?;
+    world.write_owned("catalog/releases", "13\n")?;
+    chown_path(
+        &world.repo.join("catalog"),
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+    )?;
+    let initial = world.call(
+        "deployment.apply",
+        json!({"path":world.repo,"name":"catalog"}),
+    )?;
+    let initial = data(&initial)?;
+    let id = initial["deployment_id"]
+        .as_str()
+        .ok_or("missing catalog deployment")?;
+    let port = initial["route_port"]
+        .as_u64()
+        .ok_or("missing catalog route")? as u16;
+    let original_routes = routes(world)?["routes"].clone();
+    ensure!(
+        original_routes[0]["port"] == port && http_get_json(port)?["version"] == "13",
+        "the original route did not serve the catalog"
+    );
+    let linked = world.base.join("candidate-worktrees/catalog");
+    let linked_path = linked.to_str().ok_or("invalid catalog candidate path")?;
+    world.git(&["worktree", "add", "--detach", linked_path, "HEAD"])?;
+    let commit = command_stdout_as(
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+        &linked,
+        "/usr/bin/git",
+        &["rev-parse", "HEAD"],
+        &world.base,
+    )?;
+    ensure!(
+        !linked.join("catalog").exists(),
+        "candidate unexpectedly contains state"
+    );
+    let request = json!({"deployment_id":id,"candidate":{"path":linked,"commit":commit.trim()}});
+    let preview = world.call("deployment.preflight", request.clone())?;
+    let preview = data(&preview)?;
+    ensure!(
+        preview["ready"] == false
+            && preview["blockers"][0]["component"] == "api"
+            && preview["blockers"][0]["code"] == "configuration_conflict",
+        "preflight did not identify the catalog path change"
+    );
+    let rejected = world.call("deployment.apply", request)?;
+    ensure!(
+        error_code(&rejected) == Some("configuration_conflict"),
+        "apply bypassed the state check"
+    );
+    let status = world.call("deployment.status", json!({"deployment_id":id}))?;
+    let status = data(&status)?;
+    ensure!(
+        status["current_generation"] == initial["current_generation"]
+            && status["route_port"] == initial["route_port"]
+            && routes(world)?["routes"] == original_routes
+            && fs::read_to_string(world.repo.join("catalog/releases")).map_err(|e| e.to_string())?
+                == "13\n",
+        "candidate refusal changed the original catalog or route"
+    );
+    for name in ["api", "worker"] {
+        let process = component(status, name)?;
+        let port = process["port"]
+            .as_u64()
+            .ok_or("catalog process port missing")? as u16;
+        ensure!(
+            process["state"] == "running"
+                && process["binding"]["identity"].is_string()
+                && process["binding"] == component(initial, name)?["binding"]
+                && http_get_json(port)?["version"] == "13",
+            "candidate refusal interrupted a process consuming the catalog"
+        );
+    }
+    data(&world.call(
+        "deployment.remove",
+        json!({"deployment_id":id,"delete_data":true}),
+    )?)?;
+    world.git(&["worktree", "remove", linked_path])
 }
 
 pub(super) fn case_process_startup_attempts_remain_attributable_and_bounded(

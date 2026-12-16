@@ -1186,9 +1186,72 @@ impl DeploymentStore {
     }
 
     pub fn delete_rows(&self, deployment_id: &str) -> Result<(), ProtocolError> {
+        self.delete_rows_with_receipt(deployment_id, None)
+    }
+
+    pub(crate) fn delete_superseded(
+        &self,
+        row: &DeploymentRow,
+        guard: &devcoordinator2_api::params::SupersededDeployment,
+        uid: u32,
+    ) -> Result<(), ProtocolError> {
+        let value = serde_json::json!({
+            "repository_id": row.repository_id,
+            "worktree_id": row.worktree_id,
+            "created_at": row.created_at,
+            "retired_at": self.timestamp()?,
+            "actor_uid": uid,
+            "handover": guard,
+        });
+        self.delete_rows_with_receipt(&row.deployment_id, Some((row, value.to_string())))
+    }
+
+    pub(crate) fn retirement_receipt(
+        &self,
+        deployment_id: &str,
+    ) -> Result<Option<Value>, ProtocolError> {
+        let key = format!("retired_process:{deployment_id}");
+        self.database
+            .read(|c| {
+                let value = c
+                    .query_row("SELECT value FROM meta WHERE key=$1", [key], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?;
+                value
+                    .map(|value| {
+                        serde_json::from_str(&value).map_err(|_| {
+                            DatabaseError::Domain(ProtocolError::new(
+                                ErrorCode::ConfigurationConflict,
+                                "invalid process retirement receipt",
+                            ))
+                        })
+                    })
+                    .transpose()
+            })
+            .map_err(database_error)
+    }
+
+    fn delete_rows_with_receipt(
+        &self,
+        deployment_id: &str,
+        receipt: Option<(&DeploymentRow, String)>,
+    ) -> Result<(), ProtocolError> {
         let deployment_id = deployment_id.to_owned();
         self.database
             .transaction(move |transaction| {
+                if let Some((expected, receipt)) = receipt {
+                    let current = transaction.query_row(
+                        "SELECT deployment_id,repository_id,worktree_id,name,source,domain,spec_fingerprint,spec_json,state,current_generation,previous_generation,created_at,created_by_uid,client,updated_at,ttl_expires_at,public,domain_override FROM deployments WHERE deployment_id=$1 FOR UPDATE",
+                        [&deployment_id], deployment_row,
+                    ).optional()?;
+                    if current.as_ref() != Some(expected) {
+                        return Err(ProtocolError::new(ErrorCode::ConfigurationConflict,
+                            "the retired deployment identity changed before commit").into());
+                    }
+                    transaction.execute("INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (format!("retired_process:{deployment_id}"), receipt))?;
+                }
                 for table in [
                     "domain_routes",
                     "port_assignments",
@@ -1367,6 +1430,7 @@ impl DeploymentStore {
                         name,
                         source: deployment_source(&source)?,
                         state,
+                        state_basis: devcoordinator2_api::results::DeploymentStateBasis::Recorded,
                         domain,
                         public,
                         current_generation,
@@ -1419,6 +1483,7 @@ impl DeploymentStore {
                             name: row.get(3)?,
                             source: DeploymentSource::Observed,
                             state: row.get(4)?,
+                            state_basis: devcoordinator2_api::results::DeploymentStateBasis::Observed,
                             health: row.get(5)?,
                             domain: row.get(6)?,
                             route_port: row.get(7)?,

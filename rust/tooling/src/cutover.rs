@@ -35,6 +35,7 @@ use crate::install::{
 mod finalize;
 #[path = "cutover/native_recovery.rs"]
 mod native_recovery;
+mod native_window;
 #[cfg(feature = "selftest-fixtures")]
 #[path = "cutover/rehearsal.rs"]
 pub mod rehearsal;
@@ -448,6 +449,8 @@ pub struct HostCutover {
     verified_backup_sha256: Option<String>,
     postgres_started: bool,
     prior_edge_source: Option<install::edge_source::PinnedSource>,
+    serving_edge: Option<native_window::ServingEdge>,
+    cancellation: Option<native_window::Cancellation>,
     #[cfg(feature = "selftest-fixtures")]
     rehearsal_inputs: bool,
     #[cfg(feature = "selftest-fixtures")]
@@ -663,6 +666,8 @@ impl HostCutover {
             verified_backup_sha256: None,
             postgres_started: false,
             prior_edge_source: None,
+            serving_edge: None,
+            cancellation: None,
             #[cfg(feature = "selftest-fixtures")]
             rehearsal_inputs: fixture_only,
             #[cfg(feature = "selftest-fixtures")]
@@ -767,6 +772,9 @@ impl HostCutover {
 
     fn migrate_at(&self, mode: &str, report_name: &str, archive: &Path) -> Result<Value, String> {
         self.verify_candidate_binaries()?;
+        if self.serving_edge.is_some() && mode != "inspect-postgres" {
+            self.verify_native_freeze()?;
+        }
         let source = self.config.transaction_dir.join("authority-before.sqlite3");
         let archive = archive.to_owned();
         let report = self.config.transaction_dir.join(report_name);
@@ -876,6 +884,9 @@ impl HostCutover {
             }
         } else if receipt["verified"] != true {
             return Err("PostgreSQL archive did not pass recovery verification".into());
+        }
+        if self.serving_edge.is_some() && mode != "inspect-postgres" {
+            self.verify_native_freeze()?;
         }
         Ok(receipt)
     }
@@ -1058,12 +1069,16 @@ impl CutoverAdapter for HostCutover {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => self.retain_prior_edge_source()?,
         }
+        self.bind_native_edge()?;
         begin_drain(&self.config.runtime_dir, self.expected_owner)
     }
 
     fn wait_for_quiescence(&mut self, _drain: &Self::Drain) -> Result<(), String> {
         wait_for_zero_activity(&self.config.runtime_dir)?;
-        self.verify_candidate_binaries()
+        self.verify_candidate_binaries()?;
+        // A drain can be long. Recheck the static bindings and running process
+        // before any socket or service change would require recovery.
+        self.bind_native_edge()
     }
 
     fn wait_for_connections(&mut self) -> Result<(), String> {
@@ -1118,32 +1133,37 @@ impl CutoverAdapter for HostCutover {
     }
 
     fn backup_database(&mut self) -> Result<String, String> {
-        startup_guard::require_active(
-            &self.config.transaction_dir,
-            &self.config.daemon_unit,
-            self.runner.as_ref(),
-            self.expected_owner.0,
-        )?;
-        startup_guard::require_active(
-            &startup_guard::edge_transaction(&self.config.transaction_dir),
-            &self.config.edge_unit,
-            self.runner.as_ref(),
-            self.expected_owner.0,
-        )?;
-        startup_guard::require_source_stopped(
-            &startup_guard::edge_transaction(&self.config.transaction_dir),
-            &self.config.systemctl,
-            self.runner.as_ref(),
-            &self.config.edge_unit,
-            self.expected_owner.0,
-        )?;
-        startup_guard::require_source_stopped(
-            &self.config.transaction_dir,
-            &self.config.systemctl,
-            self.runner.as_ref(),
-            &self.config.daemon_unit,
-            self.expected_owner.0,
-        )?;
+        if self.authority == AuthorityKind::Postgres {
+            // Both native helpers independently recheck the guards and process.
+            if self.serving_edge.is_none() {
+                return Err("native backup requires a verified serving edge".into());
+            }
+        } else {
+            for (transaction, unit) in [
+                (
+                    self.config.transaction_dir.clone(),
+                    &self.config.daemon_unit,
+                ),
+                (
+                    startup_guard::edge_transaction(&self.config.transaction_dir),
+                    &self.config.edge_unit,
+                ),
+            ] {
+                startup_guard::require_active(
+                    &transaction,
+                    unit,
+                    self.runner.as_ref(),
+                    self.expected_owner.0,
+                )?;
+                startup_guard::require_source_stopped(
+                    &transaction,
+                    &self.config.systemctl,
+                    self.runner.as_ref(),
+                    unit,
+                    self.expected_owner.0,
+                )?;
+            }
+        }
         install::ensure_owned_directory(&self.config.transaction_dir, 0o700, self.expected_owner)
             .map_err(|error| format!("cannot prepare cutover transaction: {error}"))?;
         if self.authority == AuthorityKind::Postgres {
@@ -1227,6 +1247,19 @@ impl CutoverAdapter for HostCutover {
                     .into(),
             );
         }
+        if self.authority == AuthorityKind::Postgres {
+            install::edge_source::verify(
+                self.prior_edge_source
+                    .as_ref()
+                    .ok_or("missing retained edge source")?,
+                self.runner.as_ref(),
+            )?;
+            self.verify_native_freeze()?;
+            self.cancellation
+                .take()
+                .ok_or("native migration has no cancellation ticket")?
+                .close()?;
+        }
         snapshot.status = "prepared".into();
         write_snapshot(&snapshot, "prepared", self.expected_owner)?;
         Ok(snapshot)
@@ -1259,15 +1292,31 @@ impl CutoverAdapter for HostCutover {
         if self.config.installed_manifest.symlink_metadata().is_ok() {
             self.retain_prior_edge_source()?;
         }
+        if self.serving_edge.is_none() {
+            self.bind_native_edge()?;
+        }
         startup_guard::capture_freezing(
             &self.config,
             &self.manifest,
             self.authority == AuthorityKind::Postgres,
+            self.serving_edge,
             &self.snapshot_targets(),
             self.runner.as_ref(),
             self.expected_owner,
         )?;
-        startup_guard::stop_services(&self.config, self.runner.as_ref(), self.expected_owner)
+        if self.authority == AuthorityKind::Postgres {
+            self.cancellation = Some(native_window::Cancellation::issue(
+                &self.config.transaction_dir,
+                &self.manifest.source_commit,
+                self.expected_owner.0,
+            )?);
+        }
+        startup_guard::freeze_services(
+            &self.config,
+            self.runner.as_ref(),
+            self.expected_owner,
+            self.serving_edge,
+        )
     }
 
     fn install_rust(&mut self) -> Result<(), String> {
@@ -1369,6 +1418,10 @@ impl CutoverAdapter for HostCutover {
             self.migrate_authority("restore-candidate", "native-candidate-restored.json")?;
             self.migrate_authority("verify-backup", "native-candidate-copy-verified.json")?;
             self.migrate_authority("migrate", "native-candidate-migrated.json")?;
+            // Moving the actual serving source still requires both units down.
+            if self.config.source_handoff.is_some() {
+                self.switch_native_edge()?;
+            }
             source_handoff::apply(
                 &self.config,
                 &self.manifest,
@@ -1428,6 +1481,9 @@ impl CutoverAdapter for HostCutover {
                 "native-candidate-restart-verified.json",
                 &archive,
             )?;
+            if self.config.source_handoff.is_none() {
+                self.switch_native_edge()?;
+            }
         }
         Ok(())
     }
@@ -1542,6 +1598,7 @@ impl CutoverAdapter for HostCutover {
 
     fn stop_rust(&mut self) -> Result<(), String> {
         startup_guard::stop_services(&self.config, self.runner.as_ref(), self.expected_owner)?;
+        self.serving_edge = None;
         if self.postgres_started {
             self.systemctl(&["stop", &self.config.postgres.unit])?;
             self.postgres_started = false;
@@ -3265,6 +3322,8 @@ mod tests {
         missing_source_commit: AtomicBool,
         unretained_source_commit: AtomicBool,
         fail_ping: bool,
+        cancel_native: bool,
+        edge_process: Option<(u32, u64)>,
         backup_verification_failure: Option<crate::install::CommandOutput>,
         no_prior: bool,
         retryable_ping_failures: AtomicUsize,
@@ -3343,6 +3402,25 @@ mod tests {
             if request.program.file_name() == Some(std::ffi::OsStr::new("systemctl"))
                 && request.args.first().is_some_and(|a| a == "show")
             {
+                if request
+                    .args
+                    .iter()
+                    .any(|a| a == "--property=ExecMainStartTimestampMonotonic")
+                {
+                    let unit = request.args.last().unwrap().to_string_lossy();
+                    let path = self.fragment.with_file_name(unit.as_ref());
+                    let (pid, started) = self.edge_process.unwrap_or((201, 1718434));
+                    return Ok(crate::install::CommandOutput {
+                        success: true,
+                        stdout: format!(
+                            "Id={unit}\nFragmentPath={}\nLoadState=loaded\nActiveState=active\nMainPID={pid}\nExecMainStartTimestampMonotonic={started}\n",
+                            path.display()
+                        ),
+                        stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                    });
+                }
                 return Ok(crate::install::CommandOutput {
                     success: true,
                     stdout: if self.no_prior
@@ -3569,6 +3647,17 @@ mod tests {
                         .unwrap()
                 };
                 let mode = request.args[1].to_string_lossy();
+                if self.cancel_native
+                    && argument("--report").ends_with("source-native-backup-verified.json")
+                {
+                    let report = argument("--report");
+                    let transaction = report.parent().unwrap();
+                    std::fs::rename(
+                        transaction.join(native_window::AVAILABLE),
+                        transaction.join(native_window::REQUESTED),
+                    )
+                    .unwrap();
+                }
                 if mode == "verify-backup"
                     && let Some(output) = &self.backup_verification_failure
                 {
@@ -4437,10 +4526,31 @@ mod tests {
             upgrade.config.postgres.database_name,
             first.config.postgres.database_name
         );
+        let edge_env = std::fs::read_to_string(&candidate.edge_env).unwrap();
+        std::fs::write(
+            &candidate.edge_env,
+            format!("{edge_env}\nEDGE_CONSOLE_DIR=/other/console\n"),
+        )
+        .unwrap();
         assert!(
-            activate(&mut upgrade)
-                .unwrap_err()
-                .contains("without replacing the intact database")
+            upgrade
+                .close_admission()
+                .err()
+                .is_some_and(|e| e.contains("verified release"))
+        );
+        assert!(
+            !failing
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.args.first().is_some_and(|arg| arg == "stop"))
+        );
+        std::fs::write(&candidate.edge_env, edge_env).unwrap();
+        let refusal = activate(&mut upgrade).unwrap_err();
+        assert!(
+            refusal.contains("without replacing the intact database"),
+            "{refusal}"
         );
         assert_eq!(
             std::fs::read(&candidate.postgres.config_path).unwrap(),
@@ -4461,10 +4571,73 @@ mod tests {
         assert!(modes.iter().any(|mode| mode == "restore-candidate"));
         assert!(modes.iter().any(|mode| mode == "migrate"));
         assert!(!modes.iter().any(|mode| mode == "import"));
+        {
+            let requests = failing.requests.lock().unwrap();
+            let stop = |unit: &str| {
+                requests
+                    .iter()
+                    .position(|r| {
+                        r.program == candidate.systemctl
+                            && r.args.first().is_some_and(|arg| arg == "stop")
+                            && r.args.last().is_some_and(|arg| arg == unit)
+                    })
+                    .expect("guarded service switch")
+            };
+            let helper = |report: &str| {
+                requests
+                    .iter()
+                    .position(|r| r.args.iter().any(|arg| Path::new(arg).ends_with(report)))
+                    .expect("native backup helper")
+            };
+            assert!(stop(&candidate.daemon_unit) < helper("source-native-backup.json"));
+            assert!(
+                helper("native-candidate-restart-verified.json") < stop(&candidate.edge_unit),
+                "the public gateway was stopped before native backup verification completed"
+            );
+        }
         assert!(
             world.config.database_path.is_file(),
             "inherited SQLite retirement stays protected"
         );
+        let mut cancelled_config = world.config.clone();
+        cancelled_config.transaction_dir = world._temporary.path().join("native-cancel");
+        let cancel_runner = Arc::new(HostFake {
+            commit: world.commit.clone(),
+            fragment: world.config.daemon_unit_path.clone(),
+            cancel_native: true,
+            ..HostFake::default()
+        });
+        let mut cancelled = HostCutover::new_owned(
+            cancelled_config.clone(),
+            cancel_runner.clone(),
+            world.expected_owner,
+        )
+        .unwrap();
+        let refused = activate(&mut cancelled).unwrap_err();
+        assert!(refused.contains("cancelled before migration"), "{refused}");
+        let resumed =
+            read_snapshot(&cancelled_config.transaction_dir, world.expected_owner.0).unwrap();
+        assert_eq!(resumed.status, "recovered", "{refused}");
+        assert!(resumed.backup_sha256.is_empty());
+        assert_eq!(
+            std::fs::read(&candidate.postgres.config_path).unwrap(),
+            prior_config
+        );
+        assert_eq!(
+            std::fs::read(&cancelled.authority_marker_path).unwrap(),
+            prior_marker
+        );
+        assert!(!cancel_runner.requests.lock().unwrap().iter().any(|r| {
+            (r.args
+                .last()
+                .is_some_and(|a| a == candidate.edge_unit.as_str())
+                && r.args
+                    .first()
+                    .is_some_and(|a| a == "stop" || a == "restart"))
+                || r.args
+                    .iter()
+                    .any(|a| a == "restore-candidate" || a == "migrate")
+        }));
         let mut cold_config = world.config.clone();
         cold_config.transaction_dir = world._temporary.path().join("native-upgrade-interrupted");
         let mut cold =
@@ -4472,6 +4645,19 @@ mod tests {
                 .unwrap();
         cold.fence_legacy_socket().unwrap();
         cold.stop_legacy().unwrap();
+        for process in [(0, 0), (201, 1718435), (202, 1718434)] {
+            let changed = HostFake {
+                fragment: world.config.daemon_unit_path.clone(),
+                edge_process: Some(process),
+                ..HostFake::default()
+            };
+            assert!(
+                cold.serving_edge
+                    .unwrap()
+                    .require_same(&cold.config, &changed)
+                    .is_err()
+            );
+        }
         cold.backup_database().unwrap();
         cold.capture_installation().unwrap();
         cold.install_rust().unwrap();

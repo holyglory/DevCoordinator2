@@ -40,6 +40,27 @@ struct ScanJob {
     terminal_error: std::sync::Mutex<Option<ProtocolError>>,
 }
 
+pub(super) fn initial_progress() -> api::ScanProgress {
+    api::ScanProgress {
+        phase: "preparing".into(),
+        steps_completed: 0,
+        last_success_at_ms: None,
+        retry_reason: None,
+    }
+}
+
+impl Drop for ScanJob {
+    fn drop(&mut self) {
+        // Shutdown and abandoned maintenance submissions can leave the loop
+        // without another step. Discard only this worker's live progress.
+        self.service
+            .scan_progress
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&self.id);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn scan_job_for_test(
     service: StorageService,
@@ -195,6 +216,50 @@ fn scan_after_completion(now: u64) -> u64 {
 
 impl StorageService {
     pub fn execute_scan_step(
+        &self,
+        id: &str,
+        cursor: &mut Option<ScanCursor>,
+        budget: super::native::DiscoveryBudget,
+    ) -> Result<bool, ProtocolError> {
+        let result = self.advance_scan(id, cursor, budget);
+        let mut active = self
+            .scan_progress
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match &result {
+            Ok(false) => {
+                let progress = active.entry(id.into()).or_insert_with(initial_progress);
+                progress.steps_completed = progress.steps_completed.saturating_add(1);
+                progress.last_success_at_ms = Some(self.now_ms());
+                progress.retry_reason = None;
+                if let Some(state) = cursor {
+                    progress.phase = if state.reconciliation.is_some() {
+                        "reconciling"
+                    } else {
+                        state.discovery.phase()
+                    }
+                    .into();
+                }
+            }
+            Err(error) if ScanJob::is_transient_error(error) => {
+                let reason = if error.code == devcoordinator2_api::ErrorCode::Busy {
+                    "ownership_busy"
+                } else {
+                    "storage_database_unavailable"
+                };
+                active
+                    .entry(id.into())
+                    .or_insert_with(initial_progress)
+                    .retry_reason = Some(reason.into());
+            }
+            _ => {
+                active.remove(id);
+            }
+        }
+        result
+    }
+
+    fn advance_scan(
         &self,
         id: &str,
         cursor: &mut Option<ScanCursor>,
@@ -390,8 +455,8 @@ impl StorageService {
         let job_id = job_id.to_owned();
         let now = self.now_ms();
         self.database.transaction(move|c|{
+            let value=c.query_row("SELECT job_json FROM storage_jobs WHERE job_id=$1 FOR UPDATE",[&job_id],|r|r.get::<_,String>(0))?;
             record.update_sequence = super::next_sequence(c)?;
-            let value=c.query_row("SELECT job_json FROM storage_jobs WHERE job_id=$1",[&job_id],|r|r.get::<_,String>(0))?;
             let mut job:api::Job=parse(&value).map_err(DatabaseError::Domain)?;
             let step=job.receipts.len() as u32;
             let changed=c.execute("UPDATE storage_artifacts SET removed_at_ms=$1,revision=$2,record_json=$3,updated_at_ms=$4 WHERE artifact_id=$5 AND revision=$6",crate::database::params![record.artifact.removed_at_ms.map(|n|n as i64),record.artifact.revision as i64,json(&record).map_err(DatabaseError::Domain)?,now as i64,record.artifact.artifact_id,(record.artifact.revision-1) as i64])?;
@@ -410,7 +475,8 @@ impl StorageService {
     fn begin_job(&self, id: &str) -> Result<Option<api::Job>, ProtocolError> {
         let id = id.to_owned();
         let now = self.now_ms();
-        self.database
+        let claimed = self
+            .database
             .transaction(move |c| {
                 let value = c.query_row(
                     "SELECT job_json FROM storage_jobs WHERE job_id=$1 FOR UPDATE",
@@ -418,17 +484,13 @@ impl StorageService {
                     |r| r.get::<_, String>(0),
                 )?;
                 let mut job: api::Job = parse(&value).map_err(DatabaseError::Domain)?;
-                if matches!(
-                    job.state,
-                    api::JobState::Cancelling | api::JobState::Cancelled
-                ) {
-                    job.state = api::JobState::Cancelled;
-                    job.completed_at_ms.get_or_insert(now);
+                if matches!(job.state, api::JobState::Cancelling) {
+                    Self::complete_cancellation(c, &mut job, now)?;
                     c.execute(
                         "UPDATE storage_jobs SET state='cancelled',job_json=$1 WHERE job_id=$2",
                         crate::database::params![json(&job).map_err(DatabaseError::Domain)?, id],
                     )?;
-                    return Ok(None);
+                    return Ok(Some(job));
                 }
                 if !matches!(job.state, api::JobState::Queued) {
                     return Ok(None);
@@ -441,7 +503,14 @@ impl StorageService {
                 )?;
                 Ok(Some(job))
             })
-            .map_err(db_error)
+            .map_err(db_error)?;
+        if let Some(job) = &claimed
+            && matches!(job.state, api::JobState::Cancelled)
+        {
+            self.publish(job, "finished");
+            return Ok(None);
+        }
+        Ok(claimed)
     }
 
     pub(crate) fn context(&self) -> Result<Context, ProtocolError> {
@@ -478,7 +547,7 @@ impl StorageService {
         let (repositories,worktrees,deployments,generations,source_origins,components,observed,containers,leases)=self.database.read(move|c|{
             let repositories={let mut q=c.prepare("SELECT repository_id,display_name,root_path,registered_by_uid FROM repositories ORDER BY repository_id")?;q.query_map([],|r|Ok(Repository {id:r.get(0)?,name:r.get(1)?,root:PathBuf::from(r.get::<_,String>(2)?),execution_uid:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?};
             let worktrees={let mut q=c.prepare("SELECT repository_id,worktree_path FROM worktrees ORDER BY worktree_id")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?};
-            let deployments={let mut q=c.prepare("SELECT d.deployment_id,d.repository_id,d.name,d.source,d.spec_json,w.worktree_path FROM deployments d JOIN worktrees w ON w.worktree_id=d.worktree_id")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,PathBuf::from(r.get::<_,String>(5)?))))?.collect::<Result<Vec<_>,_>>()?};
+            let deployments={let mut q=c.prepare("SELECT d.deployment_id,d.repository_id,d.name,d.source,d.spec_json,w.worktree_path,d.current_generation IS NOT NULL OR d.previous_generation IS NOT NULL FROM deployments d JOIN worktrees w ON w.worktree_id=d.worktree_id")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,PathBuf::from(r.get::<_,String>(5)?),r.get::<_,bool>(6)?)))?.collect::<Result<Vec<_>,_>>()?};
             let generations={let mut q=c.prepare("SELECT g.deployment_id,g.path FROM generations g JOIN deployments d ON d.deployment_id=g.deployment_id WHERE g.number=d.current_generation OR g.number=d.previous_generation")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?};
             let source_origins={let mut q=c.prepare("SELECT o.path FROM generation_source_origins o JOIN deployments d ON d.deployment_id=o.deployment_id WHERE o.number=d.current_generation OR o.number=d.previous_generation")?;q.query_map([],|r|Ok(PathBuf::from(r.get::<_,String>(0)?)))?.collect::<Result<Vec<_>,_>>()?};
             let components={let mut q=c.prepare("SELECT deployment_id,binding_kind,binding_identity FROM components WHERE binding_identity IS NOT NULL")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?};
@@ -561,10 +630,12 @@ impl StorageService {
                 context.active_worktrees.push(path.clone());
             }
         }
-        for (id, repo, name, source, spec, path) in deployments {
-            // Missing or unreadable declarations do not prove retirement.
+        for (id, repo, name, source, spec, path, selected) in deployments {
+            // Stopped or failed deployments can still own the current and
+            // rollback generations even if their source declaration changed.
             // An unvisited deployment keeps its stored protections without opening its checkout.
-            let current = !overlaps_root(&path)
+            let current = selected
+                || !overlaps_root(&path)
                 || crate::repository_config::list_deployment_names(&path)
                     .map(|names| names.contains(&name))
                     .unwrap_or(true);
@@ -1538,23 +1609,94 @@ impl StorageService {
     }
 
     fn recover_jobs(&self) -> Result<(), ProtocolError> {
-        self.database.call(|c| {
+        self.database.transaction(|c| {
             c.execute("DELETE FROM storage_resource_locks WHERE job_id IN (SELECT job_id FROM storage_jobs WHERE state NOT IN ('running','queued','cancelling'))",[])?;
+            // Recheck the state under the row lock. A cancellation committed
+            // during startup must not be overwritten by a stale job snapshot.
+            c.execute(
+                r#"UPDATE storage_jobs SET state='queued',job_json=jsonb_set(job_json,'{state}','"queued"'::jsonb) WHERE state='running'"#,
+                [],
+            )?;
             Ok(())
-        }).map_err(db_error)?;
-        let rows = self
-            .database
-            .read(|c| {
-                let mut q = c.prepare("SELECT job_json FROM storage_jobs WHERE state='running'")?;
-                Ok(q.query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?)
-            })
-            .map_err(db_error)?;
-        for value in rows {
-            let mut job: api::Job = parse(&value)?;
-            job.state = api::JobState::Queued;
-            self.save_job(&job)?;
+        }).map_err(db_error)
+    }
+
+    /// The caller holds the job row FOR UPDATE and persists the resulting
+    /// job in this same transaction. Keep completed items exactly as recorded.
+    pub(super) fn complete_cancellation(
+        c: &crate::database::Transaction<'_>,
+        job: &mut api::Job,
+        now: u64,
+    ) -> Result<(), DatabaseError> {
+        job.state = api::JobState::Cancelled;
+        job.error_code = None;
+        job.completed_at_ms.get_or_insert(now);
+        if let Some(plan_id) = &job.plan_id {
+            let value = c.query_row(
+                "SELECT plan_json FROM storage_plans WHERE plan_id=$1",
+                [plan_id],
+                |r| r.get::<_, String>(0),
+            )?;
+            let plan: super::model::StoredPlan = parse(&value).map_err(DatabaseError::Domain)?;
+            for item in plan.public.items {
+                if job
+                    .receipts
+                    .iter()
+                    .any(|r| r.artifact_id == item.artifact_id)
+                {
+                    continue;
+                }
+                let receipt = api::ItemReceipt {
+                    artifact_id: item.artifact_id,
+                    status: "cancelled".into(),
+                    code: Some("cleanup_cancelled".into()),
+                    measured_bytes_before: item.allocated_bytes,
+                    removed_at_ms: None,
+                    space_change: None,
+                };
+                c.execute(
+                    "INSERT INTO storage_item_receipts VALUES($1,$2,$3,$4)",
+                    crate::database::params![
+                        job.job_id,
+                        receipt.artifact_id,
+                        job.receipts.len() as i64,
+                        json(&receipt).map_err(DatabaseError::Domain)?
+                    ],
+                )?;
+                job.receipts.push(receipt);
+            }
         }
+        if job.kind == "revalidate" && job.receipts.is_empty() {
+            let value = c.query_row(
+                "SELECT request_json FROM storage_jobs WHERE job_id=$1",
+                [&job.job_id],
+                |row| row.get::<_, String>(0),
+            )?;
+            let request: super::revalidate::Request =
+                parse(&value).map_err(DatabaseError::Domain)?;
+            let receipt = api::ItemReceipt {
+                artifact_id: request.input.artifact_id,
+                status: "cancelled".into(),
+                code: Some("revalidation_cancelled".into()),
+                measured_bytes_before: None,
+                removed_at_ms: None,
+                space_change: None,
+            };
+            c.execute(
+                "INSERT INTO storage_item_receipts VALUES($1,$2,0,$3)",
+                crate::database::params![
+                    job.job_id,
+                    receipt.artifact_id,
+                    json(&receipt).map_err(DatabaseError::Domain)?
+                ],
+            )?;
+            job.receipts.push(receipt);
+        }
+        // An interrupted worker cannot drop its resource guard after restart.
+        c.execute(
+            "DELETE FROM storage_resource_locks WHERE job_id=$1",
+            [&job.job_id],
+        )?;
         Ok(())
     }
 
@@ -1570,7 +1712,7 @@ impl StorageService {
             .database
             .transaction(move |c| {
                 let value = c.query_row(
-                    "SELECT job_json FROM storage_jobs WHERE job_id=$1",
+                    "SELECT job_json FROM storage_jobs WHERE job_id=$1 FOR UPDATE",
                     [&id],
                     |r| r.get::<_, String>(0),
                 )?;
@@ -1580,74 +1722,12 @@ impl StorageService {
                         job.state,
                         api::JobState::Cancelling | api::JobState::Cancelled
                     );
-                job.state = if cancelled {
-                    api::JobState::Cancelled
+                if cancelled {
+                    Self::complete_cancellation(c, &mut job, now)?;
                 } else {
-                    state
-                };
-                job.error_code = if cancelled { None } else { error };
-                job.completed_at_ms.get_or_insert(now);
-                if cancelled && let Some(plan_id) = &job.plan_id {
-                    let value = c.query_row(
-                        "SELECT plan_json FROM storage_plans WHERE plan_id=$1",
-                        [plan_id],
-                        |r| r.get::<_, String>(0),
-                    )?;
-                    let plan: super::model::StoredPlan =
-                        parse(&value).map_err(DatabaseError::Domain)?;
-                    for item in plan.public.items {
-                        if job
-                            .receipts
-                            .iter()
-                            .any(|r| r.artifact_id == item.artifact_id)
-                        {
-                            continue;
-                        }
-                        let receipt = api::ItemReceipt {
-                            artifact_id: item.artifact_id,
-                            status: "cancelled".into(),
-                            code: Some("cleanup_cancelled".into()),
-                            measured_bytes_before: item.allocated_bytes,
-                            removed_at_ms: None,
-                            space_change: None,
-                        };
-                        c.execute(
-                            "INSERT INTO storage_item_receipts VALUES($1,$2,$3,$4)",
-                            crate::database::params![
-                                id,
-                                receipt.artifact_id,
-                                job.receipts.len() as i64,
-                                json(&receipt).map_err(DatabaseError::Domain)?
-                            ],
-                        )?;
-                        job.receipts.push(receipt);
-                    }
-                }
-                if cancelled && job.kind == "revalidate" && job.receipts.is_empty() {
-                    let value = c.query_row(
-                        "SELECT request_json FROM storage_jobs WHERE job_id=$1",
-                        [&id],
-                        |row| row.get::<_, String>(0),
-                    )?;
-                    let request: super::revalidate::Request =
-                        parse(&value).map_err(DatabaseError::Domain)?;
-                    let receipt = api::ItemReceipt {
-                        artifact_id: request.input.artifact_id,
-                        status: "cancelled".into(),
-                        code: Some("revalidation_cancelled".into()),
-                        measured_bytes_before: None,
-                        removed_at_ms: None,
-                        space_change: None,
-                    };
-                    c.execute(
-                        "INSERT INTO storage_item_receipts VALUES($1,$2,0,$3)",
-                        crate::database::params![
-                            id,
-                            receipt.artifact_id,
-                            json(&receipt).map_err(DatabaseError::Domain)?
-                        ],
-                    )?;
-                    job.receipts.push(receipt);
+                    job.state = state;
+                    job.error_code = error;
+                    job.completed_at_ms.get_or_insert(now);
                 }
                 c.execute(
                     "UPDATE storage_jobs SET state=$1,job_json=$2 WHERE job_id=$3",
@@ -1927,6 +2007,11 @@ mod tests {
                 .unwrap()
         );
         assert!(cursor.is_some());
+        let progress = service.job(&scan.job_id).unwrap().scan_progress.unwrap();
+        assert_eq!(progress.phase, "container_snapshot");
+        assert_eq!(progress.steps_completed, 1);
+        assert!(progress.last_success_at_ms.is_some());
+        assert!(progress.retry_reason.is_none());
         service
             .cancel(
                 api::JobReference {
@@ -1945,6 +2030,7 @@ mod tests {
         );
         assert!(cursor.is_none());
         assert!(matches!(job.state, api::JobState::Cancelled));
+        assert!(job.scan_progress.is_none());
         assert!(job.completed_at_ms.is_some());
         assert_eq!(docker.calls.load(Ordering::SeqCst), 0);
         fixture
@@ -1960,51 +2046,183 @@ mod tests {
             })
             .unwrap();
 
-        // Hold the normal queued cancellation write open while the maintenance
-        // worker tries to start the same job. Commit only when PostgreSQL
-        // confirms the worker is waiting on this transaction's row lock.
-        let mut queued = service
-            .scan(
-                api::Scan {
-                    root: None,
-                    repository_id: Some("project-alpha".into()),
-                    idempotency_key: "cancel-during-admission".into(),
+        check_cleanup_cancellation(&fixture, &service, &caller);
+    }
+
+    // A terminal cancellation and every item receipt must survive together,
+    // including a worker trying to start the job during the receipt write.
+    fn check_cleanup_cancellation(fixture: &Fixture, service: &StorageService, caller: &Caller) {
+        use super::super::read_tests::{record, save};
+        let ids = ["cancel-a", "cancel-b"];
+        for id in ids {
+            save(service, &record(id, service.now_ms()));
+        }
+        let plan = service
+            .plan(
+                api::PlanRequest {
+                    artifact_ids: ids.map(String::from).into(),
+                    automatic: false,
+                    include_persistent_data: false,
                 },
-                &caller,
+                caller,
             )
             .unwrap();
-        let id = queued.job_id.clone();
-        let cancelled_at = service.now_ms();
-        queued.state = api::JobState::Cancelled;
-        queued.completed_at_ms = Some(cancelled_at);
-        let worker = service.clone();
-        let admission = std::thread::scope(|scope| {
-            let attempt = fixture.database.transaction(move |connection| {
-                assert_eq!(connection.execute(
-                    "UPDATE storage_jobs SET state='cancelled',job_json=$1 WHERE job_id=$2 AND state='queued'",
-                    crate::database::params![json(&queued).map_err(DatabaseError::Domain)?, queued.job_id],
-                )?, 1);
-                let attempt = scope.spawn(move || {
-                    crate::database::maintenance_context(|| worker.begin_job(&queued.job_id))
+        assert!(plan.ready, "{plan:?}");
+        let queue = |key: &str| {
+            let job = service
+                .start(
+                    api::Start {
+                        plan_id: plan.plan_id.clone(),
+                        idempotency_key: key.into(),
+                    },
+                    caller,
+                )
+                .unwrap();
+            api::JobReference { job_id: job.job_id }
+        };
+        let queued = queue("cancel-during-admission");
+        let count_receipts = |id: &str| {
+            fixture
+                .database
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT count(*) FROM storage_item_receipts WHERE job_id=$1",
+                        [id],
+                        |r| r.get::<_, u64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let check_receipts = |job: api::Job, first_status: &str| {
+            assert!(matches!(job.state, api::JobState::Cancelled));
+            assert!(job.completed_at_ms.is_some());
+            assert_eq!(
+                job.receipts
+                    .iter()
+                    .map(|r| r.artifact_id.as_str())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(job.receipts[0].status, first_status);
+            assert_eq!(job.receipts[1].status, "cancelled");
+            assert_eq!(job.receipts[1].code.as_deref(), Some("cleanup_cancelled"));
+            assert_eq!(count_receipts(&job.job_id), 2);
+        };
+        // A database interruption on the second item must roll back the first
+        // item AND the terminal job. A retry can then complete normally.
+        fixture.database.call(|c| {
+            c.execute("ALTER TABLE storage_item_receipts ADD CONSTRAINT fixture_cancel CHECK (artifact_id <> 'cancel-b')", [])?;
+            Ok(())
+        }).unwrap();
+        assert!(service.cancel(queued.clone(), caller).is_err());
+        assert_eq!(count_receipts(&queued.job_id), 0);
+        assert!(matches!(
+            service.job(&queued.job_id).unwrap().state,
+            api::JobState::Queued
+        ));
+        fixture
+            .database
+            .call(|c| {
+                c.execute(
+                    "ALTER TABLE storage_item_receipts DROP CONSTRAINT fixture_cancel",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancelled = std::thread::scope(|scope| {
+            let (cancel, attempt) = fixture.database.transaction(|connection| {
+                connection.execute("LOCK TABLE storage_item_receipts IN SHARE MODE", [])?;
+                let wait = |sql: &str| -> Result<(), DatabaseError> {
+                    let until = std::time::Instant::now() + Duration::from_secs(2);
+                    while !connection.query_row(sql, [], |row| row.get::<_, bool>(0))? {
+                        assert!(std::time::Instant::now() < until, "missing expected PostgreSQL lock wait");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(())
+                };
+                let cancel = scope.spawn(|| service.cancel(queued.clone(), caller));
+                wait("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")?;
+                let attempt = scope.spawn(|| {
+                    crate::database::maintenance_context(|| service.begin_job(&queued.job_id))
                 });
-                let until = std::time::Instant::now() + Duration::from_secs(2);
-                while !connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
-                    [], |row| row.get::<_, bool>(0),
-                )? {
-                    assert!(std::time::Instant::now() < until && !attempt.is_finished(),
-                        "admission did not wait for the pending cancellation");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok(attempt)
+                wait("SELECT EXISTS(SELECT 1 FROM pg_locks cancel, pg_locks claim
+                      WHERE NOT cancel.granted AND NOT claim.granted
+                      AND pg_backend_pid()=ANY(pg_blocking_pids(cancel.pid))
+                      AND cancel.pid=ANY(pg_blocking_pids(claim.pid)))")?;
+                Ok((cancel, attempt))
             }).unwrap();
-            attempt.join().unwrap().unwrap()
+            assert!(
+                attempt.join().unwrap().unwrap().is_none(),
+                "worker revived a cancelled queued job"
+            );
+            cancel.join().unwrap().unwrap()
         });
-        assert!(admission.is_none(), "worker revived a cancelled queued job");
-        let cancelled = service.job(&id).unwrap();
-        assert!(matches!(cancelled.state, api::JobState::Cancelled));
-        assert_eq!(cancelled.completed_at_ms, Some(cancelled_at));
         assert_eq!(cancelled.started_at_ms, None);
+        check_receipts(cancelled, "cancelled");
+        check_receipts(service.cancel(queued.clone(), caller).unwrap(), "cancelled");
+
+        // The inverse ordering can leave an interrupted running job in
+        // cancelling state. Recover without doing any further native work.
+        let interrupted = queue("cancel-before-restart");
+        assert!(service.begin_job(&interrupted.job_id).unwrap().is_some());
+        assert!(matches!(
+            service.cancel(interrupted.clone(), caller).unwrap().state,
+            api::JobState::Cancelling
+        ));
+        // The worker had already checked one item when cancellation arrived.
+        // Commit that result and leave its resource lock as a crash would.
+        let mut item = service.record(ids[0]).unwrap();
+        fixture.database.call(|c| {
+            c.execute("INSERT INTO storage_resource_locks (resource_key,job_id,exclusive) VALUES ($1,$2,1)",
+                [&item.resource_key, &interrupted.job_id])?;
+            Ok(())
+        }).unwrap();
+        item.artifact.revision += 1;
+        let checked = service
+            .commit_item(
+                &interrupted.job_id,
+                item,
+                api::ItemReceipt {
+                    artifact_id: ids[0].into(),
+                    status: "blocked".into(),
+                    code: Some("artifact_changed".into()),
+                    measured_bytes_before: Some(64),
+                    removed_at_ms: None,
+                    space_change: None,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(checked.state, api::JobState::Cancelling));
+        let restarted = super::super::read_tests::service(fixture);
+        restarted.recover_jobs().unwrap();
+        assert!(restarted.begin_job(&interrupted.job_id).unwrap().is_none());
+        check_receipts(restarted.job(&queued.job_id).unwrap(), "cancelled");
+        check_receipts(restarted.job(&interrupted.job_id).unwrap(), "blocked");
+        assert_eq!(
+            restarted
+                .history(api::HistoryRequest {
+                    artifact_id: Some(ids[1].into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .jobs
+                .len(),
+            2
+        );
+        fixture
+            .database
+            .read(|c| {
+                assert!(!c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM storage_resource_locks WHERE job_id=$1)",
+                    [&interrupted.job_id],
+                    |r| r.get::<_, bool>(0)
+                )?);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2091,6 +2309,13 @@ mod tests {
             }
         }
         assert!(saw_retry);
+        let progress = service.job(&scan.job_id).unwrap().scan_progress.unwrap();
+        assert_eq!(
+            progress.retry_reason.as_deref(),
+            Some("storage_database_unavailable")
+        );
+        assert_eq!(progress.steps_completed, 1);
+        assert!(progress.last_success_at_ms.is_some());
         assert!(matches!(
             service.job(&scan.job_id).unwrap().state,
             api::JobState::Running
@@ -2138,6 +2363,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The worker is blocked in the actual native step. Status must
+        // remain available independently of the private discovery cursor.
+        let active = service.job(&scan.job_id).unwrap().scan_progress.unwrap();
+        assert_eq!(active.phase, "container_snapshot");
+        assert_eq!(active.steps_completed, 1);
+        assert!(active.last_success_at_ms.is_some());
         service
             .capacity
             .register_run("cleanup-admission", caller.uid)

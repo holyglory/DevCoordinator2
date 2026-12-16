@@ -351,9 +351,7 @@ fn legacy_explicit_origin_upgrade_preserves_status_rollback_and_native_source_id
 #[path = "wait.rs"]
 mod wait;
 
-#[test]
-fn explicit_linked_candidate_status_tracks_its_origin_by_deployment_id() {
-    let fixture = RouteWorld::new("checkout");
+fn linked_candidate(fixture: &RouteWorld) -> PathBuf {
     for args in [
         vec!["add", ".devcoordinator.toml"],
         vec![
@@ -394,6 +392,83 @@ fn explicit_linked_candidate_status_tracks_its_origin_by_deployment_id() {
             source_digest: "b".repeat(64),
         },
     );
+    linked
+}
+
+#[test]
+fn explicit_linked_candidate_cannot_redirect_process_data_to_a_detached_checkout() {
+    let fixture = RouteWorld::new("worktree");
+    let declaration = fixture.world.worktree.join(".devcoordinator.toml");
+    let stateless = std::fs::read_to_string(&declaration).unwrap();
+    let stateful = format!("{stateless}persistent_paths=['catalog']\n");
+    std::fs::write(&declaration, &stateful).unwrap();
+    let linked = linked_candidate(&fixture);
+    let catalog = fixture.world.worktree.join("catalog");
+    std::fs::create_dir(&catalog).unwrap();
+    std::fs::write(catalog.join("releases"), "13").unwrap();
+    assert!(!linked.join("catalog").exists());
+    fixture.change();
+    let first = fixture.apply().unwrap();
+    let id = first.deployment_id.as_str();
+    let candidate = devcoordinator2_api::params::DeploymentCandidateSource {
+        path: linked.to_string_lossy().into_owned(),
+        commit: "b".repeat(40),
+    };
+    let before = fixture.route();
+    let actions = fixture.systemd.actions.lock().unwrap().clone();
+    let checkouts = fixture.git.actions.lock().unwrap().clone();
+    assert!(
+        fixture
+            .deployments
+            .preflight(None, None, Some(id), None, &fixture.caller)
+            .unwrap()
+            .ready
+    );
+    // Neither the candidate nor a subsequent edit of the worktree can erase
+    // the persisted declaration of the service that still owns the catalog.
+    for candidate_declaration in [&stateful, &stateless] {
+        std::fs::write(&declaration, &stateless).unwrap();
+        std::fs::write(linked.join(".devcoordinator.toml"), candidate_declaration).unwrap();
+        let preflight = fixture
+            .deployments
+            .preflight(None, None, Some(id), Some(&candidate), &fixture.caller)
+            .unwrap();
+        let applied = fixture.deployments.apply_with_candidate(
+            None,
+            None,
+            Some(id),
+            Some(&candidate),
+            &fixture.caller,
+        );
+        assert!(!preflight.ready, "stateful preflight allowed promotion");
+        assert_eq!(preflight.blockers.len(), 1);
+        let blocker = &preflight.blockers[0];
+        assert_eq!(blocker.component, "api");
+        assert_eq!(blocker.code, ErrorCode::ConfigurationConflict);
+        assert!(blocker.message.contains("persistent_paths"));
+        assert!(blocker.message.contains("detached checkout"));
+        assert!(blocker.message.contains("original worktree"));
+        assert_eq!(applied.unwrap_err().code, blocker.code);
+        assert_eq!(*fixture.systemd.actions.lock().unwrap(), actions);
+        assert_eq!(*fixture.git.actions.lock().unwrap(), checkouts);
+        assert_eq!(fixture.route(), before);
+        assert_eq!(
+            fixture.status(id).current_generation,
+            first.current_generation
+        );
+        assert_eq!(
+            std::fs::read_to_string(catalog.join("releases")).unwrap(),
+            "13"
+        );
+    }
+    std::fs::write(&declaration, stateful).unwrap();
+    assert!(fixture.apply().unwrap().readiness.unwrap().ready);
+}
+
+#[test]
+fn explicit_linked_candidate_status_tracks_its_origin_by_deployment_id() {
+    let fixture = RouteWorld::new("checkout");
+    let linked = linked_candidate(&fixture);
     let first = fixture.apply().unwrap();
     let candidate = devcoordinator2_api::params::DeploymentCandidateSource {
         path: linked.to_string_lossy().into_owned(),
@@ -1144,13 +1219,25 @@ fn explicit_candidate_keeps_deployment_identity_and_previous_generation() {
 
 #[test]
 fn invalid_candidate_source_never_changes_the_running_deployment() {
-    for failure in ["dirty", "commit", "repository", "missing-target"] {
+    for failure in [
+        "dirty",
+        "commit",
+        "repository",
+        "missing-target",
+        "new-data",
+    ] {
         let fixture = RouteWorld::new("checkout");
         let first = fixture.apply().unwrap();
         let foreign = RouteWorld::new("checkout");
         fixture.change();
         if failure == "dirty" {
             fixture.git.snapshot.lock().unwrap().dirty = true;
+        } else if failure == "new-data" {
+            // A stateless deployment cannot introduce data tied to a single
+            // generation's directory in the candidate either.
+            let path = fixture.world.worktree.join(".devcoordinator.toml");
+            let declaration = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, format!("{declaration}persistent_paths=['catalog']\n")).unwrap();
         }
         let candidate = devcoordinator2_api::params::DeploymentCandidateSource {
             path: (if failure == "repository" {
@@ -1172,13 +1259,14 @@ fn invalid_candidate_source_never_changes_the_running_deployment() {
         } else {
             Some(first.deployment_id.as_str())
         };
-        assert!(
-            fixture
-                .deployments
-                .apply_with_candidate(None, None, target, Some(&candidate), &fixture.caller)
-                .is_err(),
-            "{failure}"
-        );
+        let error = fixture
+            .deployments
+            .apply_with_candidate(None, None, target, Some(&candidate), &fixture.caller)
+            .expect_err(failure);
+        if failure == "new-data" {
+            assert_eq!(error.code, ErrorCode::ConfigurationConflict);
+            assert!(error.detail.contains("current generation"));
+        }
         assert_eq!(
             fixture.git.actions.lock().unwrap().len(),
             before,

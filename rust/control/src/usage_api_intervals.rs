@@ -1,0 +1,229 @@
+//! A period total alone cannot supply interval values. When retained facts
+//! preclude an hourly series, request exact smaller spans and accept them as
+//! a group only if they describe the same published source data.
+use super::*;
+
+const UNAVAILABLE: &str = "api_interval_unavailable";
+
+#[derive(Default, PartialEq, Eq)]
+struct Evidence {
+    measured: u128,
+    observed: u128,
+    unknown: u128,
+}
+
+fn totals(report: &Report) -> Result<Evidence, String> {
+    let mut totals = report
+        .provider_tokens
+        .iter()
+        .filter(|t| t.category == "total_tokens");
+    let Some(token) = totals.next() else {
+        return Ok(Evidence::default());
+    };
+    if totals.next().is_some()
+        || (token.unknown_observations == token.observation_count && token.measured_tokens != 0)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(Evidence {
+        measured: u128::try_from(token.measured_tokens).map_err(|_| UNAVAILABLE)?,
+        observed: u128::from(token.observation_count),
+        unknown: u128::from(token.unknown_observations),
+    })
+}
+
+// The producer assigns a new lease to every unpinned request. One
+// collection batch owns just one short-lived view per authentic endpoint.
+#[derive(Default)]
+pub(in crate::usage) struct CollectionViews(
+    Mutex<HashMap<(u32, PathBuf), (SocketIdentity, Snapshot)>>,
+);
+
+impl CollectorApi {
+    pub(in crate::usage) fn collection_headline(
+        &self,
+        source: &CodexUsageSource,
+        views: &CollectionViews,
+        repository: &str,
+        start: u64,
+        end: u64,
+        deadline: Instant,
+    ) -> Result<SummaryRead, String> {
+        let path = source.api_socket.as_deref().ok_or("api_not_configured")?;
+        let identity = socket_identity(path).ok_or("api_socket_unavailable")?;
+        let id = (source.uid, path.to_owned());
+        let pinned = views.0.lock().map_err(|_| "api_busy")?.get(&id).cloned();
+        if let Some((original, snapshot)) = pinned {
+            if identity != original {
+                return Err("api_socket_identity_mismatch".into());
+            }
+            return self.pinned_headline(source, repository, start, end, &snapshot, deadline);
+        }
+        let first =
+            self.summary_headline(source, Some(repository), None, true, start, end, deadline)?;
+        if matches!(first.report.counts, Counts::Deferred) && first.refresh_reason.is_none() {
+            let snapshot = first.snapshot.as_ref().ok_or(UNAVAILABLE)?;
+            if socket_identity(path) != Some(identity) {
+                return Err("api_socket_identity_mismatch".into());
+            }
+            views
+                .0
+                .lock()
+                .map_err(|_| "api_busy")?
+                .insert(id, (identity, snapshot.clone()));
+        }
+        Ok(first)
+    }
+
+    fn pinned_headline(
+        &self,
+        source: &CodexUsageSource,
+        repository: &str,
+        start: u64,
+        end: u64,
+        snapshot: &Snapshot,
+        deadline: Instant,
+    ) -> Result<SummaryRead, String> {
+        let expected = snapshot.source_watermark.as_deref().ok_or(UNAVAILABLE)?;
+        let part = self.summary_with_projection(
+            source,
+            Some(repository),
+            None,
+            true,
+            None,
+            &[],
+            start,
+            end,
+            deadline,
+            QueryProjection::Headline,
+            true,
+            Some(expected),
+        )?;
+        // A later response time is fine. The leased view and both of
+        // its published journal frontiers must still match in full.
+        if !matches!(part.report.counts, Counts::Deferred)
+            || part.snapshot.as_ref() != Some(snapshot)
+        {
+            return Err("api_snapshot_inconsistent".into());
+        }
+        Ok(part)
+    }
+
+    pub(in crate::usage) fn progress_series(
+        &self,
+        source: &CodexUsageSource,
+        whole: &SummaryRead,
+        layout: TokenBuckets,
+        deadline: Instant,
+    ) -> SourceReport {
+        let mut result = whole.source_report(None, layout, None, true);
+        let TokenBuckets::Series { width_ms, count } = layout else {
+            return result;
+        };
+        if !matches!(whole.report.counts, Counts::Deferred)
+            || whole.report.provider_token_hours.is_some()
+            || !result.evidence
+            || !matches!(
+                (count, width_ms / TOKEN_HOUR_MS),
+                (48, 1) | (14, 24) | (16, 168)
+            )
+            || !width_ms.is_multiple_of(TOKEN_HOUR_MS)
+        {
+            return result;
+        }
+        let spans = self.exact_spans(source, whole, width_ms, count, deadline);
+        match spans {
+            Ok(spans) => {
+                for (offset, span) in spans {
+                    let end = offset + span.phase_series.len();
+                    result.phase_series[offset..end].clone_from_slice(&span.phase_series);
+                    result.token_buckets_observed[offset..end]
+                        .copy_from_slice(&span.token_buckets_observed);
+                    result.bucket_coverage[offset..end].clone_from_slice(&span.bucket_coverage);
+                }
+            }
+            Err(reason) => {
+                increment(&mut result.coverage_events, &reason);
+                if is_pending(&reason)
+                    && let Some(status) = &mut result.snapshot
+                {
+                    status.refreshing = true;
+                    status.progress_stage = Some("source_read".into());
+                }
+            }
+        }
+        result
+    }
+
+    fn exact_spans(
+        &self,
+        source: &CodexUsageSource,
+        whole: &SummaryRead,
+        width_ms: u64,
+        count: usize,
+        deadline: Instant,
+    ) -> Result<Vec<(usize, SourceReport)>, String> {
+        let parent = &whole.report;
+        let window = parent.time_range.as_ref().ok_or(UNAVAILABLE)?;
+        let key = parent.scope.id.as_deref().ok_or(UNAVAILABLE)?;
+        let snapshot = whole.snapshot.as_ref().ok_or(UNAVAILABLE)?;
+        let socket = source.api_socket.as_deref().ok_or(UNAVAILABLE)?;
+        let identity = socket_identity(socket).ok_or(UNAVAILABLE)?;
+        let expected = totals(parent)?;
+        if expected.observed == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sum = Evidence::default();
+        let mut spans = Vec::new();
+        // Visit the current chart first, then its comparison. Each step
+        // either consumes a complete span or strictly reduces its length.
+        let mut pending = vec![(0, count / 2), (count / 2, count)];
+        while let Some((lo, hi)) = pending.pop() {
+            if Instant::now() >= deadline {
+                return Err("api_refresh_pending".into());
+            }
+            let start = window.start_ms.saturating_add(width_ms * lo as u64);
+            let end = window
+                .start_ms
+                .saturating_add(width_ms * hi as u64)
+                .min(window.end_ms);
+            if start >= end {
+                return Err(UNAVAILABLE.into());
+            }
+            let part = self.pinned_headline(source, key, start, end, snapshot, deadline)?;
+            if socket_identity(socket) != Some(identity) {
+                return Err(UNAVAILABLE.into());
+            }
+            let observed = totals(&part.report)?;
+            if hi - lo > 1 && part.report.provider_token_hours.is_none() && observed.observed != 0 {
+                let mid = lo + (hi - lo) / 2;
+                pending.extend([(lo, mid), (mid, hi)]);
+                continue;
+            }
+            // Each leaf is an exact UTC bucket or a checked sparse set of
+            // hourly observations. Do not assign a multi-bucket aggregate
+            // to a single hour, even if it is the only measured value.
+            sum.measured += observed.measured;
+            sum.observed += observed.observed;
+            sum.unknown += observed.unknown;
+            if observed.observed != 0 {
+                spans.push((
+                    lo,
+                    part.source_report(
+                        Some(key),
+                        TokenBuckets::Series {
+                            width_ms,
+                            count: hi - lo,
+                        },
+                        None,
+                        true,
+                    ),
+                ));
+            }
+        }
+        if sum != expected {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(spans)
+    }
+}

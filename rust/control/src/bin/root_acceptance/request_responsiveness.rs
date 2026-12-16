@@ -201,7 +201,17 @@ pub(super) fn reads_survive_busy_writers_and_run_transitions(
     world.wait_run_status(&second, &["cancelled"], Duration::from_secs(30))?;
     failures.extend(read_surfaces(world, &second_id, "cancelled"));
 
-    world.write_config(&unit_config(&["/usr/bin/true".into()], Some(30))?)?;
+    world.write_owned("release/archive.txt", "retained release")?;
+    chown_path(
+        &world.repo.join("release"),
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+    )?;
+    let mut producer = unit_config(&["/usr/bin/true".into()], Some(30))?;
+    producer.push_str(
+        "retained_artifacts = [{ name = 'archive', path = 'release', max_bytes = 4096 }]\n",
+    );
+    world.write_config(&producer)?;
     let began = Instant::now();
     let successor = world.start_fresh(json!({"path":world.repo}), Some(&second_id))?;
     world.measurements.insert(
@@ -214,6 +224,43 @@ pub(super) fn reads_survive_busy_writers_and_run_transitions(
     );
     world.wait_run_status(&successor, &["passed"], Duration::from_secs(30))?;
     failures.extend(read_surfaces(world, test_run_id(&successor)?, "passed"));
+    // A foreground read alone cannot establish that an admitted worker can
+    // reach the same retained, complete archive through the candidate CLI.
+    let run = test_run_id(&successor)?;
+    let response = world.call(
+        "test.artifact.catalog",
+        json!({
+            "path":world.repo,"run_id":run,"check":"main","artifact":"archive"
+        }),
+    )?;
+    let catalog = data(&response)?;
+    let reader = fixture_command(
+        world,
+        &[
+            "read-artifact-catalog",
+            world
+                .harness
+                .daemon
+                .to_str()
+                .ok_or("invalid candidate CLI")?,
+            world.socket.to_str().ok_or("invalid fixture endpoint")?,
+            run,
+            catalog["source_sha256"]
+                .as_str()
+                .ok_or("source digest missing")?,
+            catalog["manifest_sha256"]
+                .as_str()
+                .ok_or("manifest digest missing")?,
+        ],
+    );
+    world.write_config(&unit_config(&reader, Some(40))?)?;
+    let reading = world.start_fresh(json!({"path":world.repo}), Some(run))?;
+    let observed =
+        world.wait_run_status(&reading, &["passed", "failed"], Duration::from_secs(50))?;
+    ensure!(
+        observed["status"] == "passed",
+        "governed worker failed to read its source-bound archive"
+    );
     ensure!(
         failures.is_empty(),
         "unresponsive user surfaces: {}",

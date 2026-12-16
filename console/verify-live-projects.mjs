@@ -98,6 +98,15 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
     check(`No unavailable notice, speculative estimate or overflow remains for ${range}`,
       !await page.locator('.usage-unavailable-summary, [data-usage-loading-estimate]:visible').count() &&
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    if (range === '24h') {
+      const reloaded = await measure('usage', range, () => page.reload());
+      await page.locator('.usage-trend-row').waitFor({timeout});
+      await page.locator('[data-usage-loading]').waitFor({state:'hidden',timeout});
+      const current = await page.locator('.usage-metric .v').first().evaluate((element, count) =>
+        element.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}),
+      reloaded.totals.total_tokens);
+      check('Reload shows the provider total returned by the new Usage request', current);
+    }
   }
   for (const period of ['day','hour','week']) {
     const data = await measure('progress', period, () => period === 'day'
@@ -111,7 +120,41 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
       data.series.map(point => point.total_tokens));
     check(`Progress shows the measured tokens for each ${period} bucket`, matches);
   }
+  await verifyPerformanceReload({page, base, check, project, repository, timeout});
   check('No browser exceptions or horizontal overflow', errors === 0 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+}
+
+// Pin the cutoffs so a reload cannot silently switch to a different interval.
+// Period detail and lifetime totals are independent reads and may finish in either order.
+export async function verifyPerformanceReload({page, base, check, project, repository, timeout = 120000}) {
+  const end = Date.now();
+  const start = end - 7 * 86400000;
+  const params = new URLSearchParams({view:'performance',repository,range:'7d',from:start,to:end,recordedTo:end});
+  const url = `${base.href}#/projects/${project}?${params}`;
+  const observe = from => page.waitForResponse(async response => {
+    if (!response.ok() || new URL(response.url()).pathname !== '/api/v3/performance.overview') return false;
+    const request = response.request().postDataJSON();
+    if (request.repository_id !== repository || request.window_start_ms !== from || request.window_end_ms !== end ||
+        Boolean(request.totals_only) !== (from === 0)) return false;
+    const {data} = await response.json();
+    const coverage = data?.usage?.coverage ?? data?.coverage;
+    return data?.repository_id === repository && data.window_start_ms === from && data.window_end_ms === end &&
+      coverage?.available_collectors > 0 && !coverage.loading && !coverage.snapshot?.refresh_failed &&
+      data.total_tokens?.measured > 0 && (from === 0 || data.usage?.totals?.total_tokens === data.total_tokens.measured);
+  }, {timeout});
+  for (const action of ['open', 'reload']) {
+    const [period, lifetime] = await Promise.all([observe(start), observe(0), action === 'open' ? page.goto(url) : page.reload()]);
+    for (const [field, response] of [['period-total', period], ['lifetime', lifetime]]) {
+      const {data} = await response.json();
+      const match = await page.waitForFunction(({field, count}) => {
+        const element = document.querySelector(`[data-performance-${field}] .performance-token-detail-button, [data-performance-${field}] .performance-token-value`);
+        return element && element.getBoundingClientRect().width > 0 && element.textContent.replace(/^≥\s*/, '') ===
+          window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1});
+      }, {field, count:data.total_tokens.measured}, {timeout});
+      check(`Performance shows the measured ${field} on ${action}`, await match.jsonValue());
+      await match.dispose();
+    }
+  }
 }
 
 export async function verifyLiveProjects({root,out,base,request,check,checks}) {

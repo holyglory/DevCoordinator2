@@ -30,6 +30,8 @@ struct FreezingContext {
     edge_dropins: Vec<SnapshotEntry>,
     native_sha256: Option<String>,
     edge_source_before_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serving_edge: Option<native_window::ServingEdge>,
 }
 
 pub(super) fn require_freezing(snapshot: &InstallationSnapshot) -> Result<(), String> {
@@ -164,6 +166,7 @@ pub(super) fn capture_freezing(
     config: &HostCutoverConfig,
     manifest: &InstallManifest,
     native: bool,
+    serving_edge: Option<native_window::ServingEdge>,
     targets: &[&Path],
     runner: &dyn CommandRunner,
     owner: (u32, u32),
@@ -227,6 +230,7 @@ pub(super) fn capture_freezing(
         edge_env: config.edge_env.clone(),
         prior_manifest: config.installed_manifest.clone(),
         native,
+        serving_edge,
         targets: targets.iter().map(|p| p.to_path_buf()).collect(),
         dropins,
         edge_dropins,
@@ -402,12 +406,44 @@ pub(super) fn resume_freezing(
         runner,
         owner,
     )?;
-    for (unit, path, optional) in [
-        (&config.edge_unit, &context.edge_fragment, true),
-        (&config.daemon_unit, &context.daemon_fragment, no_prior),
-    ] {
-        stop_bound_unit(&config.systemctl, runner, unit, path, optional)?;
+    // Older transactions and full-stop rehearsals retain paired recovery. A
+    // surviving native gateway stays online only when it is the captured process.
+    let serving =
+        match context.serving_edge {
+            Some(expected) if context.native => {
+                match native_window::ServingEdge::observe(
+                    &config.systemctl,
+                    runner,
+                    &config.edge_unit,
+                    &context.edge_fragment,
+                )? {
+                    Some(observed) if observed == expected => true,
+                    None => false,
+                    _ => return Err(
+                        "the original edge process changed during freezing; preserve the guards"
+                            .into(),
+                    ),
+                }
+            }
+            None => false,
+            _ => return Err("a legacy transaction cannot retain a serving edge".into()),
+        };
+    if !serving {
+        stop_bound_unit(
+            &config.systemctl,
+            runner,
+            &config.edge_unit,
+            &context.edge_fragment,
+            true,
+        )?;
     }
+    stop_bound_unit(
+        &config.systemctl,
+        runner,
+        &config.daemon_unit,
+        &context.daemon_fragment,
+        no_prior,
+    )?;
     unchanged_effective(snapshot, &config.systemctl, runner, owner.0)?;
     if context.native {
         let source =
@@ -463,6 +499,16 @@ pub(super) fn resume_freezing(
     unchanged(snapshot, owner.0)?;
     unchanged_effective(snapshot, &config.systemctl, runner, owner.0)?;
     validate_freezing_source(config, snapshot, runner, owner)?;
+    if serving
+        && native_window::ServingEdge::observe(
+            &config.systemctl,
+            runner,
+            &config.edge_unit,
+            &context.edge_fragment,
+        )? != context.serving_edge
+    {
+        return Err("original edge process changed before guarded recovery".into());
+    }
     restore_socket(&config.runtime_dir, &config.socket_path)?;
     release_services(
         &config.transaction_dir,
@@ -477,7 +523,9 @@ pub(super) fn resume_freezing(
         (&config.edge_unit, &context.edge_fragment),
     ] {
         if exists(path)? {
-            run_systemctl(runner, &config.systemctl, &["restart", unit])?;
+            if !serving || unit != &config.edge_unit {
+                run_systemctl(runner, &config.systemctl, &["restart", unit])?;
+            }
             run_systemctl(runner, &config.systemctl, &["is-active", "--quiet", unit])?;
         }
     }
@@ -504,7 +552,7 @@ struct Receipt {
     absent_source: bool,
 }
 
-fn command(
+pub(super) fn command(
     runner: &dyn CommandRunner,
     program: &Path,
     args: Vec<OsString>,
@@ -595,7 +643,7 @@ fn owned(path: &Path, owner: u32, private: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn exists(path: &Path) -> Result<bool, String> {
+pub(super) fn exists(path: &Path) -> Result<bool, String> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -886,6 +934,15 @@ pub(super) fn stop_services(
     runner: &dyn CommandRunner,
     owner: (u32, u32),
 ) -> Result<(), String> {
+    freeze_services(config, runner, owner, None)
+}
+
+pub(super) fn freeze_services(
+    config: &HostCutoverConfig,
+    runner: &dyn CommandRunner,
+    owner: (u32, u32),
+    serving_edge: Option<native_window::ServingEdge>,
+) -> Result<(), String> {
     let no_prior = !exists(&config.installed_manifest)? && !exists(&config.daemon_unit_path)?;
     apply(
         &config.transaction_dir,
@@ -904,13 +961,31 @@ pub(super) fn stop_services(
         runner,
         owner,
     )?;
-    for (unit, path, optional) in [
-        (&config.edge_unit, &config.edge_unit_path, true),
-        (&config.daemon_unit, &config.daemon_unit_path, no_prior),
-    ] {
-        stop_bound_unit(&config.systemctl, runner, unit, path, optional)?;
+    if let Some(edge) = serving_edge {
+        edge.require_same(config, runner)?;
+    } else {
+        stop_edge(config, runner)?;
     }
-    Ok(())
+    stop_bound_unit(
+        &config.systemctl,
+        runner,
+        &config.daemon_unit,
+        &config.daemon_unit_path,
+        no_prior,
+    )
+}
+
+pub(super) fn stop_edge(
+    config: &HostCutoverConfig,
+    runner: &dyn CommandRunner,
+) -> Result<(), String> {
+    stop_bound_unit(
+        &config.systemctl,
+        runner,
+        &config.edge_unit,
+        &config.edge_unit_path,
+        true,
+    )
 }
 
 pub(super) fn edge_transaction(transaction: &Path) -> PathBuf {

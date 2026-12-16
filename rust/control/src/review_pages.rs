@@ -45,8 +45,10 @@ impl ReviewService {
         tokens_only: bool,
     ) -> Result<ReviewUsage, ProtocolError> {
         let limit = params.outcome_limit.unwrap_or(8);
-        if !(1..=50).contains(&limit) {
-            return Err(invalid("Outcome limit must be between 1 and 50"));
+        if !(1..=MAX_OUTCOME_LIMIT).contains(&limit) {
+            return Err(invalid(&format!(
+                "Outcome limit must be between 1 and {MAX_OUTCOME_LIMIT}"
+            )));
         }
         let scope = serde_json::to_string(&(
             &params.repository_id,

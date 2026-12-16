@@ -1,5 +1,6 @@
-//! Operator-reviewed preservation for the single, pre-fix failed-first-apply shape.
-//! Disk contract v1 (also used by root_acceptance):
+//! Operator-reviewed preservation for a failed first Compose apply (v1) and
+//! an explicitly superseded, detached private process (v2).
+//! Disk contracts (also used by root_acceptance):
 //! <state_dir>/deployments/.legacy-removal/<deployment_id>.json (root:root 0600)
 //! <state_dir>/deployments/.legacy-removal/<deployment_id>.sha256 (same; 64 lower
 //! hexadecimal SHA-256 characters plus LF, hashing the exact JSON bytes).
@@ -22,10 +23,59 @@ struct Request {
     source_revision: String,
     deployment_spec_sha256: String,
     evidence: Evidence,
+    #[serde(default, deserialize_with = "present_handover")]
+    handover: Option<Handover>,
     parents: Vec<Pin>,
     native: Pin,
     backing: Pin,
     shortcut: Pin,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Handover {
+    predecessor_generation: u32,
+    successors: Vec<Successor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Successor {
+    deployment_id: String,
+    generation: u32,
+    commit: String,
+    transition_sha256: String,
+}
+
+fn present_handover<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Handover>, D::Error> {
+    Handover::deserialize(d).map(Some)
+}
+
+impl Handover {
+    fn guard(&self, id: &str) -> io::Result<devcoordinator2_api::params::SupersededDeployment> {
+        let mut seen = BTreeSet::from([id]);
+        if self.predecessor_generation == 0
+            || !(1..=16).contains(&self.successors.len())
+            || self.successors.iter().any(|next| {
+                !crate::deployments::retirement::valid_id(&next.deployment_id)
+                    || !seen.insert(next.deployment_id.as_str())
+                    || next.generation == 0
+                    || !hex(&next.commit, 40)
+                    || !hex(&next.transition_sha256, 64)
+            })
+        {
+            return Err(conflict("invalid reviewed process handover chain"));
+        }
+        let last = self
+            .successors
+            .last()
+            .ok_or_else(|| conflict("missing serving successor"))?;
+        Ok(devcoordinator2_api::params::SupersededDeployment {
+            expected_generation: self.predecessor_generation,
+            successor_deployment_id: last.deployment_id.clone(),
+            successor_generation: last.generation,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,8 +283,10 @@ impl Review {
         }
         let request: Request = serde_json::from_slice(&bytes)
             .map_err(|_| conflict("invalid legacy preservation request"))?;
-        if request.version != 1
-            || request.deployment_id != id
+        if !matches!(
+            (request.version, &request.handover),
+            (1, None) | (2, Some(_))
+        ) || request.deployment_id != id
             || !hex(&request.source_revision, 40)
             || request.source_revision != crate::SOURCE_COMMIT
             || !hex(&request.deployment_spec_sha256, 64)
@@ -282,6 +334,7 @@ impl Review {
 /// there is no adoption marker or authority to traverse backing contents.
 pub(in crate::deployments) struct Proof {
     review: Review,
+    _intermediate_guards: Vec<crate::deployments::BusyGuard>,
     project: PathBuf,
     parents: BTreeMap<PathBuf, File>,
     pub(in crate::deployments) native: Option<File>,
@@ -372,6 +425,7 @@ impl Proof {
         let native = directory(native)?;
         let proof = Self {
             review,
+            _intermediate_guards: vec![],
             project: project.into(),
             parents,
             native,
@@ -532,6 +586,7 @@ impl Deployments {
         &self,
         target: &DeploymentTarget,
         allowed: bool,
+        retiring: Option<&devcoordinator2_api::params::SupersededDeployment>,
     ) -> Result<Option<Proof>, ProtocolError> {
         if !allowed {
             return Ok(None);
@@ -541,13 +596,30 @@ impl Deployments {
         else {
             return Ok(None);
         };
+        let handover = review.request.handover.as_ref();
+        let guard = handover
+            .map(|h| h.guard(&target.deployment_id))
+            .transpose()
+            .map_err(protocol)?;
+        if guard.as_ref() != retiring {
+            return Err(protocol(conflict(
+                "the removal request must match the reviewed handover",
+            )));
+        }
+        let mut intermediate_guards = Vec::new();
+        if let Some(handover) = handover {
+            for hop in handover.successors.iter().rev().skip(1) {
+                intermediate_guards.push(self.acquire_busy(&hop.deployment_id)?);
+            }
+        }
         let runtime = self.project_runtime(target)?;
         let project = runtime.project.ok_or_else(|| {
             protocol(conflict("legacy preservation requires one managed project"))
         })?;
         self.check_legacy_target(target, &review)?;
-        let proof =
+        let mut proof =
             Proof::new(review, &project, &runtime.native, &target.worktree).map_err(protocol)?;
+        proof._intermediate_guards = intermediate_guards;
         self.recheck_legacy_runtime(target, &proof)?;
         proof
             .rename(&proof.review.request.backing, &proof.saved_backing)
@@ -590,10 +662,13 @@ impl Deployments {
         review: &Review,
     ) -> Result<(), ProtocolError> {
         let r = &review.request;
+        let process = r.handover.is_some();
         let fail = || {
-            protocol(conflict(
-                "legacy preservation supports only a stopped private first-apply Compose worker without consumers",
-            ))
+            protocol(conflict(if process {
+                "reviewed process retirement requires an exact detached, stopped owner and a verified serving successor"
+            } else {
+                "legacy preservation supports only a stopped private first-apply Compose worker without consumers"
+            }))
         };
         let row = self.store.get(&target.deployment_id)?.ok_or_else(fail)?;
         let specs = &target.specification.components;
@@ -608,11 +683,11 @@ impl Deployments {
             || row.name != target.specification.name
             || row.source != "worktree"
             || target.source != "worktree"
-            || row.state != "stopped"
+            || (!process && row.state != "stopped")
             || row.public
             || row.domain.is_some()
             || row.domain_override.is_some()
-            || row.current_generation.is_some()
+            || (!process && row.current_generation.is_some())
             || row.previous_generation.is_some()
             || sha(row.spec_json.as_bytes()) != r.deployment_spec_sha256
             || target.specification.public
@@ -626,16 +701,37 @@ impl Deployments {
         {
             return Err(fail());
         }
-        // Failed first-apply cleanup retains its receipt, even though neither
-        // deployment pointer ever selected a successful generation. The source
-        // checkout is evidence here, never a disposable generation directory.
+        // The source checkout is evidence, never a disposable generation
+        // directory. A process review must match every transition up to the
+        // exact live successor while all those identities are held.
+        if let Some(handover) = &r.handover {
+            let guard = handover.guard(&row.deployment_id).map_err(protocol)?;
+            self.check_supersession(target, &guard)?;
+            for hop in &handover.successors {
+                let next = self.store.get(&hop.deployment_id)?.ok_or_else(fail)?;
+                let retained = self
+                    .store
+                    .generation(&hop.deployment_id, hop.generation)?
+                    .ok_or_else(fail)?;
+                if next.repository_id != row.repository_id
+                    || next.source != "worktree"
+                    || next.created_by_uid != row.created_by_uid
+                    || next.current_generation != Some(hop.generation)
+                    || retained.state != "current"
+                    || retained.dirty
+                    || retained.commit_hash.as_deref() != Some(hop.commit.as_str())
+                {
+                    return Err(fail());
+                }
+            }
+        }
         let generations = self.store.generations(&target.deployment_id)?;
         let [generation] = generations.as_slice() else {
             return Err(fail());
         };
         if generation.deployment_id != row.deployment_id
-            || generation.number != 1
-            || generation.state != "failed"
+            || generation.number != r.handover.as_ref().map_or(1, |h| h.predecessor_generation)
+            || generation.state != if process { "current" } else { "failed" }
             || generation.dirty
             || !absolute(&generation.path)
             || generation.path != target.worktree
@@ -680,9 +776,10 @@ impl Deployments {
         };
         if spec.name != r.component
             || component.name != r.component
-            || component.kind != "compose"
-            || spec.kind != ComponentKind::Compose
-            || spec.compose_files.len() != 1
+            || (!process
+                && (component.kind != "compose"
+                    || spec.kind != ComponentKind::Compose
+                    || spec.compose_files.len() != 1))
             || spec.wants_port
             || spec.route
             || spec.shared_from.is_some()
@@ -692,19 +789,20 @@ impl Deployments {
             || !spec.depends_on.is_empty()
             || component.state != "stopped"
             || component.desired_state != "stopped"
-            || !first_attempt_generation
-            || component.restarts != 0
-            || !matches!(
-                (
-                    component.binding_kind.as_deref(),
-                    component.binding_identity.as_deref()
-                ),
-                (None, None) | (Some("compose"), Some(_))
-            )
-            || component
-                .binding_identity
-                .as_ref()
-                .is_some_and(|id| id != &project)
+            || (!process
+                && (!first_attempt_generation
+                    || component.restarts != 0
+                    || !matches!(
+                        (
+                            component.binding_kind.as_deref(),
+                            component.binding_identity.as_deref()
+                        ),
+                        (None, None) | (Some("compose"), Some(_))
+                    )
+                    || component
+                        .binding_identity
+                        .as_ref()
+                        .is_some_and(|id| id != &project)))
         {
             return Err(fail());
         }

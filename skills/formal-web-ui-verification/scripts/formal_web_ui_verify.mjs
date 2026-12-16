@@ -3006,7 +3006,9 @@ function pageVerifier() {
     right: round(rect.right),
     bottom: round(rect.bottom),
   });
-  const textOf = (el) => (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+  // An empty innerText is a real measurement. Falling back to textContent in
+  // that case fabricates a label from children that are not being rendered.
+  const textOf = (el) => (el.innerText ?? el.textContent ?? "").replace(/\s+/g, " ").trim();
   const snippet = (el) => {
     // Native form-control text may be typed, selected, or otherwise sensitive.
     // Findings identify the control without serializing its value, placeholder,
@@ -4086,8 +4088,21 @@ function pageVerifier() {
     }
   }
 
+  // A widget can place its painted surface over an empty keyboard region.
+  // Limit this to plain containers with no ink. Keep native controls and
+  // actionable roles, and do not infer invisibility from a child's box size.
+  const emptyFocusRegion = (el) => {
+    if (!el.matches("div[tabindex],span[tabindex]") || el.isContentEditable || el.shadowRoot) return false;
+    if (!["", "generic", "group", "region"].includes(el.getAttribute("role") ?? "")) return false;
+    if (hasDirectText(el) || textOf(el) || Array.from(el.children).some(child => cs(child).display !== "none")) return false;
+    const style = cs(el);
+    if (parseCssColor(style.backgroundColor)?.a !== 0 || style.backgroundImage !== "none" ||
+        style.boxShadow !== "none" || style.outlineStyle !== "none" || style.borderImageSource !== "none" ||
+        style.backdropFilter !== "none" || style.borderWidth !== "0px") return false;
+    return ["::before", "::after"].every(pseudo => ["none", "normal"].includes(getComputedStyle(el, pseudo).content));
+  };
   const occlusionCandidates = [
-    ...candidates.filter((el) => isControl(el) && !overlapReason(el) && !complexArtifactContext(el)),
+    ...candidates.filter((el) => isControl(el) && !overlapReason(el) && !complexArtifactContext(el) && !emptyFocusRegion(el)),
     ...candidates.filter((el) => !isControl(el) && isLeafText(el) && !overlapReason(el) && !complexArtifactContext(el)),
   ].slice(0, 400);
   const originalScroll = { x: window.scrollX, y: window.scrollY };
@@ -4960,6 +4975,7 @@ async function installRenderedPerformanceObserver(page) {
 
 async function waitForLcpObserverDelivery(page) {
   return page.evaluate(async () => {
+    if (!globalThis.__FORMAL_WEB_UI_PERFORMANCE__?.lcpSupported) return false;
     const images = [...document.images].filter((image) => {
       const rect = image.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
@@ -4998,7 +5014,8 @@ async function waitForLcpObserverDelivery(page) {
         if (count === lastCount) stableFrames += 1;
         else stableFrames = 0;
         lastCount = count;
-        if (frames >= 3 && stableFrames >= 2) finish(true);
+        // A stable count of zero can just be a blank shell before first paint.
+        if (count > 0 && frames >= 3 && stableFrames >= 2) finish(true);
         else frame = requestAnimationFrame(check);
       };
       frame = requestAnimationFrame(check);

@@ -327,6 +327,9 @@ candidate preliminary or blocked.
      and outcome (`completed`, `timed_out`, or `failed`), including failed
      initial readiness, interaction readiness, and observations after an action
      fails. A failed wait must preserve preceding wait evidence.
+   - A navigation continuation must reach the declared origin and match the
+     pathname and exact encoded query in `expectedPath`. Check the destination
+     after a full page load or a same-document history change.
    - Rendered-navigation performance is measured from the browser's Navigation
      Timing entry and a buffered LCP observer installed before navigation. The
      defaults are `TTFB < 10 ms` for localhost/loopback targets and `LCP < 800
@@ -334,9 +337,9 @@ candidate preliminary or blocked.
      or a target/state override when the product prescribes different limits;
      set `ttfbLocalOnly: false` to apply its TTFB threshold to non-local targets.
      LCP here is document navigation LCP, not post-interaction latency.
-     Waiting for painting callbacks has a one-second ceiling. Suspended
-     callbacks produce an unavailable LCP value;
-     a partial earlier value must not be reported as a completed measurement.
+     The observer must deliver a real LCP entry before stable frames count.
+     Waiting for painting callbacks has a one-second ceiling. A missing entry
+     or suspended callbacks leave LCP unavailable and coverage incomplete.
    - A target may declare `breakpointProfile` with `breakpoints`, `height`, and
      optional `name`/`baseViewport`. Each breakpoint adds exactly width−1,
      width, and width+1 for that target. Equivalent configured/profile cells
@@ -510,6 +513,10 @@ Critical findings by default:
   checks. `strictTruncation` continues to reject the ellipsis.
 - Unrelated overlap/occlusion of meaningful text or controls: fully covered
   (`occluded`) or covered on ≥60% of sampled points (`partially-occluded`).
+  Skip only the visual occlusion check for a transparent, unpainted keyboard
+  region with no rendered content. Hidden helper text does not give it a
+  visible label. Native and custom controls, painted decoration and visible
+  children still receive this check.
   Every candidate starts from the verification state's original document and
   inner-scroll positions, including open shadow roots. Probes restore those
   exact coordinates after each candidate and on failure, without smooth-scroll

@@ -1315,19 +1315,16 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 Ok(result)
             };
     DeploymentRemove => {
-                let result = self.deployments.remove(
-                    params.path.as_deref(),
-                    params.name.as_deref(),
-                    params.deployment_id.as_deref(),
-                    params.delete_data,
-                    caller,
-                )?;
+                let result = self.deployments.remove_request(&params, caller)?;
                 self.health.sampler().request_storage();
-                self.notify(
-                    TelegramEvent::new("deployment.removed")
-                        .with("deployment_id", result.deployment_id.clone())
-                        .with("data_deleted", result.data_deleted),
-                );
+                self.storage.deployment_removed();
+                if result.removed {
+                    self.notify(
+                        TelegramEvent::new("deployment.removed")
+                            .with("deployment_id", result.deployment_id.clone())
+                            .with("data_deleted", result.data_deleted),
+                    );
+                }
                 Ok(result)
             };
     DeploymentSetDomain => {
@@ -2218,30 +2215,31 @@ impl OperationExecutor for ControlPlane {
             if operation == "test.admission.wait" {
                 let request: params::TestAdmissionWait = decode(authorization.params)?;
                 let deadline = parse_deadline(&request.deadline_at)?;
-                let runtime = self.tests.admission_runtime_dir();
                 let tests = self.tests.clone();
                 return Ok(Box::pin(async move {
-                    let admission_wait = tokio::time::timeout_at(
-                        deadline,
-                        crate::test_admission::wait_for_admission_open(runtime),
-                    );
-                    match admission_wait.await {
-                        Ok(Ok(())) => {
-                            wait.blocking(move || encode(tests.admission_status()?))
-                                .await
+                    tokio::time::timeout_at(deadline, async {
+                        loop {
+                            tests.wait_for_admission_open().await?;
+                            let slots = wait.wait_for_start_slot().await?;
+                            let observer = tests.clone();
+                            let mut status =
+                                wait.blocking(move || observer.admission_status()).await?;
+                            // Another drain may have started while waiting for capacity.
+                            if status.state == "open" {
+                                status.start_request_slots_available = slots;
+                                return encode(status);
+                            }
                         }
-                        Ok(Err(error)) => Err(ProtocolError::new(
-                            ErrorCode::InternalError,
-                            "test admission watcher failed",
-                        )
-                        .with_detail(error.to_string())),
-                        Err(_) => Err(wait_deadline_error(
-                            "test admission is still draining",
-                            Some("draining".into()),
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(wait_deadline_error(
+                            "test admission or request capacity is still unavailable",
                             None,
                             None,
-                        )),
-                    }
+                            None,
+                        ))
+                    })
                 }) as crate::daemon::DeferredOperation);
             }
             if operation == "test.wait" {

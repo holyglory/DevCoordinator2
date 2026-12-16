@@ -7,6 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub const EXECUTOR_SCHEMA: u8 = 2;
+/// Executor infrastructure failure, distinct from a failed check (exit 1).
+/// The service can still publish a cause if its non-root executor cannot
+/// write another byte of the report.
+pub const STORAGE_EXHAUSTED_EXIT: i32 = 74;
 /// Maximum finite budget accepted for a governed test or check.
 ///
 /// Long scientific simulations may need more than the historical six-hour

@@ -99,9 +99,7 @@ pub async fn call(
     } else if let Some(reply_seconds) = response_timeout {
         timeout(Duration::from_secs(reply_seconds), read)
             .await
-            .map_err(|_| {
-                ProtocolError::new(ErrorCode::DaemonUnavailable, "daemon response timed out")
-            })?
+            .map_err(|_| response_timeout_error(&request, "daemon response timed out"))?
             .map_err(transport_error)?;
     } else {
         read.await.map_err(transport_error)?;
@@ -119,6 +117,39 @@ pub async fn call(
         ));
     }
     decode_bridge_response(&response, &request.id)
+}
+
+fn response_timeout_error(request: &RequestEnvelope, message: &str) -> ProtocolError {
+    use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
+    let error = ProtocolError::new(ErrorCode::DaemonUnavailable, message);
+    if !matches!(
+        request.operation.as_str(),
+        "test.artifact.catalog" | "test.artifact.file"
+    ) {
+        return error;
+    }
+    let mut guidance = Guidance::transient(message, "artifact_response_timeout");
+    guidance.retryable = true;
+    guidance.waitable = false;
+    guidance.run_id = request
+        .params
+        .get("run_id")
+        .and_then(Value::as_str)
+        .filter(|id| crate::test_state::validate_run_id(id).is_ok())
+        .map(str::to_owned);
+    guidance.options.push(RecoveryOption {
+        id: "retry-retained-artifact-read".into(),
+        action: Action::Retry,
+        operation: Some(request.operation.clone()),
+        effect: "Retry the same read with the original run, check, manifest and offset. The read cannot launch or replace a test.".into(),
+        target: guidance.run_id.clone(),
+        cost: Some("bounded by the artifact read deadline".into()),
+        risk: Some("none".into()),
+        prerequisites: vec![],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    error.with_recovery(guidance)
 }
 
 pub(crate) fn is_passive_wait_operation(operation: &str) -> bool {
@@ -217,8 +248,8 @@ async fn call_via_sandbox_bridge(
             Err(error) => return Err(bridge_error("cannot read sandbox bridge response", error)),
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(ProtocolError::new(
-                ErrorCode::DaemonUnavailable,
+            return Err(response_timeout_error(
+                request,
                 "sandbox bridge response timed out; re-query accepted operations",
             ));
         }
@@ -370,6 +401,35 @@ mod tests {
         bridge.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn governed_catalog_reads_have_a_bounded_evidence_deadline_and_exact_retry() {
+        for seconds in [11, 21] {
+            let run = "t20261212T073106Z-a7cb24";
+            let result = delayed_reply(
+                "test.artifact.catalog",
+                serde_json::json!({"path":"/private/worktree","check":"main","run_id":run}),
+                seconds,
+                seconds == 11,
+            )
+            .await;
+            if seconds == 11 {
+                assert!(result.unwrap().is_ok());
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+                assert!(!format!("{error:?}").contains("/private/worktree"));
+                let guidance = error.recovery.unwrap();
+                assert!(guidance.retryable && !guidance.waitable);
+                assert_eq!(guidance.run_id.as_deref(), Some(run));
+                assert_eq!(guidance.state.as_deref(), Some("artifact_response_timeout"));
+                assert_eq!(
+                    guidance.options[0].operation.as_deref(),
+                    Some("test.artifact.catalog")
+                );
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deployment_waits_for_the_result_beyond_the_ordinary_deadline() {
         let temporary = tempfile::tempdir().unwrap();
@@ -516,6 +576,57 @@ mod tests {
         assert_eq!(recovery.options[0].operation.as_deref(), Some("test.wait"));
     }
 
+    async fn delayed_reply(
+        operation: &'static str,
+        params: Value,
+        delay_seconds: u64,
+        succeeds: bool,
+    ) -> Result<ResponseEnvelope, ProtocolError> {
+        let temporary = tempfile::tempdir().unwrap();
+        let socket = temporary.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+        let (response_sender, response_receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut encoded = String::new();
+            stream.read_line(&mut encoded).await.unwrap();
+            let request: RequestEnvelope = serde_json::from_str(&encoded).unwrap();
+            let mut finished = Vec::new();
+            stream.read_to_end(&mut finished).await.unwrap();
+            ready_sender.send(()).unwrap();
+            response_receiver.await.unwrap();
+            let response =
+                ResponseEnvelope::success(request.id, serde_json::json!({"partial":true})).unwrap();
+            let _ = stream
+                .get_mut()
+                .write_all(&serde_json::to_vec(&response).unwrap())
+                .await;
+        });
+        let pending = tokio::spawn(async move {
+            call(&socket, operation, params, ClientContext::default()).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), ready_receiver)
+            .await
+            .expect("client must reach the mock transport")
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(delay_seconds)).await;
+        let result = if succeeds {
+            tokio::time::resume();
+            response_sender.send(()).unwrap();
+            pending.await.unwrap()
+        } else {
+            let result = pending.await.unwrap();
+            tokio::time::resume();
+            response_sender.send(()).unwrap();
+            result
+        };
+        server.await.unwrap();
+        result
+    }
+
     #[tokio::test]
     async fn review_reply_budget_is_bounded_without_extending_receipt_lookups() {
         for (operation, delay_seconds, succeeds) in [
@@ -547,49 +658,7 @@ mod tests {
                 }),
                 _ => unreachable!(),
             };
-            let temporary = tempfile::tempdir().unwrap();
-            let socket = temporary.path().join("daemon.sock");
-            let listener = UnixListener::bind(&socket).unwrap();
-            let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
-            let (response_sender, response_receiver) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = BufReader::new(stream);
-                let mut encoded = String::new();
-                stream.read_line(&mut encoded).await.unwrap();
-                let request: RequestEnvelope = serde_json::from_str(&encoded).unwrap();
-                let mut finished = Vec::new();
-                stream.read_to_end(&mut finished).await.unwrap();
-                ready_sender.send(()).unwrap();
-                response_receiver.await.unwrap();
-                let response =
-                    ResponseEnvelope::success(request.id, serde_json::json!({"partial":true}))
-                        .unwrap();
-                let _ = stream
-                    .get_mut()
-                    .write_all(&serde_json::to_vec(&response).unwrap())
-                    .await;
-            });
-            let pending = tokio::spawn(async move {
-                call(&socket, operation, params, ClientContext::default()).await
-            });
-            tokio::time::timeout(Duration::from_secs(2), ready_receiver)
-                .await
-                .expect("client must reach the mock transport")
-                .unwrap();
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(delay_seconds)).await;
-            let result = if succeeds {
-                tokio::time::resume();
-                response_sender.send(()).unwrap();
-                pending.await.unwrap()
-            } else {
-                let result = pending.await.unwrap();
-                tokio::time::resume();
-                response_sender.send(()).unwrap();
-                result
-            };
-            server.await.unwrap();
+            let result = delayed_reply(operation, params, delay_seconds, succeeds).await;
             assert_eq!(
                 result.is_ok(),
                 succeeds,

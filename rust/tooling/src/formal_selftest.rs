@@ -2433,6 +2433,14 @@ fn run_performance_phase(root: &Path, work: &Path, timeout: Duration) -> Result<
                 "<h1>Static page with suspended painting callbacks</h1><script>window.requestAnimationFrame=()=>0</script>",
                 "",
             )),
+            "/delayed-first-paint" => HttpResponse::html(html_page(
+                r#"<h1></h1><script>
+                addEventListener('load', () => setTimeout(() => {
+                    document.querySelector('h1').textContent = 'First visible content';
+                }, 300));
+                </script>"#,
+                "",
+            )),
             "/no-lcp" => HttpResponse::html(html_page(
                 "<input aria-label='Name' style='width:320px;height:52px'>",
                 "",
@@ -2616,6 +2624,26 @@ fn run_performance_phase(root: &Path, work: &Path, timeout: Duration) -> Result<
             "suspended painting callbacks did not produce an unavailable LCP measurement".into(),
         );
     }
+    // A blank app shell can paint several frames before it has an LCP candidate.
+    // Exercise the real observer, including the original navigation clock.
+    let mut first_paint = performance_target(root, format!("{base}/delayed-first-paint"));
+    first_paint.insert("performance".into(), json!({"ttfbMs":10000,"lcpMs":800}));
+    let delayed = run_verifier(
+        root,
+        &performance_config(root, vec![Value::Object(first_paint)]),
+        &work.join("delayed-first-paint"),
+        &[0, 1],
+        timeout,
+        &[],
+    )?;
+    let lcp = &delayed["pages"][0]["metrics"]["performance"]["lcp"];
+    let Some(value) = lcp["valueMs"].as_f64() else {
+        return Err("LCP observer stopped before the first delayed paint".into());
+    };
+    if value < 250.0 || lcp["status"] != if value < 800.0 { "pass" } else { "fail" } {
+        return Err("delayed LCP lost its navigation clock or threshold".into());
+    }
+
     let mut unavailable_target = performance_target(root, format!("{base}/no-lcp"));
     unavailable_target.insert(
         "performance".to_owned(),
@@ -2629,14 +2657,18 @@ fn run_performance_phase(root: &Path, work: &Path, timeout: Duration) -> Result<
         timeout,
         &[],
     )?;
-    if !unavailable["findings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|finding| {
-            finding["rule"] == "performance-metric-unavailable"
-                && finding.pointer("/evidence/metric") == Some(&json!("LCP"))
-        })
+    if unavailable.pointer("/formal/result") != Some(&json!("incomplete"))
+        || unavailable.pointer("/pages/0/metrics/performance/lcp/status")
+            != Some(&json!("unavailable"))
+        || unavailable.pointer("/pages/0/metrics/performance/lcp/valueMs") != Some(&Value::Null)
+        || !unavailable["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|finding| {
+                finding["rule"] == "performance-metric-unavailable"
+                    && finding.pointer("/evidence/metric") == Some(&json!("LCP"))
+            })
     {
         return Err("unavailable LCP was silently treated as a pass".to_owned());
     }
@@ -2648,7 +2680,7 @@ fn run_performance_phase(root: &Path, work: &Path, timeout: Duration) -> Result<
         serde_json::to_string(&module_url).map_err(|error| error.to_string())?
     );
     run_node_probe(root, &probe, timeout)?;
-    Ok(7)
+    Ok(8)
 }
 
 fn recursive_named_files(root: &Path, name: &str) -> Vec<PathBuf> {
@@ -5003,6 +5035,7 @@ const end = source.indexOf('\nasync function assessRenderedPerformance(', start)
 const wait = new Function(source.slice(start,end) + '; return waitForLcpObserverDelivery;')();
 const timers = [];
 globalThis.document = {{images:[]}};
+globalThis.__FORMAL_WEB_UI_PERFORMANCE__ = {{lcpSupported:true,entryCount:0}};
 globalThis.requestAnimationFrame = () => 1;
 globalThis.cancelAnimationFrame = () => {{}};
 globalThis.setTimeout = (callback) => {{timers.push(callback);return timers.length;}};
@@ -5018,6 +5051,10 @@ globalThis.requestAnimationFrame=callback=>{{frames.push(callback);return frames
 let delivered=false;
 wait({{evaluate:fn=>fn()}}).then(value=>{{delivered=value;}});
 await new Promise(setImmediate);
+for(let tick=0;tick<6 && frames.length;tick++) frames.shift()();
+await new Promise(setImmediate);
+if(delivered || !frames.length) throw new Error('an empty shell was treated as a completed paint');
+globalThis.__FORMAL_WEB_UI_PERFORMANCE__.entryCount=1;
 for(let tick=0;tick<32 && frames.length;tick++) frames.shift()();
 await new Promise(setImmediate);
 if(!delivered) throw new Error('delivered painting callbacks were incorrectly unavailable');

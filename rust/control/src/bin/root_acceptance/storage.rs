@@ -973,18 +973,61 @@ pub(super) fn cancellation_receipts(world: &mut World) -> Result<(), String> {
     if result["state"] != "cancelled" {
         failures.push(format!("cancelled operation ended as {}", result["state"]));
     }
-    if result["receipts"]
-        .as_array()
-        .is_none_or(|rows| rows.len() != 16)
-    {
+    if let Some(rows) = result["receipts"].as_array() {
+        if rows.len() != ids.len()
+            || ids
+                .iter()
+                .any(|id| rows.iter().filter(|row| row["artifact_id"] == *id).count() != 1)
+        {
+            failures.push("cancellation did not return one receipt per planned item".into());
+        }
+        let removed = rows.iter().filter(|row| row["status"] == "removed").count();
+        let cancelled = rows
+            .iter()
+            .filter(|row| row["status"] == "cancelled" && row["code"] == "cleanup_cancelled")
+            .count();
+        if cancelled != remaining || removed + remaining != ids.len() {
+            failures.push("cancellation receipts disagreed with the retained files".into());
+        }
+    } else {
         failures.push("cancellation omitted per-item receipts".into());
     }
     if remaining == 0 {
         failures.push("cancellation did not preserve remaining data".into());
     }
+    let rows_match = |world: &World, job: &Value| -> Result<bool, String> {
+        let Some(receipts) = job["receipts"].as_array() else {
+            return Ok(false);
+        };
+        let expected = receipts
+            .iter()
+            .enumerate()
+            .map(|(step, receipt)| json!([receipt["artifact_id"], step, receipt]))
+            .collect::<Vec<_>>();
+        let stored = world
+            .authority_connection()?
+            .query_row(
+                "SELECT COALESCE(jsonb_agg(jsonb_build_array(artifact_id,step,receipt_json)
+                         ORDER BY step),'[]'::jsonb)::text
+                 FROM storage_item_receipts WHERE job_id=$1",
+                [&id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(
+            serde_json::from_str::<Value>(&stored).map_err(|e| e.to_string())?
+                == Value::Array(expected),
+        )
+    };
+    if !rows_match(world, &result)? {
+        failures.push("persisted item receipts disagreed with the cancelled job".into());
+    }
     world.stop_daemon(false)?;
     world.start_daemon(None, None, None)?;
     let retained = mcp(world, "storage_job_status", json!({"job_id":id}))?;
+    if !rows_match(world, &retained)? {
+        failures.push("persisted cancellation receipts disagreed after restart".into());
+    }
     if retained["state"] != result["state"] || retained["receipts"] != result["receipts"] {
         failures.push("restart changed the cancellation receipt".into());
     }

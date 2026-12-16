@@ -441,6 +441,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
     let destination = fixture.checkout.join("public-translations");
     copy_translation_fixture(&source, &destination);
+    original_auth_catalogs(&fixture.checkout);
     // Real catalogs are larger than the generic 64 KiB Git command budget.
     let full_catalog = serde_json::json!({"app.title": "Circuits".repeat(32 * 1024)}).to_string();
     for (path, contents) in [
@@ -492,6 +493,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
             "add",
             "--",
             "public-translations",
+            "console/locales",
             "locales",
             "frontend",
             "retirement",
@@ -734,6 +736,45 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
         &fixture.fixture.repository,
         &["cat-file", "-e", &format!("{shared_history}^{{commit}}")],
     );
+}
+
+fn original_auth_catalogs(checkout: &Path) {
+    // Reconstruct the public version-1 resources at 8a2927a from their
+    // byte-identical renamed catalogs. Agent Hub was added after the rename.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
+    let destination = checkout.join("console/locales");
+    fs::create_dir_all(&destination).unwrap();
+    let manifest = fs::read_to_string(source.join("manifest.json"))
+        .unwrap()
+        .replace("/auth-messages.json", "/auth.json")
+        .replace(",\n        \"agent-hub\": [\n          \"en/agent-hub.json\"\n        ]", "")
+        .replace(",\n    \"agent-hub\": {\n      \"sourceLocale\": \"en\",\n      \"status\": \"source-only\"\n    }", "");
+    fs::write(destination.join("manifest.json"), &manifest).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["version"], 1);
+    let locales = manifest["locales"].as_array().unwrap();
+    assert_eq!(locales.len(), 47);
+    for locale in locales {
+        let tag = locale["tag"].as_str().unwrap();
+        let relative = format!("{tag}/auth.json");
+        assert_eq!(locale["files"]["auth"], serde_json::json!([relative]));
+        let bytes = fs::read(source.join(tag).join("auth-messages.json")).unwrap();
+        let mut messages: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let plural = messages
+            .as_object_mut()
+            .unwrap()
+            .remove("retrySeconds")
+            .unwrap();
+        assert_eq!(plural["argument"], "count");
+        let forms: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(plural["forms"].clone()).unwrap();
+        assert!(forms.contains_key("other"));
+        let messages: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(messages).unwrap();
+        assert!(messages.contains_key("openConsole") && messages.contains_key("signIn"));
+        fs::create_dir(destination.join(tag)).unwrap();
+        fs::write(destination.join(relative), bytes).unwrap();
+    }
 }
 
 fn copy_translation_fixture(source: &Path, destination: &Path) {
@@ -1189,6 +1230,13 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
         "credentials",
         "auth-credentials",
         "tracked-auth-credentials",
+        "auth-catalog-replaced-value",
+        "auth-catalog-unpublished",
+        "auth-catalog-masked",
+        "auth-catalog-missing",
+        "auth-manifest-invalid",
+        "auth-manifest-masked",
+        "auth-manifest-symlink",
         "tracked-private-messages",
         "tracked-credential-in-locale-file",
         "tracked-nested-locale-file",
@@ -1229,6 +1277,54 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                         &["commit", "-qm", "tracked credential fixture"],
                     );
                     git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                }
+            }
+            "auth-catalog-replaced-value"
+            | "auth-catalog-unpublished"
+            | "auth-catalog-masked"
+            | "auth-catalog-missing"
+            | "auth-manifest-invalid"
+            | "auth-manifest-masked"
+            | "auth-manifest-symlink" => {
+                let root = &fixture.checkout;
+                original_auth_catalogs(root);
+                let catalog = "console/locales/en/auth.json";
+                let manifest = "console/locales/manifest.json";
+                if scope == "auth-catalog-replaced-value" {
+                    let mut messages: serde_json::Value =
+                        serde_json::from_slice(&fs::read(root.join(catalog)).unwrap()).unwrap();
+                    messages["signIn"] = "fixture-secret-never-returned".into();
+                    fs::write(root.join(catalog), messages.to_string()).unwrap();
+                } else if scope == "auth-manifest-invalid" {
+                    fs::write(root.join(manifest), br#"{"version":2}"#).unwrap();
+                }
+                git(root, &["add", "--", "console/locales"]);
+                git(root, &["commit", "-qm", "authentication resource control"]);
+                if scope != "auth-catalog-unpublished" {
+                    git(root, &["push", "-q", "origin", "feature"]);
+                }
+                if matches!(
+                    scope,
+                    "auth-catalog-masked"
+                        | "auth-catalog-missing"
+                        | "auth-manifest-masked"
+                        | "auth-manifest-symlink"
+                ) {
+                    let relative = if scope.starts_with("auth-manifest") {
+                        manifest
+                    } else {
+                        catalog
+                    };
+                    git(root, &["update-index", "--skip-worktree", "--", relative]);
+                    let file = root.join(relative);
+                    fs::remove_file(&file).unwrap();
+                    match scope {
+                        "auth-catalog-missing" => {}
+                        "auth-manifest-symlink" => {
+                            std::os::unix::fs::symlink("en/auth.json", file).unwrap()
+                        }
+                        _ => fs::write(file, "fixture-secret-never-returned").unwrap(),
+                    }
                 }
             }
             "credential-in-npm-config"
@@ -1499,11 +1595,11 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
             "refs/tags/ancestry-*:refs/tags/ancestry-*",
         ],
     );
-    let missing = git(&remote, &["commit-tree", &tree, "-m", "remote only"]);
-    git(
-        &remote,
-        &["update-ref", "refs/tags/zzz-remote-only", &missing],
-    );
+    for number in 0..64 {
+        let name = format!("refs/tags/zzz-remote-only-{number:02}");
+        let missing = git(&remote, &["commit-tree", &tree, "-m", &name]);
+        git(&remote, &["update-ref", &name, &missing]);
+    }
     let blob = git(&clone, &["rev-parse", "HEAD:source.txt"]);
     git(&clone, &["tag", "local-blob", &blob]);
     fixture.fixture.database.transaction(|connection| {
@@ -1520,6 +1616,8 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
         .unwrap();
     let mut cursor = None;
     let mut steps = 0;
+    let mut history_steps = 0;
+    let mut last_commands = 0;
     loop {
         let budget = crate::storage::native::CheckoutReviewBudget {
             bytes: 256 * 1024,
@@ -1539,7 +1637,20 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
         {
             break;
         }
+        let progress = fixture.storage.checkout_review(job).unwrap().1.progress;
+        assert!(progress.git_commands >= last_commands);
+        if progress.phase.as_deref() == Some("git_history")
+            && progress.git_commands > last_commands
+            && progress.entries_hashed == 0
+        {
+            history_steps += 1;
+        }
+        last_commands = progress.git_commands;
     }
+    assert!(
+        history_steps > 1,
+        "Git checks must report progress before walking checkout contents"
+    );
     eprintln!("Completed the multi-root checkout review in {steps} maintenance steps");
     let plan = fixture
         .service
@@ -1886,12 +1997,15 @@ fn validate_legacy_first_target(
     let mut context = fixture.storage.context().unwrap();
     let mut reviewed = Vec::new();
     for target in stored.checkout_removal.unwrap().targets {
-        let (_, legacy) = fixture
+        let (_, mut legacy) = fixture
             .storage
             .backend
             .observe_checkout(&target.binding, target.integration, &context)
             .unwrap();
         assert!(legacy.member.is_none());
+        // Old plans contained only the raw Git digest. A fresh single-target
+        // observation now supplies a scoped proof that those plans never had.
+        legacy.linked_proof = None;
         reviewed.push((legacy.artifact_id.clone(), legacy));
     }
     context.checkout_removals.extend(reviewed);
@@ -1943,6 +2057,102 @@ fn reviewed_sibling_is_not_a_recovery_root_for_another_target() {
     );
     fixture.assert_rejected(fixture.start(&plan, None));
     assert!(fixture.checkout.exists() && second.exists());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
+    for changed in [
+        None,
+        Some("checkout_git_head_changed"),
+        Some("checkout_git_preservation_changed"),
+    ] {
+        let fixture = CheckoutFixture::new();
+        let review = queued_review(&fixture, "linked-history");
+        let job = &review.job.job_id;
+        fixture
+            .storage
+            .begin_checkout_review_for_fixture(job)
+            .unwrap();
+        let budget = crate::storage::native::CheckoutReviewBudget {
+            entries: 1,
+            ..Default::default()
+        };
+        let root = &fixture.fixture.repository;
+        let mut cursor = None;
+        let mut advanced = false;
+        let mut finished = false;
+        for _ in 0..256 {
+            let step = fixture
+                .storage
+                .execute_checkout_review_step(job, &mut cursor, budget);
+            match step {
+                Err(error) if changed.is_some() && advanced => {
+                    assert_eq!(Some(error.message.as_str()), changed);
+                    assert!(fixture.checkout.is_dir());
+                    assert!(fixture.storage.job(job).unwrap().plan_id.is_none());
+                    finished = true;
+                    break;
+                }
+                Err(error) => {
+                    panic!("unrelated main advancement invalidated the review: {error:?}")
+                }
+                Ok(true) => {
+                    assert!(changed.is_none() && advanced);
+                    let plan = fixture
+                        .service
+                        .checkout_remove_plan_status(
+                            removal::JobReference {
+                                project_id: "product".into(),
+                                job_id: job.clone(),
+                            },
+                            &caller(),
+                        )
+                        .unwrap()
+                        .plan
+                        .unwrap();
+                    assert!(plan.ready);
+                    // Revalidate the same preservation conditions again at removal.
+                    git(root, &["commit", "--allow-empty", "-qm", "later main"]);
+                    git(root, &["push", "-q", "origin", "main"]);
+                    let result = fixture.execute(fixture.start(&plan, None));
+                    assert!(result.targets[0].fully_removed, "{:?}", result.job);
+                    assert!(root.is_dir());
+                    finished = true;
+                    break;
+                }
+                Ok(false) => {}
+            }
+            if !advanced
+                && fixture
+                    .storage
+                    .checkout_review(job)
+                    .unwrap()
+                    .1
+                    .progress
+                    .entries_hashed
+                    > 0
+            {
+                git(root, &["commit", "--allow-empty", "-qm", "unrelated main"]);
+                git(root, &["push", "-q", "origin", "main"]);
+                if changed == Some("checkout_git_head_changed") {
+                    git(
+                        &fixture.checkout,
+                        &["commit", "--allow-empty", "-qm", "private feature"],
+                    );
+                } else if changed == Some("checkout_git_preservation_changed") {
+                    // Retain the local tracking ref but remove its actual
+                    // remote counterpart after the first observation.
+                    git(
+                        &fixture.fixture._temporary.path().join("remote.git"),
+                        &["update-ref", "-d", "refs/heads/feature"],
+                    );
+                }
+                advanced = true;
+            }
+        }
+        assert!(advanced && finished);
+    }
 }
 
 #[test]
