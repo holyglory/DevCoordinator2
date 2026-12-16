@@ -2,6 +2,7 @@
 mod builds;
 mod capacity;
 mod checkout_sources;
+mod cleanup;
 pub(crate) mod evidence;
 pub mod fs;
 pub(crate) mod lifecycle;
@@ -929,6 +930,8 @@ impl StorageService {
         }
         let records = self.plan_records(&p.artifact_ids)?;
         let (projected, projection_policies) = self.base_artifacts(&records)?;
+        let atomic = p.atomic.unwrap_or_else(|| caller.is_console());
+        let local_uid = (!caller.is_console() && !p.automatic).then_some(caller.uid);
         let mut visited = BTreeSet::new();
         let mut ordered = Vec::new();
         for id in &p.artifact_ids {
@@ -1006,6 +1009,11 @@ impl StorageService {
             if p.automatic && !row.automatic_eligible {
                 blockers.push("automatic_policy_not_due".into());
             }
+            let requires_revalidation =
+                local_uid.is_some() && blockers == ["checks_expired"] && cleanup::targeted(r);
+            if requires_revalidation {
+                blockers.clear();
+            }
             let policy = projection_policies
                 .get(&row.repository_id)
                 .ok_or_else(|| unavailable("artifact_policy_missing"))?;
@@ -1021,48 +1029,41 @@ impl StorageService {
                 effect: row.effect,
                 allocated_bytes: row.allocated_bytes,
                 blockers,
+                requires_revalidation,
             });
             bound.push(r.clone());
         }
-        let eligible = bound
-            .iter()
-            .zip(&items)
-            .filter(|(_, item)| item.blockers.is_empty())
-            .map(|(r, _)| r.resource_key.clone())
-            .collect::<BTreeSet<_>>();
-        let mut physical = BTreeSet::new();
-        let total = bound
-            .iter()
-            .zip(&items)
-            .filter(|(r, item)| {
-                item.blockers.is_empty()
-                    && !r.ancestor_keys.iter().any(|key| eligible.contains(key))
-                    && physical.insert(r.resource_key.clone())
-            })
-            .map(|(_, item)| item.allocated_bytes.unwrap_or(0))
-            .sum();
+        cleanup::mark_held_groups(&bound, &mut items, atomic);
+        let total = cleanup::reclaimable_bytes(&bound, &items);
         let now = self.now_ms();
         let public = api::CleanupPlan {
             plan_id: new_id("sp")?,
             created_at_ms: now,
             expires_at_ms: now + SAFETY_FRESH_MS,
-            ready: items.iter().all(|i| i.blockers.is_empty()),
+            ready: items.iter().any(|i| i.blockers.is_empty()),
+            atomic,
             items,
             reclaimable_bytes: total,
             automatic: p.automatic,
             includes_persistent_data: p.include_persistent_data,
         };
-        let plan = StoredPlan {
+        let mut plan = StoredPlan {
             public: public.clone(),
             records: bound,
             policies,
             checkout_removal: None,
+            local_uid,
+            storage_witnesses: BTreeMap::new(),
+            predecessor_id: None,
         };
         let id = public.plan_id.clone();
-        let encoded = json(&plan)?;
         let actor = caller.actor();
         self.database
             .call(move |c| {
+                if plan.local_uid.is_some() {
+                    plan.storage_witnesses = plan.ownership_witnesses(c)?;
+                }
+                let encoded = json(&plan).map_err(DatabaseError::Domain)?;
                 c.execute(
                     "INSERT INTO storage_plans VALUES($1,$2,$3,$4)",
                     crate::database::params![id, encoded, now as i64, actor],
@@ -1091,22 +1092,27 @@ impl StorageService {
             return parse(&value);
         }
         let plan = self.stored_plan(&p.plan_id)?;
+        if plan.predecessor_id.is_some() {
+            return Err(conflict("plan_expired"));
+        }
         if plan.checkout_removal.is_some() {
             return Err(blocked("checkout_plan_requires_project_start"));
         }
         if !plan.public.ready {
             return Err(blocked("plan_has_blockers"));
         }
-        if plan.public.expires_at_ms < self.now_ms() {
+        if plan.public.expires_at_ms < self.now_ms() && !plan.can_refresh(caller) {
             return Err(conflict("plan_expired"));
         }
-        for r in &plan.records {
-            let current = self.record(&r.artifact.artifact_id)?;
-            if current.artifact.revision != r.artifact.revision
-                || current.fingerprint != r.fingerprint
-                || current.resource_key != r.resource_key
-            {
-                return Err(conflict("artifact_changed"));
+        if !plan.independent_groups() {
+            for r in &plan.records {
+                let current = self.record(&r.artifact.artifact_id)?;
+                if current.artifact.revision != r.artifact.revision
+                    || current.fingerprint != r.fingerprint
+                    || current.resource_key != r.resource_key
+                {
+                    return Err(conflict("artifact_changed"));
+                }
             }
         }
         self.queue(
@@ -1143,6 +1149,7 @@ impl StorageService {
                     .unwrap_or_else(worker::initial_progress),
             );
         }
+        job.populate_recovery();
         Ok(job)
     }
 
@@ -1291,7 +1298,7 @@ impl StorageService {
         plan_id: Option<String>,
     ) -> Result<api::Job, ProtocolError> {
         text(key, 200)?;
-        let encoded = json(request)?;
+        let mut encoded = json(request)?;
         let digest = if kind == "checkout_review" {
             lifecycle::checkout_review_digest(&encoded)?
         } else {
@@ -1311,6 +1318,8 @@ impl StorageService {
             completed_at_ms: None,
             actor: actor.clone(),
             plan_id,
+            refreshed_plan_ids: Vec::new(),
+            recovery: None,
             receipts: Vec::new(),
             reclaimed_bytes: 0,
             unmeasured_items: 0,
@@ -1324,18 +1333,27 @@ impl StorageService {
                 return parse(&prior).map_err(DatabaseError::Domain);
             }
             if kind=="cleanup" && let Some(plan_id)=&job.plan_id {
-                    let removal = c.query_row(
-                        "SELECT plan_json#>>'{checkout_removal,public}' FROM storage_plans WHERE plan_id=$1",
-                        [plan_id], |row| row.get::<_,Option<String>>(0),
-                    )?.map(|raw| parse::<devcoordinator2_api::project::cleanup::RemovalPlan>(&raw))
-                      .transpose().map_err(DatabaseError::Domain)?;
-                    if let Some(removal) = &removal {
+                    let raw = c.query_row("SELECT plan_json FROM storage_plans WHERE plan_id=$1",
+                        [plan_id], |row| row.get::<_,String>(0))?;
+                    let plan: StoredPlan = parse(&raw).map_err(DatabaseError::Domain)?;
+                    if plan.predecessor_id.is_some() {
+                        return Err(DatabaseError::Domain(conflict("plan_expired")));
+                    }
+                    let mut request:serde_json::Value=parse(&encoded).map_err(DatabaseError::Domain)?;
+                    let refresh=plan.can_refresh(caller) && request["approval_receipt_id"].is_null();
+                    if refresh {
+                        // This private field is never accepted from the wire or
+                        // included in the caller's idempotency digest.
+                        request["local_revalidation"] = serde_json::Value::Bool(true);
+                        encoded=json(&request).map_err(DatabaseError::Domain)?;
+                    }
+                    if plan.checkout_removal.is_some() {
                         // Association edits use this same lock. Always lock the
                         // project before its ordered repository set.
-                        Self::lock_checkout_project(c, removal)?;
+                        Self::checkout_start_revision(c, &plan, refresh)?;
                     }
                     c.prepare("SELECT repository_id FROM repositories WHERE repository_id IN(SELECT target->'binding'->>'physical_repository_id' FROM storage_plans p CROSS JOIN LATERAL jsonb_array_elements(p.plan_json#>'{checkout_removal,targets}') target WHERE p.plan_id=$1 UNION ALL SELECT record->'artifact'->>'repository_id' FROM storage_plans p CROSS JOIN LATERAL jsonb_array_elements(p.plan_json->'records') record WHERE p.plan_id=$1) ORDER BY repository_id FOR UPDATE")?.query_map([plan_id],|row|row.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
-                    if removal.is_some_and(|plan| self.now_ms() > plan.expires_at_ms) {
+                    if !refresh && self.now_ms() > plan.public.expires_at_ms {
                         return Err(DatabaseError::Domain(conflict("plan_expired")));
                     }
             }

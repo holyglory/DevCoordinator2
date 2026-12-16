@@ -9,7 +9,7 @@ type Binding = (Identity, OsString);
 // snapshot per inode, bounded by the measurement cursor's MAX_ENTRIES.
 type Snapshot = [u64; 11];
 
-fn snapshot(stat: &unix::Stat) -> Snapshot {
+pub(super) fn snapshot(stat: &unix::Stat) -> Snapshot {
     // Rustix uses architecture-specific integer widths for link counts and
     // subsecond timestamps, all at most 64 bits on Linux.
     fn bits(value: impl Into<i128>) -> u64 {
@@ -462,6 +462,7 @@ pub fn measure_closed_links(path: &Path) -> Result<(Measurement, LinkClosure), P
 pub fn remove_generated_tree(
     path: &Path,
     expected: Identity,
+    baseline: Option<[u8; 32]>,
     check_use: impl FnOnce(&BTreeSet<Identity>) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
     let observed = measure(path)?;
@@ -473,6 +474,9 @@ pub fn remove_generated_tree(
     }
     if observed.nested_git {
         return Err(blocked("nested_repository"));
+    }
+    if baseline.is_some() && baseline != observed.directory_baseline {
+        return Err(blocked("activity_changed"));
     }
     let mut guard = if observed.multiply_linked {
         let (fresh, proof) = measure_closed_links(path)?;

@@ -2045,7 +2045,7 @@ pub(super) fn automatic_policy_boundaries(world: &mut World) -> Result<(), Strin
         .to_owned();
     let start = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
     set_clock(world, start)?;
-    for name in ["due", "leased", "pinned"] {
+    for name in ["due", "leased", "pinned", "delayed"] {
         world.write_owned(&format!("cache/{name}/output"), vec![42u8; 16384])?;
     }
     world.write_owned("retired/data/output", vec![51u8; 16384])?;
@@ -2075,9 +2075,9 @@ pub(super) fn automatic_policy_boundaries(world: &mut World) -> Result<(), Strin
         due["eligible_at_ms"].as_u64() == Some(start + 3 * 86_400_000),
         "cache default is not three days"
     );
-    observation_age_and_plan_expiry(world, &due, start)?;
-    data(&world.call("storage.protection.set",json!({"artifact_id":pinned["artifact_id"],"expected_revision":pinned["revision"],"protected":true}))?)?;
     data(&world.call("storage.register",json!({"artifact_id":data_row["artifact_id"],"expected_revision":data_row["revision"],"repository_id":repo,"effect":"permanent_data","reason":"Disposable isolated policy fixture"}))?)?;
+    observation_age_and_plan_expiry(world, &row("delayed")?, &data_row, start)?;
+    data(&world.call("storage.protection.set",json!({"artifact_id":pinned["artifact_id"],"expected_revision":pinned["revision"],"protected":true}))?)?;
     set_clock(world, start + 3 * 86_400_000 - 1)?;
     let lease = world.call(
         "storage.lease.set",
@@ -2223,7 +2223,12 @@ fn managed_cargo(world: &World, repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn observation_age_and_plan_expiry(world: &World, row: &Value, now: u64) -> Result<(), String> {
+fn observation_age_and_plan_expiry(
+    world: &World,
+    row: &Value,
+    persistent: &Value,
+    now: u64,
+) -> Result<(), String> {
     // Model the persisted timestamp of the measured 9–21 minute host scans.
     // A sequence advance keeps an older in-flight scan from replacing this
     // controlled observation; the normal API still derives all safety facts.
@@ -2281,15 +2286,55 @@ fn observation_age_and_plan_expiry(world: &World, row: &Value, now: u64) -> Resu
         "an unavailable observation became eligible"
     );
     age(Some(now))?;
+    let permanent = mcp(
+        world,
+        "storage_cleanup_plan",
+        json!({"artifact_ids":[persistent["artifact_id"]],"include_persistent_data":true}),
+    )?;
+    ensure!(
+        permanent["ready"] == true && permanent["expires_at_ms"] == plan["expires_at_ms"],
+        "the persistent control must have a valid plan with the same deadline"
+    );
     set_clock(world, now + 5 * 60_000 + 1)?;
     let expired = world.call(
         "storage.cleanup.start",
-        json!({"plan_id":plan["plan_id"],"idempotency_key":"reject-expired-hourly-plan"}),
+        json!({"plan_id":permanent["plan_id"],"idempotency_key":"reject-expired-permanent-plan"}),
     )?;
     ensure!(
         error_code(&expired) == Some("storage_conflict")
-            && expired["error"]["message"] == "plan_expired",
-        "an old plan remained executable after the inventory lifetime change"
+            && expired["error"]["message"] == "plan_expired"
+            && world.repo.join("retired/data/output").is_file(),
+        "the expired permanent plan acquired new authority"
+    );
+
+    // A separate unchanged cache can get a new comparison, while the
+    // automatic policy's three-day target and the persistent control stay put.
+    let started = world.call(
+        "storage.cleanup.start",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"renew-expired-disposable-plan"}),
+    )?;
+    let job = wait_job(
+        world,
+        data(&started)?["job_id"]
+            .as_str()
+            .ok_or("missing delayed cleanup job")?,
+    )?;
+    ensure!(
+        job["state"] == "completed"
+            && job["plan_id"] == plan["plan_id"]
+            && job["refreshed_plan_ids"].as_array().is_some_and(|ids| {
+                ids.len() == 1 && ids[0].is_string() && ids[0] != plan["plan_id"]
+            })
+            && job["receipts"].as_array().is_some_and(|items| {
+                items.len() == 1
+                    && items[0]["artifact_id"] == row["artifact_id"]
+                    && items[0]["status"] == "removed"
+            })
+            && !world.repo.join("cache/delayed").exists()
+            && world.repo.join("cache/due/output").is_file()
+            && world.repo.join("retired/data/output").is_file(),
+        "renewal did not preserve the original plan or selection: {}",
+        bounded_json(&job)
     );
     Ok(())
 }
@@ -4249,6 +4294,7 @@ pub(super) fn real_files_and_protection(world: &mut World) -> Result<(), String>
         .ok_or("repository id missing")?
         .to_owned();
     world.write_owned("cache/disposable/output.bin", vec![73_u8; 16384])?;
+    world.write_owned("cache/independent/output.bin", vec![84_u8; 16384])?;
     world.write_owned("cache/changed/output.bin", vec![91_u8; 16384])?;
     world.write_owned("cache/interrupted/output.bin", vec![33_u8; 16384])?;
     let root=world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":"Isolated build cache","path":world.repo.join("cache"),"kind":"dependency_cache"}))?;
@@ -4314,6 +4360,54 @@ pub(super) fn real_files_and_protection(world: &mut World) -> Result<(), String>
     ensure!(
         data(&blocked)?["ready"] == false,
         "protected data acquired a ready plan"
+    );
+    let independent = rows
+        .iter()
+        .find(|row| row["name"] == "independent")
+        .ok_or("independent generated output missing")?;
+    let selection = json!([id, independent["artifact_id"]]);
+    let all = world.call(
+        "storage.cleanup.plan",
+        json!({"artifact_ids":selection,"atomic":true}),
+    )?;
+    ensure!(
+        data(&all)?["atomic"] == true
+            && data(&all)?["ready"] == false
+            && data(&all)?["reclaimable_bytes"] == 0,
+        "a held atomic batch advertised executable items"
+    );
+    let mixed = cli(
+        world,
+        "storage.cleanup.plan",
+        json!({"artifact_ids":selection}),
+    )?;
+    let mixed = data(&mixed)?;
+    ensure!(
+        mixed["atomic"] == false
+            && mixed["ready"] == true
+            && mixed["reclaimable_bytes"] == independent["allocated_bytes"],
+        "an independent local output could not progress beside a pinned output"
+    );
+    let started = world.call(
+        "storage.cleanup.start",
+        json!({"plan_id":mixed["plan_id"],"idempotency_key":"independent-beside-pinned"}),
+    )?;
+    let partial = wait_job(
+        world,
+        data(&started)?["job_id"]
+            .as_str()
+            .ok_or("partial cleanup id missing")?,
+    )?;
+    ensure!(
+        partial["state"] == "partial"
+            && partial["receipts"][0]["artifact_id"] == id
+            && partial["receipts"][0]["status"] == "blocked"
+            && partial["receipts"][0]["code"] == "explicitly_protected"
+            && partial["receipts"][1]["artifact_id"] == independent["artifact_id"]
+            && partial["receipts"][1]["status"] == "removed"
+            && world.repo.join("cache/disposable/output.bin").is_file()
+            && !world.repo.join("cache/independent").exists(),
+        "partial cleanup lost a pin, an independent output or its receipt"
     );
     let released = world.call(
         "storage.protection.set",

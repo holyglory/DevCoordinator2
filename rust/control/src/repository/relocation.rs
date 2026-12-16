@@ -586,11 +586,8 @@ fn registration_error(registry: &Registry, path: &Path, error: DatabaseError) ->
     }
     guidance.retryable = busy;
     guidance.waitable = false;
-    guidance.repository_id = registry
-        .registered_worktree(path)
-        .ok()
-        .flatten()
-        .map(|r| r.repository_id);
+    let registered = registry.registered_worktree(path).ok().flatten();
+    guidance.repository_id = registered.as_ref().map(|r| r.repository_id.clone());
     guidance.options.push(RecoveryOption {
         id: state.into(),
         action,
@@ -603,6 +600,23 @@ fn registration_error(registry: &Registry, path: &Path, error: DatabaseError) ->
         independent_work_safe: true,
         user_action_required: false,
     });
+    // This is a read of an existing binding, never authority to run code.
+    // A caller resuming after lock contention can now require this exact
+    // worktree. A first registration has no identity to pin yet.
+    if busy && let Some(registered) = registered {
+        guidance.options.push(RecoveryOption {
+            id: "inspect-worktree".into(),
+            action: Action::Inspect,
+            operation: Some("repository.status".into()),
+            effect: "Check the registered worktree identity before continuing.".into(),
+            target: Some(registered.worktree_id),
+            cost: None,
+            risk: None,
+            prerequisites: vec!["use the original worktree path".into()],
+            independent_work_safe: true,
+            user_action_required: false,
+        });
+    }
     ProtocolError::new(kind, reason).with_recovery(guidance)
 }
 

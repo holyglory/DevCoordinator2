@@ -33,7 +33,7 @@ DevCoordinator2 itself uses its repository's separate non-self-hosting workflow.
 schema = 2
 
 [test]
-default = "unit"            # optional; required if more than one test
+default = "unit"            # lets callers omit the name when several tests exist
 
 [test.unit]
 timeout_seconds = 600       # outer systemd containment watchdog
@@ -302,8 +302,24 @@ Validation rules:
   Fan-out and event-completed checks cannot retain generic artifact trees.
 - `DEVCOORDINATOR_*` environment names are reserved for exact runner identity,
   scratch, artifact, diagnostic, log, manifest, and event delivery.
-- Unknown keys anywhere are rejected (`repository_config_invalid`), so
-  typos never silently change meaning.
+- Full configuration validation checks every definition and rejects unknown
+  keys with `repository_config_invalid`.
+
+### Focused test runs
+
+`test.start` and `test.retry` require valid TOML, shared settings, selected
+test settings and every check needed for the request. This includes prerequisites,
+preflight invalidation, qualification and applicable cleanup. Ambiguous names,
+edges or tiers that prevent the Coordinator from identifying this set block
+execution. A broken default reference also blocks a named request.
+
+An unrelated draft can be incomplete. For example, a missing command in
+`test.draft` allows `test.unit` to run, but blocks a run of `test.draft`
+that needs that command. The response includes `config_diagnostics` with
+field locations and safe explanations, one per affected test and at most
+16 entries including any omission notice. Fix those drafts before full
+configuration validation. Selection preserves the full file digest and
+[proof requirements](contract-commands.md).
 
 ## Forbidden content (rejected by validation)
 

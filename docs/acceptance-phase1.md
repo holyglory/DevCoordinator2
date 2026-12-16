@@ -1,5 +1,9 @@
 # Phase 1 Acceptance Record
 
+This record describes the August release. For current run admission,
+attachment and intentional replacement, see
+[the start and retry contract](contract-commands.md#teststart).
+
 Executed 2026-08-22 against a real root daemon on a private socket
 (`devcoordinator2-accept-*` unit namespace), driven through the installed
 CLI and MCP surfaces, plus the root integration suite
@@ -8,7 +12,7 @@ CLI and MCP surfaces, plus the root integration suite
 | # | Checklist item (Requirements.md) | Result | Evidence |
 |---|---|---|---|
 | 1 | Immediate `running` or terminal failure; no `queued` anywhere | PASS | acceptance 1a–1d |
-| 2 | Latest-start-wins: one unit remains, prior directory replaced | PASS | acceptance 2; integration `test_supersession_latest_start_wins` |
+| 2 | Historical replacement behavior left one unit and replaced the prior directory | PASS | acceptance 2; integration `test_supersession_latest_start_wins` |
 | 3 | Child runs with all four caller UIDs | PASS | acceptance 3/3b; integration `test_pass_uid_and_bounded_output` |
 | 4 | Timeout → `timed-out`, stop → `cancelled`, cgroup proven empty | PASS | acceptance 4a/4b; integration timeout/cancel tests |
 | 5 | Successful status carries no log text; bounded explicit tails | PASS | acceptance 5a/5b |

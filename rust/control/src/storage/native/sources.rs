@@ -639,6 +639,11 @@ impl HostBackend {
         match &measured {
             Ok(m) => {
                 r.artifact.allocated_bytes = Some(m.bytes);
+                // Generic worktree checks need the same inode evidence as
+                // caches. Git status can omit a changed tracked file.
+                if super::generated_kind(kind) || kind == api::Kind::Worktree {
+                    r.directory_baseline = m.directory_baseline;
+                }
                 r.last_activity_signature =
                     format!("{}:{}:{}", m.newest_modified_ns, m.bytes, m.entries);
             }
@@ -661,8 +666,9 @@ impl HostBackend {
         if kind == api::Kind::Worktree {
             r.blockers.push("disposal_not_authorized".into());
         }
-        if let Err(e) = self.validate(&r, context, &[]) {
-            r.blockers.push(e.message);
+        match self.validate_with_worktree_baseline(&r, context, &[]) {
+            Ok(proof) => r.worktree_baseline = proof,
+            Err(error) => r.blockers.push(error.message),
         }
         Ok(r)
     }
@@ -673,7 +679,7 @@ impl HostBackend {
         path: &Path,
         main: Option<&Path>,
         context: &Context,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<String, ProtocolError> {
         let main = main.ok_or_else(|| blocked("git_owner_unknown"))?;
         if path == main || context.repositories.iter().any(|r| r.root == path) {
             return Err(blocked("canonical_checkout"));
@@ -693,6 +699,24 @@ impl HostBackend {
         .is_empty()
         {
             return Err(blocked("dirty_worktree"));
+        }
+        // Use the ordinary worktree listing budget here. An incomplete
+        // inventory can still take the full project checkout review path.
+        let (flags, warning) = super::git_bytes_with_stderr_limit(
+            path,
+            super::INDEX_FLAGS,
+            context,
+            Some(super::WORKTREE_LIST_OUTPUT_LIMIT),
+        )
+        .map_err(|error| {
+            if error.message == "git_baseline_unverified" {
+                blocked("worktree_index_review_required")
+            } else {
+                error
+            }
+        })?;
+        if !warning.is_empty() || super::index_needs_review(&flags, None) {
+            return Err(blocked("worktree_index_review_required"));
         }
         let (ignored, ignored_stderr) = git_bytes_with_stderr(
             path,
@@ -719,11 +743,11 @@ impl HostBackend {
         if !ignored.is_empty() && record.ignored_review.is_none() {
             return Err(blocked("unreviewed_ignored_files"));
         }
-        self.worktree_baseline(path, main, context)?;
+        let baseline = self.worktree_baseline(path, main, context)?;
         if processes_reference(&[path.into()])? {
             return Err(blocked("active_worktree"));
         }
-        Ok(())
+        Ok(baseline)
     }
 
     /// Exact remote proof plus the local source/configuration that selected it.

@@ -155,6 +155,10 @@ pub struct RetryEvidence {
     pub proof: ProofKind,
     pub status: RunStatus,
     pub source_digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_from_run_id: Option<String>,
     pub config_digest: String,
     pub requested_tier: ValidationTier,
     pub readiness_eligible: bool,
@@ -216,6 +220,13 @@ impl crate::repository::ArchiveBlockerQuery for ActiveTestArchiveBlocker {
 }
 
 impl TestRunStore {
+    pub(crate) fn run_paths(worktree: &Path, run_id: &str) -> (PathBuf, PathBuf) {
+        (
+            worktree.join(".devcoordinator/test/current"),
+            worktree.join(".devcoordinator/test/logs/runs").join(run_id),
+        )
+    }
+
     pub fn owner(&self, directory: &File) -> Result<(u32, u32), TestStateError> {
         use std::os::unix::fs::MetadataExt;
         let metadata = directory
@@ -270,9 +281,10 @@ impl TestRunStore {
             .map_err(|error| filesystem("sync current test directory", error))?;
         run.sync_all()
             .map_err(|error| filesystem("sync governed log run", error))?;
+        let (current_path, log_path) = Self::run_paths(worktree, run_id);
         Ok(PreparedRun {
-            current_path: worktree.join(".devcoordinator/test/current"),
-            log_path: worktree.join(".devcoordinator/test/logs/runs").join(run_id),
+            current_path,
+            log_path,
             current,
             executor_stdout,
             executor_stderr,
@@ -1323,17 +1335,19 @@ impl TestRunStore {
             .ok_or_else(|| TestStateError::Invalid("test state directory is unavailable".into()))?;
         let mut runs = self.read_evidence(worktree)?;
         runs.retain(|run| run.run_id != report.run_id);
+        let current = self
+            .read_current_summary(worktree)?
+            .filter(|summary| summary.run_id == report.run_id);
         runs.push(RetryEvidence {
-            targets: self
-                .read_current_summary(worktree)?
-                .filter(|summary| summary.run_id == report.run_id)
-                .map(|summary| summary.targets)
+            targets: current
+                .as_ref()
+                .map(|s| s.targets.clone())
                 .unwrap_or_default(),
-            case_selection: self
-                .read_current_summary(worktree)?
-                .filter(|summary| summary.run_id == report.run_id)
-                .map(|summary| summary.case_selection)
+            case_selection: current
+                .as_ref()
+                .map(|s| s.case_selection.clone())
                 .unwrap_or_default(),
+            fresh_from_run_id: current.and_then(|s| s.fresh_from_run_id),
             work: work.cloned(),
             run_id: report.run_id.clone(),
             test: report.test.clone(),
@@ -1345,6 +1359,7 @@ impl TestRunStore {
                 RunStatus::Failed
             },
             source_digest: report.source_digest.clone(),
+            source_changed: report.source_changed,
             config_digest: report.config_digest.clone(),
             requested_tier: report.requested_tier,
             readiness_eligible: report.readiness_eligible,
@@ -1485,6 +1500,7 @@ pub fn initial_summary(
         proof: api_proof(proof),
         selection,
         origin_run_id,
+        fresh_from_run_id: None,
         requested_tier: api_tier(requested_tier),
         readiness_eligible: proof == ProofKind::Complete
             && requested_tier == ValidationTier::Release,
@@ -1542,6 +1558,18 @@ fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
         ));
     }
     validate_run_id(&summary.run_id)?;
+    if let Some(origin) = summary.fresh_from_run_id.as_ref() {
+        validate_run_id(origin)?;
+        if origin == &summary.run_id
+            || summary.proof != ApiProofKind::Selected
+            || summary.origin_run_id.is_some()
+            || summary.selection.len() != 1
+        {
+            return Err(TestStateError::Invalid(
+                "invalid fresh diagnostic origin".into(),
+            ));
+        }
+    }
     let resource_stop = matches!(
         summary.termination_reason,
         Some(RunTerminationReason::MemoryPressure | RunTerminationReason::StorageExhausted)

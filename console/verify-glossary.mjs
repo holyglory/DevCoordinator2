@@ -25,6 +25,9 @@ const execute = promisify(execFile);
 const project = 'r1111111111111111';
 const otherProject = 'r2222222222222222';
 const checks = [];
+// Keep slow or failed fixture operations available for matching against
+// the browser cell timestamps. Never record request or response payloads.
+const projectDiagnostics = [];
 const pageErrors = [];
 let sequence = 0;
 let primaryId;
@@ -48,7 +51,7 @@ function request(operation, params = {}, identity = 'owner@example.test') {
   }
   if (!bridge?.stdin.writable) return Promise.reject(new Error('Fixture backend is unavailable'));
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    pending.set(id, { resolve, reject, operation, startedAt: Date.now(), ahead: pending.size });
     bridge.stdin.write(`${JSON.stringify({ protocol: 3, id, operation, params, client: { kind: identity ? 'edge' : 'other', ...(identity ? { identity } : {}) } })}\n`);
   });
 }
@@ -137,6 +140,15 @@ async function main() {
     bridge.once('close', (code, signal) => rejectPending(new Error(`Fixture exited (${signal ?? code})`)));
     readline.createInterface({ input: bridge.stdout }).on('line', (line) => {
       const result = JSON.parse(line); const callback = pending.get(result.id);
+      if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY && callback && projectDiagnostics.length < 512) {
+        const durationMs = Date.now() - callback.startedAt;
+        if (!result.ok || durationMs >= 500) {
+          projectDiagnostics.push({
+            operation: callback.operation, startedAt: new Date(callback.startedAt).toISOString(),
+            durationMs, ahead: callback.ahead, code: result.error?.code || null,
+          });
+        }
+      }
       pending.delete(result.id); callback?.resolve(result);
     });
   };
@@ -195,7 +207,7 @@ async function main() {
   if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY) {
     await verifyProjects({ page, browser, base, call, request, check, cookieFor, out, root, temporary });
     await check('Project explorer has no browser exceptions', async () => assert.deepEqual(pageErrors, []), page);
-    await fs.writeFile(path.join(out, 'report.json'), JSON.stringify({ checks }, null, 2));
+    await fs.writeFile(path.join(out, 'report.json'), JSON.stringify({ checks, projectDiagnostics }, null, 2));
     const failures = checks.filter(item => item.status === 'failed');
     console.log(JSON.stringify({ passed: checks.length - failures.length, failed: failures.length, failures: failures.map(({ name, evidence }) => ({ name, evidence })), report: path.join(out, 'report.json') }));
     process.exitCode = failures.length ? 1 : 0;

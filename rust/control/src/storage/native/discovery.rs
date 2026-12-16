@@ -288,6 +288,8 @@ impl SourceCursor {
                                 crate::storage::json(&(
                                     &candidate.path,
                                     &measured,
+                                    // The public measurement omits private inode evidence.
+                                    &measured.directory_baseline,
                                     candidate.kind,
                                     candidate.recognized,
                                 ))?
@@ -801,7 +803,9 @@ mod tests {
         let root = tempfile::tempdir_in(parent.path()).unwrap();
         let count = 10_003;
         for i in 0..count {
-            std::fs::create_dir(root.path().join(i.to_string())).unwrap();
+            let directory = root.path().join(i.to_string());
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join("output"), b"before").unwrap();
         }
         let (device, inode) = fs::identity(root.path()).unwrap();
         let mut context = Context {
@@ -877,12 +881,28 @@ mod tests {
             );
         }
         let prior=service.database.read(|c|{
-            let mut query=c.prepare("SELECT record_json#>>'{locator,path}' FROM storage_scan_pages WHERE job_id=$1 ORDER BY artifact_id LIMIT 2")?;
+            let mut query=c.prepare("SELECT record_json#>>'{locator,path}' FROM storage_scan_pages WHERE job_id=$1 ORDER BY artifact_id LIMIT 3")?;
             Ok(query.query_map([&receipt.job_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
         }).unwrap();
-        assert_eq!(prior.len(), 2);
-        // This changes a child while retaining the registered root inode.
+        assert_eq!(prior.len(), 3);
+        // The first directory gains a child. In the second, only the private
+        // inode evidence distinguishes a rewrite with the same size and mtime.
+        // Leave the third unchanged so valid partial work must still resume.
         std::fs::write(PathBuf::from(&prior[0]).join("changed"), b"after restart").unwrap();
+        let hidden = PathBuf::from(&prior[1]);
+        let file = hidden.join("output");
+        let before = fs::measure(&hidden).unwrap();
+        let original = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, b"edited").unwrap();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
+        let rewritten = fs::measure(&hidden).unwrap();
+        assert_eq!(before.entries, rewritten.entries);
+        assert_eq!(before.bytes, rewritten.bytes);
+        assert_eq!(before.newest_modified_ns, rewritten.newest_modified_ns);
+        assert_ne!(before.directory_baseline, rewritten.directory_baseline);
         context.now_ms = 2000;
         context.scan_pass =
             Some(crate::storage::scan_pages::ScanPass::open(&service, &receipt.job_id).unwrap());
@@ -938,7 +958,11 @@ mod tests {
         assert_eq!(observed, count);
         for (i, path) in prior.iter().enumerate() {
             let at:i64=service.database.read(|c|Ok(c.query_row("SELECT (record_json#>>'{artifact,verified_at_ms}')::bigint FROM storage_scan_pages WHERE job_id=$1 AND record_json#>>'{locator,path}'=$2",crate::database::params![receipt.job_id,path],|r|r.get(0))?)).unwrap();
-            assert_eq!(at, if i == 0 { 2000 } else { 1000 });
+            assert_eq!(
+                at,
+                if i < 2 { 2000 } else { 1000 },
+                "wrong observation reused at slot {i}"
+            );
         }
         let mut reconciliation =
             crate::storage::reconcile::ReconcileCursor::new(&service, result, pass.sequence)

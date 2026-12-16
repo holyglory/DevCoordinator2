@@ -53,6 +53,13 @@ approval. Possible loss requires an administrator's explicit approval of the
 listed effect and observed content; a changed target invalidates that approval.
 Hard protections cannot be overridden through data-loss approval.
 
+Git can omit changes from status for files marked `skip-worktree` or
+`assume-unchanged`. When the review cannot independently verify those
+working files against committed contents, `masked_tracked_files` signals
+possible loss. Keep the files until a fresh review establishes safety or the
+administrator approves that specific loss under the current plan. Leave
+the owner's index settings intact during review.
+
 Inspection is a durable background job. Its progress reports the current phase,
 Git commands run, completed copies, entries and bytes inspected. Git history
 checks can advance while file counts stay unchanged. Cancelling a review
@@ -84,13 +91,23 @@ bounded turn for several small steps. It gives up the slot when the host pauses
 work, capacity falls, or an approved checkout removal needs a turn. Tests
 continue to receive turns even when many reviews are waiting.
 
-A trusted local request must name the current project revision. If another
-operator edits an unrelated branch during inspection, the first plan can use
-the newer revision only after the Coordinator confirms the same caller, project
-settings, memberships, selected copies, branches, recovery evidence and retained
-outputs. Requests through the Console and older requests keep their original
-revision. Once issued, a plan keeps its revision and expiry. A later project
-edit requires a fresh review.
+Read the current project and checkout revisions with `project.status` and
+`project.checkout.get`. Submit the exact targets to
+`project.checkout.remove.plan` and follow `project.checkout.remove.plan.status`.
+For trusted local requests, an unrelated edit or a delayed job can trigger
+automatic revalidation. The service must verify the same caller, project
+settings, memberships, copies, branches, contents, current use, recovery
+evidence, retained outputs and protections. A successor plan for an unchanged
+safe action keeps the original plan and deadline in the history. No delay or
+revision refresh renews the user's consent for loss.
+
+Local requests allow independent safe groups to proceed unless the caller
+sets `atomic: true`. The Console retains whole-selection review. The effective
+`atomic` setting and per-target blockers describe the reviewed scope.
+`requires_approval` identifies possible loss. Without current approval,
+leave that group intact. Follow `project.checkout.remove.job` and inspect
+every target, including held items, before reporting which copies were
+removed. Never use a fresh review to bypass a changed owner or a hard hold.
 
 When a job removes several linked worktrees, none of the selected copies counts
 as a place to recover another copy's history. Before removing the next copy,

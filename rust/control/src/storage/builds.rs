@@ -22,7 +22,7 @@ use std::{
 const LEASE_MS: u64 = 15 * 60_000;
 const HOUR: u64 = 3600;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ManagedBuild {
     pub(super) native_id: String,
     run_id: String,
@@ -564,6 +564,7 @@ impl StorageService {
         }
         let plan = self.plan_for_repository(
             api::PlanRequest {
+                atomic: None,
                 artifact_ids: vec![id.into()],
                 automatic: true,
                 include_persistent_data: false,

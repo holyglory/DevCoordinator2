@@ -58,6 +58,34 @@ export async function documentEvidence(page) {
     headingLinks: document.querySelectorAll('main h1 a.destination-link').length, skeletons: document.querySelectorAll('main .skeleton').length }));
 }
 
+// A fast locale response used to hide a second, sequential round of script
+// downloads. Hold it until the browser has requested a late dependency.
+export async function verifyStartupDownloads(page, baseUrl, verify) {
+  const manifest = '**/locales/manifest.json';
+  let release, continuing;
+  const gate = new Promise(resolve => { release = resolve; });
+  const hold = route => {
+    continuing = gate.then(() => route.continue());
+    return continuing;
+  };
+  await page.route(manifest, hold);
+  try {
+    const [language, script] = await Promise.all([
+      page.waitForRequest(manifest, {timeout: 5000}).catch(() => null),
+      page.waitForRequest('**/project-explorer.js', {timeout: 5000}).catch(() => null),
+      page.goto(baseUrl, {waitUntil:'commit'}),
+    ]);
+    verify('startup downloads feature scripts while the language is pending', Boolean(continuing && language && script));
+    verify('startup waits for the language before executing feature scripts', await page.evaluate(() =>
+      !window.render && !document.querySelector('script[src="/project-explorer.js"]')
+      && !performance.getEntriesByName(new URL('/api/v3/user.whoami', location.href).href, 'resource').length));
+  } finally {
+    release();
+    await continuing;
+    await page.unroute(manifest, hold);
+  }
+}
+
 export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
   const repositoryId = 'r0123456789abcdef';
   const verify = (name, condition, detail = '') => check(`workspace ${theme} ${viewport.width}: ${name}`, condition, detail);
@@ -127,13 +155,16 @@ export async function verifyWorkspace({ page, daemon, check, scenario, baseUrl, 
   if (viewport.width === 927) {
     await isolateScenario(page, daemon, { ...scenario, sourceWarning: true });
     await page.setViewportSize({width:832, height:925});
-    await page.goto(baseUrl);
+    await verifyStartupDownloads(page, baseUrl, verify);
     await page.locator('.hi-host, [data-project-choices]').first().waitFor();
     await page.locator('[data-project-option][data-project-id="project-repo-one"]').waitFor();
     verify('home opens Health beside one Projects list', !!await page.locator('.health-dashboard').count()
       && !await page.locator('[data-project-choices]').count());
     verify('startup reuses the main script fetched alongside the language files', await page.evaluate(() =>
       performance.getEntriesByName(new URL('/app.js', location.href).href, 'resource').length === 1));
+    verify('the language and feature modules download once', await page.evaluate(() =>
+      ['/bootstrap.mjs','/i18n.mjs','/navigation.js','/i18n-core.mjs','/project-explorer.js','/workspace.js']
+        .every(file => performance.getEntriesByName(new URL(file, location.href).href, 'resource').length === 1)));
     await page.setViewportSize({width:1001, height:925});
     const splitter = page.locator('.project-rail-resize');
     await splitter.press('End');

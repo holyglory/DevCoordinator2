@@ -8,15 +8,21 @@ not contradict them.
 
 ## Tests (REQ-TEST)
 
-- **REQ-TEST-01** (P1/P2, in scope): A test starts immediately or fails with
-  a terminal error. No `queued` state exists in code, schema, docs, or UI.
-- **REQ-TEST-02** (P1/P2, in scope): One current test slot per Git worktree;
-  a newer start supersedes the older run (latest-start-wins), kills the
-  previous exact test workload (whole cgroup, TERM then KILL), proves the
-  prior cgroup is empty, and removes exactly the prior repository-local test
-  directory before launch. A replacing start returns `superseded_run_id` naming
-  the prior active run; starting after a completed run does not claim cancellation.
-  Concurrent independent checks for one worktree share one schema-2 graph.
+- **REQ-TEST-01** (revised 2026-12-16) The daemon admits a start or retry,
+  attaches to matching work or returns a typed refusal. There is no queued
+  run. Connected clients preserve different requests through bounded waits for
+  the slot or admission and continue without holding admission capacity.
+  An elapsed deadline, a lost connection or a refusal cannot certify a launch.
+  Report `running` only after a real process exists.
+- **REQ-TEST-02** (revised 2026-12-16) One current test slot exists per Git
+  worktree. Compare the source and configuration digests, test, targets,
+  checks, cases, tier, proof and applicable origin. Check again under admission
+  before launch. Preserve a different active run unless explicitly replacing
+  its exact `replace_run_id`. If ownership changes, refuse that replacement.
+  Stop only the identified workload (whole cgroup, TERM then KILL), prove the
+  cgroup empty and remove only its disposable test directory before launch.
+  Return `superseded_run_id` only for an actual replacement. Concurrent
+  independent checks share one schema-2 graph.
 - **REQ-TEST-03** (P1, in scope): Repository commands run as the physical
   non-root caller (all four UIDs), never as root or the daemon identity.
 - **REQ-TEST-04** (P1, in scope): Timeout (`RuntimeMaxSec`) and cancellation
@@ -81,7 +87,7 @@ not contradict them.
   process timestamps, and separate accumulated queue and process durations. Checks
   waiting for capacity have no process start time. Console shows this distinction
   during the run; historical reports without observations remain readable.
-- **REQ-TEST-14** (2026-09-01, done): Explicit check selections and a
+- **REQ-TEST-14** (revised 2026-12-16) Explicit check selections and a
   retry of a failed, timed-out, or cancelled check are diagnostic only.
   When the outer unit ends before its executor seals its report, retain a
   failed-run retry receipt with reconciled child states while preserving the
@@ -91,8 +97,11 @@ not contradict them.
   become invented successful evidence. Retry begins only after an original
   complete run finishes, includes the target's prerequisite closure, reuses
   only exact matching regular-file artifact receipts, reruns non-reusable
-  setup, and rejects changed source, config, artifacts, origin, or target
-  state. Bounded evidence stores no source, commands, environment values,
+  setup, and rejects reuse after source, configuration or artifact changes.
+  A valid original failed selection with stale evidence runs afresh with
+  current prerequisites, `selected` proof and a separate origin reference.
+  Preserve earlier receipts. Reject invalid origins or unresolvable selections
+  before disturbing active work. Bounded evidence stores no source, commands, environment values,
   credentials, raw output, or caller identity. Only a fresh complete passing
   graph is release-quality proof (DC2-2026-09-01-DIAGNOSTIC-CHECK-EVIDENCE).
 - **REQ-TEST-15** (2026-09-01, done): A normal DevCoordinator2 source restart
@@ -242,6 +251,28 @@ not contradict them.
   an exact retry, and a refreshed Tests row does not break dialog focus return.
   The Console continues to compose bounded REQ-TEST-22 operations and never
   requests or renders an unbounded stream.
+- **REQ-TEST-28** (2026-12-16) A focused request validates document syntax,
+  shared settings, selected tests, effective tiers, required dependencies,
+  preflights and applicable cleanup. Report errors in independent draft
+  definitions separately. Reject ambiguity or defects affecting execution.
+  Retain strict full-configuration validation.
+
+## Managed cleanup (REQ-CLEANUP)
+
+- **REQ-CLEANUP-01** (2026-12-16) Prefer targeted revalidation of eligible
+  storage and checkout selections. Give expiring requests a turn. A delay
+  or unrelated edit may trigger a new safe plan only after checking the
+  original authorization, identity, exact contents, ownership, activity,
+  dependencies, recoverability and protections. Preserve deadlines and
+  prior receipts. Never refresh or transfer consent for loss. Hold unknown,
+  active and protected resources, credentials, data and required evidence.
+  Require independent proof for tracked content hidden from Git status.
+  Preserve files with unverified changes through initial and renewed review
+  unless the user has given applicable, current consent for that exact loss.
+- **REQ-CLEANUP-02** (2026-12-16) Complete independent safe parts of a local
+  cleanup request. Report item receipts and specific reasons for every hold.
+  Keep dependent groups and explicitly atomic reviews together. Ordinary
+  authorized edits and file removal remain direct source operations.
 
 ## Event notifications (REQ-EVENT)
 
@@ -668,9 +699,10 @@ not contradict them.
 1. `test start` on a sample repo returns `running` only after the process
    exists; a broken command returns a terminal `test_start_failed`
    (REQ-TEST-01).
-2. Two rapid starts on one worktree: the first run ends `superseded`,
-   exactly one unit remains, the prior test directory is gone
-   (REQ-TEST-02).
+2. Equivalent requests attach. Different selections and changed source stay
+   separate. A retry preserves a newer active run. Replacing the identified
+   owner leaves exactly one unit and removes the old disposable directory.
+   A stale replacement ID leaves the new owner intact (REQ-TEST-02).
 3. Child process runs with all four UIDs of the caller (REQ-TEST-03).
 4. A sleeping test with a short timeout ends `timed-out` with an empty
    cgroup; `test stop` ends `cancelled` with an empty cgroup (REQ-TEST-04).

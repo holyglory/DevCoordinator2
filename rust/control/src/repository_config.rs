@@ -74,6 +74,9 @@ pub struct TestSpec {
     pub check_aliases: BTreeMap<String, String>,
     pub postgres_instances: BTreeMap<String, PostgresSpec>,
     pub check_postgres: BTreeMap<String, String>,
+    /// Explicit database phase requests use the full declaration's minimum tier
+    /// even when the ordinary checks are outside the validation scope.
+    pub(crate) shared_phase_tiers: BTreeMap<String, ValidationTier>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -339,25 +342,19 @@ pub fn load_test_spec(
     worktree_root: &Path,
     test_name: Option<&str>,
 ) -> Result<TestSpec, RepositoryConfigError> {
-    let (default, mut named) = load_all_test_specs(worktree_root)?;
-    let selected = match test_name {
-        Some(name) => name.to_owned(),
-        None => match default {
-            Some(default) => default,
-            None if named.len() == 1 => named.keys().next().expect("one test").clone(),
-            None => {
-                return Err(RepositoryConfigError::new(
-                    "multiple tests defined; set test.default or name one",
-                ));
-            }
-        },
-    };
-    named.remove(&selected).ok_or_else(|| {
-        RepositoryConfigError::new(format!(
-            "test {selected:?} is not defined (available: {:?})",
-            named.keys().collect::<Vec<_>>()
-        ))
-    })
+    load_requested_test_spec(
+        worktree_root,
+        test_name,
+        &[],
+        &[],
+        &BTreeMap::new(),
+        ValidationTier::Release,
+    )
+    .map(|(spec, _)| spec)
+}
+
+pub(crate) fn test_config_digest(root: &Path) -> Result<String, RepositoryConfigError> {
+    Ok(read_config(root)?.digest)
 }
 
 fn decode_optional<T: serde::de::DeserializeOwned>(
@@ -406,23 +403,35 @@ pub fn load_composed_test_spec(
             "composition requires one to 32 named targets",
         ));
     }
-    let mut ordered = targets.to_vec();
-    ordered.sort();
-    ordered.dedup();
-    if ordered.len() != targets.len() {
-        return Err(RepositoryConfigError::new("composition repeats a target"));
-    }
-    let (_, mut available) = load_all_test_specs(root)?;
+    load_requested_test_spec(
+        root,
+        None,
+        targets,
+        &[],
+        &BTreeMap::new(),
+        ValidationTier::Release,
+    )
+    .map(|(spec, _)| spec)
+}
+
+pub(crate) fn composed_test_name(config_digest: &str, ordered: &[String]) -> String {
+    let digest = hash_bytes(format!("{config_digest}:{}", ordered.join("/")).as_bytes());
+    format!("composed-{}", &digest[..16])
+}
+
+fn compose_tests(
+    root: &Path,
+    ordered: Vec<String>,
+    mut available: BTreeMap<String, TestSpec>,
+) -> Result<TestSpec, RepositoryConfigError> {
     let mut definitions = Vec::new();
     for target in &ordered {
         definitions.push(available.remove(target).ok_or_else(|| {
             RepositoryConfigError::new(format!("target {target:?} is not declared"))
         })?);
     }
-    let digest =
-        hash_bytes(format!("{}:{}", definitions[0].config_digest, ordered.join("/")).as_bytes());
     let mut combined = TestSpec {
-        name: format!("composed-{}", &digest[..16]),
+        name: composed_test_name(&definitions[0].config_digest, &ordered),
         cwd: root.to_owned(),
         timeout_seconds: definitions
             .iter()
@@ -437,8 +446,12 @@ pub fn load_composed_test_spec(
         check_aliases: BTreeMap::new(),
         postgres_instances: BTreeMap::new(),
         check_postgres: BTreeMap::new(),
+        shared_phase_tiers: BTreeMap::new(),
     };
     for definition in definitions {
+        combined
+            .shared_phase_tiers
+            .extend(definition.shared_phase_tiers);
         if let Some(postgres) = definition.postgres {
             combined
                 .postgres_instances
@@ -654,7 +667,11 @@ fn load_all_test_specs(
     let parsed = read_config(worktree_root)?;
     let (default, mut tests) = test_inputs_from_parsed(&parsed)?;
     for (name, spec) in &mut tests {
-        spec.checks = validate_and_compile_dependencies(name, std::mem::take(&mut spec.checks))?;
+        spec.checks = validate_and_compile_dependencies(
+            name,
+            std::mem::take(&mut spec.checks),
+            &HashSet::new(),
+        )?;
     }
     Ok((default, tests))
 }
@@ -664,6 +681,22 @@ fn load_all_test_specs(
 fn test_inputs_from_parsed(
     parsed: &ParsedConfig,
 ) -> Result<(Option<String>, BTreeMap<String, TestSpec>), RepositoryConfigError> {
+    let sections = test_sections(parsed)?;
+    let mut tests = BTreeMap::new();
+    for (name, value) in sections.named {
+        let (mut spec, checks) = test_settings(parsed, name, value)?;
+        spec.checks = spec.validate_checks(&parsed.root, checks)?;
+        tests.insert(name.to_owned(), spec);
+    }
+    Ok((sections.default, tests))
+}
+
+struct TestSections<'a> {
+    default: Option<String>,
+    named: BTreeMap<&'a str, &'a Value>,
+}
+
+fn test_sections(parsed: &ParsedConfig) -> Result<TestSections<'_>, RepositoryConfigError> {
     let tests = parsed
         .table
         .get("test")
@@ -680,48 +713,44 @@ fn test_inputs_from_parsed(
         ),
         None => None,
     };
-    let mut named = BTreeMap::new();
-    for (name, value) in tests {
-        if name == "default" {
-            continue;
-        }
-        if !test_name_regex().is_match(name) {
-            return Err(RepositoryConfigError::new(format!(
-                "invalid test name {name:?}"
-            )));
-        }
-        let section = value
-            .as_table()
-            .ok_or_else(|| RepositoryConfigError::new(format!("[test.{name}] must be a table")))?;
-        named.insert(
-            name.clone(),
-            validate_test(&parsed.root, name, section, &parsed.digest)?,
-        );
-    }
+    let named = tests
+        .iter()
+        .filter(|(name, _)| *name != "default")
+        .map(|(name, value)| (name.as_str(), value))
+        .collect::<BTreeMap<_, _>>();
     if named.is_empty() {
         return Err(RepositoryConfigError::new(
             "at least one [test.<name>] section is required",
         ));
     }
     if let Some(default) = &default
-        && !named.contains_key(default)
+        && (!test_name_regex().is_match(default) || !named.contains_key(default.as_str()))
     {
         return Err(RepositoryConfigError::new(format!(
             "test.default {default:?} is not defined"
         )));
     }
-    Ok((default, named))
+    Ok(TestSections { default, named })
 }
 
 mod input_view;
 pub(crate) use input_view::{DeploymentInputView, deployment_input_view};
+mod selection;
+pub(crate) use selection::load_requested_test_spec;
 
-fn validate_test(
-    root: &Path,
+fn test_settings<'a>(
+    parsed: &ParsedConfig,
     name: &str,
-    section: &Table,
-    digest: &str,
-) -> Result<TestSpec, RepositoryConfigError> {
+    value: &'a Value,
+) -> Result<(TestSpec, &'a [Value]), RepositoryConfigError> {
+    if !test_name_regex().is_match(name) {
+        return Err(RepositoryConfigError::new(format!(
+            "invalid test name {name:?}"
+        )));
+    }
+    let section = value
+        .as_table()
+        .ok_or_else(|| RepositoryConfigError::new(format!("[test.{name}] must be a table")))?;
     if section.contains_key("command") || section.contains_key("tier") {
         return Err(RepositoryConfigError::new(format!(
             "[test.{name}] schema 2 rejects direct test commands; declare one or more [[test.{name}.check]] tables"
@@ -738,7 +767,7 @@ fn validate_test(
         ))
     })?;
     let cwd = validate_cwd(
-        root,
+        &parsed.root,
         &format!("[test.{name}].cwd"),
         section.get("cwd").and_then(Value::as_str).unwrap_or("."),
     )?;
@@ -759,39 +788,57 @@ fn validate_test(
         .get("postgres")
         .map(|value| validate_test_postgres(name, value))
         .transpose()?;
-    let checks = validate_checks(root, name, &cwd, checks)?;
-    Ok(TestSpec {
+    let raw = checks.as_array().ok_or_else(|| {
+        RepositoryConfigError::new(format!("[test.{name}].check must be a non-empty array"))
+    })?;
+    if raw.is_empty() || raw.len() > 256 {
+        return Err(RepositoryConfigError::new(format!(
+            "[test.{name}].check must contain 1..256 checks"
+        )));
+    }
+    let spec = TestSpec {
         name: name.to_owned(),
         cwd,
         timeout_seconds,
         env,
         postgres,
-        checks,
-        config_digest: digest.to_owned(),
+        checks: Vec::new(),
+        config_digest: parsed.digest.clone(),
         targets: Vec::new(),
         check_aliases: BTreeMap::new(),
         postgres_instances: BTreeMap::new(),
         check_postgres: BTreeMap::new(),
-    })
+        shared_phase_tiers: BTreeMap::new(),
+    };
+    Ok((spec, raw))
 }
 
-fn validate_checks(
-    root: &Path,
-    test_name: &str,
-    default_cwd: &Path,
-    value: &Value,
-) -> Result<Vec<CheckPlan>, RepositoryConfigError> {
-    let raw = value.as_array().ok_or_else(|| {
-        RepositoryConfigError::new(format!(
-            "[test.{test_name}].check must be a non-empty array"
-        ))
-    })?;
-    if raw.is_empty() || raw.len() > 256 {
-        return Err(RepositoryConfigError::new(format!(
-            "[test.{test_name}].check must contain 1..256 checks"
-        )));
+// Keep the full error for blocking requests separate from safe diagnostics.
+// In particular, serde errors can include the original configuration value.
+struct CheckIssue {
+    index: Option<usize>,
+    hint: &'static str,
+    error: RepositoryConfigError,
+}
+
+impl CheckIssue {
+    fn new(index: Option<usize>, hint: &'static str, detail: String) -> Self {
+        Self {
+            index,
+            hint,
+            error: RepositoryConfigError::new(detail),
+        }
     }
-    let allowed = [
+}
+
+impl From<CheckIssue> for RepositoryConfigError {
+    fn from(issue: CheckIssue) -> Self {
+        issue.error
+    }
+}
+
+impl TestSpec {
+    const CHECK_FIELDS: &[&str] = &[
         "name",
         "tier",
         "role",
@@ -820,36 +867,57 @@ fn validate_checks(
         "expected_failure",
         "expected_exit_code",
     ];
-    let mut checks = Vec::with_capacity(raw.len());
-    let mut seen = BTreeSet::new();
-    for (index, value) in raw.iter().enumerate() {
+    fn validate_checks(&self, root: &Path, raw: &[Value]) -> Result<Vec<CheckPlan>, CheckIssue> {
+        let mut checks = Vec::with_capacity(raw.len());
+        let mut seen = BTreeSet::new();
+        for (index, value) in raw.iter().enumerate() {
+            let check = self.validate_check(root, index, value).map_err(|error| {
+                let unknown = value.as_table().is_some_and(|item| {
+                    item.keys()
+                        .any(|key| !Self::CHECK_FIELDS.contains(&key.as_str()))
+                });
+                CheckIssue {
+                    index: Some(index),
+                    hint: if unknown {
+                        "Unknown check field. Verify the field names."
+                    } else {
+                        "Invalid check definition. Verify the check fields and values."
+                    },
+                    error,
+                }
+            })?;
+            if !seen.insert(check.name.clone()) {
+                return Err(CheckIssue::new(
+                    Some(index),
+                    "Duplicate check name.",
+                    format!("[test.{}] duplicate check {:?}", self.name, check.name),
+                ));
+            }
+            checks.push(check);
+        }
+        Ok(checks)
+    }
+
+    fn validate_check(
+        &self,
+        root: &Path,
+        index: usize,
+        value: &Value,
+    ) -> Result<CheckPlan, RepositoryConfigError> {
+        let test_name = &self.name;
+        let default_cwd = &self.cwd;
         let label = format!("[test.{test_name}.check[{index}]]");
         let item = value
             .as_table()
             .ok_or_else(|| RepositoryConfigError::new(format!("{label} must be a table")))?;
-        reject_unknown(item, &allowed, &label)?;
+        reject_unknown(item, Self::CHECK_FIELDS, &label)?;
         let name = required_string(item, "name", &format!("{label}.name"))?;
         if !check_name_regex().is_match(&name) {
             return Err(RepositoryConfigError::new(format!(
                 "{label}.name is invalid"
             )));
         }
-        if !seen.insert(name.clone()) {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}] duplicate check {name:?}"
-            )));
-        }
-        let tier = parse_tier(
-            item.get("tier")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    RepositoryConfigError::new(format!(
-                        "{label}.tier must be 'development', 'pre-merge', or 'release'"
-                    ))
-                })?
-                .to_owned(),
-            &label,
-        )?;
+        let tier = declared_tier(value, &label)?;
         let role = match item.get("role").and_then(Value::as_str).unwrap_or("work") {
             "work" => CheckRole::Work,
             "preflight" => CheckRole::Preflight,
@@ -1013,7 +1081,7 @@ fn validate_checks(
                 "{label}.invalidates requires role = 'preflight'"
             )));
         }
-        checks.push(CheckPlan {
+        let mut check = CheckPlan {
             display_name: None,
             source_name: None,
             expected_failure: optional_string(item, "expected_failure", &label)?,
@@ -1048,9 +1116,7 @@ fn validate_checks(
             discover,
             case_command,
             cases,
-        });
-    }
-    for check in &mut checks {
+        };
         for consumed in &check.consumes {
             check
                 .after
@@ -1089,8 +1155,8 @@ fn validate_checks(
         validation
             .validate()
             .map_err(|error| RepositoryConfigError::new(error.to_string()))?;
+        Ok(check)
     }
-    Ok(checks)
 }
 
 fn normalize_resource_directory(root: &Path, value: &str) -> Result<String, RepositoryConfigError> {
@@ -1140,7 +1206,8 @@ fn normalize_resource_directory(root: &Path, value: &str) -> Result<String, Repo
 fn validate_and_compile_dependencies(
     test_name: &str,
     mut checks: Vec<CheckPlan>,
-) -> Result<Vec<CheckPlan>, RepositoryConfigError> {
+    omitted: &HashSet<String>,
+) -> Result<Vec<CheckPlan>, CheckIssue> {
     let names = checks
         .iter()
         .map(|check| check.name.clone())
@@ -1149,20 +1216,44 @@ fn validate_and_compile_dependencies(
         .iter()
         .map(|check| (check.name.clone(), check.tier))
         .collect::<HashMap<_, _>>();
-    for (index, check) in checks.iter().enumerate() {
+    for (index, check) in checks.iter_mut().enumerate() {
         if check.role == CheckRole::Preflight && check.invalidates.is_empty() {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}.check[{index}]] preflight must invalidate at least one check"
-            )));
+            return Err(CheckIssue::new(
+                Some(index),
+                "A preflight must name at least one check it invalidates.",
+                format!(
+                    "[test.{test_name}.check[{index}]] preflight must invalidate at least one check"
+                ),
+            ));
         }
+        if let Some(target) = &check.qualification_of
+            && !check.invalidates.contains(target)
+        {
+            return Err(CheckIssue::new(
+                Some(index),
+                "A qualification must invalidate its target.",
+                format!(
+                    "[test.{test_name}.check[{index}]] qualification must invalidate its target"
+                ),
+            ));
+        }
+        // A preflight may cover multiple checks. Keep every unknown reference
+        // visible to validation, and compile only edges into this projection.
+        check.invalidates.retain(|name| !omitted.contains(name));
+    }
+    for (index, check) in checks.iter().enumerate() {
         for consumed in &check.consumes {
             if !checks.iter().any(|producer| {
                 producer.name == consumed.check && producer.produces.contains(&consumed.path)
             }) {
-                return Err(RepositoryConfigError::new(format!(
-                    "check {:?} consumes an undeclared producer output",
-                    check.name
-                )));
+                return Err(CheckIssue::new(
+                    Some(index),
+                    "The referenced producer does not declare this output.",
+                    format!(
+                        "check {:?} consumes an undeclared producer output",
+                        check.name
+                    ),
+                ));
             }
         }
         let missing = check
@@ -1174,31 +1265,47 @@ fn validate_and_compile_dependencies(
             .cloned()
             .collect::<BTreeSet<_>>();
         if !missing.is_empty() {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}.check.{}] unknown dependencies: {missing:?}",
-                check.name
-            )));
+            return Err(CheckIssue::new(
+                Some(index),
+                "A referenced check is missing from this test.",
+                format!(
+                    "[test.{test_name}.check.{}] unknown dependencies: {missing:?}",
+                    check.name
+                ),
+            ));
         }
         if check.after.contains(&check.name) || check.requires.contains(&check.name) {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}.check.{}] cannot depend on itself",
-                check.name
-            )));
+            return Err(CheckIssue::new(
+                Some(index),
+                "A check cannot depend on itself.",
+                format!(
+                    "[test.{test_name}.check.{}] cannot depend on itself",
+                    check.name
+                ),
+            ));
         }
         if check.invalidates.contains(&check.name) {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}.check.{}] cannot invalidate itself",
-                check.name
-            )));
+            return Err(CheckIssue::new(
+                Some(index),
+                "A check cannot invalidate itself.",
+                format!(
+                    "[test.{test_name}.check.{}] cannot invalidate itself",
+                    check.name
+                ),
+            ));
         }
         for dependency in check.after.iter().chain(&check.requires) {
             if check.phase != devcoordinator2_executor_protocol::CheckPhase::Cleanup
                 && tier_rank(tiers[dependency]) > tier_rank(check.tier)
             {
-                return Err(RepositoryConfigError::new(format!(
-                    "[test.{test_name}.check.{}] tier inversion: dependency {dependency:?} belongs to a higher tier",
-                    check.name
-                )));
+                return Err(CheckIssue::new(
+                    Some(index),
+                    "A dependency belongs to a higher tier.",
+                    format!(
+                        "[test.{test_name}.check.{}] tier inversion: dependency {dependency:?} belongs to a higher tier",
+                        check.name
+                    ),
+                ));
             }
         }
     }
@@ -1220,14 +1327,22 @@ fn validate_and_compile_dependencies(
     for (preflight, tier, target_name) in invalidations {
         let target = &mut checks[indexes[&target_name]];
         if tier_rank(tier) > tier_rank(target.tier) {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}.check.{preflight}] tier inversion: cannot invalidate lower-tier check {target_name:?}"
-            )));
+            return Err(CheckIssue::new(
+                Some(indexes[&preflight]),
+                "A preflight cannot invalidate a lower tier.",
+                format!(
+                    "[test.{test_name}.check.{preflight}] tier inversion: cannot invalidate lower-tier check {target_name:?}"
+                ),
+            ));
         }
         if target.after.contains(&preflight) || target.requires.contains(&preflight) {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}] duplicate dependency edge from {preflight:?} to {target_name:?}"
-            )));
+            return Err(CheckIssue::new(
+                Some(indexes[&preflight]),
+                "The preflight repeats an existing dependency.",
+                format!(
+                    "[test.{test_name}] duplicate dependency edge from {preflight:?} to {target_name:?}"
+                ),
+            ));
         }
         target.requires.push(preflight);
     }
@@ -1253,9 +1368,11 @@ fn validate_and_compile_dependencies(
             .cloned()
             .collect::<Vec<_>>();
         if ready.is_empty() {
-            return Err(RepositoryConfigError::new(format!(
-                "[test.{test_name}] check dependencies contain a cycle"
-            )));
+            return Err(CheckIssue::new(
+                None,
+                "Check dependencies contain a cycle.",
+                format!("[test.{test_name}] check dependencies contain a cycle"),
+            ));
         }
         for name in ready {
             remaining.remove(&name);
@@ -1785,11 +1902,11 @@ fn optional_string(
         .transpose()
 }
 
-fn parse_tier(value: String, label: &str) -> Result<ValidationTier, RepositoryConfigError> {
-    match value.as_str() {
-        "development" => Ok(ValidationTier::Development),
-        "pre-merge" => Ok(ValidationTier::PreMerge),
-        "release" => Ok(ValidationTier::Release),
+fn declared_tier(value: &Value, label: &str) -> Result<ValidationTier, RepositoryConfigError> {
+    match value.get("tier").and_then(Value::as_str) {
+        Some("development") => Ok(ValidationTier::Development),
+        Some("pre-merge") => Ok(ValidationTier::PreMerge),
+        Some("release") => Ok(ValidationTier::Release),
         _ => Err(RepositoryConfigError::new(format!(
             "{label}.tier must be 'development', 'pre-merge', or 'release'"
         ))),
@@ -3034,6 +3151,10 @@ tcp = "127.0.0.1:25"
             let temporary = tempdir().expect("tempdir");
             write(temporary.path(), text);
             let error = load_test_spec(temporary.path(), None).expect_err(text);
+            assert_eq!(
+                error,
+                validate_test_config(temporary.path()).expect_err(text)
+            );
             assert!(
                 error.message.to_lowercase().contains(fragment),
                 "{fragment:?} not in {:?}",

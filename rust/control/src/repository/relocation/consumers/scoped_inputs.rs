@@ -298,7 +298,7 @@ pub(super) fn configuration_inputs(
     })
 }
 
-/// The existing latest-start-wins lifecycle publishes current before launch.
+/// Governed admission publishes the current run before launch.
 /// Refuse running, malformed, unfinalized or leased input readers, including a
 /// terminal summary whose supervisor still owns the private run lease.
 pub(super) fn quiet_test_input(root: &Path) -> Result<(), DatabaseError> {

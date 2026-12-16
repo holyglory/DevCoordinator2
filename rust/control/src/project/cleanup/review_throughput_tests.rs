@@ -192,6 +192,7 @@ async fn remove_ahead_of_review_backlog(
             .service
             .checkout_remove_plan(
                 removal::Plan {
+                    atomic: None,
                     project_id: "product".into(),
                     expected_project_revision: 1,
                     idempotency_key: format!("backlog-{index}"),
@@ -448,6 +449,86 @@ fn finish_observed_review(
         }
     }
     panic!("native review never finished the selected checkout");
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn issued_clean_checkout_survives_an_unrelated_branch_edit() {
+    let fixture = CheckoutFixture::new();
+    prepare_branch_edits(&fixture);
+    let plan = fixture.plan();
+    edit_branch_intent(&fixture, "other", 1);
+    let removed = fixture.execute(fixture.start(&plan, None));
+    check_successor(&fixture, &plan, &removed, 2);
+    assert!(removed.targets[0].fully_removed, "{:?}", removed.job);
+    assert!(!fixture.checkout.exists());
+    assert!(fixture.fixture.repository.join("source.txt").is_file());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn issued_clean_checkout_recovers_unchanged_after_queue_delay() {
+    for queue_delay in [1_672_930, crate::storage::SAFETY_FRESH_MS - 1] {
+        let fixture = CheckoutFixture::new();
+        let plan = fixture.plan();
+        let start = fixture.start(&plan, None);
+        let queued = fixture
+            .service
+            .checkout_remove_start(start.clone(), &caller())
+            .unwrap();
+        fixture.now.fetch_add(queue_delay, Ordering::SeqCst);
+        fixture
+            .storage
+            .execute_queued_job_for_fixture(&queued.job.job_id)
+            .unwrap();
+        let removed = fixture
+            .service
+            .checkout_remove_start(start, &caller())
+            .unwrap();
+        assert_eq!(removed.job.job_id, queued.job.job_id);
+        check_successor(&fixture, &plan, &removed, plan.project_revision);
+        assert!(removed.targets[0].fully_removed, "{:?}", removed.job);
+        assert!(!fixture.checkout.exists());
+        assert!(fixture.fixture.repository.join("source.txt").is_file());
+        let (_, original) = fixture
+            .storage
+            .checkout_job("product", &queued.job.job_id)
+            .unwrap();
+        assert_eq!(original.public, plan);
+    }
+}
+
+fn check_successor(
+    fixture: &CheckoutFixture,
+    plan: &removal::RemovalPlan,
+    removed: &removal::RemovalJob,
+    revision: u64,
+) {
+    assert_eq!(removed.job.plan_id.as_ref(), Some(&plan.plan_id));
+    assert_eq!(removed.job.refreshed_plan_ids.len(), 1, "{:?}", removed.job);
+    let id = &removed.job.refreshed_plan_ids[0];
+    assert_ne!(id, &plan.plan_id);
+    let saved = fixture.storage.stored_plan(id).unwrap();
+    assert_eq!(saved.predecessor_id.as_ref(), Some(&plan.plan_id));
+    let replacement = saved.checkout_removal.unwrap().public;
+    assert_eq!(replacement.project_revision, revision);
+    assert_eq!(replacement.targets, plan.targets);
+    assert_eq!(
+        replacement.expires_at_ms - replacement.created_at_ms,
+        crate::storage::SAFETY_FRESH_MS
+    );
+    assert!(replacement.ready && !replacement.requires_approval);
+    assert!(
+        fixture
+            .service
+            .checkout_remove_start(fixture.start(&replacement, None), &caller())
+            .is_err()
+    );
+    let (_, original) = fixture
+        .storage
+        .checkout_job("product", &removed.job.job_id)
+        .unwrap();
+    assert_eq!(&original.public, plan);
 }
 
 #[test]
