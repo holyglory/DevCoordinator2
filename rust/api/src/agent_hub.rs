@@ -321,6 +321,7 @@ pub struct Settings {
     pub revision: u64,
     pub public_enabled: bool,
     pub public_paused: bool,
+    pub key_name: Option<String>,
     pub current_key_created_at: Option<String>,
     pub previous_key_expires_at: Option<String>,
     pub callback_outbox_pending: u32,
@@ -346,6 +347,20 @@ pub struct KeyRotateResult {
     pub revision: u64,
     pub bearer_key: String,
     pub previous_key_expires_at: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyRename {
+    pub expected_revision: u64,
+    #[schemars(length(min = 1, max = 80))]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyRevoke {
+    pub expected_revision: u64,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -376,6 +391,9 @@ pub struct ConsoleRoom {
     pub name: String,
     pub created_at: String,
     pub member_count: u32,
+    pub last_message_at: Option<String>,
+    #[schemars(length(max = 160))]
+    pub last_message_preview: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -401,6 +419,10 @@ pub struct ConsoleReceive {
     pub space: Space,
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Return the newest messages first. In this mode, use next as after to
+    /// retrieve older messages. A null next means history is exhausted.
+    #[serde(default)]
+    pub newest_first: bool,
     #[serde(default)]
     pub after: Option<String>,
     #[serde(default = "page_size")]
@@ -416,6 +438,10 @@ pub struct ConsoleSend {
     pub body: String,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Reuse for retries of the same reply by this caller in this room.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 160))]
+    pub client_message_id: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

@@ -467,23 +467,35 @@ impl AgentHubService {
                 Ok(())
             })
             .map_err(database_error)?;
-        self.settings()
+        // Upload removal is also available to remote agents. Preserve its
+        // existing response shape without returning administrator key details.
+        let mut settings = self.settings()?;
+        settings.key_name = None;
+        settings.current_key_created_at = None;
+        settings.previous_key_expires_at = None;
+        Ok(settings)
     }
 
     pub fn settings(&self) -> Result<api::Settings, ProtocolError> {
-        self.database.read(|db| {
-            let (revision,enabled,paused,current,previous):(u64,bool,bool,Option<String>,Option<String>)=db.query_row("SELECT revision,public_enabled,public_paused,current_key_created_at,previous_key_expires_at FROM agent_hub_settings WHERE singleton=1", [], |r| Ok((r.get::<_,i64>(0)? as u64,r.get::<_,i64>(1)? != 0,r.get::<_,i64>(2)? != 0,r.get(3)?,r.get(4)?)))?;
-            let pending:u32=db.query_row("SELECT count(*) FROM agent_hub_outbox", [], |r| r.get(0))?;
-            Ok(api::Settings{revision,public_enabled:enabled,public_paused:paused,current_key_created_at:current,previous_key_expires_at:previous,callback_outbox_pending:pending})
-        }).map_err(database_error)
+        self.database
+            .read(|db| hub_settings(db))
+            .map_err(database_error)
     }
 
     pub fn settings_set(&self, request: api::SettingsSet) -> Result<api::Settings, ProtocolError> {
-        self.database.transaction(move |tx| {
-            let changed=tx.execute("UPDATE agent_hub_settings SET revision=revision+1,public_enabled=$1,public_paused=$2 WHERE singleton=1 AND revision=$3", crate::database::params![i64::from(request.public_enabled),i64::from(request.public_paused),request.expected_revision as i64])?;
-            if changed==0{return Err(DatabaseError::Domain(conflict("hub settings changed; refresh before saving")));} Ok(())
-        }).map_err(database_error)?;
-        self.settings()
+        self.database
+            .transaction(move |tx| {
+                let changed = tx.execute(
+                    "UPDATE agent_hub_settings SET revision=revision+1,public_enabled=$1,public_paused=$2
+                     WHERE singleton=1 AND revision=$3",
+                    crate::database::params![i64::from(request.public_enabled),i64::from(request.public_paused),request.expected_revision as i64],
+                )?;
+                if changed == 0 {
+                    return Err(DatabaseError::Domain(conflict("hub settings changed; refresh before saving")));
+                }
+                hub_settings(tx)
+            })
+            .map_err(database_error)
     }
 
     pub fn key_rotate(
@@ -494,18 +506,67 @@ impl AgentHubService {
         let now = now_text()?;
         let expiry = timestamp_after(KEY_OVERLAP_SECONDS)?;
         let hash = hash_secret(&key);
-        let expiry_for_store = expiry.clone();
-        let revision=self.database.transaction(move |tx| {
-            let row: (u64,Option<String>)=tx.query_row("SELECT revision,current_key_hash FROM agent_hub_settings WHERE singleton=1 FOR UPDATE", [], |r| Ok((r.get::<_,i64>(0)? as u64,r.get(1)?)))?;
-            if row.0 != request.expected_revision { return Err(DatabaseError::Domain(conflict("hub key changed; refresh before rotating"))); }
-            tx.execute("UPDATE agent_hub_settings SET revision=revision+1,previous_key_hash=current_key_hash,previous_key_expires_at=$1,current_key_hash=$2,current_key_created_at=$3 WHERE singleton=1", crate::database::params![expiry_for_store,hash,now])?;
-            Ok(row.0+1)
-        }).map_err(database_error)?;
+        let revision = self
+            .database
+            .transaction(|tx| {
+                tx.query_row(
+                    "UPDATE agent_hub_settings SET revision=revision+1,
+                      previous_key_hash=current_key_hash,
+                      previous_key_expires_at=CASE WHEN current_key_hash IS NOT NULL THEN $1 END,
+                      current_key_hash=$2,current_key_created_at=$3
+                 WHERE singleton=1 AND revision=$4 RETURNING revision",
+                    crate::database::params![expiry, hash, now, request.expected_revision as i64],
+                    |row| Ok(row.get::<_, i64>(0)? as u64),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    DatabaseError::Domain(conflict("hub key changed; refresh before rotating"))
+                })
+            })
+            .map_err(database_error)?;
         Ok(api::KeyRotateResult {
             revision,
             bearer_key: key,
             previous_key_expires_at: expiry,
         })
+    }
+
+    pub fn key_rename(&self, request: api::KeyRename) -> Result<api::Settings, ProtocolError> {
+        let name = request.name.trim();
+        if name.is_empty()
+            || name.chars().count() > 80
+            || request.name.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "key name must contain 1 to 80 characters on one line",
+            ));
+        }
+        self.database
+            .transaction(|tx| {
+                lock_current_key(tx, request.expected_revision)?;
+                tx.execute(
+                    "UPDATE agent_hub_settings SET revision=revision+1,key_name=$1 WHERE singleton=1",
+                    [name],
+                )?;
+                hub_settings(tx)
+            })
+            .map_err(database_error)
+    }
+
+    pub fn key_revoke(&self, request: api::KeyRevoke) -> Result<api::Settings, ProtocolError> {
+        self.database
+            .transaction(|tx| {
+                lock_current_key(tx, request.expected_revision)?;
+                tx.execute(
+                    "UPDATE agent_hub_settings SET revision=revision+1,key_name=NULL,
+                         current_key_hash=NULL,current_key_created_at=NULL,
+                         previous_key_hash=NULL,previous_key_expires_at=NULL
+                     WHERE singleton=1",
+                    [],
+                )?;
+                hub_settings(tx)
+            })
+            .map_err(database_error)
     }
 
     pub fn activity(&self, request: api::Activity) -> Result<api::ActivityResult, ProtocolError> {
@@ -556,14 +617,19 @@ impl AgentHubService {
                     .ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
                 }
                 let mut statement = db.prepare(
-                    "SELECT r.room_id,r.space,r.name,r.created_at,count(m.agent_id)
-                 FROM agent_hub_rooms r
-                 LEFT JOIN agent_hub_room_members m ON m.room_id=r.room_id
-                 WHERE r.space=$1 AND r.archived_at IS NULL
-                   AND ($2::text IS NULL OR (r.created_at,r.room_id)>(
-                       SELECT p.created_at,p.room_id FROM agent_hub_rooms p
-                       WHERE p.room_id=$2 AND p.space=$1 AND p.archived_at IS NULL))
-                 GROUP BY r.room_id ORDER BY r.created_at,r.room_id LIMIT $3",
+                    "SELECT r.room_id,r.space,r.name,r.created_at,
+                            (SELECT count(*) FROM agent_hub_room_members m WHERE m.room_id=r.room_id),
+                            latest.created_at,latest.preview
+                     FROM agent_hub_rooms r
+                     LEFT JOIN LATERAL (
+                         SELECT created_at,left(body,160) AS preview FROM agent_hub_messages
+                         WHERE room_id=r.room_id ORDER BY created_at DESC,message_id DESC LIMIT 1
+                     ) latest ON true
+                     WHERE r.space=$1 AND r.archived_at IS NULL
+                       AND ($2::text IS NULL OR (r.created_at,r.room_id)>(
+                           SELECT p.created_at,p.room_id FROM agent_hub_rooms p
+                           WHERE p.room_id=$2 AND p.space=$1 AND p.archived_at IS NULL))
+                     ORDER BY r.created_at,r.room_id LIMIT $3",
                 )?;
                 let rows = statement.query_map(
                     crate::database::params![space, after, limit as i64 + 1],
@@ -574,18 +640,22 @@ impl AgentHubService {
                             row.get::<_, String>(2)?,
                             row.get::<_, String>(3)?,
                             row.get::<_, u32>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )?;
                 let mut rooms = Vec::new();
                 for row in rows {
-                    let (room_id, space, name, created_at, member_count) = row?;
+                    let (room_id, space, name, created_at, member_count, last_message_at, last_message_preview) = row?;
                     rooms.push(api::ConsoleRoom {
                         room_id,
                         space: parse_space(&space)?,
                         name,
                         created_at,
                         member_count,
+                        last_message_at,
+                        last_message_preview,
                     });
                 }
                 Ok(rooms)
@@ -621,11 +691,17 @@ impl AgentHubService {
         &self,
         request: api::ConsoleReceive,
     ) -> Result<api::ReceiveResult, ProtocolError> {
-        let limit = bounded_page(request.limit);
+        let limit = usize::from(bounded_page(request.limit));
         let room = request.room_id;
         let after = request.after;
         let space = space_text(request.space);
-        let messages = self
+        let newest_first = request.newest_first;
+        let (comparison, order) = if newest_first {
+            ("<", "DESC")
+        } else {
+            (">", "ASC")
+        };
+        let (messages, has_more) = self
             .database
             .read(move |db| {
                 if let Some(ref room_id) = room {
@@ -638,34 +714,51 @@ impl AgentHubService {
                     .optional()?
                     .ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
                 }
-                if let Some(ref cursor) = after {
-                    db.query_row(
-                        "SELECT m.message_id FROM agent_hub_messages m
+                let cursor_time = if let Some(ref cursor) = after {
+                    Some(
+                        db.query_row(
+                            "SELECT m.created_at FROM agent_hub_messages m
                      JOIN agent_hub_rooms r ON r.room_id=m.room_id
                      WHERE m.message_id=$1 AND r.space=$2 AND r.archived_at IS NULL
                        AND ($3::text IS NULL OR m.room_id=$3)",
-                        crate::database::params![cursor, space, room],
-                        |row| row.get::<_, String>(0),
+                            crate::database::params![cursor, space, room],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| DatabaseError::Domain(hub_not_found()))?,
                     )
-                    .optional()?
-                    .ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
-                }
-                let mut statement = db.prepare(
-                    "SELECT m.message_id,m.room_id,m.body,m.created_at,
-                        count(d.delivery_id),count(d.acknowledged_at)
-                 FROM agent_hub_messages m
-                 JOIN agent_hub_rooms r ON r.room_id=m.room_id
-                 LEFT JOIN agent_hub_deliveries d ON d.message_id=m.message_id
-                 WHERE r.space=$1 AND r.archived_at IS NULL
-                   AND ($2::text IS NULL OR m.room_id=$2)
-                   AND ($3::text IS NULL OR (m.created_at,m.message_id)>(
-                       SELECT p.created_at,p.message_id FROM agent_hub_messages p
-                       JOIN agent_hub_rooms pr ON pr.room_id=p.room_id
-                       WHERE p.message_id=$3 AND pr.space=$1))
-                 GROUP BY m.message_id ORDER BY m.created_at,m.message_id LIMIT $4",
-                )?;
+                } else {
+                    None
+                };
+                // Seek in the room's (created_at, message_id) index before
+                // counting receipts. A busy room can have many more deliveries
+                // than messages and only the requested page needs counts.
+                let mut statement = db.prepare(&format!(
+                    "SELECT page.message_id,page.room_id,page.body,page.created_at,
+                            receipts.recipients,receipts.acknowledged
+                     FROM (
+                         SELECT m.message_id,m.room_id,m.body,m.created_at
+                         FROM agent_hub_messages m
+                         JOIN agent_hub_rooms r ON r.room_id=m.room_id
+                         WHERE r.space=$1 AND r.archived_at IS NULL
+                           AND ($2::text IS NULL OR m.room_id=$2)
+                           AND ($3::text IS NULL OR (m.created_at,m.message_id){comparison}($3,$4))
+                         ORDER BY m.created_at {order},m.message_id {order} LIMIT $5
+                     ) page
+                     CROSS JOIN LATERAL (
+                         SELECT count(*) AS recipients,count(acknowledged_at) AS acknowledged
+                         FROM agent_hub_deliveries WHERE message_id=page.message_id
+                     ) receipts
+                     ORDER BY page.created_at {order},page.message_id {order}"
+                ))?;
                 let rows = statement.query_map(
-                    crate::database::params![space, room, after, limit as i64],
+                    crate::database::params![
+                        space,
+                        room,
+                        cursor_time,
+                        after,
+                        (limit + usize::from(newest_first)) as i64
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -679,8 +772,13 @@ impl AgentHubService {
                 )?;
                 let mut result = Vec::new();
                 let mut bytes = 1024;
+                let mut has_more = false;
                 for row in rows {
                     let (message_id, room_id, body, created_at, recipients, acknowledged) = row?;
+                    if result.len() == limit {
+                        has_more = true;
+                        break;
+                    }
                     let delivery = api::Delivery {
                         delivery_id: format!("console:{message_id}"),
                         message: message_from_parts(db, &message_id, &room_id, &body, &created_at)?,
@@ -691,25 +789,33 @@ impl AgentHubService {
                         }),
                     };
                     if !push_delivery_page(&mut result, delivery, &mut bytes)? {
+                        has_more = true;
                         break;
                     }
                 }
-                Ok(result)
+                Ok((result, has_more))
             })
             .map_err(database_error)?;
-        let next = messages.last().map(|delivery| {
-            delivery
-                .delivery_id
-                .trim_start_matches("console:")
-                .to_owned()
-        });
+        // The original ascending feed uses the final ID for polling, even
+        // after catching up. History only offers a cursor for older results.
+        let next = if !newest_first || has_more {
+            messages
+                .last()
+                .map(|delivery| delivery.message.message_id.clone())
+        } else {
+            None
+        };
         Ok(api::ReceiveResult {
             deliveries: messages,
             next,
         })
     }
 
-    pub fn console_send(&self, request: api::ConsoleSend) -> Result<api::Message, ProtocolError> {
+    pub fn console_send(
+        &self,
+        request: api::ConsoleSend,
+        caller: &Caller,
+    ) -> Result<api::Message, ProtocolError> {
         if !request.attachments.is_empty() {
             return Err(hub_attachment_invalid(
                 "Console messages cannot stage agent uploads",
@@ -720,7 +826,29 @@ impl AgentHubService {
             return Err(hub_not_found());
         }
         self.ensure_public(request.space)?;
-        self.send_inner(None, None, &request.room_id, &request.body, &[], None)
+        let retry = request
+            .client_message_id
+            .as_deref()
+            .map(|id| {
+                if id.trim().is_empty()
+                    || id.chars().count() > 160
+                    || id.chars().any(char::is_control)
+                {
+                    return Err(invalid("invalid Console message retry ID"));
+                }
+                // A Console message remains anonymous to agents. Persist only
+                // an opaque, caller-specific retry ID in the room.
+                Ok(hash_secret(&format!("{}\0{id}", caller.actor())))
+            })
+            .transpose()?;
+        self.send_inner(
+            None,
+            None,
+            &request.room_id,
+            &request.body,
+            &[],
+            retry.as_deref(),
+        )
     }
 
     pub fn admin_remove_agent(
@@ -968,7 +1096,27 @@ impl AgentHubService {
             tx.query_row("SELECT pg_advisory_xact_lock(hashtextextended('hub-send:'||COALESCE($1::text,'console'),0))", [sender_id.as_deref()], |_| Ok(()))?;
             let (space,): (String,)=tx.query_row("SELECT space FROM agent_hub_rooms WHERE room_id=$1 AND archived_at IS NULL", [&room_id_owned], |r| Ok((r.get(0)?,))).optional()?.ok_or_else(||DatabaseError::Domain(hub_not_found()))?;
             if let Some(ref id)=sender_id { let count:i64=tx.query_row("SELECT count(*) FROM agent_hub_room_members WHERE room_id=$1 AND agent_id=$2",crate::database::params![room_id_owned,id],|r|r.get(0))?; if count==0{return Err(DatabaseError::Domain(denied()));} }
-            if let Some(ref existing)=client_id && let Some(found)=tx.query_row("SELECT message_id FROM agent_hub_messages WHERE sender_agent_id IS NOT DISTINCT FROM $1 AND client_message_id=$2",crate::database::params![sender_id,existing],|r|r.get::<_,String>(0)).optional()? { return Ok(found); }
+            if let Some(ref existing) = client_id {
+                if let Some(ref agent) = sender_id {
+                    if let Some(found) = tx.query_row(
+                        "SELECT message_id FROM agent_hub_messages WHERE sender_agent_id=$1 AND client_message_id=$2",
+                        crate::database::params![agent, existing],
+                        |row| row.get::<_, String>(0),
+                    ).optional()? {
+                        return Ok(found);
+                    }
+                } else if let Some((found, body)) = tx.query_row(
+                    "SELECT message_id,body FROM agent_hub_messages
+                     WHERE room_id=$1 AND sender_agent_id IS NULL AND client_message_id=$2",
+                    crate::database::params![room_id_owned, existing],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                ).optional()? {
+                    if body != body_owned {
+                        return Err(DatabaseError::Domain(conflict("message retry ID already used for a different reply")));
+                    }
+                    return Ok(found);
+                }
+            }
             if !ids.is_empty() { let total:i64=tx.query_row("SELECT coalesce(sum(byte_size)::bigint,0) FROM agent_hub_uploads WHERE owner_agent_id IS NOT DISTINCT FROM $1 AND upload_id IN (SELECT value FROM jsonb_array_elements_text($2::jsonb))",crate::database::params![sender_id,serde_json::to_string(&ids).unwrap_or_default()],|r|r.get(0))?; if total as u64 > MAX_MESSAGE_BYTES{return Err(DatabaseError::Domain(hub_attachment_invalid("message attachment total exceeds 32 MiB")));} }
             tx.execute("INSERT INTO agent_hub_messages(message_id,room_id,sender_agent_id,body,client_message_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",crate::database::params![message_id,room_id_owned,sender_id,body_owned,client_id,now])?;
             for (position,upload_id) in ids.iter().enumerate() {
@@ -1341,6 +1489,50 @@ fn push_delivery_page(
     *bytes += size;
     out.push(delivery);
     Ok(true)
+}
+
+fn hub_settings(db: &crate::database::Connection) -> Result<api::Settings, DatabaseError> {
+    Ok(db.query_row(
+        "SELECT revision,public_enabled,public_paused,
+                CASE WHEN current_key_hash IS NOT NULL THEN coalesce(key_name,'Shared hub key') END,
+                current_key_created_at,
+                CASE WHEN previous_key_hash IS NOT NULL THEN previous_key_expires_at END,
+                (SELECT count(*) FROM agent_hub_outbox)
+         FROM agent_hub_settings WHERE singleton=1",
+        [],
+        |row| {
+            Ok(api::Settings {
+                revision: row.get::<_, i64>(0)? as u64,
+                public_enabled: row.get::<_, i64>(1)? != 0,
+                public_paused: row.get::<_, i64>(2)? != 0,
+                key_name: row.get(3)?,
+                current_key_created_at: row.get(4)?,
+                previous_key_expires_at: row.get(5)?,
+                callback_outbox_pending: row.get(6)?,
+            })
+        },
+    )?)
+}
+
+fn lock_current_key(
+    tx: &crate::database::Transaction<'_>,
+    expected_revision: u64,
+) -> Result<(), DatabaseError> {
+    let (revision, issued) = tx.query_row(
+        "SELECT revision,current_key_hash IS NOT NULL FROM agent_hub_settings
+         WHERE singleton=1 FOR UPDATE",
+        [],
+        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, bool>(1)?)),
+    )?;
+    if revision != expected_revision {
+        return Err(DatabaseError::Domain(conflict(
+            "hub key changed; refresh before editing",
+        )));
+    }
+    if !issued {
+        return Err(DatabaseError::Domain(hub_not_found()));
+    }
+    Ok(())
 }
 
 fn agent_row(row: &Row<'_>) -> crate::database::Result<AgentRow> {
@@ -1899,11 +2091,13 @@ mod tests {
         assert!(pages > 1);
         let mut after = None;
         let mut seen = std::collections::BTreeSet::new();
+        let mut chronological = Vec::new();
         loop {
             let page = service
                 .console_receive(api::ConsoleReceive {
                     space: api::Space::Private,
                     room_id: Some(room.room_id.clone()),
+                    newest_first: false,
                     after,
                     limit: 100,
                 })
@@ -1914,10 +2108,35 @@ mod tests {
             }
             for delivery in &page.deliveries {
                 assert!(seen.insert(delivery.message.message_id.clone()));
+                chronological.push(delivery.message.message_id.clone());
             }
             after = page.next;
         }
         assert_eq!(seen.len(), 11);
+        // The size limit, not the requested count, splits these messages.
+        // History ends on its last non-empty page, without a polling cursor.
+        let mut history = Vec::new();
+        let mut after = None;
+        loop {
+            let page = service
+                .console_receive(api::ConsoleReceive {
+                    space: api::Space::Private,
+                    room_id: Some(room.room_id.clone()),
+                    newest_first: true,
+                    after,
+                    limit: 100,
+                })
+                .unwrap();
+            assert!(!page.deliveries.is_empty());
+            assert!(serde_json::to_vec(&page).unwrap().len() < 192 * 1024);
+            history.extend(page.deliveries.into_iter().map(|d| d.message.message_id));
+            assert!(history.len() <= chronological.len());
+            let Some(cursor) = page.next else { break };
+            assert_eq!(Some(&cursor), history.last());
+            after = Some(cursor);
+        }
+        chronological.reverse();
+        assert_eq!(history, chronological);
     }
 
     #[test]
@@ -2042,7 +2261,37 @@ mod tests {
 
     #[test]
     fn remote_private_actions_require_current_instance_key() {
-        let (_temp, service) = world();
+        let (temp, service) = world();
+        let rename = |revision, name: &str| {
+            service.key_rename(api::KeyRename {
+                expected_revision: revision,
+                name: name.into(),
+            })
+        };
+        let revoke = |revision| {
+            service.key_revoke(api::KeyRevoke {
+                expected_revision: revision,
+            })
+        };
+        let directory = |key: &str| {
+            service.remote(
+                api::RemoteRequest {
+                    bearer: Some(key.to_owned()),
+                    action: api::RemoteAction::Directory(api::Directory {
+                        space: api::Space::Private,
+                        after: None,
+                        limit: 10,
+                    }),
+                },
+                &edge(),
+            )
+        };
+        assert!(service.settings().unwrap().key_name.is_none());
+        assert_eq!(
+            rename(0, "Unused").unwrap_err().code,
+            ErrorCode::HubNotFound
+        );
+        assert_eq!(revoke(0).unwrap_err().code, ErrorCode::HubNotFound);
         let rotated = service
             .key_rotate(api::KeyRotate {
                 expected_revision: 0,
@@ -2066,20 +2315,114 @@ mod tests {
             )
             .unwrap();
         assert!(created.get("token").is_some());
-        let denied = service
+        assert_eq!(
+            directory("wrong").unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        let issued = service.settings().unwrap();
+        assert_eq!(issued.key_name.as_deref(), Some("Shared hub key"));
+        assert!(issued.current_key_created_at.is_some());
+        assert!(issued.previous_key_expires_at.is_none());
+        for invalid in ["  ", "two\nlines", &"ø".repeat(81)] {
+            assert_eq!(
+                rename(1, invalid).unwrap_err().code,
+                ErrorCode::ParamsInvalid
+            );
+        }
+        let renamed = rename(1, "  Shared development  ").unwrap();
+        assert_eq!(renamed.revision, 2);
+        assert_eq!(renamed.key_name.as_deref(), Some("Shared development"));
+        assert_eq!(
+            renamed.current_key_created_at,
+            issued.current_key_created_at
+        );
+        assert!(
+            !serde_json::to_string(&renamed)
+                .unwrap()
+                .contains(&rotated.bearer_key)
+        );
+        directory(&rotated.bearer_key).unwrap();
+        let reconnected =
+            AgentHubService::new(Database::open(temp.path().join("authority.sqlite3")).unwrap())
+                .unwrap();
+        assert_eq!(reconnected.settings().unwrap(), renamed);
+        let replacement = reconnected
+            .key_rotate(api::KeyRotate {
+                expected_revision: 2,
+            })
+            .unwrap();
+        assert_eq!(
+            rename(2, "stale").unwrap_err().code,
+            ErrorCode::ConfigurationConflict
+        );
+        assert_eq!(
+            revoke(2).unwrap_err().code,
+            ErrorCode::ConfigurationConflict
+        );
+        let overlap = service.settings().unwrap();
+        assert_eq!(overlap.key_name, renamed.key_name);
+        assert_eq!(
+            overlap.previous_key_expires_at.as_ref(),
+            Some(&replacement.previous_key_expires_at)
+        );
+        let expires =
+            OffsetDateTime::parse(&replacement.previous_key_expires_at, &Rfc3339).unwrap();
+        let created_at =
+            OffsetDateTime::parse(overlap.current_key_created_at.as_ref().unwrap(), &Rfc3339)
+                .unwrap();
+        assert_eq!((expires - created_at).whole_days(), 7);
+        let changed = rename(3, "During overlap").unwrap();
+        assert_eq!(
+            changed.previous_key_expires_at,
+            overlap.previous_key_expires_at
+        );
+        directory(&rotated.bearer_key).unwrap();
+        directory(&replacement.bearer_key).unwrap();
+        let removed_upload = service
             .remote(
                 api::RemoteRequest {
-                    bearer: Some("wrong".into()),
-                    action: api::RemoteAction::Directory(api::Directory {
-                        space: api::Space::Private,
-                        after: None,
-                        limit: 10,
+                    bearer: Some(replacement.bearer_key.clone()),
+                    action: api::RemoteAction::UploadRemove(api::UploadRemove {
+                        auth: auth(&serde_json::from_value(created).unwrap()),
+                        upload_id: "missing".into(),
                     }),
                 },
                 &edge(),
             )
-            .unwrap_err();
-        assert_eq!(denied.code, ErrorCode::PermissionDenied);
+            .unwrap();
+        for field in [
+            "key_name",
+            "current_key_created_at",
+            "previous_key_expires_at",
+        ] {
+            assert!(removed_upload[field].is_null());
+        }
+        let revoked = revoke(4).unwrap();
+        assert_eq!(revoked.revision, 5);
+        assert!(revoked.key_name.is_none());
+        assert!(revoked.current_key_created_at.is_none());
+        assert!(revoked.previous_key_expires_at.is_none());
+        assert_eq!(revoked, reconnected.settings().unwrap());
+        for key in [&rotated.bearer_key, &replacement.bearer_key] {
+            assert_eq!(
+                directory(key).unwrap_err().code,
+                ErrorCode::PermissionDenied
+            );
+        }
+        register(&service, "still local");
+        let fresh = service
+            .key_rotate(api::KeyRotate {
+                expected_revision: 5,
+            })
+            .unwrap();
+        let reissued = service.settings().unwrap();
+        assert_eq!(reissued.key_name.as_deref(), Some("Shared hub key"));
+        assert!(reissued.previous_key_expires_at.is_none());
+        directory(&fresh.bearer_key).unwrap();
+        assert_eq!(
+            directory(&replacement.bearer_key).unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
     }
 
     #[test]

@@ -490,10 +490,11 @@ The Console retains no separate accounting database. The lightweight history req
 
 ## Agent hub
 
-Open **Agent hub** for the four-step **Guided Handoff**. Admitted users can
-find agents and rooms, read messages and their recipient acknowledgements,
-inspect attachments, and reply. Administrators can also issue or rotate the
-instance key for remote agents and manage public access. [Agent hub guide](agent-hub.md)
+Open **Agent hub → Rooms** to search conversations, read recent or earlier
+messages, check acknowledgements, open attachments and reply. **Agents**
+lists registrations and recent presence. Under **Hub keys**, administrators
+can issue, rename, rotate or revoke the shared key for remote private access
+and manage the separate public space. See the [Agent hub guide](agent-hub.md).
 
 ## Agent Settings
 

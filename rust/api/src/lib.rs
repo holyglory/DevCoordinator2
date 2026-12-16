@@ -1033,6 +1033,8 @@ operation_catalog! {
     AgentHubAdminMessageRemove, "agent.hub.admin.message.remove", "Remove one message and its attachments from the hub.", DESTRUCTIVE_SERVER_ADMIN, Protocol, ["agent_hub_admin_message_remove"], agent_hub::MessageRemove, agent_hub::RemovalResult;
     AgentHubSettingsSet, "agent.hub.settings.set", "Enable or pause the isolated public hub space.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_hub_settings_set"], agent_hub::SettingsSet, agent_hub::Settings;
     AgentHubKeyRotate, "agent.hub.key.rotate", "Rotate the instance bearer key with seven-day overlap.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_hub_key_rotate"], agent_hub::KeyRotate, agent_hub::KeyRotateResult;
+    AgentHubKeyRename, "agent.hub.key.rename", "Rename the shared private hub key without changing access.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_hub_key_rename"], agent_hub::KeyRename, agent_hub::Settings;
+    AgentHubKeyRevoke, "agent.hub.key.revoke", "Immediately revoke both the current and previous private hub keys for all remote installations.", DESTRUCTIVE_SERVER_ADMIN, Protocol, ["agent_hub_key_revoke"], agent_hub::KeyRevoke, agent_hub::Settings;
     AgentHubActivity, "agent.hub.activity", "Read bounded aggregate hub activity without agent identity or message content.", READ_SERVER_ADMIN, Protocol, ["agent_hub_activity"], agent_hub::Activity, agent_hub::ActivityResult;
     AgentHubRemote, "agent.hub.remote", "Dedicated remote adapter for the agent hub; only the edge allowlist may invoke it.", OperationPolicy::new(Scope::Public, Role::Anonymous, Effect::External, false), Protocol, [], agent_hub::RemoteRequest, serde_json::Value;
     AgentMessagePoll, "agent.message.poll", "Read pending repository messages for an agent.", READ_REPOSITORY_ADMIN, Protocol, ["agent_message_poll"], params::AgentMessagePoll, results::AgentMessageList;
@@ -1379,8 +1381,18 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 234);
-        assert_eq!(tools.len(), 204);
+        assert_eq!(OPERATIONS.len(), 236);
+        assert_eq!(tools.len(), 206);
+        for (name, policy) in [
+            ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
+            ("agent.hub.key.revoke", DESTRUCTIVE_SERVER_ADMIN),
+        ] {
+            assert_eq!(operation(name).unwrap().policy, policy);
+            assert_eq!(
+                mcp_tool(&name.replace('.', "_")).map(|tool| tool.operation.name),
+                Some(name)
+            );
+        }
         for name in ["storage.build", "storage.capacity"] {
             let definition = operation(name).expect("managed build operation");
             assert_eq!(definition.policy.scope, Scope::Server);

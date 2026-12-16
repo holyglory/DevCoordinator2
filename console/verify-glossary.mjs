@@ -37,6 +37,7 @@ let databaseOwner;
 let temporary;
 let nativeTemporary;
 let fixtureOffline = false;
+let loseHubSendReply = false;
 const pending = new Map();
 
 function request(operation, params = {}, identity = 'owner@example.test') {
@@ -156,7 +157,15 @@ async function main() {
       buffer += bytes.toString();
       if (!buffer.endsWith('\n')) return;
       const input = JSON.parse(buffer); buffer = '';
-      request(input.operation, input.params, input.client.identity || null).then((result) => socket.end(`${JSON.stringify({ ...result, id: input.id })}\n`), () => socket.destroy());
+      request(input.operation, input.params, input.client.identity || null).then((result) => {
+        // Simulate a lost response only after the real isolated authority committed the send.
+        if (loseHubSendReply && input.operation === 'agent.hub.console.send' && result.ok) {
+          loseHubSendReply = false;
+          socket.destroy();
+          return;
+        }
+        socket.end(`${JSON.stringify({ ...result, id: input.id })}\n`);
+      }, () => socket.destroy());
     });
     socket.on('error', () => {});
   });
@@ -178,7 +187,8 @@ async function main() {
   const page = await context.newPage();
   page.on('pageerror', (error) => pageErrors.push(error.message));
   if (process.env.CONSOLE_VERIFY_AGENT_HUB_ONLY) {
-    await verifyAgentHub({page,browser,base,call,request,cookieFor,out,root,temporary,restart,setOffline:value=>{fixtureOffline=value;}});
+    await verifyAgentHub({page,browser,base,call,request,cookieFor,out,root,temporary,restart,
+      setOffline:value=>{fixtureOffline=value;},setLoseSendReply:value=>{loseHubSendReply=value;}});
     assert.deepEqual(pageErrors, [], 'Agent hub has no browser exceptions');
     await context.close(); return;
   }
