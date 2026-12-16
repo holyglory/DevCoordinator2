@@ -40,12 +40,17 @@ const NATIVE_TEXT_CONTROLS = 'input:not([type="checkbox"]):not([type="radio"]):n
 const SCREENSHOT_REDACTION_STYLE = `
 @layer {
   ${NATIVE_TEXT_CONTROLS},
+  select option, select optgroup,
   input::placeholder, textarea::placeholder,
   input::selection, textarea::selection {
     color: transparent !important;
     -webkit-text-fill-color: transparent !important;
     text-shadow: none !important;
+    -webkit-text-stroke-width: 0 !important;
     caret-color: transparent !important;
+  }
+  input::placeholder, textarea::placeholder {
+    opacity: 0 !important;
   }
   input::selection, textarea::selection {
     background-color: transparent !important;
@@ -4873,10 +4878,38 @@ function screenshotActionValues(target) {
   return [...new Set(values)];
 }
 
+// Playwright resolves mask selectors after applying the temporary screenshot
+// stylesheet. Check the paint that actually won the cascade, without reading
+// values or changing the page's focus, selection, layout or control state.
+function controlMaskEngine() {
+  const concealed = (control, pseudo = null) => {
+    const style = getComputedStyle(control, pseudo);
+    return style.opacity === "0" || (
+      style.color === "rgba(0, 0, 0, 0)" &&
+      style.webkitTextFillColor === "rgba(0, 0, 0, 0)" &&
+      style.webkitTextStrokeWidth === "0px" &&
+      style.textShadow === "none"
+    );
+  };
+  function queryAll(root, selector) {
+    const masks = [];
+    for (const field of root.querySelectorAll(selector)) {
+      if (field.matches(":focus, input[type=file]") || !concealed(field)
+          || (field.matches(":placeholder-shown") && !concealed(field, "::placeholder"))
+          || (field.matches("select") && [...field.querySelectorAll("option,optgroup")].some(option => !concealed(option)))) {
+        masks.push(field);
+      }
+    }
+    for (const node of root.querySelectorAll("*")) {
+      if (node.shadowRoot) masks.push(...queryAll(node.shadowRoot, selector));
+    }
+    return masks;
+  }
+  return { queryAll, query: (root, selector) => queryAll(root, selector)[0] };
+}
+
 async function screenshotMasks(page, target, config) {
-  // Browsers paint a focused selection separately. Native highlights and
-  // inline important styles can expose text despite a transparent foreground.
-  const protectedControls = `:is(${NATIVE_TEXT_CONTROLS}):is(:focus, [style*="!"])`;
+  const protectedControls = `privateField=${NATIVE_TEXT_CONTROLS}`;
   const masks = page.frames().map((frame) => frame.locator(protectedControls));
   for (const entry of [...config.screenshotMasks, ...(target.screenshotMasks || [])]) {
     const locator = page.locator(entry.selector);
@@ -7044,7 +7077,7 @@ async function main() {
   const config = normalizeConfig(rawConfig, cli, activeArtifacts);
   activeConfigSha256 = sha256(stableJson(privacySafeConfigContract(config)));
   const targets = prepareTargetContracts(expandTargetStates(ensureTargets(config)), config);
-  const { chromium, devices } = resolvePlaywright(config.playwrightModuleDir);
+  const { chromium, devices, selectors } = resolvePlaywright(config.playwrightModuleDir);
   config.viewports = resolveViewports(config.viewports, devices);
   const fullPlanCells = buildExecutionPlan(targets, config.viewports, config.maxPageCount);
   config.handoffRequirements = resolveHandoffRequirements(config, fullPlanCells);
@@ -7063,6 +7096,7 @@ async function main() {
     }
   }
   const cacheRoot = ensureExplicitCacheRoot(config);
+  await selectors.register("privateField", controlMaskEngine, { contentScript: true });
   const { browser, browserLabel } = await launchBrowser(chromium, config.browserExecutable);
   const authentication = await prepareAuthentication(browser, config);
   const report = {

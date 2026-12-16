@@ -540,9 +540,11 @@ resource URL.
   PNG. Native control values, placeholders, selected labels, and declarative
   fill payloads are removed or masked. Selection highlighting must not reveal
   field values. Preserve focus and selection during capture. Mask focused
-  text controls and controls with potentially overriding inline styles in each
-  frame. Retain the surrounding labels for review. Check both image modes with
-  different synthetic selections and a visible label change. Add
+  text controls and any control whose text, placeholder or options can still
+  paint after applying the screenshot styles. Check each frame and open shadow
+  root. Keep surrounding labels and the styling of safely obscured neighboring
+  fields visible for review. Check both image modes with different synthetic
+  selections, overriding styles and visible label and background changes. Add
   `screenshotMasks` with a reason for other sensitive regions.
 - Every run also produces `journey-evidence.json`: an ordered, path-free
   Console index of the declared route/state/viewport cells, action kinds and

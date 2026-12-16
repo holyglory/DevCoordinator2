@@ -109,14 +109,21 @@ async function verifySelectedPrivacy(privacy) {
     ['textarea', '<textarea id="declaration"></textarea>'],
   ]) {
     let baseline;
-    for (const [variant, value] of [['initial', 'iii'], ['changed', 'WWWWWW'], ['visible', 'iii']]) {
+    for (const [variant, value] of [['initial', 'iii'], ['changed', 'WWWWWW'], ['visible', 'iii'], ['neighbor', 'iii']]) {
       const route = `/selected-${kind}-${variant}`;
       const select = `const field=document.querySelector('#declaration');
         field.value='${value}';field.focus();field.select();
         if(field.selectionEnd-field.selectionStart===field.value.length)field.dataset.selected='yes';`;
+      const neighbor = `<input aria-label="Related signal" style="background:${variant === 'neighbor' ? '#dff' : '#fff'}">`;
+      const overrides = `<input aria-label="Earlier layer" class="earlier" value="${value}">
+        <select multiple aria-label="Signals" style="width:155px">
+          <option selected style="color:red!important;-webkit-text-fill-color:red!important">${value}</option>
+        </select>`;
       const markup = html.replace('<input id="declaration">', field)
+        .replace('</label>', '</label>' + neighbor + overrides)
         .replace("document.querySelector('#declaration').focus()", select)
         .replace('</style>', `#declaration{width:220px;height:50px;box-sizing:border-box}
+          @layer app{.earlier{color:red!important;-webkit-text-fill-color:red!important}}
           ${kind === 'textarea' ? '#declaration::selection{color:red!important;background:gold!important}' : ''}</style>`);
       variants.set(route, variant === 'visible' ? markup.replace('>Declaration<', '>Visible label<') : markup);
       const config = structuredClone(privacy);
@@ -136,6 +143,7 @@ async function verifySelectedPrivacy(privacy) {
         if (variant === 'initial') baseline = images;
         else for (const [i, hash] of images.entries()) {
           if (variant === 'visible') assert.notEqual(hash, baseline[i], 'Visible labels must remain reviewable');
+          else if (variant === 'neighbor') assert.notEqual(hash, baseline[i], 'Unfocused control styling must remain reviewable');
           else assert.equal(hash, baseline[i], 'Selected native values must not change retained images');
         }
       });
