@@ -100,6 +100,56 @@ async function verifyNavigationQueries() {
     });
   }
 }
+// The text inside a selected native control can paint through a transparent
+// foreground. Compare the retained images, including a visible change to
+// guard against accidentally masking the whole editor.
+async function verifySelectedPrivacy(privacy) {
+  for (const [kind, field] of [
+    ['input', '<input id="declaration">'],
+    ['textarea', '<textarea id="declaration"></textarea>'],
+  ]) {
+    let baseline;
+    for (const [variant, value] of [['initial', 'iii'], ['changed', 'WWWWWW'], ['visible', 'iii'], ['neighbor', 'iii']]) {
+      const route = `/selected-${kind}-${variant}`;
+      const select = `const field=document.querySelector('#declaration');
+        field.value='${value}';field.focus();field.select();
+        if(field.selectionEnd-field.selectionStart===field.value.length)field.dataset.selected='yes';`;
+      const neighbor = `<input aria-label="Related signal" style="background:${variant === 'neighbor' ? '#dff' : '#fff'}">`;
+      const overrides = `<input aria-label="Earlier layer" class="earlier" value="${value}">
+        <select multiple aria-label="Signals" style="width:155px">
+          <option selected style="color:red!important;-webkit-text-fill-color:red!important">${value}</option>
+        </select>`;
+      const markup = html.replace('<input id="declaration">', field)
+        .replace('</label>', '</label>' + neighbor + overrides)
+        .replace("document.querySelector('#declaration').focus()", select)
+        .replace('</style>', `#declaration{width:220px;height:50px;box-sizing:border-box}
+          @layer app{.earlier{color:red!important;-webkit-text-fill-color:red!important}}
+          ${kind === 'textarea' ? '#declaration::selection{color:red!important;background:gold!important}' : ''}</style>`);
+      variants.set(route, variant === 'visible' ? markup.replace('>Declaration<', '>Visible label<') : markup);
+      const config = structuredClone(privacy);
+      const page = config.targets[0];
+      page.url = new URL(route, target.url).href;
+      page.includeBase = false;
+      page.states[0].actions = [page.states[0].actions[0]];
+      page.states[0].waitFor.selector = '#declaration[data-selected=yes]';
+      config.fixtureDataShapes = [{ ...config.fixtureDataShapes[1], route }];
+      config.requiredCoverage = [config.requiredCoverage[1]];
+      await verify(route.slice(1), config, async ({ receipt, report }) => {
+        assert.equal(receipt.formal.result, 'passed');
+        assert.equal(report.pages.length, 1);
+        const shots = report.pages[0].screenshots;
+        const images = await Promise.all(['viewport', 'fullPage'].map(async mode =>
+          createHash('sha256').update(await readFile(shots[mode].path)).digest('hex')));
+        if (variant === 'initial') baseline = images;
+        else for (const [i, hash] of images.entries()) {
+          if (variant === 'visible') assert.notEqual(hash, baseline[i], 'Visible labels must remain reviewable');
+          else if (variant === 'neighbor') assert.notEqual(hash, baseline[i], 'Unfocused control styling must remain reviewable');
+          else assert.equal(hash, baseline[i], 'Selected native values must not change retained images');
+        }
+      });
+    }
+  }
+}
 async function verifyHandoff() {
   await Promise.all([
     verify('formal-receipt', base, ({ exitCode, receipt }) => {
@@ -184,6 +234,7 @@ async function verifyHandoff() {
     assert.equal(receipt.formal.result, 'passed');
     for (const name of ['report.json', 'report.md', 'journey-evidence.json', 'review-queue.json', 'formal-receipt.json']) assert(!(await readFile(join(directory, name), 'utf8')).includes('SECRET_HANDOFF_INPUT'), name);
   });
+  await verifySelectedPrivacy(privacy);
   const invalidDirectory = join(scratch, 'not-a-directory'); await writeFile(invalidDirectory, 'disposable fixture');
   const artifact = full(); artifact.screenshotDir = invalidDirectory;
   await verify('artifact-unavailable', artifact, expect('blocked'));

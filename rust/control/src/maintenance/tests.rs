@@ -208,6 +208,25 @@ impl Job for Resumable {
 #[test]
 fn restart_resumes_saved_cursor_and_retry_does_not_advance_it() {
     let fixture = Fixture::new();
+    // Launch a real first worker, then inject failure at the second spawn.
+    // No scheduler is returned to the caller to shut the first worker down.
+    let mut earlier = std::sync::Weak::new();
+    let startup =
+        Scheduler::start_with(fixture.database.clone(), 2, 2, |index, database, shared| {
+            if index != 0 {
+                return Err(std::io::Error::other("second worker unavailable"));
+            }
+            earlier = Arc::downgrade(&shared);
+            spawn_worker(index, database, shared)
+        });
+    assert_eq!(
+        startup.err().as_deref(),
+        Some("maintenance worker could not start")
+    );
+    assert!(
+        earlier.upgrade().is_none(),
+        "failed startup retained a worker and database"
+    );
     let observed = Arc::new(Mutex::new(Vec::new()));
     let job = Arc::new(Resumable {
         observed: observed.clone(),
@@ -222,8 +241,15 @@ fn restart_resumes_saved_cursor_and_retry_does_not_advance_it() {
             .status,
         JobStatus::Continue { .. }
     ));
-    scheduler.shutdown_and_join();
+    let earlier = Arc::downgrade(&scheduler.pool.shared);
+    let last = scheduler.clone();
     drop(scheduler);
+    assert!(earlier.upgrade().is_some());
+    drop(last);
+    assert!(
+        earlier.upgrade().is_none(),
+        "final owner returned before its worker stopped"
+    );
     let scheduler = Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
     fixture.database.transaction(|c| {
         c.execute("UPDATE coordinator_maintenance SET lease_until_ms=$1 WHERE job_key='fixture-cursor'",[now_ms()+60_000])?;

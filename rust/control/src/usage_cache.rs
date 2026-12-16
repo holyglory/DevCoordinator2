@@ -632,6 +632,12 @@ mod tests {
         report
     }
 
+    // The foreground wait can return a pending snapshot. Assertions about a
+    // finished worker need the cache's completion signal instead.
+    fn finish_refreshes(cache: &UsageCache) {
+        assert!(cache.wait_until_idle(Instant::now() + Duration::from_secs(3)));
+    }
+
     fn expire(cache: &UsageCache, key: &str) {
         cache
             .0
@@ -709,7 +715,7 @@ mod tests {
                 .insert("api_refresh_pending".into(), 1);
             Ok(pending)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         let retry = cache.get_window("key".into(), 400, report(None), |cutoff| {
             assert_eq!(
                 cutoff, 300,
@@ -730,7 +736,7 @@ mod tests {
         let snapshot = retry.coverage.snapshot.unwrap();
         assert!(snapshot.refreshing);
         assert!(!snapshot.refresh_failed);
-        cache.wait(None);
+        finish_refreshes(&cache);
         let ready = cache.get_window("key".into(), 400, report(None), |_| {
             panic!("completed source loader")
         });
@@ -749,7 +755,7 @@ mod tests {
     fn failed_refresh_keeps_saved_data_then_recovers_without_inventing_zero() {
         let cache = UsageCache::default();
         cache.get("key".into(), report(None), || Ok(report(Some(100))));
-        cache.wait(None);
+        finish_refreshes(&cache);
         expire(&cache, "key");
         let saved = cache.get("key".into(), report(None), || {
             let mut failed = report(None);
@@ -760,19 +766,19 @@ mod tests {
             Ok(failed)
         });
         assert_eq!(saved.totals.total_tokens, Some(100));
-        cache.wait(None);
+        finish_refreshes(&cache);
         let failed = cache.get("key".into(), report(None), || panic!("failure cooldown"));
         assert_eq!(failed.totals.total_tokens, Some(100));
         assert!(failed.coverage.snapshot.unwrap().refresh_failed);
         expire(&cache, "key");
         cache.get("key".into(), report(None), || Ok(report(Some(0))));
-        cache.wait(None);
+        finish_refreshes(&cache);
         let zero = cache.get("key".into(), report(None), || panic!("fresh loader"));
         assert_eq!(zero.totals.total_tokens, Some(0));
         assert!(!zero.coverage.snapshot.unwrap().refresh_failed);
         expire(&cache, "key");
         cache.get("key".into(), report(None), || Ok(report(None)));
-        cache.wait(None);
+        finish_refreshes(&cache);
         assert_eq!(
             cache
                 .get("key".into(), report(None), || panic!())
@@ -798,7 +804,7 @@ mod tests {
             rich.totals.model_requests = Some(3);
             Ok(rich)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         expire(&cache, "key");
         cache.get("key".into(), report(None), move || {
             let mut pending = report(Some(120));
@@ -815,7 +821,7 @@ mod tests {
             pending.coverage.loading = Some(loading(100));
             Ok(pending)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         let saved = cache.get("key".into(), report(None), move || {
             let mut failed = report(None);
             failed.coverage.configured_collectors = 1;
@@ -831,7 +837,7 @@ mod tests {
             saved.coverage.loading.is_some(),
             "retaining measurements must not drop newer pending metadata"
         );
-        cache.wait(None);
+        finish_refreshes(&cache);
         let failed = cache.get("key".into(), report(None), || panic!("failure cooldown"));
         assert_eq!(failed.totals.total_tokens, Some(100));
         assert_eq!(
@@ -840,7 +846,7 @@ mod tests {
         );
         expire(&cache, "key");
         cache.get("key".into(), report(None), || Ok(report(Some(200))));
-        cache.wait(None);
+        finish_refreshes(&cache);
         let completed = cache.get("key".into(), report(None), || panic!("fresh result"));
         assert_eq!(completed.totals.total_tokens, Some(200));
         assert_eq!(completed.coverage.loading, None);
@@ -870,7 +876,7 @@ mod tests {
             Ok(pending)
         };
         cache.get_window("saved-pending".into(), 100, report(None), saved_pending);
-        cache.wait(None);
+        finish_refreshes(&cache);
         let saved = cache.get_window("saved-pending".into(), 200, report(None), |cutoff| {
             assert_eq!(
                 cutoff, 100,
@@ -891,7 +897,7 @@ mod tests {
         });
         assert_eq!(saved.totals.total_tokens, Some(100));
         assert!(saved.coverage.loading.is_some());
-        cache.wait(None);
+        finish_refreshes(&cache);
         let completed = cache.get_window("saved-pending".into(), 200, report(None), |_| {
             panic!("publication backlog must not start another source read")
         });
@@ -920,7 +926,7 @@ mod tests {
                 .insert("api_source_busy".into(), 1);
             Ok(headline)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         cache.get("headline".into(), report(None), || {
             let mut failed = report(None);
             failed.coverage.configured_collectors = 1;
@@ -930,7 +936,7 @@ mod tests {
                 .insert("api_source_unavailable".into(), 1);
             Ok(failed)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         let retained = cache.get("headline".into(), report(None), || {
             panic!("failure cooldown")
         });
@@ -962,7 +968,7 @@ mod tests {
                 .insert("mapping_unavailable".into(), 1);
             Ok(missing)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         let missing = cache.get("key".into(), report(None), || panic!("fresh loader"));
         assert_eq!(missing.totals.total_tokens, None);
         let snapshot = missing.coverage.snapshot.unwrap();
@@ -976,7 +982,7 @@ mod tests {
         cache.get("repo-one-window-one".into(), report(None), || {
             Ok(report(Some(100)))
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         let (release, blocked) = mpsc::channel();
         let other = cache.get("repo-one-window-two".into(), report(None), move || {
             blocked.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -984,7 +990,7 @@ mod tests {
         });
         assert_eq!(other.totals.total_tokens, None);
         release.send(()).unwrap();
-        cache.wait(None);
+        finish_refreshes(&cache);
         assert_eq!(
             cache
                 .get("repo-one-window-one".into(), report(None), || panic!())
@@ -1033,7 +1039,7 @@ mod tests {
             }
         }
         release.send(()).unwrap();
-        cache.wait(Some("fixture"));
+        finish_refreshes(&cache);
         let rows = cache.collection("range", (0..=last).map(|i| list_window(i, 300)));
         for (i, row) in rows.iter().enumerate() {
             let cutoff = if i <= ROWS_PER_PAGE { 100 } else { 200 };
@@ -1048,7 +1054,7 @@ mod tests {
         let cache = UsageCache::default();
         for index in 0..=MAX_ENTRIES {
             cache.get(index.to_string(), report(None), || Ok(report(Some(1))));
-            cache.wait(None);
+            finish_refreshes(&cache);
         }
         {
             let mut state = cache.0.0.lock().unwrap();
@@ -1089,14 +1095,29 @@ mod tests {
     fn oversized_refresh_preserves_last_good_snapshot_and_byte_budget() {
         let cache = UsageCache::default();
         cache.get("key".into(), report(None), || Ok(report(Some(25))));
-        cache.wait(None);
+        finish_refreshes(&cache);
         expire(&cache, "key");
-        cache.get("key".into(), report(None), || {
+        let (release, blocked) = mpsc::channel();
+        cache.get("key".into(), report(None), move || {
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
             let mut too_large = report(Some(99));
             too_large.display_name = "x".repeat(MAX_ENTRY_BYTES);
             Ok(too_large)
         });
+        let started = Instant::now();
         cache.wait(None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= MAX_WAIT && elapsed < Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        let pending = cache.get("key".into(), report(None), || panic!("duplicate refresh"));
+        assert_eq!(pending.totals.total_tokens, Some(25));
+        let snapshot = pending.coverage.snapshot.unwrap();
+        assert!(snapshot.refreshing && !snapshot.refresh_failed);
+
+        release.send(()).unwrap();
+        finish_refreshes(&cache);
         let kept = cache.get("key".into(), report(None), || panic!("failure cooldown"));
         assert_eq!(kept.totals.total_tokens, Some(25));
         assert!(kept.coverage.snapshot.unwrap().refresh_failed);
@@ -1119,9 +1140,9 @@ mod tests {
             });
             Ok(large)
         });
-        cache.wait(None);
+        finish_refreshes(&cache);
         let saved = cache.get("key".into(), report(None), || Ok(report(Some(27))));
-        cache.wait(None);
+        finish_refreshes(&cache);
         assert_eq!(saved.totals.total_tokens, Some(25));
         assert!(
             saved.coverage.loading.is_none(),
@@ -1140,11 +1161,11 @@ mod tests {
             ..list_window(index, 100)
         };
         cache.collection("range", [list_window(0, 100), list_window(1, 100)]);
-        cache.wait(None);
+        finish_refreshes(&cache);
         expire(&cache, "list-0");
         expire(&cache, "list-1");
         cache.collection("range", [oversized(0), oversized(1)]);
-        assert!(cache.wait_until_idle(Instant::now() + Duration::from_secs(3)));
+        finish_refreshes(&cache);
         let rows = cache.collection("range", [list_window(0, 200), list_window(1, 200)]);
         assert_eq!(rows[0].total_tokens, Some(900));
         assert_eq!(rows[1].total_tokens, Some(101));
@@ -1163,7 +1184,7 @@ mod tests {
     fn pending_reads_are_bounded_and_all_admitted_reads_finish() {
         let cache = UsageCache::default();
         cache.collection("range", [list_window(1, 50)]);
-        cache.wait(None);
+        finish_refreshes(&cache);
         expire(&cache, "list-1");
         let (release, blocked) = mpsc::channel();
         let (started_tx, started) = mpsc::channel();
@@ -1189,9 +1210,9 @@ mod tests {
         assert_eq!(stale.updated_at_ms, Some(100));
         assert_eq!(cache.0.0.lock().unwrap().pending.len(), MAX_PENDING);
         release.send(()).unwrap();
-        cache.wait(None);
+        finish_refreshes(&cache);
         cache.collection("range", [list_window(0, 200), list_window(1, 200)]);
-        cache.wait(None);
+        finish_refreshes(&cache);
         let completed = cache.collection("range", [list_window(0, 300), list_window(1, 300)]);
         assert_eq!(completed[0].total_tokens, Some(100));
         assert_eq!(completed[1].total_tokens, Some(101));
