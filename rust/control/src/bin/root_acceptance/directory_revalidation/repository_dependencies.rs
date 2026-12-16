@@ -10,6 +10,12 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         "frontend/package.json",
         r#"{"name":"native-dependency-fixture","version":"1.0.0","private":true}"#,
     )?;
+    let frontend =
+        fs::symlink_metadata(world.repo.join("frontend")).map_err(|error| error.to_string())?;
+    ensure!(
+        frontend.is_dir() && frontend.uid() == world.harness.caller_uid,
+        "nested repository inputs must be accessible to their owner under umask 077"
+    );
     world.write_owned("frontend/package-lock.json", r#"{"name":"native-dependency-fixture","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"native-dependency-fixture","version":"1.0.0"}}}"#)?;
     world.git(&[
         "add",

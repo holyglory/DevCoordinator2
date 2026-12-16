@@ -480,8 +480,23 @@ impl World {
 
     fn write_owned(&self, relative: &str, content: impl AsRef<[u8]>) -> Result<(), String> {
         let path = self.repo.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        if let Some(parent) = path.parent()
+            && !parent.try_exists().map_err(|error| error.to_string())?
+        {
+            // With umask 077 a root-created parent would hide the caller's own
+            // files from Git. Leave existing fixture directory owners alone.
+            run_as(
+                self.harness.caller_uid,
+                self.harness.caller_gid,
+                &self.repo,
+                "/usr/bin/mkdir",
+                &[
+                    "-p",
+                    "--",
+                    parent.to_str().ok_or("invalid fixture directory")?,
+                ],
+                &self.base,
+            )?;
         }
         fs::write(&path, content).map_err(|error| error.to_string())?;
         chown_path(&path, self.harness.caller_uid, self.harness.caller_gid)
