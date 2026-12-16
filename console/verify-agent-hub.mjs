@@ -163,10 +163,24 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
     assert.equal(await page.locator('[data-hub-room]').count(),0);
     await page.reload();
     await page.locator(current('rooms')).waitFor();
+    await page.locator(ready).waitFor();
     assert.deepEqual(await page.evaluate(()=>{
-      const files=['/agent-hub.js','/app.js','/glossary.js','/project-shell.js','/locales/en/agent-hub.json'];
+      const files=['/agent-hub.js','/app.js','/glossary.js','/project-shell.js','/locales/manifest.json','/locales/en/agent-hub.json'];
       return files.map(file=>performance.getEntriesByName(new URL(file,location.href).href).length);
-    }),[1,1,1,1,1],'Opening a room directly fetches the hub and shared scripts once');
+    }),[1,1,1,1,1,1],'Opening a room directly fetches each script and language file once');
+    // Hold the interval between a browser address change and router dispatch
+    // open while a real refresh finishes. A late reply must not undo the link.
+    assert.ok(await page.evaluate(()=>{
+      document.querySelector('[data-hub-step="rooms"]').click();
+      history.pushState(history.state,'','#/agent-hub?step=connect');
+      return !!document.querySelector('.hub-panel[aria-busy="true"]');
+    }));
+    await page.locator(ready).waitFor();
+    assert.equal(new URL(page.url()).hash,'#/agent-hub?step=connect');
+    await page.reload();
+    await page.locator(current('connect')).waitFor();
+    await page.locator(ready).waitFor();
+    await go('rooms');
   });
   if(process.env.AGENT_HUB_FORMAL==='1')await check('Fresh formal first-run Agent hub before any key exists',async()=>{
     assert.equal((await call('agent.hub.settings.get')).current_key_created_at,null);

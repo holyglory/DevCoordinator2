@@ -49,7 +49,8 @@ window.DevCoordinatorAgentHub = (() => {
     let disposed = false;
     const urls = new Set();
     const narrow = matchMedia("(max-width: 760px)");
-    const query = new URLSearchParams(location.hash.split("?")[1] || "");
+    let activeHash = location.hash;
+    const query = new URLSearchParams(activeHash.split("?")[1] || "");
     const space = query.get("space") === "public" ? "public" : "private";
     const makeSpace = () => ({
       roomId: "",
@@ -178,12 +179,16 @@ window.DevCoordinatorAgentHub = (() => {
       focus(`.hub-step[data-hub-step="${step}"]`);
     }
     function updateRoute() {
+      // The address changes before hashchange aborts the old view. Never
+      // let a late room response replace a newer navigation in that gap.
+      if (!alive() || location.hash !== activeHash) return;
       const params = new URLSearchParams({
         step: state.step,
         space: state.space,
       });
       if (view.roomId && view.threadOpen) params.set("room", view.roomId);
       history.replaceState(history.state, "", `#/agent-hub?${params}`);
+      activeHash = location.hash;
     }
     function adjustWidth() {
       if (state.step !== "rooms" || !alive()) return;
