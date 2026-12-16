@@ -1,13 +1,16 @@
 // Edge behavior against a fixture OIDC issuer, a fake daemon socket, and
 // real upstream servers. Run: node --test edge/test
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import tls from 'node:tls';
 
 import {
   createEdge,
@@ -112,6 +115,93 @@ before(async () => {
 });
 
 after(async () => { await edge?.close(); await issuer?.close(); upstream?.closeAllConnections?.(); await new Promise((r) => upstream?.close(r)); await new Promise((r) => daemon?.close(r)); });
+
+for (const secure of [false, true]) {
+  test(`stopping the ${secure ? 'HTTPS' : 'HTTP'} edge closes idle, pending and refused upgrades`, async () => {
+    const dir = await fs.mkdtemp(path.join(tmp, 'shutdown-'));
+    const config = { ...edgeConfig, httpOnly: !secure, httpsPort: 0,
+      routesFile: path.join(dir, 'routes.json'), stateDir: path.join(dir, 'state') };
+    const host = `open.${BASE}`;
+    await fs.writeFile(config.routesFile, document([
+      { deployment_id: 'd0123456789abcd02', component: 'api', label: 'open', domain: host,
+        port: upstreamPort, scheme: 'http', auth: 'public', generation: 1 },
+    ], { owners: [], grants: [] }, 1));
+    if (secure) {
+      config.tlsCert = path.join(dir, 'test.crt');
+      config.tlsKey = path.join(dir, 'test.key');
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+        '-nodes', '-days', '1', '-subj', `/CN=${host}`, '-addext', `subjectAltName=DNS:${host}`,
+        '-keyout', config.tlsKey, '-out', config.tlsCert], { stdio: 'ignore' });
+    }
+    const local = await createEdge(config, { log: { info() {}, warn() {}, error() {}, debug() {} } });
+    const sockets = [];
+    function track(socket) {
+      sockets.push(socket);
+      socket.on('error', () => {}); // an interrupted handshake can reset on shutdown
+      return socket;
+    }
+    let timer;
+    try {
+      const [bound] = await local.listen();
+      const address = { host: '127.0.0.1', port: bound };
+      const options = { signal: AbortSignal.timeout(5000) };
+      if (secure) {
+        // A connected client that never sends ClientHello has no HTTP request.
+        const stalled = track(net.connect(address));
+        await once(stalled, 'connect', options);
+        stalled.resume();
+      }
+      for (const kind of ['open', 'pending', 'refused']) {
+        const client = track(secure
+          ? tls.connect({ ...address, servername: host, ca: await fs.readFile(config.tlsCert) })
+          : net.connect(address));
+        await once(client, secure ? 'secureConnect' : 'connect', options);
+        const received = once(upstream, 'upgrade', options);
+        const key = crypto.randomBytes(16).toString('base64');
+        client.write(`GET /${kind} HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n`
+          + `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\n\r\n`);
+        const [request, peer] = await received;
+        track(peer);
+        assert.equal(request.url, `/${kind}`);
+        peer.on('end', () => peer.end());
+        peer.resume();
+        client.resume();
+        if (kind === 'pending') continue;
+        const response = once(client, 'data', options);
+        if (kind === 'refused') {
+          peer.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial');
+          assert.match(String((await response)[0]), /^HTTP\/1\.1 403/);
+          continue;
+        }
+        const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+        peer.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n'
+          + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        assert.match(String((await response)[0]), /^HTTP\/1\.1 101/);
+        // A working tunnel survives idle time while other handshakes start.
+        const ping = once(client, 'data', options);
+        peer.write(Buffer.from([0x89, 0]));
+        assert.deepEqual((await ping)[0], Buffer.from([0x89, 0]));
+        const pong = once(peer, 'data', options);
+        const frame = Buffer.from([0x8a, 0x80, 1, 2, 3, 4]);
+        client.write(frame);
+        assert.deepEqual((await pong)[0], frame);
+      }
+      assert.ok(sockets.every(socket => !socket.destroyed));
+      const closed = sockets.map(socket => new Promise(resolve => socket.once('close', resolve)));
+      await Promise.race([
+        Promise.all([local.close(), local.close(), ...closed]),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('edge shutdown left a connection open')), 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      for (const socket of sockets) socket.destroy();
+      await local.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('sign-in pages use each enabled language, script preferences and validated locale cookies', async () => {
   const manifest=JSON.parse(await fs.readFile(new URL('../../console/locales/manifest.json',import.meta.url),'utf8'));

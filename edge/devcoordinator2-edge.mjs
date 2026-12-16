@@ -407,6 +407,16 @@ export async function createEdge(config, { log = console } = {}) {
     servers.push({ server: plain, port: config.httpPort });
   }
 
+  // HTTP's connection list excludes upgraded sockets and TLS clients that
+  // have not completed a handshake. Track from accept, before either case.
+  const connections = new Set();
+  for (const { server } of servers) {
+    server.on('connection', (socket) => {
+      connections.add(socket);
+      socket.once('close', () => connections.delete(socket));
+    });
+  }
+
   async function listen() {
     for (const entry of servers) {
       await new Promise((resolve, reject) => entry.server.listen(entry.port, (err) => (err ? reject(err) : resolve())));
@@ -416,13 +426,17 @@ export async function createEdge(config, { log = console } = {}) {
     return servers.map((s) => s.bound);
   }
 
-  async function close() {
+  let stopping;
+  function close() {
+    if (stopping) return stopping;
+    // Stop accepting on every listener before releasing the existing peers.
+    stopping = Promise.all(servers.map(({ server }) => new Promise((resolve) => {
+      server.close(resolve);
+    }))).then(() => {});
     store.close();
     proxy.close();
-    await Promise.all(servers.map((s) => new Promise((resolve) => {
-      s.server.close(resolve);
-      s.server.closeAllConnections?.();
-    })));
+    for (const socket of connections) socket.destroy();
+    return stopping;
   }
 
   return { listen, close, store, handleRequest, get consoleOrigin() { return consoleOrigin; } };

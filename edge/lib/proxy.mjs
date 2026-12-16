@@ -202,6 +202,9 @@ export function createProxy({
   const protectedCookieNames = new Set([sessionCookieName, FLOW_COOKIE_NAME]);
   const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 256 });
   const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 256 });
+  // Upgrade requests deliberately bypass both keep-alive agents.
+  const upgrades = new Set();
+  let closed = false;
 
   function upstreamClient(target) {
     const scheme = target?.upstreamScheme ?? 'http';
@@ -396,6 +399,7 @@ export function createProxy({
   }
 
   function forwardUpgrade(req, socket, head, target) {
+    if (closed || socket.destroyed) return socket.destroy();
     socket.setNoDelay(true);
     const { client, tls } = upstreamClient(target);
     const upstreamReq = client.request({
@@ -409,12 +413,19 @@ export function createProxy({
       ...tls,
     });
 
-    let done = false;
+    // Retain ownership while waiting for headers, after a 101, and while
+    // streaming an ordinary refusal body. The peer changes at most once.
+    let peer = upstreamReq;
+    const teardown = () => {
+      if (!upgrades.delete(teardown)) return;
+      clearTimeout(connectTimer);
+      socket.destroy();
+      peer.destroy();
+    };
+    upgrades.add(teardown);
 
     const bail = (err) => {
-      if (done) return;
-      done = true;
-      clearTimeout(connectTimer);
+      if (peer !== upstreamReq || !upgrades.has(teardown)) return;
       log.warn('proxy upgrade failed', {
         slug: target.slug,
         port: target.port,
@@ -427,8 +438,7 @@ export function createProxy({
           // best effort only
         }
       }
-      socket.destroy();
-      upstreamReq.destroy();
+      teardown();
     };
 
     const connectTimer = setTimeout(() => bail({ code: 'ETIMEDOUT' }), CONNECT_TIMEOUT_MS);
@@ -439,23 +449,18 @@ export function createProxy({
     });
 
     upstreamReq.on('error', bail);
-    socket.on('error', () => {
-      if (!done) {
-        done = true;
-        upstreamReq.destroy();
-      }
-    });
-    socket.on('close', () => {
-      if (!done) upstreamReq.destroy();
-    });
+    socket.on('error', teardown);
+    socket.once('close', teardown);
 
     upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
       clearTimeout(connectTimer);
-      if (done || socket.destroyed) {
+      if (socket.destroyed || !upgrades.has(teardown)) {
         upstreamSocket.destroy();
         return;
       }
-      done = true;
+      peer = upstreamSocket;
+      upstreamSocket.once('close', teardown);
+      upstreamSocket.on('error', teardown);
       upstreamSocket.setNoDelay(true);
 
       // Relay the 101 verbatim (rawHeaders keeps casing, duplicates, and the
@@ -472,21 +477,12 @@ export function createProxy({
         if (upstreamHead && upstreamHead.length > 0) socket.write(upstreamHead);
         if (head && head.length > 0) upstreamSocket.write(head);
       } catch {
-        socket.destroy();
-        upstreamSocket.destroy();
+        teardown();
         return;
       }
 
       socket.pipe(upstreamSocket);
       upstreamSocket.pipe(socket);
-      const teardown = () => {
-        socket.destroy();
-        upstreamSocket.destroy();
-      };
-      socket.on('close', teardown);
-      socket.on('error', teardown);
-      upstreamSocket.on('close', teardown);
-      upstreamSocket.on('error', teardown);
       log.debug('websocket upgraded', { slug: target.slug, port: target.port });
     });
 
@@ -494,11 +490,12 @@ export function createProxy({
     // onto the raw socket with close-delimited framing and end.
     upstreamReq.on('response', (upstreamRes) => {
       clearTimeout(connectTimer);
-      if (done || socket.destroyed) {
+      if (socket.destroyed || !upgrades.has(teardown)) {
         upstreamRes.destroy();
         return;
       }
-      done = true;
+      peer = upstreamRes;
+      upstreamRes.on('error', teardown);
       const status = upstreamRes.statusCode || 502;
       const reason = upstreamRes.statusMessage || http.STATUS_CODES[status] || 'Error';
       const lines = [`HTTP/1.1 ${status} ${reason}`];
@@ -521,12 +518,10 @@ export function createProxy({
       try {
         socket.write(lines.join('\r\n') + '\r\n\r\n');
       } catch {
-        socket.destroy();
-        upstreamRes.destroy();
+        teardown();
         return;
       }
       upstreamRes.pipe(socket); // ends the socket when the body ends
-      upstreamRes.on('error', () => socket.destroy());
     });
 
     upstreamReq.end();
@@ -536,6 +531,8 @@ export function createProxy({
     forward,
     forwardUpgrade,
     close: () => {
+      closed = true;
+      for (const teardown of upgrades) teardown();
       httpAgent.destroy();
       httpsAgent.destroy();
     },
