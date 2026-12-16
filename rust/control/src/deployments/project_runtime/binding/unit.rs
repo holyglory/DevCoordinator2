@@ -1,8 +1,9 @@
 //! Persistent bind at the native path. Only exact, root-owned unit files are
 //! reusable. The pre-existing migration units belong to the host, not to us.
+use rustix::fs::{self as unix, AtFlags, Mode, OFlags};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -61,7 +62,12 @@ pub(super) fn name(native: &Path) -> Result<String> {
 }
 
 fn owned_file(path: &Path, expected: Option<&str>) -> Result<String> {
-    let st = path.symlink_metadata()?;
+    let file = File::from(unix::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let st = file.metadata()?;
     if !st.is_file()
         || st.uid() != 0
         || st.nlink() != 1
@@ -70,8 +76,9 @@ fn owned_file(path: &Path, expected: Option<&str>) -> Result<String> {
     {
         return Err(conflict("untrusted deployment mount configuration"));
     }
-    let text = fs::read_to_string(path)?;
-    if expected.is_some_and(|s| text != s) {
+    let mut text = String::new();
+    file.take(8193).read_to_string(&mut text)?;
+    if text.len() > 8192 || expected.is_some_and(|s| text != s) {
         return Err(conflict("deployment mount definition changed"));
     }
     Ok(text)
@@ -194,25 +201,47 @@ impl Unit {
         if link_matches(&self.link, &self.file)? || link_matches(&self.wanted, &self.file)? {
             return Err(conflict("deployment mount links remain after disable"));
         }
+        // Keep the authenticated recipe until backing cleanup succeeds. An
+        // interrupted removal remains Pending and can be reapplied safely.
         owned_file(&self.file, Some(&self.text))?;
-        fs::remove_file(&self.file)?;
-        File::open(self.file.parent().unwrap())?.sync_all()?;
         Ok(())
+    }
+
+    pub fn retire(&self) -> Result<()> {
+        if self.owner()? != Owner::Pending
+            || link_matches(&self.link, &self.file)?
+            || link_matches(&self.wanted, &self.file)?
+        {
+            return Err(conflict(
+                "cannot retire an active or externally managed mount",
+            ));
+        }
+        let store = super::directory(self.file.parent().unwrap())?
+            .ok_or_else(|| conflict("deployment mount store disappeared"))?;
+        trusted(&store)?;
+        owned_file(&self.file, Some(&self.text))?;
+        unix::unlinkat(&store, self.name.as_str(), AtFlags::empty())?;
+        store.sync_all()
     }
 }
 
-/// A service mount namespace may show more than one kernel entry at the
-/// same path. Verify the one selected by the actual open directory handle.
-pub(super) fn visible(native: &Path, dir: &File) -> Result<bool> {
+pub(super) fn mount_id(dir: &File) -> Result<String> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
     let id = info
         .lines()
         .find_map(|s| s.strip_prefix("mnt_id:").map(str::trim))
         .ok_or_else(|| conflict("deployment mount identity unavailable"))?;
+    Ok(id.to_owned())
+}
+
+/// A service mount namespace may show more than one kernel entry at the
+/// same path. Verify the one selected by the actual open directory handle.
+pub(super) fn visible(native: &Path, dir: &File) -> Result<bool> {
+    let id = mount_id(dir)?;
     let table = fs::read_to_string("/proc/self/mountinfo")?;
     let row = table
         .lines()
-        .find(|line| line.split_ascii_whitespace().next() == Some(id))
+        .find(|line| line.split_ascii_whitespace().next() == Some(id.as_str()))
         .ok_or_else(|| conflict("deployment mount changed during verification"))?;
     let mut fields = row.split_ascii_whitespace();
     let target = fields

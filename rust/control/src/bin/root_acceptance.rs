@@ -83,6 +83,7 @@ struct World {
     postgres_config: devcoordinator2_control::database::DatabaseConfig,
     database_config: PathBuf,
     sandboxed: bool,
+    separate_runtime_mounts: bool,
     unit_prefix: String,
     daemon: Option<Child>,
     route_consumer: Option<Child>,
@@ -230,6 +231,7 @@ impl World {
             postgres_config,
             database_config,
             sandboxed: false,
+            separate_runtime_mounts: false,
             unit_prefix,
             daemon: None,
             route_consumer: None,
@@ -368,6 +370,8 @@ impl World {
         command.args(["--quiet", "--pipe", "--wait", "--collect", "--unit"]);
         command.arg(self.sandbox_unit_name());
         let template = include_str!("../../../../deploy/devcoordinator2.service");
+        let projects = self.state.join("projects");
+        let deployments = self.state.join("deployments");
         for line in template.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -378,6 +382,13 @@ impl World {
                 let mut mapped = Vec::new();
                 for path in value.split_whitespace() {
                     let target = match path {
+                        // Keep the two runtime parents on separate service mounts,
+                        // even though isolated project storage lives under state.
+                        // A broad state/base write path would collapse this topology.
+                        "/home" if self.separate_runtime_mounts => projects.as_path(),
+                        "/var/lib/devcoordinator2" if self.separate_runtime_mounts => {
+                            deployments.as_path()
+                        }
                         "/home" => self.repo.as_path(),
                         "/var/lib/devcoordinator2" => self.state.as_path(),
                         "/run/devcoordinator2" => {
@@ -7619,6 +7630,10 @@ fn cases() -> Vec<Case> {
         (
             "managed_deployment_runtime",
             project_runtime::managed_deployment_runtime,
+        ),
+        (
+            "managed_deployment_runtime_cross_mount",
+            project_runtime::managed_deployment_runtime_cross_mount,
         ),
         (
             "exact_candidate_keeps_data_route_and_rollback",

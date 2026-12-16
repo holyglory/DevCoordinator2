@@ -120,9 +120,20 @@ and enables it for `local-fs.target`. An interrupted enable can be retried
 by applying or starting the deployment again. The daemon checks the exact
 unit, backing directory, mount ID and shortcut. It refuses to cover files
 written while a mount was down or replace unrelated project entries.
-Removal unregisters the Git generations before releasing daemon-created
-mounts. Existing host-managed units retain their mount and
-empty environment directory.
+Removal checks the exact owned binding, shortcut and absence of nested
+mounts before stopping components and unregistering Git generations. It then
+releases the daemon-created mount, verifies that the native directory beneath
+it is empty, and clears the authenticated backing through its pinned directory
+handle. This avoids moving the backing across mount boundaries when systemd
+exposes the two directories through separate mounts on the same device. Cleanup
+rechecks directory identities and refuses new nested mounts or native files.
+
+The exact boot fragment remains until the backing and matching shortcut have
+been removed. After an interruption, use the retained fragment to reapply a
+pending binding before trying removal again. Detached backing
+without an authenticated fragment is refused and requires separate recovery.
+The final native cleanup removes only the verified empty directory. Existing
+host-managed units retain their mount and empty environment directory.
 
 Existing nonempty runtimes without a binding still require a separately
 verified relocation. Repositories without a managed project root continue

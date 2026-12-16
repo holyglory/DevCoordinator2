@@ -248,12 +248,133 @@ fn check_git_removal(world: &World) -> Result<(), String> {
     Ok(())
 }
 
+// /proc/PID/root resolves through that process's mount namespace. Opening the
+// directories there and reading our fdinfo gives the kernel-selected mount IDs
+// seen by the daemon, including stacked bind mounts at the same textual path.
+#[derive(Debug, PartialEq, Eq)]
+struct StorageMounts {
+    projects: String,
+    native: String,
+    device: u64,
+}
+
+fn check_storage_mounts(world: &World) -> Result<StorageMounts, String> {
+    let pid = if world.sandboxed {
+        command_stdout(
+            "systemctl",
+            &["show", "-P", "MainPID", &world.sandbox_unit_name()],
+        )?
+        .parse::<u32>()
+        .map_err(|e| e.to_string())?
+    } else {
+        world.daemon.as_ref().ok_or("fixture daemon missing")?.id()
+    };
+    ensure!(pid > 1, "fixture daemon PID missing");
+    ensure!(
+        identity(Path::new(&format!("/proc/{pid}/exe")))? == identity(&world.harness.daemon)?,
+        "service PID does not identify the candidate daemon"
+    );
+    let projects = world.state.join("projects");
+    let native = world.state.join("deployments");
+    let root = PathBuf::from(format!("/proc/{pid}/root"));
+    let in_daemon = |path: &Path| -> Result<PathBuf, String> {
+        Ok(root.join(path.strip_prefix("/").map_err(|e| e.to_string())?))
+    };
+    let daemon_projects = in_daemon(&projects)?;
+    let daemon_native = in_daemon(&native)?;
+    let project_identity = identity(&daemon_projects)?;
+    let native_identity = identity(&daemon_native)?;
+    ensure!(
+        project_identity == identity(&projects)?
+            && native_identity == identity(&native)?
+            && project_identity.0 == native_identity.0
+            && mount_id(&projects)? == mount_id(&native)?,
+        "runtime fixture must use the same host filesystem and directories"
+    );
+    let mounts = StorageMounts {
+        projects: mount_id(&daemon_projects)?,
+        native: mount_id(&daemon_native)?,
+        device: native_identity.0,
+    };
+    let table = fs::read_to_string(format!("/proc/{pid}/mountinfo")).map_err(|e| e.to_string())?;
+    for (id, path) in [(&mounts.projects, &projects), (&mounts.native, &native)] {
+        let row = table
+            .lines()
+            .find(|line| line.split_ascii_whitespace().next() == Some(id.as_str()))
+            .ok_or("daemon storage mount ID missing from its mount table")?;
+        if world.separate_runtime_mounts {
+            ensure!(
+                row.split_ascii_whitespace().nth(4) == path.to_str(),
+                "service did not bind the exact runtime parent {}: {row}",
+                path.display()
+            );
+        }
+    }
+    if world.separate_runtime_mounts {
+        ensure!(
+            world.sandboxed
+                && fs::read_link(format!("/proc/{pid}/ns/mnt")).map_err(|e| e.to_string())?
+                    != fs::read_link("/proc/self/ns/mnt").map_err(|e| e.to_string())?
+                && mounts.projects != mounts.native,
+            "runtime parents do not have distinct kernel mounts in the isolated daemon: {mounts:?}"
+        );
+    } else {
+        ensure!(
+            mounts.projects == mounts.native,
+            "original runtime case no longer covers same-mount removal: {mounts:?}"
+        );
+    }
+    Ok(mounts)
+}
+
+pub(super) fn managed_deployment_runtime_cross_mount(world: &mut World) -> Result<(), String> {
+    world.stop_daemon(false)?;
+    fs::create_dir(world.state.join("projects")).map_err(|e| e.to_string())?;
+    let policy_directory = world.base.join("sandbox-etc/devcoordinator2");
+    fs::create_dir_all(&policy_directory).map_err(|e| e.to_string())?;
+    let policy = policy_directory.join("compose-env-allowlist.json");
+    fs::rename(&world.policy, &policy).map_err(|e| e.to_string())?;
+    world.policy = policy;
+    let run = world.base.join("run");
+    fs::create_dir(&run).map_err(|e| e.to_string())?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    world.socket = run.join("daemon.sock");
+    world.sandboxed = true;
+    world.separate_runtime_mounts = true;
+    world.start_daemon(None, None, None)?;
+    ensure!(
+        systemctl_property(&world.sandbox_unit_name(), "ProtectSystem")?.trim()
+            == "ProtectSystem=full",
+        "runtime service filesystem protection changed"
+    );
+    // These are service-private mounts, removed by the existing stop-daemon
+    // cleanup. No additional host bind or alternate removal path is installed.
+    managed_deployment_runtime(world)
+}
+
 pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {
     let projects = world.state.join("projects");
     let project = projects.join(SLUG);
     fs::create_dir_all(&project).map_err(|e| e.to_string())?;
     fs::set_permissions(&projects, fs::Permissions::from_mode(0o751)).map_err(|e| e.to_string())?;
     chown_path(&project, world.harness.caller_uid, world.harness.caller_gid)?;
+    let storage_mounts = check_storage_mounts(world)?;
+    for (name, value) in [
+        (
+            "runtime_projects_mount_id",
+            storage_mounts.projects.as_str(),
+        ),
+        ("runtime_native_mount_id", storage_mounts.native.as_str()),
+    ] {
+        world.measurements.insert(
+            name.into(),
+            value.parse::<u128>().map_err(|e| e.to_string())?,
+        );
+    }
+    world.measurements.insert(
+        "runtime_storage_device".into(),
+        u128::from(storage_mounts.device),
+    );
     let command = command_json(&fixture_command(world, &["http-server-file", "marker.txt"]))?;
     world.write_config(&format!(
         r#"schema=2
@@ -345,10 +466,15 @@ health={{path="/healthz",timeout_seconds=30}}
     let resumed = data(&resumed)?;
     ensure!(rt.check_mount()? == inode, "retry replaced the backing");
     check_generation(world, &rt.native, resumed, "v1", "gen-1")?;
-    data(&world.call(
+    ensure!(
+        check_storage_mounts(world)? == storage_mounts,
+        "service runtime mounts changed before removal"
+    );
+    let removed = world.call(
         "deployment.remove",
         json!({"deployment_id":id,"delete_data":true}),
-    )?)?;
+    )?;
+    data(&removed).map_err(|e| format!("runtime removal with {storage_mounts:?}: {e}"))?;
     rt.check_absent()?;
     check_git_removal(world)?;
     check_lookup_conflict(world, rt, &project, target)

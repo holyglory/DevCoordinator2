@@ -9,10 +9,10 @@ use devcoordinator2_api::{ErrorCode, ProtocolError};
 
 use super::{DeploymentTarget, Deployments, database_error, file_action_error};
 
-#[derive(PartialEq, Eq)]
 pub(super) struct ProjectRuntime {
     project: Option<PathBuf>,
     native: PathBuf,
+    removal: Option<binding::RemovalProof>,
 }
 
 impl Deployments {
@@ -72,7 +72,11 @@ impl Deployments {
             .files
             .deployment_dir(&target.deployment_id)
             .map_err(file_action_error)?;
-        Ok(ProjectRuntime { project, native })
+        Ok(ProjectRuntime {
+            project,
+            native,
+            removal: None,
+        })
     }
 
     pub(super) fn ensure_project_runtime(
@@ -96,10 +100,14 @@ impl Deployments {
         &self,
         target: &DeploymentTarget,
     ) -> Result<ProjectRuntime, ProtocolError> {
-        let runtime = self.project_runtime(target)?;
+        let mut runtime = self.project_runtime(target)?;
         match &runtime.project {
             Some(project) => {
-                binding::verify_removal(project, &runtime.native, &target.specification.name)?
+                runtime.removal = Some(binding::verify_removal(
+                    project,
+                    &runtime.native,
+                    &target.specification.name,
+                )?);
             }
             None => binding::verify_unmanaged(&runtime.native)?,
         }
@@ -113,14 +121,25 @@ impl Deployments {
     ) -> Result<(), ProtocolError> {
         // Component shutdown and Git cleanup can take time. Do not follow a
         // different project's storage if membership changed in the meantime.
-        if self.project_runtime(target)? != *runtime {
+        let current = self.project_runtime(target)?;
+        if current.project != runtime.project || current.native != runtime.native {
             return Err(ProtocolError::new(
                 ErrorCode::ConfigurationConflict,
                 "deployment project root changed during removal",
             ));
         }
         let removal = match &runtime.project {
-            Some(project) => binding::remove(project, &runtime.native, &target.specification.name)?,
+            Some(project) => binding::remove(
+                project,
+                &runtime.native,
+                &target.specification.name,
+                runtime.removal.as_ref().ok_or_else(|| {
+                    ProtocolError::new(
+                        ErrorCode::ConfigurationConflict,
+                        "deployment removal was not preflighted",
+                    )
+                })?,
+            )?,
             None => {
                 binding::verify_unmanaged(&runtime.native)?;
                 binding::Removal::Native
@@ -128,6 +147,9 @@ impl Deployments {
         };
         match removal {
             binding::Removal::Native => self.files.cleanup_runtime_files(&target.deployment_id),
+            binding::Removal::EmptyNative(directory) => self
+                .files
+                .cleanup_empty_runtime_files(&target.deployment_id, &directory),
             binding::Removal::Persistent => self
                 .files
                 .cleanup_mounted_runtime_files(&target.deployment_id),
