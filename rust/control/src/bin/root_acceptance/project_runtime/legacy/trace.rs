@@ -15,7 +15,7 @@ struct SyscallInfo {
     data: [u64; 8],
 }
 
-// SIGCHLD is only a wakeup: exact-TID waitpid calls below still own every
+// SIGCHLD is only a wakeup hint: exact-TID waitpid calls below still own every
 // status. Keep this guard on its creating thread so the original mask is
 // restored there, including on an error path.
 struct ChildEvents {
@@ -26,17 +26,6 @@ struct ChildEvents {
 
 impl ChildEvents {
     fn new() -> Result<Self, String> {
-        // A process-directed signal could otherwise reach another unblocked
-        // thread. This synchronous acceptance scenario creates no host threads
-        // while tracing; refuse an incompatible caller rather than miss events.
-        let tasks = fs::read_dir("/proc/self/task")
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        ensure!(
-            tasks.len() == 1,
-            "ptrace event waiter requires one harness thread"
-        );
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         ensure!(
             unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) } == 0,
@@ -71,8 +60,12 @@ impl ChildEvents {
     }
 
     fn wait(&self, deadline: Instant) -> Result<(), String> {
+        // Another harness thread may receive SIGCHLD, and notifications can
+        // coalesce. Bound this hint wait so exact-TID scans still make progress.
+        // Keep one cap across EINTR retries, within the caller's original bound.
+        let rescan_deadline = deadline.min(Instant::now() + Duration::from_micros(100));
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = rescan_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(());
             }
@@ -83,9 +76,9 @@ impl ChildEvents {
                     .map_err(|_| "ptrace wait deadline overflow")?,
                 tv_nsec: remaining.subsec_nanos().into(),
             };
-            // Block until a real child notification or the original deadline.
-            // Consuming SIGCHLD never reaps a child or consumes a wait status,
-            // including the request helper's exit or unrelated child events.
+            // Block until a child notification or the rescan cap. Neither
+            // proves a stop: callers must query the exact TID again. Consuming
+            // SIGCHLD never reaps the helper or any unrelated child's status.
             let result =
                 unsafe { libc::sigtimedwait(&self.signals, std::ptr::null_mut(), &timeout) };
             if result == libc::SIGCHLD {
@@ -220,8 +213,8 @@ fn stopped(
             if result == tid {
                 break;
             }
-            // The guard predates attachment: a stop between this exact-TID
-            // scan and the wait leaves SIGCHLD pending, with no polling delay.
+            // A pending SIGCHLD can wake this wait early; its short cap
+            // also returns us to this exact-TID query if no hint reaches us.
             child_events.wait(deadline)?;
         }
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
@@ -468,11 +461,11 @@ pub(super) fn interrupt_after_backing(
     let mut retired_workers = 0u32;
     let observed = (|| {
         // The helper is already spawned, so it retains the original signal
-        // mask. Block before the first scan: an event between an empty scan
-        // and sigtimedwait stays pending and wakes the waiter immediately.
+        // mask. Block on this thread before scanning so pending SIGCHLD can
+        // wake us early; the rescan cap handles hints lost to other threads.
         let child_events = ChildEvents::new()?;
         // Drain ready statuses without delaying active threads; only an empty
-        // pass blocks for the next kernel notification.
+        // pass blocks for a notification or the short rescan cap.
         while Instant::now() < deadline {
             ensure!(
                 client.try_wait().map_err(|e| e.to_string())?.is_none(),
