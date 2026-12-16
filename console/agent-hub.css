@@ -436,7 +436,7 @@ body:has(.agent-hub-page .hub-shell) {
   overflow-wrap: anywhere;
 }
 .hub-files .hub-download { flex: none; }
-@media (hover: hover) and (pointer: fine) {
+@media (min-width: 761px) and (hover: hover) and (pointer: fine) {
   .hub-message:not(:hover, :focus-within) .hub-message-menu { opacity: 0; }
 }
 .hub-composer {
@@ -599,7 +599,19 @@ body:has(.agent-hub-page .hub-shell) {
   .hub-shell .hub-members { font-size: 14px; padding: 0 4px; }
   .hub-message { gap: 12px; padding: 0; }
   .hub-message + .hub-message { margin-top: 20px; }
-  .hub-message-content > header { gap: 0 .55em; }
+  .hub-message-content > header { gap: 0 .45em; }
+  /* Let long receipt text wrap without pushing the menu onto its own row. */
+  .hub-message-content > header:has(.hub-message-menu) {
+    position: relative;
+    min-height: 32px;
+    padding-inline-end: 40px;
+  }
+  .hub-message-content .hub-message-menu {
+    position: absolute;
+    inset-inline-end: 0;
+    top: 0;
+  }
+  .hub-message header .hub-receipt { padding-inline: 0; }
   .hub-message .hub-receipt { font-size: 14px; }
   .hub-messages { margin-top: 4px; }
   .hub-composer { margin-bottom: max(12px, env(safe-area-inset-bottom)); gap: 6px; padding: 4px 4px 4px 10px; }

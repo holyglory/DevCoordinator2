@@ -915,6 +915,14 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
           assert.equal(await reply.inputValue(),'Use the current layout.');
           assert.equal(await page.locator('#hub-room-search').isVisible(),width>760);
           assert.equal(await page.locator(action('back')).isVisible(),width<=760);
+          if(width===390){
+            const aligned=await page.locator('.hub-message-content > header').evaluateAll(headers=>headers.map(header=>{
+              const author=header.querySelector('strong').getBoundingClientRect();
+              const menu=header.querySelector('.hub-message-menu').getBoundingClientRect();
+              return menu.top<author.bottom && menu.bottom>author.top;
+            }));
+            assert.deepEqual(aligned,[true,true,true,true,true],'Message actions must share the author row on phones');
+          }
           assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
         }
       }
