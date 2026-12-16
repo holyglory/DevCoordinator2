@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 
 // Synthetic translations stay in the browser fixture. They deliberately differ
 // from English so this journey tests bindings rather than catalog content quality.
@@ -146,13 +147,16 @@ export async function verifyLocalization({ page, daemon, check, baseUrl, output,
   await page.waitForFunction(() => document.querySelector('#main p')?.textContent.includes('[fr] The Console could not load.'));
   verify('startup failure and reload action use the selected language', (await page.locator('#main button').innerText()) === '[fr] Reload');
   await page.unroute('**/app.js');
-  await verifyStartupRecovery(page, daemon, verify, theme);
+  const starts = () => daemon.calls.filter(call => call.operation === 'user.whoami').length;
+  await verifyStartupRecovery({ page, starts, verify, theme, locale: 'fr', translatedPrefix: '[fr] ' });
   verify('no page errors', errors.length === 0, errors.join('; '));
 }
 
-async function verifyStartupRecovery(page, daemon, verify, theme) {
-  const starts = () => daemon.calls.filter(call => call.operation === 'user.whoami').length;
+// In the installed Console the browser drops only exact, same-origin script
+// requests in its own tab. Every successful response comes from the live site.
+async function verifyStartupRecovery({ page, starts, verify, theme, locale, translatedPrefix }) {
   const address = page.url();
+  const origin = new URL(address).origin;
   const english = JSON.parse(await fs.readFile(new URL('./locales/en/shell.json', import.meta.url)));
   const graph = ['navigation.js', 'i18n.mjs', 'i18n-core.mjs'];
   const interruptions = [
@@ -162,7 +166,7 @@ async function verifyStartupRecovery(page, daemon, verify, theme) {
     ['appearance and imports', ['theme.js', ...graph]],
   ];
   for (const [file, paths] of interruptions) {
-    const matches = url => paths.includes(url.pathname.slice(1));
+    const matches = url => url.origin === origin && paths.includes(url.pathname.slice(1));
     const before = starts();
     let interrupted = 0;
     await page.route(matches, route => {
@@ -175,7 +179,7 @@ async function verifyStartupRecovery(page, daemon, verify, theme) {
       // Keep the failure in place until the user gets a result.
       await page.locator('#main > button.btn, #main [data-hi-repo-search]').first().waitFor();
     } finally { await page.unroute(matches); }
-    const prefix = file === 'theme.js' ? '[fr] ' : '';
+    const prefix = file === 'theme.js' ? translatedPrefix : '';
     const retry = page.getByRole('button', { name: prefix + english.reload, exact: true });
     const offered = await retry.isVisible();
     verify(`${file} interruption offers one retry before the application starts`,
@@ -191,10 +195,10 @@ async function verifyStartupRecovery(page, daemon, verify, theme) {
     await page.locator('[data-hi-repo-search]').waitFor();
     verify(`${file} retry returns to the same page in the selected language`,
       starts() === before + 1 && page.url() === address && await page.locator('#theme-toggle').isEnabled() &&
-      await page.locator('html').getAttribute('lang') === 'fr');
+      await page.locator('html').getAttribute('lang') === locale);
   }
 
-  const appearance = url => url.pathname === '/theme.js';
+  const appearance = url => url.origin === origin && url.pathname === '/theme.js';
   const before = starts();
   let downloads = 0;
   await page.route(appearance, route => ++downloads === 1 ? route.abort('connectionreset') : route.continue());
@@ -219,4 +223,30 @@ async function verifyStartupRecovery(page, daemon, verify, theme) {
   await page.locator('[data-hi-repo-search]').waitFor();
   verify('recovering the application retains the explicit appearance choice',
     await currentTheme() === saved && starts() === before + 2 && page.url() === address);
+}
+
+export async function verifyLiveStartup({root,base,check}) {
+  const commit = process.env.CONSOLE_VERIFY_SOURCE_COMMIT;
+  check('Startup requires the installed commit', /^[a-f0-9]{40}$/.test(commit || ''));
+  const {chromium} = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root,'ci/playwright'),'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  try {
+    for (const [theme,width,height] of [['light',1487,1058],['dark',390,844]]) {
+      const page = await browser.newPage({viewport:{width,height},colorScheme:theme,locale:'en-US'});
+      const verify = (name,passed) => check(`Startup ${theme} ${width} ${name}`,passed);
+      let launches = 0, errors = 0;
+      page.on('pageerror', () => errors++);
+      page.on('request', request => {
+        if (request.url() === base.href + 'api/v3/user.whoami') launches++;
+      });
+      const response = await page.goto(base.href + '#/health');
+      verify('opens the installed revision',response?.status() === 200 &&
+        response.headers()['x-ui-source-revision']?.replace(/^git:/,'') === commit);
+      await page.locator('[data-hi-repo-search]').waitFor();
+      verify('starts once with the Health view open',launches === 1 && page.url() === base.href + '#/health');
+      await verifyStartupRecovery({page,starts:() => launches,verify,theme,locale:'en',translatedPrefix:''});
+      verify('no browser exceptions during recovery',errors === 0);
+      await page.close();
+    }
+  } finally { await browser.close(); }
 }
