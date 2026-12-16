@@ -40,6 +40,13 @@ impl Drop for Traced {
                 let result =
                     unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
                 if result == tid && libc::WIFSTOPPED(status) {
+                    // A clone can stop between the last observation and
+                    // cleanup. Its kernel-owned child must be reaped too.
+                    if status >> 16 == libc::PTRACE_EVENT_CLONE
+                        && let Ok(child) = clone_tid(tid)
+                    {
+                        self.tids.insert(child);
+                    }
                     unsafe {
                         libc::ptrace(libc::PTRACE_CONT, tid, 0, libc::SIGKILL);
                     }
@@ -64,34 +71,188 @@ fn ptrace(request: libc::c_uint, tid: libc::pid_t, data: usize) -> Result<(), St
     Ok(())
 }
 
-fn stopped(tid: libc::pid_t, deadline: Instant) -> Result<(), String> {
-    while Instant::now() < deadline {
-        let mut status = 0;
-        let result = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
-        if result == tid {
+fn clone_tid(tid: libc::pid_t) -> Result<libc::pid_t, String> {
+    let mut child: libc::c_ulong = 0;
+    ensure!(
+        unsafe { libc::ptrace(libc::PTRACE_GETEVENTMSG, tid, 0, &mut child) } != -1,
+        "cannot identify candidate clone event"
+    );
+    ensure!(
+        child > 0 && child <= libc::pid_t::MAX as libc::c_ulong,
+        "invalid candidate clone identity"
+    );
+    Ok(child as libc::pid_t)
+}
+
+fn retired(tid: libc::pid_t, pid: u32, status: i32) -> Result<(), String> {
+    ensure!(
+        tid != pid as libc::pid_t && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "candidate thread {tid} terminated before checkpoint (wait status {status:#x})"
+    );
+    Ok(())
+}
+
+fn stopped(
+    traced: &mut Traced,
+    tid: libc::pid_t,
+    pid: u32,
+    deadline: Instant,
+    resume: &mut BTreeMap<libc::pid_t, i32>,
+) -> Result<(), String> {
+    let mut pending = vec![tid];
+    while let Some(tid) = pending.pop() {
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "candidate thread did not reach ptrace stop"
+            );
+            let mut status = 0;
+            let result = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+            if result == -1
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            ensure!(
+                result == 0 || result == tid,
+                "cannot wait for candidate thread {tid} stop: {}",
+                std::io::Error::last_os_error()
+            );
+            if result == 0 {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                traced.tids.remove(&tid);
+                retired(tid, pid, status)?;
+                break;
+            }
             ensure!(
                 libc::WIFSTOPPED(status),
-                "candidate thread exited before checkpoint"
+                "unexpected candidate wait status {status:#x}"
             );
-            return Ok(());
+            let event = status >> 16;
+            ensure!(
+                event == 0 || event == libc::PTRACE_EVENT_CLONE || event == libc::PTRACE_EVENT_STOP,
+                "unexpected candidate attachment event {event}"
+            );
+            ensure!(
+                event != libc::PTRACE_EVENT_STOP || libc::WSTOPSIG(status) == libc::SIGTRAP,
+                "candidate entered a real group stop during attachment"
+            );
+            if event == libc::PTRACE_EVENT_CLONE {
+                let child = clone_tid(tid)?;
+                ensure!(
+                    traced.tids.len() < 512,
+                    "candidate clone exceeded its task bound"
+                );
+                ensure!(
+                    traced.tids.insert(child),
+                    "candidate clone was already attached"
+                );
+                pending.push(child);
+            }
+            // Preserve a real signal-delivery stop. Only kernel attachment
+            // and clone events are synthetic and resume without a signal.
+            resume.insert(
+                tid,
+                if event == 0 {
+                    libc::WSTOPSIG(status)
+                } else {
+                    0
+                },
+            );
+            break;
         }
-        ensure!(result == 0, "cannot wait for candidate thread stop");
-        thread::sleep(Duration::from_millis(1));
     }
-    Err("candidate thread did not reach ptrace stop".into())
+    Ok(())
+}
+
+fn backing_rename(
+    tid: libc::pid_t,
+    info: &SyscallInfo,
+    backing: &Path,
+    saved: &Path,
+    parent_identity: (u64, u64),
+) -> Result<bool, String> {
+    // Production uses renameat2 with two basenames relative to the same held
+    // parent and RENAME_NOREPLACE. An unrelated rename is never the checkpoint.
+    if info.data[0] != libc::SYS_renameat2 as u64
+        || info.data[5] != u64::from(libc::RENAME_NOREPLACE)
+        || info.data[1] != info.data[3]
+    {
+        return Ok(false);
+    }
+    let Ok(fd) = i32::try_from(info.data[1]) else {
+        return Ok(false);
+    };
+    if fd < 0 {
+        return Ok(false);
+    }
+    let descriptor = PathBuf::from(format!("/proc/{tid}/fd/{fd}"));
+    if fs::read_link(&descriptor).map_err(|e| e.to_string())?.as_path()
+        != backing.parent().ok_or("backing parent missing")?
+        || identity(&descriptor)? != parent_identity
+    {
+        return Ok(false);
+    }
+    for (address, path) in [(info.data[2], backing), (info.data[4], saved)] {
+        let name = path
+            .file_name()
+            .ok_or("rename basename missing")?
+            .as_encoded_bytes();
+        ensure!(name.len() <= 255, "rename basename exceeds the fixture bound");
+        // Read only the expected basename and its NUL, while this thread is
+        // stopped at syscall entry. Stop on the first mismatch, including an
+        // earlier NUL; do not read past a shorter unrelated string's mapping.
+        for (offset, expected) in name.iter().copied().chain(std::iter::once(0)).enumerate() {
+            let address = address
+                .checked_add(offset as u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or("candidate rename address overflow")?;
+            let mut byte = 0u8;
+            let local = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let remote = libc::iovec {
+                iov_base: address as *mut libc::c_void,
+                iov_len: 1,
+            };
+            ensure!(
+                unsafe { libc::process_vm_readv(tid, &local, 1, &remote, 1, 0) } == 1,
+                "cannot inspect candidate rename basename for thread {tid}: {}",
+                std::io::Error::last_os_error()
+            );
+            if byte != expected {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn interrupt_after_backing(
     world: &World,
     pid: u32,
+    backing: &Path,
     saved_backing: &Path,
     saved_shortcut: &Path,
     params: Value,
 ) -> Result<(), String> {
     ensure!(
-        daemon_pid(world)? == pid && absent(saved_backing) && absent(saved_shortcut),
+        daemon_pid(world)? == pid
+            && world
+                .project_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.backing.as_path() == backing)
+            && backing.parent() == saved_backing.parent()
+            && absent(saved_backing)
+            && absent(saved_shortcut),
         "invalid isolated interruption target"
     );
+    let backing_pin = pin(backing)?;
+    let parent_identity = identity(backing.parent().ok_or("backing parent missing")?)?;
     let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     ensure!(process >= 0, "candidate pidfd checkpoint unavailable");
     // pidfd pins this process even if it exits; cleanup cannot signal a reused PID.
@@ -103,10 +264,12 @@ pub(super) fn interrupt_after_backing(
         daemon_pid(world)? == pid,
         "candidate changed while acquiring pidfd"
     );
+    let death = traced.process.try_clone().map_err(|e| e.to_string())?;
     let options = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_EXITKILL;
     // Repeat while all known threads are stopped, so a pre-existing worker
     // cannot escape observation by cloning while initial attachment proceeds.
     let attach_deadline = Instant::now() + Duration::from_secs(5);
+    let mut resume = BTreeMap::new();
     loop {
         ensure!(
             Instant::now() < attach_deadline && traced.tids.len() < 512,
@@ -123,21 +286,42 @@ pub(super) fn interrupt_after_backing(
             if traced.tids.contains(&tid) {
                 continue;
             }
-            ptrace(libc::PTRACE_SEIZE, tid, options as usize)?;
+            if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid, 0, options as usize) } == -1 {
+                let error = std::io::Error::last_os_error();
+                // A task can retire between directory enumeration and seize.
+                // ESRCH proves disappearance; other failures remain fatal.
+                if tid != pid as libc::pid_t && error.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                return Err(format!("cannot seize candidate thread {tid}: {error}"));
+            }
             traced.tids.insert(tid);
-            ptrace(libc::PTRACE_INTERRUPT, tid, 0)?;
-            stopped(tid, attach_deadline)?;
+            if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) } == -1 {
+                let error = std::io::Error::last_os_error();
+                ensure!(
+                    error.raw_os_error() == Some(libc::ESRCH),
+                    "cannot interrupt candidate thread {tid}: {error}"
+                );
+            }
+            stopped(&mut traced, tid, pid, attach_deadline, &mut resume)?;
             added = true;
         }
         if !added {
             break;
         }
     }
-    for &tid in &traced.tids {
-        ptrace(libc::PTRACE_SYSCALL, tid, 0)?;
+    ensure!(
+        traced.tids.contains(&(pid as libc::pid_t)) && resume.len() == traced.tids.len(),
+        "candidate attachment did not stop every live thread"
+    );
+    for (tid, signal) in resume {
+        ptrace(libc::PTRACE_SYSCALL, tid, signal as usize)?;
     }
     // Use the harness's real non-root request helper, with an explicit child
     // deadline here so a failed checkpoint cannot inherit its 900-second wait.
+    let mut bytes = serde_json::to_vec(&request("deployment.remove", params, "other", None))
+        .map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
     let mut client = Command::new("setpriv")
         .arg(format!("--reuid={}", world.harness.caller_uid))
         .arg(format!("--regid={}", world.harness.caller_gid))
@@ -151,27 +335,26 @@ pub(super) fn interrupt_after_backing(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let mut bytes = serde_json::to_vec(&request("deployment.remove", params, "other", None))
-        .map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    if let Err(error) = client
+    let written = client
         .stdin
         .take()
-        .ok_or("request helper stdin missing")?
-        .write_all(&bytes)
-    {
+        .ok_or_else(|| "request helper stdin missing".to_owned())
+        .and_then(|mut input| input.write_all(&bytes).map_err(|e| e.to_string()));
+    if let Err(error) = written {
         let _ = client.kill();
         let _ = client.wait();
-        return Err(error.to_string());
+        return Err(error);
     }
     let observed = (|| {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut renaming = BTreeSet::new();
+        let mut retired_workers = 0u32;
         while Instant::now() < deadline {
             ensure!(
                 client.try_wait().map_err(|e| e.to_string())?.is_none(),
                 "legacy API returned before the backing rename checkpoint"
             );
+            let mut progressed = false;
             for tid in traced.tids.clone() {
                 let mut status = 0;
                 let result =
@@ -179,18 +362,47 @@ pub(super) fn interrupt_after_backing(
                 if result == 0 {
                     continue;
                 }
+                if result == -1
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
                 ensure!(
-                    result == tid && libc::WIFSTOPPED(status),
-                    "traced daemon thread exited unexpectedly"
+                    result == tid,
+                    "cannot wait for traced candidate thread {tid}: {}",
+                    std::io::Error::last_os_error()
+                );
+                progressed = true;
+                if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    traced.tids.remove(&tid);
+                    // Tokio may retire idle blocking workers while the real
+                    // request is in flight. Only an ordinary non-leader exit
+                    // outside the matched rename is harmless. Never resume or
+                    // keep waiting on a reaped TID, which the kernel can reuse.
+                    retired(tid, pid, status)?;
+                    ensure!(
+                        !renaming.remove(&tid),
+                        "candidate lost the matched rename thread {tid}"
+                    );
+                    retired_workers += 1;
+                    continue;
+                }
+                ensure!(
+                    libc::WIFSTOPPED(status),
+                    "unexpected candidate thread {tid} wait status {status:#x}"
                 );
                 let signal = libc::WSTOPSIG(status);
-                if status >> 16 == libc::PTRACE_EVENT_CLONE {
-                    let mut child: libc::c_ulong = 0;
+                let event = status >> 16;
+                if event == libc::PTRACE_EVENT_CLONE {
+                    let child = clone_tid(tid)?;
                     ensure!(
-                        unsafe { libc::ptrace(libc::PTRACE_GETEVENTMSG, tid, 0, &mut child) } != -1,
-                        "cannot identify candidate clone event"
+                        traced.tids.len() < 512,
+                        "candidate clone exceeded its task bound"
                     );
-                    traced.tids.insert(child as libc::pid_t);
+                    ensure!(
+                        traced.tids.insert(child),
+                        "candidate clone was already attached"
+                    );
                 } else if signal == (libc::SIGTRAP | 0x80) {
                     let mut info = SyscallInfo::default();
                     let size = unsafe {
@@ -202,36 +414,58 @@ pub(super) fn interrupt_after_backing(
                         )
                     };
                     ensure!(size >= 33, "kernel syscall information unavailable");
+                    ensure!(
+                        info.op == 1 || info.op == 2,
+                        "candidate syscall stop lacks entry/exit information"
+                    );
                     if info.op == 1 {
-                        if info.data[0] == libc::SYS_renameat2 as u64 {
+                        ensure!(size >= 80, "kernel syscall entry arguments unavailable");
+                        ensure!(
+                            !renaming.contains(&tid),
+                            "candidate lost the matched rename exit for thread {tid}"
+                        );
+                        if backing_rename(tid, &info, backing, saved_backing, parent_identity)? {
+                            check_pin(&backing_pin, backing)?;
                             renaming.insert(tid);
-                        } else {
-                            renaming.remove(&tid);
                         }
-                    } else if info.op == 2
-                        && renaming.remove(&tid)
-                        && info.data[0] == 0
-                        && !absent(saved_backing)
-                    {
-                        ensure!(absent(saved_shortcut), "checkpoint missed the first rename");
+                    } else if info.op == 2 && renaming.remove(&tid) {
+                        ensure!(
+                            info.data[0] == 0 && info.data[1].to_ne_bytes()[0] == 0,
+                            "matched backing rename failed (return {})",
+                            info.data[0] as i64
+                        );
+                        ensure!(
+                            absent(backing) && !absent(saved_backing) && absent(saved_shortcut),
+                            "checkpoint missed the first rename"
+                        );
+                        check_pin(&backing_pin, saved_backing)?;
                         // This thread is still at syscall exit: its next
                         // userspace instruction and second rename cannot run.
                         return Ok(());
                     }
                 }
-                let deliver = if signal == libc::SIGTRAP
-                    || signal == libc::SIGSTOP
-                    || signal == (libc::SIGTRAP | 0x80)
-                {
+                ensure!(
+                    event == 0
+                        || event == libc::PTRACE_EVENT_CLONE
+                        || event == libc::PTRACE_EVENT_STOP,
+                    "unexpected candidate ptrace event {event} for thread {tid}"
+                );
+                ensure!(
+                    event != libc::PTRACE_EVENT_STOP || signal == libc::SIGTRAP,
+                    "candidate entered a real group stop before checkpoint"
+                );
+                let deliver = if event != 0 || signal == (libc::SIGTRAP | 0x80) {
                     0
                 } else {
                     signal
                 };
                 ptrace(libc::PTRACE_SYSCALL, tid, deliver as usize)?;
             }
-            thread::sleep(Duration::from_micros(50));
+            if !progressed {
+                thread::sleep(Duration::from_micros(50));
+            }
         }
-        Err("legacy removal never reached the actual backing rename checkpoint".into())
+        Err(format!("legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired)"))
     })();
     // Always kill/reap the traced candidate and helper, including failed stops.
     drop(traced);
@@ -245,12 +479,28 @@ pub(super) fn interrupt_after_backing(
         thread::sleep(Duration::from_millis(10));
     }
     let output = client.wait_with_output().map_err(|e| e.to_string())?;
+    let mut death_poll = libc::pollfd {
+        fd: death.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let terminated = loop {
+        let result = unsafe { libc::poll(&mut death_poll, 1, 0) };
+        if result == -1
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            && Instant::now() < deadline
+        {
+            continue;
+        }
+        break result == 1 && death_poll.revents & libc::POLLIN != 0;
+    };
     if let Err(error) = observed {
         let code = serde_json::from_slice::<Value>(&output.stdout)
             .ok()
             .and_then(|response| error_code(&response).map(str::to_owned));
         return Err(format!("{error}; API error code={code:?}"));
     }
+    ensure!(terminated, "interrupted candidate daemon did not exit");
     if output.status.success() {
         let response: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
         ensure!(

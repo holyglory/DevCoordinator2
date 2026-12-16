@@ -474,6 +474,7 @@ fn first_apply_preservation_at_stage(
             && no_source_origins,
         "retained generation is not the exact clean failed first attempt at current HEAD without source origins"
     );
+    let expected_compose = devcoordinator2_control::docker::compose_project(&id, "worker");
     ensure!(
         row.state == "stopped"
             && row.source == "worktree"
@@ -486,7 +487,11 @@ fn first_apply_preservation_at_stage(
             && components[0].state == "stopped"
             && components[0].desired_state == "stopped"
             && components[0].name == "worker"
-            && components[0].kind == "compose",
+            && components[0].kind == "compose"
+            && components[0].generation == Some(1)
+            && components[0].binding_kind.as_deref() == Some("compose")
+            && components[0].binding_identity.as_deref() == Some(expected_compose.as_str())
+            && components[0].restarts == 0,
         "fixture is not the supported stopped first-apply state"
     );
     drop(store);
@@ -732,6 +737,7 @@ fn first_apply_preservation_at_stage(
     trace::interrupt_after_backing(
         world,
         interrupted_pid,
+        &rt.backing,
         &saved_backing,
         &saved_shortcut,
         exact.clone(),
