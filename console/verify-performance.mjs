@@ -119,7 +119,11 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   const tokenPopover = tokenBadge.locator('..').locator('.performance-token-popover');
   const tokenPopoverText = await tokenPopover.innerText();
   verify('token detail popovers retain provider components', tokenPopoverText.includes('Cached input') && !/Cached input\s+—/.test(tokenPopoverText));
-  await tokenBadge.click();
+  await tokenPopover.locator('strong').click();
+  await page.keyboard.press('Escape');
+  verify('Escape after reading the breakdown restores focus to its total',
+    await tokenPopover.isHidden() && await tokenBadge.evaluate(element => document.activeElement === element));
+  if (await tokenPopover.isVisible()) await tokenBadge.click();
   await page.locator('.performance-cost-matrix tbody tr').first().waitFor();
   const tokenPopoverPlacement = element => {
     const rect = element.getBoundingClientRect();
@@ -128,6 +132,27 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   };
   const contained = placement => placement.left >= 8 && placement.top >= 8 && placement.right <= placement.width - 8 && placement.bottom <= placement.height - 8 && placement.unclipped;
   const tokenButtons = page.locator('.performance-token-detail-button');
+  const dismissed = async (button, popover) =>
+    await popover.isHidden() && await button.getAttribute('aria-expanded') === 'false';
+  const expectedFocus = (button, key) => button.evaluate((element, key) => {
+    const target = document.activeElement;
+    if (key === 'Escape') return target === element;
+    return target !== element && target !== document.body && target?.matches(':focus');
+  }, key);
+  // Exercise the fixed-position fallback on the same real control before it enters the top layer.
+  const fallbackTotal = page.locator('[data-performance-period-total]');
+  const fallbackButton = fallbackTotal.locator('.performance-token-detail-button');
+  const fallbackPanel = fallbackTotal.locator('.performance-token-popover');
+  await fallbackPanel.evaluate(panel => Object.defineProperty(panel, 'showPopover', { configurable: true, value: undefined }));
+  try {
+    await fallbackButton.press('Enter');
+    const opened = await fallbackPanel.isVisible() && await fallbackPanel.getAttribute('popover') === null;
+    await page.keyboard.press('Escape');
+    verify('Escape dismisses details without native popover support', opened && await dismissed(fallbackButton, fallbackPanel)
+      && await expectedFocus(fallbackButton, 'Escape'));
+  } finally {
+    await fallbackPanel.evaluate(panel => { delete panel.showPopover; });
+  }
   for (let index = 0; index < await tokenButtons.count(); index++) {
     const button = tokenButtons.nth(index);
     const label = await button.getAttribute('aria-label');
@@ -143,6 +168,15 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
     const scrolled = await popover.evaluate(tokenPopoverPlacement);
     verify(`open token popover ${index + 1} stays contained while scrolling: ${label}`, contained(scrolled), JSON.stringify(scrolled));
     await button.click();
+    verify(`clicking token total ${index + 1} again closes its breakdown`, await dismissed(button, popover));
+    for (const key of ['Escape', 'Tab', 'Shift+Tab']) {
+      await button.press(key === 'Shift+Tab' ? 'Space' : 'Enter');
+      const opened = await popover.isVisible() && await button.getAttribute('aria-expanded') === 'true';
+      await page.keyboard.press(key);
+      verify(`${key} dismisses token breakdown ${index + 1} with the expected focus`,
+        opened && await dismissed(button, popover) && await expectedFocus(button, key));
+      if (await popover.isVisible()) await button.click();
+    }
   }
   daemon.setScenario({ ...scenario, performancePublicationBacklog: true });
   await page.reload();
@@ -172,7 +206,10 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   await page.locator('.performance-cost-matrix tbody tr').first().waitFor();
   if (headlinesReady) {
     verify('open token details remain usable when rich data arrives', await page.locator('[data-performance-period-total] .performance-token-popover').isVisible() && await page.locator('[data-performance-period-total] button').evaluate(element => document.activeElement === element));
-    await page.locator('[data-performance-period-total] .performance-token-detail-button').click();
+    await page.keyboard.press('Escape');
+    const refreshed = page.locator('[data-performance-period-total] button');
+    verify('Escape dismisses refreshed token details and leaves the new total focused',
+      await dismissed(refreshed, page.locator('[data-performance-period-total] .performance-token-popover')) && await expectedFocus(refreshed, 'Escape'));
   }
   daemon.setScenario({ ...scenario, performanceDetailsError: true });
   await page.reload();
