@@ -33,8 +33,7 @@ impl Drop for Traced {
                 0,
             );
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.tids.is_empty() && Instant::now() < deadline {
+        let _ = wait_for_value("traced candidate cleanup", Duration::from_secs(5), || {
             for tid in self.tids.clone() {
                 let mut status = 0;
                 let result =
@@ -57,8 +56,8 @@ impl Drop for Traced {
                     self.tids.remove(&tid);
                 }
             }
-            thread::sleep(Duration::from_millis(1));
-        }
+            Ok(self.tids.is_empty().then_some(Value::Null))
+        });
     }
 }
 
@@ -101,69 +100,70 @@ fn stopped(
 ) -> Result<(), String> {
     let mut pending = vec![tid];
     while let Some(tid) = pending.pop() {
-        loop {
-            ensure!(
-                Instant::now() < deadline,
-                "candidate thread did not reach ptrace stop"
-            );
-            let mut status = 0;
-            let result = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
-            if result == -1
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-                continue;
-            }
-            ensure!(
-                result == 0 || result == tid,
-                "cannot wait for candidate thread {tid} stop: {}",
-                std::io::Error::last_os_error()
-            );
-            if result == 0 {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                traced.tids.remove(&tid);
-                retired(tid, pid, status)?;
-                break;
-            }
-            ensure!(
-                libc::WIFSTOPPED(status),
-                "unexpected candidate wait status {status:#x}"
-            );
-            let event = status >> 16;
-            ensure!(
-                event == 0 || event == libc::PTRACE_EVENT_CLONE || event == libc::PTRACE_EVENT_STOP,
-                "unexpected candidate attachment event {event}"
-            );
-            ensure!(
-                event != libc::PTRACE_EVENT_STOP || libc::WSTOPSIG(status) == libc::SIGTRAP,
-                "candidate entered a real group stop during attachment"
-            );
-            if event == libc::PTRACE_EVENT_CLONE {
-                let child = clone_tid(tid)?;
+        let mut status = 0;
+        wait_for_value(
+            "candidate thread ptrace stop",
+            deadline.saturating_duration_since(Instant::now()),
+            || {
                 ensure!(
-                    traced.tids.len() < 512,
-                    "candidate clone exceeded its task bound"
+                    Instant::now() < deadline,
+                    "candidate thread did not reach ptrace stop"
                 );
+                let result =
+                    unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+                if result == -1
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    return Ok(None);
+                }
                 ensure!(
-                    traced.tids.insert(child),
-                    "candidate clone was already attached"
+                    result == 0 || result == tid,
+                    "cannot wait for candidate thread {tid} stop: {}",
+                    std::io::Error::last_os_error()
                 );
-                pending.push(child);
-            }
-            // Preserve a real signal-delivery stop. Only kernel attachment
-            // and clone events are synthetic and resume without a signal.
-            resume.insert(
-                tid,
-                if event == 0 {
-                    libc::WSTOPSIG(status)
-                } else {
-                    0
-                },
-            );
-            break;
+                Ok((result == tid).then_some(Value::Null))
+            },
+        )?;
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            traced.tids.remove(&tid);
+            retired(tid, pid, status)?;
+            continue;
         }
+        ensure!(
+            libc::WIFSTOPPED(status),
+            "unexpected candidate wait status {status:#x}"
+        );
+        let event = status >> 16;
+        ensure!(
+            event == 0 || event == libc::PTRACE_EVENT_CLONE || event == libc::PTRACE_EVENT_STOP,
+            "unexpected candidate attachment event {event}"
+        );
+        ensure!(
+            event != libc::PTRACE_EVENT_STOP || libc::WSTOPSIG(status) == libc::SIGTRAP,
+            "candidate entered a real group stop during attachment"
+        );
+        if event == libc::PTRACE_EVENT_CLONE {
+            let child = clone_tid(tid)?;
+            ensure!(
+                traced.tids.len() < 512,
+                "candidate clone exceeded its task bound"
+            );
+            ensure!(
+                traced.tids.insert(child),
+                "candidate clone was already attached"
+            );
+            pending.push(child);
+        }
+        // Preserve a real signal-delivery stop. Only kernel attachment
+        // and clone events are synthetic and resume without a signal.
+        resume.insert(
+            tid,
+            if event == 0 {
+                libc::WSTOPSIG(status)
+            } else {
+                0
+            },
+        );
     }
     Ok(())
 }
@@ -350,10 +350,12 @@ pub(super) fn interrupt_after_backing(
         let _ = client.wait();
         return Err(error);
     }
-    let observed = (|| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut renaming = BTreeSet::new();
-        let mut retired_workers = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut renaming = BTreeSet::new();
+    let mut retired_workers = 0u32;
+    let probe = || {
+        // Drain real ptrace events without delaying active threads. Only an
+        // empty pass asks the evidence-driven waiter to probe again later.
         while Instant::now() < deadline {
             ensure!(
                 client.try_wait().map_err(|e| e.to_string())?.is_none(),
@@ -446,7 +448,7 @@ pub(super) fn interrupt_after_backing(
                         check_pin(&backing_pin, saved_backing)?;
                         // This thread is still at syscall exit: its next
                         // userspace instruction and second rename cannot run.
-                        return Ok(());
+                        return Ok(Some(Value::Null));
                     }
                 }
                 ensure!(
@@ -467,23 +469,35 @@ pub(super) fn interrupt_after_backing(
                 ptrace(libc::PTRACE_SYSCALL, tid, deliver as usize)?;
             }
             if !progressed {
-                thread::sleep(Duration::from_micros(50));
+                return Ok(None);
             }
         }
         Err(format!(
             "legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired)"
         ))
-    })();
+    };
+    let observed = wait_for_value(
+        "legacy backing rename checkpoint",
+        deadline.saturating_duration_since(Instant::now()),
+        probe,
+    )
+    .map(|_| ());
     // Always kill/reap the traced candidate and helper, including failed stops.
     drop(traced);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while client.try_wait().map_err(|e| e.to_string())?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = client.kill();
-            let _ = client.wait();
-            return Err("interrupted API request helper did not exit".into());
-        }
-        thread::sleep(Duration::from_millis(10));
+    if let Err(error) = wait_for_value(
+        "interrupted API request helper exit",
+        deadline.saturating_duration_since(Instant::now()),
+        || {
+            client
+                .try_wait()
+                .map(|status| status.map(|_| Value::Null))
+                .map_err(|e| e.to_string())
+        },
+    ) {
+        let _ = client.kill();
+        let _ = client.wait();
+        return Err(error);
     }
     let output = client.wait_with_output().map_err(|e| e.to_string())?;
     let mut death_poll = libc::pollfd {
