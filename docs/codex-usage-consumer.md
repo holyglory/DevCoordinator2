@@ -338,6 +338,24 @@ cover available fresh sources beside unsupported legacy sources, unchanged
 review JSON, non-empty attributed rows, unattributed remainder, negotiation,
 snapshot consistency and refusal to open retired SQLite.
 
+For the fixed-window comparison, set `CODEX_USAGE_V2_APP_SERVER` to the
+candidate producer executable and `CODEX_USAGE_V2_FIXTURE_HOME` to a synthetic
+fixture containing `fixture-info.json` and `usage-v2/`. Use the fixture's
+repository path or set `CODEX_USAGE_V2_FIXTURE_REPOSITORY` to its absolute
+checkout path. Keep real user data out of the fixture.
+
+```sh
+cargo test --locked -p devcoordinator2-control --lib \
+  review::api_tests::review_prepare_against_candidate_usage_v2_app_server \
+  -- --exact --ignored --test-threads=1
+```
+
+The test requests the same window and source snapshot directly from the
+producer. It compares operation counts, provider totals and each outcome,
+including missing measurements, recorded wait time and available costs.
+It also checks that a second unavailable collector prevents a partial
+measurement from being reported as exact.
+
 Coordinator self-validation runs through its source executor's `run-local`
 surface. Codex producer checks use their governed repository graph. Live
 activation uses the reviewed root installer only after candidate acceptance;

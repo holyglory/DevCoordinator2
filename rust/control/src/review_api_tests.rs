@@ -2451,7 +2451,7 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
         );
     }
     let warm_began = Instant::now();
-    let prepared = fixture.service.prepare(scope, end).unwrap();
+    let prepared = fixture.service.prepare(scope.clone(), end).unwrap();
     eprintln!(
         "candidate_warm_prepare_ms={}",
         warm_began.elapsed().as_millis()
@@ -2475,14 +2475,65 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
         Some(&1)
     );
     assert!(!legacy.exists());
-    assert!(
-        prepared
-            .usage
-            .totals
-            .total_tokens
-            .is_some_and(|value| value >= 120)
-    );
+    assert_eq!(prepared.usage.totals.total_tokens, Some(fixture_tokens));
     assert_eq!(prepared.usage.coverage.sources[0].source, "usage-v2");
+    let direct = fixture.direct_usage_summary(
+        Path::new(&repository),
+        &scope,
+        &prepared.usage.coverage.sources[0].source_watermark,
+    );
+    let counts = &direct["report"]["counts"];
+    let totals = &prepared.usage.totals;
+    assert_eq!(totals.operations, counts["operations"].as_u64());
+    assert_eq!(totals.model_requests, counts["modelRequests"].as_u64());
+    assert_eq!(totals.tool_calls, counts["tools"].as_u64());
+    let source_tokens = direct["report"]["providerTokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["category"] == "total_tokens")
+        .map(|row| row["measuredTokens"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(source_tokens, [fixture_tokens]);
+    let original: devcoordinator2_api::outcomes::OutcomeReport =
+        serde_json::from_value(direct["review"]["outcomes"].clone()).unwrap();
+    let observed = &prepared.usage.outcomes;
+    assert_eq!(observed.unattributed_reasons, original.unattributed_reasons);
+    assert_eq!(observed.total_rows, original.total_rows);
+    assert_eq!(observed.rows.len(), original.rows.len());
+    let mut pairs = vec![
+        (&observed.totals, &original.totals),
+        (&observed.attributed, &original.attributed),
+        (&observed.unattributed, &original.unattributed),
+    ];
+    for row in &original.rows {
+        let matched = observed
+            .rows
+            .iter()
+            .find(|item| {
+                item.outcome_id == row.outcome_id && item.workstream_id == row.workstream_id
+            })
+            .expect("missing producer outcome");
+        pairs.push((&matched.effort, &row.effort));
+    }
+    for (actual, source) in pairs {
+        assert_eq!(actual.operations, source.operations);
+        assert_eq!(
+            actual.cost.estimated_usd_micros,
+            source.cost.estimated_usd_micros
+        );
+        for (projected, measured) in [
+            (&actual.provider_total_tokens, &source.provider_total_tokens),
+            (&actual.active_agent_ms, &source.active_agent_ms),
+            (&actual.elapsed_execution_ms, &source.elapsed_execution_ms),
+            (&actual.recorded_wait_ms, &source.recorded_wait_ms),
+        ] {
+            assert_eq!(projected.measured, measured.measured);
+            assert_eq!(projected.unknown, measured.unknown);
+            // The second configured source is explicitly unsupported.
+            assert_eq!(projected.exact, None);
+        }
+    }
     assert!(
         prepared
             .usage
