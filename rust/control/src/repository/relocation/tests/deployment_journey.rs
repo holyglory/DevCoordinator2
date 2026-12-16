@@ -2,13 +2,24 @@
 //! Runtime paths, units, logs and persistent data belong only to this fixture.
 use super::*;
 use crate::deployment_state::DeploymentStore;
+use std::os::unix::fs::PermissionsExt;
 
 pub(super) fn config(world: &World) -> crate::config::Config {
     let base = world._temporary.path();
+    let state_dir = base.join("runtime");
+    // Match root acceptance. Git runs as the fixture user and must traverse
+    // both root-owned parents even when the driver inherits umask 0027.
+    // A second configuration read must leave the running fixture untouched.
+    if !state_dir.try_exists().unwrap() {
+        for (directory, mode) in [(&state_dir, 0o751), (&state_dir.join("deployments"), 0o755)] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
     crate::config::Config {
         socket_path: base.join("unused.sock"),
         sandbox_bridge_dir: base.join("unused-bridge"),
-        state_dir: base.join("runtime"),
+        state_dir,
         unit_prefix: format!("devcoordinator2-rustint-relocation-{}", std::process::id()),
         slice_name: format!(
             "devcoordinator2-rustint-relocation-{}.slice",
