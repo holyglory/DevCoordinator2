@@ -127,14 +127,20 @@ Failures may include an optional `error.recovery` object. It is a bounded,
 typed description of the current state and safe choices: `class`,
 `retryable`, `waitable`, `safe_to_continue`, related identities, and ordered
 `options` with an action, operation, effect, cost, risk and prerequisites.
-Clients choose among those options; the Coordinator does not silently retry
-or queue a refused operation. `params_invalid` additionally returns bounded
+The daemon leaves refused operations intact. A recovery option can name a new
+operation even when `retryable` is false. For an expired cleanup plan, request
+the matching storage or checkout review with the same selection and grouping.
+For a changed revision, read the current record and compare the intended effect.
+Never transfer an expired approval to a new plan. For stale retry evidence, run
+the same valid diagnostic selection afresh. A fresh request never overwrites the
+rejected operation or counts as release proof. `params_invalid` additionally returns bounded
 `field_errors` and an example shape. `wait_deadline_reached` reports the last
 observed state and never means that the requested transition succeeded.
 
 ## Error codes
 
-Stable snake_case, terminal (no retry/queue semantics):
+Codes use stable snake case. Use the typed recovery details to distinguish
+contention, invalid requests, conflicts and terminal refusals.
 
 | code | meaning |
 |---|---|
@@ -150,7 +156,7 @@ Stable snake_case, terminal (no retry/queue semantics):
 | `repository_config_invalid` | `.devcoordinator.toml` fails validation |
 | `repository_archived` | repository is historical; response names its active replacement when present |
 | `repository_archive_blocked` | open work, live resources, or invalid replacement prevents archival |
-| `worktree_busy` | per-worktree start lock not acquired within the bounded wait |
+| `worktree_busy` | The worktree slot is occupied or another request holds the start lock. Follow the named wait and preserve the original selection. |
 | `test_not_found` | no current test run for the worktree |
 | `test_evidence_expired` | the exact retained visual run is unavailable under current retention |
 | `test_evidence_not_found` | the requested screenshot identity is absent from that run |

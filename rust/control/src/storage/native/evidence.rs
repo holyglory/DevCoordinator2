@@ -637,6 +637,8 @@ mod tests {
             retention_eligible: true,
             ignored_review: None,
             next_output_baseline: None,
+            worktree_baseline: None,
+            directory_baseline: None,
             cargo_build: None,
         })
         .unwrap()

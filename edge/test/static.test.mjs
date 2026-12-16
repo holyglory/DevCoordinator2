@@ -1,11 +1,41 @@
 import assert from 'node:assert/strict';
+import { createHook } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
+import { renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { createStaticServer } from '../lib/static.mjs';
+
+// Read the actual wire bytes so client-side decompression doesn't contribute
+// to the count of server compression jobs.
+function rawGet(url, agent, encoding, extra = {}) {
+  return new Promise((resolve, reject) => {
+    const request = http.get(url, { agent, headers: { 'accept-encoding': encoding, ...extra } }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => resolve({
+        status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks),
+      }));
+    });
+    request.on('error', reject);
+    request.setTimeout(5000, () => request.destroy(new Error('static request did not settle')));
+  });
+}
+
+async function observeCompression(run, onFirstJob) {
+  let jobs = 0;
+  const hook = createHook({ init(_, type) {
+    if (type === 'ZLIB' && ++jobs === 1) onFirstJob?.();
+  } });
+  hook.enable();
+  try { return { result: await run(), jobs }; }
+  finally { hook.disable(); }
+}
 
 test('unversioned Console assets revalidate and reload changed source', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-static-refresh-'));
@@ -72,11 +102,12 @@ test('unversioned Console assets revalidate and reload changed source', async ()
       server.on('request', (request, response) => fresh.handle(request, response));
       // Reuse a group of live connections so several navigation requests
       // revalidate the same prepared entry after the file changes.
-      const readEntries = () => Promise.all(Array.from({ length: 24 }, async (_, i) => {
-        const response = await fetch(i % 2 ? `${origin}/` : `${origin}/index.html`);
-        return { status: response.status, text: await response.text() };
+      const readEntries = (headers = {}) => Promise.all(Array.from({ length: 24 }, async (_, i) => {
+        const response = await fetch(i % 2 ? `${origin}/` : `${origin}/index.html`, { headers });
+        return { status: response.status, text: await response.text(), etag: response.headers.get('etag') };
       }));
-      for (const entry of await readEntries()) {
+      const warm = await readEntries();
+      for (const entry of warm) {
         assert.equal(entry.status, 200);
         assert.equal(entry.text, original);
       }
@@ -99,8 +130,9 @@ test('unversioned Console assets revalidate and reload changed source', async ()
       } else {
         assert.notEqual(after.ino, before.ino);
       }
-      for (const entry of await readEntries()) {
+      for (const entry of await readEntries({ 'if-none-match': warm[0].etag })) {
         assert.equal(entry.status, 200, mutation);
+        assert.notEqual(entry.etag, warm[0].etag, mutation);
         assert.equal(entry.text, changed, mutation);
       }
     }
@@ -108,6 +140,127 @@ test('unversioned Console assets revalidate and reload changed source', async ()
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('cold Console requests share compressed script and style bytes across connections and query strings', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-static-compressed-'));
+  const assets = createStaticServer({ dir: directory, sourceRevision: 'git:source-a' });
+  const server = http.createServer(assets.handle);
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 24 });
+  const original = '/*original*/'.repeat(1400);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  try {
+    for (const name of ['app.js', 'app.css', 'i18n.mjs']) {
+      await fs.writeFile(path.join(directory, name), original);
+      const tags = new Set();
+      for (const encoding of ['br', 'gzip']) {
+        const url = `${origin}/${name}`;
+        const head = await fetch(url, { method: 'HEAD', headers: { 'accept-encoding': encoding } });
+        assert.equal(head.status, 200);
+        assert.equal(head.headers.get('content-length'), null);
+        const burst = () => Promise.all(Array.from({ length: 24 }, (_, i) =>
+          rawGet(`${url}?version=${i}`, agent, encoding)));
+        const cold = await observeCompression(burst);
+        const warm = await observeCompression(burst);
+        assert.equal(cold.jobs, 1, `one ${encoding} job for concurrent ${name} requests`);
+        assert.equal(warm.jobs, 0, 'subsequent requests must reuse the encoded bytes');
+        const decode = encoding === 'br' ? brotliDecompressSync : gunzipSync;
+        const tag = cold.result[0].headers.etag;
+        tags.add(tag);
+        assert.equal(tag, head.headers.get('etag'));
+        for (const reply of [...cold.result, ...warm.result]) {
+          assert.equal(reply.status, 200);
+          assert.equal(reply.headers.etag, tag);
+          assert.equal(reply.headers['content-encoding'], encoding);
+          assert.equal(reply.headers.vary, 'Accept-Encoding');
+          assert.equal(reply.headers['cache-control'], 'no-cache');
+          assert.equal(reply.headers['x-ui-source-revision'], 'git:source-a');
+          assert.equal(decode(reply.body).toString(), original);
+        }
+        const unchanged = await rawGet(url, agent, encoding, { 'if-none-match': `"old", W/${tag}` });
+        assert.equal(unchanged.status, 304);
+        assert.equal(unchanged.body.length, 0);
+      }
+      const identity = await rawGet(`${origin}/${name}`, agent, 'br;q=0,gzip;q=0');
+      assert.equal(identity.body.toString(), original);
+      assert.equal(identity.headers['content-encoding'], undefined);
+      tags.add(identity.headers.etag);
+      assert.equal(tags.size, 3);
+    }
+    // Unknown files, nested bundles and oversized releases stay streamed.
+    await fs.mkdir(path.join(directory, 'vendor'));
+    for (const [name, text] of [
+      ['other.js', original], ['vendor/app.js', original], ['app.js', 'x'.repeat(512 * 1024 + 1)],
+    ]) {
+      await fs.writeFile(path.join(directory, name), text);
+      for (let i = 0; i < 2; i++) {
+        const { result, jobs } = await observeCompression(() => rawGet(`${origin}/${name}`, agent, 'br'));
+        assert.equal(jobs, 1, `${name} must stream each request`);
+        assert.equal(brotliDecompressSync(result.body).toString(), text);
+      }
+    }
+  } finally {
+    agent.destroy();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('concurrent compressed reads reject stale validators and in-flight source replacements', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-static-swap-'));
+  const prior = directory + '-prior';
+  const asset = path.join(directory, 'app.js'), next = path.join(directory, 'next');
+  const fixed = new Date('2026-01-01T00:00:00Z');
+  const server = http.createServer(createStaticServer({ dir: directory }).handle);
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 24 });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/app.js`;
+  const install = async (target, byte) => {
+    await fs.writeFile(target, byte.repeat(32768));
+    await fs.utimes(target, fixed, fixed);
+  };
+  const burst = tag => Promise.all(Array.from({ length: 24 }, () =>
+    rawGet(url, agent, 'br', tag ? { 'if-none-match': tag } : {})));
+  try {
+    await install(asset, 'a');
+    let tag = (await burst())[0].headers.etag;
+    for (const [change, byte] of [['overwrite', 'b'], ['rename', 'c'], ['directory', 'd']]) {
+      if (change === 'directory') {
+        await fs.rename(directory, prior);
+        await fs.mkdir(directory);
+      }
+      await install(change === 'rename' ? next : asset, byte);
+      if (change === 'rename') await fs.rename(next, asset);
+      const replies = await burst(tag);
+      for (const reply of replies) {
+        assert.equal(reply.status, 200, change);
+        assert.equal(brotliDecompressSync(reply.body).toString(), byte.repeat(32768));
+        assert.notEqual(reply.headers.etag, tag);
+        assert.equal(reply.headers.etag, replies[0].headers.etag);
+      }
+      tag = replies[0].headers.etag;
+    }
+    await install(asset, 'e');
+    await install(next, 'f');
+    // Replace the file precisely when the real compression job begins.
+    const { result } = await observeCompression(() => burst(tag), () => renameSync(next, asset));
+    for (const reply of [...result, ...await burst()]) {
+      assert.equal(reply.status, 200);
+      assert.equal(brotliDecompressSync(reply.body).toString(), 'f'.repeat(32768));
+    }
+    await fs.unlink(asset);
+    assert.equal((await rawGet(url, agent, 'br')).status, 404);
+    await fs.symlink(path.join(prior, 'app.js'), asset);
+    assert.equal((await rawGet(url, agent, 'br')).status, 404);
+  } finally {
+    agent.destroy();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(prior, { recursive: true, force: true });
   }
 });
 
@@ -169,7 +322,7 @@ test('Console source identity is exposed when configured', async () => {
   }
 });
 
-test('prepared entry document respects changed filesystem read permissions', async (t) => {
+test('prepared and streamed files require current read permission before conditional replies', async (t) => {
   if (process.getuid?.() === 0) return t.skip('root retains read authority after chmod');
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-static-permission-'));
   const index = path.join(directory, 'index.html');
@@ -186,6 +339,26 @@ test('prepared entry document respects changed filesystem read permissions', asy
     assert.ok(denied === null || denied.status >= 400, 'prepared bytes must not bypass changed permissions');
     await fs.chmod(index, 0o600);
     assert.equal(await (await fetch(origin)).text(), document);
+    await fs.mkdir(path.join(directory, 'locales'));
+    for (const name of ['app.js', 'locales/catalog.json']) {
+      const source = path.join(directory, name);
+      const text = '/* approved content */'.repeat(200);
+      await fs.writeFile(source, text);
+      const headers = { 'accept-encoding': 'br' };
+      const url = origin + '/' + name;
+      const warm = await fetch(url, { headers });
+      assert.equal(await warm.text(), text);
+      await fs.chmod(source, 0);
+      for (const method of ['HEAD', 'GET']) {
+        const blocked = await fetch(url, {
+          method, headers: { ...headers, 'if-none-match': warm.headers.get('etag') },
+        });
+        assert.equal(blocked.status, 404, name);
+        assert.ok(!(await blocked.text()).includes('approved content'));
+      }
+      await fs.chmod(source, 0o600);
+      assert.equal(await (await fetch(url, { headers })).text(), text);
+    }
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

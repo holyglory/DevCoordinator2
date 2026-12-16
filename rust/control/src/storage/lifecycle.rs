@@ -77,6 +77,8 @@ pub struct BoundCheckout {
 pub(crate) struct CheckoutPlanData {
     pub public: checkout::RemovalPlan,
     pub targets: Vec<BoundCheckout>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub witnesses: BTreeMap<String, String>,
 }
 
 /// Durable review input. The request connection only enqueues this bounded
@@ -705,11 +707,13 @@ impl StorageService {
         Ok(current)
     }
 
-    fn checkout_build_review(
-        request: &checkout::Plan,
+    pub(super) fn checkout_build_review(
+        project_id: &str,
+        atomic: bool,
         project_revision: u64,
         records: &[Record],
         mut targets: Vec<BoundCheckout>,
+        local_uid: Option<u32>,
         now: u64,
     ) -> Result<(StoredPlan, checkout::RemovalPlan), ProtocolError> {
         let expires = now.saturating_add(SAFETY_FRESH_MS);
@@ -720,6 +724,24 @@ impl StorageService {
             .iter()
             .map(|t| t.observed.clone())
             .collect::<Vec<_>>();
+        let mut ready = false;
+        let reviewed = targets
+            .iter()
+            .all(|target| target.independent || target.member.is_some());
+        for group in cleanup::groups(records, atomic, reviewed) {
+            if group.iter().any(|i| !effects[*i].blockers.is_empty()) {
+                for i in group {
+                    if effects[i].blockers.is_empty() {
+                        effects[i].blockers.push(cleanup::held_code(atomic).into());
+                    }
+                }
+            } else if group
+                .iter()
+                .all(|i| effects[*i].possible_data_loss.is_empty())
+            {
+                ready = true;
+            }
+        }
         effects.sort_by(|a, b| a.worktree_id.cmp(&b.worktree_id));
         let requires_approval = effects
             .iter()
@@ -730,22 +752,26 @@ impl StorageService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let total = effects.iter().try_fold(0u64, |sum, target| {
-            target
-                .estimated_reclaimable_bytes
-                .and_then(|bytes| sum.checked_add(bytes))
-        });
+        let total = effects
+            .iter()
+            .filter(|target| target.blockers.is_empty())
+            .try_fold(0u64, |sum, target| {
+                target
+                    .estimated_reclaimable_bytes
+                    .and_then(|bytes| sum.checked_add(bytes))
+            });
         let fingerprint = hash(
             json(&(
-                &request.project_id,
+                project_id,
                 project_revision,
                 &effects,
+                atomic,
                 CHECKOUT_EFFECT,
             ))?
             .as_bytes(),
         );
         let public = checkout::RemovalPlan {
-            project_id: request.project_id.clone(),
+            project_id: project_id.to_owned(),
             project_revision,
             plan_id: new_id("sp")?,
             fingerprint,
@@ -754,7 +780,8 @@ impl StorageService {
             targets: effects,
             blockers: blockers.clone(),
             requires_approval,
-            ready: blockers.is_empty() && !requires_approval,
+            ready,
+            atomic,
             estimated_reclaimable_bytes: total,
             effect: CHECKOUT_EFFECT.into(),
         };
@@ -766,7 +793,8 @@ impl StorageService {
                 plan_id: public.plan_id.clone(),
                 created_at_ms: now,
                 expires_at_ms: expires,
-                ready: blockers.is_empty(),
+                ready: ready || blockers.is_empty(),
+                atomic,
                 automatic: false,
                 includes_persistent_data: true,
                 reclaimable_bytes: total.unwrap_or(0),
@@ -780,15 +808,26 @@ impl StorageService {
                         kind: record.artifact.kind,
                         effect: record.artifact.effect,
                         allocated_bytes: record.artifact.allocated_bytes,
-                        blockers: target.observed.blockers.clone(),
+                        blockers: public
+                            .targets
+                            .iter()
+                            .find(|t| t.worktree_id == target.binding.worktree_id)
+                            .expect("reviewed checkout")
+                            .blockers
+                            .clone(),
+                        requires_revalidation: false,
                     })
                     .collect(),
             },
             records: records.to_vec(),
             policies: BTreeMap::new(),
+            local_uid,
+            storage_witnesses: BTreeMap::new(),
+            predecessor_id: None,
             checkout_removal: Some(CheckoutPlanData {
                 public: public.clone(),
                 targets,
+                witnesses: BTreeMap::new(),
             }),
         };
         Ok((plan, public))
@@ -809,7 +848,17 @@ impl StorageService {
             if !matches!(job.state,api::JobState::Running) || job.plan_id.is_some() {return Err(DatabaseError::Domain(blocked("checkout_review_not_running")));}
             let actor = &job.actor;
             let revision = Self::checkout_issuance_revision(connection, request, &targets, actor, uid)?;
-            let (plan, public) = Self::checkout_build_review(&request.plan, revision, &records, targets, now).map_err(DatabaseError::Domain)?;
+            let local_uid = (request.local_witness.is_some() && actor == &format!("uid:{uid}")).then_some(uid);
+            let atomic = request.plan.atomic.unwrap_or(local_uid.is_none());
+            let (mut plan, public) = Self::checkout_build_review(&request.plan.project_id, atomic, revision, &records, targets, local_uid, now).map_err(DatabaseError::Domain)?;
+            if local_uid.is_some() {
+                let ids = request.plan.targets.iter().map(|target| &target.worktree_id).collect::<Vec<_>>();
+                let witnesses = crate::project::cleanup::checkout_witnesses(connection, &request.plan.project_id, &ids)?;
+                if witnesses.len() != ids.len() {
+                    return Err(DatabaseError::Domain(conflict("project_changed")));
+                }
+                plan.checkout_removal.as_mut().expect("checked review").witnesses = witnesses;
+            }
             let value = json(&plan).map_err(DatabaseError::Domain)?;
             for mut record in records {
                 locks::ensure_tree_editable(connection,&record.resource_key,&record.ancestor_keys,None)?;
@@ -858,6 +907,81 @@ impl StorageService {
         Ok(())
     }
 
+    /// A trusted start may enqueue a comparison, never a new approval.
+    /// Require at least one unchanged disposable component for an advanced
+    /// revision. The worker repeats this comparison for each component.
+    pub(super) fn checkout_start_revision(
+        connection: &crate::database::Connection,
+        plan: &StoredPlan,
+        refresh: bool,
+    ) -> Result<(), DatabaseError> {
+        let data = plan.checkout_removal.as_ref().expect("checkout start");
+        if !refresh {
+            return Self::lock_checkout_project(connection, &data.public);
+        }
+        let revision = connection.query_row(
+            "SELECT revision FROM projects WHERE project_id=$1 FOR UPDATE",
+            [&data.public.project_id],
+            |row| row.get::<_, u64>(0),
+        )?;
+        if revision == data.public.project_revision {
+            return Ok(());
+        }
+        if revision > data.public.project_revision {
+            let changed = Self::changed_checkouts(connection, data)?;
+            for group in plan.groups(plan.public.atomic) {
+                if plan.disposable(&group) && group.iter().all(|i| !changed.contains(i)) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(DatabaseError::Domain(conflict("project_changed")))
+    }
+
+    fn changed_checkouts(
+        connection: &crate::database::Connection,
+        data: &CheckoutPlanData,
+    ) -> Result<BTreeSet<usize>, DatabaseError> {
+        let ids = data
+            .targets
+            .iter()
+            .map(|t| &t.binding.worktree_id)
+            .collect::<Vec<_>>();
+        let witnesses =
+            crate::project::cleanup::checkout_witnesses(connection, &data.public.project_id, &ids)?;
+        let mut changed = BTreeSet::new();
+        for (i, target) in data.targets.iter().enumerate() {
+            let id = &target.binding.worktree_id;
+            if !data.witnesses.contains_key(id)
+                || witnesses.get(id) != data.witnesses.get(id)
+                || Self::checkout_integration_in(connection, &target.binding)? != target.integration
+            {
+                changed.insert(i);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn checkout_execution_revision(
+        connection: &crate::database::Connection,
+        data: &CheckoutPlanData,
+        refresh: bool,
+    ) -> Result<u64, DatabaseError> {
+        let revision = connection.query_row(
+            "SELECT revision FROM projects WHERE project_id=$1 FOR SHARE",
+            [&data.public.project_id],
+            |row| row.get::<_, u64>(0),
+        )?;
+        if revision < data.public.project_revision
+            || (revision != data.public.project_revision && !refresh)
+            || (!data.witnesses.is_empty()
+                && !Self::changed_checkouts(connection, data)?.is_empty())
+        {
+            return Err(DatabaseError::Domain(conflict("project_changed")));
+        }
+        Ok(revision)
+    }
+
     pub(crate) fn checkout_approve(
         &self,
         request: checkout::Approve,
@@ -875,7 +999,7 @@ impl StorageService {
         }
         let plan = self.stored_plan(&request.plan_id)?;
         let data =
-            self.checkout_validate_request(&plan, &request.project_id, &request.fingerprint)?;
+            self.checkout_validate_request(&plan, &request.project_id, &request.fingerprint, None)?;
         self.checkout_validate_records(&plan, data)?;
         let consent_source = self.checkout_consent(caller, &request, data)?;
         let mut approval = StoredApproval {
@@ -934,10 +1058,16 @@ impl StorageService {
             return parse(&value);
         }
         let plan = self.stored_plan(&request.plan_id)?;
-        let data =
-            self.checkout_validate_request(&plan, &request.project_id, &request.fingerprint)?;
+        let data = self.checkout_validate_request(
+            &plan,
+            &request.project_id,
+            &request.fingerprint,
+            request.approval_receipt_id.is_none().then_some(caller),
+        )?;
         self.checkout_approval_for_start(data, &request, false)?;
-        self.checkout_validate_records(&plan, data)?;
+        if request.approval_receipt_id.is_some() || !plan.independent_groups() {
+            self.checkout_validate_records(&plan, data)?;
+        }
         self.queue(
             "cleanup",
             &request.idempotency_key,
@@ -1044,6 +1174,7 @@ impl StorageService {
     pub(super) fn checkout_job_context(
         &self,
         plan: &StoredPlan,
+        group: &StoredPlan,
         job: &api::Job,
         artifact_id: &str,
         context: &mut Context,
@@ -1060,7 +1191,7 @@ impl StorageService {
             .database
             .read(move |connection| {
                 Ok(connection.query_row(
-                    "SELECT request_json FROM storage_jobs WHERE job_id=$1",
+                    "SELECT request_json - 'local_revalidation' FROM storage_jobs WHERE job_id=$1",
                     [job_id],
                     |row| row.get::<_, String>(0),
                 )?)
@@ -1084,12 +1215,29 @@ impl StorageService {
             .position(|target| target.artifact_id == artifact_id)
             .ok_or_else(|| conflict("checkout_plan_changed"))?;
         let binding = &data.targets[current].binding;
+        // Always preserve the complete original roster, including blocked
+        // and already removed siblings. Only the exact checked group can
+        // carry a separately verified deadline for its current target.
+        let checked = group
+            .checkout_removal
+            .as_ref()
+            .and_then(|scope| scope.targets.iter().find(|t| t.artifact_id == artifact_id))
+            .ok_or_else(|| conflict("checkout_plan_changed"))?;
+        if checked.binding != *binding
+            || checked.observed != data.targets[current].observed
+            || (approved && checked.expires_at_ms != data.targets[current].expires_at_ms)
+        {
+            return Err(conflict("checkout_plan_changed"));
+        }
         for (index, target) in data.targets.iter().enumerate() {
             if target.member.is_some() && !target.independent {
                 context
                     .checkout_selection
                     .insert(target.binding.path.clone());
-                if index < current
+                // A contended earlier group may finish after a later sibling.
+                // Only this job's prior verified receipt can account for an
+                // absent registration. Native checks still require exact absence.
+                if index != current
                     && target.binding.physical_repository_id == binding.physical_repository_id
                     && target.binding.canonical_path == binding.canonical_path
                     && job.receipts.iter().any(|receipt| {
@@ -1104,6 +1252,9 @@ impl StorageService {
             }
             self.bind_archived_clone_owner(context, &target.binding)?;
             let mut target = target.clone();
+            if index == current {
+                target.expires_at_ms = checked.expires_at_ms;
+            }
             target.data_loss_approved = approved;
             context
                 .checkout_removals
@@ -1117,18 +1268,25 @@ impl StorageService {
         plan: &'a StoredPlan,
         project_id: &str,
         fingerprint: &str,
+        start_without_receipt: Option<&Caller>,
     ) -> Result<&'a CheckoutPlanData, ProtocolError> {
         let data = plan
             .checkout_removal
             .as_ref()
             .ok_or_else(|| invalid("plan_is_not_checkout_removal"))?;
-        if data.public.project_id != project_id || data.public.fingerprint != fingerprint {
+        if data.public.project_id != project_id
+            || data.public.fingerprint != fingerprint
+            || plan.predecessor_id.is_some()
+        {
             return Err(conflict("checkout_plan_changed"));
         }
-        if self.now_ms() > data.public.expires_at_ms {
+        let refresh = start_without_receipt.is_some_and(|caller| plan.can_refresh(caller));
+        if !refresh && self.now_ms() > data.public.expires_at_ms {
             return Err(conflict("plan_expired"));
         }
-        if !data.public.blockers.is_empty() {
+        let independent =
+            start_without_receipt.is_some() && data.public.ready && !data.public.atomic;
+        if !data.public.blockers.is_empty() && !independent {
             return Err(blocked("plan_has_blockers"));
         }
         let project = project_id.to_owned();
@@ -1144,7 +1302,7 @@ impl StorageService {
                     .optional()?)
             })
             .map_err(db_error)?;
-        if revision != Some(data.public.project_revision) {
+        if !refresh && revision != Some(data.public.project_revision) {
             return Err(conflict("project_changed"));
         }
         Ok(data)
@@ -1186,6 +1344,12 @@ impl StorageService {
         recovery: bool,
     ) -> Result<bool, ProtocolError> {
         if !data.public.requires_approval {
+            if request.approval_receipt_id.is_some() {
+                return Err(conflict("approval_receipt_target_changed"));
+            }
+            return Ok(false);
+        }
+        if request.approval_receipt_id.is_none() && data.public.ready && !data.public.atomic {
             return Ok(false);
         }
         let id = request

@@ -192,6 +192,7 @@ struct State {
     queues: BTreeMap<String, VecDeque<u64>>,
     round_robin: VecDeque<SchedulingTurn>,
     checkout_runs: BTreeMap<String, CheckoutClass>,
+    cleanup_deadlines: BTreeMap<String, f64>,
     reviews: CheckoutQueue,
     removals: CheckoutQueue,
     pending: BTreeMap<u64, Pending>,
@@ -301,7 +302,9 @@ impl NativePermit {
         };
         !state.stopping
             && !state.paused
-            && state.removals.waiting.is_empty()
+            && state
+                .expiring_removal(broker.inner.monotonic.seconds())
+                .is_none()
             && state.effective() >= turn.capacity
             && state.active.len() <= state.effective() as usize
             && broker.inner.monotonic.seconds() < turn.deadline
@@ -504,7 +507,7 @@ impl CapacityBroker {
     }
 
     pub fn register_run(&self, run_id: &str, uid: u32) -> Result<(), ProtocolError> {
-        self.register(run_id, uid, None)
+        self.register(run_id, uid, None, None)
     }
 
     pub(crate) fn register_checkout_review(
@@ -512,15 +515,17 @@ impl CapacityBroker {
         run_id: &str,
         uid: u32,
     ) -> Result<(), ProtocolError> {
-        self.register(run_id, uid, Some(CheckoutClass::Review))
+        self.register(run_id, uid, Some(CheckoutClass::Review), None)
     }
 
-    pub(crate) fn register_checkout_removal(
+    pub(crate) fn register_expiring_cleanup(
         &self,
         run_id: &str,
         uid: u32,
+        remaining: Duration,
     ) -> Result<(), ProtocolError> {
-        self.register(run_id, uid, Some(CheckoutClass::Removal))
+        let deadline = self.inner.monotonic.seconds() + remaining.as_secs_f64();
+        self.register(run_id, uid, Some(CheckoutClass::Removal), Some(deadline))
     }
 
     fn register(
@@ -528,6 +533,7 @@ impl CapacityBroker {
         run_id: &str,
         uid: u32,
         checkout: Option<CheckoutClass>,
+        cleanup_deadline: Option<f64>,
     ) -> Result<(), ProtocolError> {
         validate_run_id(run_id)?;
         let mut state = self.state()?;
@@ -541,6 +547,13 @@ impl CapacityBroker {
         }
         if let Some(class) = checkout {
             state.checkout_runs.insert(run_id.to_owned(), class);
+        }
+        if let Some(deadline) = cleanup_deadline {
+            state
+                .cleanup_deadlines
+                .entry(run_id.to_owned())
+                .and_modify(|previous| *previous = previous.min(deadline))
+                .or_insert(deadline);
         }
         state.registered_runs.insert(run_id.to_owned(), uid);
         Ok(())
@@ -605,6 +618,7 @@ impl CapacityBroker {
             }
             state.remove_turn(run_id);
             state.checkout_runs.remove(run_id);
+            state.cleanup_deadlines.remove(run_id);
             state.active.retain(|_, permit| permit.run_id != run_id);
             state.finish_run(run_id, now);
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
@@ -1275,6 +1289,7 @@ impl State {
             queues: BTreeMap::new(),
             round_robin: VecDeque::new(),
             checkout_runs: BTreeMap::new(),
+            cleanup_deadlines: BTreeMap::new(),
             reviews: CheckoutQueue::default(),
             removals: CheckoutQueue::default(),
             pending: BTreeMap::new(),
@@ -1367,12 +1382,30 @@ impl State {
                 .any(|permit| permit.review_turn.is_some())
     }
 
+    /// An expired authorization never takes a priority turn away from a
+    /// still-valid request. The worker always checks the real deadline.
+    fn expiring_removal(&self, now: f64) -> Option<usize> {
+        self.removals
+            .waiting
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                self.cleanup_deadlines
+                    .get(id)
+                    .filter(|deadline| **deadline > now)
+                    .map(|deadline| (index, *deadline))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index)
+    }
+
     fn next_run(&mut self, now: f64) -> Option<(String, bool)> {
         // Time-sensitive removals and an overdue review may each advance
-        // once between regular turns. Keep the existing FIFO order within
-        // each class and leave the order of ordinary registrations intact.
+        // once between regular turns. Earlier cleanup deadlines advance
+        // first, with FIFO ties. Ordinary registrations keep their order.
         let overdue = self.overdue_review(now);
-        let advance = if !self.removals.waiting.is_empty() && !self.removals.served_since_regular {
+        let urgent = self.expiring_removal(now);
+        let advance = if urgent.is_some() && !self.removals.served_since_regular {
             Some(CheckoutClass::Removal)
         } else if overdue && !self.reviews.served_since_regular {
             Some(CheckoutClass::Review)
@@ -1395,7 +1428,11 @@ impl State {
             SchedulingTurn::Checkout(class) => {
                 let queue = self.checkout_queue(class);
                 queue.served_since_regular = true;
-                let id = queue.waiting.pop_front()?;
+                let id = if advance == Some(CheckoutClass::Removal) {
+                    queue.waiting.remove(urgent?)?
+                } else {
+                    queue.waiting.pop_front()?
+                };
                 if !queue.waiting.is_empty() {
                     self.round_robin.push_back(SchedulingTurn::Checkout(class));
                 }
@@ -2225,8 +2262,8 @@ mod tests {
             biased;
             next.wait_checkout_review_step(&mut shutdown),
             async {
-                for run in ["removal-a", "removal-b"] {
-                    broker.register_checkout_removal(run, uid).unwrap();
+                for (run, seconds) in [("removal-expired", 1), ("removal-b", 253), ("removal-a", 5)] {
+                    broker.register_expiring_cleanup(run, uid, Duration::from_secs(seconds)).unwrap();
                     assert!(broker.register_run(run, uid).is_err());
                     assert!(broker.enqueue_request(run, "storage", uid, false).is_err());
                     pending.insert(run.into(), broker.enqueue(run, "storage", uid).unwrap());
@@ -2234,10 +2271,13 @@ mod tests {
             }
         );
         assert!(!keep);
+        clock.advance(2);
         drop(next);
         drop(claim_native(broker, pending["removal-a"]));
         drop(claim_native(broker, pending["foreground-2"]));
         drop(claim_native(broker, pending["removal-b"]));
+        broker.unregister_run("removal-expired").unwrap();
+        pending.remove("removal-expired");
         let cancelled = claim_native(broker, pending["review-2"]);
         assert!(cancelled.can_continue_checkout_review());
         let (keep, ()) = tokio::join!(

@@ -293,6 +293,7 @@ impl CheckoutSnapshotCursor {
                 nested_git: false,
                 protected_metadata: false,
                 multiply_linked: false,
+                directory_baseline: None,
             },
             seen: HashSet::from([root_identity]),
             completed: false,

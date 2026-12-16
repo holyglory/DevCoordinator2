@@ -65,6 +65,17 @@
   changed contents require review again. The trusted agent records the real
   user decision, never fabricates consent or treats a force flag as consent.
   Unrelated open project tasks do not prevent removal of a safe finished copy.
+- Edit or remove ordinary source files directly within the authorized
+  change. For managed storage and checkout removal, look up exact targets
+  and prefer targeted revalidation when supported. After queue delay or
+  unrelated metadata changes, let the service issue a new safe plan only
+  after rechecking the same contents, ownership, active use, recoverability,
+  dependencies and protections. Preserve the old receipts and deadlines.
+  Never extend, revive or transfer consent for loss.
+- Finish independent safe cleanup items and verify each receipt. Report
+  each held item and why it stayed in place. Keep coupled resources and
+  expressly atomic requests together. Preserve credentials, persistent
+  data, evidence and shared services.
 - Treat canonical sources as the only writable truth. Update installed,
   generated, mirrored, or derived copies through their verified source
   workflow.

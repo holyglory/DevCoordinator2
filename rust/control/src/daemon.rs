@@ -197,6 +197,16 @@ impl App {
                         .get("path")
                         .is_some_and(|value| !value.is_null()))
         }) {
+            if matches!(request.operation.as_str(), "test.start" | "test.retry") {
+                return ResponseEnvelope::failure(
+                    id,
+                    test_start_not_admitted(
+                        &request.operation,
+                        ErrorCode::DaemonUnavailable,
+                        "The installation is still in progress. No run was created.",
+                    ),
+                );
+            }
             return ResponseEnvelope::failure(
                 id,
                 ProtocolError::new(
@@ -259,7 +269,14 @@ impl App {
         let permit = match Arc::clone(slots).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) if matches!(operation.as_str(), "test.start" | "test.retry") => {
-                return ResponseEnvelope::failure(id, test_start_overloaded(&operation));
+                return ResponseEnvelope::failure(
+                    id,
+                    test_start_not_admitted(
+                        &operation,
+                        ErrorCode::Busy,
+                        "No request slot is available for a test start. No run was created.",
+                    ),
+                );
             }
             Err(_) => return ResponseEnvelope::failure(id, overloaded()),
         };
@@ -371,12 +388,9 @@ impl App {
     }
 }
 
-fn test_start_overloaded(operation: &str) -> ProtocolError {
+fn test_start_not_admitted(operation: &str, code: ErrorCode, reason: &str) -> ProtocolError {
     use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
-    let mut guidance = Guidance::transient(
-        "No request slot is available for a test start. No run was created.",
-        "not_admitted",
-    );
+    let mut guidance = Guidance::transient(reason, "not_admitted");
     guidance.retryable = true;
     guidance.options.push(RecoveryOption {
         id: "wait-for-start-slot".into(),
@@ -390,7 +404,7 @@ fn test_start_overloaded(operation: &str) -> ProtocolError {
         independent_work_safe: true,
         user_action_required: false,
     });
-    ProtocolError::new(ErrorCode::Busy, "test start request lane is full").with_recovery(guidance)
+    ProtocolError::new(code, reason).with_recovery(guidance)
 }
 
 fn overloaded() -> ProtocolError {
@@ -716,11 +730,12 @@ mod tests {
             let endpoint = DaemonEndpoint::bind(socket).await.unwrap();
             let app = Arc::new(App::with_executor(None, Arc::new(plane)));
             let available = app.action_slots.available_permits() as u32;
-            let hold = app.action_slots.clone().acquire_many_owned(available).await.unwrap();
+            let slots = app.action_slots.clone();
+            let hold = slots.clone().acquire_many_owned(available).await.unwrap();
             let (stop, mut shutdown) = watch::channel(false);
             let server = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
             let call = |op, params| crate::client::call(socket, op, params, ClientContext::default());
-            let refused = call("test.start", json!({"path":fixture.repository,"test":"all"})).await.unwrap();
+            let refused = call("test.start", json!({"path":fixture.repository,"test":"all","wait_for_slot":false})).await.unwrap();
             let status = call("test.admission.status", json!({})).await.unwrap();
             let wait = |ms| call("test.admission.wait", json!({
                 "deadline_at":(time::OffsetDateTime::now_utc()+time::Duration::milliseconds(ms))
@@ -732,6 +747,17 @@ mod tests {
             assert!(timeout(Duration::from_millis(100), &mut ready).await.is_err());
             drop(hold);
             let ready = ready.await.unwrap();
+            // An invalid combination can only be refused by the lifecycle
+            // after admission. This proves automatic continuation without
+            // launching repository commands in the socket fixture.
+            let hold = slots.acquire_many_owned(available).await.unwrap();
+            let automatic = call("test.start", json!({
+                "path":fixture.repository, "test":"all", "targets":["all"]
+            }));
+            tokio::pin!(automatic);
+            assert!(timeout(Duration::from_millis(100), &mut automatic).await.is_err());
+            drop(hold);
+            let continued = automatic.await.unwrap();
             stop.send(true).unwrap();
             server.await.unwrap().unwrap();
             let ResponseEnvelope::Failure {error,..} = refused else {panic!("saturation launched a test")};
@@ -745,6 +771,8 @@ mod tests {
             assert!(matches!(expired, ResponseEnvelope::Failure {error,..} if error.code == ErrorCode::WaitDeadlineReached));
             assert!(matches!(ready, ResponseEnvelope::Success {data,..}
                 if data["start_request_slots_available"] == available && data["active_count"] == 0));
+            assert!(matches!(continued, ResponseEnvelope::Failure {error,..}
+                if error.code == ErrorCode::ParamsInvalid));
         });
     }
 
@@ -1120,6 +1148,23 @@ mod tests {
         assert!(
             matches!(replacement.dispatch(mutation, peer).await, ResponseEnvelope::Failure {error,..} if error.code == ErrorCode::DaemonUnavailable)
         );
+        for operation in ["test.start", "test.retry"] {
+            let mut start = ping();
+            start.operation = operation.into();
+            let ResponseEnvelope::Failure { error, .. } = replacement.dispatch(start, peer).await
+            else {
+                panic!("installation admitted a test launch");
+            };
+            assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+            let recovery = error.recovery.unwrap();
+            assert_eq!(recovery.state.as_deref(), Some("not_admitted"));
+            assert!(recovery.run_id.is_none());
+            assert!(recovery.waitable && recovery.retryable);
+            assert_eq!(
+                recovery.options[0].operation.as_deref(),
+                Some("test.admission.wait")
+            );
+        }
         std::fs::remove_file(&fence).unwrap();
         std::fs::rename(&socket, &fence).unwrap();
         assert!(

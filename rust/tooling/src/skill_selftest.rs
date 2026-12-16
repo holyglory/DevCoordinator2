@@ -56,9 +56,6 @@ const WORKFLOW_TERMS: &[&str] = &[
     "Reading the glossary is not proof of UI compliance",
     "Compose independent checks for one worktree inside one schema-2 graph",
     "start that graph once",
-    "latest-start-wins, not parallel execution",
-    "`superseded_run_id`",
-    "never describe the replaced run as still running",
     "After diagnosis establishes a durable missing or regressed outcome",
     "check whether an equivalent concrete task already exists",
     "Execution attempts stay in governed run history",
@@ -99,6 +96,11 @@ pub fn validate_dev_coordinator_contract(
             "devcoordinator2",
             "test.start",
             "test.retry",
+            "test.wait",
+            "test.admission.wait",
+            "replace_run_id",
+            "fresh_from_run_id",
+            "config_diagnostics",
             "test.status",
             "test.stop",
             "test.list",
@@ -138,6 +140,9 @@ pub fn validate_dev_coordinator_contract(
             "config.env.set",
             "config.reload",
             "storage.*",
+            "storage.revalidate",
+            "storage.cleanup.plan",
+            "project.checkout.remove.plan",
             "storage.legacy.register",
             "active_revision",
             "pending_apply",
@@ -196,6 +201,61 @@ pub fn validate_dev_coordinator_contract(
     }))
 }
 
+// Exercise the actual installed request and reply shapes. Overlap, admission
+// races and loss protections are exercised in the lifecycle and native suites.
+fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
+    let expected = devcoordinator2_api::operation_schema(name)
+        .ok_or_else(|| format!("unknown recovery operation {name}"))?;
+    if *observed != expected {
+        return Err(format!(
+            "installed recovery schema differs from candidate source for {name}"
+        ));
+    }
+    let (inputs, outputs): (&[&str], &[&str]) = match name {
+        "test.start" | "test.retry" => (
+            &[
+                "mode",
+                "replace_run_id",
+                "expected_worktree_id",
+                "wait_for_slot",
+                "deadline_at",
+            ],
+            &[
+                "attached",
+                "superseded_run_id",
+                "proof",
+                "source_digest",
+                "config_digest",
+                "selection",
+                "targets",
+                "case_selection",
+                "requested_tier",
+                "readiness_eligible",
+                "fresh_from_run_id",
+                "config_diagnostics",
+            ],
+        ),
+        "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
+        "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
+        _ => return Err(format!("unexpected recovery operation {name}")),
+    };
+    for (schema, fields) in [("inputSchema", inputs), ("outputSchema", outputs)] {
+        for field in fields {
+            if observed[schema]["properties"].get(*field).is_none() {
+                return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+const RECOVERY_OPERATIONS: &[&str] = &[
+    "test.start",
+    "test.retry",
+    "storage.cleanup.plan",
+    "project.checkout.remove.plan",
+];
+
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
     let paths = [Vec::new(), vec!["call"], vec!["operations"], vec!["schema"]];
     let help = paths
@@ -217,6 +277,18 @@ pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Valu
         .map_err(|_| "operation discovery returned invalid JSON")?;
     if catalog != devcoordinator2_api::catalog_summary("") {
         return Err("installed operation catalog differs from candidate source".into());
+    }
+    for name in RECOVERY_OPERATIONS {
+        let output = Command::new(control_binary)
+            .args(["schema", name])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!("schema discovery failed for {name}"));
+        }
+        let schema = serde_json::from_slice(&output.stdout)
+            .map_err(|_| format!("invalid schema JSON for {name}"))?;
+        check_recovery_schema(name, &schema)?;
     }
     Ok(result)
 }
@@ -318,6 +390,19 @@ mod tests {
         std::fs::create_dir_all(contract_path.parent().unwrap()).unwrap();
         let contract = read_contract(root, "skills/dev-coordinator/SKILL.md").unwrap();
         let normalized = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+        for name in RECOVERY_OPERATIONS {
+            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
+            check_recovery_schema(name, &schema).unwrap();
+            let inputs = schema["inputSchema"]["properties"].as_object_mut().unwrap();
+            inputs
+                .remove(if name.starts_with("test.") {
+                    "replace_run_id"
+                } else {
+                    "atomic"
+                })
+                .unwrap();
+            assert!(check_recovery_schema(name, &schema).is_err());
+        }
         for required in WORKFLOW_TERMS {
             let changed = normalized.replace(required, "removed workflow guarantee");
             std::fs::write(&contract_path, changed).unwrap();
