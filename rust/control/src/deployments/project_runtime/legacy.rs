@@ -32,6 +32,8 @@ struct Request {
 #[serde(deny_unknown_fields)]
 struct Evidence {
     failed_source_revision: String,
+    failed_generation_commit: String,
+    failed_generation_fingerprint: String,
     mount_unit: String,
     // Expected derived recipe only: no authentic historical unit bytes exist.
     mount_unit_sha256: String,
@@ -237,6 +239,8 @@ impl Review {
             || request.source_revision != crate::SOURCE_COMMIT
             || !hex(&request.deployment_spec_sha256, 64)
             || !hex(&request.evidence.failed_source_revision, 40)
+            || !hex(&request.evidence.failed_generation_commit, 40)
+            || !hex(&request.evidence.failed_generation_fingerprint, 24)
             || !hex(&request.evidence.mount_unit_sha256, 64)
             || !hex(&request.evidence.removed_unit_lifecycle_sha256, 64)
             || !hex(&request.evidence.exdev_sha256, 64)
@@ -615,7 +619,6 @@ impl Deployments {
             || !target.specification.domains.is_empty()
             || specs.len() != 1
             || components.len() != 1
-            || !self.store.generations(&target.deployment_id)?.is_empty()
             || !self
                 .store
                 .shared_postgres_references(&target.deployment_id)?
@@ -623,12 +626,50 @@ impl Deployments {
         {
             return Err(fail());
         }
+        // Failed first-apply cleanup retains its receipt, even though neither
+        // deployment pointer ever selected a successful generation. The source
+        // checkout is evidence here, never a disposable generation directory.
+        let generations = self.store.generations(&target.deployment_id)?;
+        let [generation] = generations.as_slice() else {
+            return Err(fail());
+        };
+        if generation.deployment_id != row.deployment_id
+            || generation.number != 1
+            || generation.state != "failed"
+            || generation.dirty
+            || !absolute(&generation.path)
+            || generation.path != target.worktree
+            || generation.commit_hash.as_deref()
+                != Some(r.evidence.failed_generation_commit.as_str())
+            || generation.fingerprint != r.evidence.failed_generation_fingerprint
+        {
+            return Err(fail());
+        }
+        // Resolve the registered physical source and its non-root execution
+        // owner through the canonical helper; never trust a request identity or
+        // run repository Git as the daemon's root identity.
+        let (source, uid, gid) = self
+            .registry
+            .registered_execution_source(&target.worktree)
+            .map_err(|_| fail())?;
+        if source.repository_id != row.repository_id || source.worktree_id != row.worktree_id {
+            return Err(fail());
+        }
+        let snapshot = self
+            .git
+            .snapshot(&target.worktree, uid, gid)
+            .map_err(|_| fail())?;
+        if snapshot.dirty
+            || snapshot.commit.as_deref() != Some(r.evidence.failed_generation_commit.as_str())
+        {
+            return Err(fail());
+        }
         let spec = &specs[0];
         let component = &components[0];
         let project = compose_project(&row.deployment_id, &spec.name);
-        // A failed first apply can leave its proposed generation on the
-        // component without ever recording a generation. Only that first
-        // proposal with the exact Compose binding is eligible for recovery.
+        // A failed first apply can leave its generation marker on the stopped
+        // component. Only that first attempt with the exact Compose binding is
+        // eligible for recovery.
         let first_attempt_generation = match component.generation {
             None => true,
             Some(1) => {
@@ -797,7 +838,9 @@ mod tests {
         let valid = json!({"version":1,"deployment_id":"d1111111111111111","project_id":"p1",
             "repository_id":"r1","worktree_id":"w1","name":"worker","component":"stack",
             "source_revision":"1".repeat(40),"deployment_spec_sha256":"2".repeat(64),
-            "evidence":{"failed_source_revision":"3".repeat(40),"mount_unit":"fixture.mount",
+            "evidence":{"failed_source_revision":"3".repeat(40),
+                "failed_generation_commit":"7".repeat(40),"failed_generation_fingerprint":"8".repeat(24),
+                "mount_unit":"fixture.mount",
                 "mount_unit_sha256":"4".repeat(64),"removed_unit_lifecycle_sha256":"5".repeat(64),
                 "exdev_sha256":"6".repeat(64)},"parents":[],"native":pin,"backing":pin,"shortcut":pin});
         serde_json::from_value::<Request>(valid.clone()).unwrap();

@@ -240,7 +240,60 @@ fn write_review(directory: &Path, id: &str, request: &Value) -> Result<String, S
     Ok(digest)
 }
 
-fn unchanged(rt: &Runtime, reviewed: &Value) -> Result<(), String> {
+fn source_head(world: &World) -> Result<String, String> {
+    command_stdout_as(
+        world.harness.caller_uid,
+        world.harness.caller_gid,
+        &world.repo,
+        "/usr/bin/git",
+        &["rev-parse", "HEAD"],
+        &world.base,
+    )
+}
+
+fn check_source(world: &World, expected: &Value, commit: &str) -> Result<(), String> {
+    check_pin(expected, &world.repo)?;
+    ensure!(source_head(world)? == commit, "source HEAD changed");
+    ensure!(
+        command_stdout_as(
+            world.harness.caller_uid,
+            world.harness.caller_gid,
+            &world.repo,
+            "/usr/bin/git",
+            &["status", "--porcelain", "--untracked-files=normal"],
+            &world.base,
+        )?
+        .is_empty(),
+        "source worktree is no longer clean"
+    );
+    Ok(())
+}
+
+fn cleared_deployment(world: &World, id: &str) -> Result<(), String> {
+    let database = world.authority()?;
+    let store = DeploymentStore::new(database.clone());
+    let no_source_origins = database
+        .read(|c| {
+            c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM generation_source_origins WHERE deployment_id=$1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(Into::into)
+        })
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        store.get(id).map_err(|e| e.message)?.is_none()
+            && store.components(id).map_err(|e| e.message)?.is_empty()
+            && store.generations(id).map_err(|e| e.message)?.is_empty()
+            && no_source_origins,
+        "removal did not clear the exact deployment rows and source origins"
+    );
+    drop(store);
+    database.close().map_err(|e| e.to_string())
+}
+
+fn unchanged(world: &World, rt: &Runtime, reviewed: &Value) -> Result<(), String> {
     for (key, path) in [
         ("native", &rt.native),
         ("backing", &rt.backing),
@@ -252,6 +305,17 @@ fn unchanged(rt: &Runtime, reviewed: &Value) -> Result<(), String> {
         !rt.mounted()? && absent(&rt.fragment) && rt.links().iter().all(|p| absent(p)),
         "refused legacy removal changed the mount lifecycle"
     );
+    let source_pin = reviewed["parents"]
+        .as_array()
+        .and_then(|pins| pins.iter().find(|p| p["path"] == json!(world.repo)))
+        .ok_or("review lacks the source worktree pin")?;
+    check_source(
+        world,
+        source_pin,
+        reviewed["evidence"]["failed_generation_commit"]
+            .as_str()
+            .ok_or("review lacks the failed generation commit")?,
+    )?;
     Ok(())
 }
 
@@ -262,16 +326,37 @@ fn refuse(
     params: Value,
     label: &str,
 ) -> Result<(), String> {
+    let database = world.authority()?;
+    let store = DeploymentStore::new(database.clone());
+    let id = reviewed["deployment_id"]
+        .as_str()
+        .ok_or("missing deployment id")?;
+    let generations = store.generations(id).map_err(|e| e.message)?;
     let response = world.call("deployment.remove", params)?;
     ensure!(
         error_code(&response) == Some("configuration_conflict"),
         "{label}: expected configuration_conflict, got {:?}",
         error_code(&response)
     );
-    unchanged(rt, reviewed)
+    ensure!(
+        store.generations(id).map_err(|e| e.message)? == generations,
+        "{label}: refused removal changed the failed generation"
+    );
+    drop(store);
+    database.close().map_err(|e| e.to_string())?;
+    unchanged(world, rt, reviewed).map_err(|error| format!("{label}: {error}"))
 }
 
 pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> {
+    let mut stage = "fixture setup";
+    first_apply_preservation_at_stage(world, &mut stage)
+        .map_err(|error| format!("legacy first-apply preservation [{stage}]: {error}"))
+}
+
+fn first_apply_preservation_at_stage(
+    world: &mut World,
+    stage: &mut &'static str,
+) -> Result<(), String> {
     start_cross_mount(world)?;
     let projects = world.state.join("projects");
     let project = projects.join(SLUG);
@@ -319,6 +404,8 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
     )?;
     world.git(&["add", "."])?;
     world.git(&["commit", "-qm", "isolated legacy first apply"])?;
+    let source_pin = pin(&world.repo)?;
+    let commit = source_head(world)?;
     let registered = data(&world.call("repository.register", json!({"path":world.repo}))?)?.clone();
     let configured = data(&world.call("project.configure", json!({"expected_revision":0,
         "name":"Runtime fixture","slug":SLUG,"roots":[{"kind":"source","label":"Primary","path":project}],
@@ -336,12 +423,14 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
     );
     world.project_runtime = Some(Runtime::new(world, &id)?);
     let target = json!({"path":world.repo,"name":"web@worktree"});
+    *stage = "real failed first apply";
     ensure!(
         error_code(&world.call("deployment.apply", target.clone())?)
             == Some("deployment_apply_failed"),
         "legacy fixture did not fail its real first apply"
     );
     data(&world.call("deployment.stop", json!({"deployment_id":id}))?)?;
+    *stage = "stopped first-apply preconditions";
     let database = world.authority()?;
     let store = DeploymentStore::new(database.clone());
     let row = store
@@ -349,22 +438,61 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
         .map_err(|e| e.message)?
         .ok_or("missing first-apply row")?;
     let components = store.components(&id).map_err(|e| e.message)?;
+    let generations = store.generations(&id).map_err(|e| e.message)?;
+    ensure!(
+        generations.len() == 1,
+        "expected exactly one retained failed generation, got {}",
+        generations.len()
+    );
+    let failed_generation = &generations[0];
+    let no_source_origins = database
+        .read(|c| {
+            c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM generation_source_origins WHERE deployment_id=$1)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(Into::into)
+        })
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        failed_generation.deployment_id == id
+            && failed_generation.number == 1
+            && failed_generation.state == "failed"
+            && !failed_generation.dirty
+            && failed_generation.path == world.repo
+            && failed_generation.commit_hash.as_deref() == Some(commit.as_str())
+            && commit.len() == 40
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && failed_generation.fingerprint.len() == 24
+            && failed_generation
+                .fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && no_source_origins,
+        "retained generation is not the exact clean failed first attempt at current HEAD without source origins"
+    );
     ensure!(
         row.state == "stopped"
             && row.source == "worktree"
             && !row.public
             && row.domain.is_none()
+            && row.domain_override.is_none()
             && row.current_generation.is_none()
             && row.previous_generation.is_none()
-            && store.generations(&id).map_err(|e| e.message)?.is_empty()
             && components.len() == 1
             && components[0].state == "stopped"
+            && components[0].desired_state == "stopped"
             && components[0].name == "worker"
             && components[0].kind == "compose",
         "fixture is not the supported stopped first-apply state"
     );
     drop(store);
     database.close().map_err(|e| e.to_string())?;
+    check_source(world, &source_pin, &commit)?;
+    *stage = "detached legacy mount evidence";
     let rt = world.project_runtime.as_ref().unwrap();
     let (unit_sha, lifecycle_sha, exdev_sha) = detach(world, rt)?;
     ensure!(
@@ -394,10 +522,14 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
         "repository_id":row.repository_id,"worktree_id":row.worktree_id,"name":"web","component":"worker",
         "source_revision":devcoordinator2_control::SOURCE_COMMIT,
         "deployment_spec_sha256":sha256_hex(row.spec_json.as_bytes()),
-        "evidence":{"failed_source_revision":devcoordinator2_control::SOURCE_COMMIT,"mount_unit":rt.unit,
+        "evidence":{"failed_source_revision":devcoordinator2_control::SOURCE_COMMIT,
+            "failed_generation_commit":failed_generation.commit_hash.as_deref().ok_or("missing failed commit")?,
+            "failed_generation_fingerprint":failed_generation.fingerprint,"mount_unit":rt.unit,
             "mount_unit_sha256":unit_sha,"removed_unit_lifecycle_sha256":lifecycle_sha,"exdev_sha256":exdev_sha},
         "parents":parents.iter().map(|p| pin(p)).collect::<Result<Vec<_>, _>>()?,
         "native":pin(&rt.native)?,"backing":pin(&rt.backing)?,"shortcut":pin(&rt.lookup)?});
+    check_source(world, &source_pin, &commit)?;
+    *stage = "operator request refusals";
     let exact = json!({"deployment_id":id,"delete_data":false});
     refuse(world, rt, &reviewed, exact.clone(), "no operator request")?;
     for (label, pointer, value) in [
@@ -415,6 +547,39 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
         ("wrong worktree", "/worktree_id", json!("w0000000000000000")),
         ("wrong component", "/component", json!("other")),
         ("wrong source", "/source_revision", json!("0".repeat(40))),
+        (
+            "changed failed generation commit",
+            "/evidence/failed_generation_commit",
+            json!(if commit == "0".repeat(40) {
+                "1".repeat(40)
+            } else {
+                "0".repeat(40)
+            }),
+        ),
+        (
+            "changed failed generation fingerprint",
+            "/evidence/failed_generation_fingerprint",
+            json!(if failed_generation.fingerprint == "0".repeat(24) {
+                "1".repeat(24)
+            } else {
+                "0".repeat(24)
+            }),
+        ),
+        (
+            "non-lowercase failed commit",
+            "/evidence/failed_generation_commit",
+            json!("A".repeat(40)),
+        ),
+        (
+            "wrong failed fingerprint length",
+            "/evidence/failed_generation_fingerprint",
+            json!("0".repeat(64)),
+        ),
+        (
+            "non-lowercase failed fingerprint",
+            "/evidence/failed_generation_fingerprint",
+            json!("A".repeat(24)),
+        ),
         ("wrong inode", "/backing/inode", json!(0)),
         (
             "wrong derived recipe",
@@ -428,6 +593,21 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
             .ok_or("invalid request test pointer")? = value;
         write_review(&review_dir, &id, &wrong)?;
         refuse(world, rt, &reviewed, exact.clone(), label)?;
+    }
+    for field in ["failed_generation_commit", "failed_generation_fingerprint"] {
+        let mut missing = reviewed.clone();
+        missing["evidence"]
+            .as_object_mut()
+            .ok_or("missing evidence object")?
+            .remove(field);
+        write_review(&review_dir, &id, &missing)?;
+        refuse(
+            world,
+            rt,
+            &reviewed,
+            exact.clone(),
+            &format!("missing {field}"),
+        )?;
     }
     let mut unknown = reviewed.clone();
     unknown["adopt"] = json!(true);
@@ -546,6 +726,7 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     // Stop at the actual successful rename syscall exit, before userspace can
     // quarantine the link. Killing this fixture is a real interrupted request.
+    *stage = "interrupted backing preservation";
     let proof_pins = [pin(&json_path)?, pin(&sidecar)?];
     let interrupted_pid = daemon_pid(world)?;
     trace::interrupt_after_backing(
@@ -562,6 +743,8 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
     check_pin(&reviewed["backing"], &saved_backing)?;
     check_pin(&reviewed["shortcut"], &rt.lookup)?;
     check_pin(&reviewed["native"], &rt.native)?;
+    check_source(world, &source_pin, &commit)?;
+    *stage = "restart and removal replay";
     world.stop_daemon(true)?;
     world.start_daemon(None, None, None)?;
     let resumed_pid = daemon_pid(world)?;
@@ -574,7 +757,17 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
         resumed_pid != interrupted_pid,
         "fixture daemon did not restart"
     );
+    let database = world.authority()?;
+    let store = DeploymentStore::new(database.clone());
+    ensure!(
+        store.generations(&id).map_err(|e| e.message)? == generations,
+        "interruption or restart changed the retained failed generation"
+    );
+    drop(store);
+    database.close().map_err(|e| e.to_string())?;
     data(&world.call("deployment.remove", exact)?)?;
+    cleared_deployment(world, &id)?;
+    check_source(world, &source_pin, &commit)?;
     let rt = world.project_runtime.as_ref().unwrap();
     rt.check_absent()?;
     check_pin(&reviewed["backing"], &saved_backing)?;
@@ -595,6 +788,7 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
     check_pin(&proof_pins[1], &sidecar)?;
     // An ordinary later first apply can reuse the logical name without touching
     // either quarantined entry. It must still really fail its Docker build.
+    *stage = "later ordinary first apply";
     ensure!(
         error_code(&world.call("deployment.apply", target)?) == Some("deployment_apply_failed"),
         "preserved legacy shortcut still blocks a later ordinary first apply"
@@ -607,6 +801,7 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
     data(&world.call("deployment.stop", json!({"deployment_id":id}))?)?;
     // The ordinary named selector cannot invoke the legacy exception. Retain
     // the immutable review while removing this freshly authenticated runtime.
+    *stage = "later ordinary removal";
     data(&world.call(
         "deployment.remove",
         json!({"path":world.repo,"name":"web@worktree","delete_data":false}),
@@ -618,16 +813,9 @@ pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> 
         sha256_hex(&fs::read(&json_path).map_err(|e| e.to_string())?) == digest,
         "later ordinary removal changed the retained operator proof"
     );
-    let database = world.authority()?;
-    let store = DeploymentStore::new(database.clone());
-    ensure!(
-        store.get(&id).map_err(|e| e.message)?.is_none()
-            && store.components(&id).map_err(|e| e.message)?.is_empty()
-            && store.generations(&id).map_err(|e| e.message)?.is_empty(),
-        "ordinary removal did not clear the exact deployment rows"
-    );
-    drop(store);
-    database.close().map_err(|e| e.to_string())?;
+    cleared_deployment(world, &id)?;
+    check_source(world, &source_pin, &commit)?;
+    *stage = "unrelated canary and daemon preservation";
     check_pin(&canary_pin, &canary)?;
     ensure!(
         command_stdout("systemctl", &["show", "-P", "MainPID", &canary_unit])?
