@@ -95,6 +95,13 @@ locale and feature namespace, loaded on demand, and fall back to English when a
 fragment or message is unavailable. User-authored names, task text, comments,
 logs and artifact contents are never translated.
 
+If the Console cannot download its entry module or one of its imports,
+**Reload** opens the same address again. The message uses English when
+language support could not start. If the initial appearance script fails,
+the Console tries that file once more after loading the language. A second
+failure disables the appearance switch and offers **Reload** in the selected
+language. The Console starts the application only after these files load.
+
 Unversioned assets revalidate using ETags rather than remaining immutable for an
 hour. The document's versioned asset requests also bypass caches populated by
 the earlier caching policy, so a normal refresh can load the redesigned code.

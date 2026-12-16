@@ -146,5 +146,72 @@ export async function verifyLocalization({ page, daemon, check, baseUrl, output,
   await page.waitForFunction(() => document.querySelector('#main p')?.textContent.includes('[fr] The Console could not load.'));
   verify('startup failure and reload action use the selected language', (await page.locator('#main button').innerText()) === '[fr] Reload');
   await page.unroute('**/app.js');
+  await verifyStartupRecovery(page, daemon, verify, theme);
   verify('no page errors', errors.length === 0, errors.join('; '));
+}
+
+async function verifyStartupRecovery(page, daemon, verify, theme) {
+  const starts = () => daemon.calls.filter(call => call.operation === 'user.whoami').length;
+  const address = page.url();
+  const english = JSON.parse(await fs.readFile(new URL('./locales/en/shell.json', import.meta.url)));
+  const graph = ['navigation.js', 'i18n.mjs', 'i18n-core.mjs'];
+  for (const file of ['bootstrap.mjs', ...graph, 'module group', 'theme.js']) {
+    const paths = file === 'module group' ? graph : [file];
+    const matches = url => paths.includes(url.pathname.slice(1));
+    const before = starts();
+    let interrupted = 0;
+    await page.route(matches, route => {
+      interrupted++;
+      return route.abort('connectionreset');
+    });
+    try {
+      await page.reload();
+      // Module evaluation can continue after the document load event.
+      // Keep the failure in place until the user gets a result.
+      await page.locator('#main > button.btn, #main [data-hi-repo-search]').first().waitFor();
+    } finally { await page.unroute(matches); }
+    const prefix = file === 'theme.js' ? '[fr] ' : '';
+    const retry = page.getByRole('button', { name: prefix + english.reload, exact: true });
+    const offered = await retry.isVisible();
+    verify(`${file} interruption offers one retry before the application starts`,
+      interrupted === (file === 'theme.js' ? 2 : paths.length) && offered && starts() === before &&
+      await page.locator('#main > .skeleton').count() === 0 &&
+      await page.locator('#main > p').innerText() === prefix + english.loadFailed);
+    if (file === 'theme.js') {
+      verify('the unavailable appearance control is disabled and the recovery page respects the browser theme',
+        await page.locator('#theme-toggle').isDisabled() && await page.locator('html').getAttribute('data-theme') === theme);
+    }
+    if (!offered) continue;
+    await retry.click();
+    await page.locator('[data-hi-repo-search]').waitFor();
+    verify(`${file} retry returns to the same page in the selected language`,
+      starts() === before + 1 && page.url() === address && await page.locator('#theme-toggle').isEnabled() &&
+      await page.locator('html').getAttribute('lang') === 'fr');
+  }
+
+  const appearance = url => url.pathname === '/theme.js';
+  const before = starts();
+  let downloads = 0;
+  await page.route(appearance, route => ++downloads === 1 ? route.abort('connectionreset') : route.continue());
+  try {
+    await page.reload();
+    await page.locator('[data-hi-repo-search]').waitFor();
+  } finally { await page.unroute(appearance); }
+  const currentTheme = () => page.locator('html').getAttribute('data-theme');
+  verify('one interrupted appearance script recovers before the only application start',
+    downloads === 2 && starts() === before + 1 && await currentTheme() === theme);
+  await page.locator('#theme-toggle').click();
+  const saved = theme === 'dark' ? 'light' : 'dark';
+  verify('recovered appearance control switches exactly once', await currentTheme() === saved);
+  await page.route(appearance, route => route.abort('connectionreset'));
+  try {
+    await page.reload();
+    await page.locator('#main > button.btn').waitFor();
+    verify('an explicit appearance choice overrides the browser theme during recovery',
+      await currentTheme() === saved && starts() === before + 1);
+  } finally { await page.unroute(appearance); }
+  await page.locator('#main > button.btn').click();
+  await page.locator('[data-hi-repo-search]').waitFor();
+  verify('recovering the application retains the explicit appearance choice',
+    await currentTheme() === saved && starts() === before + 2 && page.url() === address);
 }
