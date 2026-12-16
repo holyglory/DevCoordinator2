@@ -190,7 +190,9 @@ fn backing_rename(
         return Ok(false);
     }
     let descriptor = PathBuf::from(format!("/proc/{tid}/fd/{fd}"));
-    if fs::read_link(&descriptor).map_err(|e| e.to_string())?.as_path()
+    if fs::read_link(&descriptor)
+        .map_err(|e| e.to_string())?
+        .as_path()
         != backing.parent().ok_or("backing parent missing")?
         || identity(&descriptor)? != parent_identity
     {
@@ -201,7 +203,10 @@ fn backing_rename(
             .file_name()
             .ok_or("rename basename missing")?
             .as_encoded_bytes();
-        ensure!(name.len() <= 255, "rename basename exceeds the fixture bound");
+        ensure!(
+            name.len() <= 255,
+            "rename basename exceeds the fixture bound"
+        );
         // Read only the expected basename and its NUL, while this thread is
         // stopped at syscall entry. Stop on the first mismatch, including an
         // earlier NUL; do not read past a shorter unrelated string's mapping.
@@ -465,7 +470,9 @@ pub(super) fn interrupt_after_backing(
                 thread::sleep(Duration::from_micros(50));
             }
         }
-        Err(format!("legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired)"))
+        Err(format!(
+            "legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired)"
+        ))
     })();
     // Always kill/reap the traced candidate and helper, including failed stops.
     drop(traced);
