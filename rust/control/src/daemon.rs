@@ -258,19 +258,27 @@ impl App {
         };
         let permit = match Arc::clone(slots).try_acquire_owned() {
             Ok(permit) => permit,
+            Err(_) if matches!(operation.as_str(), "test.start" | "test.retry") => {
+                return ResponseEnvelope::failure(id, test_start_overloaded(&operation));
+            }
             Err(_) => return ResponseEnvelope::failure(id, overloaded()),
         };
         let params = request.params;
         let executor = Arc::clone(&self.executor);
-        response_from_result(
-            id,
-            blocking_operation(move || {
-                let _permit = permit;
-                let _admission = admission;
-                executor.execute(&operation, params, &caller)
-            })
-            .await,
-        )
+        let observe_intake = operation == "test.admission.status";
+        let mut result = blocking_operation(move || {
+            let _permit = permit;
+            let _admission = admission;
+            executor.execute(&operation, params, &caller)
+        })
+        .await;
+        if observe_intake && let Ok(Value::Object(status)) = &mut result {
+            status.insert(
+                "start_request_slots_available".into(),
+                Value::from(self.action_slots.available_permits() as u32),
+            );
+        }
+        response_from_result(id, result)
     }
 
     async fn admission(
@@ -338,7 +346,8 @@ impl App {
         let operation = request.operation.clone();
         let params = request.params.clone();
         let deadline = WaitDeadline::for_operation(&operation, &params)?;
-        let context = WaitContext::new(self.wait_preparations.clone(), deadline.clone());
+        let context = WaitContext::new(self.wait_preparations.clone(), deadline.clone())
+            .with_start_slots(self.action_slots.clone());
         let preparation = blocking_operation(move || {
             // The worker owns this permit through real completion. Dropping
             // a timed-out observer cannot admit more blocked preparations.
@@ -360,6 +369,28 @@ impl App {
             }
         }))
     }
+}
+
+fn test_start_overloaded(operation: &str) -> ProtocolError {
+    use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
+    let mut guidance = Guidance::transient(
+        "No request slot is available for a test start. No run was created.",
+        "not_admitted",
+    );
+    guidance.retryable = true;
+    guidance.options.push(RecoveryOption {
+        id: "wait-for-start-slot".into(),
+        action: Action::Wait,
+        operation: Some("test.admission.wait".into()),
+        effect: "Wait for an available request slot, then retry the unstarted request.".into(),
+        target: Some(operation.into()),
+        cost: Some("bounded by the supplied deadline".into()),
+        risk: Some("none".into()),
+        prerequisites: vec!["provide an RFC 3339 deadline_at".into()],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    ProtocolError::new(ErrorCode::Busy, "test start request lane is full").with_recovery(guidance)
 }
 
 fn overloaded() -> ProtocolError {
@@ -661,6 +692,61 @@ mod tests {
     use devcoordinator2_api::{ClientContext, ResponseEnvelope};
     use std::sync::Mutex;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_start_intake_is_observable_and_waitable_without_submitting_work() {
+        use crate::automation_test_support::{Fixture, FixtureClock};
+        use crate::control_plane::ControlPlane;
+        use serde_json::json;
+        let fixture = Fixture::new();
+        let plane = ControlPlane::with_adapters(
+            fixture.config.clone(),
+            fixture.database.clone(),
+            Arc::new(|_: &crate::access::RouteAccessSection| Ok(())),
+            Arc::new(FixtureClock),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let socket = &fixture.config.socket_path;
+            let endpoint = DaemonEndpoint::bind(socket).await.unwrap();
+            let app = Arc::new(App::with_executor(None, Arc::new(plane)));
+            let available = app.action_slots.available_permits() as u32;
+            let hold = app.action_slots.clone().acquire_many_owned(available).await.unwrap();
+            let (stop, mut shutdown) = watch::channel(false);
+            let server = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
+            let call = |op, params| crate::client::call(socket, op, params, ClientContext::default());
+            let refused = call("test.start", json!({"path":fixture.repository,"test":"all"})).await.unwrap();
+            let status = call("test.admission.status", json!({})).await.unwrap();
+            let wait = |ms| call("test.admission.wait", json!({
+                "deadline_at":(time::OffsetDateTime::now_utc()+time::Duration::milliseconds(ms))
+                    .format(&time::format_description::well_known::Rfc3339).unwrap()
+            }));
+            let expired = wait(120).await.unwrap();
+            let ready = wait(3000);
+            tokio::pin!(ready);
+            assert!(timeout(Duration::from_millis(100), &mut ready).await.is_err());
+            drop(hold);
+            let ready = ready.await.unwrap();
+            stop.send(true).unwrap();
+            server.await.unwrap().unwrap();
+            let ResponseEnvelope::Failure {error,..} = refused else {panic!("saturation launched a test")};
+            assert_eq!(error.code, ErrorCode::Busy);
+            let recovery = error.recovery.unwrap();
+            assert!(recovery.run_id.is_none());
+            assert!(recovery.waitable);
+            assert!(recovery.options.iter().any(|option| option.operation.as_deref() == Some("test.admission.wait")));
+            assert!(matches!(status, ResponseEnvelope::Success {data,..}
+                if data["state"] == "open" && data["start_request_slots_available"] == 0));
+            assert!(matches!(expired, ResponseEnvelope::Failure {error,..} if error.code == ErrorCode::WaitDeadlineReached));
+            assert!(matches!(ready, ResponseEnvelope::Success {data,..}
+                if data["start_request_slots_available"] == available && data["active_count"] == 0));
+        });
+    }
 
     #[tokio::test]
     async fn descriptor_pressure_preserves_control_socket_connections_and_shutdown() {

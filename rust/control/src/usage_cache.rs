@@ -13,12 +13,21 @@ const MAX_PENDING: usize = 32;
 const MAX_WAIT: Duration = Duration::from_millis(650);
 
 type Loader = Box<dyn FnOnce() -> Result<UsageRepository, ProtocolError> + Send>;
+type Batch = VecDeque<(String, Loader)>;
+
+pub(super) struct Window {
+    pub key: String,
+    pub cutoff_ms: u64,
+    pub empty: UsageRepository,
+    pub load: Box<dyn FnOnce(u64) -> Result<UsageRepository, ProtocolError> + Send>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct UsageCache(Arc<(Mutex<State>, Condvar)>);
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
-    pending: VecDeque<(String, Loader)>,
+    pending: VecDeque<Batch>,
     running: bool,
 }
 struct Entry {
@@ -43,17 +52,29 @@ impl UsageCache {
         self.get_window(key, 0, empty, move |_| load())
     }
 
-    pub(crate) fn get_window(
+    #[cfg(test)]
+    fn get_window(
         &self,
         key: String,
         cutoff_ms: u64,
-        mut empty: UsageRepository,
+        empty: UsageRepository,
         load: impl FnOnce(u64) -> Result<UsageRepository, ProtocolError> + Send + 'static,
     ) -> UsageRepository {
-        let (state, changed) = &*self.0;
-        let mut state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.one(Window {
+            key,
+            cutoff_ms,
+            empty,
+            load: Box::new(load),
+        })
+    }
+
+    fn admit(state: &mut State, batch: &mut Batch, window: Window) -> UsageRepository {
+        let Window {
+            key,
+            cutoff_ms,
+            mut empty,
+            load,
+        } = window;
         if !state.entries.contains_key(&key) && state.entries.len() >= MAX_ENTRIES {
             let oldest = state
                 .entries
@@ -118,9 +139,34 @@ impl UsageCache {
         });
         let cutoff_ms = entry.cutoff_ms;
         if start && room {
-            state
-                .pending
-                .push_back((key, Box::new(move || load(cutoff_ms))));
+            batch.push_back((key, Box::new(move || load(cutoff_ms))));
+        }
+        report
+    }
+
+    pub(super) fn one(&self, window: Window) -> UsageRepository {
+        self.windows([window]).pop().expect("single usage window")
+    }
+
+    // Reserve all exact display entries together. A collection occupies
+    // one of the same 32 pending slots, never more than one loader per
+    // pinned entry (128 total). Rotate between batches after each read so
+    // independent detail and chart requests can still make progress.
+    pub(super) fn windows(
+        &self,
+        windows: impl IntoIterator<Item = Window>,
+    ) -> Vec<UsageRepository> {
+        let (state, changed) = &*self.0;
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut batch = Batch::new();
+        let mut reports = windows
+            .into_iter()
+            .map(|window| Self::admit(&mut state, &mut batch, window))
+            .collect::<Vec<_>>();
+        if !batch.is_empty() {
+            state.pending.push_back(batch);
         }
         let spawn = !state.running && !state.pending.is_empty();
         if spawn {
@@ -140,20 +186,25 @@ impl UsageCache {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.running = false;
-                while let Some((key, _)) = state.pending.pop_front() {
+                for (key, _) in std::mem::take(&mut state.pending).into_iter().flatten() {
                     if let Some(entry) = state.entries.get_mut(&key) {
                         entry.refreshing = false;
                         entry.refresh_failed = true;
                     }
                 }
-                if let Some(snapshot) = report.coverage.snapshot.as_mut() {
-                    snapshot.refreshing = false;
-                    snapshot.refresh_failed = true;
+                for report in &mut reports {
+                    if let Some(snapshot) = report.coverage.snapshot.as_mut()
+                        && snapshot.progress_stage.as_deref() == Some("cache_refresh")
+                    {
+                        snapshot.refreshing = false;
+                        snapshot.refresh_failed = true;
+                        snapshot.progress_stage = None;
+                    }
                 }
                 changed.notify_all();
             }
         }
-        report
+        reports
     }
     fn run(&self) {
         loop {
@@ -164,7 +215,13 @@ impl UsageCache {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match state.pending.pop_front() {
-                    Some(job) => Some(job),
+                    Some(mut batch) => {
+                        let job = batch.pop_front();
+                        if !batch.is_empty() {
+                            state.pending.push_back(batch);
+                        }
+                        job
+                    }
                     None => {
                         state.running = false;
                         None

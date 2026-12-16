@@ -34,8 +34,10 @@ pub struct Deliver {
 pub struct Show {
     pub release_id: String,
     #[serde(default)]
+    #[schemars(range(min = 0, max = crate::review::MAX_PAGE_OFFSET))]
     pub offset: u32,
     #[serde(default = "crate::review::page_limit")]
+    #[schemars(range(min = 1, max = crate::review::MAX_PAGE_LIMIT))]
     pub limit: u8,
 }
 

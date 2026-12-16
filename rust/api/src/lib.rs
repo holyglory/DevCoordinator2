@@ -892,8 +892,8 @@ operation_catalog! {
     TestContainerDiagnostic, "test.container.diagnostic", "Read one bounded verified diagnostic from an exact owned test container.", READ_REPOSITORY_ADMIN, Protocol, ["test_container_diagnostic"], test_containers::ContainerDiagnosticRequest, test_containers::ContainerDiagnosticContent;
     TestContainerRemove, "test.container.remove", "Force-remove one exact daemon-owned temporary test container and verify absence.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_remove"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
     TestContainerRetry, "test.container.retry", "Retry cleanup for one exact daemon-owned temporary test container.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_retry"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
-    TestAdmissionStatus, "test.admission.status", "Explain whether governed test admission is open or draining.", READ_SERVER_ADMIN, Protocol, ["test_admission_status"], params::TestAdmissionStatus, results::TestAdmissionStatus;
-    TestAdmissionWait, "test.admission.wait", "Wait until governed test admission reopens or a deadline expires.", READ_SERVER_ADMIN, Protocol, ["test_admission_wait"], params::TestAdmissionWait, results::TestAdmissionStatus, PassiveWait;
+    TestAdmissionStatus, "test.admission.status", "Show governed test admission, active runs and available start request slots.", READ_SERVER_ADMIN, Protocol, ["test_admission_status"], params::TestAdmissionStatus, results::TestAdmissionStatus;
+    TestAdmissionWait, "test.admission.wait", "Wait for open admission and an available test start request slot, up to a deadline.", READ_SERVER_ADMIN, Protocol, ["test_admission_wait"], params::TestAdmissionWait, results::TestAdmissionStatus, PassiveWait;
     TestWait, "test.wait", "Wait for one governed validation run to reach a terminal state.", READ_REPOSITORY_ADMIN, Protocol, ["test_wait"], params::TestWait, results::TestWaitResult, PassiveWait;
     TestRetry, "test.retry", "Retry one failed check from a completed run.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_retry"], params::RetryTest, results::TestStarted, Finite;
     TestStatus, "test.status", "Show the current governed validation result.", READ_REPOSITORY_ADMIN, Protocol, ["test_status"], params::PathOnly, results::TestSummary, Extended;
@@ -909,8 +909,8 @@ operation_catalog! {
     TestScratchRetireAged, "test.scratch.retention.retire_aged", "Retire exact verified old test output files from one terminal current scratch directory.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_scratch_retire_aged"], params::RetireAgedCurrentScratch, results::AgedCurrentScratch;
     TestEvidenceGet, "test.evidence.get", "List retained journey evidence.", READ_REPOSITORY_ADMIN, Protocol, ["test_evidence_get"], params::EvidenceReference, results::EvidenceGet;
     TestEvidenceImage, "test.evidence.image", "Read one verified screenshot chunk.", READ_REPOSITORY_ADMIN, Protocol, ["test_evidence_image"], params::EvidenceImage, results::ImageChunk;
-    TestArtifactCatalog, "test.artifact.catalog", "List retained artifact-tree metadata.", READ_REPOSITORY_ADMIN, Protocol, ["test_artifact_catalog"], params::ArtifactCatalog, results::ArtifactCatalog;
-    TestArtifactFile, "test.artifact.file", "Read one verified retained artifact chunk.", READ_REPOSITORY_ADMIN, Protocol, ["test_artifact_file"], params::ArtifactFile, results::ArtifactChunk;
+    TestArtifactCatalog, "test.artifact.catalog", "List retained artifact-tree metadata.", READ_REPOSITORY_ADMIN, Protocol, ["test_artifact_catalog"], params::ArtifactCatalog, results::ArtifactCatalog, Extended;
+    TestArtifactFile, "test.artifact.file", "Read one verified retained artifact chunk.", READ_REPOSITORY_ADMIN, Protocol, ["test_artifact_file"], params::ArtifactFile, results::ArtifactChunk, Extended;
     TestEvidenceFeedbackCreate, "test.evidence.feedback.create", "Create screenshot-anchored project feedback.", APPEND_REPOSITORY_ADMIN, Protocol, ["test_evidence_feedback_create"], params::CreateFeedback, results::FeedbackCreated;
     TestEvidenceLookup, "test.evidence.lookup", "Open an exact retained screenshot run without relying on the latest-runs list.", READ_SERVER_ADMIN, Protocol, ["test_evidence_lookup"], params::EvidenceLookup, results::EvidenceLookup;
     TestEvidenceFeedbackReply, "test.evidence.feedback.reply", "Reply to screenshot-anchored feedback.", APPEND_REPOSITORY_ADMIN, Protocol, ["test_evidence_feedback_reply"], params::FeedbackReply, results::FeedbackMutation;
@@ -926,7 +926,7 @@ operation_catalog! {
     ConfigEnvSet, "config.env.set", "Grant or revoke one declared repository environment-file authorization and activate it without restart.", REVERSIBLE_SERVER_ADMIN, Protocol, ["config_env_set"], params::SetComposeEnvAuthorization, configuration::Snapshot;
     ConfigReload, "config.reload", "Validate and activate reloadable private settings, retaining the last working state on failure.", REVERSIBLE_SERVER_ADMIN, Protocol, ["config_reload"], configuration::Revision, configuration::Snapshot;
     DeploymentPreflight, "deployment.preflight", "Check declared deployment prerequisites without registering or changing runtime resources.", READ_DEPLOYMENT_ADMIN, Protocol, ["deployment_preflight"], params::DeploymentPreflight, results::DeploymentPreflight;
-    DeploymentList, "deployment.list", "List visible deployments.", READ_DEPLOYMENT_VIEWER, Protocol, ["deployment_list"], params::DeploymentList, results::DeploymentList;
+    DeploymentList, "deployment.list", "List recorded deployment states and inventory observations. Use deployment.status for live state.", READ_DEPLOYMENT_VIEWER, Protocol, ["deployment_list"], params::DeploymentList, results::DeploymentList;
     DeploymentStatus, "deployment.status", "Show one deployment.", READ_DEPLOYMENT_VIEWER, Protocol, ["deployment_status"], params::DeploymentReference, results::DeploymentStatus;
     DeploymentWait, "deployment.wait", "Wait for a deployment state or source transition.", READ_DEPLOYMENT_VIEWER, Protocol, ["deployment_wait"], params::DeploymentWait, results::DeploymentWaitResult, PassiveWait;
     DeploymentLogs, "deployment.logs", "Read bounded deployment logs.", READ_DEPLOYMENT_VIEWER, Protocol, ["deployment_logs"], params::DeploymentLogs, results::DeploymentLog;
@@ -936,7 +936,7 @@ operation_catalog! {
     DeploymentStop, "deployment.stop", "Stop a deployment or selected service.", IDEMPOTENT_REVERSIBLE_DEPLOYMENT_OPERATOR, Protocol, ["deployment_stop"], params::DeploymentControl, results::DeploymentStatus, Finite;
     DeploymentRestart, "deployment.restart", "Restart a deployment or selected service.", REVERSIBLE_DEPLOYMENT_OPERATOR, Protocol, ["deployment_restart"], params::DeploymentControl, results::DeploymentStatus, Finite;
     DeploymentSetDomain, "deployment.set_domain", "Set or clear a deployment route.", IDEMPOTENT_REVERSIBLE_DEPLOYMENT_ADMIN, Protocol, ["deployment_set_domain"], params::SetDomain, results::DomainChanged;
-    DeploymentRemove, "deployment.remove", "Remove a deployment with an explicit data outcome.", DESTRUCTIVE_DEPLOYMENT_ADMIN, Protocol, [], params::RemoveDeployment, results::DeploymentRemoved, Finite;
+    DeploymentRemove, "deployment.remove", "Remove a deployment or retire an exact superseded process while keeping data.", DESTRUCTIVE_DEPLOYMENT_ADMIN, Protocol, [], params::RemoveDeployment, results::DeploymentRemoved, Finite;
     HealthSummary, "health.summary", "Show host health and active alerts.", READ_SERVER_ADMIN, Protocol, ["health_summary"], params::Empty, results::HealthSummary, Extended;
     HealthIncidents, "health.incidents", "List escalated incidents, dismissed occurrences, or all observations for agent triage.", READ_SERVER_ADMIN, Protocol, ["health_incidents"], incidents::IncidentListParams, incidents::IncidentList;
     HealthIncidentUpdate, "health.incident.update", "Record handling, non-reporting, escalation or dismissal for one exact incident occurrence.", REVERSIBLE_SERVER_ADMIN, Protocol, ["health_incident_update"], incidents::IncidentUpdate, incidents::Incident;
@@ -1569,6 +1569,8 @@ mod tests {
             "test.log.search",
             "test.log.range",
             "test.log.failure_context",
+            "test.artifact.catalog",
+            "test.artifact.file",
             "health.summary",
         ] {
             let definition = operation(name).expect("read operation");

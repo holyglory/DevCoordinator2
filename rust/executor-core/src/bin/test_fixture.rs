@@ -604,6 +604,46 @@ fn run() -> Result<i32, String> {
                 serve_http(&argument(3, "version")?)
             }
         }
+        "read-artifact-catalog" => {
+            let cli = argument(2, "candidate CLI")?;
+            let socket = PathBuf::from(argument(3, "fixture socket")?);
+            let run = argument(4, "run ID")?;
+            let source = argument(5, "source digest")?;
+            let manifest = argument(6, "manifest digest")?;
+            let request = json!({
+                "path":env::current_dir().map_err(|error| error.to_string())?,
+                "run_id":run,"check":"main","artifact":"archive","manifest_sha256":manifest,
+            });
+            let response = Command::new(cli)
+                .env("DEVCOORDINATOR2_SOCKET", &socket)
+                .env(
+                    "DEVCOORDINATOR2_SANDBOX_BRIDGE_DIR",
+                    socket.with_file_name("sandbox-bridge"),
+                )
+                .args([
+                    "call",
+                    "test.artifact.catalog",
+                    "--params",
+                    &request.to_string(),
+                ])
+                .output()
+                .map_err(|error| error.to_string())?;
+            let envelope: serde_json::Value = serde_json::from_slice(&response.stdout)
+                .map_err(|_| "worker did not receive a catalog response")?;
+            let catalog = &envelope["data"];
+            if !response.status.success()
+                || catalog["run_id"] != run
+                || catalog["run_status"] != "passed"
+                || catalog["run_complete"] != true
+                || catalog["readiness_eligible"] != true
+                || catalog["manifest_sha256"] != manifest
+                || catalog["source_sha256"] != source
+                || catalog["entries"][0]["path"] != "archive.txt"
+            {
+                return Err("worker did not receive the eligible source-bound archive".into());
+            }
+            Ok(0)
+        }
         "write-relative" => {
             fs::write(argument(2, "relative path")?, argument(3, "content")?)
                 .map_err(|error| error.to_string())?;

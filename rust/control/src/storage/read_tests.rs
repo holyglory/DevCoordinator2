@@ -198,6 +198,31 @@ fn selected_candidate_origins_block_worktree_cleanup_without_pinning_history_for
     let context = service.context().unwrap();
     assert!(context.current_paths.contains(&origins[0]));
     assert!(context.current_paths.contains(&origins[1]));
+    for state in ["stopped", "failed"] {
+        fixture
+            .database
+            .transaction(|db| {
+                db.execute(
+                    "UPDATE deployments SET state=$1 WHERE deployment_id='d1111111111111111'",
+                    [state],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let context = service.context().unwrap();
+        for number in [1, 2] {
+            assert!(
+                context
+                    .current_paths
+                    .contains(&temporary.join(format!("immutable-{number}")))
+            );
+        }
+        assert!(
+            !context
+                .current_paths
+                .contains(&temporary.join("immutable-3"))
+        );
+    }
     fixture.database.transaction(|db| {
         db.execute("UPDATE deployments SET current_generation=3,previous_generation=NULL WHERE deployment_id='d1111111111111111'",[])?;
         Ok(())
@@ -217,6 +242,38 @@ fn selected_candidate_origins_block_worktree_cleanup_without_pinning_history_for
             .message
             .contains("current_deployment")
     );
+    // Keep the worktree and its data through retirement. Only the exact
+    // removed owner releases its reference for a fresh eligibility check.
+    fixture
+        .database
+        .transaction(|db| {
+            db.execute(
+                "UPDATE deployments SET source='worktree' WHERE deployment_id='d1111111111111111'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(service.context().unwrap().current_paths.contains(main));
+    crate::deployment_state::DeploymentStore::new(fixture.database.clone())
+        .delete_rows("d1111111111111111")
+        .unwrap();
+    service.deployment_removed();
+    assert!(
+        service
+            .discovery_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(
+        service
+            .build_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    let retired = service.context().unwrap();
+    assert!(!retired.current_paths.contains(main));
+    assert!(!retired.current_paths.contains(&origins[2]));
+    assert!(main.is_dir() && origins[2].is_dir());
+    released(&origins[2], &retired);
 }
 
 #[test]

@@ -171,11 +171,18 @@ async fn run(path: &Path, local: bool) -> Result<i32, String> {
         }
         signal_cancellation.cancel();
     });
-    let report = Executor::new(plan, permits, cancellation)
+    let report = match Executor::new(plan, permits, cancellation)
         .map_err(|error| error.to_string())?
         .run()
         .await
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(report) => report,
+        Err(error) if error.storage_exhausted() => {
+            eprintln!("devcoordinator2-executor: {error}");
+            return Ok(devcoordinator2_executor_core::protocol::STORAGE_EXHAUSTED_EXIT);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     println!(
         "{}",
         json!({

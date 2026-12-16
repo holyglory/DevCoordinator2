@@ -104,11 +104,12 @@ impl Deployments {
         &self,
         target: &DeploymentTarget,
         allow_legacy: bool,
+        retiring: Option<&devcoordinator2_api::params::SupersededDeployment>,
     ) -> Result<ProjectRuntime, ProtocolError> {
         #[cfg(not(target_os = "linux"))]
-        let _ = allow_legacy;
+        let _ = (allow_legacy, retiring);
         #[cfg(target_os = "linux")]
-        let legacy = self.preserve_legacy_runtime(target, allow_legacy)?;
+        let legacy = self.preserve_legacy_runtime(target, allow_legacy, retiring)?;
         let mut runtime = self.project_runtime(target)?;
         #[cfg(target_os = "linux")]
         {

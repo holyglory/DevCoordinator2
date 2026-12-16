@@ -99,6 +99,18 @@ filters with bounded offset pagination. `storage.artifact.get` exposes one
 artifact's safety, ownership, size, last use and dependencies. `storage.history`
 retains per-item results after removal.
 
+During a running scan, `storage.job.status` includes `scan_progress`.
+Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
+is advancing. A step is one bounded batch. Its size varies with the work.
+`retry_reason` reports ownership contention or a temporary database outage
+until another step succeeds. These counters restart with the worker attempt.
+Cleanup still requires fresh evidence of ownership and use.
+
+Stopped and failed deployments can still own current and rollback generations.
+Removing a source declaration alone keeps those selected generations protected.
+Verified deployment removal requests a fresh inventory and build checks.
+Other owners, pins, leases and data protections remain in effect.
+
 `storage.protection.set` changes an explicit pin using `artifact_id`,
 `expected_revision` and `protected`. Removing a pin never overrides current use,
 leases, required backups or missing observations. Use `storage.lease.set` and
@@ -111,7 +123,10 @@ data. Review every returned consumer, mount, directory and blocking reason, then
 call `storage.cleanup.start` with `plan_id` and `idempotency_key`. Repeating the
 same key returns the original job. Follow its events and retain its terminal
 receipt. `storage.job.cancel` prevents subsequent steps and does not undo
-completed removals. Running discovery checks cancellation before each batch and
+completed removals. A cancelled cleanup keeps each completed item receipt and
+records a cancellation for every remaining item. The terminal state and those
+receipts are saved together, including when a worker starts during cancellation
+or the service restarts. Running discovery checks cancellation before each batch and
 releases its execution slot between batches so queued cleanup can advance during
 a long scan.
 
@@ -171,6 +186,13 @@ The reason records the existing disposal authorization. Registration refreshes
 native safety evidence for all known members and grants cleanup ownership as
 one transaction; it does not recreate or adopt the deployment as an application.
 New or unrecorded consumers must be resolved by discovery before removal.
+
+If a container disappears between listing and inspection, the daemon discards
+the partial inventory. It retries the entire inventory once only when Docker
+identifies each missing container by its full ID and the new list confirms
+the same removals. The second inspection includes every new consumer. A missing
+or changed cleanup target, an incomplete result or another race blocks cleanup.
+The retry never repeats a removal command.
 
 The cleanup graph removes stopped container consumers, retires matching bind
 and automount entries, removes Docker volumes, then removes their backing

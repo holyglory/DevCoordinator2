@@ -1369,8 +1369,9 @@ mod tests {
         );
         let mut config = config;
         config.codex_usage_sources = vec![peer.source.clone()];
-        let usage = CodexUsage::with_clock(config, database.clone(), clock.clone());
-        let progress = ProgressService::with_clock(database, registry, usage, clock);
+        let usage = CodexUsage::with_clock(config.clone(), database.clone(), clock.clone());
+        let progress =
+            ProgressService::with_clock(database.clone(), registry.clone(), usage, clock.clone());
         for period in [
             ProgressPeriod::Hour,
             ProgressPeriod::Day,
@@ -1401,6 +1402,148 @@ mod tests {
         for request in summaries {
             assert_eq!(request["params"]["toAt"], now);
             assert_eq!(request["params"]["includeReview"], false);
+        }
+        drop(requests);
+
+        // A retained contribution spanning multiple hours can suppress all
+        // 16 weeks of hourly facts. Only independent, exact interval evidence
+        // may restore those missing chart points. An inconsistent source
+        // generation or arithmetic mismatch must not leak into the chart.
+        for conflict in ["none", "retained", "mixed", "revision", "total"] {
+            let root = temporary.path().join(conflict);
+            let mut cap = capability();
+            cap["supportsTokenHeadlines"] = json!(true);
+            let weekly = progress_window(&ProgressPeriod::Week, now);
+            let peer =
+                Peer::with_capability(&root, &root.join("source"), Some(cap), move |params| {
+                    let from = params["fromAt"].as_u64().unwrap();
+                    let end = params["toAt"].as_u64().unwrap();
+                    let whole = (from, end) == (weekly.start_ms, now);
+                    let current = weekly.current_start_ms;
+                    let retained = current + WEEK_MS;
+                    let facts = if conflict == "mixed" {
+                        vec![
+                            (retained, 20),
+                            (current + 3 * WEEK_MS, 40),
+                            (now / HOUR_MS * HOUR_MS, 60),
+                        ]
+                    } else {
+                        vec![
+                            (current - HOUR_MS, 20),
+                            (current, 0),
+                            (current + 3 * WEEK_MS, 40),
+                            (now / HOUR_MS * HOUR_MS, 60),
+                        ]
+                    };
+                    let mut hours = facts
+                        .into_iter()
+                        .filter(|(at, _)| (from..end).contains(at))
+                        .collect::<Vec<_>>();
+                    if !whole && conflict == "total" && end == now {
+                        hours.last_mut().unwrap().1 += 1;
+                    }
+                    let measured = hours.iter().map(|(_, value)| *value).sum::<u64>();
+                    let mut value = headline_response(params, now);
+                    if !whole && conflict == "revision" && from == weekly.start_ms {
+                        value["snapshot"]["generation"] = json!(777);
+                    }
+                    let report = &mut value["report"];
+                    let total = &mut report["providerTokens"][0];
+                    total["measuredTokens"] = json!(measured);
+                    total["exactTokens"] = json!((!hours.is_empty()).then_some(measured));
+                    total["observationCount"] = json!(hours.len());
+                    if !whole
+                        && conflict != "retained"
+                        && !(conflict == "mixed" && (from..end).contains(&retained))
+                    {
+                        let rows = hours.iter().map(|(at, tokens)| {
+                            json!({
+                                "startMs":at, "measuredTokens":tokens,
+                                "observationCount":1, "unknownObservations":0
+                            })
+                        });
+                        report["providerTokenHours"] = json!(rows.collect::<Vec<_>>());
+                    }
+                    value
+                });
+            config.codex_usage_sources = vec![peer.source.clone()];
+            let usage = CodexUsage::with_clock(config.clone(), database.clone(), clock.clone());
+            let progress = ProgressService::with_clock(
+                database.clone(),
+                registry.clone(),
+                usage,
+                clock.clone(),
+            );
+            let started = std::time::Instant::now();
+            let observed = loop {
+                let report = progress
+                    .repository(ProgressRepositoryParams {
+                        wait_for_refresh: true,
+                        repository_id: registered.repository_id.clone(),
+                        period: ProgressPeriod::Week,
+                    })
+                    .unwrap();
+                if !report
+                    .coverage
+                    .tokens
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.refreshing)
+                    || started.elapsed() > std::time::Duration::from_secs(8)
+                {
+                    break report;
+                }
+            };
+            if conflict == "mixed" {
+                // A retained fact in week ten invalidates larger hourly
+                // vectors. Both adjacent weeks have no observations.
+                assert_eq!(observed.comparison.previous.total_tokens, None);
+                assert_eq!(observed.comparison.current.total_tokens, Some(120));
+                assert_eq!(observed.series[0].total_tokens, None);
+                assert_eq!(observed.series[1].total_tokens, Some(20));
+                assert_eq!(observed.series[2].total_tokens, None);
+                assert_eq!(observed.series[3].total_tokens, Some(40));
+                assert_eq!(observed.series.last().unwrap().total_tokens, Some(60));
+            } else if matches!(conflict, "none" | "retained") {
+                assert_eq!(observed.comparison.previous.total_tokens, Some(20));
+                assert_eq!(observed.comparison.current.total_tokens, Some(100));
+                assert_eq!(observed.series[0].total_tokens, Some(0));
+                assert_eq!(observed.series[1].total_tokens, None);
+                assert_eq!(observed.series[3].total_tokens, Some(40));
+                assert_eq!(observed.series.last().unwrap().total_tokens, Some(60));
+            } else {
+                assert!(
+                    observed
+                        .series
+                        .iter()
+                        .all(|point| point.total_tokens.is_none())
+                );
+            }
+            let requests = peer.requests.lock().unwrap();
+            let summaries = requests
+                .iter()
+                .filter(|request| request["method"] == "localUsage/summary")
+                .collect::<Vec<_>>();
+            if conflict == "retained" {
+                assert!((4..=31).contains(&summaries.len()));
+            } else if conflict == "mixed" {
+                assert_eq!(summaries.len(), 9);
+            } else {
+                assert_eq!(summaries.len(), 3);
+            }
+            let snapshot = headline_response(&summaries[0]["params"], now);
+            assert!(summaries[0]["params"]["expectedSnapshot"].is_null());
+            assert!(
+                summaries[1..]
+                    .iter()
+                    .all(|request| request["params"]["expectedSnapshot"]
+                        == snapshot["snapshot"]["sourceWatermark"])
+            );
+            assert!(
+                summaries
+                    .iter()
+                    .all(|request| request["params"]["includeReview"] == false)
+            );
         }
     }
 }

@@ -109,14 +109,15 @@ test('daemon client distinguishes timeout phases and releases settled request re
     assert.equal(getEventListeners(signal, 'abort').length, 0);
   };
   const cancellation = new AbortController();
+  // Only an ordinary read uses the injected response timeout.
   for (const connectTimeoutMs of [1000, 0]) {
     const connectionCount = connections.length;
     let requestAccepted = false;
     await fixture((_socket, raw) => {
-      assert.equal(JSON.parse(raw.subarray(0, -1)).operation, 'health.summary');
+      assert.equal(JSON.parse(raw.subarray(0, -1)).operation, 'ping');
       requestAccepted = true;
     }, async (client) => {
-      await assert.rejects(client.call('health.summary', {}, null, { signal: cancellation.signal }), (error) => {
+      await assert.rejects(client.call('ping', {}, null, { signal: cancellation.signal }), (error) => {
         assert.equal(requestAccepted, true);
         assert.equal(error.message, 'daemon response timeout');
         return true;
@@ -143,7 +144,12 @@ test('daemon client distinguishes timeout phases and releases settled request re
   });
 
   const connectedCancellation = new AbortController();
-  await fixture(() => connectedCancellation.abort(), async (client) => {
+  await fixture(() => {
+    // Verify the extended health budget on the connected socket without
+    // keeping the fixture open for the entire deadline.
+    assert.equal(connections.at(-1).timeout, 20_000);
+    connectedCancellation.abort();
+  }, async (client) => {
     await assert.rejects(client.call('health.summary', {}, null, { signal: connectedCancellation.signal }), { message: 'daemon request cancelled' });
     assertReleased(connectedCancellation.signal);
   });

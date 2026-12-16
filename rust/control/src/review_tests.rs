@@ -363,8 +363,59 @@ fn review_input_and_page_bounds_are_enforced() {
             .is_err()
     );
     request.window_end_ms = START + WEEK;
-    request.limit = 11;
-    assert!(fixture.service.prepare(request, START + WEEK).is_err());
+    for (limit, offset, outcome_limit, valid) in [
+        (1, 0, 1, true),
+        (10, 0, 50, true),
+        (0, 0, 1, false),
+        (11, 0, 1, false),
+        (50, 0, 1, false),
+        (1, 100_001, 1, false),
+        (1, 0, 0, false),
+        (1, 0, 51, false),
+    ] {
+        request.limit = limit;
+        request.offset = offset;
+        request.outcome_limit = Some(outcome_limit);
+        assert_eq!(
+            fixture
+                .service
+                .prepare(request.clone(), START + WEEK)
+                .is_ok(),
+            valid,
+            "{request:?}"
+        );
+    }
+    // The upper bound is legal for the shared validator even though this
+    // fixture does not have 100,000 pieces of evidence to page through.
+    assert!(page(100_000, 10).is_ok());
+    assert!(page(100_001, 1).is_err());
+    for name in [
+        "review.prepare",
+        "review.show",
+        "release.evidence_show",
+        "performance.reviews",
+    ] {
+        let schema = devcoordinator2_api::operation_schema(name).unwrap();
+        let fields = &schema["inputSchema"]["properties"];
+        assert_eq!(fields["limit"]["minimum"], 1, "{name}");
+        assert_eq!(fields["limit"]["maximum"], 10, "{name}");
+        assert_eq!(fields["limit"]["default"], 10, "{name}");
+        if name != "performance.reviews" {
+            assert_eq!(fields["offset"]["minimum"], 0, "{name}");
+            assert_eq!(fields["offset"]["maximum"], 100_000, "{name}");
+            assert_eq!(fields["offset"]["default"], 0, "{name}");
+        }
+    }
+    for name in [
+        "review.prepare",
+        "performance.overview",
+        "performance.review",
+    ] {
+        let schema = devcoordinator2_api::operation_schema(name).unwrap();
+        let limit = &schema["inputSchema"]["properties"]["outcome_limit"];
+        assert_eq!(limit["minimum"], 1, "{name}");
+        assert_eq!(limit["maximum"], 50, "{name}");
+    }
     let mut request = record(&fixture);
     request.record.experiment.reason = "x".repeat(8193);
     assert!(

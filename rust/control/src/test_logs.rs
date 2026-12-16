@@ -87,6 +87,8 @@ impl TestLogService {
                         "SELECT max_age_seconds,case_depth,updated_at,updated_by,last_cleanup_at,last_cleanup_error_code FROM test_log_retention_state WHERE singleton=1",
                         [],
                         |row| {
+                            let code = row.get::<_,Option<String>>(5)?;
+                            let failure = code.as_deref().and_then(retention::failure);
                             Ok(Retention {
                                 max_age_seconds: row.get(0)?,
                                 case_depth: row.get(1)?,
@@ -97,7 +99,12 @@ impl TestLogService {
                                 updated_at: row.get(2)?,
                                 updated_by: row.get(3)?,
                                 last_cleanup_at: row.get(4)?,
-                                last_cleanup_error_code: row.get(5)?,
+                                last_cleanup_error_code: code.map(|code| if failure.is_some() {
+                                    ErrorCode::TestLogUnavailable.to_string()
+                                } else {
+                                    code
+                                }),
+                                last_cleanup_failure: failure,
                                 cleanup_requested: None,
                             })
                         },
@@ -168,7 +175,7 @@ impl TestLogService {
         let mut cursor = None;
         let mut report = MaintenanceReport::default();
         loop {
-            let step = self.run_maintenance_step(cursor, 1, Duration::from_millis(100))?;
+            let step = self.retention_page_for_test(cursor)?;
             report.removed_leaf_folders = report
                 .removed_leaf_folders
                 .saturating_add(step.report.removed_leaf_folders);
@@ -192,6 +199,26 @@ impl TestLogService {
                 return Ok(report);
             }
             cursor = step.next_worktree_id;
+        }
+    }
+
+    // The real maintenance scheduler retries a busy retention lock with
+    // the same durable cursor. Keep test retries bounded and equally narrow.
+    #[cfg(test)]
+    fn retention_page_for_test(
+        &self,
+        cursor: Option<String>,
+    ) -> Result<MaintenanceStep, ProtocolError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.run_maintenance_step(cursor.clone(), 1, Duration::from_millis(100)) {
+                Err(error)
+                    if error.code == ErrorCode::Busy && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
         }
     }
 
@@ -291,36 +318,39 @@ impl TestLogService {
                     )
                 });
         }
-        let status = self
+        let (worktree, repository_id, _) = self
             .registry
-            .repository_status(path, Some((caller.uid, caller.gid)))?;
-        let worktree = status
-            .worktrees
-            .iter()
-            .find(|worktree| worktree.worktree_id == status.worktree_id)
-            .map(|worktree| PathBuf::from(&worktree.worktree_path))
-            .ok_or_else(|| {
-                ProtocolError::new(
-                    ErrorCode::RepositoryNotFound,
-                    "the resolved worktree is not registered",
-                )
-            })?;
-        Ok((worktree, status.repository_id))
+            .observed_worktree(path, Some((caller.uid, caller.gid)))?;
+        Ok((worktree, repository_id))
     }
 }
 
 fn push_maintenance_error(
     errors: &mut Vec<MaintenanceError>,
-    total: &mut usize,
-    repository_id: String,
+    repository_id: &str,
+    worktree_id: &str,
+    stage: &'static str,
+    reason: &'static str,
 ) {
-    *total = total.saturating_add(1);
     if errors.len() < MAX_MAINTENANCE_ERRORS {
         errors.push(MaintenanceError {
-            repository_id,
-            code: ErrorCode::TestLogUnavailable.to_string(),
+            repository_id: repository_id.into(),
+            code: maintenance_error_code(worktree_id, stage, reason),
         });
     }
+}
+
+fn maintenance_error_code(worktree_id: &str, stage: &'static str, reason: &'static str) -> String {
+    // Keep the durable code bounded even for imported legacy identifiers.
+    let target = if worktree_id.len() == 17
+        && worktree_id.starts_with('w')
+        && worktree_id[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        worktree_id
+    } else {
+        "unknown"
+    };
+    format!("test_log_unavailable.{stage}.{reason}.{target}")
 }
 
 pub(crate) fn active_run_id(worktree: &Path) -> Result<Option<String>, LogQueryError> {
@@ -593,6 +623,49 @@ mod tests {
             retention.last_cleanup_error_code.as_deref(),
             Some("test_log_unavailable")
         );
+        let failure = retention.last_cleanup_failure.unwrap();
+        assert_eq!(failure.stage, "worktree");
+        assert_eq!(failure.reason, "unsafe_path");
+        assert!(failure.recovery.contains("registration"));
+        assert!(
+            !serde_json::to_string(&failure)
+                .unwrap()
+                .contains(temporary.path().to_str().unwrap())
+        );
+        std::fs::remove_file(&unsafe_path).unwrap();
+        let current = unsafe_path.join(".devcoordinator/test/current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("summary.json"), "malformed").unwrap();
+        service.drain_maintenance_for_test().unwrap();
+        let failure = service.retention().unwrap().last_cleanup_failure.unwrap();
+        assert_eq!(failure.stage, "active_run");
+        assert_eq!(failure.reason, "malformed");
+        assert!(
+            current.join("summary.json").exists(),
+            "unknown evidence must be preserved"
+        );
+        std::fs::write(
+            current.join("summary.json"),
+            r#"{"status":"passed","run_id":"t20260903T120000Z-abcd"}"#,
+        )
+        .unwrap();
+        service.drain_maintenance_for_test().unwrap();
+        let recovered = service.retention().unwrap();
+        assert!(recovered.last_cleanup_error_code.is_none());
+        assert!(recovered.last_cleanup_failure.is_none());
+
+        // A live evidence writer defers cleanup. Its lock must not turn
+        // into a silent retry loop or a permanent catalogue failure.
+        std::fs::create_dir_all(unsafe_path.join(".devcoordinator/test/logs")).unwrap();
+        let held = devcoordinator2_executor_core::log_query::lock_retention(&unsafe_path).unwrap();
+        let delayed = service.run_maintenance_step(None, 1, Duration::from_millis(100));
+        assert!(matches!(delayed, Err(error) if error.code == ErrorCode::Busy));
+        let delayed = service.retention().unwrap().last_cleanup_failure.unwrap();
+        assert_eq!(delayed.stage, "empty_containers");
+        assert_eq!(delayed.reason, "busy");
+        drop(held);
+        service.drain_maintenance_for_test().unwrap();
+        assert!(service.retention().unwrap().last_cleanup_failure.is_none());
     }
 
     #[test]
@@ -821,9 +894,7 @@ mod tests {
                 Registry::new(database.clone()),
                 clock.clone(),
             );
-            let step = service
-                .run_maintenance_step(cursor, 1, Duration::from_millis(100))
-                .unwrap();
+            let step = service.retention_page_for_test(cursor).unwrap();
             assert!(step.visited_entries <= 64);
             assert!(step.processed_bytes <= 256 * 1024);
             assert!(step.report.errors.is_empty(), "{:?}", step.report.errors);

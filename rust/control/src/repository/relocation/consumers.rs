@@ -39,20 +39,37 @@ pub(super) struct DraftPolicy<'a> {
     pub preserve_inactive_finite_compose: bool,
 }
 
+impl<'a> DraftPolicy<'a> {
+    // Both passes over a new request use this policy. Pending receipts
+    // instead replay only the capabilities recorded when they were prepared.
+    pub(super) fn preparing(destination: &'a Path) -> Self {
+        Self {
+            enabled: true,
+            destination: Some(destination),
+            scoped_configuration: true,
+            pin_test_aliases: true,
+            allow_unbound_failed_process: true,
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) fn has_unbound_process_proof(consumers: &[RelocationConsumer]) -> bool {
+    consumers.iter().any(|consumer| {
+        consumer.components.iter().any(|component| {
+            component
+                .runtime_fields
+                .contains_key("unbound_process_absence")
+        })
+    })
+}
+
 pub(super) fn require_supported_transfer(
     copied: bool,
     consumers: &[RelocationConsumer],
 ) -> Result<(), ProtocolError> {
     super::compose_rebind::require_supported_copy(copied, consumers)?;
-    if copied
-        && consumers.iter().any(|consumer| {
-            consumer.components.iter().any(|component| {
-                component
-                    .runtime_fields
-                    .contains_key("unbound_process_absence")
-            })
-        })
-    {
+    if copied && has_unbound_process_proof(consumers) {
         return Err(blocked(
             "unbound failed-process history requires an inode-preserving same-volume relocation",
         ));
@@ -348,29 +365,6 @@ pub(super) fn collect_for_at(
         let specification: serde_json::Value = serde_json::from_str(&spec_json).map_err(|_| {
             DatabaseError::Domain(blocked("saved deployment specification is invalid"))
         })?;
-        if draft_policy.allow_unbound_failed_process {
-            if specification
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                != Some(name.as_str())
-                || specification
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(source.as_str())
-            {
-                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
-            }
-            let components = specification.get("components").ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is unavailable",
-                ))
-            })?;
-            crate::repository_config::decode_saved_components(components).map_err(|_| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is invalid",
-                ))
-            })?;
-        }
         let mut query = connection.prepare("SELECT number,path,commit_hash,dirty,fingerprint,state FROM generations WHERE deployment_id=$1 ORDER BY number")?;
         let generations = query
             .query_map([&deployment_id], |row| {
@@ -531,35 +525,11 @@ pub(super) fn collect_for_at(
                 ])),
             });
         }
+        // Historical recipes may be incomplete. First account for every
+        // path, origin, test input and native binding above. Only an affected
+        // deployment must pass the full saved-input and component checks.
         if !selected {
             continue;
-        }
-        if draft_policy.allow_unbound_failed_process
-            && owner_repository == repository_id
-            && owner_worktree == worktree_id
-            && state == "stopped"
-        {
-            if specification
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                != Some(name.as_str())
-                || specification
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(source.as_str())
-            {
-                return Err(blocked("saved deployment specification is unavailable; preserve its exact historical inputs").into());
-            }
-            let components = specification.get("components").ok_or_else(|| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is unavailable",
-                ))
-            })?;
-            crate::repository_config::decode_saved_components(components).map_err(|_| {
-                DatabaseError::Domain(blocked(
-                    "saved deployment component specification is invalid",
-                ))
-            })?;
         }
         if state != "stopped" {
             return Err(blocked(

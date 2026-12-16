@@ -90,6 +90,7 @@ struct World {
     cleanup_volumes: Vec<String>,
     cleanup_storage_mount_units: Vec<String>,
     project_runtime: Option<project_runtime::Runtime>,
+    successor_runtime: Option<project_runtime::Runtime>,
     cleanup_fixture_units: Vec<String>,
     builder_runtime: Option<tempfile::TempDir>,
     isolated_docker_network: Option<String>,
@@ -238,6 +239,7 @@ impl World {
             cleanup_volumes: Vec::new(),
             cleanup_storage_mount_units: Vec::new(),
             project_runtime: None,
+            successor_runtime: None,
             cleanup_fixture_units: Vec::new(),
             builder_runtime: None,
             isolated_docker_network: None,
@@ -478,8 +480,23 @@ impl World {
 
     fn write_owned(&self, relative: &str, content: impl AsRef<[u8]>) -> Result<(), String> {
         let path = self.repo.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        if let Some(parent) = path.parent()
+            && !parent.try_exists().map_err(|error| error.to_string())?
+        {
+            // With umask 077 a root-created parent would hide the caller's own
+            // files from Git. Leave existing fixture directory owners alone.
+            run_as(
+                self.harness.caller_uid,
+                self.harness.caller_gid,
+                &self.repo,
+                "/usr/bin/mkdir",
+                &[
+                    "-p",
+                    "--",
+                    parent.to_str().ok_or("invalid fixture directory")?,
+                ],
+                &self.base,
+            )?;
         }
         fs::write(&path, content).map_err(|error| error.to_string())?;
         chown_path(&path, self.harness.caller_uid, self.harness.caller_gid)
@@ -723,10 +740,13 @@ impl World {
                 failures.push(error);
             }
         }
-        if let Some(runtime) = self.project_runtime.take()
-            && let Err(error) = runtime.cleanup(&self.base)
+        for runtime in [self.project_runtime.take(), self.successor_runtime.take()]
+            .into_iter()
+            .flatten()
         {
-            failures.push(error);
+            if let Err(error) = runtime.cleanup(&self.base) {
+                failures.push(error);
+            }
         }
         for volume in std::mem::take(&mut self.cleanup_volumes) {
             let output = Command::new("docker")
@@ -7638,6 +7658,10 @@ fn cases() -> Vec<Case> {
         (
             "legacy_first_apply_preservation",
             project_runtime::legacy_first_apply_preservation,
+        ),
+        (
+            "legacy_process_retirement",
+            project_runtime::legacy_process_retirement,
         ),
         (
             "exact_candidate_keeps_data_route_and_rollback",

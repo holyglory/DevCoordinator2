@@ -3037,6 +3037,40 @@
             ],
             "type": "string"
           },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
+          },
           "SpaceChange": {
             "additionalProperties": false,
             "properties": {
@@ -3115,6 +3149,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "scan_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at_ms": {
             "format": "uint64",
@@ -3289,6 +3333,40 @@
             ],
             "type": "string"
           },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
+          },
           "SpaceChange": {
             "additionalProperties": false,
             "properties": {
@@ -3367,6 +3445,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "scan_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at_ms": {
             "format": "uint64",
@@ -3917,6 +4005,40 @@
             ],
             "type": "string"
           },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
+          },
           "SpaceChange": {
             "additionalProperties": false,
             "properties": {
@@ -3995,6 +4117,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "scan_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at_ms": {
             "format": "uint64",
@@ -5231,6 +5363,40 @@
             ],
             "type": "string"
           },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
+          },
           "SpaceChange": {
             "additionalProperties": false,
             "properties": {
@@ -5309,6 +5475,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "scan_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at_ms": {
             "format": "uint64",
@@ -5463,6 +5639,40 @@
             ],
             "type": "string"
           },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
+          },
           "SpaceChange": {
             "additionalProperties": false,
             "properties": {
@@ -5541,6 +5751,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "scan_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at_ms": {
             "format": "uint64",
@@ -5695,6 +5915,40 @@
             ],
             "type": "string"
           },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
+          },
           "SpaceChange": {
             "additionalProperties": false,
             "properties": {
@@ -5773,6 +6027,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "scan_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "started_at_ms": {
             "format": "uint64",
@@ -5997,6 +6261,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -6038,6 +6312,40 @@
               "failed"
             ],
             "type": "string"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
           },
           "SpaceChange": {
             "additionalProperties": false,
@@ -16038,6 +16346,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -16171,6 +16489,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "git_commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "phase": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "targets_done": {
                 "format": "uint32",
                 "minimum": 0,
@@ -16187,6 +16516,40 @@
               "targets_done",
               "bytes_hashed",
               "entries_hashed"
+            ],
+            "type": "object"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
             ],
             "type": "object"
           },
@@ -16597,6 +16960,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -16730,6 +17103,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "git_commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "phase": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "targets_done": {
                 "format": "uint32",
                 "minimum": 0,
@@ -16746,6 +17130,40 @@
               "targets_done",
               "bytes_hashed",
               "entries_hashed"
+            ],
+            "type": "object"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
             ],
             "type": "object"
           },
@@ -17156,6 +17574,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -17289,6 +17717,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "git_commands": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "phase": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "targets_done": {
                 "format": "uint32",
                 "minimum": 0,
@@ -17305,6 +17744,40 @@
               "targets_done",
               "bytes_hashed",
               "entries_hashed"
+            ],
+            "type": "object"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
             ],
             "type": "object"
           },
@@ -17751,6 +18224,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -17792,6 +18275,40 @@
               "failed"
             ],
             "type": "string"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
           },
           "SpaceChange": {
             "additionalProperties": false,
@@ -18048,6 +18565,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -18089,6 +18616,40 @@
               "failed"
             ],
             "type": "string"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
           },
           "SpaceChange": {
             "additionalProperties": false,
@@ -18345,6 +18906,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "scan_progress": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ScanProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "started_at_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -18386,6 +18957,40 @@
               "failed"
             ],
             "type": "string"
+          },
+          "ScanProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "last_success_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "phase": {
+                "description": "Current step of an active scan. No paths or native cursor contents.",
+                "type": "string"
+              },
+              "retry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "steps_completed": {
+                "description": "Completed maintenance slices in the current worker attempt.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "steps_completed"
+            ],
+            "type": "object"
           },
           "SpaceChange": {
             "additionalProperties": false,
@@ -24287,7 +24892,7 @@
           }
         ]
       },
-      "description": "Explain whether governed test admission is open or draining.",
+      "description": "Show governed test admission, active runs and available start request slots.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -24341,6 +24946,15 @@
           "safe_to_continue": {
             "type": "boolean"
           },
+          "start_request_slots_available": {
+            "description": "Immediate request capacity. Observing a slot does not reserve it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "state": {
             "type": "string"
           }
@@ -24377,7 +24991,7 @@
           }
         ]
       },
-      "description": "Wait until governed test admission reopens or a deadline expires.",
+      "description": "Wait for open admission and an available test start request slot, up to a deadline.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -24446,6 +25060,15 @@
           },
           "safe_to_continue": {
             "type": "boolean"
+          },
+          "start_request_slots_available": {
+            "description": "Immediate request capacity. Observing a slot does not reserve it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "state": {
             "type": "string"
@@ -25552,6 +26175,7 @@
             "enum": [
               "operator_cancelled",
               "memory_pressure",
+              "storage_exhausted",
               "superseded",
               "timed_out",
               "interrupted"
@@ -27319,6 +27943,7 @@
             "enum": [
               "operator_cancelled",
               "memory_pressure",
+              "storage_exhausted",
               "superseded",
               "timed_out",
               "interrupted"
@@ -29986,6 +30611,26 @@
               "case_depth"
             ],
             "type": "object"
+          },
+          "RetentionFailure": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "recovery": {
+                "type": "string"
+              },
+              "stage": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage",
+              "reason",
+              "recovery"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -30016,6 +30661,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "last_cleanup_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RetentionFailure"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "max_age_seconds": {
@@ -30141,6 +30796,26 @@
               "case_depth"
             ],
             "type": "object"
+          },
+          "RetentionFailure": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "recovery": {
+                "type": "string"
+              },
+              "stage": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage",
+              "reason",
+              "recovery"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -30171,6 +30846,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "last_cleanup_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RetentionFailure"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "max_age_seconds": {
@@ -32441,7 +33126,7 @@
       "transport": {
         "longRunning": false,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": 20
       }
     },
     {
@@ -32634,7 +33319,7 @@
       "transport": {
         "longRunning": false,
         "passiveWait": false,
-        "responseTimeoutSeconds": 10
+        "responseTimeoutSeconds": 20
       }
     },
     {
@@ -36908,6 +37593,7 @@
             "enum": [
               "operator_cancelled",
               "memory_pressure",
+              "storage_exhausted",
               "superseded",
               "timed_out",
               "interrupted"
@@ -38268,6 +38954,7 @@
             "enum": [
               "operator_cancelled",
               "memory_pressure",
+              "storage_exhausted",
               "superseded",
               "timed_out",
               "interrupted"
@@ -40057,7 +40744,7 @@
           }
         ]
       },
-      "description": "List visible deployments.",
+      "description": "List recorded deployment states and inventory observations. Use deployment.status for live state.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -40177,6 +40864,10 @@
               "state": {
                 "type": "string"
               },
+              "state_basis": {
+                "$ref": "#/$defs/DeploymentStateBasis",
+                "default": "recorded"
+              },
               "ttl_expires_at": {
                 "type": [
                   "string",
@@ -40206,6 +40897,20 @@
               "observed"
             ],
             "type": "string"
+          },
+          "DeploymentStateBasis": {
+            "oneOf": [
+              {
+                "const": "recorded",
+                "description": "Last committed deployment operation. Use deployment.status for live state.",
+                "type": "string"
+              },
+              {
+                "const": "observed",
+                "description": "Most recent runtime inventory observation, at updated_at.",
+                "type": "string"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -45605,8 +46310,34 @@
           }
         ]
       },
-      "description": "Remove a deployment with an explicit data outcome.",
+      "description": "Remove a deployment or retire an exact superseded process while keeping data.",
       "inputSchema": {
+        "$defs": {
+          "SupersededDeployment": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_generation": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "successor_deployment_id": {
+                "type": "string"
+              },
+              "successor_generation": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_generation",
+              "successor_deployment_id",
+              "successor_generation"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -45633,6 +46364,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "retire_superseded": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SupersededDeployment"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -45763,6 +46504,20 @@
               "observed"
             ],
             "type": "string"
+          },
+          "DeploymentStateBasis": {
+            "oneOf": [
+              {
+                "const": "recorded",
+                "description": "Last committed deployment operation. Use deployment.status for live state.",
+                "type": "string"
+              },
+              {
+                "const": "observed",
+                "description": "Most recent runtime inventory observation, at updated_at.",
+                "type": "string"
+              }
+            ]
           },
           "HealthHost": {
             "additionalProperties": false,
@@ -46047,6 +46802,10 @@
               },
               "state": {
                 "type": "string"
+              },
+              "state_basis": {
+                "$ref": "#/$defs/DeploymentStateBasis",
+                "default": "recorded"
               },
               "ttl_expires_at": {
                 "type": [
@@ -46874,6 +47633,10 @@
               "state": {
                 "type": "string"
               },
+              "state_basis": {
+                "$ref": "#/$defs/DeploymentStateBasis",
+                "default": "recorded"
+              },
               "ttl_expires_at": {
                 "type": [
                   "string",
@@ -46903,6 +47666,20 @@
               "observed"
             ],
             "type": "string"
+          },
+          "DeploymentStateBasis": {
+            "oneOf": [
+              {
+                "const": "recorded",
+                "description": "Last committed deployment operation. Use deployment.status for live state.",
+                "type": "string"
+              },
+              {
+                "const": "observed",
+                "description": "Most recent runtime inventory observation, at updated_at.",
+                "type": "string"
+              }
+            ]
           },
           "HealthHost": {
             "additionalProperties": false,
@@ -55105,7 +55882,8 @@
           "outcome_limit": {
             "default": null,
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 50,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -55160,7 +55938,8 @@
               "outcome_limit": {
                 "default": null,
                 "format": "uint32",
-                "minimum": 0,
+                "maximum": 50,
+                "minimum": 1,
                 "type": [
                   "integer",
                   "null"
@@ -56371,8 +57150,8 @@
           "limit": {
             "default": 10,
             "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
+            "maximum": 10,
+            "minimum": 1,
             "type": "integer"
           },
           "record_id": {
@@ -56411,8 +57190,8 @@
               "limit": {
                 "default": 10,
                 "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
+                "maximum": 10,
+                "minimum": 1,
                 "type": "integer"
               },
               "record_id": {
@@ -56484,6 +57263,7 @@
             "type": "object"
           },
           "Disposition": {
+            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
             "enum": [
               "proposed",
               "applied",
@@ -56511,6 +57291,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -56805,7 +57586,8 @@
           "outcome_limit": {
             "default": null,
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 50,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -56842,7 +57624,8 @@
               "outcome_limit": {
                 "default": null,
                 "format": "uint32",
-                "minimum": 0,
+                "maximum": 50,
+                "minimum": 1,
                 "type": [
                   "integer",
                   "null"
@@ -56961,6 +57744,7 @@
             "type": "string"
           },
           "Disposition": {
+            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
             "enum": [
               "proposed",
               "applied",
@@ -57011,6 +57795,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -59309,13 +60094,14 @@
           "limit": {
             "default": 10,
             "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
+            "maximum": 10,
+            "minimum": 1,
             "type": "integer"
           },
           "offset": {
             "default": 0,
             "format": "uint32",
+            "maximum": 100000,
             "minimum": 0,
             "type": "integer"
           },
@@ -59327,7 +60113,8 @@
           },
           "outcome_limit": {
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 50,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -59379,13 +60166,14 @@
               "limit": {
                 "default": 10,
                 "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
+                "maximum": 10,
+                "minimum": 1,
                 "type": "integer"
               },
               "offset": {
                 "default": 0,
                 "format": "uint32",
+                "maximum": 100000,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -59397,7 +60185,8 @@
               },
               "outcome_limit": {
                 "format": "uint32",
-                "minimum": 0,
+                "maximum": 50,
+                "minimum": 1,
                 "type": [
                   "integer",
                   "null"
@@ -59536,6 +60325,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -60881,6 +61671,7 @@
             "type": "object"
           },
           "Disposition": {
+            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
             "enum": [
               "proposed",
               "applied",
@@ -60908,6 +61699,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -61158,6 +61950,7 @@
                 "type": "object"
               },
               "Disposition": {
+                "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
                 "enum": [
                   "proposed",
                   "applied",
@@ -61185,6 +61978,7 @@
                     "$ref": "#/$defs/EvidenceKind"
                   },
                   "reference": {
+                    "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                     "type": "string"
                   }
                 },
@@ -61437,6 +62231,7 @@
             "type": "object"
           },
           "Disposition": {
+            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
             "enum": [
               "proposed",
               "applied",
@@ -61464,6 +62259,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -61706,13 +62502,14 @@
           "limit": {
             "default": 10,
             "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
+            "maximum": 10,
+            "minimum": 1,
             "type": "integer"
           },
           "offset": {
             "default": 0,
             "format": "uint32",
+            "maximum": 100000,
             "minimum": 0,
             "type": "integer"
           },
@@ -61742,13 +62539,14 @@
               "limit": {
                 "default": 10,
                 "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
+                "maximum": 10,
+                "minimum": 1,
                 "type": "integer"
               },
               "offset": {
                 "default": 0,
                 "format": "uint32",
+                "maximum": 100000,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -61820,6 +62618,7 @@
             "type": "object"
           },
           "Disposition": {
+            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
             "enum": [
               "proposed",
               "applied",
@@ -61847,6 +62646,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -62188,6 +62988,7 @@
             "type": "object"
           },
           "Disposition": {
+            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
             "enum": [
               "proposed",
               "applied",
@@ -62215,6 +63016,7 @@
                 "$ref": "#/$defs/EvidenceKind"
               },
               "reference": {
+                "description": "For run evidence, use the complete worktree_id/run_id from review.prepare.",
                 "type": "string"
               }
             },
@@ -63029,13 +63831,14 @@
           "limit": {
             "default": 10,
             "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
+            "maximum": 10,
+            "minimum": 1,
             "type": "integer"
           },
           "offset": {
             "default": 0,
             "format": "uint32",
+            "maximum": 100000,
             "minimum": 0,
             "type": "integer"
           },
@@ -63059,13 +63862,14 @@
               "limit": {
                 "default": 10,
                 "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
+                "maximum": 10,
+                "minimum": 1,
                 "type": "integer"
               },
               "offset": {
                 "default": 0,
                 "format": "uint32",
+                "maximum": 100000,
                 "minimum": 0,
                 "type": "integer"
               },

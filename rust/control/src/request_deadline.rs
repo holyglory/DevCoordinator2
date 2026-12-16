@@ -17,12 +17,37 @@ pub(crate) struct WaitDeadline {
 #[derive(Clone)]
 pub struct WaitContext {
     gate: Arc<tokio::sync::Semaphore>,
+    start_slots: Option<Arc<tokio::sync::Semaphore>>,
     deadline: Option<WaitDeadline>,
 }
 
 impl WaitContext {
     pub(crate) fn new(gate: Arc<tokio::sync::Semaphore>, deadline: Option<WaitDeadline>) -> Self {
-        Self { gate, deadline }
+        Self {
+            gate,
+            start_slots: None,
+            deadline,
+        }
+    }
+
+    pub(crate) fn with_start_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.start_slots = Some(slots);
+        self
+    }
+
+    /// Observe the same intake lane as test.start/retry. Never hold a slot
+    /// while checking the lease, doing I/O, or returning to the caller.
+    pub(crate) async fn wait_for_start_slot(&self) -> Result<Option<u32>, ProtocolError> {
+        let Some(slots) = &self.start_slots else {
+            return Ok(None);
+        };
+        let _slot = slots.acquire().await.map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::DaemonUnavailable,
+                "test start lane is unavailable",
+            )
+        })?;
+        Ok(Some(slots.available_permits() as u32 + 1))
     }
 
     pub async fn blocking<T: Send + 'static>(

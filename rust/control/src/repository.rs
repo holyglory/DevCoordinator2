@@ -342,11 +342,13 @@ impl Registry {
         }).map_err(database_error)
     }
 
-    pub fn repository_status(
+    /// Validate one registered checkout for a read without enumerating other
+    /// repositories, refreshing timestamps or allocating native identity pins.
+    pub(crate) fn observed_worktree(
         &self,
         path: &Path,
         run_as: Option<(u32, u32)>,
-    ) -> Result<RepositoryStatus, ProtocolError> {
+    ) -> Result<(PathBuf, String, String), ProtocolError> {
         validate_absolute_path(path)?;
         let selected_path = if let Some(alias) = self.historical_path(path)? {
             PathBuf::from(alias.worktree_path)
@@ -360,17 +362,45 @@ impl Registry {
             )
         })?;
         let (repository_id, worktree_id) = self.observed_identity_for_info(&info)?;
-        let listed = self.list_repositories(true)?;
-        let repository = listed
-            .repositories
-            .into_iter()
-            .find(|repository| repository.repository_id == repository_id)
-            .ok_or_else(|| {
-                ProtocolError::new(
-                    ErrorCode::RepositoryNotFound,
-                    format!("no registered repository contains {}", path.display()),
-                )
-            })?;
+        Ok((info.worktree_root, repository_id, worktree_id))
+    }
+
+    pub fn repository_status(
+        &self,
+        path: &Path,
+        run_as: Option<(u32, u32)>,
+    ) -> Result<RepositoryStatus, ProtocolError> {
+        let (_, repository_id, worktree_id) = self.observed_worktree(path, run_as)?;
+        let repository =
+            self.database
+                .read_transaction(|connection| {
+                    let Some(mut repository) = connection.query_row(
+                "SELECT repository_id,root_path,display_name,registered_at,last_seen_at,
+                  archived_at,archived_by_uid,archive_note,merged_into_repository_id
+                 FROM repositories WHERE repository_id=$1",
+                [&repository_id], repository_list_row,
+            ).optional()? else { return Ok(None) };
+                    repository.worktrees = connection
+                        .prepare(
+                            "SELECT worktree_id,worktree_path FROM worktrees
+                 WHERE repository_id=$1 ORDER BY registered_at,worktree_id",
+                        )?
+                        .query_map([&repository_id], |row| {
+                            Ok(Worktree {
+                                worktree_id: row.get(0)?,
+                                worktree_path: row.get(1)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(Some(repository))
+                })
+                .map_err(database_error)?
+                .ok_or_else(|| {
+                    ProtocolError::new(
+                        ErrorCode::RepositoryNotFound,
+                        format!("no registered repository contains {}", path.display()),
+                    )
+                })?;
         Ok(RepositoryStatus {
             repository_id: repository.repository_id,
             root_path: repository.root_path,

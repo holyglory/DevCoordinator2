@@ -28,7 +28,16 @@ pub struct ReviewProgress {
     pub targets_done: u32,
     pub bytes_hashed: u64,
     pub entries_hashed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "no_commands")]
+    pub git_commands: u64,
     pub current_worktree_id: Option<String>,
+}
+
+// Keep the initial request digest identical for pre-upgrade retries.
+fn no_commands(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize, Deserialize)]

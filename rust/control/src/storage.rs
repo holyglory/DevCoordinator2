@@ -337,6 +337,9 @@ pub struct StorageService {
     pub(crate) wake: Arc<Notify>,
     build_requested: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) discovery_requested: Arc<std::sync::atomic::AtomicBool>,
+    // Per-worker observations only. A resumed scan starts a fresh attempt.
+    // Never hold this lock while reading the database or walking a root.
+    scan_progress: Arc<std::sync::Mutex<BTreeMap<String, api::ScanProgress>>>,
     pub(crate) maintenance_scheduler:
         Arc<std::sync::Mutex<std::sync::Weak<crate::maintenance::Scheduler>>>,
 }
@@ -371,6 +374,7 @@ impl StorageService {
             wake: Arc::new(Notify::new()),
             build_requested: Arc::default(),
             discovery_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scan_progress: Arc::default(),
             maintenance_scheduler: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
         }
     }
@@ -401,6 +405,11 @@ impl StorageService {
         self.discovery_requested
             .store(true, std::sync::atomic::Ordering::Release);
         self.wake.notify_one();
+    }
+
+    pub(crate) fn deployment_removed(&self) {
+        self.request_discovery();
+        self.request_build_check();
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -1123,7 +1132,18 @@ impl StorageService {
                 .map_err(DatabaseError::from)
             })
             .map_err(db_error)?;
-        parse(&value.ok_or_else(|| not_found("job_not_found"))?)
+        let mut job: api::Job = parse(&value.ok_or_else(|| not_found("job_not_found"))?)?;
+        if job.kind == "scan" && matches!(job.state, api::JobState::Running) {
+            job.scan_progress = Some(
+                self.scan_progress
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .get(&job.job_id)
+                    .cloned()
+                    .unwrap_or_else(worker::initial_progress),
+            );
+        }
+        Ok(job)
     }
 
     pub fn cancel(&self, p: api::JobReference, caller: &Caller) -> Result<api::Job, ProtocolError> {
@@ -1141,10 +1161,12 @@ impl StorageService {
                     .optional()?
                     .ok_or_else(|| DatabaseError::Domain(not_found("job_not_found")))?;
                 let mut job: api::Job = parse(&value).map_err(DatabaseError::Domain)?;
+                let retry = matches!(job.state, api::JobState::Cancelled);
                 match job.state {
-                    api::JobState::Queued => {
-                        job.state = api::JobState::Cancelled;
-                        job.completed_at_ms = Some(now);
+                    api::JobState::Queued | api::JobState::Cancelled => {
+                        // Retrying also completes any pre-upgrade cancellation
+                        // interrupted between its state and receipt writes.
+                        Self::complete_cancellation(c, &mut job, now)?;
                     }
                     api::JobState::Running => job.state = api::JobState::Cancelling,
                     _ => return Ok(job),
@@ -1157,13 +1179,15 @@ impl StorageService {
                         p.job_id
                     ],
                 )?;
-                change(c, None, "cancel", &actor, now, "{}")?;
+                if !retry {
+                    change(c, None, "cancel", &actor, now, "{}")?;
+                }
                 Ok(job)
             })
             .map_err(db_error)?;
         if matches!(job.state, api::JobState::Cancelled) {
-            self.finish(&job.job_id, api::JobState::Cancelled, None)?;
-            return self.job(&job.job_id);
+            self.publish(&job, "finished");
+            return Ok(job);
         }
         self.wake.notify_one();
         Ok(job)
@@ -1290,6 +1314,7 @@ impl StorageService {
             receipts: Vec::new(),
             reclaimed_bytes: 0,
             unmeasured_items: 0,
+            scan_progress: None,
             error_code: None,
         };
         let value = json(&job)?;
@@ -1497,21 +1522,6 @@ impl StorageService {
             if changed!=1 {return Err(DatabaseError::Domain(conflict("artifact_changed")));}
             change(c,Some(&id),&kind,&actor,now,"{}")?;Ok(())
         }).map_err(db_error)
-    }
-
-    pub(crate) fn save_job(&self, job: &api::Job) -> Result<(), ProtocolError> {
-        let id = job.job_id.clone();
-        let state = atom(&job.state);
-        let value = json(job)?;
-        self.database
-            .call(move |c| {
-                c.execute(
-                    "UPDATE storage_jobs SET state=$1,job_json=$2 WHERE job_id=$3",
-                    crate::database::params![state, value, id],
-                )?;
-                Ok(())
-            })
-            .map_err(db_error)
     }
 
     #[cfg(test)]

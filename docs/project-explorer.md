@@ -12,6 +12,16 @@ GitHub observation. A failed refresh leaves the last successful observation
 visible with its age and failure. Unknown space and remote preservation remain
 unknown rather than appearing as zero bytes or a successful backup.
 
+A local refresh publishes the complete Git branch and checkout list before
+inspecting individual copies. Each copy's storage limit applies to its own
+files and associated outputs. An unavailable copy remains protected while
+other copies finish. For a partial result, check the first failed observation
+in `project.job.status` and the error on each affected source. Resolve the
+reported access, registration or inventory problem and retry
+`project.refresh` with a new `idempotency_key`. If a local branch moves
+before its commit history is refreshed, update the project inventory first
+and then request the history again.
+
 ## Using the Console
 
 Choose **Projects**, then a project. **Copies** connects each branch to its local
@@ -43,14 +53,31 @@ approval. Possible loss requires an administrator's explicit approval of the
 listed effect and observed content; a changed target invalidates that approval.
 Hard protections cannot be overridden through data-loss approval.
 
-Inspection is a durable background job. Its progress reports completed copies,
-entries and bytes inspected; cancelling a review does not remove files. Reloading
+Inspection is a durable background job. Its progress reports the current phase,
+Git commands run, completed copies, entries and bytes inspected. Git history
+checks can advance while file counts stay unchanged. Cancelling a review
+leaves the files intact. Reloading
 the Console resumes the pending review. Approval binds the completed plan, and
 the removal worker rechecks the exact content before deleting anything.
 An otherwise clean, pushed checkout can still contain unpublished commits in
 its recovery history. Those commits require the same explicit loss approval.
 For linked worktrees, the review distinguishes their private history from the
 shared Git history that remains available in other copies.
+
+Checkout review recognizes the original public Console authentication
+translations from commit `8a2927a`. The complete version-1 manifest and all
+47 `console/locales/<locale>/auth.json` files must match the reviewed paths
+and bytes in the published commit, Git index and working copy. A missing,
+modified, linked or unverified file invalidates the proof. Other `auth.json`
+files remain protected even when committed. This exception only applies to
+reviewed checkout removal. It grants no automatic cleanup permission.
+
+When reviewing one linked checkout, another branch can advance while the
+selected copy and its recovery evidence stay unchanged. The worker checks
+preservation again before removal. A refusal identifies a change to the
+selected head, index, working tree status, worktree membership, history or
+preservation evidence. Inspect that change before requesting a fresh plan.
+Independent clones and batches retain their full inventory checks.
 
 Reviews share capacity with tests. After a long wait, one review can use a
 bounded turn for several small steps. It gives up the slot when the host pauses
@@ -359,6 +386,14 @@ missing input, active reader, or ambiguous schema remains protected. Existing
 receipts keep their prior unloaded-unit behavior.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
+
+Before a move, the Coordinator checks which deployments use the checkout,
+including their retained generations, source origins, settings and running
+processes. It validates the saved recipe for each affected deployment.
+Incomplete settings from an unrelated deployment do not block the move.
+Older pending moves with an unapplied draft still require the same deployment
+and secret directories. The service unit prefix must also match when the move
+relies on proof that no process was running under that prefix.
 
 New parent-rename receipts can preserve a previously uninspected historical
 checkout record whose folder contains only verified terminal governed-test data.

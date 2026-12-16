@@ -567,6 +567,15 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
     let unavailable_job = drain_refresh(&service, &status.project.project_id, "unavailable-copy");
     fs::set_permissions(&unavailable, permissions).unwrap();
     assert_eq!(unavailable_job.state, "partial");
+    let reason = unavailable_job.error.as_deref().unwrap();
+    assert!(
+        reason.contains("project-alpha") && reason.contains("checkout"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("retry") && !reason.contains("unavailable-snapshot"),
+        "{reason}"
+    );
     let partial = service
         .status(reference(&status.project.project_id), &caller())
         .unwrap();
@@ -877,6 +886,26 @@ fn remote_pages_persist_and_keep_source_failures_independent() {
     assert_eq!(github.job_id, job.job_id);
     assert_eq!(github.state, "fresh");
     assert!(github.last_success.is_some());
+    // A later local failure must not replace the independently observed
+    // GitHub receipt with a job that never contacted the remote.
+    let restored_permissions = fs::metadata(&snapshot).unwrap().permissions();
+    fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o000)).unwrap();
+    let local_attempt = drain_refresh(&service, project, "local-after-remote");
+    fs::set_permissions(&snapshot, restored_permissions).unwrap();
+    assert_eq!(local_attempt.state, "partial");
+    let local_status = service.status(reference(project), &caller()).unwrap();
+    let source = local_status
+        .repositories
+        .iter()
+        .find(|row| row.repository_id == "project-alpha")
+        .unwrap();
+    assert!(
+        source
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("inspection"))
+    );
+    assert_eq!(source.github_observation.as_ref(), Some(github));
     let unavailable = observed
         .repositories
         .iter()
@@ -1165,6 +1194,43 @@ fn commit_pages_keep_root_parents_and_continue_beyond_two_hundred() {
     assert_eq!(end.commits.len(), 5);
     assert!(end.next_cursor.is_none());
     assert!(end.commits.last().unwrap().parents.is_empty());
+
+    // A cached branch head remains a valid commit even after the local
+    // branch advances. Do not report the old history as newly refreshed.
+    git(
+        &fixture.repository,
+        &["commit", "--allow-empty", "-qm", "advance"],
+    );
+    let stale = service
+        .refresh_commits_page(
+            api::CommitRefresh {
+                project_id: status.project.project_id.clone(),
+                branch_id: branch.branch_id.clone(),
+                idempotency_key: "history-stale".into(),
+                cursor: None,
+            },
+            &caller(),
+        )
+        .unwrap();
+    service.refresh_step(&mut Budget::new(Duration::from_secs(10), 256, 1024 * 1024));
+    let failed = service
+        .job(
+            api::JobReference {
+                project_id: status.project.project_id.clone(),
+                job_id: stale.job_id,
+            },
+            &caller(),
+        )
+        .unwrap();
+    assert_eq!(failed.state, "failed");
+    assert!(failed.error.as_deref().unwrap().contains("project.refresh"));
+    drain(&service, &status.project.project_id, "inventory-updated");
+    let advanced = service
+        .status(reference(&status.project.project_id), &caller())
+        .unwrap();
+    let head = git(&fixture.repository, &["rev-parse", "HEAD"]);
+    assert_eq!(advanced.branches[0].head.as_deref(), Some(head.as_str()));
+    assert_eq!(advanced.checkouts[0].head.as_deref(), Some(head.as_str()));
 }
 
 #[test]
@@ -1587,6 +1653,27 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
         vec![source("project-alpha", &["project-alpha"])],
     );
     let configured_revision = status.project.revision;
+    // More than four unregistered copies exceed a single adoption step.
+    // A separate, pre-registered worktree must become visible in the same
+    // job while every deferred registration acquires its permanent ID.
+    for index in 0..6 {
+        let copy = fixture._temporary.path().join(format!("copy-{index}"));
+        git(
+            &fixture.repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("copy-{index}"),
+                copy.to_str().unwrap(),
+            ],
+        );
+    }
+    let registered = service
+        .registry
+        .register(&linked, caller().uid, caller().gid)
+        .unwrap();
     drain(&service, &status.project.project_id, "initial");
     let status = service
         .status(reference(&status.project.project_id), &caller())
@@ -1608,6 +1695,14 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
         .find(|c| c.branch_name.as_deref() == Some("feature"))
         .unwrap()
         .clone();
+    assert_eq!(checkout.worktree_id, registered.worktree_id);
+    assert_eq!(status.checkouts.len(), 8);
+    assert!(
+        status
+            .checkouts
+            .iter()
+            .all(|c| c.registration_state == "registered" && c.dirty == Some(false))
+    );
     assert_eq!(snapshot.lifecycle, "unreviewed");
     let job = service
         .refresh(
@@ -1839,6 +1934,19 @@ fn large_project_metadata_retains_bounded_pages_and_full_point_details() {
     let checkouts = service.checkouts(page(&project, 100), &caller()).unwrap();
     assert!(encoded_len(&checkouts) < 192 * 1024);
     assert!(!checkouts.checkouts.is_empty());
+
+    // A complete, valid ref inventory can be much larger than the normal
+    // command output preview, while still within the branch count limit.
+    let component = "z".repeat(220);
+    for index in 0..140 {
+        git(
+            &fixture.repository,
+            &["branch", &format!("{component}/{component}-{index:03}")],
+        );
+    }
+    drain(&service, &project, "many-refs");
+    let count = fixture.database.read(|c| c.query_row("SELECT count(*) FROM project_branch_observations WHERE project_id=$1 AND local_present",[&project],|r|r.get::<_,i64>(0)).map_err(DatabaseError::from)).unwrap();
+    assert_eq!(count, 141);
 }
 
 #[test]
@@ -2385,6 +2493,23 @@ fn artifact_associations_bind_retry_intent_ownership_and_real_external_bytes() {
         )
         .unwrap();
     assert!(alias_owner.has_other_owners);
+    // A project may have many other outputs under the same registered
+    // repository. A similarly named sibling is outside both checkouts,
+    // while an explicitly linked external allocation must still be counted.
+    fixture.database.transaction(|c| {
+        c.execute(
+            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+             SELECT 'other-'||n,repository_id,kind,revision,
+                jsonb_set(jsonb_set(jsonb_set(record_json,
+                  '{artifact,artifact_id}',to_jsonb('other-'||n)),
+                  '{resource_key}',to_jsonb('other-key-'||n)),
+                  '{locator,path}',to_jsonb($1::text||'-sibling/'||n)),1
+             FROM storage_artifacts CROSS JOIN generate_series(1,4097) AS n
+             WHERE artifact_id='external-artifact'",
+            [fixture.repository.to_str().unwrap()],
+        )?;
+        Ok(())
+    }).unwrap();
     drain(&service, &project, "artifact-accounting");
     assert_eq!(
         service
@@ -2604,5 +2729,37 @@ fn artifact_associations_bind_retry_intent_ownership_and_real_external_bytes() {
             .artifact_ids
             .iter()
             .any(|id| id == "refresh-concurrent-artifact")
+    );
+    // Keep the bound for a single genuinely oversized target. It comes
+    // before the primary in path order and must not hide that later status.
+    fixture.database.call(|c| {
+        c.execute(
+            "UPDATE storage_artifacts SET record_json=jsonb_set(record_json,
+             '{locator,path}',to_jsonb($1::text||'/'||artifact_id)) WHERE artifact_id LIKE 'other-%'",
+            [linked.to_str().unwrap()],
+        )?;
+        Ok(())
+    }).unwrap();
+    fs::write(fixture.repository.join("new-local-file"), "present").unwrap();
+    let failed = drain_refresh(&service, &project, "one-oversized-target");
+    assert_eq!(failed.state, "partial");
+    let error = failed.error.unwrap();
+    assert!(
+        error.contains(&feature.worktree_id) && error.contains("storage"),
+        "{error}"
+    );
+    let latest = service.status(reference(&project), &caller()).unwrap();
+    let affected = latest
+        .checkouts
+        .iter()
+        .find(|row| row.worktree_id == feature.worktree_id)
+        .unwrap();
+    assert!(!affected.can_remove);
+    assert!(affected.local_bytes.is_none());
+    assert!(
+        latest
+            .checkouts
+            .iter()
+            .any(|row| row.role == "primary" && row.dirty == Some(true))
     );
 }

@@ -44,6 +44,8 @@ pub enum TestStateError {
     Invalid(String),
     #[error("governed-test filesystem operation failed: {0}")]
     Filesystem(String),
+    #[error("governed test storage has no writable space or quota")]
+    StorageExhausted,
     #[error("governed-test JSON is invalid: {0}")]
     Json(String),
 }
@@ -222,6 +224,22 @@ impl TestRunStore {
         Ok((metadata.uid(), metadata.gid()))
     }
 
+    /// Do not replace a current run just to discover that no new test
+    /// metadata can be written. Inspect the nearest existing storage root.
+    pub(crate) fn check_start_storage(&self, worktree: &Path) -> Result<(), TestStateError> {
+        let mut directory = open_worktree(worktree)?;
+        for name in [".devcoordinator", "test", "logs", "runs"] {
+            let Some(child) = open_chain(&directory, &[name])? else {
+                return check_free_space(&directory);
+            };
+            directory = child;
+            if name == "test" {
+                check_free_space(&directory)?;
+            }
+        }
+        check_free_space(&directory)
+    }
+
     pub fn prepare(
         &self,
         worktree: &Path,
@@ -233,6 +251,7 @@ impl TestRunStore {
         let root = open_worktree(worktree)?;
         let devcoordinator = ensure_directory(&root, ".devcoordinator", 0o755, Some((uid, gid)))?;
         let test = ensure_directory(&devcoordinator, "test", 0o755, Some((uid, gid)))?;
+        check_free_space(&test)?;
         remove_child_if_present(&test, "current")?;
         let current = create_directory(&test, "current", 0o755, Some((uid, gid)))?;
         create_directory(&current, "artifacts", 0o755, Some((uid, gid)))?;
@@ -1523,7 +1542,10 @@ fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
         ));
     }
     validate_run_id(&summary.run_id)?;
-    let memory_stop = summary.termination_reason == Some(RunTerminationReason::MemoryPressure);
+    let resource_stop = matches!(
+        summary.termination_reason,
+        Some(RunTerminationReason::MemoryPressure | RunTerminationReason::StorageExhausted)
+    );
     if summary.schema_version != 2
         || summary.test.is_empty()
         || summary.test.len() > 32
@@ -1533,8 +1555,8 @@ fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
             != (summary.proof == ApiProofKind::Complete
                 && summary.requested_tier == devcoordinator2_api::params::ValidationTier::Release
                 && summary.report_issue.is_none()
-                && !memory_stop)
-        || (memory_stop && summary.status != TestStatus::Failed)
+                && !resource_stop)
+        || (resource_stop && summary.status != TestStatus::Failed)
         || (summary.status == TestStatus::Passed
             && matches!(
                 summary.container_cleanup_status,
@@ -2020,7 +2042,20 @@ fn fchown(file: &File, uid: u32, gid: u32) -> Result<(), TestStateError> {
     }
 }
 
-fn filesystem(operation: &str, error: impl std::fmt::Display) -> TestStateError {
+fn check_free_space(directory: &File) -> Result<(), TestStateError> {
+    let stat = unix_fs::fstatvfs(directory)
+        .map_err(|error| errno("inspect governed test storage", error))?;
+    if (stat.f_blocks != 0 && stat.f_bavail == 0) || (stat.f_files != 0 && stat.f_favail == 0) {
+        return Err(TestStateError::StorageExhausted);
+    }
+    Ok(())
+}
+
+fn filesystem(operation: &str, error: impl Into<io::Error>) -> TestStateError {
+    let error = error.into();
+    if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        return TestStateError::StorageExhausted;
+    }
     TestStateError::Filesystem(format!("{operation}: {error}"))
 }
 

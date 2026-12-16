@@ -13,6 +13,9 @@ use std::sync::LazyLock;
 pub(crate) struct SourceScope {
     files: BTreeMap<PathBuf, SourceFile>,
     directories: BTreeSet<PathBuf>,
+    /// A public resource bundle is valid only when every file, including its
+    /// manifest, is present as a single-link regular file in the checkout.
+    pub(crate) required_files: BTreeSet<PathBuf>,
     terminal_owner: Option<u32>,
     reviewed: BTreeMap<PathBuf, ReviewedEntryIdentity>,
     pub(crate) manual_losses: BTreeSet<&'static str>,
@@ -66,6 +69,10 @@ pub(crate) struct SourceFile {
 }
 
 impl SourceFile {
+    pub(crate) fn digest(&self) -> &[u8] {
+        &self.sha256
+    }
+
     pub(crate) fn length(&self) -> u64 {
         self.length
     }
@@ -159,6 +166,7 @@ pub(crate) enum SourceKind {
     RouteOrMessages,
     PackageConfig,
     LocaleCatalog,
+    PublicAuthV1,
 }
 
 impl SourceKind {
@@ -203,6 +211,14 @@ pub(crate) fn source_kind(path: &Path) -> Option<SourceKind> {
         .collect::<Option<Vec<_>>>()?;
     if parts.as_slice() == [".npmrc"] {
         return Some(SourceKind::PackageConfig);
+    }
+    // Candidates only. The entire published bundle must match a reviewed
+    // object list before any of these blobs can be read for a proof.
+    if matches!(
+        parts.as_slice(),
+        ["console", "locales", "manifest.json"] | ["console", "locales", _, "auth.json"]
+    ) {
+        return Some(SourceKind::PublicAuthV1);
     }
     // A protected metadata name never becomes source merely by being tracked.
     if parts.iter().any(|part| {

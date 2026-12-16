@@ -12,6 +12,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Condvar, Mutex};
 use tungstenite::{Message, WebSocket, protocol::WebSocketConfig};
 
+#[path = "usage_api_intervals.rs"]
+pub(super) mod intervals;
+
 #[path = "usage_api_cost.rs"]
 mod cost_wire;
 #[path = "usage_api_notifications.rs"]
@@ -604,7 +607,7 @@ impl HeadlineSummary {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
     #[serde(alias = "sourceWatermark")]
@@ -968,6 +971,7 @@ impl CollectorApi {
                 deadline,
                 QueryProjection::Headline,
                 true,
+                None,
             )
             .ok()?;
         let report = &summary.report;
@@ -1015,6 +1019,7 @@ impl CollectorApi {
             deadline,
             QueryProjection::Headline,
             false,
+            None,
         )
     }
     #[expect(
@@ -1072,6 +1077,7 @@ impl CollectorApi {
             deadline,
             QueryProjection::Rich,
             false,
+            None,
         )
     }
 
@@ -1092,10 +1098,11 @@ impl CollectorApi {
         deadline: Instant,
         projection: QueryProjection,
         require_headline: bool,
+        expected_snapshot: Option<&str>,
     ) -> Result<SummaryRead, String> {
         let deadline = deadline.min(Instant::now() + API_BUDGET);
         let path = source.api_socket.as_ref().ok_or("api_not_configured")?;
-        let key = projection_key(
+        let mut key = projection_key(
             full_query_key(
                 source,
                 repository,
@@ -1108,6 +1115,10 @@ impl CollectorApi {
             )?,
             projection,
         );
+        if let Some(expected) = expected_snapshot {
+            key.push_str(":snapshot:");
+            key.push_str(expected);
+        }
         let profile = projection_key(
             profile_key(
                 source,
@@ -1232,6 +1243,7 @@ impl CollectorApi {
                 let request_key = key.clone();
                 let source = source.clone();
                 let capability_source = source.api_socket.clone();
+                let expected_snapshot = expected_snapshot.map(str::to_owned);
                 let repository = repository.map(str::to_owned);
                 let worktree_keys = worktree_keys.map(<[String]>::to_vec);
                 let workstream = workstream.map(str::to_owned);
@@ -1258,6 +1270,7 @@ impl CollectorApi {
                                     end,
                                     projection,
                                     require_headline,
+                                    expected_snapshot: expected_snapshot.as_deref(),
                                 },
                                 move |supports| {
                                     capability_cache.note_headline_capability(
@@ -1558,6 +1571,7 @@ struct SummaryQuery<'a> {
     end: u64,
     projection: QueryProjection,
     require_headline: bool,
+    expected_snapshot: Option<&'a str>,
 }
 
 fn fetch(
@@ -1576,6 +1590,7 @@ fn fetch(
         end,
         projection,
         require_headline,
+        expected_snapshot,
     } = query;
     let (mut socket, supports_headlines) = connect(source, deadline)?;
     let rich_read_is_occupied = note_capability(supports_headlines);
@@ -1593,13 +1608,13 @@ fn fetch(
     } else {
         QueryProjection::Rich
     };
-    let value = exchange(
-        &mut socket,
-        2,
-        "localUsage/summary",
-        json!({"contractVersion":1,"repositoryKey":repository,"worktreeKeys":worktree_keys,"includeUnassigned":include_unassigned,"workstreamId":workstream,"fromAt":start,"toAt":end,"includeReview":actual_projection == QueryProjection::Rich,"workContextBindings":bindings}),
-        deadline,
-    )?;
+    let mut params = json!({"contractVersion":1,"repositoryKey":repository,"worktreeKeys":worktree_keys,
+        "includeUnassigned":include_unassigned,"workstreamId":workstream,"fromAt":start,"toAt":end,
+        "includeReview":actual_projection == QueryProjection::Rich,"workContextBindings":bindings});
+    if let Some(expected) = expected_snapshot {
+        params["expectedSnapshot"] = json!(expected);
+    }
+    let value = exchange(&mut socket, 2, "localUsage/summary", params, deadline)?;
     let bytes = serde_json::to_vec(&value)
         .map_err(|_| "api_contract_unsupported")?
         .len();
@@ -1616,6 +1631,15 @@ fn fetch(
         QueryProjection::Headline => {
             validate_projection(&summary, repository, start, end, actual_projection)?
         }
+    }
+    if let Some(expected) = expected_snapshot
+        && summary
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.source_watermark.as_deref())
+            != Some(expected)
+    {
+        return Err("api_snapshot_inconsistent".into());
     }
     // Dropping the connection stops response delivery. The producer keeps its
     // bounded read isolated in its local worker; this consumer does not claim
@@ -2371,93 +2395,6 @@ impl Summary {
             }
         }
         result
-    }
-}
-
-impl CodexUsage {
-    /// Source-wide repository totals: one exact-window summary per configured
-    /// source, independent of the number of registered repositories.
-    pub(super) fn api_repositories(
-        &self,
-        repositories: &[RepositoryRecord],
-        range: UsageRange,
-    ) -> Result<Option<UsageRepositories>, ProtocolError> {
-        if self.config.codex_usage_sources.is_empty()
-            || self
-                .config
-                .codex_usage_sources
-                .iter()
-                .any(|s| s.api_socket.is_none())
-        {
-            return Ok(None);
-        }
-        let now = self.now_ms()?;
-        // Display snapshots share one five-second window. Exact review reads
-        // use their original boundaries and never enter this display cache.
-        let observed = now / 5_000 * 5_000;
-        let (start, end, bucket, count) = usage_window(&range, observed);
-        let deadline = Instant::now() + API_BUDGET;
-        let mut rows = Vec::with_capacity(repositories.len());
-        for repository in repositories {
-            let mut reports = Vec::new();
-            let mut failures = BTreeMap::new();
-            for source in &self.config.codex_usage_sources {
-                match self.repository_key(source, repository, now, false) {
-                    Ok(key) => {
-                        match self
-                            .api
-                            .summary(source, Some(&key), None, true, start, end, deadline)
-                        {
-                            Ok(summary) => reports.push((
-                                source.uid,
-                                summary.source_report(
-                                    Some(&key),
-                                    TokenBuckets::Series {
-                                        width_ms: bucket,
-                                        count,
-                                    },
-                                    None,
-                                    true,
-                                ),
-                            )),
-                            Err(_) => return Ok(None),
-                        }
-                    }
-                    // The collection must start its own existing background
-                    // mapper instead of waiting for a detail/lifetime request.
-                    Err(error) if error.message == "mapping_pending" => return Ok(None),
-                    Err(error) => increment(&mut failures, &error.message),
-                }
-            }
-            let report = combine(
-                repository,
-                range.clone(),
-                observed,
-                start,
-                bucket,
-                count,
-                &reports,
-                failures,
-                None,
-                self.config.codex_usage_sources.len(),
-            );
-            rows.push(UsageRepositoryRow {
-                repository_id: report.repository_id,
-                display_name: report.display_name,
-                range: report.range,
-                coverage: report.coverage,
-                total_tokens: report.totals.total_tokens,
-                model_requests: report.totals.model_requests,
-                tool_calls: report.totals.tool_calls,
-                execution_wall_ms: Some(report.time.execution_wall.measured_ms),
-                cost: report.totals.cost,
-            });
-        }
-        Ok(Some(UsageRepositories {
-            range,
-            generated_at_ms: observed,
-            repositories: rows,
-        }))
     }
 }
 

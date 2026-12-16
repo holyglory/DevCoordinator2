@@ -355,6 +355,7 @@ pub enum TerminationReason {
 pub enum RunTerminationReason {
     OperatorCancelled,
     MemoryPressure,
+    StorageExhausted,
     Superseded,
     TimedOut,
     Interrupted,
@@ -706,6 +707,9 @@ pub struct TestAdmissionStatus {
     pub lease_live: bool,
     pub active_count: u32,
     pub active_runs: Vec<String>,
+    /// Immediate request capacity. Observing a slot does not reserve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_request_slots_available: Option<u32>,
     pub safe_to_continue: bool,
 }
 
@@ -1259,6 +1263,14 @@ pub struct RetentionDefaults {
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RetentionFailure {
+    pub stage: String,
+    pub reason: String,
+    pub recovery: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Retention {
     pub max_age_seconds: u32,
     pub case_depth: u16,
@@ -1267,6 +1279,8 @@ pub struct Retention {
     pub updated_by: String,
     pub last_cleanup_at: Option<String>,
     pub last_cleanup_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_failure: Option<RetentionFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_requested: Option<bool>,
 }
@@ -1653,6 +1667,16 @@ pub struct DeclaredDeployment {
     pub deployment_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, JsonSchema, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentStateBasis {
+    /// Last committed deployment operation. Use deployment.status for live state.
+    #[default]
+    Recorded,
+    /// Most recent runtime inventory observation, at updated_at.
+    Observed,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentListRow {
@@ -1662,6 +1686,8 @@ pub struct DeploymentListRow {
     pub name: String,
     pub source: DeploymentSource,
     pub state: String,
+    #[serde(default)]
+    pub state_basis: DeploymentStateBasis,
     pub domain: Option<String>,
     pub public: bool,
     pub current_generation: Option<u32>,

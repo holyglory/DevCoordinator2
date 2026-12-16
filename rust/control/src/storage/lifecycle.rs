@@ -42,6 +42,18 @@ pub(crate) struct CheckoutMember {
     pub digest: String,
 }
 
+/// A single linked copy does not own the other branches' tips. Bind the
+/// private state and the actual preservation decisions independently.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LinkedCheckoutProof {
+    pub head: String,
+    pub index: String,
+    pub status: String,
+    pub membership: String,
+    pub history: String,
+    pub preservation: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundCheckout {
     pub binding: CheckoutBinding,
@@ -51,6 +63,8 @@ pub struct BoundCheckout {
     pub independent: bool,
     pub observed: checkout::CheckoutEffect,
     pub git_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) linked_proof: Option<LinkedCheckoutProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<CheckoutMember>,
     pub integration: Option<IntegrationProof>,
@@ -97,6 +111,7 @@ pub(crate) struct CheckoutReviewCursor {
     current: super::native::CheckoutObservationCursor,
     completed_entries: u64,
     completed_bytes: u64,
+    completed_git_commands: u64,
     pub(crate) last_rows: u64,
     pub(crate) last_bytes: u64,
     refreshed_after_walk: bool,
@@ -443,6 +458,7 @@ impl StorageService {
             let mut request = request;
             request.progress = checkout::ReviewProgress {
                 targets_total: request.bindings.len() as u32,
+                phase: Some("preparing".into()),
                 ..Default::default()
             };
             self.checkout_save_review_progress(id, &request.progress)?;
@@ -456,6 +472,7 @@ impl StorageService {
                 current: super::native::CheckoutObservationCursor::default(),
                 completed_entries: 0,
                 completed_bytes: 0,
+                completed_git_commands: 0,
                 last_rows: 0,
                 last_bytes: 0,
                 refreshed_after_walk: false,
@@ -481,6 +498,7 @@ impl StorageService {
             state.refreshed_after_walk = true;
         }
         let integration = self.checkout_integration(&binding)?;
+        let phase = state.current.phase();
         let observed = self.backend.observe_checkout_step(
             &binding,
             integration,
@@ -491,6 +509,10 @@ impl StorageService {
         let old = state.request.progress.clone();
         state.request.progress.targets_done = state.targets.len() as u32;
         state.request.progress.current_worktree_id = Some(binding.worktree_id.clone());
+        state.request.progress.phase = Some(phase.into());
+        state.request.progress.git_commands = state
+            .completed_git_commands
+            .saturating_add(state.current.git_commands());
         state.request.progress.entries_hashed = state
             .completed_entries
             .saturating_add(state.current.entries_hashed);
@@ -508,8 +530,10 @@ impl StorageService {
             .bytes_hashed
             .saturating_sub(old.bytes_hashed);
         self.checkout_save_review_progress(id, &state.request.progress)?;
-        if state.request.progress.bytes_hashed / (4 * 1024 * 1024)
-            != old.bytes_hashed / (4 * 1024 * 1024)
+        if state.request.progress.phase != old.phase
+            || state.request.progress.git_commands / 128 != old.git_commands / 128
+            || state.request.progress.bytes_hashed / (4 * 1024 * 1024)
+                != old.bytes_hashed / (4 * 1024 * 1024)
         {
             self.publish(&job, "progress");
         }
@@ -561,8 +585,17 @@ impl StorageService {
         state.targets.push(target);
         state.completed_entries = state.request.progress.entries_hashed;
         state.completed_bytes = state.request.progress.bytes_hashed;
+        state.completed_git_commands = state.request.progress.git_commands;
         state.request.progress.targets_done = state.targets.len() as u32;
         state.request.progress.current_worktree_id = None;
+        state.request.progress.phase = Some(
+            if state.targets.len() == state.request.bindings.len() {
+                "finalizing"
+            } else {
+                "preparing"
+            }
+            .into(),
+        );
         self.checkout_save_review_progress(id, &state.request.progress)?;
         self.publish(&job, "progress");
         state.current = super::native::CheckoutObservationCursor::default();
@@ -793,7 +826,7 @@ impl StorageService {
             job.plan_id=Some(plan.public.plan_id.clone());
             job.state=api::JobState::Completed;
             job.completed_at_ms=Some(now);
-            let mut completed=request.progress.clone();completed.current_worktree_id=None;
+            let mut completed=request.progress.clone();completed.current_worktree_id=None;completed.phase=Some("completed".into());
             connection.execute("UPDATE storage_jobs SET state='completed',job_json=$1,request_json=jsonb_set(request_json,'{progress}',$2::jsonb) WHERE job_id=$3",crate::database::params![json(&job).map_err(DatabaseError::Domain)?,json(&completed).map_err(DatabaseError::Domain)?,job_id])?;
             Ok(Some(public))
         }).map_err(db_error)?;

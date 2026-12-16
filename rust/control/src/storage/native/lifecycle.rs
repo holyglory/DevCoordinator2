@@ -5,7 +5,9 @@ use crate::database::OptionalExtension;
 use crate::repository::{GIT_AUDIT_OUTPUT_LIMIT, PROCESS_OUTPUT_CAP};
 use crate::storage::checkout_sources::SourceScope;
 use crate::storage::db_error;
-use crate::storage::lifecycle::{BoundCheckout, CheckoutBinding, CheckoutMember, IntegrationProof};
+use crate::storage::lifecycle::{
+    BoundCheckout, CheckoutBinding, CheckoutMember, IntegrationProof, LinkedCheckoutProof,
+};
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
 
 mod committed_sources;
@@ -29,10 +31,62 @@ struct GitState {
     unpublished: Vec<String>,
     remote_recoverable: bool,
     fingerprint: String,
+    linked_proof: Option<LinkedCheckoutProof>,
     member: Option<CheckoutMember>,
     merge_commit: Option<String>,
     locked: bool,
     source_scope: SourceScope,
+}
+
+impl GitState {
+    fn verify(
+        &self,
+        fingerprint: &str,
+        proof: Option<&LinkedCheckoutProof>,
+    ) -> Result<(), ProtocolError> {
+        // Independent clones, multi-copy removals and plans issued before
+        // scoped proofs were introduced retain their exact comparison.
+        let Some(expected) = proof else {
+            return if self.fingerprint == fingerprint {
+                Ok(())
+            } else {
+                Err(blocked("checkout_git_changed"))
+            };
+        };
+        let actual = self
+            .linked_proof
+            .as_ref()
+            .ok_or_else(|| blocked("checkout_git_membership_changed"))?;
+        for (old, new, code) in [
+            (&expected.head, &actual.head, "checkout_git_head_changed"),
+            (&expected.index, &actual.index, "checkout_git_index_changed"),
+            (
+                &expected.status,
+                &actual.status,
+                "checkout_git_status_changed",
+            ),
+            (
+                &expected.membership,
+                &actual.membership,
+                "checkout_git_membership_changed",
+            ),
+            (
+                &expected.history,
+                &actual.history,
+                "checkout_git_history_changed",
+            ),
+            (
+                &expected.preservation,
+                &actual.preservation,
+                "checkout_git_preservation_changed",
+            ),
+        ] {
+            if old != new {
+                return Err(blocked(code));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Cached responses are private observation state and never leave the review.
@@ -298,6 +352,24 @@ impl CheckoutObservationCursor {
     pub(crate) fn content_ready(&self) -> bool {
         self.content.is_some()
     }
+
+    pub(crate) fn phase(&self) -> &'static str {
+        if self.before.is_none() {
+            "git_history"
+        } else if self.content.is_none() {
+            "contents"
+        } else {
+            "git_recheck"
+        }
+    }
+
+    pub(crate) fn git_commands(&self) -> u64 {
+        // A replay of an already cached observation consumes no Git command.
+        [&self.git_before, &self.git_after]
+            .into_iter()
+            .map(|probe| (probe.results.len() + probe.source_proofs.len()) as u64)
+            .sum()
+    }
 }
 
 impl HostBackend {
@@ -377,15 +449,8 @@ impl HostBackend {
             return Ok(None);
         };
         state.source_scope.manual_losses = std::mem::take(&mut cursor.manual_losses);
-        if state.fingerprint
-            != cursor
-                .before
-                .as_ref()
-                .expect("checkout git observed")
-                .fingerprint
-        {
-            return Err(blocked("checkout_git_changed"));
-        }
+        let before = cursor.before.as_ref().expect("checkout git observed");
+        state.verify(&before.fingerprint, before.linked_proof.as_ref())?;
         let snapshot = cursor.content.take().expect("checkout content observed");
         let identity = fs::identity(&binding.path)?;
         if identity != (snapshot.measurement.device, snapshot.measurement.inode) {
@@ -583,6 +648,7 @@ impl HostBackend {
             independent: state.independent,
             observed,
             git_fingerprint: state.fingerprint,
+            linked_proof: state.linked_proof,
             member: state.member,
             integration,
             expires_at_ms: context.now_ms + super::super::SAFETY_FRESH_MS,
@@ -660,9 +726,10 @@ impl HostBackend {
         }) {
             return Err(blocked("checkout_contents_changed"));
         }
-        if state.fingerprint != target.git_fingerprint || state.independent != target.independent {
+        if state.independent != target.independent {
             return Err(blocked("checkout_git_changed"));
         }
+        state.verify(&target.git_fingerprint, target.linked_proof.as_ref())?;
         let snapshot =
             fs::checkout_snapshot_with_sources(&binding.path, state.source_scope.clone())?;
         if snapshot.fingerprint != target.observed.content_fingerprint {
@@ -887,8 +954,8 @@ fn git_state(
     }
 }
 
-/// Bind every byte of each NUL-delimited Git worktree record, its observed
-/// directory identity and the order of the records. At execution only a
+/// Bind each NUL-delimited Git worktree record, its observed directory
+/// identity and the order of the records. At execution only a
 /// committed removal in this same job may supply an absent record. Reinserting
 /// its reviewed digest must reproduce the target's entire original roster.
 fn reviewed_roster(
@@ -918,7 +985,23 @@ fn reviewed_roster(
             return Err(blocked("worktree_membership_changed"));
         }
         let identity = fs::identity(member).ok();
-        let digest = hash(json(&(row, identity))?.as_bytes());
+        // Another checked-out branch may advance during a long review.
+        // Preserve its branch name, locks, path and identity. Detached
+        // siblings and every member of a batch retain their exact HEAD.
+        let digest = if context.checkout_selection.is_empty()
+            && member != path
+            && row
+                .split(|b| *b == 0)
+                .any(|field| field.starts_with(b"branch refs/heads/"))
+        {
+            let fields = row
+                .split(|b| *b == 0)
+                .filter(|field| !field.starts_with(b"HEAD "))
+                .collect::<Vec<_>>();
+            hash(json(&(fields, identity))?.as_bytes())
+        } else {
+            hash(json(&(row, identity))?.as_bytes())
+        };
         if member == path {
             if identity.is_none() {
                 return Err(blocked("identity_changed"));
@@ -1012,7 +1095,7 @@ fn git_state_probed(
         context,
         "checkout_index_unverified",
     )?;
-    let mut source_scope = committed_sources::observe(path, &head, &staged, context, probe)?;
+    let mut opaque_log_owner = None;
     let common_identity = fs::identity(Path::new(&common))?;
     let owner_identity = fs::identity(&binding.canonical_path)?;
     let independent = common == git_dir
@@ -1110,8 +1193,16 @@ fn git_state_probed(
             return Err(blocked("worktree_membership_changed"));
         }
     }
-    // Single-target, independent and pre-upgrade plans retain their strict
-    // raw comparison. New batches can account for their own completed steps.
+    // Keep the original raw comparison for pre-upgrade plans. New batches
+    // can account for their own completed steps.
+    let linked_roster = if !independent
+        && context.checkout_selection.is_empty()
+        && context.checkout_removals.len() <= 1
+    {
+        Some(reviewed_roster(path, &membership, context)?.0)
+    } else {
+        None
+    };
     let (membership, member) = if !independent && context.checkout_selection.contains(path) {
         let (roster, member) = reviewed_roster(path, &membership, context)?;
         (roster, Some(member))
@@ -1172,7 +1263,7 @@ fn git_state_probed(
         if excluded != b".devcoordinator/test/logs/\n" {
             return Err(blocked("ignored_files_unverified"));
         }
-        source_scope.opaque_log_owner = Some(
+        opaque_log_owner = Some(
             context
                 .repositories
                 .iter()
@@ -1283,7 +1374,10 @@ fn git_state_probed(
         &["ls-remote", "--heads", "--tags", "--", "origin"],
         context,
     )?;
-    let remote_heads = remote_ancestry_roots(remote.as_deref().unwrap_or_default())?;
+    let mut remote_heads = remote_ancestry_roots(remote.as_deref().unwrap_or_default())?;
+    remote_heads.sort_unstable();
+    remote_heads.dedup();
+    let remote_roots = AncestryRoots::observe(probe, path, &remote_heads, context)?;
     let mut merge_commit = None;
     let mut integrated = false;
     if let (Some(proof), Some(url), Some(branch)) =
@@ -1321,12 +1415,13 @@ fn git_state_probed(
             merge_commit = Some(proof.merge_commit.clone());
         }
     }
-    let remote_recoverable = reachable(probe, path, &head, &remote_heads, context)? || integrated;
+    let published = reachable(probe, path, &head, &remote_roots, context)?;
+    let remote_recoverable = published || integrated;
     let mut unpublished = Vec::new();
     if independent {
         for (name, hash) in &local {
             let approved_original = integrated && hash == &head;
-            if !approved_original && !reachable(probe, path, hash, &remote_heads, context)? {
+            if !approved_original && !reachable(probe, path, hash, &remote_roots, context)? {
                 unpublished.push(name.clone());
             }
         }
@@ -1345,6 +1440,7 @@ fn git_state_probed(
     }
     preservation_roots.sort();
     preservation_roots.dedup();
+    let preservation_roots = AncestryRoots::observe(probe, path, &preservation_roots, context)?;
     let mut unpreserved_history = std::collections::BTreeSet::new();
     for entry in reflog_heads {
         if !reachable(probe, path, &entry, &preservation_roots, context)? {
@@ -1375,6 +1471,67 @@ fn git_state_probed(
     let remote_recoverable = remote_recoverable
         && (!independent || unpublished.is_empty())
         && unpreserved_history.is_empty();
+    let mut source_scope = committed_sources::observe(
+        path,
+        &head,
+        &staged,
+        published && remote_recoverable,
+        context,
+        probe,
+    )?;
+    source_scope.opaque_log_owner = opaque_log_owner;
+    let linked_proof = if let Some(roster) = linked_roster {
+        // Preserve the selected local, tracking and remote refs exactly.
+        // Every other tip still participates in the reachability checks
+        // above. Losing the last recovery root changes the proof.
+        let selected = branch.as_ref().map(|name| format!("refs/heads/{name}"));
+        let selected_local = local
+            .iter()
+            .filter(|(name, _)| Some(name) == selected.as_ref() || Some(name) == upstream.as_ref())
+            .collect::<Vec<_>>();
+        let selected_remote = remote.as_deref().map(|listing| {
+            listing
+                .split(|b| *b == b'\n')
+                .filter(|line| {
+                    selected.as_ref().is_some_and(|name| {
+                        line.split(|b| b.is_ascii_whitespace()).next_back() == Some(name.as_bytes())
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        Some(LinkedCheckoutProof {
+            head: hash(
+                json(&(
+                    &branch,
+                    &head,
+                    &upstream,
+                    &selected_local,
+                    &common,
+                    common_identity,
+                    owner_identity,
+                    &git_dir,
+                ))?
+                .as_bytes(),
+            ),
+            index: hash(json(&(&index, &index_fingerprint, hash(&staged)))?.as_bytes()),
+            status: hash(json(&(hash(&status), hash(&ignored)))?.as_bytes()),
+            membership: hash(json(&(&roster, locked))?.as_bytes()),
+            history: hash(json(&(&private_head_log, hash(&reflog), hash(&stash)))?.as_bytes()),
+            preservation: hash(
+                json(&(
+                    &remote_url,
+                    selected_remote,
+                    integrated,
+                    &merge_commit,
+                    remote_recoverable,
+                    &unpreserved_history,
+                ))?
+                .as_bytes(),
+            ),
+        })
+    } else {
+        None
+    };
     let fingerprint = hash(
         json(&(
             branch.clone(),
@@ -1409,6 +1566,7 @@ fn git_state_probed(
         unpublished,
         remote_recoverable,
         fingerprint,
+        linked_proof,
         member,
         merge_commit,
         locked,
@@ -1416,43 +1574,70 @@ fn git_state_probed(
     })
 }
 
+struct AncestryRoots<'a> {
+    advertised: &'a [String],
+    commits: Vec<String>,
+}
+
+impl<'a> AncestryRoots<'a> {
+    fn observe(
+        probe: &mut GitProbe,
+        path: &Path,
+        advertised: &'a [String],
+        context: &Context,
+    ) -> Result<Self, ProtocolError> {
+        // Filter absent objects once per observed root set, before testing
+        // any private history. An advertised but unavailable tip supplies
+        // no ancestry proof. Direct matches still cover non-commit refs.
+        let mut commits = BTreeSet::new();
+        for batch in advertised.chunks(256) {
+            let mut args = vec!["rev-list", "--no-walk=unsorted", "--ignore-missing"];
+            args.extend(batch.iter().map(String::as_str));
+            args.push("--");
+            let output = probe.observed(path, &args, context, "checkout_ancestry_unverified")?;
+            for commit in std::str::from_utf8(&output)
+                .map_err(|_| blocked("checkout_ancestry_unverified"))?
+                .lines()
+            {
+                if !oid(commit) {
+                    return Err(blocked("checkout_ancestry_unverified"));
+                }
+                commits.insert(commit.to_string());
+            }
+        }
+        Ok(Self {
+            advertised,
+            commits: commits.into_iter().collect(),
+        })
+    }
+}
+
 fn reachable(
     probe: &mut GitProbe,
     path: &Path,
     hash: &str,
-    remote_heads: &[String],
+    roots: &AncestryRoots<'_>,
     context: &Context,
 ) -> Result<bool, ProtocolError> {
     const ROOTS_PER_PROBE: usize = 32;
-    if remote_heads.iter().any(|root| root == hash) {
+    if roots
+        .advertised
+        .binary_search_by(|root| root.as_str().cmp(hash))
+        .is_ok()
+    {
         return Ok(true);
     }
     let commit = format!("{hash}^{{commit}}");
     // Keep each command short enough for one maintenance step. Excluding the
     // roots leaves no commits exactly when at least one contains this commit.
-    for roots in remote_heads.chunks(ROOTS_PER_PROBE) {
-        if roots.len() > 1 {
-            let mut args = vec!["rev-list", "--max-count=1", &commit, "--not"];
-            args.extend(roots.iter().map(String::as_str));
-            args.push("--");
-            match probe.observed(path, &args, context, "checkout_ancestry_unverified") {
-                Ok(output) if output.is_empty() => return Ok(true),
-                Ok(output) if std::str::from_utf8(&output).is_ok_and(|s| oid(s.trim_end())) => {
-                    continue;
-                }
-                Err(error) if error.message == GIT_PENDING => return Err(error),
-                _ => {}
-            }
-        }
-        // An advertised object can be absent locally. Keep the existing
-        // per-root result for every member if the group could not be observed.
-        for root in roots {
-            if probe
-                .optional(path, &["merge-base", "--is-ancestor", hash, root], context)?
-                .is_some()
-            {
-                return Ok(true);
-            }
+    for batch in roots.commits.chunks(ROOTS_PER_PROBE) {
+        let mut args = vec!["rev-list", "--max-count=1", &commit, "--not"];
+        args.extend(batch.iter().map(String::as_str));
+        args.push("--");
+        match probe.observed(path, &args, context, "checkout_ancestry_unverified") {
+            Ok(output) if output.is_empty() => return Ok(true),
+            Err(error) if error.message == GIT_PENDING => return Err(error),
+            _ => {}
         }
     }
     Ok(false)

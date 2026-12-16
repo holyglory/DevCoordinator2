@@ -1,6 +1,55 @@
 use super::*;
 use crate::usage_api_fixture::{KEY, capability, response};
 
+impl crate::automation_test_support::Fixture {
+    // Read the producer before any Coordinator aggregation. Use the same
+    // authenticated transport, explicit bindings and immutable snapshot as
+    // the real review, bypassing the consumer's cache and projection.
+    pub(crate) fn direct_usage_summary(
+        &self,
+        path: &Path,
+        scope: &devcoordinator2_api::review::Prepare,
+        snapshot: &str,
+    ) -> Value {
+        let source = &self.config.codex_usage_sources[0];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let key = repository_identity(source, path, deadline).unwrap();
+        let contexts = crate::usage_context::read(
+            &self.database,
+            source.uid,
+            &scope.repository_id,
+            scope.window_start_ms,
+            scope.window_end_ms,
+        )
+        .unwrap();
+        assert!(!contexts.truncated && contexts.rejected == 0);
+        assert_eq!(contexts.bindings.len(), 1);
+        let (mut socket, _) = connect(source, deadline).unwrap();
+        let summary = exchange(
+            &mut socket,
+            2,
+            "localUsage/summary",
+            json!({
+                "contractVersion": 1, "repositoryKey": key, "worktreeKeys": null,
+                "includeUnassigned": true, "workstreamId": scope.workstream_id,
+                "fromAt": scope.window_start_ms, "toAt": scope.window_end_ms,
+                "includeReview": true, "workContextBindings": contexts.bindings,
+                "expectedSnapshot": snapshot
+            }),
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(summary["snapshot"]["sourceWatermark"], snapshot);
+        assert_eq!(summary["report"]["scope"]["id"], key);
+        assert_eq!(
+            summary["report"]["timeRange"]["startMs"],
+            scope.window_start_ms
+        );
+        assert_eq!(summary["report"]["timeRange"]["endMs"], scope.window_end_ms);
+        summary
+    }
+}
+
 fn expire_completed_summaries(api: &CollectorApi) {
     // Fair-admission tests age a completed observation while keeping an
     // actively polled cold hint current. The full expire() test seam ages

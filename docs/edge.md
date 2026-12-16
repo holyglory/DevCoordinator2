@@ -66,6 +66,10 @@ values and diagnostics remain escaped data and never enter catalogs.
   `WWW-Authenticate` challenge still becomes a bounded gateway error, preventing
   another browser HTTP-auth prompt. Edge authorization and cookie isolation apply
   on both response paths; an application cookie cannot grant edge access.
+- When the installer stops the edge, it stops accepting connections and closes
+  existing clients, including idle WebSockets and incomplete TLS handshakes.
+  The proxy also closes upstream connections for pending upgrades and streaming
+  refusals. Clients must reconnect after the service switch.
 
 ## Local agent access to authenticated deployments
 

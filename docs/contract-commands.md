@@ -101,8 +101,12 @@ independent same-worktree checks inside one schema-2 graph rather than
 starting competing named tests.
 
 `test.admission.status` reports whether admission is `open` or `draining`,
-the bounded drain reason, lease state and active run IDs. `test.admission.wait`
-waits for admission to reopen until its RFC 3339 `deadline_at`. `test.wait`
+the bounded drain or startup recovery reason, lease state and active run IDs.
+`start_request_slots_available` shows how many start requests the daemon can
+accept immediately. When this is zero, a new start or retry can return `busy`
+even while admission is open. `test.admission.wait` waits for open admission
+and an available request slot until its RFC 3339 `deadline_at`. It never submits
+work or reserves a slot. `test.wait`
 waits for one run to finish and returns `wait_deadline_reached` when it does
 not finish in time.
 
@@ -190,11 +194,25 @@ with declared artifact receipts may be `reused`. Missing, unfinished,
 diagnostic, non-failed, source/config-changed, or artifact-stale origins fail
 before the current slot is changed. A retry never constitutes complete proof.
 
+Registration, start and retry can return `busy` with
+`recovery.state=repository_registration_busy` when the database cannot
+complete the registration or relocation check. No new run has started.
+Retry the same request after the competing transaction finishes. Leave
+the original check, source and run identity intact.
+
 ## test.status
 
 Args: `path` (required).
 Result: the current `summary.json` fields (see below) plus `summary_path`.
 Successful runs carry **no log text**. Error: `test_not_found`.
+
+If the executor exhausts writable space or its quota while publishing the
+report, the failed run carries `termination_reason=storage_exhausted`. The
+last published report can also be `incomplete`. Preserve the run and its
+evidence. Inspect `storage.capacity`, restore writable space through the
+supported storage controls and verify the affected filesystem before retrying.
+Admission refuses a replacement with `storage_unavailable` when the test
+directory has no available blocks or inodes.
 
 Graph status additionally carries `requested_tier`, `readiness_eligible`, `proof`
 (`complete|selected|retry`), `selection`,
@@ -376,6 +394,11 @@ expired, unknown, and changed evidence. The local CLI `materialize` helper pages
 these two read-only operations, writes only a new caller-owned destination, and
 revalidates every file and tree digest locally.
 
+Both artifact operations use the 20-second evidence read deadline. A daemon
+or sandbox bridge response timeout returns `artifact_response_timeout` in
+recovery guidance. Retry the exact read with the same run, check, manifest
+and offset. Reading retained evidence never submits another test.
+
 ## test.evidence.get | test.evidence.image
 
 `get` requires `path` and `run_id`. It returns one path-free projection of the
@@ -492,6 +515,9 @@ Reference args on every command except `list`: `path` (required) plus
 - `deployment.list {path?}` → `{deployments: [...], declared: [...]}` — all
   applied deployments; with `path`, also the declared-but-not-applied
   `name`/`source`/`deployment_id` triples of that repository.
+  The `state_basis` field identifies the last `recorded` managed state or the
+  most recent `observed` inventory sample. Use `deployment.status` for current
+  component health before deciding whether a deployment is still serving.
 - `deployment.preflight {candidate?: {path, commit}}` →
   `{repository_id, name, ready, blockers: [{component, code, file, message}]}`.
   Deployment administrators can inspect every declared environment-file and
@@ -571,11 +597,12 @@ Reference args on every command except `list`: `path` (required) plus
   existing `deployment_id`. Trusted local callers can promote a clean linked
   worktree at the full expected commit into the same deployment.
   Different repositories and changed/dirty candidates are refused before
-  runtime mutation. Live-source targets can promote an exact candidate while
-  preserving the deployment identity and recorded source origin.
-  The deployment keeps its identity,
-  domain override, data ownership and generation history. The CLI exposes
-  `--candidate-path` and `--candidate-commit` together with `--deployment-id`.
+  runtime mutation. The detached checkout cannot share process
+  `persistent_paths` with the original source. Both `deployment.preflight`
+  and direct apply block promotion with `configuration_conflict` if either
+  the saved deployment or the candidate declares such paths.
+  Successful promotion keeps the deployment identity, domain override,
+  managed data ownership and generation history.
   Each new explicit-candidate generation retains its validated source worktree
   identity and path separately from the deployment's declaration. Status and
   waits by deployment ID compare that actual origin with the applied receipt;
@@ -591,6 +618,11 @@ Reference args on every command except `list`: `path` (required) plus
   deleted_volumes}`. Stops everything, removes containers/units/generation
   checkouts and records; named volumes and PostgreSQL data survive unless
   `delete_data` is true. Repository `persistent_paths` are never touched.
+  For an already stopped private process, an exact local keep-data request may
+  supply `retire_superseded` with `expected_generation`,
+  `successor_deployment_id` and `successor_generation`. See
+  [retiring a superseded process](deployment-diagnostics.md#retire-a-superseded-process)
+  for required checks and detached mount recovery.
 - `deployment.set_domain {deployment_id, domain|null, port?, component?,
   public?}` (administrator) → `{deployment_id, domain, ...}`. Sets, changes,
   or clears the routed domain and republishes the route document. Managed:
@@ -717,10 +749,12 @@ Deduplicated while active; one recovery each.
 
 - `usage.repositories {range?}` returns the registered repositories visible to
   the caller with compact combined Codex totals. `range` is exactly `24h`,
-  `7d`, or `30d` and defaults to `24h`. The collection opens each configured
-  source once for all requested repositories, reads only row-level token/count/
-  execution facts through indexed identities, and has an 800 ms server-side
-  query budget so repository count cannot multiply an individual timeout.
+  `7d`, or `30d` and defaults to `24h`. A background refresh reuses one
+  compact source snapshot across confirmed repository identities. Deferred
+  counts, execution time and cost remain unknown. Sources without compact
+  support return measured fields from a validated rich summary. The optional
+  `wait_for_refresh` flag waits up to 650 ms for display entries to settle.
+  Further reads share unfinished requests.
 - `usage.repository {repository_id, range?}` returns one content-free combined
   report: coverage/source counts, provider-native top-level token categories,
   fixed UTC phase buckets, activity and outcome totals, API-equivalent cost

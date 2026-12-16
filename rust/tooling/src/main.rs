@@ -470,6 +470,9 @@ enum InstallCommand {
         source_root: PathBuf,
         #[arg(long)]
         fetch: bool,
+        /// Also check the planned activation directory and existing state without changing them.
+        #[arg(long)]
+        transaction_dir: Option<PathBuf>,
     },
     Build {
         #[arg(long, default_value = ".")]
@@ -2305,15 +2308,26 @@ fn run_install(command: InstallCommand) -> ExitCode {
             serde_json::to_value(receipt)
                 .map_err(|_| "cannot encode edge source repair receipt".into())
         })(),
-        InstallCommand::Preflight { source_root, fetch } => {
-            install::validate_live_checkout(&source_root, fetch, &HostRunner).map(|commit| {
-                serde_json::json!({
-                    "source_root": source_root,
-                    "source_commit": commit,
-                    "clean_main": true,
-                })
-            })
-        }
+        InstallCommand::Preflight {
+            source_root,
+            fetch,
+            transaction_dir,
+        } => install::validate_live_checkout(&source_root, fetch, &HostRunner).and_then(|commit| {
+            let mut receipt = serde_json::json!({
+                "source_root": source_root,
+                "source_commit": commit,
+                "clean_main": true,
+            });
+            if let Some(transaction_dir) = transaction_dir {
+                devcoordinator2_tooling::cutover::HostCutoverConfig {
+                    transaction_dir,
+                    ..Default::default()
+                }
+                .preflight_transaction((0, 0))?;
+                receipt["transaction_directory_checked"] = serde_json::json!(true);
+            }
+            Ok(receipt)
+        }),
         InstallCommand::Build {
             source_root,
             build_root,
@@ -3388,9 +3402,25 @@ mod tests {
         assert!(matches!(
             install.command,
             Command::Install {
-                command: InstallCommand::Preflight { .. }
+                command: InstallCommand::Preflight {
+                    transaction_dir: None,
+                    ..
+                }
             }
         ));
+        let planned = Cli::try_parse_from([
+            "devcoordinator2-tooling",
+            "install",
+            "preflight",
+            "--source-root",
+            "/repo",
+            "--transaction-dir",
+            "/private/candidate",
+        ])
+        .expect("install preflight with the planned activation transaction");
+        assert!(matches!(planned.command, Command::Install {
+            command: InstallCommand::Preflight { transaction_dir: Some(path), .. }
+        } if path == std::path::Path::new("/private/candidate")));
         let repair = Cli::try_parse_from([
             "devcoordinator2-tooling",
             "install",

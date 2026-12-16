@@ -558,9 +558,8 @@ pub fn write_bytes_atomic(
     let parent = path
         .parent()
         .ok_or_else(|| ExecutorError::new("artifact path has no parent"))?;
-    fs::create_dir_all(parent).map_err(|error| {
-        ExecutorError::new(format!("cannot create artifact directory: {error}"))
-    })?;
+    fs::create_dir_all(parent)
+        .map_err(|error| ExecutorError::io("cannot create artifact directory", error))?;
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let filename = path
         .file_name()
@@ -573,24 +572,27 @@ pub fn write_bytes_atomic(
             .create_new(true)
             .mode(0o600)
             .open(&temporary)
-            .map_err(|error| ExecutorError::new(format!("cannot create artifact: {error}")))?;
-        file.write_all(payload)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| ExecutorError::new(format!("cannot persist artifact: {error}")))?;
+            .map_err(|error| ExecutorError::io("cannot create artifact", error))?;
+        persist_artifact(&mut file, payload)?;
         fs::rename(&temporary, path)
-            .map_err(|error| ExecutorError::new(format!("cannot publish artifact: {error}")))?;
-        let directory = File::open(parent).map_err(|error| {
-            ExecutorError::new(format!("cannot open artifact directory: {error}"))
-        })?;
-        directory.sync_all().map_err(|error| {
-            ExecutorError::new(format!("cannot sync artifact directory: {error}"))
-        })?;
+            .map_err(|error| ExecutorError::io("cannot publish artifact", error))?;
+        let directory = File::open(parent)
+            .map_err(|error| ExecutorError::io("cannot open artifact directory", error))?;
+        directory
+            .sync_all()
+            .map_err(|error| ExecutorError::io("cannot sync artifact directory", error))?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn persist_artifact(file: &mut File, payload: &[u8]) -> Result<(), ExecutorError> {
+    file.write_all(payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| ExecutorError::io("cannot persist artifact", error))
 }
 
 fn git_command(root: &Path) -> Command {
@@ -1062,7 +1064,23 @@ mod tests {
         write_json_atomic(&path, &serde_json::json!({"schema": 2})).expect("write");
         assert_eq!(fs::read_to_string(&path).expect("read"), "{\"schema\":2}\n");
         let oversized = vec![b'x'; MAX_REPORT_BYTES + 1];
-        assert!(write_bytes_atomic(&path, &oversized, MAX_REPORT_BYTES).is_err());
+        assert!(
+            !write_bytes_atomic(&path, &oversized, MAX_REPORT_BYTES)
+                .unwrap_err()
+                .storage_exhausted()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let mut full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let failure = persist_artifact(&mut full, b"report").unwrap_err();
+            assert!(failure.storage_exhausted());
+            assert!(!ExecutorError::new(failure.to_string()).storage_exhausted());
+            assert!(
+                ExecutorError::from(std::io::Error::from_raw_os_error(libc::EDQUOT))
+                    .storage_exhausted()
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{\"schema\":2}\n");
+        }
         fs::remove_dir_all(root).expect("cleanup");
     }
 }

@@ -2,13 +2,24 @@
 //! Runtime paths, units, logs and persistent data belong only to this fixture.
 use super::*;
 use crate::deployment_state::DeploymentStore;
+use std::os::unix::fs::PermissionsExt;
 
 pub(super) fn config(world: &World) -> crate::config::Config {
     let base = world._temporary.path();
+    let state_dir = base.join("runtime");
+    // Match root acceptance. Git runs as the fixture user and must traverse
+    // both root-owned parents even when the driver inherits umask 0027.
+    // A second configuration read must leave the running fixture untouched.
+    if !state_dir.try_exists().unwrap() {
+        for (directory, mode) in [(&state_dir, 0o751), (&state_dir.join("deployments"), 0o755)] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
     crate::config::Config {
         socket_path: base.join("unused.sock"),
         sandbox_bridge_dir: base.join("unused-bridge"),
-        state_dir: base.join("runtime"),
+        state_dir,
         unit_prefix: format!("devcoordinator2-rustint-relocation-{}", std::process::id()),
         slice_name: format!(
             "devcoordinator2-rustint-relocation-{}.slice",
@@ -43,22 +54,38 @@ fn wait_history(path: &Path, expected: &str) {
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_moves_restarts_and_rolls_back_through_public_operations() {
-    stopped_deployment_journey(false, false);
+    stopped_deployment_journey(Journey::Rename);
 }
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_deployment_copies_across_devices_restarts_and_rolls_back() {
-    stopped_deployment_journey(true, false);
+    stopped_deployment_journey(Journey::Copy);
 }
 
 #[test]
 #[ignore = "requires root driver with explicit non-root Git/PostgreSQL fixture UID/GID"]
 fn real_stopped_checkout_keeps_current_rollback_and_unapplied_draft_separate() {
-    stopped_deployment_journey(false, true);
+    stopped_deployment_journey(Journey::Draft);
 }
 
-fn stopped_deployment_journey(copied: bool, unapplied_draft: bool) {
+#[test]
+#[ignore = "root Git/PostgreSQL/systemd; preserve pending receipts from before unbound-process support"]
+fn real_pre_unbound_pending_draft_receipt_preserves_configured_input_roots() {
+    stopped_deployment_journey(Journey::LegacyDraft);
+}
+
+enum Journey {
+    Rename,
+    Copy,
+    Draft,
+    LegacyDraft,
+}
+
+fn stopped_deployment_journey(journey: Journey) {
+    let copied = matches!(journey, Journey::Copy);
+    let unapplied_draft = matches!(journey, Journey::Draft | Journey::LegacyDraft);
+    let legacy_context = matches!(journey, Journey::LegacyDraft);
     let mut world = World::new();
     let _destination = if copied {
         let destination = tempfile::tempdir_in("/dev/shm").unwrap();
@@ -239,6 +266,24 @@ fn stopped_deployment_journey(copied: bool, unapplied_draft: bool) {
         write_owned(world.old.join(".devcoordinator.toml"), &draft);
     }
     let prepared = world.prepare();
+    if legacy_context {
+        // Simulate the pending receipt before unit inventories were recorded.
+        world
+            .database
+            .transaction(|connection| {
+                let updated = connection.execute(
+                    "UPDATE repository_relocations
+                        SET native_json=(native_json - 'allow_unbound_failed_process')
+                            #- '{deployment_inputs,unit_prefix}'
+                      WHERE relocation_id=$1 AND state='prepared'
+                        AND native_json->'deployment_inputs'->>'unit_prefix' IS NOT NULL",
+                    [&prepared.relocation_id],
+                )?;
+                assert_eq!(updated, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
     assert_eq!(prepared.pending_deployments, vec![id.clone()]);
     assert_eq!(
         world
@@ -262,6 +307,18 @@ fn stopped_deployment_journey(copied: bool, unapplied_draft: bool) {
         std::fs::rename(&world.old, &world.new).unwrap();
     }
     git(&world.new, &["worktree", "repair"]);
+    if legacy_context {
+        let mut changed = world.registry.clone();
+        changed.deployment_inputs.as_mut().unwrap().secrets = world.new.join("other-secrets");
+        let error = changed
+            .relocate_verify(World::reference(&prepared), &world.caller)
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("saved deployment input context changed")
+        );
+    }
     let verified = world
         .registry
         .relocate_verify(World::reference(&prepared), &world.caller)

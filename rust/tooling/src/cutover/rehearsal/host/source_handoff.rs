@@ -139,6 +139,9 @@ impl Fixture {
         )?;
         self.systemctl(&["restart", &self.layout.daemon_unit])?;
         self.wait_ping(3, &original_manifest.source_commit)?;
+        if self.input.native_prior_manifest.is_none() {
+            self.exercise_native_availability(report)?;
+        }
         let helper = self.input.work_root.join("bin/fixture-client");
         let call = |operation, params| {
             client_as(

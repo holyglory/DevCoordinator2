@@ -195,35 +195,37 @@ migration evidence only and cannot block Coordinator implementation.
 
 CLI: `devcoordinator2 call review.prepare --params-file /absolute/prepare.json`,
 using the complete object above. Optional fields are `workstream_id`, `offset`,
-`limit`, and `before_decision_seq`.
+`limit`, `before_decision_seq`, `outcome_cursor` and `outcome_limit`.
+Each evidence and decision page accepts a `limit` of 1 through 10, defaulting
+to 10. The evidence `offset` starts at 0 and cannot exceed 100000 or the
+available evidence count. Use the returned `next_offset` to continue.
+The same numeric bounds apply to `review.show` and `release.evidence_show`.
+`performance.reviews` uses that limit with a `before` cursor.
+
+Outcome rows have a separate page size of 1 through 50, defaulting to 8.
+Pass `usage.outcomes.nextCursor` as `outcome_cursor` with the original scope
+and timestamps to continue. The same outcome limits apply to detailed
+`performance.overview` and `performance.review` responses.
 The window is half-open, nonempty, within nonnegative signed-64-bit Unix
 milliseconds, and never in the future. There is no calendar-duration cap:
 coalesced offline/specification gaps keep the entire original start/end pair.
-The existing canonical indexed usage reader supplies the exact window, not a
-rounded dashboard range or stale display cache. Its counts, time dimensions,
+The [Usage API](codex-usage-consumer.md) supplies the exact window. Its counts, time dimensions,
 activity, provenance, source schema/taxonomy coverage and explicit gaps are
 returned without copying them into persistent tables. `source_refs` names the
 canonical combined repository/window source; contributing account identities,
 private collector paths and raw model/tool contents remain undisclosed.
 
-Review prepare/record usage reads share a 500-millisecond budget across collectors.
-Repository identity probes and indexed source queries honor that same deadline.
-The source reader interrupts expired SQLite queries;
-exhausted sources are reported as `query_budget_exhausted` in
-`usage.coverage.unavailable_reasons`. Completed source
-measurements remain available with partial coverage; incomplete sources are
-not presented as full totals or fabricated zeroes. The exact review window
-is never shortened. Prepare/record CLI replies have a bounded 20-second wait
-to receive that result; cheap receipt lookups retain their ordinary deadline.
-Records must acknowledge these coverage gaps; no slicing or repeated model
-requests are required merely because an unchanged inactive interval is long.
+Review preparation and recording allow 500 milliseconds for foreground usage
+reads across collectors. A cold read can continue in the background for up to
+five minutes. When coverage indicates a refresh in progress, retry the same
+scope and timestamps to collect the result. Completed sources remain visible
+with partial coverage. Records must acknowledge any remaining gaps.
 
-Schema-7-and-newer review reads use the bounded token-owning-operation
-projection instead of a full historical timing join. Repository and outcome
-attribution remain measured; execution, active, and wait timing remain
-explicitly unknown rather than being synthesized as zero. This keeps daily
-review telemetry available on large collectors while preserving the
-missing-measurement rules.
+The review preserves measured wall time, elapsed execution time and cost
+availability reasons. Concurrent collectors may cover the same intervals.
+Where their combined duration is uncertain, the largest measured interval
+union gives a lower bound and the exact value remains unknown. Counts and
+costs with no measurement remain unknown.
 
 The bounded evidence page includes existing outcomes and retained run identities
 overlapping the window, plus standing decision excerpts and supersession links.
@@ -232,9 +234,11 @@ evidence still exists; missing bindings are null and explicitly listed as gaps.
 `next_offset` advances the evidence page; `next_before_decision_seq` independently
 advances decisions. Current outcome state is contextual, not reconstructed
 historical task state. Follow `task.history` and `decision.tail/search` for full
-acceptance/rationale. Source references for runs are `WORKTREE_ID/RUN_ID`.
-Workstream/task usage attribution and user-wait measurements are explicitly
-unavailable in this reader; repository totals must never be allocated to them.
+acceptance/rationale. For run evidence, copy the complete
+`{"kind":"run","reference":"WORKTREE_ID/RUN_ID"}` from the row's `source`.
+A bare run ID or a build URL cannot identify the retained run.
+Use measured attribution and wait intervals only when supplied. Never
+allocate repository totals to an individual workstream or task.
 Retained history can expire and reads disclose bounded/truncated coverage.
 User waits and intentional repeated release validation are not inferred waste.
 

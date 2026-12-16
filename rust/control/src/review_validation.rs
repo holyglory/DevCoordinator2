@@ -1,4 +1,6 @@
-use devcoordinator2_api::review::{Disposition, EvidenceKind, ObservationKind, ReviewRecord};
+use devcoordinator2_api::review::{
+    Disposition, EvidenceKind, MAX_PAGE_LIMIT, MAX_PAGE_OFFSET, ObservationKind, ReviewRecord,
+};
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 
 use crate::database::DatabaseError;
@@ -18,8 +20,10 @@ pub(crate) fn database_error(error: DatabaseError) -> ProtocolError {
 }
 
 pub(crate) fn page(offset: u32, limit: u8) -> Result<(), ProtocolError> {
-    if !(1..=10).contains(&limit) || offset > 100_000 {
-        return Err(invalid("Page limit must be 1..10 and offset 0..100000"));
+    if !(1..=MAX_PAGE_LIMIT).contains(&limit) || offset > MAX_PAGE_OFFSET {
+        return Err(invalid(&format!(
+            "Page limit must be 1..{MAX_PAGE_LIMIT} and offset 0..{MAX_PAGE_OFFSET}"
+        )));
     }
     Ok(())
 }

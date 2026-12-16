@@ -319,6 +319,17 @@ pub struct ItemReceipt {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ScanProgress {
+    /// Current step of an active scan. No paths or native cursor contents.
+    pub phase: String,
+    /// Completed maintenance slices in the current worker attempt.
+    pub steps_completed: u64,
+    pub last_success_at_ms: Option<u64>,
+    pub retry_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
     pub job_id: String,
     pub kind: String,
@@ -333,6 +344,8 @@ pub struct Job {
     /// Items whose removal was verified but whose space change was unavailable.
     #[serde(default)]
     pub unmeasured_items: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_progress: Option<ScanProgress>,
     pub error_code: Option<String>,
 }
 

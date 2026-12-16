@@ -587,6 +587,7 @@ struct FixtureSystemd {
     timed_out: AtomicBool,
     report_inactive: AtomicBool,
     finalization_gate: Mutex<Option<RemovalGate>>,
+    recovery_gate: Mutex<Option<RemovalGate>>,
 }
 
 impl FixtureSystemd {
@@ -604,6 +605,7 @@ impl FixtureSystemd {
             timed_out: AtomicBool::new(false),
             report_inactive: AtomicBool::new(false),
             finalization_gate: Mutex::new(None),
+            recovery_gate: Mutex::new(None),
         }
     }
 
@@ -830,7 +832,7 @@ impl SystemdControl for FixtureSystemd {
     }
 
     fn list_matching_units(&self, pattern: &str) -> Result<Vec<String>, SystemdError> {
-        Ok(self
+        let units = self
             .runs
             .lock()
             .unwrap()
@@ -844,7 +846,22 @@ impl SystemdControl for FixtureSystemd {
                 matches && !state.0.lock().unwrap().done
             })
             .map(|(unit, _)| unit.clone())
-            .collect())
+            .collect();
+        let recovery_gate = self.recovery_gate.lock().unwrap().take();
+        if let Some(gate) = recovery_gate {
+            let mut state = gate.0.lock().unwrap();
+            state.0 = true;
+            gate.1.notify_all();
+            assert!(
+                !gate
+                    .1
+                    .wait_timeout_while(state, Duration::from_secs(10), |state| !state.1)
+                    .unwrap()
+                    .1
+                    .timed_out()
+            );
+        }
+        Ok(units)
     }
 
     fn stop_unit(&self, unit: &str) -> Result<(), SystemdError> {
@@ -1113,20 +1130,22 @@ command=["true"]
     }
 
     fn start(&self) -> TestStarted {
-        self.lifecycle
-            .start(
-                StartTest {
-                    targets: Vec::new(),
-                    cases: Default::default(),
-                    path: self.worktree.to_string_lossy().into_owned(),
-                    test: Some("all".into()),
-                    checks: Vec::new(),
-                    tier: ApiValidationTier::Release,
-                    mode: devcoordinator2_api::params::StartMode::Replace,
-                },
-                &self.caller,
-            )
-            .unwrap()
+        self.try_start().unwrap()
+    }
+
+    fn try_start(&self) -> Result<TestStarted, devcoordinator2_api::ProtocolError> {
+        self.lifecycle.start(
+            StartTest {
+                targets: Vec::new(),
+                cases: Default::default(),
+                path: self.worktree.to_string_lossy().into_owned(),
+                test: Some("all".into()),
+                checks: Vec::new(),
+                tier: ApiValidationTier::Release,
+                mode: devcoordinator2_api::params::StartMode::Replace,
+            },
+            &self.caller,
+        )
     }
 
     fn start_other(&self) -> (PathBuf, TestStarted) {
@@ -1615,14 +1634,17 @@ fn current_run_list_skips_worktrees_with_replaced_state_paths() {
 
 #[test]
 fn finished_runs_explain_missing_invalid_mismatched_and_incomplete_reports() {
-    use devcoordinator2_api::results::TestReportIssue;
-    for issue in [
-        TestReportIssue::Missing,
-        TestReportIssue::Invalid,
-        TestReportIssue::IdentityMismatch,
-        TestReportIssue::Incomplete,
+    use devcoordinator2_api::results::{RunTerminationReason, TestReportIssue};
+    use devcoordinator2_executor_protocol::STORAGE_EXHAUSTED_EXIT;
+    for (issue, exit) in [
+        (TestReportIssue::Missing, 0),
+        (TestReportIssue::Invalid, 0),
+        (TestReportIssue::IdentityMismatch, 0),
+        (TestReportIssue::Incomplete, 0),
+        (TestReportIssue::Incomplete, STORAGE_EXHAUSTED_EXIT),
     ] {
         let world = LifecycleWorld::new();
+        world.systemd.next_exit.store(exit, Ordering::SeqCst);
         let started = world.start();
         let path = world
             .worktree
@@ -1647,15 +1669,22 @@ fn finished_runs_explain_missing_invalid_mismatched_and_incomplete_reports() {
                         signal: None,
                     };
                     report.counts.insert("passed".into(), 0);
+                    report.counts.insert("failed".into(), 0);
                     report.counts.insert("running".into(), 1);
                 }
                 report.validate().unwrap();
                 std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
             }
         }
+        let retained = std::fs::read(&path).ok();
         world.systemd.finish(&started.unit);
         let summary = world.wait_status(TestStatus::Failed);
         assert_eq!(summary.report_issue, Some(issue));
+        assert_eq!(
+            summary.termination_reason,
+            (exit == STORAGE_EXHAUSTED_EXIT).then_some(RunTerminationReason::StorageExhausted)
+        );
+        assert_eq!(std::fs::read(&path).ok(), retained);
         assert!(!summary.readiness_eligible);
         assert!(
             !serde_json::to_string(&summary)
@@ -1663,6 +1692,13 @@ fn finished_runs_explain_missing_invalid_mismatched_and_incomplete_reports() {
                 .contains("private report")
         );
         if issue == TestReportIssue::Incomplete {
+            if exit == STORAGE_EXHAUSTED_EXIT {
+                let history = TestRunStore.read_history(&world.worktree).unwrap();
+                assert_eq!(
+                    history.last().unwrap().termination_reason,
+                    summary.termination_reason
+                );
+            }
             assert_eq!(
                 summary.checks.as_ref().unwrap()[0].status,
                 devcoordinator2_api::results::LeafStatus::Cancelled
@@ -3413,6 +3449,110 @@ fn equivalent_start_attaches_to_the_active_run_by_default() {
     assert_eq!(world.systemd.starts.load(Ordering::SeqCst), starts);
     // Dropping the sender also releases the supervisor if an assertion panics.
     drop(release);
+}
+
+#[test]
+fn repeated_registration_start_and_retry_explain_a_held_relocation_fence() {
+    use devcoordinator2_control::persistence::Lane;
+    let world = LifecycleWorld::new();
+    world.systemd.next_exit.store(1, Ordering::SeqCst);
+    let failed = world.start();
+    world.systemd.finish(&failed.unit);
+    world.wait_status(TestStatus::Failed);
+    let registry = Registry::new(world.database.clone());
+    let register = || registry.register(&world.worktree, world.caller.uid, world.caller.gid);
+    let candidate = register().unwrap();
+    let retry = || {
+        world.lifecycle.retry(
+            RetryTest {
+                path: candidate.worktree_path.clone(),
+                test: Some("all".into()),
+                run_id: failed.run_id.clone(),
+                check: "unit".into(),
+            },
+            &world.caller,
+        )
+    };
+    let owner = world.database.persistence().acquire(Lane::Write).unwrap();
+    let held = owner.unchecked_transaction().unwrap();
+    held.query_row(
+        "SELECT pg_advisory_xact_lock(29162844963183719)",
+        [],
+        |_| Ok(()),
+    )
+    .unwrap();
+    let refusals = [
+        register().unwrap_err(),
+        world.try_start().unwrap_err(),
+        retry().unwrap_err(),
+    ];
+    held.rollback().unwrap();
+    for error in refusals {
+        assert_eq!(error.code, ErrorCode::Busy, "{error:?}");
+        assert!(error.detail.is_empty());
+        let guidance = error.recovery.unwrap();
+        assert_eq!(
+            guidance.state.as_deref(),
+            Some("repository_registration_busy")
+        );
+        assert_eq!(
+            guidance.repository_id.as_ref(),
+            Some(&candidate.repository_id)
+        );
+        assert!(guidance.retryable && guidance.safe_to_continue && guidance.run_id.is_none());
+    }
+    assert_eq!(world.lifecycle.admission_status().unwrap().active_count, 0);
+    assert_eq!(world.wait_status(TestStatus::Failed).run_id, failed.run_id);
+    // Another admission is a reader of the relocation fence. Bound
+    // registrations can proceed beside it, while identity allocation still
+    // requires an exclusive transaction and replacement checkouts fail.
+    let fresh = world._temporary.path().join("unregistered");
+    std::fs::create_dir(&fresh).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/git")
+            .args(["init", "--quiet"])
+            .current_dir(&fresh)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let first_bind = || registry.register(&fresh, world.caller.uid, world.caller.gid);
+    let prior = world.registration_counts();
+    let shared = owner.unchecked_transaction().unwrap();
+    shared
+        .query_row(
+            "SELECT pg_advisory_xact_lock_shared(29162844963183719)",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(first_bind().unwrap_err().code, ErrorCode::Busy);
+    assert_eq!(world.registration_counts(), prior);
+    assert_eq!(register().unwrap(), candidate);
+    let retried = retry().unwrap();
+    assert_eq!(retried.origin_run_id.as_ref(), Some(&failed.run_id));
+    world.systemd.finish(&retried.unit);
+    world.wait_status(TestStatus::Passed);
+    let next = world.start();
+    world.systemd.finish(&next.unit);
+    world.wait_status(TestStatus::Passed);
+    let marker = world.worktree.join(".git");
+    let saved = world._temporary.path().join("registered-git");
+    std::fs::rename(&marker, &saved).unwrap();
+    std::fs::rename(fresh.join(".git"), &marker).unwrap();
+    assert_eq!(
+        register().unwrap_err().code,
+        ErrorCode::ConfigurationConflict
+    );
+    std::fs::rename(&marker, fresh.join(".git")).unwrap();
+    std::fs::rename(saved, &marker).unwrap();
+    assert_eq!(world.registration_counts(), prior);
+    shared.rollback().unwrap();
+    assert!(first_bind().unwrap().registered);
+    assert_eq!(register().unwrap(), candidate);
 }
 
 #[test]
@@ -5360,6 +5500,64 @@ fn stalled_reaper_is_interrupted_after_the_completion_window() {
     assert_ne!(next.run_id, run.run_id);
     world.systemd.finish(&next.unit);
     world.wait_status(TestStatus::Passed);
+}
+
+#[test]
+fn deferred_recovery_cannot_erase_newly_admitted_release_runs() {
+    let world = LifecycleWorld::new();
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    *world.systemd.recovery_gate.lock().unwrap() = Some(gate.clone());
+    let lifecycle = world.lifecycle.clone();
+    let recovery = std::thread::spawn(move || lifecycle.recover());
+    let (state, timeout) = gate
+        .1
+        .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(5), |state| {
+            !state.0
+        })
+        .unwrap();
+    drop(state);
+    let during = world.lifecycle.admission_status().unwrap();
+    let attempt = world.lifecycle.start(
+        StartTest {
+            targets: Vec::new(),
+            cases: Default::default(),
+            path: world.worktree.to_string_lossy().into_owned(),
+            test: Some("all".into()),
+            checks: Vec::new(),
+            tier: ApiValidationTier::Release,
+            mode: devcoordinator2_api::params::StartMode::Replace,
+        },
+        &world.caller,
+    );
+    gate.0.lock().unwrap().1 = true;
+    gate.1.notify_all();
+    recovery.join().unwrap().unwrap();
+    assert!(!timeout.timed_out());
+    if let Ok(started) = &attempt {
+        let active = world.lifecycle.admission_status().unwrap().active_runs;
+        world.systemd.finish(&started.unit);
+        world.wait_status(TestStatus::Passed);
+        panic!(
+            "start {} admitted during recovery, activity after recovery {active:?}",
+            started.run_id
+        );
+    }
+    let refused = attempt.unwrap_err();
+    assert_eq!(refused.code, devcoordinator2_api::ErrorCode::TestsDraining);
+    assert!(refused.recovery.unwrap().waitable);
+    assert_eq!(during.state, "draining");
+    assert!(during.reason.unwrap().contains("recovery"));
+    let one = world.start();
+    let (other, two) = world.start_other();
+    let after = world.lifecycle.admission_status().unwrap();
+    assert_eq!(after.state, "open");
+    assert_eq!(after.active_count, 2);
+    assert!(after.active_runs.contains(&one.run_id));
+    assert!(after.active_runs.contains(&two.run_id));
+    world.systemd.finish(&one.unit);
+    world.systemd.finish(&two.unit);
+    world.wait_status(TestStatus::Passed);
+    world.wait_status_at(&other, TestStatus::Passed);
 }
 
 #[test]

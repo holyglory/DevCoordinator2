@@ -973,7 +973,19 @@ deployment_params!(DeploymentLogs {
 deployment_params!(RemoveDeployment {
     #[serde(default)]
     pub delete_data: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_superseded: Option<SupersededDeployment>,
 });
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersededDeployment {
+    #[schemars(range(min = 1))]
+    pub expected_generation: u32,
+    pub successor_deployment_id: String,
+    #[schemars(range(min = 1))]
+    pub successor_generation: u32,
+}
 
 fn default_deployment_tail() -> u16 {
     200

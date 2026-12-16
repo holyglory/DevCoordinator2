@@ -173,6 +173,15 @@ The daemon exposes these administrator operations and matching CLI/MCP tools:
 - `test.log.retention.get`
 - `test.log.retention.set`
 
+If cleanup reports `test_log_unavailable`, inspect `last_cleanup_failure`
+in `test.log.retention.get`. New failures include the first affected stage,
+reason and recovery guidance, with the worktree ID when available. A busy
+worktree is retried automatically from the same maintenance page. Preserve
+unverified evidence. After restoring access, registration or metadata, use
+`test.log.retention.set` with the current settings to request another pass.
+A successful complete pass clears the failure. Earlier records that only
+have an error code gain a diagnosis on the next failed pass.
+
 Catalogue entries contain selectors, exact byte/line counts, first/last write
 times, completion state, `truncated: false`, SHA-256 when sealed, age expiry,
 depth rank, and structured-evidence formats/count. They contain no log text and

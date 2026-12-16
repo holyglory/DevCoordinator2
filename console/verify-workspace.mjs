@@ -10,6 +10,24 @@ export async function isolateScenario(page, daemon, scenario) {
   daemon.setScenario(scenario);
 }
 
+// Record only static asset categories. Query strings, request bodies and
+// session data must never be copied into a failure report.
+export function watchStartupAssets(page) {
+  const pending = new Map();
+  page.on('request', request => {
+    const { pathname } = new URL(request.url());
+    const asset = pathname === '/locales/manifest.json' ? 'locale-manifest'
+      : pathname.startsWith('/locales/') ? 'locale-catalog'
+      : pathname === '/bootstrap.mjs' ? 'bootstrap'
+      : request.resourceType() === 'script' ? 'script' : null;
+    if (asset) pending.set(request, asset);
+  });
+  const finished = request => pending.delete(request);
+  page.on('requestfinished', finished);
+  page.on('requestfailed', finished);
+  return () => [...pending.values()].slice(0, 16);
+}
+
 export function currentDocumentRequest(request, page, url, operations = null) {
   const requestUrl = new URL(request.url());
   const operation = requestUrl.pathname.match(/^\/api\/v3\/([a-z.]+)$/)?.[1];
@@ -501,5 +519,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     assert.equal(JSON.stringify(safe).includes('private'), false);
     assert.equal(relevantCalls([{ ...header, params: { repository_id: 'x'.repeat(500), headers_only: { private: true } } }])[0].params.repository_id.length, 80);
     assert.equal(JSON.stringify(relevantCalls([{ ...header, params: { headers_only: { private: true } } }])).includes('private'), false);
+    const listeners = {};
+    const pending = watchStartupAssets({ on: (event, listener) => { listeners[event] = listener; } });
+    const request = path => ({ url: () => `https://example.test/${path}?private`, resourceType: () => 'fetch' });
+    const manifest = request('locales/manifest.json'), catalog = request('locales/private.json');
+    for (const asset of [manifest, catalog, request('api/v3/private')]) listeners.request(asset);
+    assert.deepEqual(pending(), ['locale-manifest', 'locale-catalog']);
+    listeners.requestfailed(manifest);
+    listeners.requestfinished(catalog);
+    assert.deepEqual(pending(), []);
+    for (let i=0; i<20; i++) listeners.request(request('locales/private.json'));
+    assert.equal(pending().length, 16);
   });
 }

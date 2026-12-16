@@ -703,6 +703,9 @@ fn remove_children(
         let mut source_metadata = None;
         let protected = preserve_metadata
             && (super::protected_metadata_name(&name)
+                || guards
+                    .sources
+                    .is_some_and(|scope| scope.required_files.contains(&child_relative))
                 || (allow_git
                     && super::checkout_entry_protected(
                         if inert { relative } else { &child_relative },

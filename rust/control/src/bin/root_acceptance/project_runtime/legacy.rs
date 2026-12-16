@@ -378,6 +378,205 @@ fn check_live_canary(unit: &str, expected_pid: u32, checkpoint: &str) -> Result<
     Ok(())
 }
 
+/// Exercise the historical failure after a successful private process has
+/// served a real generation. Both deployments and the mounts are fixture-owned.
+pub(super) fn process_retirement(world: &mut World) -> Result<(), String> {
+    start_cross_mount(world)?;
+    let projects = world.state.join("projects");
+    let project = projects.join(SLUG);
+    fs::create_dir(&project).map_err(|e| e.to_string())?;
+    fs::set_permissions(&projects, fs::Permissions::from_mode(0o751)).map_err(|e| e.to_string())?;
+    chown_path(&project, world.harness.caller_uid, world.harness.caller_gid)?;
+    let mounts = check_storage_mounts(world)?;
+    let command = command_json(&fixture_command(world, &["sleep", "3600"]))?;
+    world.write_config(&format!(
+        r#"schema=2
+[deployment.web]
+source="worktree"
+components=["owner"]
+[deployment.web.component.owner]
+type="process"
+command={command}
+[deployment.next]
+source="worktree"
+components=["owner"]
+[deployment.next.component.owner]
+type="process"
+command={command}
+"#
+    ))?;
+    world.git(&["add", "."])?;
+    world.git(&["commit", "-qm", "isolated process handover"])?;
+    let commit = source_head(world)?;
+    let next = world.base.join("successor-source");
+    fs::create_dir(&next).map_err(|e| e.to_string())?;
+    chown_path(&next, world.harness.caller_uid, world.harness.caller_gid)?;
+    world.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        next.to_str().ok_or("invalid worktree")?,
+        "HEAD",
+    ])?;
+    let old = data(&world.call("repository.register", json!({"path":world.repo}))?)?.clone();
+    let new = data(&world.call("repository.register", json!({"path":next}))?)?.clone();
+    let configured = data(&world.call("project.configure", json!({"expected_revision":0,
+        "name":"Handover fixture","slug":SLUG,"roots":[{"kind":"source","label":"Primary","path":project}],
+        "repositories":[{"name":"Fixture","repository_id":old["repository_id"],
+            "physical_repository_ids":[old["repository_id"]]}]}))?)?.clone();
+    let project_id = configured.get("project").unwrap_or(&configured)["project_id"]
+        .as_str()
+        .ok_or("missing fixture project")?;
+    let id = DeploymentStore::deployment_id(
+        old["worktree_id"].as_str().ok_or("missing old worktree")?,
+        "web",
+        "worktree",
+    );
+    let successor = DeploymentStore::deployment_id(
+        new["worktree_id"].as_str().ok_or("missing successor")?,
+        "next",
+        "worktree",
+    );
+    world.project_runtime = Some(Runtime::new(world, &id)?);
+    world.successor_runtime = Some(Runtime::named(world, &successor, "next")?);
+    let rt = world.project_runtime.as_ref().unwrap();
+    let next_rt = world.successor_runtime.as_ref().unwrap();
+    for (path, name) in [(&world.repo, "web@worktree"), (&next, "next@worktree")] {
+        let response = world.call("deployment.apply", json!({"path":path,"name":name}))?;
+        ensure!(
+            data(&response)?["state"] == "running",
+            "private process did not start"
+        );
+    }
+    let next_identity = next_rt.check_mount()?;
+    let request = json!({"deployment_id":id,"delete_data":false,"retire_superseded":{
+        "expected_generation":1,"successor_deployment_id":successor,"successor_generation":1}});
+    ensure!(
+        error_code(&world.call("deployment.remove", request.clone())?)
+            == Some("configuration_conflict"),
+        "guarded retirement stopped a live predecessor"
+    );
+    rt.check_mount()?;
+    let stopped = data(&world.call("deployment.stop", json!({"deployment_id":id}))?)?.clone();
+    let serving =
+        data(&world.call("deployment.status", json!({"deployment_id":successor}))?)?.clone();
+    ensure!(
+        stopped["state"] == "stopped" && serving["state"] == "running",
+        "fixture handover did not stop the old owner and retain a serving successor"
+    );
+    let transition =
+        sha256_hex(&serde_json::to_vec(&(stopped, serving)).map_err(|e| e.to_string())?);
+    let database = world.authority()?;
+    let store = DeploymentStore::new(database.clone());
+    let row = store
+        .get(&id)
+        .map_err(|e| e.message)?
+        .ok_or("missing old owner")?;
+    let previous = store
+        .generation(&id, 1)
+        .map_err(|e| e.message)?
+        .ok_or("missing old generation")?;
+    let next_unit = store.components(&successor).map_err(|e| e.message)?[0]
+        .binding_identity
+        .clone()
+        .ok_or("missing successor binding")?;
+    let next_pid = command_stdout("systemctl", &["show", "-P", "MainPID", &next_unit])?
+        .parse::<u32>()
+        .map_err(|e| e.to_string())?;
+    ensure!(next_pid > 1, "successor has no serving process");
+    drop(store);
+    database.close().map_err(|e| e.to_string())?;
+    let (unit_sha, lifecycle_sha, exdev_sha) = detach(world, rt)?;
+    let payload = rt.backing.join("retained-package");
+    fs::write(&payload, b"retained package and activation history").map_err(|e| e.to_string())?;
+    let payload_pin = pin(&payload)?;
+    let review_dir = world.state.join("deployments/.legacy-removal");
+    fs::create_dir(&review_dir).map_err(|e| e.to_string())?;
+    fs::set_permissions(&review_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let mut parents = BTreeSet::new();
+    for path in [&rt.native, &rt.backing, &rt.lookup] {
+        parents.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    parents.extend(world.repo.ancestors().map(Path::to_path_buf));
+    let reviewed = json!({"version":2,"deployment_id":id,"project_id":project_id,
+        "repository_id":row.repository_id,"worktree_id":row.worktree_id,"name":"web","component":"owner",
+        "source_revision":devcoordinator2_control::SOURCE_COMMIT,
+        "deployment_spec_sha256":sha256_hex(row.spec_json.as_bytes()),
+        "handover":{"predecessor_generation":1,"successors":[{
+            "deployment_id":successor,"generation":1,"commit":commit,"transition_sha256":transition}]},
+        "evidence":{"failed_source_revision":devcoordinator2_control::SOURCE_COMMIT,
+            "failed_generation_commit":previous.commit_hash,"failed_generation_fingerprint":previous.fingerprint,
+            "mount_unit":rt.unit,"mount_unit_sha256":unit_sha,"removed_unit_lifecycle_sha256":lifecycle_sha,"exdev_sha256":exdev_sha},
+        "parents":parents.iter().map(|p| pin(p)).collect::<Result<Vec<_>, _>>()?,
+        "native":pin(&rt.native)?,"backing":pin(&rt.backing)?,"shortcut":pin(&rt.lookup)?});
+    refuse(world, rt, &reviewed, request.clone(), "missing review")?;
+    let mut incorrect = reviewed.clone();
+    incorrect["handover"]["successors"][0]["commit"] = json!("f".repeat(40));
+    write_review(&review_dir, &id, &incorrect)?;
+    refuse(
+        world,
+        rt,
+        &reviewed,
+        request.clone(),
+        "mismatched successor",
+    )?;
+    let digest = write_review(&review_dir, &id, &reviewed)?;
+    refuse(
+        world,
+        rt,
+        &reviewed,
+        json!({"deployment_id":id,"delete_data":false}),
+        "ordinary unguarded removal",
+    )?;
+    let mut changed = request.clone();
+    changed["retire_superseded"]["expected_generation"] = json!(2);
+    refuse(world, rt, &reviewed, changed, "changed owner generation")?;
+    let mut deleting = request.clone();
+    deleting["delete_data"] = json!(true);
+    refuse(world, rt, &reviewed, deleting, "delete-data request")?;
+    let response = world.call("deployment.remove", request.clone())?;
+    let removed = data(&response)?;
+    ensure!(
+        removed["removed"] == true && removed["data_deleted"] == false,
+        "verified predecessor was not retired with data retained"
+    );
+    cleared_deployment(world, &id)?;
+    let saved = rt
+        .backing
+        .with_file_name(format!(".dc2-preserved-{id}-{digest}"));
+    let link = rt
+        .lookup
+        .with_file_name(format!(".dc2-quarantined-{id}-{digest}"));
+    check_pin(&reviewed["backing"], &saved)?;
+    check_pin(&reviewed["shortcut"], &link)?;
+    check_pin(&payload_pin, &saved.join("retained-package"))?;
+    ensure!(
+        absent(&rt.native)
+            && absent(&rt.backing)
+            && absent(&rt.lookup)
+            && fs::read(saved.join("retained-package"))
+                .is_ok_and(|bytes| bytes == b"retained package and activation history"),
+        "retirement lost retained data or left an active lookup"
+    );
+    let replay = world.call("deployment.remove", request)?;
+    ensure!(
+        data(&replay)?["removed"] == false,
+        "retirement replay was not idempotent"
+    );
+    check_live_canary(&next_unit, next_pid, "after process retirement and replay")?;
+    ensure!(
+        next_rt.check_mount()? == next_identity && check_storage_mounts(world)? == mounts,
+        "retirement changed the serving runtime or unrelated mounts"
+    );
+    data(&world.call(
+        "deployment.remove",
+        json!({"deployment_id":successor,"delete_data":false}),
+    )?)?;
+    next_rt.check_absent()?;
+    Ok(())
+}
+
 pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> {
     let mut stage = "fixture setup";
     first_apply_preservation_at_stage(world, &mut stage)

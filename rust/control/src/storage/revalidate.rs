@@ -75,7 +75,7 @@ impl StorageService {
                 job_id: super::new_id("sj").map_err(DatabaseError::Domain)?, kind: "revalidate".into(),
                 state: api::JobState::Queued, created_at_ms: now, started_at_ms: None, completed_at_ms: None,
                 actor: actor.clone(), plan_id: None, receipts: vec![], reclaimed_bytes: 0,
-                unmeasured_items: 0, error_code: None,
+                unmeasured_items: 0, scan_progress: None, error_code: None,
             };
             let key = input.idempotency_key.clone();
             let request = Request { input, bound };

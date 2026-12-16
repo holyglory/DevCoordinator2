@@ -9,6 +9,27 @@ rehearsals. Build and verify the four stamped binaries: `devcoordinator2`,
 backups and raw evidence outside source. The complete release contract is
 [acceptance-v3.md](acceptance-v3.md).
 
+Leave `--transaction-dir` unset for a new activation under
+`/var/lib/devcoordinator2/cutover/`. If you choose a path, use a fresh directory
+under that parent, under `/var/lib/devcoordinator2/install-transactions/`, or
+in a private location outside the state directory. A new arbitrary name
+directly under `/var/lib/devcoordinator2/` would prevent safe state setup.
+
+To check an explicit path before activation, pass that same path to preflight.
+
+```sh
+sudo devcoordinator2-tooling install preflight --source-root "$source_root" \
+  --transaction-dir "$transaction"
+```
+
+With this option, `transaction_directory_checked` confirms that the proposed
+path and existing state entries passed inspection. This check creates no
+directories and changes no permissions or ownership. Without the option,
+preflight checks only the checkout. Activation repeats the state check before
+draining work. If it finds an unrecognized entry, preserve it and verify its
+origin before retrying. Choosing another path alone cannot resolve an
+unrecognized entry left by an earlier attempt.
+
 `install activate --candidate-manifest FILE --candidate-acceptance FILE --yes`
 requires a root-owned mode-0600 acceptance receipt tied to the exact source
 commit, all four binary hashes and completed workspace, skills, root acceptance,
@@ -56,11 +77,67 @@ activate v3, change the daemon or close test admission. Verify the restored
 Console/API journey afterward; an active edge alone does not prove that journey.
 Missing or changed prior source, binaries or private bindings refuse repair.
 
+## Keep test URLs available during a PostgreSQL upgrade
+
+Before advancing the canonical checkout, use the source repair command above
+to pin the running edge to the installed release if it still uses that checkout.
+Check an authenticated test URL and the matching Console source revision. An
+upgrade to a different commit refuses an unpinned edge. Leave both service
+units under the installer's control for the entire transaction.
+
+The installer drains accepted work and fences both services against an
+unexpected start. Only the daemon stops for the frozen PostgreSQL backup.
+The same edge process keeps serving existing deployments with the last
+accepted routes, sessions and grants. Console operations that need the daemon
+and changes to routes or grants must wait. The installer checks the unit,
+process identity, startup guards and stopped writer between database steps.
+During an ordinary upgrade it switches the edge only after the restored
+candidate has passed migration, PostgreSQL restart and backup verification.
+The final service switch can briefly interrupt requests. A physical canonical
+source move stops the edge just before moving its files. SQLite conversion
+and rollback continue to stop both services.
+
+### Cancel before migration
+
+The installer owner can request cancellation while a native transaction is
+in `freezing`. Use the **exact absolute transaction directory of this running
+activation**. Check the snapshot status and the private ticket without
+printing their contents. Rename the existing ticket once within that directory.
+
+```sh
+transaction=/absolute/current-activation
+sudo jq -e '.status == "freezing"' "$transaction/installation-snapshot.json" >/dev/null &&
+  sudo test -f "$transaction/cancel-before-migration.available" &&
+  sudo mv --no-clobber --no-target-directory -- \
+    "$transaction/cancel-before-migration.available" \
+    "$transaction/cancel-before-migration.requested" &&
+  sudo test ! -e "$transaction/cancel-before-migration.available" &&
+  sudo test -f "$transaction/cancel-before-migration.requested"
+```
+
+The current backup or verification command runs to completion. The installer
+then checks for cancellation before proceeding. The owner and installer must
+consume the same ticket. If the installer has already renamed it to
+`cancel-before-migration.closed`, the request is too late. Do not copy, edit,
+recreate or move a ticket from a different transaction. The installer rejects
+foreign or duplicate evidence. A successful shell command alone does not prove
+recovery.
+
+Wait for the original installer to report cancellation and exit. On successful
+recovery, `sudo jq -r .status "$transaction/installation-snapshot.json"` prints
+`recovered`. Verify the prior daemon, authenticated URL and Console revision.
+The installer rechecks the original configuration, source and PostgreSQL
+authority before reopening the prior installation. It never restores the
+unverified backup. If the installer exits with recovery still pending, preserve
+both guards and use the exact transaction with `install recover` below only
+after confirming the original installer is no longer active. Do not signal a
+helper, restart either unit manually or start a competing installation.
+
 ## Isolated installer rehearsal
 
 The feature-gated `devcoordinator2-install-rehearsal` binary exercises the real
 installer and systemd PostgreSQL configuration before live activation. It needs
-an explicit candidate manifest and prior schema-34/v2 binary manifest, a complete
+an explicit candidate and prior binary manifest, a complete
 permanent PostgreSQL 17 tool directory, existing non-root test identities, and a
 new external root. No installed authority database or live-resource identities
 are copied into the fixture.
@@ -77,7 +154,18 @@ devcoordinator2-install-rehearsal run \
 ```
 
 The fixture uses unique runtime-only units and a network-private edge checked
-inside its own namespace. It drains a real accepted run, verifies a real
+inside its own namespace. For a current PostgreSQL installation, add
+`--canonical-source-handoff` to the command above. Use a prior normal v3 release
+with all four verified binaries for `--prior-manifest` and omit
+`--native-prior-manifest`. Before the separate source move, this mode runs two
+ordinary upgrades with a delayed backup verification. A non-root client inside
+the fixture's network checks the protected URL, a denied session, anonymous
+sign-in and the previous Console revision throughout verification. It exercises
+early cancellation and a failed service switch, checks the prior authority and
+accepted history, then verifies rollback and successful source relocation.
+Request counts and timing are retained with the private rehearsal evidence.
+
+The default mode uses a schema-34/v2 prior. It drains a real accepted run, verifies a real
 pre-admission rollback after a deliberate Node startup failure, retries with a
 fresh candidate database, records a v3 API write, and checks persistence after
 PostgreSQL and daemon restart. It also verifies refusal of installed paths,
@@ -90,7 +178,7 @@ explicitly `fixture_only`; it cannot satisfy the production acceptance-receipt
 parser or authorize live activation. Browser, live-source and full candidate
 acceptance remain separate obligations.
 
-To rehearse an upgrade from an existing PostgreSQL installation, add
+To rehearse the historical two-stage migration through PostgreSQL, add
 `--native-prior-manifest /absolute/verified-normal-v3-manifest.json`. Keep
 `--prior-manifest` bound to the historical v2 three-binary bundle. The additional
 manifest must name the verified normal release that applies native migration 13;

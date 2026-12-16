@@ -3,13 +3,26 @@ use std::fmt;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutorError {
     message: String,
+    storage_exhausted: bool,
 }
 
 impl ExecutorError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            storage_exhausted: false,
         }
+    }
+
+    pub(crate) fn io(operation: &str, error: std::io::Error) -> Self {
+        Self {
+            message: format!("{operation}: {error}"),
+            storage_exhausted: matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)),
+        }
+    }
+
+    pub fn storage_exhausted(&self) -> bool {
+        self.storage_exhausted
     }
 }
 
@@ -23,7 +36,7 @@ impl std::error::Error for ExecutorError {}
 
 impl From<std::io::Error> for ExecutorError {
     fn from(error: std::io::Error) -> Self {
-        Self::new(error.to_string())
+        Self::io("executor I/O failed", error)
     }
 }
 

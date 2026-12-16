@@ -419,14 +419,7 @@ fn registration_for_info(
     }
     if let Some((_, now)) = write {
         bind_native(connection, &repository_id, &worktree_id, native, now)?;
-        connection.execute(
-            "UPDATE repositories SET last_seen_at=$1 WHERE repository_id=$2",
-            (now, &repository_id),
-        )?;
-        connection.execute(
-            "UPDATE worktrees SET last_seen_at=$1 WHERE worktree_id=$2",
-            (now, &worktree_id),
-        )?;
+        mark_seen(connection, &repository_id, &worktree_id, now)?;
     } else {
         validate_native_bindings(connection, &repository_id, &worktree_id, native)?;
     }
@@ -440,6 +433,67 @@ fn registration_for_info(
     })
 }
 
+fn mark_seen(
+    connection: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    now: &str,
+) -> Result<(), DatabaseError> {
+    connection.execute(
+        "UPDATE repositories SET last_seen_at=$1 WHERE repository_id=$2",
+        (now, repository_id),
+    )?;
+    connection.execute(
+        "UPDATE worktrees SET last_seen_at=$1 WHERE worktree_id=$2",
+        (now, worktree_id),
+    )?;
+    Ok(())
+}
+
+/// Reuse fully bound identities under the same shared fence as final
+/// admission. Only the timestamps can change here. A missing pin or a new
+/// checkout must restart under the exclusive allocation fence.
+fn refresh_bound_registration(
+    connection: &Connection,
+    info: &WorktreeInfo,
+    native: &NativeIdentity,
+    now: &str,
+) -> Result<Option<RegisteredRepository>, DatabaseError> {
+    connection.query_row(
+        "SELECT pg_advisory_xact_lock_shared(29162844963183719)",
+        [],
+        |_| Ok(()),
+    )?;
+    let root = path_text(&info.repository_root).map_err(DatabaseError::Domain)?;
+    let path = path_text(&info.worktree_root).map_err(DatabaseError::Domain)?;
+    let bound = connection
+        .query_row(
+            "SELECT r.repository_id,w.worktree_id FROM repositories r
+         JOIN worktrees w ON w.repository_id=r.repository_id
+         JOIN repository_native_identities rn ON rn.repository_id=r.repository_id
+         JOIN worktree_native_identities wn ON wn.worktree_id=w.worktree_id
+         WHERE r.root_path=$1 AND w.worktree_path=$2
+         FOR KEY SHARE OF r,w,rn,wn",
+            (&root, &path),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((repository_id, worktree_id)) = bound else {
+        return Ok(None);
+    };
+    // The full read-only registration path rejects aliases, reservations,
+    // archived repositories, wrong owners and replaced native Git identities.
+    let observed = registration_for_info(connection, info, native, None)?;
+    if observed.registered
+        || observed.repository_id != repository_id
+        || observed.worktree_id != worktree_id
+    {
+        return Err(blocked("the bound checkout identity changed during registration").into());
+    }
+    mark_seen(connection, &repository_id, &worktree_id, now)?;
+    Ok(Some(observed))
+}
+
 pub(super) fn register(
     registry: &Registry,
     path: &Path,
@@ -450,9 +504,18 @@ pub(super) fn register(
     let info = resolve_worktree(path, Some((uid, gid)))?;
     let native = native_identity(&info)?;
     let now = timestamp()?;
+    if let Some(existing) = registry
+        .database
+        .transaction(|connection| refresh_bound_registration(connection, &info, &native, &now))
+        .map_err(|error| registration_error(registry, &info.worktree_root, error))?
+    {
+        return Ok(existing);
+    }
+    // Release the shared guard before taking the exclusive guard. Two
+    // simultaneous first registrations must never deadlock on an upgrade.
     registry
         .database
-        .transaction(move |connection| {
+        .transaction(|connection| {
             connection.query_row(
                 "SELECT pg_advisory_xact_lock(29162844963183719)",
                 [],
@@ -460,7 +523,87 @@ pub(super) fn register(
             )?;
             registration_for_info(connection, &info, &native, Some((uid, &now)))
         })
-        .map_err(db_error)
+        .map_err(|error| registration_error(registry, &info.worktree_root, error))
+}
+
+/// A denied source transaction cannot launch work. Preserve domain refusals
+/// and classify PostgreSQL failures without exposing SQL, paths or values.
+fn registration_error(registry: &Registry, path: &Path, error: DatabaseError) -> ProtocolError {
+    use crate::database::Error;
+    use devcoordinator2_api::recovery::{Action, Class, Guidance, RecoveryOption};
+    let DatabaseError::Query(error) = error else {
+        return db_error(error);
+    };
+    let code = match &error {
+        Error::Postgres(error) => error.code().map(|state| state.code()),
+        _ => None,
+    };
+    let busy = error.is_timeout()
+        || matches!(code, Some("40P01" | "40001"))
+        || matches!(error, Error::Pool(_));
+    let full = code == Some("53100");
+    let (kind, state, reason, action, operation, effect) = if busy {
+        (
+            ErrorCode::Busy,
+            "repository_registration_busy",
+            "The repository registration or relocation check could not acquire database capacity in time.",
+            Action::Retry,
+            None,
+            "Retry the same request after the competing transaction finishes.",
+        )
+    } else if full {
+        (
+            ErrorCode::StorageUnavailable,
+            "storage_exhausted",
+            "Repository registration cannot write to the full database filesystem.",
+            Action::Inspect,
+            Some("storage.capacity"),
+            "Inspect storage pressure and restore writable space before resubmitting.",
+        )
+    } else if error.is_constraint_violation() {
+        (
+            ErrorCode::ConfigurationConflict,
+            "repository_registration_conflict",
+            "The repository registration conflicts with an existing identity or database constraint.",
+            Action::Inspect,
+            Some("repository.status"),
+            "Verify the current registered checkout and its relocation state before retrying.",
+        )
+    } else {
+        return ProtocolError::new(
+            ErrorCode::InternalError,
+            "repository registration database check failed",
+        )
+        .with_detail(format!("SQLSTATE {}", code.unwrap_or("unavailable")));
+    };
+    let mut guidance = Guidance::transient(reason, state);
+    if !busy {
+        guidance.class = if full {
+            Class::External
+        } else {
+            Class::Conflict
+        };
+    }
+    guidance.retryable = busy;
+    guidance.waitable = false;
+    guidance.repository_id = registry
+        .registered_worktree(path)
+        .ok()
+        .flatten()
+        .map(|r| r.repository_id);
+    guidance.options.push(RecoveryOption {
+        id: state.into(),
+        action,
+        operation: operation.map(str::to_owned),
+        effect: effect.into(),
+        target: guidance.repository_id.clone(),
+        cost: busy.then(|| "bounded backoff".into()),
+        risk: None,
+        prerequisites: vec![],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    ProtocolError::new(kind, reason).with_recovery(guidance)
 }
 
 fn current_registered_identity(
@@ -524,7 +667,7 @@ impl Registry {
             // Share the final relocation admission lock. The test lifecycle
             // publishes its running summary before its final check, so either
             // relocation sees that reader or the reader sees the pending move.
-            connection.query_row("SELECT pg_advisory_xact_lock(29162844963183719)", [], |_| Ok(()))?;
+            connection.query_row("SELECT pg_advisory_xact_lock_shared(29162844963183719)", [], |_| Ok(()))?;
             // The checkout-removal worker commits its exact inode lock before its
             // fresh running-summary read. Test admission publishes that summary
             // before this final query, so either side observes the other.
@@ -539,7 +682,7 @@ impl Registry {
             if removing {return Err(blocked("the selected checkout is being removed").into());}
             if pending { return Err(blocked("a retained test input is being relocated; finish or cancel that move before starting tests").into()); }
             Ok(())
-        }).map_err(db_error)
+        }).map_err(|error| registration_error(self, Path::new(&path), error))
     }
 
     /// Preview desired-source IDs without registering a new checkout. Execution
@@ -610,7 +753,7 @@ impl Registry {
                 bind_native(connection, &repository_id, &worktree_id, &native, &now)?;
                 Ok((repository_id, worktree_id))
             })
-            .map_err(db_error)
+            .map_err(|error| registration_error(self, &info.worktree_root, error))
     }
 
     /// Historical paths support metadata links only. Existing replacement paths
@@ -1657,6 +1800,13 @@ impl Registry {
                 "relocation requires distinct exact paths and an absent destination",
             ));
         }
+        let draft_policy = consumers::DraftPolicy {
+            inputs: self.deployment_inputs.as_ref(),
+            preserve_external_environment_reads: request.preserve_external_environment_reads,
+            preserve_stopped_source_environment: request.preserve_stopped_source_environment,
+            preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
+            ..consumers::DraftPolicy::preparing(&new)
+        };
         let (root,uid,revision)=self.database.read(|connection|{
             let row=connection.query_row("SELECT r.root_path,r.registered_by_uid,c.revision FROM project_checkouts c JOIN worktrees w USING(worktree_id) JOIN repositories r ON r.repository_id=w.repository_id WHERE c.project_id=$1 AND c.worktree_id=$2 AND c.physical_repository_id=$3 AND w.repository_id=$3 AND c.absolute_path=$4 AND w.worktree_path=$4 AND r.archived_at IS NULL",(&request.project_id,&request.worktree_id,&request.repository_id,&request.old_path),|row|Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?,row.get::<_,u64>(2)?))).optional()?.ok_or_else(||DatabaseError::Domain(blocked("project checkout, physical repository and source path do not match")))?;
             if row.2!=request.expected_checkout_revision {return Err(blocked("checkout changed; refresh its revision before preparing relocation").into());}
@@ -1665,7 +1815,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,destination:Some(&new),inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,pin_test_aliases:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,draft_policy)?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -1962,19 +2112,8 @@ impl Registry {
                     None,
                     request.allow_stopped_compose_rebind,
                     consumers::DraftPolicy {
-                        enabled: true,
-                        destination: Some(&new),
-                        inputs: self.deployment_inputs.as_ref(),
-                        scoped_configuration: true,
-                        pin_test_aliases: true,
                         test_references: Some(&test_input_references),
-                        expected_test_references: None,
-                        allow_unbound_failed_process: true,
-                        preserve_external_environment_reads: request
-                            .preserve_external_environment_reads,
-                        preserve_stopped_source_environment: request
-                            .preserve_stopped_source_environment,
-                        preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
+                        ..draft_policy
                     },
                 )
             })
@@ -2395,14 +2534,27 @@ impl Registry {
                 "relocation fingerprint changed; use the exact prepared plan",
             ));
         }
-        if stored.native.consumers.iter().any(|consumer| {
+        let unbound_inputs = consumers::has_unbound_process_proof(&stored.native.consumers);
+        let saved_inputs = stored.native.consumers.iter().any(|consumer| {
             consumer.snapshot_version == 2
                 && consumer
                     .components
                     .iter()
                     .any(|component| component.generation.is_some())
-        }) && stored.native.deployment_inputs != self.deployment_inputs
-        {
+        });
+        let same_context = match (&stored.native.deployment_inputs, &self.deployment_inputs) {
+            (Some(saved), Some(current)) => {
+                saved.deployments == current.deployments
+                    && saved.secrets == current.secrets
+                    // Earlier draft receipts never captured a unit prefix.
+                    // Only the new native-absence proof depends on it.
+                    && (!unbound_inputs
+                        || (saved.unit_prefix.is_some() && saved.unit_prefix == current.unit_prefix))
+            }
+            (None, None) => !unbound_inputs,
+            _ => false,
+        };
+        if (saved_inputs || unbound_inputs) && !same_context {
             return Err(blocked(
                 "saved deployment input context changed; preserve the pending relocation and its environments",
             ));

@@ -368,6 +368,7 @@ impl CheckoutSnapshotCursor {
                     self.completed = true;
                     self.measurement.entries = self.entries as usize;
                     self.measurement.nested_git = self.nested_git;
+                    self.protected |= !self.sources.required_files.is_empty();
                     self.measurement.protected_metadata = self.protected;
                     return Ok(Some(CheckoutSnapshot {
                         opaque_log_files: self.opaque_log_files,
@@ -446,6 +447,9 @@ impl CheckoutSnapshotCursor {
             let reviewed = self.sources.reviewed_identity(&relative, (&stat).into());
             if reviewed == Some(false) {
                 return Err(blocked("checkout_contents_changed"));
+            }
+            if content_phase && kind == unix::FileType::RegularFile && stat.st_nlink == 1 {
+                self.sources.required_files.remove(&relative);
             }
             let source = self.sources.file(&relative);
             let source_allowed = match kind {

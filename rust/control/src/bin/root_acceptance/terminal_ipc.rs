@@ -357,9 +357,17 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
     } else {
         "passed"
     };
+    // Both the repository and the retained evidence move by rename. Keep
+    // the short socket paths on the same mount, including on hosts where
+    // /tmp is a separate tmpfs or the work root uses a bind mount.
+    let mount = project_runtime::mount_id(&world.repo)?;
+    let parent = [Path::new("/var/tmp"), Path::new("/tmp")]
+        .into_iter()
+        .find(|path| project_runtime::mount_id(path).is_ok_and(|id| id == mount))
+        .unwrap_or(&world.harness.work_root);
     let short = tempfile::Builder::new()
         .prefix("i6-")
-        .tempdir_in("/var/tmp")
+        .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
     fs::set_permissions(short.path(), fs::Permissions::from_mode(0o711))
         .map_err(|e| e.to_string())?;

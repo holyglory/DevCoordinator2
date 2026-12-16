@@ -50,6 +50,8 @@ impl World {
 fn native_idle_worktree_ignores_unrelated_active_and_retained_deployment() {
     let world = World::new();
     world.deployment("running");
+    let destination = world.old.with_file_name("destination");
+    let current_policy = DraftPolicy::preparing(&destination);
     // The untouched legacy collector reproduces the original blanket refusal.
     assert!(
         world
@@ -72,6 +74,22 @@ fn native_idle_worktree_ignores_unrelated_active_and_retained_deployment() {
             world.collect().unwrap().is_empty(),
             "unrelated {state} current/rollback deployment must not own the idle worktree"
         );
+        let current = world.database.read(|connection| {
+            collect_with_draft(
+                connection,
+                "r-consumers",
+                "w-idle",
+                &world.old,
+                false,
+                None,
+                false,
+                current_policy,
+            )
+        });
+        assert!(
+            current.unwrap().is_empty(),
+            "an unrelated {state} historical recipe does not belong to this move"
+        );
         world
             .database
             .read(|connection| {
@@ -82,7 +100,6 @@ fn native_idle_worktree_ignores_unrelated_active_and_retained_deployment() {
     #[cfg(target_os = "linux")]
     {
         let absent_alias = world.sibling.join("optional");
-        let destination = world.old.with_file_name("destination");
         let declaration = world.sibling.join(".devcoordinator.toml");
         std::os::unix::fs::symlink("missing", &absent_alias).unwrap();
         std::fs::write(&declaration, "schema=999\nargument='optional'\n").unwrap();
@@ -98,11 +115,9 @@ fn native_idle_worktree_ignores_unrelated_active_and_retained_deployment() {
                     None,
                     false,
                     DraftPolicy {
-                        scoped_configuration: true,
-                        destination: Some(&destination),
                         test_references: Some(&captured),
                         expected_test_references: expected,
-                        ..Default::default()
+                        ..current_policy
                     },
                 )
             })
@@ -213,10 +228,7 @@ fn native_retained_generation_origin_spec_and_compose_paths_own_their_source() {
                     false,
                     None,
                     false,
-                    DraftPolicy {
-                        scoped_configuration: true,
-                        ..Default::default()
-                    }
+                    DraftPolicy::preparing(&world.old.with_file_name("destination"))
                 ))
                 .is_err(),
             "new scoped input receipts preserve the {cause} dependency"

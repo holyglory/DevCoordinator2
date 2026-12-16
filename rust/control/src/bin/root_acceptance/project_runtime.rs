@@ -23,7 +23,7 @@ fn identity(path: &Path) -> Result<(u64, u64), String> {
 
 // A namespace can expose several mounts at the same path. Inspect the row
 // selected by an open file descriptor, not the first matching textual path.
-fn mount_id(path: &Path) -> Result<String, String> {
+pub(super) fn mount_id(path: &Path) -> Result<String, String> {
     let dir = File::open(path).map_err(|e| e.to_string())?;
     fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))
         .map_err(|e| e.to_string())?
@@ -38,6 +38,10 @@ fn absent(path: &Path) -> bool {
 
 impl Runtime {
     fn new(world: &World, id: &str) -> Result<Self, String> {
+        Self::named(world, id, "web")
+    }
+
+    fn named(world: &World, id: &str, name: &str) -> Result<Self, String> {
         let native = world.state.join("deployments").join(id);
         let unit = command_stdout(
             "systemd-escape",
@@ -55,7 +59,7 @@ impl Runtime {
                 .join(SLUG)
                 .join("runtime")
                 .join(id),
-            lookup: projects.join(SLUG).join("deployments/web"),
+            lookup: projects.join(SLUG).join("deployments").join(name),
             fragment: world.state.join("deployments/.mount-units").join(&unit),
             unit,
         };
@@ -362,6 +366,10 @@ pub(super) fn managed_deployment_runtime_cross_mount(world: &mut World) -> Resul
 
 pub(super) fn legacy_first_apply_preservation(world: &mut World) -> Result<(), String> {
     legacy::first_apply_preservation(world)
+}
+
+pub(super) fn legacy_process_retirement(world: &mut World) -> Result<(), String> {
+    legacy::process_retirement(world)
 }
 
 pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {

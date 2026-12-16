@@ -63,8 +63,10 @@ async function verify(name, config, check) {
 }
 async function verifyNavigationQueries() {
   const projectRoute = '/workspace?project=Example%20One';
-  for (const [name, destination, expected, matches] of [
+  for (const [name, destination, expected, matches, sameDocument] of [
     ['exact', projectRoute, projectRoute, true],
+    ['history-exact', projectRoute, projectRoute, true, true],
+    ['history-wrong', '/workspace?project=Example%20Two', projectRoute, false, true],
     ['wrong-project', '/workspace?project=Example%20Two', projectRoute, false],
     ['missing', '/workspace', projectRoute, false],
     ['different-encoding', '/workspace?project=Example+One', projectRoute, false],
@@ -72,7 +74,8 @@ async function verifyNavigationQueries() {
     ['plain', '/workspace', '/workspace', true],
   ]) {
     const entry = '/choose-' + name;
-    variants.set(entry, html.replace('<main id="primary">', `<main id="primary"><a id="open" href="${destination}">Open workspace</a>`));
+    const navigation = sameDocument ? 'onclick="event.preventDefault();history.pushState(null, \'\', this.href)"' : '';
+    variants.set(entry, html.replace('<main id="primary">', `<main id="primary"><a id="open" href="${destination}" ${navigation}>Open workspace</a>`));
     const config = full(entry);
     config.targets[0].includeBase = false;
     config.targets[0].states = [{ name: 'opened', actions: [{ action: 'click', selector: '#open' }],

@@ -325,8 +325,9 @@ declares `continuation`.
 - `navigation`: set `expectedPath` to the destination's pathname and exact
   encoded query, for example `/workspace?project=Example%20One`. Use the same
   route for the state's fixture data shape. The destination must stay on the
-  expected origin and render the declared anchor in its initial viewport. A new
-  document may load without setting focus.
+  expected origin and render the declared anchor in its initial viewport.
+  This applies to same-document history changes and full page loads alike.
+  A new document may load without setting focus.
 - `triggerActionIndex` identifies the action immediately before which the
   verifier records the user's current scroll position. It defaults to the last
   action.
@@ -502,6 +503,10 @@ Equality fails. TTFB is `PerformanceNavigationTiming.responseStart -
 requestStart`; LCP is the last buffered `LargestContentfulPaint.startTime` for
 the final main document. This LCP does not measure the latency of an in-page
 interaction after user input.
+An empty app shell may render several frames before its first text or image.
+Require an observer entry and stable delivery within the one-second paint
+window. A missing entry or stalled callbacks leave the measurement unavailable
+and coverage incomplete.
 
 Set global thresholds or override them for a target/state:
 

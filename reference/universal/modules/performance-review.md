@@ -47,6 +47,14 @@
   descendant totals, overlapping wall-clock intervals, or token categories
   that the source identifies as components of another total. Distinguish
   concurrent agent effort from elapsed time and measured tokens from estimates.
+- For each reporting window, identify unavailable sources, including chats
+  outside the accessible history. State where parent and child records
+  overlap and count shared work once. Report the source snapshot, its age
+  and whether a refresh is pending or failed. Keep the last measured values
+  visible with their actual measurement window.
+- Identify token subsets and gaps in attribution and timing. For cost, state
+  the observed rate card and its coverage, or explain why pricing is missing.
+  Use the producer's recorded rates only. Leave unknown amounts unpriced.
 - Publish measured totals and explicit missing or unattributed figures when
   precise task attribution is unavailable. Do not fabricate allocations or
   omit the review. Measurement gaps alone do not block further development;

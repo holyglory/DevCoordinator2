@@ -1451,6 +1451,197 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
 }
 
 #[test]
+fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
+    use crate::usage_api_fixture::{ResponseGate, headline_response};
+    use std::time::{Duration, Instant};
+
+    // More rows than both the display queue and the inner summary cache.
+    // Hold the first producer reply until all 105 rows have been requested.
+    let mut fixture = Fixture::new();
+    let root = fixture._temporary.path();
+    fixture.database.transaction(|tx| {
+        for i in 1..=104 {
+            let id = format!("repo-{i:03}");
+            let path = root.join(&id);
+            std::fs::create_dir(&path).unwrap();
+            tx.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at)
+                VALUES ($1,$2,$1,'1970-01-01T00:16:40Z',1,'1970-01-01T00:16:40Z')",
+                [&id, path.to_str().unwrap()])?;
+        }
+        Ok(())
+    }).unwrap();
+    let gate = ResponseGate::default();
+    let release = gate.release_on_drop();
+    let mut cap = capability();
+    cap["supportsTokenHeadlines"] = json!(true);
+    let peer = Peer::with_identity(
+        root,
+        &root.join("usage-home"),
+        Some(cap),
+        vec![],
+        |path| {
+            let i = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("repo-")
+                .unwrap_or("0")
+                .parse::<u64>()
+                .unwrap();
+            Ok(if i == 52 {
+                String::new()
+            } else {
+                format!("repo_{i:040x}")
+            })
+        },
+        move |params| {
+            gate.wait();
+            let id = u64::from_str_radix(
+                params["repositoryKey"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("repo_"),
+                16,
+            )
+            .unwrap();
+            if params["includeReview"] == true {
+                return Ok(priced_response(params));
+            }
+            let mut result = headline_response(params, START + WEEK);
+            let total = json!(120 + id);
+            result["report"]["providerTokens"][0]["measuredTokens"] = total.clone();
+            result["report"]["providerTokens"][0]["exactTokens"] = total;
+            Ok(result)
+        },
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |wait| {
+        plane
+            .execute(
+                "usage.repositories",
+                json!({"range":"24h","wait_for_refresh":wait}),
+                &user,
+            )
+            .unwrap()
+    };
+    let before = Instant::now();
+    let cold = read(false);
+    let cold_duration = before.elapsed();
+    let before = Instant::now();
+    let duplicate = read(false);
+    let duplicate_duration = before.elapsed();
+    release.release();
+    assert!(
+        cold_duration < Duration::from_secs(1),
+        "cold list took {cold_duration:?}"
+    );
+    assert!(
+        duplicate_duration < Duration::from_secs(1),
+        "busy list took {duplicate_duration:?}"
+    );
+    assert_eq!(duplicate["repositories"], cold["repositories"]);
+    let loading = cold["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["coverage"]["snapshot"]["refreshing"] == true && row["total_tokens"].is_null()
+        })
+        .count();
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut longest_wait = Duration::ZERO;
+    let populated = loop {
+        let before = Instant::now();
+        let report = read(true);
+        longest_wait = longest_wait.max(before.elapsed());
+        if !report["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["coverage"]["snapshot"]["refreshing"] == true)
+            || Instant::now() >= until
+        {
+            break report;
+        }
+    };
+    assert_eq!(loading, 105, "a cold read left part of the list unadmitted");
+    assert!(
+        longest_wait < Duration::from_secs(1),
+        "continuation took {longest_wait:?}"
+    );
+    eprintln!(
+        "105 repositories, cold {cold_duration:?}, source occupied {duplicate_duration:?}, longest bounded continuation {longest_wait:?}"
+    );
+    let rows = populated["repositories"].as_array().unwrap();
+    assert_eq!(rows.len(), 105);
+    for row in rows {
+        let id = row["repository_id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("repo-")
+            .unwrap_or("0")
+            .parse::<u64>()
+            .unwrap();
+        if id == 52 {
+            assert!(row["total_tokens"].is_null());
+            assert_eq!(
+                row["coverage"]["unavailable_reasons"]["mapping_unavailable"],
+                1
+            );
+        } else {
+            assert_eq!(row["total_tokens"], 120 + id, "wrong or missing row {id}");
+        }
+        for key in ["execution_wall_ms", "model_requests", "tool_calls"] {
+            assert!(row[key].is_null(), "deferred {key} must remain unknown");
+        }
+    }
+    let warm = read(true);
+    assert_eq!(warm["repositories"], populated["repositories"]);
+    let requests = peer.requests.lock().unwrap();
+    let summaries: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "localUsage/summary")
+        .collect();
+    assert_eq!(summaries.len(), 104);
+    let snapshot = headline_response(&summaries[0]["params"], START + WEEK);
+    assert!(summaries[0]["params"]["expectedSnapshot"].is_null());
+    assert!(
+        summaries[1..]
+            .iter()
+            .all(|request| request["params"]["expectedSnapshot"]
+                == snapshot["snapshot"]["sourceWatermark"]),
+        "a collection must not consume one producer view per repository"
+    );
+    assert!(
+        summaries
+            .iter()
+            .all(|r| r["params"]["includeReview"] == false
+                && r["params"]["repositoryKey"].is_string()
+                && r["params"]["fromAt"] == summaries[0]["params"]["fromAt"]
+                && r["params"]["toAt"] == summaries[0]["params"]["toAt"])
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "localUsage/repositoryIdentity")
+            .count(),
+        105
+    );
+}
+
+#[test]
 fn performance_and_repository_totals_resolve_cold_identity_without_sibling_requests() {
     use crate::usage_api_fixture::ResponseGate;
 
@@ -2260,7 +2451,7 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
         );
     }
     let warm_began = Instant::now();
-    let prepared = fixture.service.prepare(scope, end).unwrap();
+    let prepared = fixture.service.prepare(scope.clone(), end).unwrap();
     eprintln!(
         "candidate_warm_prepare_ms={}",
         warm_began.elapsed().as_millis()
@@ -2284,14 +2475,65 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
         Some(&1)
     );
     assert!(!legacy.exists());
-    assert!(
-        prepared
-            .usage
-            .totals
-            .total_tokens
-            .is_some_and(|value| value >= 120)
-    );
+    assert_eq!(prepared.usage.totals.total_tokens, Some(fixture_tokens));
     assert_eq!(prepared.usage.coverage.sources[0].source, "usage-v2");
+    let direct = fixture.direct_usage_summary(
+        Path::new(&repository),
+        &scope,
+        &prepared.usage.coverage.sources[0].source_watermark,
+    );
+    let counts = &direct["report"]["counts"];
+    let totals = &prepared.usage.totals;
+    assert_eq!(totals.operations, counts["operations"].as_u64());
+    assert_eq!(totals.model_requests, counts["modelRequests"].as_u64());
+    assert_eq!(totals.tool_calls, counts["tools"].as_u64());
+    let source_tokens = direct["report"]["providerTokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["category"] == "total_tokens")
+        .map(|row| row["measuredTokens"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(source_tokens, [fixture_tokens]);
+    let original: devcoordinator2_api::outcomes::OutcomeReport =
+        serde_json::from_value(direct["review"]["outcomes"].clone()).unwrap();
+    let observed = &prepared.usage.outcomes;
+    assert_eq!(observed.unattributed_reasons, original.unattributed_reasons);
+    assert_eq!(observed.total_rows, original.total_rows);
+    assert_eq!(observed.rows.len(), original.rows.len());
+    let mut pairs = vec![
+        (&observed.totals, &original.totals),
+        (&observed.attributed, &original.attributed),
+        (&observed.unattributed, &original.unattributed),
+    ];
+    for row in &original.rows {
+        let matched = observed
+            .rows
+            .iter()
+            .find(|item| {
+                item.outcome_id == row.outcome_id && item.workstream_id == row.workstream_id
+            })
+            .expect("missing producer outcome");
+        pairs.push((&matched.effort, &row.effort));
+    }
+    for (actual, source) in pairs {
+        assert_eq!(actual.operations, source.operations);
+        assert_eq!(
+            actual.cost.estimated_usd_micros,
+            source.cost.estimated_usd_micros
+        );
+        for (projected, measured) in [
+            (&actual.provider_total_tokens, &source.provider_total_tokens),
+            (&actual.active_agent_ms, &source.active_agent_ms),
+            (&actual.elapsed_execution_ms, &source.elapsed_execution_ms),
+            (&actual.recorded_wait_ms, &source.recorded_wait_ms),
+        ] {
+            assert_eq!(projected.measured, measured.measured);
+            assert_eq!(projected.unknown, measured.unknown);
+            // The second configured source is explicitly unsupported.
+            assert_eq!(projected.exact, None);
+        }
+    }
     assert!(
         prepared
             .usage

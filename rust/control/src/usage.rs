@@ -64,11 +64,10 @@ mod review_tests;
 
 const SUPPORTED_TAXONOMY: u32 = 1;
 
-#[derive(Clone, Copy, Debug)]
 enum Projection {
     Full,
     Tokens,
-    PerformanceFast,
+    Collection(Arc<collector_api::intervals::CollectionViews>),
     Headline,
 }
 
@@ -285,19 +284,16 @@ impl UsageService {
     ) -> Result<UsageRepositories, ProtocolError> {
         let records = self.records()?;
         let report = self.usage.repositories(&records, params.range.clone())?;
-        if params.wait_for_refresh {
-            if report.repositories.iter().all(|row| {
-                row.coverage.available_collectors > 0
-                    && !row
-                        .coverage
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.refreshing)
-            }) {
-                return Ok(report);
-            }
+        if params.wait_for_refresh
+            && report.repositories.iter().any(|row| {
+                row.coverage
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.refreshing)
+            })
+        {
             self.usage.wait_for_refresh(None);
-            return self.usage.repositories_tokens(&records, params.range);
+            return self.usage.repositories(&records, params.range);
         }
         Ok(report)
     }
@@ -436,7 +432,7 @@ impl UsageService {
             true,
             Some(Instant::now() + collector_api::API_BUDGET),
             Projection::Headline,
-            rate_cards,
+            &rate_cards,
             None,
         )
     }
@@ -481,56 +477,49 @@ impl CodexUsage {
         repositories: &[RepositoryRecord],
         range: UsageRange,
     ) -> Result<UsageRepositories, ProtocolError> {
-        if let Some(report) = self.api_repositories(repositories, range.clone())? {
-            return Ok(report);
-        }
+        // Use the display cache from the first read through the last
+        // continuation. A synchronous per-row rich preflight would repeat
+        // completed work and could never warm more than the inner cache.
         let now_ms = self.now_ms()?;
-        let mut rows = Vec::new();
-        for repository in repositories {
-            let report = self.repository_fast(repository, range.clone())?;
-            rows.push(UsageRepositoryRow {
-                repository_id: report.repository_id,
-                display_name: report.display_name,
-                range: report.range,
-                coverage: report.coverage,
-                total_tokens: report.totals.total_tokens,
-                model_requests: report.totals.model_requests,
-                tool_calls: report.totals.tool_calls,
-                execution_wall_ms: Some(report.time.execution_wall.measured_ms),
-                cost: report.totals.cost.clone(),
-            });
-        }
-        Ok(UsageRepositories {
-            range,
-            generated_at_ms: now_ms,
-            repositories: rows,
-        })
-    }
-
-    pub fn repositories_tokens(
-        &self,
-        repositories: &[RepositoryRecord],
-        range: UsageRange,
-    ) -> Result<UsageRepositories, ProtocolError> {
-        let now_ms = self.now_ms()?;
-        let mut rows = Vec::new();
-        for repository in repositories {
-            // Consume the same display entry started by repositories().
-            // Switching projections here starts a second, empty cache entry
-            // after the first entry has already finished refreshing.
-            let report = self.repository_fast(repository, range.clone())?;
-            rows.push(UsageRepositoryRow {
-                repository_id: report.repository_id,
-                display_name: report.display_name,
-                range: report.range,
-                coverage: report.coverage,
-                total_tokens: report.totals.total_tokens,
-                model_requests: report.totals.model_requests,
-                tool_calls: report.totals.tool_calls,
-                execution_wall_ms: Some(report.time.execution_wall.measured_ms),
-                cost: report.totals.cost.clone(),
-            });
-        }
+        let (start, end, width, count) = usage_window(&range, now_ms);
+        let rates = Arc::new(self.rate_cards()?);
+        let views = Arc::new(collector_api::intervals::CollectionViews::default());
+        let windows = repositories.iter().map(|repository| {
+            self.display_window(
+                repository,
+                range.clone(),
+                now_ms,
+                start,
+                end,
+                width * count as u64,
+                1,
+                true,
+                Projection::Collection(views.clone()),
+                rates.clone(),
+                None,
+            )
+        });
+        let rows = self
+            .cache
+            .windows(windows)
+            .into_iter()
+            .map(|report| {
+                let wall = &report.time.execution_wall;
+                UsageRepositoryRow {
+                    repository_id: report.repository_id,
+                    display_name: report.display_name,
+                    range: report.range,
+                    execution_wall_ms: (report.coverage.available_collectors > 0
+                        && (wall.measured_ms != 0 || wall.unknown_intervals == 0))
+                        .then_some(wall.measured_ms),
+                    coverage: report.coverage,
+                    total_tokens: report.totals.total_tokens,
+                    model_requests: report.totals.model_requests,
+                    tool_calls: report.totals.tool_calls,
+                    cost: report.totals.cost,
+                }
+            })
+            .collect();
         Ok(UsageRepositories {
             range,
             generated_at_ms: now_ms,
@@ -552,14 +541,6 @@ impl CodexUsage {
         self.repository_projection(repository, range, Projection::Tokens, None)
     }
 
-    pub fn repository_fast(
-        &self,
-        repository: &RepositoryRecord,
-        range: UsageRange,
-    ) -> Result<UsageRepository, ProtocolError> {
-        self.repository_projection(repository, range, Projection::PerformanceFast, None)
-    }
-
     pub fn repository_tokens(
         &self,
         repository: &RepositoryRecord,
@@ -578,10 +559,19 @@ impl CodexUsage {
         let now_ms = self.now_ms()?;
         let rate_cards = self.rate_cards()?;
         let (start, end, bucket, count) = usage_window(&range, now_ms);
-        self.cached_window(
-            repository, range, now_ms, start, end, bucket, count, true, projection, rate_cards,
+        Ok(self.cache.one(self.display_window(
+            repository,
+            range,
+            now_ms,
+            start,
+            end,
+            bucket,
+            count,
+            true,
+            projection,
+            Arc::new(rate_cards),
             selection,
-        )
+        )))
     }
 
     pub fn repository_at(
@@ -603,7 +593,7 @@ impl CodexUsage {
             true,
             None,
             Projection::Full,
-            rate_cards,
+            &rate_cards,
             None,
         )
     }
@@ -642,7 +632,7 @@ impl CodexUsage {
             Projection::Headline
         };
         let rate_cards = self.rate_cards()?;
-        self.cached_window(
+        Ok(self.cache.one(self.display_window(
             repository,
             range,
             now_ms,
@@ -652,13 +642,13 @@ impl CodexUsage {
             bucket_count,
             resolve_missing,
             projection,
-            rate_cards,
+            Arc::new(rate_cards),
             None,
-        )
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cached_window(
+    fn display_window(
         &self,
         repository: &RepositoryRecord,
         range: UsageRange,
@@ -669,14 +659,24 @@ impl CodexUsage {
         bucket_count: usize,
         resolve_missing: bool,
         projection: Projection,
-        rate_cards: RateCardSnapshot,
+        rate_cards: Arc<RateCardSnapshot>,
         selection: Option<WorktreeSelection>,
-    ) -> Result<UsageRepository, ProtocolError> {
+    ) -> cache::Window {
         // A single-bucket Performance window has exact end semantics. Live
         // chart snapshots are reusable within their fixed UTC bucket window.
-        let end_key = if bucket_count == 1 { end_ms } else { 0 };
+        let end_key = if bucket_count == 1 && !matches!(projection, Projection::Collection(_)) {
+            end_ms
+        } else {
+            0
+        };
+        let label = match &projection {
+            Projection::Full => "Full",
+            Projection::Tokens => "Tokens",
+            Projection::Collection(_) => "Collection",
+            Projection::Headline => "Headline",
+        };
         let key = format!(
-            "{}:{:?}:{}:{start_ms}:{end_key}:{bucket_ms}:{bucket_count}:{projection:?}:scope-{:?}:unassigned-{}:rate-{}",
+            "{}:{:?}:{}:{start_ms}:{end_key}:{bucket_ms}:{bucket_count}:{label}:scope-{:?}:unassigned-{}:rate-{}",
             repository.repository_id,
             repository.root_path,
             range_name(&range),
@@ -731,35 +731,40 @@ impl CodexUsage {
         }
         let usage = self.clone();
         let repository = repository.clone();
-        Ok(self.cache.get_window(key, end_ms, empty, move |cutoff_ms| {
-            // Identity mapping belongs to this existing background loader,
-            // never the Console request. One shared budget bounds every path.
-            let selection = selection
-                .map(|selection| {
-                    usage.resolve_worktree_selection(
-                        &repository,
-                        selection.scope.selected_worktree_ids.as_deref(),
-                        selection.include_unassigned,
-                        now_ms,
-                        Some(Instant::now() + Duration::from_secs(5)),
-                    )
-                })
-                .transpose()?;
-            usage.repository_window(
-                &repository,
-                range,
-                now_ms,
-                start_ms,
-                cutoff_ms,
-                bucket_ms,
-                bucket_count,
-                resolve_missing,
-                None,
-                projection,
-                rate_cards,
-                selection,
-            )
-        }))
+        cache::Window {
+            key,
+            cutoff_ms: end_ms,
+            empty,
+            load: Box::new(move |cutoff_ms| {
+                // Identity mapping belongs to this existing background loader,
+                // never the Console request. One shared budget bounds every path.
+                let selection = selection
+                    .map(|selection| {
+                        usage.resolve_worktree_selection(
+                            &repository,
+                            selection.scope.selected_worktree_ids.as_deref(),
+                            selection.include_unassigned,
+                            now_ms,
+                            Some(Instant::now() + Duration::from_secs(5)),
+                        )
+                    })
+                    .transpose()?;
+                usage.repository_window(
+                    &repository,
+                    range,
+                    now_ms,
+                    start_ms,
+                    cutoff_ms,
+                    bucket_ms,
+                    bucket_count,
+                    resolve_missing,
+                    None,
+                    projection,
+                    &rate_cards,
+                    selection,
+                )
+            }),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -775,7 +780,7 @@ impl CodexUsage {
         resolve_missing: bool,
         deadline: Option<Instant>,
         projection: Projection,
-        rate_cards: RateCardSnapshot,
+        rate_cards: &RateCardSnapshot,
         selection: Option<WorktreeSelection>,
     ) -> Result<UsageRepository, ProtocolError> {
         let mut reports = Vec::new();
@@ -828,7 +833,7 @@ impl CodexUsage {
                         bucket_ms,
                         bucket_count,
                         deadline,
-                        projection,
+                        &projection,
                         &rate_cards.cards,
                         selection
                             .as_ref()
@@ -840,7 +845,10 @@ impl CodexUsage {
                         Ok(report) => reports.push((source.uid, report)),
                         Err(reason) => {
                             if collector_api::is_pending(&reason) {
-                                let candidate = if matches!(projection, Projection::Headline) {
+                                let candidate = if matches!(
+                                    projection,
+                                    Projection::Headline | Projection::Collection(_)
+                                ) {
                                     self.api.headline_loading_for(
                                         source,
                                         Some(&key),
@@ -1211,7 +1219,7 @@ impl CodexUsage {
         bucket_ms: u64,
         bucket_count: usize,
         deadline: Option<Instant>,
-        projection: Projection,
+        projection: &Projection,
         rate_cards: &[devcoordinator2_api::rate_card::RateCard],
         worktree_keys: Option<&Option<Vec<String>>>,
         include_unassigned: Option<bool>,
@@ -1225,7 +1233,16 @@ impl CodexUsage {
             return Err("query_budget_exhausted".into());
         }
         if has_usage_v2_manifest(source) {
-            let summary = if matches!(projection, Projection::Headline) {
+            let summary = if let Projection::Collection(views) = projection {
+                self.api.collection_headline(
+                    source,
+                    views,
+                    repository_key,
+                    start_ms,
+                    end_ms,
+                    deadline,
+                )
+            } else if matches!(projection, Projection::Headline) {
                 self.api.summary_headline(
                     source,
                     Some(repository_key),
@@ -1267,15 +1284,14 @@ impl CodexUsage {
             {
                 return Err("worktree_attribution_unavailable".into());
             }
-            return Ok(summary.source_report(
-                None,
-                TokenBuckets::Series {
-                    width_ms: bucket_ms,
-                    count: bucket_count,
-                },
-                selected_keys,
-                include_unassigned,
-            ));
+            let layout = TokenBuckets::Series {
+                width_ms: bucket_ms,
+                count: bucket_count,
+            };
+            if matches!(projection, Projection::Headline) && !filtered && bucket_count > 1 {
+                return Ok(self.api.progress_series(source, &summary, layout, deadline));
+            }
+            return Ok(summary.source_report(None, layout, selected_keys, include_unassigned));
         }
         Err("legacy_source_unsupported".into())
     }
