@@ -195,34 +195,35 @@ fn stopped(
     tid: libc::pid_t,
     pid: u32,
     deadline: Instant,
+    child_events: &ChildEvents,
     resume: &mut BTreeMap<libc::pid_t, i32>,
 ) -> Result<(), String> {
     let mut pending = vec![tid];
     while let Some(tid) = pending.pop() {
         let mut status = 0;
-        wait_for_value(
-            "candidate thread ptrace stop",
-            deadline.saturating_duration_since(Instant::now()),
-            || {
-                ensure!(
-                    Instant::now() < deadline,
-                    "candidate thread did not reach ptrace stop"
-                );
-                let result =
-                    unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
-                if result == -1
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
-                    return Ok(None);
-                }
-                ensure!(
-                    result == 0 || result == tid,
-                    "cannot wait for candidate thread {tid} stop: {}",
-                    std::io::Error::last_os_error()
-                );
-                Ok((result == tid).then_some(Value::Null))
-            },
-        )?;
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "candidate thread did not reach ptrace stop"
+            );
+            let result = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+            if result == -1
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            ensure!(
+                result == 0 || result == tid,
+                "cannot wait for candidate thread {tid} stop: {}",
+                std::io::Error::last_os_error()
+            );
+            if result == tid {
+                break;
+            }
+            // The guard predates attachment: a stop between this exact-TID
+            // scan and the wait leaves SIGCHLD pending, with no polling delay.
+            child_events.wait(deadline)?;
+        }
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
             traced.tids.remove(&tid);
             retired(tid, pid, status)?;
@@ -373,51 +374,64 @@ pub(super) fn interrupt_after_backing(
     // Repeat while all known threads are stopped, so a pre-existing worker
     // cannot escape observation by cloning while initial attachment proceeds.
     let attach_deadline = Instant::now() + Duration::from_secs(5);
-    let mut resume = BTreeMap::new();
-    loop {
-        ensure!(
-            Instant::now() < attach_deadline && traced.tids.len() < 512,
-            "candidate task attachment exceeded its bound"
-        );
-        let mut added = false;
-        for entry in fs::read_dir(format!("/proc/{pid}/task")).map_err(|e| e.to_string())? {
-            let tid = entry
-                .map_err(|e| e.to_string())?
-                .file_name()
-                .to_string_lossy()
-                .parse::<libc::pid_t>()
-                .map_err(|e| e.to_string())?;
-            if traced.tids.contains(&tid) {
-                continue;
-            }
-            if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid, 0, options as usize) } == -1 {
-                let error = std::io::Error::last_os_error();
-                // A task can retire between directory enumeration and seize.
-                // ESRCH proves disappearance; other failures remain fatal.
-                if tid != pid as libc::pid_t && error.raw_os_error() == Some(libc::ESRCH) {
+    let resume = {
+        // Block before the first attachment can notify us. This scope restores
+        // the original mask on every exit and ends before spawning setpriv.
+        let child_events = ChildEvents::new()?;
+        let mut resume = BTreeMap::new();
+        loop {
+            ensure!(
+                Instant::now() < attach_deadline && traced.tids.len() < 512,
+                "candidate task attachment exceeded its bound"
+            );
+            let mut added = false;
+            for entry in fs::read_dir(format!("/proc/{pid}/task")).map_err(|e| e.to_string())? {
+                let tid = entry
+                    .map_err(|e| e.to_string())?
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<libc::pid_t>()
+                    .map_err(|e| e.to_string())?;
+                if traced.tids.contains(&tid) {
                     continue;
                 }
-                return Err(format!("cannot seize candidate thread {tid}: {error}"));
+                if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid, 0, options as usize) } == -1 {
+                    let error = std::io::Error::last_os_error();
+                    // A task can retire between directory enumeration and seize.
+                    // ESRCH proves disappearance; other failures remain fatal.
+                    if tid != pid as libc::pid_t && error.raw_os_error() == Some(libc::ESRCH) {
+                        continue;
+                    }
+                    return Err(format!("cannot seize candidate thread {tid}: {error}"));
+                }
+                traced.tids.insert(tid);
+                if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) } == -1 {
+                    let error = std::io::Error::last_os_error();
+                    ensure!(
+                        error.raw_os_error() == Some(libc::ESRCH),
+                        "cannot interrupt candidate thread {tid}: {error}"
+                    );
+                }
+                stopped(
+                    &mut traced,
+                    tid,
+                    pid,
+                    attach_deadline,
+                    &child_events,
+                    &mut resume,
+                )?;
+                added = true;
             }
-            traced.tids.insert(tid);
-            if unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) } == -1 {
-                let error = std::io::Error::last_os_error();
-                ensure!(
-                    error.raw_os_error() == Some(libc::ESRCH),
-                    "cannot interrupt candidate thread {tid}: {error}"
-                );
+            if !added {
+                break;
             }
-            stopped(&mut traced, tid, pid, attach_deadline, &mut resume)?;
-            added = true;
         }
-        if !added {
-            break;
-        }
-    }
-    ensure!(
-        traced.tids.contains(&(pid as libc::pid_t)) && resume.len() == traced.tids.len(),
-        "candidate attachment did not stop every live thread"
-    );
+        ensure!(
+            traced.tids.contains(&(pid as libc::pid_t)) && resume.len() == traced.tids.len(),
+            "candidate attachment did not stop every live thread"
+        );
+        resume
+    };
     for (tid, signal) in resume {
         ptrace(libc::PTRACE_SYSCALL, tid, signal as usize)?;
     }
