@@ -20,22 +20,13 @@ try {
   await i18n.ready;
   // Retry a missing early script once. If it is still unavailable, the
   // existing recovery message can now use the selected language.
-  if (!document.documentElement.dataset.theme) await import('./theme.js');
+  if (document.getElementById('theme-toggle').disabled) await import('./theme.js');
   await Promise.all(scripts.map(file => new Promise((resolve,reject) => {
     const script = document.createElement('script'); script.src = `/${file}`; script.async = false;
     script.onload = resolve; script.onerror = () => reject(new Error('Console script unavailable'));
     document.body.appendChild(script);
   })));
 } catch {
-  if (!document.documentElement.dataset.theme) {
-    // The usual theme code could not run. Respect the saved choice without
-    // writing a replacement preference while the switch is unavailable.
-    let saved;
-    try { saved = localStorage.getItem('dc2-theme'); } catch {}
-    document.documentElement.dataset.theme = saved === 'light' || saved === 'dark'
-      ? saved : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    document.getElementById('theme-toggle')?.setAttribute('disabled', '');
-  }
   const main = document.getElementById('main');
   main.replaceChildren();
   const message = document.createElement('p');

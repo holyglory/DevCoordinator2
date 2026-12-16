@@ -155,8 +155,13 @@ async function verifyStartupRecovery(page, daemon, verify, theme) {
   const address = page.url();
   const english = JSON.parse(await fs.readFile(new URL('./locales/en/shell.json', import.meta.url)));
   const graph = ['navigation.js', 'i18n.mjs', 'i18n-core.mjs'];
-  for (const file of ['bootstrap.mjs', ...graph, 'module group', 'theme.js']) {
-    const paths = file === 'module group' ? graph : [file];
+  const interruptions = [
+    ...['bootstrap.mjs', ...graph, 'theme.js'].map(file => [file, [file]]),
+    ['module group', graph],
+    ['both entry scripts', ['theme.js', 'bootstrap.mjs']],
+    ['appearance and imports', ['theme.js', ...graph]],
+  ];
+  for (const [file, paths] of interruptions) {
     const matches = url => paths.includes(url.pathname.slice(1));
     const before = starts();
     let interrupted = 0;
@@ -177,8 +182,8 @@ async function verifyStartupRecovery(page, daemon, verify, theme) {
       interrupted === (file === 'theme.js' ? 2 : paths.length) && offered && starts() === before &&
       await page.locator('#main > .skeleton').count() === 0 &&
       await page.locator('#main > p').innerText() === prefix + english.loadFailed);
-    if (file === 'theme.js') {
-      verify('the unavailable appearance control is disabled and the recovery page respects the browser theme',
+    if (paths.includes('theme.js')) {
+      verify(`${file} interruption disables the unavailable appearance control and respects the browser theme`,
         await page.locator('#theme-toggle').isDisabled() && await page.locator('html').getAttribute('data-theme') === theme);
     }
     if (!offered) continue;
