@@ -23,7 +23,7 @@ fn identity(path: &Path) -> Result<(u64, u64), String> {
 
 // A namespace can expose several mounts at the same path. Inspect the row
 // selected by an open file descriptor, not the first matching textual path.
-fn mount_id(path: &Path) -> Result<String, String> {
+pub(super) fn mount_id(path: &Path) -> Result<String, String> {
     let dir = File::open(path).map_err(|e| e.to_string())?;
     fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))
         .map_err(|e| e.to_string())?
