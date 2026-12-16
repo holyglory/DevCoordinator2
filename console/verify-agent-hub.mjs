@@ -142,6 +142,12 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
   await check('The normal Console menu reaches Agent hub',async()=>{
     await page.goto(`${base}#/health`);
     await page.locator('#nav-toggle:enabled').click();
+    assert.ok(await page.evaluate(()=>{
+      const entries=document.querySelectorAll('script[type="module"][src="/bootstrap.mjs"]');
+      const script=entries[0];
+      return entries.length===1 && script.parentNode===document.head &&
+        performance.getEntriesByName(script.src).length===1 && typeof window.render==='function';
+    }),'The shared Console loads its entry module once from the document head');
     await page.locator('#nav-toggle[aria-expanded="true"]').waitFor();
     await page.locator('#nav a[data-view="agent-hub"]').click();
     await page.locator(current('rooms')).waitFor();

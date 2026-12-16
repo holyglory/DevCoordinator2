@@ -8,7 +8,10 @@ import { createHash } from 'node:crypto';
 
 const action = name => `[data-hub-action="${name}"]`;
 const click = name => ({ action: 'click', selector: action(name) });
-const waitFor = selector => ({ selector, renderFrames: 2, timeoutMs: 10000 });
+const waitFor = selector => ({
+  selector, renderFrames: 2, timeoutMs: 10000,
+  errorSelector: '#main > button.btn, #main > .notice, .hub-error',
+});
 const ready = '.hub-panel[aria-busy="false"]';
 const desktop = { name: 'desktop', width: 1487, height: 1058 };
 const firstRoom = '.hub-room-scroll > [data-hub-room]:first-of-type';

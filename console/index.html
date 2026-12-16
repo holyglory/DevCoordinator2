@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DevCoordinator2</title>
+<!-- Modules wait for the parsed document. Fetch the Console entry point
+     before the independent view styles compete for browser connections. -->
+<script type="module" src="/bootstrap.mjs" fetchpriority="high"></script>
+<link rel="modulepreload" href="/i18n.mjs">
+<link rel="modulepreload" href="/i18n-core.mjs">
+<link rel="modulepreload" href="/navigation.js">
 <link rel="preload" href="/app.js" as="script" fetchpriority="low">
 <script src="/theme.js?v=shared-theme-20260905"></script>
 <link rel="stylesheet" href="/app.css?v=shared-theme-20260905">
@@ -68,7 +74,6 @@
   </div>
 </div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
-<script type="module" src="/bootstrap.mjs"></script>
 
 </body>
 </html>
