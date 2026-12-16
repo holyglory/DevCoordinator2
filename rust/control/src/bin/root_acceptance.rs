@@ -8440,21 +8440,31 @@ mod tests {
         // accepted connection must stay alive until it can answer the ping.
         let socket = temporary.path().join("recovering.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let responder = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut input = Vec::new();
-            stream.read_to_end(&mut input).unwrap();
-            let probe: Value = serde_json::from_slice(&input).unwrap();
-            assert_eq!(probe["operation"], "ping");
-            thread::sleep(Duration::from_millis(250));
-            let reply = json!({
-                "protocol":devcoordinator2_api::PROTOCOL_VERSION, "ok":true, "data":{}
-            });
-            stream.write_all(reply.to_string().as_bytes()).is_ok()
+        let (completed, result) = std::sync::mpsc::channel();
+        let probe = thread::spawn(move || {
+            let ready = daemon_answers_ping(&socket, Instant::now() + Duration::from_secs(5));
+            completed.send(ready).unwrap();
         });
-        let ready = daemon_answers_ping(&socket, Instant::now() + Duration::from_secs(5));
-        let delivered = responder.join().unwrap();
-        assert!(ready && delivered, "discarded the first startup response");
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut input = Vec::new();
+        stream.read_to_end(&mut input).unwrap();
+        let request: Value = serde_json::from_slice(&input).unwrap();
+        assert_eq!(request["operation"], "ping");
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(250)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "probe returned before the recovering daemon replied"
+        );
+        let reply = json!({
+            "protocol":devcoordinator2_api::PROTOCOL_VERSION, "ok":true, "data":{}
+        });
+        stream.write_all(reply.to_string().as_bytes()).unwrap();
+        drop(stream);
+        assert!(
+            result.recv().unwrap(),
+            "discarded the first startup response"
+        );
+        probe.join().unwrap();
     }
 
     #[test]
