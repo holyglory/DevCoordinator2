@@ -376,6 +376,32 @@ impl Default for HostCutoverConfig {
     }
 }
 
+impl HostCutoverConfig {
+    fn require_new_transaction(&self) -> Result<(), String> {
+        match self.transaction_dir.symlink_metadata() {
+            Ok(_) => Err("cutover transaction directory already exists".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot inspect cutover transaction: {error}")),
+        }
+    }
+
+    fn check_transaction_state(&self, owner: (u32, u32)) -> Result<(), String> {
+        install::preflight_state_transaction(
+            self.database_path
+                .parent()
+                .ok_or("database has no state directory")?,
+            &self.transaction_dir,
+            owner,
+        )
+    }
+
+    /// Validate the planned activation without creating its directory or changing permissions.
+    pub fn preflight_transaction(&self, owner: (u32, u32)) -> Result<(), String> {
+        self.require_new_transaction()?;
+        self.check_transaction_state(owner)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationSnapshot {
@@ -476,11 +502,7 @@ impl HostCutover {
         expected_owner: (u32, u32),
         fixture_only: bool,
     ) -> Result<Self, String> {
-        match config.transaction_dir.symlink_metadata() {
-            Ok(_) => return Err("cutover transaction directory already exists".to_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("cannot inspect cutover transaction: {error}")),
-        }
+        config.require_new_transaction()?;
         let manifest = read_and_verify_manifest_owned(
             &config.candidate_manifest,
             runner.as_ref(),
@@ -511,6 +533,8 @@ impl HostCutover {
                 expected_owner.0,
             )?
         };
+        // Verify fixture containment before opening the state directory.
+        config.check_transaction_state(expected_owner)?;
         config
             .postgres
             .verify_binaries(runner.as_ref(), expected_owner)?;
@@ -1064,6 +1088,9 @@ impl CutoverAdapter for HostCutover {
     type InstallationSnapshot = InstallationSnapshot;
 
     fn close_admission(&mut self) -> Result<Self::Drain, String> {
+        // Check for state drift since construction. The transaction itself
+        // can now contain this adapter's retained source or diagnostics.
+        self.config.check_transaction_state(self.expected_owner)?;
         self.verify_candidate_binaries()?;
         match self.config.installed_manifest.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -4512,6 +4539,84 @@ mod tests {
         std::fs::remove_file(prior_finalization).unwrap();
         // The fixture's replacement daemon binds the newly exposed endpoint.
         std::fs::write(&candidate.socket_path, b"prior native daemon endpoint").unwrap();
+        let state = candidate.database_path.parent().unwrap();
+        let state_alias = world._temporary.path().join("state-alias");
+        symlink(state, &state_alias).unwrap();
+        let invalid = Arc::new(HostFake {
+            commit: world.commit.clone(),
+            fragment: candidate.daemon_unit_path.clone(),
+            ..HostFake::default()
+        });
+        for path in [
+            state.join("install-candidate"),
+            state.join("unknown-parent/nested"),
+            state_alias.join("install-candidate"),
+            state.join("authority.sqlite3.backup"),
+        ] {
+            let mut misplaced = candidate.clone();
+            misplaced.transaction_dir = path.clone();
+            let preflight = misplaced
+                .preflight_transaction(world.expected_owner)
+                .unwrap_err();
+            let refusal = HostCutover::new_owned(misplaced, invalid.clone(), world.expected_owner)
+                .and_then(|mut host| activate(&mut host))
+                .unwrap_err();
+            assert_eq!(refusal, preflight);
+            let requests = invalid.requests.lock().unwrap();
+            let stopped = requests
+                .iter()
+                .any(|r| r.args.first().is_some_and(|a| a == "stop"));
+            let backed_up = requests
+                .iter()
+                .any(|r| r.args.first().is_some_and(|a| a == "--mode") && r.args[1] == "backup");
+            assert!(
+                !stopped && !backed_up,
+                "misplaced transaction reached stop={stopped}, backup={backed_up}: {refusal}"
+            );
+            assert!(refusal.contains("install-transactions"), "{refusal}");
+            assert!(!path.exists());
+        }
+        assert!(!state.join("unknown-parent").exists());
+        // State can also drift after the candidate is constructed. Catch an
+        // earlier misplaced transaction even when this attempt is external.
+        candidate
+            .preflight_transaction(world.expected_owner)
+            .unwrap();
+        let mut late =
+            HostCutover::new_owned(candidate.clone(), invalid.clone(), world.expected_owner)
+                .unwrap();
+        let stale = state.join("install-prior");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("preserve"), b"previous transaction").unwrap();
+        let refused = activate(&mut late).unwrap_err();
+        assert!(refused.contains("unrecognized state entry"), "{refused}");
+        assert!(!candidate.transaction_dir.exists());
+        assert!(
+            !invalid
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.program == candidate.ss
+                    || r.args.first().is_some_and(|a| a == "stop" || a == "--mode"))
+        );
+        assert_eq!(
+            std::fs::read(&candidate.socket_path).unwrap(),
+            b"prior native daemon endpoint"
+        );
+        assert_eq!(
+            std::fs::read(stale.join("preserve")).unwrap(),
+            b"previous transaction"
+        );
+        assert_eq!(
+            std::fs::read(&candidate.postgres.config_path).unwrap(),
+            prior_config
+        );
+        assert_eq!(
+            std::fs::read(&first.authority_marker_path).unwrap(),
+            prior_marker
+        );
+        std::fs::rename(stale, world._temporary.path().join("retained-prior")).unwrap();
         let failing = Arc::new(HostFake {
             commit: world.commit.clone(),
             fragment: world.config.daemon_unit_path.clone(),

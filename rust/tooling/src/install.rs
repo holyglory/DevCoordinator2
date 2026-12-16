@@ -1645,10 +1645,38 @@ pub fn prepare_instance<R: CommandRunner>(
     })
 }
 
-/// Protect the existing private leaves before making published state traversable.
-/// The public edge is untrusted; owner-controlled local accounts remain trusted.
-pub(crate) fn prepare_state_directory(path: &Path, owner: (u32, u32)) -> Result<(), String> {
-    std::fs::create_dir_all(path).map_err(|error| error.to_string())?;
+enum StateEntry {
+    Directory,
+    PrivateDirectory,
+    PrivateFile,
+}
+
+fn state_entry(name: &OsStr) -> Option<StateEntry> {
+    match name.to_str()? {
+        "public" | "deployments" | "secrets" => Some(StateEntry::Directory),
+        "cutover"
+        | "recovery"
+        | "sketches"
+        | "storage-mount-jobs"
+        | "storage-recovery"
+        | "install-transactions" => Some(StateEntry::PrivateDirectory),
+        "authority-current.json" | "authority.sqlite3" => Some(StateEntry::PrivateFile),
+        name if name.starts_with("authority.sqlite3-")
+            || name.starts_with("authority.sqlite3.") =>
+        {
+            Some(StateEntry::PrivateFile)
+        }
+        _ => None,
+    }
+}
+
+struct StatePermissions {
+    root: File,
+    private: Vec<(File, u32)>,
+}
+
+/// Read-only inspection shared by preflight and the final permission repair.
+fn inspect_state_directory(path: &Path, owner: (u32, u32)) -> Result<StatePermissions, String> {
     let open = |path: &Path, directory: bool| -> Result<File, String> {
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         let file = unix_open(
@@ -1674,32 +1702,76 @@ pub(crate) fn prepare_state_directory(path: &Path, owner: (u32, u32)) -> Result<
     let mut private = Vec::new();
     for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or("unrecognized state entry")?;
-        match name {
-            "public" | "deployments" | "secrets" => {
+        match state_entry(&entry.file_name()) {
+            Some(StateEntry::Directory) => {
                 open(&entry.path(), true)?;
             }
-            "cutover"
-            | "recovery"
-            | "sketches"
-            | "storage-mount-jobs"
-            | "storage-recovery"
-            | "install-transactions" => private.push((open(&entry.path(), true)?, 0o700)),
-            "authority-current.json" => private.push((open(&entry.path(), false)?, 0o600)),
-            name if name == "authority.sqlite3"
-                || name.starts_with("authority.sqlite3-")
-                || name.starts_with("authority.sqlite3.") =>
-            {
+            Some(StateEntry::PrivateDirectory) => private.push((open(&entry.path(), true)?, 0o700)),
+            Some(StateEntry::PrivateFile) => {
                 private.push((open(&entry.path(), false)?, 0o600));
             }
-            _ => {
+            None => {
                 return Err(
                     "unrecognized state entry; inspect it before changing traversal".to_owned(),
                 );
             }
         }
     }
+    Ok(StatePermissions { root, private })
+}
+
+/// Check both the current state and every directory create_dir_all would add.
+/// An existing alias of the state root must obey the same first-level rules.
+pub(crate) fn preflight_state_transaction(
+    path: &Path,
+    transaction: &Path,
+    owner: (u32, u32),
+) -> Result<(), String> {
+    let state = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let identity = match state.symlink_metadata() {
+        Ok(_) => {
+            let checked = inspect_state_directory(&state, owner)?;
+            let metadata = checked.root.metadata().map_err(|e| e.to_string())?;
+            Some((metadata.dev(), metadata.ino()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect installation state: {e}")),
+    };
+    let mut parent = PathBuf::new();
+    for part in std::path::absolute(transaction)
+        .map_err(|e| e.to_string())?
+        .components()
+    {
+        // A missing parent will become a real directory during creation. For
+        // existing paths let the kernel resolve ".." through any aliases.
+        if part == Component::ParentDir && !parent.try_exists().map_err(|e| e.to_string())? {
+            parent.pop();
+            continue;
+        }
+        if let Component::Normal(name) = part
+            && (parent == state
+                || identity.is_some_and(|expected| {
+                    parent
+                        .metadata()
+                        .is_ok_and(|meta| (meta.dev(), meta.ino()) == expected)
+                }))
+            && !matches!(
+                state_entry(name),
+                Some(StateEntry::Directory | StateEntry::PrivateDirectory)
+            )
+        {
+            return Err("cutover transaction would add an invalid state directory; use a new path under cutover or install-transactions, or outside the state directory".into());
+        }
+        parent.push(part);
+    }
+    Ok(())
+}
+
+/// Protect the existing private leaves before making published state traversable.
+/// The public edge is untrusted; owner-controlled local accounts remain trusted.
+pub(crate) fn prepare_state_directory(path: &Path, owner: (u32, u32)) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    let StatePermissions { root, private } = inspect_state_directory(path, owner)?;
     // Preflight every entry before any permission change. Preserve data and owners.
     for (file, mode) in private {
         file.set_permissions(std::fs::Permissions::from_mode(mode))
@@ -3385,6 +3457,15 @@ mod tests {
         for _ in 0..2 {
             // Simulate the former startup rule, then repair the same state again.
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o750)).unwrap();
+            for name in [
+                "cutover/operation/activation",
+                "install-transactions/candidate",
+            ] {
+                let transaction = root.join(name);
+                preflight_state_transaction(root, &transaction, owner).unwrap();
+                assert!(!transaction.exists());
+                assert_eq!(std::fs::metadata(root).unwrap().mode() & 0o777, 0o750);
+            }
             prepare_state_directory(root, owner).unwrap();
             assert_eq!(std::fs::metadata(root).unwrap().mode() & 0o777, 0o751);
             for name in [
@@ -3450,13 +3531,28 @@ mod tests {
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
         );
+        let external = temp.path().join("outside/transaction");
+        for transaction in [
+            external.clone(),
+            root.join("install-transactions/new"),
+            root.join("cutover/new"),
+        ] {
+            preflight_state_transaction(&root, &transaction, owner).unwrap();
+            assert!(!transaction.parent().unwrap().exists());
+        }
+        assert!(
+            preflight_state_transaction(&root, &root.join("cutover/../unknown"), owner).is_err()
+        );
+        assert!(preflight_state_transaction(&root, &external, (owner.0 + 1, owner.1)).is_err());
         symlink(&authority, root.join("authority.sqlite3-wal")).unwrap();
+        assert!(preflight_state_transaction(&root, &external, owner).is_err());
         assert!(prepare_state_directory(&root, owner).is_err());
         assert_eq!(std::fs::metadata(&authority).unwrap().mode() & 0o777, 0o644);
         assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o777, 0o750);
         std::fs::remove_file(root.join("authority.sqlite3-wal")).unwrap();
         for name in ["install-transactions", "authority-current.json"] {
             symlink(&authority, root.join(name)).unwrap();
+            assert!(preflight_state_transaction(&root, &external, owner).is_err());
             assert!(prepare_state_directory(&root, owner).is_err());
             assert_eq!(std::fs::metadata(&authority).unwrap().mode() & 0o777, 0o644);
             assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o777, 0o750);

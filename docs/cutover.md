@@ -9,6 +9,27 @@ rehearsals. Build and verify the four stamped binaries: `devcoordinator2`,
 backups and raw evidence outside source. The complete release contract is
 [acceptance-v3.md](acceptance-v3.md).
 
+Leave `--transaction-dir` unset for a new activation under
+`/var/lib/devcoordinator2/cutover/`. If you choose a path, use a fresh directory
+under that parent, under `/var/lib/devcoordinator2/install-transactions/`, or
+in a private location outside the state directory. A new arbitrary name
+directly under `/var/lib/devcoordinator2/` would prevent safe state setup.
+
+To check an explicit path before activation, pass that same path to preflight.
+
+```sh
+sudo devcoordinator2-tooling install preflight --source-root "$source_root" \
+  --transaction-dir "$transaction"
+```
+
+With this option, `transaction_directory_checked` confirms that the proposed
+path and existing state entries passed inspection. This check creates no
+directories and changes no permissions or ownership. Without the option,
+preflight checks only the checkout. Activation repeats the state check before
+draining work. If it finds an unrecognized entry, preserve it and verify its
+origin before retrying. Choosing another path alone cannot resolve an
+unrecognized entry left by an earlier attempt.
+
 `install activate --candidate-manifest FILE --candidate-acceptance FILE --yes`
 requires a root-owned mode-0600 acceptance receipt tied to the exact source
 commit, all four binary hashes and completed workspace, skills, root acceptance,
