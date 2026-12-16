@@ -18,6 +18,9 @@ try {
   if (window.DevCoordinatorNavigation.parse().view === 'agent-hub') preload('agent-hub.js', true);
   for (const file of scripts) if (file !== 'app.js') preload(file);
   await i18n.ready;
+  // Retry a missing early script once. If it is still unavailable, the
+  // existing recovery message can now use the selected language.
+  if (document.getElementById('theme-toggle').disabled) await import('./theme.js');
   await Promise.all(scripts.map(file => new Promise((resolve,reject) => {
     const script = document.createElement('script'); script.src = `/${file}`; script.async = false;
     script.onload = resolve; script.onerror = () => reject(new Error('Console script unavailable'));
@@ -27,7 +30,7 @@ try {
   const main = document.getElementById('main');
   main.replaceChildren();
   const message = document.createElement('p');
-  const retry = document.createElement('button'); retry.className = 'btn';
+  const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn';
   // Source English remains usable if even the catalog or manifest failed.
   try {
     i18n.text(message, 'shell.loadFailed');

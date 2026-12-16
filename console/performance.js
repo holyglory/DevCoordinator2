@@ -292,19 +292,39 @@ window.DevCoordinatorPerformance = (() => {
         } else { root.querySelector('.performance-workspace').append(reader); root.querySelector('.performance-inline-reader')?.remove(); }
       }
       window.addEventListener('resize', placeReader, { signal });
-      const placeOpenTokenPopover = () => root.querySelectorAll('.performance-token-popover:not([hidden])').forEach(popover => placeTokenPopover(popover.previousElementSibling, popover));
+      const openTokenPopover = () => root.querySelector('.performance-token-popover:not([hidden])');
+      const placeOpenTokenPopover = () => {
+        const popover = openTokenPopover();
+        if (popover) placeTokenPopover(popover.previousElementSibling, popover);
+      };
       window.addEventListener('resize', placeOpenTokenPopover, { signal });
       window.addEventListener('scroll', placeOpenTokenPopover, { signal, passive: true, capture: true });
       window.visualViewport?.addEventListener('resize', placeOpenTokenPopover, { signal });
       window.visualViewport?.addEventListener('scroll', placeOpenTokenPopover, { signal, passive: true });
+      // The breakdown is non-modal. Let Tab move normally, including out of the page section.
+      document.addEventListener('focusin', event => {
+        const popover = openTokenPopover();
+        if (popover && !popover.parentElement.contains(event.target)) {
+          setTokenPopoverOpen(popover.previousElementSibling, popover, false);
+        }
+      }, { signal });
+      document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+        const popover = openTokenPopover();
+        if (!popover) return;
+        event.preventDefault();
+        const button = popover.previousElementSibling;
+        setTokenPopoverOpen(button, popover, false);
+        button.focus({ preventScroll: true });
+      }, { signal });
       root.addEventListener('click', event => {
         const button = event.target.closest('[data-performance-token-detail]');
         if (!button) return;
         const popover = root.querySelector('#' + CSS.escape(button.dataset.performanceTokenDetail));
         if (!popover) return;
-        const open = !popover.hidden;
-        root.querySelectorAll('.performance-token-popover:not([hidden])').forEach(item => setTokenPopoverOpen(item.previousElementSibling, item, false));
-        if (!open) setTokenPopoverOpen(button, popover, true);
+        const open = openTokenPopover();
+        if (open) setTokenPopoverOpen(open.previousElementSibling, open, false);
+        if (open !== popover) setTokenPopoverOpen(button, popover, true);
       }, { signal });
       const showCoverage = usage => { window.DevCoordinatorI18n.bind(find('coverage'), () => `${coverageStatusText(usage.coverage)}${usage.outcomes.unattributed.operations ? ' · ' + window.DevCoordinatorI18n.t("performance.unattributedWork") : ''}`); };
       function showUsage(usage, append = false) {

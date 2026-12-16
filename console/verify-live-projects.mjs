@@ -154,6 +154,21 @@ export async function verifyPerformanceReload({page, base, check, project, repos
       check(`Performance shows the measured ${field} on ${action}`, await match.jsonValue());
       await match.dispose();
     }
+    const {data} = await period.json();
+    const totals = data.totals;
+    if (totals?.input_tokens != null || totals?.output_tokens != null) {
+      const total = page.locator('[data-performance-period-total]');
+      const button = total.locator('.performance-token-detail-button');
+      const breakdown = total.locator('.performance-token-popover');
+      for (const key of ['Escape', 'Tab', 'Shift+Tab']) {
+        await button.press('Enter');
+        const opened = await breakdown.isVisible() && await button.getAttribute('aria-expanded') === 'true';
+        await page.keyboard.press(key);
+        const focused = await button.evaluate(element => document.activeElement === element);
+        check(`Performance dismisses the breakdown with ${key} on ${action}`, opened && await breakdown.isHidden()
+          && await button.getAttribute('aria-expanded') === 'false' && focused === (key === 'Escape'));
+      }
+    }
   }
 }
 
