@@ -806,6 +806,32 @@ impl DeploymentFiles {
         clear_directory(&deployment, true)
     }
 
+    /// A detached managed binding has already cleared its authenticated
+    /// backing. Never recursively clear files that appeared beneath its mount.
+    pub(crate) fn cleanup_empty_runtime_files(
+        &self,
+        deployment_id: &str,
+        expected: &File,
+    ) -> Result<(), DeploymentFileError> {
+        validate_deployment_id(deployment_id)?;
+        let root = open_directory_path(&self.deployments_root, false, 0o755)?
+            .ok_or_else(|| DeploymentFileError::Invalid("deployment root disappeared".into()))?;
+        let before = unix_fs::fstat(expected)
+            .map_err(|error| io_error("inspect detached runtime", error))?;
+        let current = unix_fs::statat(&root, deployment_id, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| io_error("inspect empty runtime directory", error))?;
+        if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino) {
+            return Err(DeploymentFileError::Invalid(
+                "detached runtime changed".into(),
+            ));
+        }
+        // rmdir itself enforces emptiness, including writes after inspection.
+        unix_fs::unlinkat(&root, deployment_id, AtFlags::REMOVEDIR)
+            .map_err(|error| io_error("remove empty deployment runtime directory", error))?;
+        root.sync_all()
+            .map_err(|error| DeploymentFileError::Io(error.to_string()))
+    }
+
     pub fn cleanup_runtime_files(&self, deployment_id: &str) -> Result<(), DeploymentFileError> {
         validate_deployment_id(deployment_id)?;
         let Some(root) = open_directory_path(&self.deployments_root, false, 0o755)? else {
@@ -1368,7 +1394,7 @@ fn read_secret(
         .map_err(|_| DeploymentFileError::Invalid("deployment secret is invalid".into()))
 }
 
-fn remove_contents(directory: &File) -> Result<(), DeploymentFileError> {
+pub(crate) fn remove_contents(directory: &File) -> Result<(), DeploymentFileError> {
     clear_directory(directory, false)
 }
 
@@ -1386,16 +1412,26 @@ fn clear_directory(directory: &File, retain_env: bool) -> Result<(), DeploymentF
         }
     }
     for name in names {
-        match unix_fs::openat(
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK;
+        // A mount can appear after the binding's full mount-table preflight.
+        // Refuse even a same-device bind instead of descending into it.
+        #[cfg(target_os = "linux")]
+        let opened = unix_fs::openat2(
             directory,
             name.as_c_str(),
-            OFlags::RDONLY
-                | OFlags::DIRECTORY
-                | OFlags::CLOEXEC
-                | OFlags::NOFOLLOW
-                | OFlags::NONBLOCK,
+            flags,
             Mode::empty(),
-        ) {
+            unix_fs::ResolveFlags::BENEATH
+                | unix_fs::ResolveFlags::NO_SYMLINKS
+                | unix_fs::ResolveFlags::NO_XDEV,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let opened = unix_fs::openat(directory, name.as_c_str(), flags, Mode::empty());
+        match opened {
             Ok(descriptor) => {
                 let child = File::from(descriptor);
                 remove_contents(&child)?;
@@ -1405,10 +1441,11 @@ fn clear_directory(directory: &File, retain_env: bool) -> Result<(), DeploymentF
                 unix_fs::unlinkat(directory, name.as_c_str(), AtFlags::REMOVEDIR)
                     .map_err(|error| io_error("remove deployment subdirectory", error))?;
             }
-            Err(_) => {
+            Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
                 unix_fs::unlinkat(directory, name.as_c_str(), AtFlags::empty())
                     .map_err(|error| io_error("remove deployment file", error))?;
             }
+            Err(error) => return Err(io_error("open deployment subdirectory for cleanup", error)),
         }
     }
     directory

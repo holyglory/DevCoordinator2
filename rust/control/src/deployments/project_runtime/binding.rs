@@ -3,11 +3,11 @@
 //! The caller-writable project tree contains only a convenience symlink.
 mod unit;
 
-use crate::deployment_files::{open_child_directory, open_directory_path};
+use crate::deployment_files::{open_child_directory, open_directory_path, remove_contents};
 use devcoordinator2_api::{ErrorCode, ProtocolError};
-use rustix::fs::{self as unix, AtFlags, Mode, RenameFlags};
+use rustix::fs::{self as unix, AtFlags, Mode};
 use rustix::io::Errno;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,64 @@ use unit::{Owner, Unit};
 pub(super) enum Removal {
     Native,
     Persistent,
+    EmptyNative(File),
+}
+
+/// Pin ownership before component shutdown and Git cleanup, which can take
+/// time. A second preflight must still resolve to these exact directories.
+pub(super) struct RemovalProof {
+    owner: Owner,
+    binding: Option<PinnedBinding>,
+}
+
+struct PinnedBinding {
+    name: String,
+    parent: File,
+    backing: File,
+    // Keep only the mounted identity: an open native handle would prevent
+    // systemd from unmounting it. The source backing remains pinned instead.
+    native: ((u64, u64), String),
+    lookup: Option<File>,
+}
+
+impl RemovalProof {
+    fn matches(&self, current: &Self) -> Result<()> {
+        let unchanged = match (&self.binding, &current.binding) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.name == b.name
+                    && same_directory(&a.parent, &b.parent)?
+                    && same_directory(&a.backing, &b.backing)?
+                    && a.native == b.native
+                    && same_lookup(&a.lookup, &b.lookup)?
+            }
+            _ => false,
+        };
+        if self.owner != current.owner || !unchanged {
+            return Err(conflict("deployment storage changed during removal"));
+        }
+        Ok(())
+    }
+}
+
+fn same_directory(a: &File, b: &File) -> Result<bool> {
+    Ok(identity(a)? == identity(b)? && unit::mount_id(a)? == unit::mount_id(b)?)
+}
+
+fn same_lookup(a: &Option<File>, b: &Option<File>) -> Result<bool> {
+    match (a, b) {
+        (None, None) => Ok(true),
+        (Some(a), Some(b)) => same_directory(a, b),
+        _ => Ok(false),
+    }
+}
+
+fn empty_unmounted(native: &Path) -> Result<File> {
+    let dir = directory(native)?.ok_or_else(|| conflict("missing deployment mountpoint"))?;
+    if unit::visible(native, &dir)? || !vacant(&dir)? {
+        return Err(conflict("unexpected directory below deployment mount"));
+    }
+    Ok(dir)
 }
 
 fn conflict(message: &'static str) -> io::Error {
@@ -312,16 +370,7 @@ impl<'a> Layout<'a> {
         self.publish(&lookup)
     }
 
-    fn verify_removal(&self) -> Result<Owner> {
-        let owner = self.verify()?;
-        if owner == Owner::Pending {
-            return Err(conflict(
-                "deployment mount setup is incomplete; retry apply before removal",
-            ));
-        }
-        if owner == Owner::Coordinator {
-            self.lookup(None)?;
-        }
+    fn no_nested_mounts(&self) -> Result<()> {
         if crate::storage::fs::mount_targets()
             .map_err(|_| conflict("cannot check nested mounts"))?
             .iter()
@@ -331,45 +380,101 @@ impl<'a> Layout<'a> {
         {
             return Err(conflict("deployment contains a separate mount"));
         }
-        Ok(owner)
+        Ok(())
     }
 
-    fn remove(&self) -> Result<Removal> {
-        match self.verify_removal()? {
+    fn verify_removal(&self) -> Result<RemovalProof> {
+        let owner = self.verify()?;
+        if owner == Owner::Pending {
+            return Err(conflict(
+                "deployment mount setup is incomplete; retry apply before removal",
+            ));
+        }
+        let binding = if owner == Owner::Coordinator {
+            let parent = directory(self.backing.parent().unwrap())?
+                .ok_or_else(|| conflict("deployment backing parent disappeared"))?;
+            let backing = directory(&self.backing)?
+                .ok_or_else(|| conflict("deployment backing disappeared"))?;
+            let native = directory(self.native)?
+                .ok_or_else(|| conflict("deployment mountpoint disappeared"))?;
+            if identity(&backing)? != identity(&native)? || !unit::visible(self.native, &native)? {
+                return Err(conflict("deployment binding changed during preflight"));
+            }
+            Some(PinnedBinding {
+                name: self.name.clone(),
+                parent,
+                backing,
+                native: (identity(&native)?, unit::mount_id(&native)?),
+                lookup: self.lookup(None)?,
+            })
+        } else {
+            None
+        };
+        self.no_nested_mounts()?;
+        Ok(RemovalProof { owner, binding })
+    }
+
+    fn verify_detached(&self, pinned: &PinnedBinding, native: &File) -> Result<()> {
+        let parent = directory(self.backing.parent().unwrap())?
+            .ok_or_else(|| conflict("deployment backing parent disappeared"))?;
+        let backing =
+            directory(&self.backing)?.ok_or_else(|| conflict("deployment backing disappeared"))?;
+        let current = empty_unmounted(self.native)?;
+        if self.verify()? != Owner::Pending
+            || !same_directory(&pinned.parent, &parent)?
+            || !same_directory(&pinned.backing, &backing)?
+            || !same_directory(native, &current)?
+            || !same_lookup(&pinned.lookup, &self.lookup(None)?)?
+        {
+            return Err(conflict("detached deployment storage changed"));
+        }
+        self.no_nested_mounts()
+    }
+
+    fn remove(&self, proof: &RemovalProof) -> Result<Removal> {
+        let current = self.verify_removal()?;
+        proof.matches(&current)?;
+        match current.owner {
             Owner::New => return Ok(Removal::Native),
             Owner::Host => return Ok(Removal::Persistent),
             Owner::Coordinator => {}
             Owner::Pending => return Err(conflict("incomplete deployment mount")),
         }
-        let back =
-            directory(&self.backing)?.ok_or_else(|| conflict("deployment backing disappeared"))?;
-        let original = identity(&back)?;
-        drop(back);
+        let pinned = proof
+            .binding
+            .as_ref()
+            .ok_or_else(|| conflict("missing authenticated deployment binding"))?;
         self.unit.disable()?;
-        let old =
-            directory(self.native)?.ok_or_else(|| conflict("missing deployment mountpoint"))?;
-        if unit::visible(self.native, &old)? || !vacant(&old)? {
-            return Err(conflict("unexpected directory below deployment mount"));
+        let native = empty_unmounted(self.native)?;
+        self.verify_detached(pinned, &native)?;
+        // ReadWritePaths can put these parents on distinct kernel mounts even
+        // when st_dev agrees. Clear only the pinned, authenticated backing;
+        // never move it across parents or rediscover it after detachment.
+        remove_contents(&pinned.backing)
+            .map_err(|_| conflict("cannot clear authenticated deployment backing"))?;
+        self.verify_detached(pinned, &native)?;
+        if !vacant(&pinned.backing)? {
+            return Err(conflict("deployment backing is not empty"));
         }
-        // Return the same tree to the normal no-follow runtime removal path.
-        unix::renameat_with(
-            unix::CWD,
-            &self.backing,
-            unix::CWD,
-            self.native,
-            RenameFlags::EXCHANGE,
+        unix::unlinkat(
+            &pinned.parent,
+            self.backing.file_name().unwrap(),
+            AtFlags::REMOVEDIR,
         )?;
-        let restored =
-            directory(self.native)?.ok_or_else(|| conflict("missing original deployment"))?;
-        if identity(&restored)? != original {
-            return Err(conflict("deployment identity changed"));
+        pinned.parent.sync_all()?;
+        let lookup = self.lookup(None)?;
+        if !same_lookup(&pinned.lookup, &lookup)? {
+            return Err(conflict("project deployment lookup changed"));
         }
-        fs::remove_dir(&self.backing)?;
-        if let Some(dir) = self.lookup(None)? {
+        if let Some(dir) = lookup {
             unix::unlinkat(&dir, self.name.as_str(), AtFlags::empty())?;
             dir.sync_all()?;
         }
-        Ok(Removal::Native)
+        // Until this point, a failed/interrupted request retains the exact
+        // recipe: Pending remains fail-closed for removal and apply can restore
+        // the binding. Unowned detached storage never acquires that authority.
+        self.unit.retire()?;
+        Ok(Removal::EmptyNative(native))
     }
 }
 
@@ -389,10 +494,9 @@ pub(super) fn verify_removal(
     project: &Path,
     native: &Path,
     name: &str,
-) -> std::result::Result<(), ProtocolError> {
+) -> std::result::Result<RemovalProof, ProtocolError> {
     Layout::new(project, native, name)
         .and_then(|l| l.verify_removal())
-        .map(|_| ())
         .map_err(protocol)
 }
 
@@ -400,8 +504,128 @@ pub(super) fn remove(
     project: &Path,
     native: &Path,
     name: &str,
+    proof: &RemovalProof,
 ) -> std::result::Result<Removal, ProtocolError> {
     Layout::new(project, native, name)
-        .and_then(|l| l.remove())
+        .and_then(|l| l.remove(proof))
         .map_err(protocol)
+}
+
+// These unprivileged cases cover the identity/empty-directory boundary. The
+// root acceptance journey owns real systemd mounts, shutdown and Git cleanup.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::deployment_files::DeploymentFiles;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    fn proof(root: &Path) -> RemovalProof {
+        let native = directory(&root.join("native")).unwrap().unwrap();
+        RemovalProof {
+            owner: Owner::Coordinator,
+            binding: Some(PinnedBinding {
+                name: "web".into(),
+                parent: directory(root).unwrap().unwrap(),
+                backing: directory(&root.join("backing")).unwrap().unwrap(),
+                native: (identity(&native).unwrap(), unit::mount_id(&native).unwrap()),
+                lookup: directory(&root.join("lookup")).unwrap(),
+            }),
+        }
+    }
+
+    #[test]
+    fn removal_refuses_replaced_directories_after_preflight() {
+        for name in ["backing", "native", "lookup"] {
+            let root = tempdir().unwrap();
+            for child in ["backing", "native", "lookup"] {
+                fs::create_dir(root.path().join(child)).unwrap();
+            }
+            let original = proof(root.path());
+            original.matches(&proof(root.path())).unwrap();
+            let path = root.path().join(name);
+            let retained = root.path().join("retained");
+            fs::write(path.join("keep"), b"original").unwrap();
+            fs::rename(&path, &retained).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("keep"), b"replacement").unwrap();
+            assert!(original.matches(&proof(root.path())).is_err(), "{name}");
+            assert_eq!(fs::read(retained.join("keep")).unwrap(), b"original");
+            assert_eq!(fs::read(path.join("keep")).unwrap(), b"replacement");
+        }
+    }
+
+    #[test]
+    fn removal_refuses_changed_owner_mount_or_lookup_name() {
+        let root = tempdir().unwrap();
+        for child in ["backing", "native", "lookup"] {
+            fs::create_dir(root.path().join(child)).unwrap();
+        }
+        let original = proof(root.path());
+        for owner in [Owner::New, Owner::Host, Owner::Pending] {
+            let mut changed = proof(root.path());
+            changed.owner = owner;
+            assert!(original.matches(&changed).is_err());
+        }
+        let mut changed = proof(root.path());
+        changed
+            .binding
+            .as_mut()
+            .unwrap()
+            .native
+            .1
+            .push_str("-other");
+        assert!(original.matches(&changed).is_err());
+        let mut changed = proof(root.path());
+        changed.binding.as_mut().unwrap().name = "other".into();
+        assert!(original.matches(&changed).is_err());
+        let mut changed = proof(root.path());
+        changed.binding.as_mut().unwrap().lookup = None;
+        assert!(original.matches(&changed).is_err());
+    }
+
+    #[test]
+    fn detached_native_requires_an_empty_nofollow_directory() {
+        let root = tempdir().unwrap();
+        let native = root.path().join("native");
+        fs::create_dir(&native).unwrap();
+        empty_unmounted(&native).unwrap();
+        fs::write(native.join("keep"), b"unrelated").unwrap();
+        assert!(empty_unmounted(&native).is_err());
+        let retained = root.path().join("retained");
+        fs::rename(&native, &retained).unwrap();
+        symlink(&retained, &native).unwrap();
+        assert!(empty_unmounted(&native).is_err());
+        assert_eq!(fs::read(retained.join("keep")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn final_native_cleanup_preserves_late_files_and_replaced_paths() {
+        let root = tempdir().unwrap();
+        let files =
+            DeploymentFiles::new(root.path().join("deployments"), root.path().join("secrets"));
+        let id = "d1111111111111111";
+        let native = files.deployment_dir(id).unwrap();
+        fs::create_dir_all(&native).unwrap();
+        let pinned = empty_unmounted(&native).unwrap();
+        fs::write(native.join("keep"), b"late write").unwrap();
+        assert!(files.cleanup_empty_runtime_files(id, &pinned).is_err());
+        assert_eq!(fs::read(native.join("keep")).unwrap(), b"late write");
+        let retained = native.with_file_name("retained");
+        fs::rename(&native, &retained).unwrap();
+        fs::create_dir(&native).unwrap();
+        assert!(files.cleanup_empty_runtime_files(id, &pinned).is_err());
+        assert!(native.is_dir());
+        fs::remove_dir(&native).unwrap();
+        symlink(&retained, &native).unwrap();
+        assert!(files.cleanup_empty_runtime_files(id, &pinned).is_err());
+        assert!(native.is_symlink());
+        assert_eq!(fs::read(retained.join("keep")).unwrap(), b"late write");
+        fs::remove_file(&native).unwrap();
+        fs::rename(&retained, &native).unwrap();
+        fs::remove_file(native.join("keep")).unwrap();
+        files.cleanup_empty_runtime_files(id, &pinned).unwrap();
+        assert!(!native.exists());
+    }
 }
