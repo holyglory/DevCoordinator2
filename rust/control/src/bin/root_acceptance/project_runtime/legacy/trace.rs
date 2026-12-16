@@ -15,6 +15,105 @@ struct SyscallInfo {
     data: [u64; 8],
 }
 
+// SIGCHLD is only a wakeup: exact-TID waitpid calls below still own every
+// status. Keep this guard on its creating thread so the original mask is
+// restored there, including on an error path.
+struct ChildEvents {
+    signals: libc::sigset_t,
+    previous: libc::sigset_t,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ChildEvents {
+    fn new() -> Result<Self, String> {
+        // A process-directed signal could otherwise reach another unblocked
+        // thread. This synchronous acceptance scenario creates no host threads
+        // while tracing; refuse an incompatible caller rather than miss events.
+        let tasks = fs::read_dir("/proc/self/task")
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        ensure!(
+            tasks.len() == 1,
+            "ptrace event waiter requires one harness thread"
+        );
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        ensure!(
+            unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) } == 0,
+            "cannot inspect harness SIGCHLD disposition: {}",
+            std::io::Error::last_os_error()
+        );
+        // Do not steal a handler's notifications, auto-reap a child, or accept
+        // a disposition that suppresses the stops this checkpoint must observe.
+        ensure!(
+            action.sa_sigaction == libc::SIG_DFL
+                && action.sa_flags & (libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT) == 0,
+            "ptrace event waiter requires default SIGCHLD stop notifications"
+        );
+        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+        ensure!(
+            unsafe { libc::sigemptyset(&mut signals) } == 0
+                && unsafe { libc::sigaddset(&mut signals, libc::SIGCHLD) } == 0,
+            "cannot prepare ptrace event signal set"
+        );
+        let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let error = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous) };
+        ensure!(
+            error == 0,
+            "cannot block ptrace event signal: {}",
+            std::io::Error::from_raw_os_error(error)
+        );
+        Ok(Self {
+            signals,
+            previous,
+            _thread: std::marker::PhantomData,
+        })
+    }
+
+    fn wait(&self, deadline: Instant) -> Result<(), String> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let timeout = libc::timespec {
+                tv_sec: remaining
+                    .as_secs()
+                    .try_into()
+                    .map_err(|_| "ptrace wait deadline overflow")?,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            // Block until a real child notification or the original deadline.
+            // Consuming SIGCHLD never reaps a child or consumes a wait status,
+            // including the request helper's exit or unrelated child events.
+            let result =
+                unsafe { libc::sigtimedwait(&self.signals, std::ptr::null_mut(), &timeout) };
+            if result == libc::SIGCHLD {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if result == -1 && error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if result == -1 && error.raw_os_error() == Some(libc::EAGAIN) {
+                return Ok(());
+            }
+            return Err(format!("cannot await ptrace child event: {error}"));
+        }
+    }
+}
+
+impl Drop for ChildEvents {
+    fn drop(&mut self) {
+        // SIG_SETMASK and the valid mask captured on this same thread cannot
+        // fail. No child is spawned while this guard exists, so helpers never
+        // inherit the temporary block.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut());
+        }
+    }
+}
+
 struct Traced {
     process: File,
     tids: BTreeSet<libc::pid_t>,
@@ -353,9 +452,13 @@ pub(super) fn interrupt_after_backing(
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut renaming = BTreeSet::new();
     let mut retired_workers = 0u32;
-    let probe = || {
-        // Drain real ptrace events without delaying active threads. Only an
-        // empty pass asks the evidence-driven waiter to probe again later.
+    let observed = (|| {
+        // The helper is already spawned, so it retains the original signal
+        // mask. Block before the first scan: an event between an empty scan
+        // and sigtimedwait stays pending and wakes the waiter immediately.
+        let child_events = ChildEvents::new()?;
+        // Drain ready statuses without delaying active threads; only an empty
+        // pass blocks for the next kernel notification.
         while Instant::now() < deadline {
             ensure!(
                 client.try_wait().map_err(|e| e.to_string())?.is_none(),
@@ -364,14 +467,18 @@ pub(super) fn interrupt_after_backing(
             let mut progressed = false;
             for tid in traced.tids.clone() {
                 let mut status = 0;
-                let result =
-                    unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+                let result = loop {
+                    let result =
+                        unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+                    if result == -1
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        && Instant::now() < deadline
+                    {
+                        continue;
+                    }
+                    break result;
+                };
                 if result == 0 {
-                    continue;
-                }
-                if result == -1
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
                     continue;
                 }
                 ensure!(
@@ -448,7 +555,7 @@ pub(super) fn interrupt_after_backing(
                         check_pin(&backing_pin, saved_backing)?;
                         // This thread is still at syscall exit: its next
                         // userspace instruction and second rename cannot run.
-                        return Ok(Some(Value::Null));
+                        return Ok(());
                     }
                 }
                 ensure!(
@@ -469,19 +576,13 @@ pub(super) fn interrupt_after_backing(
                 ptrace(libc::PTRACE_SYSCALL, tid, deliver as usize)?;
             }
             if !progressed {
-                return Ok(None);
+                child_events.wait(deadline)?;
             }
         }
         Err(format!(
             "legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired)"
         ))
-    };
-    let observed = wait_for_value(
-        "legacy backing rename checkpoint",
-        deadline.saturating_duration_since(Instant::now()),
-        probe,
-    )
-    .map(|_| ());
+    })();
     // Always kill/reap the traced candidate and helper, including failed stops.
     drop(traced);
     let deadline = Instant::now() + Duration::from_secs(5);
