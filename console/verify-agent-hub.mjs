@@ -146,7 +146,8 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
       const entries=document.querySelectorAll('script[type="module"][src="/bootstrap.mjs"]');
       const script=entries[0];
       return entries.length===1 && script.parentNode===document.head &&
-        performance.getEntriesByName(script.src).length===1 && typeof window.render==='function';
+        performance.getEntriesByName(script.src).length===1 && typeof window.render==='function' &&
+        !performance.getEntriesByName(new URL('/agent-hub.js',location.href).href).length;
     }),'The shared Console loads its entry module once from the document head');
     await page.locator('#nav-toggle[aria-expanded="true"]').waitFor();
     await page.locator('#nav a[data-view="agent-hub"]').click();
@@ -160,6 +161,12 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
     await go('rooms');
     assert.match(await contents(),/no rooms|rooms.*appear|empty/i);
     assert.equal(await page.locator('[data-hub-room]').count(),0);
+    await page.reload();
+    await page.locator(current('rooms')).waitFor();
+    assert.deepEqual(await page.evaluate(()=>{
+      const files=['/agent-hub.js','/app.js','/glossary.js','/project-shell.js','/locales/en/agent-hub.json'];
+      return files.map(file=>performance.getEntriesByName(new URL(file,location.href).href).length);
+    }),[1,1,1,1,1],'Opening a room directly fetches the hub and shared scripts once');
   });
   if(process.env.AGENT_HUB_FORMAL==='1')await check('Fresh formal first-run Agent hub before any key exists',async()=>{
     assert.equal((await call('agent.hub.settings.get')).current_key_created_at,null);
