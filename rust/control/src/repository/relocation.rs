@@ -1800,6 +1800,13 @@ impl Registry {
                 "relocation requires distinct exact paths and an absent destination",
             ));
         }
+        let draft_policy = consumers::DraftPolicy {
+            inputs: self.deployment_inputs.as_ref(),
+            preserve_external_environment_reads: request.preserve_external_environment_reads,
+            preserve_stopped_source_environment: request.preserve_stopped_source_environment,
+            preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
+            ..consumers::DraftPolicy::preparing(&new)
+        };
         let (root,uid,revision)=self.database.read(|connection|{
             let row=connection.query_row("SELECT r.root_path,r.registered_by_uid,c.revision FROM project_checkouts c JOIN worktrees w USING(worktree_id) JOIN repositories r ON r.repository_id=w.repository_id WHERE c.project_id=$1 AND c.worktree_id=$2 AND c.physical_repository_id=$3 AND w.repository_id=$3 AND c.absolute_path=$4 AND w.worktree_path=$4 AND r.archived_at IS NULL",(&request.project_id,&request.worktree_id,&request.repository_id,&request.old_path),|row|Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?,row.get::<_,u64>(2)?))).optional()?.ok_or_else(||DatabaseError::Domain(blocked("project checkout, physical repository and source path do not match")))?;
             if row.2!=request.expected_checkout_revision {return Err(blocked("checkout changed; refresh its revision before preparing relocation").into());}
@@ -1808,7 +1815,7 @@ impl Registry {
             // The exact current project/checkout/physical-repository binding
             // above authorizes moving a verified legacy source out of storage
             // that is no longer a declared project root.
-            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,consumers::DraftPolicy{enabled:true,destination:Some(&new),inputs:self.deployment_inputs.as_ref(),scoped_configuration:true,pin_test_aliases:true,allow_unbound_failed_process:true,preserve_external_environment_reads:request.preserve_external_environment_reads,preserve_stopped_source_environment:request.preserve_stopped_source_environment,preserve_inactive_finite_compose:request.preserve_inactive_finite_compose,..Default::default()})?;
+            consumers::collect_with_draft(connection,&request.repository_id,&request.worktree_id,&old,Path::new(&row.0)==old,None,request.allow_stopped_compose_rebind,draft_policy)?;
             inactive_resources(connection,&request.repository_id,Path::new(&row.0)==old,&[old.clone(),new.clone()])?;
             Ok(row)
         }).map_err(db_error)?;
@@ -2105,19 +2112,8 @@ impl Registry {
                     None,
                     request.allow_stopped_compose_rebind,
                     consumers::DraftPolicy {
-                        enabled: true,
-                        destination: Some(&new),
-                        inputs: self.deployment_inputs.as_ref(),
-                        scoped_configuration: true,
-                        pin_test_aliases: true,
                         test_references: Some(&test_input_references),
-                        expected_test_references: None,
-                        allow_unbound_failed_process: true,
-                        preserve_external_environment_reads: request
-                            .preserve_external_environment_reads,
-                        preserve_stopped_source_environment: request
-                            .preserve_stopped_source_environment,
-                        preserve_inactive_finite_compose: request.preserve_inactive_finite_compose,
+                        ..draft_policy
                     },
                 )
             })
@@ -2538,14 +2534,27 @@ impl Registry {
                 "relocation fingerprint changed; use the exact prepared plan",
             ));
         }
-        if stored.native.consumers.iter().any(|consumer| {
+        let unbound_inputs = consumers::has_unbound_process_proof(&stored.native.consumers);
+        let saved_inputs = stored.native.consumers.iter().any(|consumer| {
             consumer.snapshot_version == 2
                 && consumer
                     .components
                     .iter()
                     .any(|component| component.generation.is_some())
-        }) && stored.native.deployment_inputs != self.deployment_inputs
-        {
+        });
+        let same_context = match (&stored.native.deployment_inputs, &self.deployment_inputs) {
+            (Some(saved), Some(current)) => {
+                saved.deployments == current.deployments
+                    && saved.secrets == current.secrets
+                    // Earlier draft receipts never captured a unit prefix.
+                    // Only the new native-absence proof depends on it.
+                    && (!unbound_inputs
+                        || (saved.unit_prefix.is_some() && saved.unit_prefix == current.unit_prefix))
+            }
+            (None, None) => !unbound_inputs,
+            _ => false,
+        };
+        if (saved_inputs || unbound_inputs) && !same_context {
             return Err(blocked(
                 "saved deployment input context changed; preserve the pending relocation and its environments",
             ));

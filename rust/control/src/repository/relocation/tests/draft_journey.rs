@@ -172,6 +172,21 @@ fn unbound_stop_preserves_unrecorded_native_process(
         .registry
         .relocate_prepare(absence_request, &world.caller)
         .expect("a stopped, unbound process with no current or rollback generation has a complete native-absence proof");
+    // This receipt has no applied draft. The absence proof itself must pin
+    // the instance whose process and slice inventories were checked.
+    let mut different_prefix = configuration.clone();
+    different_prefix.unit_prefix.push_str("-different");
+    let changed = world
+        .registry
+        .clone()
+        .with_deployment_inputs(&different_prefix)
+        .relocate_verify(World::reference(&prepared), &world.caller)
+        .unwrap_err();
+    assert!(
+        changed
+            .message
+            .contains("saved deployment input context changed")
+    );
     let cancelled = world
         .registry
         .relocate_cancel(World::reference(&prepared), &world.caller)

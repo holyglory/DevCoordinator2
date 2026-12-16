@@ -387,6 +387,14 @@ receipts keep their prior unloaded-unit behavior.
 It also does not apply to a bind retarget, where the repository data remains
 on its backing storage and the existing version-3 rules still apply.
 
+Before a move, the Coordinator checks which deployments use the checkout,
+including their retained generations, source origins, settings and running
+processes. It validates the saved recipe for each affected deployment.
+Incomplete settings from an unrelated deployment do not block the move.
+Older pending moves with an unapplied draft still require the same deployment
+and secret directories. The service unit prefix must also match when the move
+relies on proof that no process was running under that prefix.
+
 New parent-rename receipts can preserve a previously uninspected historical
 checkout record whose folder contains only verified terminal governed-test data.
 The folder must be absent from complete Git membership and have no native Git
