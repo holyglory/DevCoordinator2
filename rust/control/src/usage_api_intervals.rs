@@ -32,12 +32,20 @@ fn totals(report: &Report) -> Result<Evidence, String> {
     })
 }
 
-// The producer assigns a new lease to every unpinned request. One
-// collection batch owns just one short-lived view per authentic endpoint.
+// A source grants a new lease for each unpinned request. The opening
+// query can outlive a foreground continuation. Remember its exact identity
+// until it publishes a snapshot, without retaining its summary here.
+#[derive(Clone)]
+struct CollectionView {
+    identity: SocketIdentity,
+    repository: String,
+    window: (u64, u64),
+    requested: Instant,
+    snapshot: Option<Snapshot>,
+}
+
 #[derive(Default)]
-pub(in crate::usage) struct CollectionViews(
-    Mutex<HashMap<(u32, PathBuf), (SocketIdentity, Snapshot)>>,
-);
+pub(in crate::usage) struct CollectionViews(Mutex<HashMap<(u32, PathBuf), CollectionView>>);
 
 impl CollectorApi {
     pub(in crate::usage) fn collection_headline(
@@ -52,27 +60,121 @@ impl CollectorApi {
         let path = source.api_socket.as_deref().ok_or("api_not_configured")?;
         let identity = socket_identity(path).ok_or("api_socket_unavailable")?;
         let id = (source.uid, path.to_owned());
-        let pinned = views.0.lock().map_err(|_| "api_busy")?.get(&id).cloned();
-        if let Some((original, snapshot)) = pinned {
-            if identity != original {
+        let deadline = deadline.min(Instant::now() + API_BUDGET);
+        let current = views.0.lock().map_err(|_| "api_busy")?.get(&id).cloned();
+        if let Some(mut view) = current {
+            if identity != view.identity {
                 return Err("api_socket_identity_mismatch".into());
             }
-            return self.pinned_headline(source, repository, start, end, &snapshot, deadline);
+            if view.window != (start, end) {
+                return Err("api_snapshot_inconsistent".into());
+            }
+            if view.snapshot.is_none() || view.repository == repository {
+                let opening = self.collection_opening(source, &view, deadline)?;
+                if socket_identity(path) != Some(identity) {
+                    return Err("api_socket_identity_mismatch".into());
+                }
+                if let Some(first) = opening {
+                    if view.snapshot.is_none() {
+                        view.snapshot = first.snapshot.clone();
+                        views
+                            .0
+                            .lock()
+                            .map_err(|_| "api_busy")?
+                            .insert(id.clone(), view.clone());
+                    }
+                    // Only the opener can consume the unpinned measurement.
+                    if view.repository == repository {
+                        return Ok(SummaryRead {
+                            summary: first,
+                            refresh_reason: None,
+                            loading: None,
+                        });
+                    }
+                }
+            }
+            if let Some(snapshot) = view.snapshot {
+                return self.pinned_headline(source, repository, start, end, &snapshot, deadline);
+            }
+            // The opening read failed or negotiated legacy rich reports.
+            // Neither case supplies a compact lease for another repository.
+            views.0.lock().map_err(|_| "api_busy")?.remove(&id);
         }
+        let requested = Instant::now();
         let first =
-            self.summary_headline(source, Some(repository), None, true, start, end, deadline)?;
-        if matches!(first.report.counts, Counts::Deferred) && first.refresh_reason.is_none() {
-            let snapshot = first.snapshot.as_ref().ok_or(UNAVAILABLE)?;
+            self.summary_headline(source, Some(repository), None, true, start, end, deadline);
+        let pending = match &first {
+            Err(reason) => reason == "api_refresh_pending",
+            Ok(read) => read.refresh_reason.as_deref() == Some("api_refresh_pending"),
+        };
+        let snapshot = first
+            .as_ref()
+            .ok()
+            .filter(|read| {
+                matches!(read.report.counts, Counts::Deferred) && read.refresh_reason.is_none()
+            })
+            .map(|read| read.snapshot.clone().ok_or(UNAVAILABLE))
+            .transpose()?;
+        if pending || snapshot.is_some() {
             if socket_identity(path) != Some(identity) {
                 return Err("api_socket_identity_mismatch".into());
             }
-            views
-                .0
-                .lock()
-                .map_err(|_| "api_busy")?
-                .insert(id, (identity, snapshot.clone()));
+            views.0.lock().map_err(|_| "api_busy")?.insert(
+                id,
+                CollectionView {
+                    identity,
+                    repository: repository.to_owned(),
+                    window: (start, end),
+                    requested,
+                    snapshot,
+                },
+            );
         }
-        Ok(first)
+        first
+    }
+
+    // Observe the existing exact query only. A different repository must
+    // never start a fresh read on behalf of the opener, or copy its totals.
+    fn collection_opening(
+        &self,
+        source: &CodexUsageSource,
+        view: &CollectionView,
+        deadline: Instant,
+    ) -> Result<Option<Arc<Summary>>, String> {
+        let (start, end) = view.window;
+        let key = projection_key(
+            full_query_key(
+                source,
+                Some(&view.repository),
+                None,
+                true,
+                None,
+                &[],
+                start,
+                end,
+            )?,
+            QueryProjection::Headline,
+        );
+        let (lock, changed) = &*self.0;
+        let mut state = lock.lock().map_err(|_| "api_busy")?;
+        while view.snapshot.is_none() && state.inflight.contains_key(&key) {
+            let wait = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("api_source_busy")?;
+            state = changed.wait_timeout(state, wait).map_err(|_| "api_busy")?.0;
+        }
+        Ok(state
+            .entries
+            .get(&key)
+            .filter(|entry| {
+                matches!(entry.report.report.counts, Counts::Deferred)
+                    && entry.report.snapshot.is_some()
+                    && view.snapshot.as_ref().map_or_else(
+                        || entry.loaded >= view.requested,
+                        |snapshot| entry.report.snapshot.as_ref() == Some(snapshot),
+                    )
+            })
+            .map(|entry| entry.report.clone()))
     }
 
     fn pinned_headline(

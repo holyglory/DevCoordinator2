@@ -13,6 +13,16 @@ use tungstenite::Message;
 
 pub(crate) const KEY: &str = "repo_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+pub(crate) struct MovingClock(pub(crate) Arc<std::sync::atomic::AtomicU64>);
+impl crate::platform::Clock for MovingClock {
+    fn now_utc(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(self.0.load(Ordering::SeqCst)) * 1_000_000,
+        )
+        .unwrap()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ResponseGate(Arc<(Mutex<bool>, Condvar)>);
 

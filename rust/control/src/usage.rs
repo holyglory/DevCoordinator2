@@ -19,8 +19,8 @@ use devcoordinator2_api::params::{
 use devcoordinator2_api::results::{
     CoverageState, MeasuredTime, PhaseTime, ToolFamily, ToolOutcome, UsageActivity, UsageCost,
     UsageCoverage, UsageLoading, UsageModelCost, UsageOutcome, UsageRepositories, UsageRepository,
-    UsageRepositoryRow, UsageSemantics, UsageSeriesPoint, UsageSnapshot, UsageTime, UsageTools,
-    UsageTotals, UsageWorktree, UsageWorktreeScope,
+    UsageSemantics, UsageSeriesPoint, UsageSnapshot, UsageTime, UsageTools, UsageTotals,
+    UsageWorktree, UsageWorktreeScope,
 };
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 #[cfg(test)]
@@ -64,6 +64,7 @@ mod review_tests;
 
 const SUPPORTED_TAXONOMY: u32 = 1;
 
+#[derive(Clone)]
 enum Projection {
     Full,
     Tokens,
@@ -276,6 +277,11 @@ impl UsageService {
     #[cfg(test)]
     pub(crate) fn wait_for_collector_refresh(&self, deadline: Instant) -> bool {
         self.usage.api.wait_until_idle(deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_display_refresh(&self, deadline: Instant) -> bool {
+        self.usage.cache.wait_until_idle(deadline)
     }
 
     pub fn repositories(
@@ -499,27 +505,8 @@ impl CodexUsage {
                 None,
             )
         });
-        let rows = self
-            .cache
-            .windows(windows)
-            .into_iter()
-            .map(|report| {
-                let wall = &report.time.execution_wall;
-                UsageRepositoryRow {
-                    repository_id: report.repository_id,
-                    display_name: report.display_name,
-                    range: report.range,
-                    execution_wall_ms: (report.coverage.available_collectors > 0
-                        && (wall.measured_ms != 0 || wall.unknown_intervals == 0))
-                        .then_some(wall.measured_ms),
-                    coverage: report.coverage,
-                    total_tokens: report.totals.total_tokens,
-                    model_requests: report.totals.model_requests,
-                    tool_calls: report.totals.tool_calls,
-                    cost: report.totals.cost,
-                }
-            })
-            .collect();
+        let scope = format!("{}:{start}:rate-{}", range_name(&range), rates.revision);
+        let rows = self.cache.collection(&scope, windows);
         Ok(UsageRepositories {
             range,
             generated_at_ms: now_ms,
@@ -735,7 +722,8 @@ impl CodexUsage {
             key,
             cutoff_ms: end_ms,
             empty,
-            load: Box::new(move |cutoff_ms| {
+            projection,
+            load: Box::new(move |cutoff_ms, projection| {
                 // Identity mapping belongs to this existing background loader,
                 // never the Console request. One shared budget bounds every path.
                 let selection = selection

@@ -107,11 +107,26 @@ each row. An unavailable mapping or unmeasured total stays blank. Requests,
 tools, timing and pricing remain unavailable on a token-only response.
 Sources without the compact capability still use the validated rich response.
 
+If the first source query is still running after a bounded wait, the next row
+checks that same query for its published view. Only the opening repository
+can use its measurements. Other repositories request their own totals from
+the pinned view. A changed socket, time window or published generation
+cannot silently replace that view.
+
 The display cache admits a collection as one of its 32 pending requests.
-Each row owns one of the existing 128 display entries. The loader yields
-between rows to other waiting requests. A bounded continuation reads the
-same entries and keeps each unfinished window's original cutoff. The request
-thread never runs a separate scan of rich summaries before this refresh.
+It stores up to 32 compact rows from the same time range, UTC bucket and rate
+revision in one page. List pages, repository details and chart snapshots share
+128 entries and 64 MiB in total, with an 8 MiB limit per entry. Pending rows
+also count toward those limits. No list page retains the underlying detail
+reports. One worker yields to other waiting requests after each row.
+
+Each row keeps its own repository and checkout identity, original cutoff,
+refresh status and last measurement. Changing list order or switching between
+24 hours, seven days and 30 days cannot substitute another row or time range.
+Completed rows stay fresh for 30 seconds. A bounded continuation reuses
+unfinished reads and retries admission when the queue is full. Waiting for
+capacity does not signal a source failure. The request thread never runs a
+separate scan of rich summaries before this refresh.
 
 ## Chart intervals
 
@@ -321,7 +336,8 @@ when the owned read completes, even if the producer reports stale publication
 or partial coverage.
 
 An outer display-cache refresh uses the existing snapshot stage
-`cache_refresh` while its owned loader is active. This distinguishes it from
+`cache_refresh` while work is queued or running. A list row waiting for
+admission keeps its cutoff and a continuation retries it. This distinguishes it from
 the combined `snapshot.refreshing` flag, which may also describe a producer's
 publication backlog. The stage adds no progress count or ETA and clears when
 the cache loader finishes. Usage and Progress continue actual cache/query
