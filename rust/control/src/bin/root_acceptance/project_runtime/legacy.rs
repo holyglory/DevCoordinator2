@@ -347,6 +347,37 @@ fn refuse(
     unchanged(world, rt, reviewed).map_err(|error| format!("{label}: {error}"))
 }
 
+fn check_live_canary(unit: &str, expected_pid: u32, checkpoint: &str) -> Result<(), String> {
+    let state = command_stdout(
+        "systemctl",
+        &[
+            "show",
+            "--no-pager",
+            "--property=LoadState,ActiveState,SubState,MainPID,NRestarts,Result,ExecMainCode,ExecMainStatus",
+            unit,
+        ],
+    )
+    .map_err(|error| {
+        format!("{checkpoint}: cannot inspect canary {unit} (expected PID {expected_pid}): {error}")
+    })?;
+    let property = |name: &str| {
+        state
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))
+    };
+    let actual_pid = property("MainPID").and_then(|value| value.parse::<u32>().ok());
+    ensure!(
+        expected_pid > 1
+            && actual_pid == Some(expected_pid)
+            && property("LoadState") == Some("loaded")
+            && property("ActiveState") == Some("active")
+            && property("SubState") == Some("running"),
+        "{checkpoint}: legacy recovery interrupted the separate live canary {unit}; expected active/running PID {expected_pid}, observed {state:?}"
+    );
+    Ok(())
+}
+
 pub(super) fn first_apply_preservation(world: &mut World) -> Result<(), String> {
     let mut stage = "fixture setup";
     first_apply_preservation_at_stage(world, &mut stage)
@@ -364,7 +395,25 @@ fn first_apply_preservation_at_stage(
     fs::set_permissions(&projects, fs::Permissions::from_mode(0o751)).map_err(|e| e.to_string())?;
     chown_path(&project, world.harness.caller_uid, world.harness.caller_gid)?;
     let mounts = check_storage_mounts(world)?;
-    let canary_unit = format!("{}-legacy-canary.service", world.unit_prefix);
+    // Startup recovery owns every <unit_prefix>-*.service. An unrelated
+    // canary must stay outside that prefix, but inside the reserved acceptance
+    // namespace, like the separate builder fixture. Retain its exact cleanup
+    // allowlist entry before starting it, including on an assertion failure.
+    let fixture_id = world
+        .unit_prefix
+        .strip_prefix("devcoordinator2-rustint-")
+        .and_then(|value| value.strip_suffix("-test"))
+        .ok_or("unexpected legacy canary fixture namespace")?;
+    let canary_unit = format!("devcoordinator2-rustint-legacy-canary-{fixture_id}.service");
+    ensure!(
+        fs::read(world.base.join(OWNERSHIP_MARKER)).is_ok_and(|b| b == b"schema=1\n")
+            && !canary_unit.starts_with(&format!("{}-", world.unit_prefix))
+            && !canary_unit.starts_with(&format!(
+                "{}-deploy",
+                world.unit_prefix.replace("-test", "")
+            )),
+        "legacy canary is not an unrelated marker-owned fixture: {canary_unit}"
+    );
     world.cleanup_fixture_units.push(canary_unit.clone());
     let uid = world.harness.caller_uid.to_string();
     let gid = world.harness.caller_gid.to_string();
@@ -373,6 +422,7 @@ fn first_apply_preservation_at_stage(
         &[
             "--quiet",
             "--collect",
+            "--property=Type=exec",
             "--unit",
             &canary_unit,
             "--uid",
@@ -386,9 +436,14 @@ fn first_apply_preservation_at_stage(
     let canary_pid = wait_for_value("live guarded canary", Duration::from_secs(5), || {
         let pid = command_stdout("systemctl", &["show", "-P", "MainPID", &canary_unit])?
             .parse::<u32>()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("invalid MainPID for canary {canary_unit}: {e}"))?;
         Ok((pid > 1).then_some(json!(pid)))
-    })?;
+    })?
+    .as_u64()
+    .and_then(|pid| u32::try_from(pid).ok())
+    .filter(|pid| *pid > 1)
+    .ok_or("canary readiness did not return a valid numeric PID")?;
+    check_live_canary(&canary_unit, canary_pid, "initial canary readiness")?;
     world.write_config(CONFIG)?;
     world.write_owned(
         "compose.yml",
@@ -734,6 +789,7 @@ fn first_apply_preservation_at_stage(
     *stage = "interrupted backing preservation";
     let proof_pins = [pin(&json_path)?, pin(&sidecar)?];
     let interrupted_pid = daemon_pid(world)?;
+    check_live_canary(&canary_unit, canary_pid, "before real interruption")?;
     trace::interrupt_after_backing(
         world,
         interrupted_pid,
@@ -742,6 +798,7 @@ fn first_apply_preservation_at_stage(
         &saved_shortcut,
         exact.clone(),
     )?;
+    check_live_canary(&canary_unit, canary_pid, "after real interruption")?;
     ensure!(
         absent(&rt.backing) && absent(&saved_shortcut),
         "interruption missed the one-rename boundary"
@@ -752,7 +809,9 @@ fn first_apply_preservation_at_stage(
     check_source(world, &source_pin, &commit)?;
     *stage = "restart and removal replay";
     world.stop_daemon(true)?;
+    check_live_canary(&canary_unit, canary_pid, "before daemon restart")?;
     world.start_daemon(None, None, None)?;
+    check_live_canary(&canary_unit, canary_pid, "after daemon restart")?;
     let resumed_pid = daemon_pid(world)?;
     let resumed_mounts = check_storage_mounts(world)?;
     ensure!(
@@ -823,13 +882,11 @@ fn first_apply_preservation_at_stage(
     check_source(world, &source_pin, &commit)?;
     *stage = "unrelated canary and daemon preservation";
     check_pin(&canary_pin, &canary)?;
-    ensure!(
-        command_stdout("systemctl", &["show", "-P", "MainPID", &canary_unit])?
-            == canary_pid.to_string()
-            && command_stdout("systemctl", &["show", "-P", "ActiveState", &canary_unit])?
-                == "active",
-        "legacy recovery interrupted the separate live canary"
-    );
+    check_live_canary(
+        &canary_unit,
+        canary_pid,
+        "after recovery and ordinary removal",
+    )?;
     ensure!(
         fs::read(canary.join("marker")).is_ok_and(|b| b == b"unrelated fixture\n")
             && daemon_pid(world)? == resumed_pid
