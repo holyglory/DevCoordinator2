@@ -86,18 +86,31 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
     }, page);
     await check(`Health ${width}: history arrival keeps the chart and repository layout stable`, async () => {
       const release = await holdHealthReads(page, ['health.history']);
+      const releaseIncidents = await holdHealthReads(page, ['health.incidents']);
       try {
         await page.goto('about:blank');
         await page.goto(`${base}#/health`);
         await page.locator('.hi-host').waitFor();
-        const geometry = () => page.evaluate(() => ({ historyHeight: document.querySelector('#hi-history').getBoundingClientRect().height, repositoryTop: document.querySelector('#hi-repositories-heading').getBoundingClientRect().top, trendsHeight: document.querySelector('.hi-trends').getBoundingClientRect().height }));
+        const geometry = () => page.evaluate(() => ({
+          historyHeight: document.querySelector('#hi-history').getBoundingClientRect().height,
+          repositoryTop: document.querySelector('#hi-repositories-heading').getBoundingClientRect().top,
+          trendsHeight: document.querySelector('.hi-trends').getBoundingClientRect().height,
+          incidentHeight: document.querySelector('.hi-incidents').getBoundingClientRect().height,
+          hostTop: document.querySelector('.hi-host').getBoundingClientRect().top,
+        }));
         const before = await geometry();
         await release(); await page.locator('#hi-history svg').first().waitFor();
+        await page.locator('.hi-incidents[aria-busy="true"]').waitFor();
+        const withHistory = await geometry();
+        await releaseIncidents(); await page.locator('#hi-incidents-toggle .hi-count').waitFor();
         const after = await geometry();
-        await fs.writeFile(path.join(out, `health-history-layout-${width}.json`), JSON.stringify({ before, after }));
-        assert.ok(Math.abs(after.historyHeight - before.historyHeight) <= 1, JSON.stringify({ before, after }));
-        assert.ok(Math.abs(after.repositoryTop - before.repositoryTop) <= 1, JSON.stringify({ before, after }));
-      } finally { await release(); }
+        const evidence = JSON.stringify({ before, withHistory, after });
+        await fs.writeFile(path.join(out, `health-history-layout-${width}.json`), evidence);
+        for (const field of Object.keys(before)) {
+          const values = [before[field], withHistory[field], after[field]];
+          assert.ok(Math.max(...values) - Math.min(...values) <= 1, `${field}: ${evidence}`);
+        }
+      } finally { await Promise.all([release(), releaseIncidents()]); }
     }, page);
   }
   await page.goto('about:blank');
