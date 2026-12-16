@@ -135,8 +135,9 @@ impl Probe {
     }
 }
 
-/// All commands still reach the real host adapter. Hold the source verifier's
-/// reply inside the frozen window so even a tiny fixture exercises the outage.
+/// All commands still reach the real host adapter and retain their real output.
+/// Hold the source verifier's reply inside the frozen window, then simulate
+/// one lost property reply while the old gateway continues serving traffic.
 struct Monitored {
     runner: Arc<Recorder>,
     transaction: PathBuf,
@@ -144,6 +145,7 @@ struct Monitored {
     probe: Mutex<Option<Probe>>,
     cancel: bool,
     delayed: AtomicBool,
+    guard_timeout: AtomicBool,
 }
 
 impl Monitored {
@@ -160,6 +162,30 @@ impl Monitored {
 impl CommandRunner for Monitored {
     fn run(&self, command: &CommandRequest) -> Result<install::CommandOutput, String> {
         let response = self.runner.run(command)?;
+        if !self.cancel
+            && self.delayed.load(Ordering::SeqCst)
+            && command.program == Path::new("/usr/bin/busctl")
+            && command
+                .args
+                .get(1)
+                .is_some_and(|verb| verb == "get-property")
+            && command
+                .args
+                .last()
+                .is_some_and(|name| name == "DropInPaths")
+            && response.success
+            && !response.stdout_truncated
+            && !response.stderr_truncated
+            && !self.guard_timeout.swap(true, Ordering::SeqCst)
+        {
+            return Ok(install::CommandOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "Failed to get property DropInPaths on interface org.freedesktop.systemd1.Unit: Connection timed out\n".into(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
+        }
         if response.success && command.args.first().is_some_and(|arg| arg == "--mode") {
             let report = |name: &str| {
                 command.args.windows(2).any(|pair| {
@@ -238,6 +264,7 @@ impl Fixture {
                 probe: Mutex::new(Some(Probe::start(self)?)),
                 cancel,
                 delayed: AtomicBool::new(false),
+                guard_timeout: AtomicBool::new(false),
             });
             let mut host =
                 HostCutover::new_owned_checked(config.clone(), watched.clone(), (0, 0), true)?;
@@ -274,7 +301,8 @@ impl Fixture {
                         .join("native-source-rollback-verified.json"),
                     0,
                 )?;
-                if snapshot.status != "rolled_back"
+                if !watched.guard_timeout.load(Ordering::SeqCst)
+                    || snapshot.status != "rolled_back"
                     || !watched.evidence.is_file()
                     || rollback["verified"] != true
                 {
@@ -293,6 +321,9 @@ impl Fixture {
         }
         self.publish_probe_route(false)?;
         report.checks.push("protected_routes_serve_during_native_backup_verification_cancellation_and_guarded_retry".into());
+        report.checks.push(
+            "native_guard_recovers_one_lost_systemd_read_while_protected_routes_serve".into(),
+        );
         Ok(())
     }
 }

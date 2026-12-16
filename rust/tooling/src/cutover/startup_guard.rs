@@ -1,6 +1,7 @@
 //! Transaction-owned start fencing for the Coordinator daemon and edge.
 use super::*;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::os::unix::fs::DirBuilderExt;
 
 const RECEIPT: &str = "daemon-start-guard.json";
@@ -95,66 +96,24 @@ pub(super) fn unchanged_effective(
         serde_json::from_value(finalize::private(&transaction.join(FREEZING), owner)?)
             .map_err(|_| "freezing context is invalid")?;
     run_systemctl(runner, systemctl, &["daemon-reload"])?;
-    require_active(transaction, &context.daemon_unit, runner, owner)?;
-    let receipt = read(transaction, &context.daemon_unit, owner)?
-        .ok_or("owned freezing guard is unavailable")?;
-    let actual = if receipt.absent_source
-        && require_stopped_state(systemctl, runner, &receipt.unit, true)?
-    {
-        std::collections::BTreeSet::new()
-    } else {
-        property(runner, &object(runner, &receipt.unit)?, "DropInPaths")?
-            .as_array()
-            .ok_or("effective drop-in bindings are unavailable")?
-            .iter()
-            .map(|p| {
-                p.as_str()
-                    .map(str::to_owned)
-                    .ok_or("effective drop-in path is invalid")
-            })
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()?
-    };
+    // Compare the exact set from the verified guard observation. A separate
+    // property read could outlive that observation during a bus timeout.
+    let actual = active_dropins(transaction, &context.daemon_unit, runner, owner)?;
     let expected = context
         .dropins
         .iter()
         .map(|e| e.path.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    let actual = actual
-        .into_iter()
-        .filter(|p| Path::new(p) != receipt.dropin)
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     if actual != expected {
         return Err("effective prior drop-in set changed; preserve foreign configuration and the start guard".into());
     }
     let edge_transaction = edge_transaction(transaction);
-    require_active(&edge_transaction, &context.edge_unit, runner, owner)?;
-    let receipt = read(&edge_transaction, &context.edge_unit, owner)?
-        .ok_or("owned edge freezing guard is unavailable")?;
-    let actual = if receipt.absent_source
-        && require_stopped_state(systemctl, runner, &receipt.unit, true)?
-    {
-        std::collections::BTreeSet::new()
-    } else {
-        property(runner, &object(runner, &receipt.unit)?, "DropInPaths")?
-            .as_array()
-            .ok_or("effective edge drop-ins are unavailable")?
-            .iter()
-            .map(|p| {
-                p.as_str()
-                    .map(str::to_owned)
-                    .ok_or("effective edge drop-in path is invalid")
-            })
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()?
-    };
-    let actual = actual
-        .into_iter()
-        .filter(|p| Path::new(p) != receipt.dropin)
-        .collect::<std::collections::BTreeSet<_>>();
+    let actual = active_dropins(&edge_transaction, &context.edge_unit, runner, owner)?;
     let expected = context
         .edge_dropins
         .iter()
         .map(|e| e.path.clone())
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     if actual != expected {
         return Err("effective prior edge drop-in set changed; preserve foreign configuration and both start guards".into());
     }
@@ -189,7 +148,7 @@ pub(super) fn capture_freezing(
         }
         Vec::new()
     } else {
-        property(runner, &object(runner, &config.daemon_unit)?, "DropInPaths")?
+        unit_property(runner, &config.daemon_unit, "DropInPaths")?
             .as_array()
             .ok_or("original drop-in bindings are unavailable")?
             .iter()
@@ -205,7 +164,7 @@ pub(super) fn capture_freezing(
     {
         Vec::new()
     } else {
-        property(runner, &object(runner, &config.edge_unit)?, "DropInPaths")?
+        unit_property(runner, &config.edge_unit, "DropInPaths")?
             .as_array()
             .ok_or("original edge drop-ins are unavailable")?
             .iter()
@@ -537,7 +496,7 @@ pub(super) fn resume_freezing(
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     schema: u8,
@@ -552,12 +511,12 @@ struct Receipt {
     absent_source: bool,
 }
 
-pub(super) fn command(
+fn run_observation(
     runner: &dyn CommandRunner,
     program: &Path,
     args: Vec<OsString>,
-) -> Result<String, String> {
-    let output = runner.run(&CommandRequest {
+) -> Result<install::CommandOutput, String> {
+    runner.run(&CommandRequest {
         program: program.to_owned(),
         args,
         environment: std::collections::BTreeMap::from([(
@@ -565,14 +524,30 @@ pub(super) fn command(
             OsString::from("/usr/bin:/bin"),
         )]),
         clear_environment: true,
-    })?;
+    })
+}
+
+fn complete(output: install::CommandOutput) -> Result<String, String> {
     if !output.success || output.stdout_truncated || output.stderr_truncated {
         return Err("Coordinator start-guard systemd observation failed".into());
     }
     Ok(output.stdout)
 }
 
+pub(super) fn command(
+    runner: &dyn CommandRunner,
+    program: &Path,
+    args: Vec<OsString>,
+) -> Result<String, String> {
+    complete(run_observation(runner, program, args)?)
+}
+
 fn object(runner: &dyn CommandRunner, unit: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct LoadedUnit {
+        data: [String; 1],
+    }
+
     let output = command(
         runner,
         Path::new("/usr/bin/busctl"),
@@ -589,15 +564,47 @@ fn object(runner: &dyn CommandRunner, unit: &str) -> Result<String, String> {
         .map(OsString::from)
         .to_vec(),
     )?;
-    serde_json::from_str::<Value>(&output)
+    serde_json::from_str::<LoadedUnit>(&output)
         .ok()
-        .and_then(|v| v["data"][0].as_str().map(str::to_owned))
+        .map(|LoadedUnit { data: [path] }| path)
         .filter(|p| p.starts_with("/org/freedesktop/systemd1/unit/"))
         .ok_or_else(|| "Coordinator start-guard unit identity is unavailable".into())
 }
 
-fn property(runner: &dyn CommandRunner, object: &str, name: &str) -> Result<Value, String> {
-    let output = command(
+enum ObservationError {
+    TimedOut(&'static str),
+    Failed(String),
+}
+
+impl ObservationError {
+    fn message(self) -> String {
+        match self {
+            Self::TimedOut(name) => format!(
+                "The Coordinator startup guard timed out reading {name}. Check systemd responsiveness and the guarded transaction."
+            ),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+impl From<String> for ObservationError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for ObservationError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+fn property(
+    runner: &dyn CommandRunner,
+    object: &str,
+    name: &'static str,
+) -> Result<Value, ObservationError> {
+    let output = run_observation(
         runner,
         Path::new("/usr/bin/busctl"),
         [
@@ -611,9 +618,30 @@ fn property(runner: &dyn CommandRunner, object: &str, name: &str) -> Result<Valu
         .map(OsString::from)
         .to_vec(),
     )?;
-    serde_json::from_str::<Value>(&output)
+    if !output.success
+        && !output.stdout_truncated
+        && !output.stderr_truncated
+        && output.stdout.is_empty()
+        && output.stderr
+            == format!(
+                "Failed to get property {name} on interface org.freedesktop.systemd1.Unit: Connection timed out\n"
+            )
+    {
+        return Err(ObservationError::TimedOut(name));
+    }
+    serde_json::from_str::<Value>(&complete(output)?)
         .map(|v| v["data"].clone())
         .map_err(|_| "Coordinator start-guard property is invalid".into())
+}
+
+fn unit_property(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    name: &'static str,
+) -> Result<Value, String> {
+    // A standalone lookup (including the one just before stop) cannot
+    // re-establish the complete guard and must not extend an earlier proof.
+    property(runner, &object(runner, unit)?, name).map_err(ObservationError::message)
 }
 
 fn exact_unit(unit: &str) -> Result<(), String> {
@@ -711,35 +739,87 @@ fn condition(active: &Path) -> Result<Vec<u8>, String> {
     Ok(format!("[Unit]\nConditionPathExists=!{text}\n").into_bytes())
 }
 
-fn effective(receipt: &Receipt, runner: &dyn CommandRunner) -> Result<(), String> {
+fn intact(receipt: &Receipt, owner: u32) -> Result<(), String> {
+    if read(&receipt.transaction, &receipt.unit, owner)?.as_ref() != Some(receipt) {
+        return Err("Coordinator start-guard receipt changed during observation".into());
+    }
+    owned(&receipt.active, owner, true)?;
+    owned(&receipt.dropin, owner, false)?;
+    if std::fs::read(&receipt.active).map_err(|_| "cannot read active guard")? != ACTIVE_BYTES
+        || install::hash_file(&receipt.dropin)? != receipt.dropin_sha256
+    {
+        return Err("Coordinator frozen window guard changed".into());
+    }
+    Ok(())
+}
+
+fn effective(
+    receipt: &Receipt,
+    runner: &dyn CommandRunner,
+    owner: u32,
+) -> Result<BTreeSet<String>, String> {
+    intact(receipt, owner)?;
     if receipt.absent_source
         && require_stopped_state(Path::new("/usr/bin/systemctl"), runner, &receipt.unit, true)?
     {
-        return Ok(());
+        intact(receipt, owner)?;
+        return Ok(BTreeSet::new());
     }
-    let object = object(runner, &receipt.unit)?;
-    if property(runner, &object, "FragmentPath")?.as_str() != receipt.fragment.to_str() {
+    let path = object(runner, &receipt.unit)?;
+    let dropins = match effective_properties(receipt, runner, &path) {
+        Err(ObservationError::TimedOut(name)) => {
+            // Discard the partial observation and re-establish the whole
+            // binding once. No service action or migration is repeated.
+            if object(runner, &receipt.unit)? != path {
+                return Err("Coordinator start-guard unit identity changed after timeout".into());
+            }
+            intact(receipt, owner)?;
+            effective_properties(receipt, runner, &path).map_err(|error| {
+                format!(
+                    "The repeated startup guard check failed after a timeout reading {name}. {}",
+                    error.message()
+                )
+            })?
+        }
+        result => result.map_err(ObservationError::message)?,
+    };
+    intact(receipt, owner)?;
+    Ok(dropins)
+}
+
+fn effective_properties(
+    receipt: &Receipt,
+    runner: &dyn CommandRunner,
+    object: &str,
+) -> Result<BTreeSet<String>, ObservationError> {
+    if property(runner, object, "FragmentPath")?.as_str() != receipt.fragment.to_str() {
         return Err("Coordinator service fragment changed while guarded".into());
     }
-    let dropins = property(runner, &object, "DropInPaths")?;
-    if !dropins
+    let mut dropins = property(runner, object, "DropInPaths")?
         .as_array()
-        .is_some_and(|rows| rows.iter().any(|p| p.as_str() == receipt.dropin.to_str()))
-    {
+        .ok_or("effective drop-in bindings are unavailable")?
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .filter(|path| Path::new(path).is_absolute())
+                .map(str::to_owned)
+                .ok_or("effective drop-in path is invalid")
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if !dropins.remove(&path_text(&receipt.dropin)?) {
         return Err("Coordinator start-guard drop-in is not effective".into());
     }
-    let conditions = property(runner, &object, "Conditions")?;
-    if !conditions.as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row[0] == "ConditionPathExists"
-                && row[1] == false
-                && row[2] == true
-                && row[3].as_str() == receipt.active.to_str()
-        })
+    // Validate the entire systemd a(sbbsi) response before using any row.
+    let conditions: Vec<(String, bool, bool, String, i32)> =
+        serde_json::from_value(property(runner, object, "Conditions")?)
+            .map_err(|_| "Coordinator start-guard conditions are invalid")?;
+    let active = path_text(&receipt.active)?;
+    if !conditions.iter().any(|(kind, trigger, negate, path, _)| {
+        kind == "ConditionPathExists" && !trigger && *negate && path == &active
     }) {
         return Err("Coordinator start-guard condition was shadowed or reset".into());
     }
-    Ok(())
+    Ok(dropins)
 }
 
 /// Apply/reconcile the same persisted guard; process death never releases it.
@@ -768,7 +848,7 @@ pub(super) fn apply(
     let fragment = if absent_source {
         intended.ok_or("absent Coordinator source has no prior unit binding")?
     } else {
-        property(runner, &object(runner, unit)?, "FragmentPath")?
+        unit_property(runner, unit, "FragmentPath")?
             .as_str()
             .map(PathBuf::from)
             .ok_or("Coordinator service fragment is unavailable")?
@@ -849,8 +929,7 @@ pub(super) fn apply(
         install::atomic_file(&receipt.dropin, &bytes, 0o644, Some(owner))?;
     }
     run_systemctl(runner, systemctl, &["daemon-reload"])?;
-    effective(&receipt, runner)?;
-    Ok(())
+    effective(&receipt, runner, owner.0).map(|_| ())
 }
 
 pub(super) fn require_active(
@@ -859,19 +938,21 @@ pub(super) fn require_active(
     runner: &dyn CommandRunner,
     owner: u32,
 ) -> Result<(), String> {
+    active_dropins(transaction, unit, runner, owner).map(|_| ())
+}
+
+fn active_dropins(
+    transaction: &Path,
+    unit: &str,
+    runner: &dyn CommandRunner,
+    owner: u32,
+) -> Result<BTreeSet<String>, String> {
     let receipt =
         read(transaction, unit, owner)?.ok_or("Coordinator frozen window has no start guard")?;
     if receipt.released {
         return Err("Coordinator frozen window start guard was released".into());
     }
-    owned(&receipt.active, owner, true)?;
-    owned(&receipt.dropin, owner, false)?;
-    if std::fs::read(&receipt.active).map_err(|_| "cannot read active guard")? != ACTIVE_BYTES
-        || install::hash_file(&receipt.dropin)? != receipt.dropin_sha256
-    {
-        return Err("Coordinator frozen window guard changed".into());
-    }
-    effective(&receipt, runner)
+    effective(&receipt, runner, owner)
 }
 
 pub(super) fn require_stopped(
@@ -1077,7 +1158,7 @@ fn stop_bound_unit(
     if optional && !exists(path)? && require_stopped_state(systemctl, runner, unit, true)? {
         return Ok(());
     }
-    if property(runner, &object(runner, unit)?, "FragmentPath")?.as_str() != path.to_str() {
+    if unit_property(runner, unit, "FragmentPath")?.as_str() != path.to_str() {
         return Err("frozen service selected another unit fragment; preserve it".into());
     }
     run_systemctl(runner, systemctl, &["stop", unit])?;
@@ -1283,7 +1364,10 @@ mod tests {
         std::fs::write(&operator, "[Unit]\nConditionPathExists=/\n").unwrap();
         guard(&systemd, &tx, owner).unwrap();
         guard(&systemd, &tx, owner).unwrap();
-        require_active(&tx, "fixture.service", &systemd, owner.0).unwrap();
+        assert_eq!(
+            active_dropins(&tx, "fixture.service", &systemd, owner.0).unwrap(),
+            BTreeSet::from([path_text(&operator).unwrap()])
+        );
         require_stopped(Path::new("systemctl"), &systemd, "fixture.service").unwrap();
         {
             let mut state = systemd.state.lock().unwrap();
@@ -1336,6 +1420,11 @@ mod tests {
             owner,
         )
         .unwrap();
+        assert!(
+            active_dropins(&tx, "fixture.service", &absent, owner.0)
+                .unwrap()
+                .is_empty()
+        );
         require_source_stopped(
             &tx,
             Path::new("systemctl"),
@@ -1357,6 +1446,157 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn property_timeout_requires_a_complete_fresh_guard_observation() {
+        struct Interrupted<'a> {
+            host: &'a Systemd,
+            tx: &'a Path,
+            fault: &'static str,
+            reads: Mutex<Vec<String>>,
+        }
+        impl CommandRunner for Interrupted<'_> {
+            fn run(&self, request: &CommandRequest) -> Result<install::CommandOutput, String> {
+                assert_eq!(request.program, Path::new("/usr/bin/busctl"));
+                let mut reads = self.reads.lock().unwrap();
+                let name = if request.args.iter().any(|arg| arg == "LoadUnit") {
+                    "LoadUnit"
+                } else {
+                    assert_eq!(request.args[1], "get-property");
+                    request.args.last().unwrap().to_str().unwrap()
+                };
+                reads.push(name.to_owned());
+                assert!(reads.len() <= 7, "unexpected retry: {reads:?}");
+                let mut output = self.host.run(request)?;
+                if self.fault == "before stop" && name == "FragmentPath" && reads.len() == 2 {
+                    // This standalone read has no receipt with which to
+                    // re-establish the previous authorization to stop.
+                    std::fs::write(self.tx.join(ACTIVE), "changed").unwrap();
+                    output.success = false;
+                    output.stdout.clear();
+                    output.stderr = "Failed to get property FragmentPath on interface org.freedesktop.systemd1.Unit: Connection timed out\n".into();
+                } else if name == "DropInPaths" && (reads.len() == 3 || self.fault == "persistent")
+                {
+                    output.success = false;
+                    output.stdout.clear();
+                    output.stderr = "Failed to get property DropInPaths on interface org.freedesktop.systemd1.Unit: Connection timed out\n".into();
+                    match self.fault {
+                        "partial" => output.stdout = "{".into(),
+                        "truncated" => output.stderr_truncated = true,
+                        "denied" => output.stderr = "Access denied".into(),
+                        "other property" => {
+                            output.stderr = output.stderr.replace("DropInPaths", "Conditions")
+                        }
+                        "extra" => output.stderr.push_str("private diagnostic"),
+                        "malformed" => output.success = true,
+                        "marker" => std::fs::write(self.tx.join(ACTIVE), "changed").unwrap(),
+                        "receipt" => std::fs::remove_file(self.tx.join(RECEIPT)).unwrap(),
+                        "fragment" => self.host.state.lock().unwrap().0 = "not-found".into(),
+                        "condition" => std::fs::write(
+                            self.host
+                                .fragment
+                                .with_file_name("fixture.service.d/zz-reset.conf"),
+                            "[Unit]\nConditionPathExists=\n",
+                        )
+                        .unwrap(),
+                        _ => {}
+                    }
+                } else if self.fault == "identity" && reads.len() == 4 && name == "LoadUnit" {
+                    output.stdout = output.stdout.replace("/unit/fixture", "/unit/other");
+                } else if matches!(
+                    (self.fault, name),
+                    ("invalid path", "DropInPaths")
+                        | ("invalid condition", "Conditions")
+                        | ("extra unit", "LoadUnit")
+                ) && reads.len() >= 4
+                {
+                    let mut data: Value = serde_json::from_str(&output.stdout).unwrap();
+                    data["data"].as_array_mut().unwrap().push(Value::Null);
+                    output.stdout = data.to_string();
+                } else if self.fault == "late marker" && name == "Conditions" {
+                    std::fs::write(self.tx.join(ACTIVE), "changed").unwrap();
+                }
+                Ok(output)
+            }
+        }
+        for fault in [
+            "once",
+            "persistent",
+            "fragment",
+            "condition",
+            "identity",
+            "marker",
+            "receipt",
+            "partial",
+            "truncated",
+            "denied",
+            "other property",
+            "extra",
+            "malformed",
+            "invalid path",
+            "invalid condition",
+            "extra unit",
+            "late marker",
+        ] {
+            let (_root, systemd, tx, owner) = setup();
+            guard(&systemd, &tx, owner).unwrap();
+            let runner = Interrupted {
+                host: &systemd,
+                tx: &tx,
+                fault,
+                reads: Mutex::default(),
+            };
+            let result = require_active(&tx, "fixture.service", &runner, owner.0);
+            let reads = runner.reads.lock().unwrap();
+            assert!(tx.join(ACTIVE).is_file());
+            assert_eq!(result.is_ok(), fault == "once", "{fault}: {result:?}");
+            match fault {
+                "once" | "condition" | "invalid condition" | "late marker" => assert_eq!(
+                    *reads,
+                    [
+                        "LoadUnit",
+                        "FragmentPath",
+                        "DropInPaths",
+                        "LoadUnit",
+                        "FragmentPath",
+                        "DropInPaths",
+                        "Conditions",
+                    ]
+                ),
+                "persistent" => {
+                    assert_eq!(reads.len(), 6);
+                    assert!(result.unwrap_err().contains("DropInPaths"));
+                }
+                "fragment" => assert_eq!(reads.len(), 5),
+                "identity" | "extra unit" => assert_eq!(reads.len(), 4),
+                "invalid path" => assert_eq!(reads.len(), 6),
+                "marker" | "receipt" => assert!(reads.len() <= 4),
+                _ => {
+                    assert_eq!(reads.len(), 3);
+                    assert!(!result.unwrap_err().contains("private diagnostic"));
+                }
+            }
+        }
+        let (_root, systemd, tx, owner) = setup();
+        guard(&systemd, &tx, owner).unwrap();
+        let runner = Interrupted {
+            host: &systemd,
+            tx: &tx,
+            fault: "before stop",
+            reads: Mutex::default(),
+        };
+        assert!(
+            stop_bound_unit(
+                Path::new("systemctl"),
+                &runner,
+                "fixture.service",
+                &systemd.fragment,
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(*runner.reads.lock().unwrap(), ["LoadUnit", "FragmentPath"]);
+    }
+
     #[test]
     fn changed_active_marker_never_unblocks_starts() {
         let (_root, systemd, tx, owner) = setup();

@@ -91,6 +91,30 @@ pub(super) fn cleanup_retained(root: &Path, report: &Path) -> Result<Value, Stri
 }
 
 impl Fixture {
+    fn exercise_source_rollback(&self, trial: &HostCutoverConfig) -> Result<Value, String> {
+        let mut host =
+            HostCutover::new_owned_checked(trial.clone(), self.runner.clone(), (0, 0), true)?;
+        host.rehearsal_fail_edge_start = true;
+        let edge_before = self.native_edge_log()?;
+        let error = activate(&mut host)
+            .err()
+            .ok_or("source handoff fixture did not reach its injected rollback")?;
+        // Activation can fail before source relocation creates a journal. Check
+        // the intended fault first so that a later read cannot hide the cause.
+        self.verify_native_edge_failure(&edge_before, &error)?;
+        let handoff = finalize::private(
+            &trial.transaction_dir.join("canonical-source-handoff.json"),
+            0,
+        )
+        .map_err(|reason| {
+            format!("The rollback record could not be verified after the simulated edge failure. {reason}. {error:.2048}")
+        })?;
+        if handoff["rollback_from"] != "pointers_applied" || handoff["status"] != "rolled_back" {
+            return Err("source handoff did not roll back from the applied pointers".into());
+        }
+        Ok(handoff)
+    }
+
     pub(super) fn prepare_current_source(&mut self) -> Result<(), String> {
         let source = self.input.work_root.join("source");
         guard_scenario::clone_source(
@@ -115,6 +139,27 @@ impl Fixture {
         let declared_source = self.input.work_root.join("approved-source");
         directory(&declared_source, 0o711, (0, 0))?;
         let new = declared_source.join("primary");
+        // Create every installer worktree before assigning the fixture's
+        // common Git directory to its execution principal. With umask 077 a
+        // later root-created .git/worktrees entry is invisible to that owner.
+        // The private checkouts and their .git pointers are outside old.
+        let mut pinned = Vec::new();
+        for manifest in [&self.prior, &self.candidate] {
+            let source = install::edge_source::prepare(
+                manifest,
+                &self.layout.source_cache_dir,
+                (0, 0),
+                self.runner.as_ref(),
+            )?;
+            if !pinned
+                .iter()
+                .any(|existing: &install::edge_source::PinnedSource| {
+                    existing.checkout == source.checkout
+                })
+            {
+                pinned.push(source);
+            }
+        }
         required(
             self.runner.as_ref(),
             Path::new("/usr/bin/chown"),
@@ -308,25 +353,28 @@ impl Fixture {
                 .map_err(|error| error.message)?;
         let history = self.decision_history()?;
         let before = self.native_state()?;
-        let mut pinned = Vec::new();
-        for manifest in [&self.prior, &self.candidate] {
-            let source = install::edge_source::prepare(
-                manifest,
-                &self.layout.source_cache_dir,
-                (0, 0),
-                self.runner.as_ref(),
-            )?;
-            if !pinned
-                .iter()
-                .any(|existing: &install::edge_source::PinnedSource| {
-                    existing.checkout == source.checkout
-                })
-            {
-                pinned.push(source);
-            }
-        }
         let mut snapshot_ids = Vec::new();
         for source in &pinned {
+            install::edge_source::verify(source, self.runner.as_ref())?;
+            let checkout = source
+                .checkout
+                .symlink_metadata()
+                .map_err(|_| "fixture installer snapshot is unavailable")?;
+            let marker = source
+                .checkout
+                .join(".git")
+                .symlink_metadata()
+                .map_err(|_| "fixture installer snapshot pointer is unavailable")?;
+            if !checkout.is_dir()
+                || checkout.uid() != 0
+                || !marker.is_file()
+                || marker.uid() != 0
+                || marker.mode() & 0o777 != 0o600
+            {
+                return Err(
+                    "fixture installer snapshot lost its root-owned private binding".into(),
+                );
+            }
             let observed = data(super::super::request(
                 &self.layout.socket_path,
                 &envelope(
@@ -356,27 +404,7 @@ impl Fixture {
         let mut trial = self.layout.clone();
         trial.transaction_dir = self.input.work_root.join("cutover/source-handoff-rollback");
         trial.source_handoff = Some(request.clone());
-        let mut failing =
-            HostCutover::new_owned_checked(trial.clone(), self.runner.clone(), (0, 0), true)?;
-        failing.rehearsal_fail_edge_start = true;
-        let edge_before = std::fs::metadata(self.input.work_root.join("service-logs/edge.log"))
-            .map_err(|_| "source handoff fixture edge evidence is unavailable")?
-            .len();
-        let error = activate(&mut failing)
-            .err()
-            .ok_or("source handoff fixture did not reach its injected rollback")?;
-        let mut edge = std::fs::File::open(self.input.work_root.join("service-logs/edge.log"))
-            .map_err(|_| "source handoff edge fault evidence is missing")?;
-        edge.seek(SeekFrom::Start(edge_before))
-            .map_err(|_| "source handoff edge fault evidence cannot be read")?;
-        let mut edge_fault = String::new();
-        edge.take(64 * 1024)
-            .read_to_string(&mut edge_fault)
-            .map_err(|_| "source handoff edge fault evidence is invalid")?;
-        let handoff = finalize::private(
-            &trial.transaction_dir.join("canonical-source-handoff.json"),
-            0,
-        )?;
+        let handoff = self.exercise_source_rollback(&trial)?;
         if handoff
             .pointer("/source_proof/owner_uid")
             .and_then(Value::as_u64)
@@ -391,18 +419,13 @@ impl Fixture {
                     .into(),
             );
         }
-        if !error.contains("without replacing the intact database")
-            || !edge_fault.contains("EDGE_BASE_DOMAIN is required")
-            || handoff["rollback_from"] != "pointers_applied"
-            || !old.is_dir()
+        if !old.is_dir()
             || new.exists()
             || before != self.native_state()?
             || history != self.decision_history()?
             || std::fs::read_link(&policy).ok() != Some(old.join("reference/universal/AGENTS.md"))
         {
-            return Err(format!(
-                "source handoff rollback did not restore exact source, pointers and native authority: {error}"
-            ));
+            return Err("source handoff rollback did not restore exact source, pointers and native authority".into());
         }
         if devcoordinator2_control::repository::OfflineSourceRelocation::physical_identity(&old)
             .map_err(|error| error.message)?
@@ -471,31 +494,15 @@ impl Fixture {
             .work_root
             .join("cutover/source-handoff-live-readers-rollback");
         live_trial.source_handoff = Some(request.clone());
-        let mut fault =
-            HostCutover::new_owned_checked(live_trial.clone(), self.runner.clone(), (0, 0), true)?;
-        fault.rehearsal_fail_edge_start = true;
-        let rollback_error = activate(&mut fault)
-            .err()
-            .ok_or("live-reader rehearsal did not reach its injected failure")?;
-        let returned = finalize::private(
-            &live_trial
-                .transaction_dir
-                .join("canonical-source-handoff.json"),
-            0,
-        )?;
-        if !rollback_error.contains("without replacing the intact database")
-            || returned["rollback_from"] != "pointers_applied"
-            || returned["status"] != "rolled_back"
-            || std::fs::symlink_metadata(&new).is_ok()
+        self.exercise_source_rollback(&live_trial)?;
+        if std::fs::symlink_metadata(&new).is_ok()
             || std::fs::symlink_metadata(&old)
                 .map_err(|_| "rolled-back native source is missing")?
                 .is_symlink()
             || before != self.native_state()?
             || history != self.decision_history()?
         {
-            return Err(format!(
-                "continuous source lookup did not survive rollback: {rollback_error}"
-            ));
+            return Err("continuous source lookup did not survive rollback".into());
         }
         require_reader_locations(&retained, [&old, &old, &linked])?;
         report

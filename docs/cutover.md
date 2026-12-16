@@ -91,6 +91,13 @@ The same edge process keeps serving existing deployments with the last
 accepted routes, sessions and grants. Console operations that need the daemon
 and changes to routes or grants must wait. The installer checks the unit,
 process identity, startup guards and stopped writer between database steps.
+During a complete startup guard check, a systemd property read can time out
+before returning any data. The installer then looks up the same unit again
+and repeats the entire check once. A second timeout, incomplete reply or
+changed guard stops the step and triggers normal recovery. This retry never
+repeats a standalone lookup before stopping a service, a service change,
+a backup or a migration.
+
 During an ordinary upgrade it switches the edge only after the restored
 candidate has passed migration, PostgreSQL restart and backup verification.
 The final service switch can briefly interrupt requests. A physical canonical
@@ -160,9 +167,13 @@ with all four verified binaries for `--prior-manifest` and omit
 `--native-prior-manifest`. Before the separate source move, this mode runs two
 ordinary upgrades with a delayed backup verification. A non-root client inside
 the fixture's network checks the protected URL, a denied session, anonymous
-sign-in and the previous Console revision throughout verification. It exercises
-early cancellation and a failed service switch, checks the prior authority and
-accepted history, then verifies rollback and successful source relocation.
+sign-in and the previous Console revision throughout verification. After the
+early cancellation case, the rehearsal simulates losing one real systemd
+property reply and requires a fresh observation while the protected URL
+continues serving. It then exercises a failed service switch, checks the prior
+authority and accepted history, and verifies rollback and successful source
+relocation. If activation fails before relocation creates a rollback journal,
+the private report gives the earlier activation error.
 Request counts and timing are retained with the private rehearsal evidence.
 
 The default mode uses a schema-34/v2 prior. It drains a real accepted run, verifies a real
