@@ -456,7 +456,10 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
     assert.ok(!secrets.some(secret=>text.includes(secret)));
   });
   await check('Selecting an actual empty room keeps its no-message result truthful',async()=>{
-    await go();
+    await page.goto(`${base}#/agent-hub?step=rooms&space=private&room=${publicRoom.room_id}`);
+    await page.locator('.hub-error').filter({hasText:/unavailable in this space/i}).waitFor();
+    assert.doesNotMatch(await contents(),/Public message fixture/);
+    assert.equal(await page.locator('#hub-reply').count(),0);
     assert.equal(await page.locator('[data-hub-room]').count(),3);
     await selectRoom(emptyRoom);
     await page.locator('.hub-conversation .hub-empty').filter({hasText:/no messages/i}).waitFor();
@@ -470,6 +473,11 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
       await tab.goto(`${base}#/agent-hub?step=delivery&room=${room.room_id}`);
       await tab.locator(`[data-hub-delivery="${fileMessage.message_id}"]`).waitFor();
       await tab.locator(current('rooms')).waitFor();
+      assert.ok(await tab.evaluate(()=>{
+        const [rooms]=performance.getEntriesByName(new URL('/api/v3/agent.hub.console.rooms',location.href).href);
+        const [messages]=performance.getEntriesByName(new URL('/api/v3/agent.hub.console.receive',location.href).href);
+        return messages.startTime<=rooms.responseEnd;
+      }),'A room link starts reading its history alongside the room list');
       assert.ok(await tab.locator(action('send')).isDisabled());
       await tab.locator(action('room-details')).click();
       await tab.locator('dialog[open]').waitFor();

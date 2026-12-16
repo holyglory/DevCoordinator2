@@ -928,17 +928,26 @@ window.DevCoordinatorAgentHub = (() => {
       }
     }
     async function loadInbox(version) {
-      await listAll("rooms", version);
+      // A room link already names the conversation. The service validates
+      // its space, so its newest page needn't wait for every room cursor.
+      const requested = view.roomId;
+      const [rooms, messages] = await Promise.allSettled([
+        listAll("rooms", version),
+        requested ? loadMessages(version) : undefined,
+      ]);
       if (version !== state.version) return;
+      if (rooms.status === "rejected") throw rooms.reason;
       if (!currentRoom()) {
         if (view.roomId) state.error = t("roomUnavailable");
         const selected =
           narrow.matches || view.roomId ? "" : view.rooms[0]?.room_id || "";
         setRoom(selected);
         view.threadOpen = Boolean(selected);
+      } else if (messages.status === "rejected") {
+        throw messages.reason;
       }
       updateRoute();
-      if (view.roomId) await loadMessages(version);
+      if (!requested && view.roomId) await loadMessages(version);
     }
     async function refresh({ latest = false } = {}) {
       const version = ++state.version;
