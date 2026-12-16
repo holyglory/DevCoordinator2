@@ -240,6 +240,10 @@ pub struct Revalidate {
 #[serde(deny_unknown_fields)]
 pub struct PlanRequest {
     pub artifact_ids: Vec<String>,
+    /// Require every group to pass before starting. Defaults to false locally
+    /// and true for Console and edge requests. Coupled items always stay together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
     #[serde(default)]
     pub automatic: bool,
     #[serde(default)]
@@ -256,6 +260,13 @@ pub struct PlanItem {
     pub effect: Effect,
     pub allocated_bytes: Option<u64>,
     pub blockers: Vec<String>,
+    /// Only a new, exact native observation can make this item executable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_revalidation: bool,
+}
+
+pub(crate) fn legacy_atomic() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -266,7 +277,11 @@ pub struct CleanupPlan {
     pub expires_at_ms: u64,
     pub items: Vec<PlanItem>,
     pub reclaimable_bytes: u64,
+    /// At least one group can start. Held items retain their reasons.
     pub ready: bool,
+    /// The entire selection must pass preflight before the first removal.
+    #[serde(default = "legacy_atomic")]
+    pub atomic: bool,
     pub automatic: bool,
     pub includes_persistent_data: bool,
 }
@@ -339,6 +354,10 @@ pub struct Job {
     pub completed_at_ms: Option<u64>,
     pub actor: String,
     pub plan_id: Option<String>,
+    /// Fresh plans recorded after comparing unchanged, disposable targets.
+    /// The original plan and approval deadlines remain bound to plan_id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refreshed_plan_ids: Vec<String>,
     pub receipts: Vec<ItemReceipt>,
     pub reclaimed_bytes: u64,
     /// Items whose removal was verified but whose space change was unavailable.

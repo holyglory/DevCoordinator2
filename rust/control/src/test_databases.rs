@@ -75,7 +75,7 @@ fn shared_declarations(
         })
         .collect()
 }
-fn shared_phase_ids(scope: &str) -> (String, String, String) {
+pub(crate) fn shared_phase_ids(scope: &str) -> (String, String, String) {
     let suffix = &hash(scope.as_bytes())[..16];
     (
         format!("shared-{suffix}"),
@@ -110,6 +110,9 @@ pub(crate) fn shared_phase_tier(
     spec: &crate::repository_config::TestSpec,
     name: &str,
 ) -> Option<devcoordinator2_executor_protocol::ValidationTier> {
+    if let Some(tier) = spec.shared_phase_tiers.get(name) {
+        return Some(*tier);
+    }
     shared_declarations(spec, &spec.checks, &[])
         .into_iter()
         .find_map(|(scope, _, owners)| {
@@ -129,60 +132,32 @@ pub(crate) fn add_shared_phases(
     plan: &mut devcoordinator2_executor_protocol::ExecutionPlan,
     spec: &crate::repository_config::TestSpec,
 ) -> Result<SharedFixtures, String> {
-    use devcoordinator2_executor_protocol::{CheckPhase, CheckRole, CompletionMode, FailureMode};
+    use devcoordinator2_executor_protocol::{
+        CheckPhase, CheckPlan, CheckRole, CompletionMode, FailureMode,
+    };
     let mut result = SharedFixtures::default();
     validate_shared_phase_names(spec, &plan.checks, &plan.selection)?;
     for (scope, postgres, owners) in shared_declarations(spec, &plan.checks, &plan.selection) {
         let (key, setup, cleanup) = shared_phase_ids(&scope);
-        let definitions = if owners.is_empty() {
-            &spec.checks
+        let tier = if owners.is_empty() {
+            shared_phase_tier(spec, &setup)
         } else {
-            &plan.checks
-        };
-        let scoped = definitions
-            .iter()
-            .filter(|check| {
-                owners.contains(&check.name)
-                    || owners.is_empty()
-                        && (spec.check_postgres.get(&check.name) == Some(&scope)
-                            || spec.postgres.is_some() && scope == "default")
-            })
-            .collect::<Vec<_>>();
-        let mut prototype = scoped.first().copied().unwrap().clone();
-        prototype.tier = scoped.iter().map(|check| check.tier).min().unwrap();
-        prototype.source_name = None;
-        prototype.role = CheckRole::Work;
-        prototype.on_failure = FailureMode::Continue;
-        prototype.resources.clear();
-        prototype.after.clear();
-        prototype.requires.clear();
-        prototype.invalidates.clear();
-        prototype.cwd = ".".into();
-        prototype.env.clear();
-        prototype.timeout_seconds = Some(crate::test_containers::FIXTURE_PHASE_TIMEOUT_SECONDS);
-        prototype.completion = CompletionMode::Process;
-        prototype.produces.clear();
-        prototype.retained_artifacts.clear();
-        prototype.diagnostic_sources.clear();
-        prototype.consumes.clear();
-        prototype.cacheable = false;
-        prototype.cache_inputs.clear();
-        prototype.discover = None;
-        prototype.case_command = None;
-        prototype.cases = None;
-        prototype.expect_failure = false;
-        prototype.expected_failure = None;
-        prototype.expected_exit_code = None;
-        prototype.qualification_of = None;
-        prototype.fingerprint = plan.config_digest.clone();
+            plan.checks
+                .iter()
+                .filter(|check| owners.contains(&check.name))
+                .map(|check| check.tier)
+                .min()
+        }
+        .ok_or("database fixture has no declared minimum tier")?;
+        let program = plan
+            .fixture_program
+            .as_ref()
+            .ok_or("database fixture program missing")?;
         for (name, phase, is_cleanup) in [
             (setup.clone(), CheckPhase::Setup, false),
             (cleanup.clone(), CheckPhase::Cleanup, true),
         ] {
-            let mut check = prototype.clone();
-            check.name = name.clone();
-            check.phase = phase;
-            check.display_name = Some(if spec.targets.is_empty() {
+            let display_name = if spec.targets.is_empty() {
                 if is_cleanup {
                     "Database cleanup".into()
                 } else {
@@ -193,22 +168,50 @@ pub(crate) fn add_shared_phases(
                     "{scope} / Database {}",
                     if is_cleanup { "cleanup" } else { "setup" }
                 )
-            });
-            check.command = Some(vec![
-                plan.fixture_program
-                    .clone()
-                    .ok_or("database fixture program missing")?,
-                "fixture".into(),
-                name.clone(),
-            ]);
-            if is_cleanup {
-                check.after = owners
+            };
+            let after = if is_cleanup {
+                owners
                     .iter()
                     .cloned()
                     .chain(std::iter::once(setup.clone()))
-                    .collect();
-            }
-            plan.checks.push(check);
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Fixture-only selections do not require a repository command.
+            // Build the admitted fixture directly from Coordinator settings.
+            plan.checks.push(CheckPlan {
+                name: name.clone(),
+                display_name: Some(display_name),
+                source_name: None,
+                tier,
+                role: CheckRole::Work,
+                phase,
+                resources: Vec::new(),
+                after,
+                requires: Vec::new(),
+                invalidates: Vec::new(),
+                cwd: ".".into(),
+                env: BTreeMap::new(),
+                timeout_seconds: Some(crate::test_containers::FIXTURE_PHASE_TIMEOUT_SECONDS),
+                completion: CompletionMode::Process,
+                on_failure: FailureMode::Continue,
+                produces: Vec::new(),
+                consumes: Vec::new(),
+                cacheable: false,
+                cache_inputs: Vec::new(),
+                fingerprint: plan.config_digest.clone(),
+                expect_failure: false,
+                qualification_of: None,
+                expected_failure: None,
+                expected_exit_code: None,
+                retained_artifacts: Vec::new(),
+                diagnostic_sources: Vec::new(),
+                command: Some(vec![program.clone(), "fixture".into(), name.clone()]),
+                discover: None,
+                case_command: None,
+                cases: None,
+            });
             result.nodes.insert(
                 name,
                 SharedNode {

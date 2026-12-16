@@ -3150,6 +3150,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refreshed_plan_ids": {
+            "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "scan_progress": {
             "anyOf": [
               {
@@ -3445,6 +3452,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "refreshed_plan_ids": {
+            "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "scan_progress": {
             "anyOf": [
@@ -4117,6 +4131,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "refreshed_plan_ids": {
+            "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "scan_progress": {
             "anyOf": [
@@ -5046,7 +5067,7 @@
           }
         ]
       },
-      "description": "Resolve removal dependencies and blockers without deleting data.",
+      "description": "Review independent cleanup groups and per-item holds without deleting data. Set atomic for whole-selection review.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -5056,6 +5077,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "atomic": {
+            "description": "Require every group to pass before starting. Defaults to false locally\nand true for Console and edge requests. Coupled items always stay together.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "automatic": {
             "default": false,
@@ -5084,6 +5112,13 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "atomic": {
+                "description": "Require every group to pass before starting. Defaults to false locally\nand true for Console and edge requests. Coupled items always stay together.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "automatic": {
                 "default": false,
@@ -5166,6 +5201,10 @@
               "name": {
                 "type": "string"
               },
+              "requires_revalidation": {
+                "description": "Only a new, exact native observation can make this item executable.",
+                "type": "boolean"
+              },
               "revision": {
                 "format": "uint64",
                 "minimum": 0,
@@ -5186,6 +5225,11 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "atomic": {
+            "default": true,
+            "description": "The entire selection must pass preflight before the first removal.",
+            "type": "boolean"
+          },
           "automatic": {
             "type": "boolean"
           },
@@ -5212,6 +5256,7 @@
             "type": "string"
           },
           "ready": {
+            "description": "At least one group can start. Held items retain their reasons.",
             "type": "boolean"
           },
           "reclaimable_bytes": {
@@ -5475,6 +5520,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "refreshed_plan_ids": {
+            "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "scan_progress": {
             "anyOf": [
@@ -5752,6 +5804,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refreshed_plan_ids": {
+            "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "scan_progress": {
             "anyOf": [
               {
@@ -6028,6 +6087,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refreshed_plan_ids": {
+            "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "scan_progress": {
             "anyOf": [
               {
@@ -6260,6 +6326,13 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "scan_progress": {
                 "anyOf": [
@@ -15950,7 +16023,7 @@
           }
         ]
       },
-      "description": "Inspect exact checkouts and queue a reviewed cleanup plan.",
+      "description": "Inspect exact checkouts and their dependencies. Allow independent safe groups or require an atomic review.",
       "inputSchema": {
         "$defs": {
           "Target": {
@@ -15975,6 +16048,13 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "atomic": {
+            "description": "Require every group to pass before starting. Defaults to false locally\nand true for Console and edge requests. Coupled checkouts stay together.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "expected_project_revision": {
             "format": "uint64",
             "minimum": 0,
@@ -16033,6 +16113,13 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "atomic": {
+                "description": "Require every group to pass before starting. Defaults to false locally\nand true for Console and edge requests. Coupled checkouts stay together.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "expected_project_revision": {
                 "format": "uint64",
                 "minimum": 0,
@@ -16346,6 +16433,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "scan_progress": {
                 "anyOf": [
                   {
@@ -16401,6 +16495,11 @@
           "RemovalPlan": {
             "additionalProperties": false,
             "properties": {
+              "atomic": {
+                "default": true,
+                "description": "The entire selection must pass preflight before the first removal.",
+                "type": "boolean"
+              },
               "blockers": {
                 "items": {
                   "type": "string"
@@ -16443,9 +16542,11 @@
                 "type": "integer"
               },
               "ready": {
+                "description": "At least one independent group can start without loss approval.",
                 "type": "boolean"
               },
               "requires_approval": {
+                "description": "At least one target would need exact consent for removal. A supplied\nreceipt always binds the entire plan and enforces whole-plan preflight.",
                 "type": "boolean"
               },
               "targets": {
@@ -16599,7 +16700,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present only after the entire review completes. A blocked plan remains\ninformational; no partial or failed review enables an effect."
+            "description": "Present only after the entire review completes. A partial or failed\nreview never authorizes removal."
           },
           "progress": {
             "$ref": "#/$defs/ReviewProgress"
@@ -16960,6 +17061,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "scan_progress": {
                 "anyOf": [
                   {
@@ -17015,6 +17123,11 @@
           "RemovalPlan": {
             "additionalProperties": false,
             "properties": {
+              "atomic": {
+                "default": true,
+                "description": "The entire selection must pass preflight before the first removal.",
+                "type": "boolean"
+              },
               "blockers": {
                 "items": {
                   "type": "string"
@@ -17057,9 +17170,11 @@
                 "type": "integer"
               },
               "ready": {
+                "description": "At least one independent group can start without loss approval.",
                 "type": "boolean"
               },
               "requires_approval": {
+                "description": "At least one target would need exact consent for removal. A supplied\nreceipt always binds the entire plan and enforces whole-plan preflight.",
                 "type": "boolean"
               },
               "targets": {
@@ -17213,7 +17328,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present only after the entire review completes. A blocked plan remains\ninformational; no partial or failed review enables an effect."
+            "description": "Present only after the entire review completes. A partial or failed\nreview never authorizes removal."
           },
           "progress": {
             "$ref": "#/$defs/ReviewProgress"
@@ -17574,6 +17689,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "scan_progress": {
                 "anyOf": [
                   {
@@ -17629,6 +17751,11 @@
           "RemovalPlan": {
             "additionalProperties": false,
             "properties": {
+              "atomic": {
+                "default": true,
+                "description": "The entire selection must pass preflight before the first removal.",
+                "type": "boolean"
+              },
               "blockers": {
                 "items": {
                   "type": "string"
@@ -17671,9 +17798,11 @@
                 "type": "integer"
               },
               "ready": {
+                "description": "At least one independent group can start without loss approval.",
                 "type": "boolean"
               },
               "requires_approval": {
+                "description": "At least one target would need exact consent for removal. A supplied\nreceipt always binds the entire plan and enforces whole-plan preflight.",
                 "type": "boolean"
               },
               "targets": {
@@ -17827,7 +17956,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present only after the entire review completes. A blocked plan remains\ninformational; no partial or failed review enables an effect."
+            "description": "Present only after the entire review completes. A partial or failed\nreview never authorizes removal."
           },
           "progress": {
             "$ref": "#/$defs/ReviewProgress"
@@ -18224,6 +18353,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "scan_progress": {
                 "anyOf": [
                   {
@@ -18565,6 +18701,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "scan_progress": {
                 "anyOf": [
                   {
@@ -18905,6 +19048,13 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "refreshed_plan_ids": {
+                "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "scan_progress": {
                 "anyOf": [
@@ -22227,7 +22377,7 @@
           }
         ]
       },
-      "description": "Attach to or replace one governed validation run.",
+      "description": "Start the selected checks or attach to matching active coverage. Replacement requires the exact active run ID.",
       "inputSchema": {
         "$defs": {
           "StartMode": {
@@ -22266,6 +22416,23 @@
             },
             "type": "array"
           },
+          "deadline_at": {
+            "default": null,
+            "description": "Absolute RFC 3339 admission deadline, shared by every continuation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_worktree_id": {
+            "default": null,
+            "description": "Require the worktree identified by an earlier admission attempt.",
+            "pattern": "^w[0-9a-f]{16}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
             "$ref": "#/$defs/StartMode",
             "default": "attach"
@@ -22273,6 +22440,14 @@
           "path": {
             "minLength": 1,
             "type": "string"
+          },
+          "replace_run_id": {
+            "default": null,
+            "description": "Required for mode=replace. Never stop a different owner of the slot.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "targets": {
             "default": [],
@@ -22292,6 +22467,11 @@
           "tier": {
             "$ref": "#/$defs/ValidationTier",
             "default": "release"
+          },
+          "wait_for_slot": {
+            "default": true,
+            "description": "CLI and MCP continue this unstarted request using passive waits.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -22341,6 +22521,23 @@
                 },
                 "type": "array"
               },
+              "deadline_at": {
+                "default": null,
+                "description": "Absolute RFC 3339 admission deadline, shared by every continuation.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expected_worktree_id": {
+                "default": null,
+                "description": "Require the worktree identified by an earlier admission attempt.",
+                "pattern": "^w[0-9a-f]{16}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "mode": {
                 "$ref": "#/$defs/StartMode",
                 "default": "attach"
@@ -22348,6 +22545,14 @@
               "path": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "replace_run_id": {
+                "default": null,
+                "description": "Required for mode=replace. Never stop a different owner of the slot.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "targets": {
                 "default": [],
@@ -22367,6 +22572,11 @@
               "tier": {
                 "$ref": "#/$defs/ValidationTier",
                 "default": "release"
+              },
+              "wait_for_slot": {
+                "default": true,
+                "description": "CLI and MCP continue this unstarted request using passive waits.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -22389,6 +22599,23 @@
               "retry"
             ],
             "type": "string"
+          },
+          "TestConfigDiagnostic": {
+            "additionalProperties": false,
+            "description": "A configuration error outside the requested checks and their dependencies.",
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
           },
           "TestStatus": {
             "enum": [
@@ -22418,6 +22645,31 @@
             "default": false,
             "type": "boolean"
           },
+          "case_selection": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "config_diagnostics": {
+            "items": {
+              "$ref": "#/$defs/TestConfigDiagnostic"
+            },
+            "type": "array"
+          },
+          "config_digest": {
+            "type": "string"
+          },
+          "fresh_from_run_id": {
+            "description": "The failed origin of a fresh selection. No retry evidence was reused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "origin_run_id": {
             "type": [
               "string",
@@ -22444,6 +22696,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "source_digest": {
+            "description": "Digests at launch. A later source edit requires a separate run.",
+            "type": "string"
           },
           "status": {
             "$ref": "#/$defs/TestStatus"
@@ -22474,6 +22730,8 @@
           }
         },
         "required": [
+          "source_digest",
+          "config_digest",
           "run_id",
           "repository_id",
           "worktree_id",
@@ -26386,6 +26644,12 @@
                   "null"
                 ]
               },
+              "fresh_from_run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "log_catalog_ref": {
                 "$ref": "#/$defs/LogCatalogReference"
               },
@@ -26684,8 +26948,17 @@
           }
         ]
       },
-      "description": "Retry one failed check from a completed run.",
+      "description": "Retry one failed check from a complete run. Stale evidence triggers a fresh diagnostic selection with current prerequisites.",
       "inputSchema": {
+        "$defs": {
+          "StartMode": {
+            "enum": [
+              "attach",
+              "replace"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -26693,9 +26966,38 @@
             "minLength": 1,
             "type": "string"
           },
+          "deadline_at": {
+            "default": null,
+            "description": "Absolute RFC 3339 admission deadline, shared by every continuation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_worktree_id": {
+            "default": null,
+            "description": "Require the worktree identified by an earlier admission attempt.",
+            "pattern": "^w[0-9a-f]{16}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/$defs/StartMode",
+            "default": "attach"
+          },
           "path": {
             "minLength": 1,
             "type": "string"
+          },
+          "replace_run_id": {
+            "default": null,
+            "description": "ID of the active run to replace, distinct from the failed origin.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "run_id": {
             "minLength": 1,
@@ -26707,6 +27009,11 @@
               "string",
               "null"
             ]
+          },
+          "wait_for_slot": {
+            "default": true,
+            "description": "CLI and MCP continue this unstarted request using passive waits.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -26721,6 +27028,15 @@
       "mcpTools": [
         {
           "inputSchema": {
+            "$defs": {
+              "StartMode": {
+                "enum": [
+                  "attach",
+                  "replace"
+                ],
+                "type": "string"
+              }
+            },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
@@ -26728,9 +27044,38 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "deadline_at": {
+                "default": null,
+                "description": "Absolute RFC 3339 admission deadline, shared by every continuation.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expected_worktree_id": {
+                "default": null,
+                "description": "Require the worktree identified by an earlier admission attempt.",
+                "pattern": "^w[0-9a-f]{16}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "$ref": "#/$defs/StartMode",
+                "default": "attach"
+              },
               "path": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "replace_run_id": {
+                "default": null,
+                "description": "ID of the active run to replace, distinct from the failed origin.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "run_id": {
                 "minLength": 1,
@@ -26742,6 +27087,11 @@
                   "string",
                   "null"
                 ]
+              },
+              "wait_for_slot": {
+                "default": true,
+                "description": "CLI and MCP continue this unstarted request using passive waits.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -26766,6 +27116,23 @@
               "retry"
             ],
             "type": "string"
+          },
+          "TestConfigDiagnostic": {
+            "additionalProperties": false,
+            "description": "A configuration error outside the requested checks and their dependencies.",
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
           },
           "TestStatus": {
             "enum": [
@@ -26795,6 +27162,31 @@
             "default": false,
             "type": "boolean"
           },
+          "case_selection": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "config_diagnostics": {
+            "items": {
+              "$ref": "#/$defs/TestConfigDiagnostic"
+            },
+            "type": "array"
+          },
+          "config_digest": {
+            "type": "string"
+          },
+          "fresh_from_run_id": {
+            "description": "The failed origin of a fresh selection. No retry evidence was reused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "origin_run_id": {
             "type": [
               "string",
@@ -26821,6 +27213,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "source_digest": {
+            "description": "Digests at launch. A later source edit requires a separate run.",
+            "type": "string"
           },
           "status": {
             "$ref": "#/$defs/TestStatus"
@@ -26851,6 +27247,8 @@
           }
         },
         "required": [
+          "source_digest",
+          "config_digest",
           "run_id",
           "repository_id",
           "worktree_id",
@@ -28277,6 +28675,12 @@
             ]
           },
           "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fresh_from_run_id": {
             "type": [
               "string",
               "null"
@@ -39151,6 +39555,12 @@
                 ]
               },
               "finished_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fresh_from_run_id": {
                 "type": [
                   "string",
                   "null"

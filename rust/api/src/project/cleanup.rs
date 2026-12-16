@@ -17,6 +17,10 @@ pub struct Plan {
     pub idempotency_key: String,
     pub expected_project_revision: u64,
     pub targets: Vec<Target>,
+    /// Require every group to pass before starting. Defaults to false locally
+    /// and true for Console and edge requests. Coupled checkouts stay together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic: Option<bool>,
     #[serde(default)]
     pub include_absolute_paths: bool,
 }
@@ -46,8 +50,8 @@ pub struct ReviewJob {
     pub project_id: String,
     pub job: crate::storage::Job,
     pub progress: ReviewProgress,
-    /// Present only after the entire review completes. A blocked plan remains
-    /// informational; no partial or failed review enables an effect.
+    /// Present only after the entire review completes. A partial or failed
+    /// review never authorizes removal.
     pub plan: Option<RemovalPlan>,
 }
 
@@ -108,8 +112,14 @@ pub struct RemovalPlan {
     pub expires_at_ms: u64,
     pub targets: Vec<CheckoutEffect>,
     pub blockers: Vec<String>,
+    /// At least one target would need exact consent for removal. A supplied
+    /// receipt always binds the entire plan and enforces whole-plan preflight.
     pub requires_approval: bool,
+    /// At least one independent group can start without loss approval.
     pub ready: bool,
+    /// The entire selection must pass preflight before the first removal.
+    #[serde(default = "crate::storage::legacy_atomic")]
+    pub atomic: bool,
     pub estimated_reclaimable_bytes: Option<u64>,
     pub effect: String,
 }

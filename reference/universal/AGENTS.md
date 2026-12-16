@@ -81,8 +81,10 @@ earlier model messages or reload unchanged instructions.
   still apply.
   Preserve the existing distinction between confirmed agent mistakes, changed
   user intent, and external failures.
-- Routine authorized work needs no repeated chat approval. Ask only for an
-  unresolved material decision after independent discovery. Invoke mandatory
+- Routine authorized work needs no repeated chat approval. Look up missing
+  details, refresh stale records and continue through temporary contention
+  within existing authority. Ask only when authorization or consequences
+  change or a material choice remains after discovery. Invoke mandatory
   host/tool controls. Before changing security posture, read project-root
   `security-assumptions.md` and cite user-confirmed applicable assumptions;
   never invent a control, exemption, or security requirement.

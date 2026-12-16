@@ -1,4 +1,5 @@
-//! Explicit, repository-scoped recovery of saved planning history.
+//! Safe next operations and explicit recovery of saved planning history.
+use crate::{ErrorCode, OperationId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -87,6 +88,140 @@ impl Guidance {
             example: None,
         }
     }
+}
+
+/// Give the caller a *new* operation for a stale request. Only known reason
+/// codes are actionable. Never copy raw request parameters, error details,
+/// loss approvals or idempotency keys into a recovery example.
+pub(crate) fn next_operation(
+    code: ErrorCode,
+    reason: &str,
+    source: Option<OperationId>,
+) -> Option<Guidance> {
+    use ErrorCode::{ConfigurationConflict, StorageBlocked, StorageConflict, TestStartFailed};
+    use OperationId as Op;
+
+    let checkout = matches!(
+        source,
+        Some(
+            Op::ProjectCheckoutRemovePlan
+                | Op::ProjectCheckoutRemoveApprove
+                | Op::ProjectCheckoutRemoveStart
+        )
+    );
+    let checkout_plan = (
+        Op::ProjectCheckoutRemovePlan,
+        "Review the original checkout selection against current project and checkout revisions. Keep the prior plan and receipts.",
+        "Use project.status and project.checkout.get for the same IDs. Preserve grouping and review changed effects. Any loss requires current consent for the exact contents.",
+    );
+    let inspect_checkout = (
+        Op::ProjectCheckoutGet,
+        "Read the selected checkout again and compare its identity, owner and current revision.",
+        "Keep the original selection. Continue only if the intended change still applies to that checkout.",
+    );
+    let (next, effect, prerequisite) = match (code, reason) {
+        (StorageConflict | StorageBlocked, "plan_expired" | "plan_has_blockers") if checkout => {
+            checkout_plan
+        }
+        (StorageBlocked, "worktree_index_review_required") => (
+            Op::ProjectCheckoutRemovePlan,
+            "Inspect the exact registered checkout for tracked changes that Git status may omit.",
+            "Use the same worktree and current revisions. Leave index flags intact. Preserve unverified files unless the owner approves the exact loss.",
+        ),
+        (StorageConflict | StorageBlocked, "plan_expired" | "plan_has_blockers") => (
+            Op::StorageCleanupPlan,
+            "Prepare a new plan for the original artifact IDs and options. Preserve the refused plan and its deadline.",
+            "Refresh eligible records with storage.revalidate and review dependencies and effects. Never reuse expired consent.",
+        ),
+        (
+            StorageConflict,
+            "project_changed"
+            | "checkout_plan_changed"
+            | "checkout_binding_changed"
+            | "approval_receipt_expired"
+            | "approval_receipt_target_changed",
+        ) => checkout_plan,
+        (StorageConflict, "artifact_changed") if checkout => inspect_checkout,
+        (StorageConflict, "artifact_changed") => (
+            Op::StorageArtifactGet,
+            "Read the current artifact revision and protection reasons.",
+            "Compare the same artifact and its dependencies. Use storage.revalidate where supported before requesting a new plan.",
+        ),
+        (StorageConflict, "policy_changed") => (
+            Op::StoragePolicyGet,
+            "Read the effective cleanup policy and its current revision.",
+            "Preserve concurrent policy changes and check the intended edit still applies.",
+        ),
+        (StorageConflict, "root_changed") => (
+            Op::StorageRootsList,
+            "Read the current discovery roots and revisions.",
+            "Check the selected root and preserve concurrent changes before submitting a new edit.",
+        ),
+        (ConfigurationConflict, "project changed; refresh before removing checkouts") => {
+            checkout_plan
+        }
+        (ConfigurationConflict, "selected checkout changed; refresh before removing it") => {
+            inspect_checkout
+        }
+        (ConfigurationConflict, "the record changed; refresh before editing") => match source {
+            Some(Op::ProjectCheckoutUpdate) => inspect_checkout,
+            Some(Op::ProjectBranchUpdate | Op::ProjectBranchRetire) => (
+                Op::ProjectBranchGet,
+                "Read the selected branch and compare its current revision and head.",
+                "Preserve concurrent changes. Recheck integration and ownership before retirement.",
+            ),
+            _ => return None,
+        },
+        (TestStartFailed, "retry evidence is stale for current source or config") => (
+            Op::TestStart,
+            "Run the same selection afresh with current prerequisites. Keep the original run as diagnostic history.",
+            "Verify the original test, targets, checks, cases and tier still exist. Keep this run diagnostic and request fresh complete release proof separately.",
+        ),
+        _ => return None,
+    };
+    let diagnostic = next == Op::TestStart;
+    Some(Guidance {
+        class: Class::Conflict,
+        retryable: false,
+        waitable: false,
+        safe_to_continue: true,
+        state: None,
+        reason: reason.into(),
+        run_id: None,
+        deployment_id: None,
+        generation: None,
+        repository_id: None,
+        options: vec![RecoveryOption {
+            id: if diagnostic {
+                "fresh-selection"
+            } else {
+                "review-current-state"
+            }
+            .into(),
+            action: if diagnostic {
+                Action::Continue
+            } else {
+                Action::Inspect
+            },
+            operation: Some(next.name().into()),
+            effect: effect.into(),
+            target: None,
+            cost: None,
+            risk: Some(
+                if diagnostic {
+                    "runs selected repository checks"
+                } else {
+                    "no removal"
+                }
+                .into(),
+            ),
+            prerequisites: vec![prerequisite.into()],
+            independent_work_safe: true,
+            user_action_required: false,
+        }],
+        field_errors: vec![],
+        example: None,
+    })
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

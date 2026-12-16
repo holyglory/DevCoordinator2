@@ -327,6 +327,16 @@ impl ProtocolError {
         self
     }
 
+    fn in_operation(mut self, operation: OperationId) -> Self {
+        // A checkout plan and an artifact plan share the same storage
+        // errors. Keep the public operation while it is still known.
+        if self.recovery.is_none() {
+            self.recovery =
+                recovery::next_operation(self.code, &self.message, Some(operation)).map(Box::new);
+        }
+        self
+    }
+
     fn serialization(error: serde_json::Error) -> Self {
         Self::new(ErrorCode::InternalError, "could not serialize response")
             .with_detail(error.to_string())
@@ -347,13 +357,17 @@ impl ProtocolError {
 
 fn default_guidance(code: ErrorCode, message: &str) -> Option<recovery::Guidance> {
     use recovery::{Action, Class, Guidance, RecoveryOption};
+    if let Some(guidance) = recovery::next_operation(code, message, None) {
+        return Some(guidance);
+    }
     let (class, retryable, waitable, safe_to_continue) = match code {
         ErrorCode::Busy | ErrorCode::TestsDraining | ErrorCode::WorktreeBusy => {
             (Class::Transient, false, true, true)
         }
-        ErrorCode::DaemonUnavailable
-        | ErrorCode::DockerNetworkUnavailable
-        | ErrorCode::AuthorizationRequired => (Class::External, true, false, true),
+        ErrorCode::DaemonUnavailable | ErrorCode::DockerNetworkUnavailable => {
+            (Class::External, true, false, true)
+        }
+        ErrorCode::AuthorizationRequired => (Class::External, false, false, true),
         ErrorCode::ParamsInvalid | ErrorCode::ProtocolInvalid => {
             (Class::Invalid, false, false, true)
         }
@@ -384,7 +398,8 @@ fn default_guidance(code: ErrorCode, message: &str) -> Option<recovery::Guidance
             }
             .into(),
             action,
-            operation: None,
+            operation: (code == ErrorCode::TestsDraining)
+                .then(|| OperationId::TestAdmissionWait.name().into()),
             effect: if waitable {
                 "Wait with a caller-supplied deadline or continue independent work."
             } else {
@@ -788,7 +803,7 @@ macro_rules! operation_catalog {
             match id {$(OperationId::$id=>{
                 let input: $input=serde_json::from_value(params).map_err(|error|
                     ProtocolError::new(ErrorCode::ParamsInvalid,"operation parameters are invalid").with_detail(error.to_string()))?;
-                let output: $output=handler.$id(input,context)?;
+                let output: $output=handler.$id(input,context).map_err(|error| error.in_operation(id))?;
                 serde_json::to_value(output).map_err(|error|
                     ProtocolError::new(ErrorCode::InternalError,"operation result cannot be encoded").with_detail(error.to_string()))
             }),*}
@@ -826,7 +841,7 @@ operation_catalog! {
     StoragePolicySet, "storage.policy.set", "Change a revision of an automatic cleanup policy.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_policy_set"], storage::PolicySet, storage::Policy;
     StorageRootsList, "storage.roots.list", "List shared discovery roots without private paths.", READ_SERVER_ADMIN, Protocol, ["storage_roots_list"], EmptyParams, storage::Roots;
     StorageRootsSet, "storage.roots.set", "Configure an exact shared discovery root.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_roots_set"], storage::RootSet, storage::Root;
-    StorageCleanupPlan, "storage.cleanup.plan", "Resolve removal dependencies and blockers without deleting data.", APPEND_SERVER_ADMIN, Protocol, ["storage_cleanup_plan"], storage::PlanRequest, storage::CleanupPlan;
+    StorageCleanupPlan, "storage.cleanup.plan", "Review independent cleanup groups and per-item holds without deleting data. Set atomic for whole-selection review.", APPEND_SERVER_ADMIN, Protocol, ["storage_cleanup_plan"], storage::PlanRequest, storage::CleanupPlan;
     StorageCleanupStart, "storage.cleanup.start", "Start an identity-bound cleanup plan.", DESTRUCTIVE_SERVER_ADMIN, Protocol, ["storage_cleanup_start"], storage::Start, storage::Job;
     StorageJobStatus, "storage.job.status", "Read storage progress and exact artifact receipts.", READ_SERVER_ADMIN, Protocol, ["storage_job_status"], storage::JobReference, storage::Job;
     StorageJobCancel, "storage.job.cancel", "Cancel pending steps without undoing completed deletions.", REVERSIBLE_SERVER_ADMIN, Protocol, ["storage_job_cancel"], storage::JobReference, storage::Job;
@@ -867,7 +882,7 @@ operation_catalog! {
     ProjectCheckoutUpdate, "project.checkout.update", "Patch one checkout's intent, declared role and lifecycle.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_update"], project::CheckoutUpdate, project::Checkout;
     ProjectRefresh, "project.refresh", "Queue an idempotent bounded source refresh on the existing maintenance lane.", REVERSIBLE_PROJECT_VIEWER, Protocol, ["project_refresh"], project::Refresh, project::Job;
     ProjectJobStatus, "project.job.status", "Read a durable project refresh job.", READ_SERVER_VIEWER, Protocol, ["project_job_status"], project::JobReference, project::Job;
-    ProjectCheckoutRemovePlan, "project.checkout.remove.plan", "Inspect exact checkouts and queue a reviewed cleanup plan.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_plan"], project::cleanup::Plan, project::cleanup::ReviewJob;
+    ProjectCheckoutRemovePlan, "project.checkout.remove.plan", "Inspect exact checkouts and their dependencies. Allow independent safe groups or require an atomic review.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_plan"], project::cleanup::Plan, project::cleanup::ReviewJob;
     ProjectCheckoutRemovePlanStatus, "project.checkout.remove.plan.status", "Read progress for one asynchronous checkout review.", READ_SERVER_VIEWER, Protocol, ["project_checkout_remove_plan_status"], project::cleanup::JobReference, project::cleanup::ReviewJob;
     ProjectCheckoutRemovePlanCancel, "project.checkout.remove.plan.cancel", "Cancel one asynchronous checkout review without deleting files.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_plan_cancel"], project::cleanup::JobReference, project::cleanup::ReviewJob;
     ProjectCheckoutRemoveApprove, "project.checkout.remove.approve", "Approve one fingerprint-bound cleanup plan.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_remove_approve"], project::cleanup::Approve, project::cleanup::ApprovalReceipt;
@@ -885,7 +900,7 @@ operation_catalog! {
     ServerRegister, "server.register", "Adopt one systemd-supervised local listener into the server inventory.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, [], params::ServerRegister, results::ServerRow;
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
-    TestStart, "test.start", "Attach to or replace one governed validation run.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_start"], params::StartTest, results::TestStarted, Finite;
+    TestStart, "test.start", "Start the selected checks or attach to matching active coverage. Replacement requires the exact active run ID.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_start"], params::StartTest, results::TestStarted, Finite;
     TestContainerCreate, "test.container.create", "Create one daemon-owned temporary container for a running governed check.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_create"], test_containers::ContainerCreate, test_containers::ContainerOperationResult;
     TestContainerStart, "test.container.start", "Start one exact daemon-owned temporary test container.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_start"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
     TestContainerInspect, "test.container.inspect", "Inspect one exact daemon-owned temporary test container.", READ_REPOSITORY_ADMIN, Protocol, ["test_container_inspect"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
@@ -895,7 +910,7 @@ operation_catalog! {
     TestAdmissionStatus, "test.admission.status", "Show governed test admission, active runs and available start request slots.", READ_SERVER_ADMIN, Protocol, ["test_admission_status"], params::TestAdmissionStatus, results::TestAdmissionStatus;
     TestAdmissionWait, "test.admission.wait", "Wait for open admission and an available test start request slot, up to a deadline.", READ_SERVER_ADMIN, Protocol, ["test_admission_wait"], params::TestAdmissionWait, results::TestAdmissionStatus, PassiveWait;
     TestWait, "test.wait", "Wait for one governed validation run to reach a terminal state.", READ_REPOSITORY_ADMIN, Protocol, ["test_wait"], params::TestWait, results::TestWaitResult, PassiveWait;
-    TestRetry, "test.retry", "Retry one failed check from a completed run.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_retry"], params::RetryTest, results::TestStarted, Finite;
+    TestRetry, "test.retry", "Retry one failed check from a complete run. Stale evidence triggers a fresh diagnostic selection with current prerequisites.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_retry"], params::RetryTest, results::TestStarted, Finite;
     TestStatus, "test.status", "Show the current governed validation result.", READ_REPOSITORY_ADMIN, Protocol, ["test_status"], params::PathOnly, results::TestSummary, Extended;
     TestLogCatalog, "test.log.catalog", "List retained log metadata without content.", READ_REPOSITORY_ADMIN, Protocol, ["test_log_catalog"], params::LogCatalog, results::LogCatalog, Extended;
     TestLogTail, "test.log.tail", "Read a bounded final-line log slice.", READ_REPOSITORY_ADMIN, Protocol, ["test_log_tail"], params::LogTail, results::LogContent, Extended;
@@ -1515,6 +1530,129 @@ mod tests {
         let text = String::from_utf8(encoded).unwrap();
         assert!(text.contains("test.admission.wait"));
         assert!(text.contains("safe_to_continue"));
+
+        // A new plan or a fresh selection is a distinct operation. The
+        // original destructive or evidence-bound request stays refused.
+        for (code, message, next) in [
+            (
+                ErrorCode::StorageConflict,
+                "plan_expired",
+                "storage.cleanup.plan",
+            ),
+            (
+                ErrorCode::StorageBlocked,
+                "plan_expired",
+                "storage.cleanup.plan",
+            ),
+            (
+                ErrorCode::StorageConflict,
+                "project_changed",
+                "project.checkout.remove.plan",
+            ),
+            (
+                ErrorCode::StorageBlocked,
+                "worktree_index_review_required",
+                "project.checkout.remove.plan",
+            ),
+            (
+                ErrorCode::StorageConflict,
+                "approval_receipt_expired",
+                "project.checkout.remove.plan",
+            ),
+            (
+                ErrorCode::TestStartFailed,
+                "retry evidence is stale for current source or config",
+                "test.start",
+            ),
+        ] {
+            let response = ResponseEnvelope::failure("abc", ProtocolError::new(code, message));
+            let wire = encode_response(&response);
+            let decoded: ResponseEnvelope = serde_json::from_slice(&wire).unwrap();
+            let ResponseEnvelope::Failure { error, .. } = decoded else {
+                panic!("expected refusal")
+            };
+            let advice = error.recovery.unwrap();
+            assert_eq!(advice.class, recovery::Class::Conflict, "{message}");
+            assert!(!advice.retryable && !advice.waitable && advice.safe_to_continue);
+            let option = &advice.options[0];
+            assert_eq!(option.operation.as_deref(), Some(next));
+            assert!(!matches!(
+                option.action,
+                recovery::Action::Retry | recovery::Action::Replace
+            ));
+            assert!(!option.prerequisites.is_empty());
+            assert!(
+                operation(next).is_some_and(|op| !op.policy.destructive() || next == "test.start")
+            );
+        }
+        for (request, code, message, next) in [
+            (
+                OperationId::ProjectCheckoutRemoveStart,
+                ErrorCode::StorageConflict,
+                "plan_expired",
+                "project.checkout.remove.plan",
+            ),
+            (
+                OperationId::ProjectCheckoutRemoveApprove,
+                ErrorCode::StorageConflict,
+                "artifact_changed",
+                "project.checkout.get",
+            ),
+            (
+                OperationId::StorageCleanupStart,
+                ErrorCode::StorageConflict,
+                "artifact_changed",
+                "storage.artifact.get",
+            ),
+            (
+                OperationId::TestStart,
+                ErrorCode::TestsDraining,
+                "draining",
+                "test.admission.wait",
+            ),
+            (
+                OperationId::ProjectBranchUpdate,
+                ErrorCode::ConfigurationConflict,
+                "the record changed; refresh before editing",
+                "project.branch.get",
+            ),
+        ] {
+            let body = ProtocolError::new(code, message)
+                .in_operation(request)
+                .into_body();
+            let advice = body.recovery.unwrap();
+            assert_eq!(advice.options[0].operation.as_deref(), Some(next));
+            assert!(!advice.retryable);
+            assert_eq!(advice.waitable, code == ErrorCode::TestsDraining);
+            let explicit = recovery::Guidance::transient("specific guidance", "blocked");
+            let body = ProtocolError::new(code, message)
+                .with_recovery(explicit.clone())
+                .in_operation(request)
+                .into_body();
+            assert_eq!(body.recovery.as_deref(), Some(&explicit));
+        }
+        for (code, message) in [
+            (ErrorCode::StorageBlocked, "ownership_conflict"),
+            (ErrorCode::StorageConflict, "idempotency_key_reused"),
+            (ErrorCode::PermissionDenied, "plan_expired"),
+            (
+                ErrorCode::TestStartFailed,
+                "retry origin is not a complete run",
+            ),
+            (ErrorCode::AuthorizationRequired, "approval is missing"),
+        ] {
+            let advice = ProtocolError::new(code, message)
+                .into_body()
+                .recovery
+                .unwrap();
+            assert!(!advice.retryable && !advice.waitable);
+            assert!(
+                advice
+                    .options
+                    .iter()
+                    .all(|option| option.operation.is_none())
+            );
+        }
     }
 
     #[test]

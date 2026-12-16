@@ -104,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             connection.execute("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES($1,$2,$2)", devcoordinator2_control::database::params![project, repository])?;
         }
         connection.execute("INSERT INTO worktrees VALUES('w1111111111111111','r1111111111111111','/fixture/project','now','now')", [])?;
-        connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,created_at,created_by_uid,client,updated_at) VALUES('d1111111111111111','r1111111111111111','w1111111111111111','fixture','permanent','fixture','{}','stopped','now',1000,'other','now')", [])?;
+        connection.execute("INSERT INTO deployments(deployment_id,repository_id,worktree_id,name,source,spec_fingerprint,spec_json,state,created_at,created_by_uid,client,updated_at) VALUES('d1111111111111111','r1111111111111111','w1111111111111111','fixture','checkout','fixture','{}','stopped','now',1000,'other','now')", [])?;
         for (identity, email, admin) in [("u1111111111111111", "owner@example.test", 1), ("u2222222222222222", "viewer@example.test", 0)] {
             connection.execute("INSERT INTO users(user_id,email,administrator,created_at,created_by) VALUES($1,$2,$3,'now','fixture')", devcoordinator2_control::database::params![identity, email, admin])?;
         }

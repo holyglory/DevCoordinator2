@@ -483,6 +483,7 @@ fn record_interrupted_custody(
         completed_at_ms: Some(now),
         actor: "retention".into(),
         plan_id: None,
+        refreshed_plan_ids: Vec::new(),
         receipts: Vec::new(),
         unmeasured_items: 0,
         scan_progress: None,
@@ -548,7 +549,7 @@ fn record_run_expired_with_context(
 
         if identities.is_empty(){let locator=Locator::Evidence{worktree:root,run_id:run,leaf:"run".into()};identities.push(super::stable_id("sa",super::json(&locator).map_err(DatabaseError::Domain)?.as_bytes()));}
         let receipts=identities.into_iter().map(|artifact_id|devcoordinator2_api::storage::ItemReceipt{artifact_id,status:"removed".into(),code:None,measured_bytes_before:None,removed_at_ms:Some(now),space_change:None}).collect::<Vec<_>>();
-        let job=devcoordinator2_api::storage::Job{job_id:job_id.clone(),kind:"retention".into(),state:devcoordinator2_api::storage::JobState::Completed,created_at_ms:now,started_at_ms:None,completed_at_ms:Some(now),actor:"retention".into(),plan_id:None,unmeasured_items:receipts.len() as u32,scan_progress:None,receipts,reclaimed_bytes:0,error_code:None};
+        let job=devcoordinator2_api::storage::Job{job_id:job_id.clone(),kind:"retention".into(),state:devcoordinator2_api::storage::JobState::Completed,created_at_ms:now,started_at_ms:None,completed_at_ms:Some(now),actor:"retention".into(),plan_id:None,refreshed_plan_ids:vec![],unmeasured_items:receipts.len() as u32,scan_progress:None,receipts,reclaimed_bytes:0,error_code:None};
         c.execute("INSERT INTO storage_jobs VALUES($1,'retention','completed',$1,$2,'retention',0,$3,'{}',$4)",crate::database::params![job_id,super::hash(job_id.as_bytes()),super::json(&job).map_err(DatabaseError::Domain)?,now])?;
         for (step,receipt) in job.receipts.iter().enumerate(){c.execute("INSERT INTO storage_item_receipts VALUES($1,$2,$3,$4)",crate::database::params![job_id,receipt.artifact_id,step,super::json(receipt).map_err(DatabaseError::Domain)?])?;}
         Ok(())
@@ -626,6 +627,8 @@ mod tests {
             retention_eligible: true,
             ignored_review: None,
             next_output_baseline: None,
+            worktree_baseline: None,
+            directory_baseline: None,
             cargo_build: None,
         })
         .unwrap()

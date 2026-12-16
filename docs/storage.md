@@ -92,7 +92,10 @@ or shortens an active lease.
 Discover operations with `devcoordinator2 operations --prefix storage.` and
 inspect one input using `devcoordinator2 schema <operation>`. Invoke all operations
 through `devcoordinator2 call <operation> --params JSON` or `--params-file FILE`.
-Start `storage.scan` with an `idempotency_key`; follow its `job_id` through
+Start with the exact tracked identity. Prefer `storage.revalidate` when an
+eligible known worktree or adopted rebuildable directory needs a new observation.
+Use `storage.scan` for discovery or when targeted observation is insufficient.
+Supply an `idempotency_key` and follow the returned `job_id` through
 `storage.job.status` and `event.wait`. Discovery runs through bounded maintenance
 workers. `storage.inventory` supports project, filesystem, kind, safety and name
 filters with bounded offset pagination. `storage.artifact.get` exposes one
@@ -118,6 +121,18 @@ leases, required backups or missing observations. Use `storage.lease.set` and
 duration remains bounded to one day per renewal.
 
 Prepare exact targets with `storage.cleanup.plan` and its `artifact_ids` array.
+Ordinary authorized source edits and file removal use the normal repository
+workflow. This API manages tracked artifacts and their dependencies.
+
+Local requests default to independent groups. Consumers and their dependencies
+stay together. Set `atomic: true` to require the whole selection to pass review
+together. Existing edge clients that omit the option retain whole-selection
+behavior. Inspect the effective `atomic` flag, each item's `blockers` and
+`requires_revalidation`. A ready partial plan can proceed with an independent
+group while another is held. A blocker on a coupled item holds its group.
+Atomic review cannot undo an operation already completed before an unexpected
+failure or cancellation.
+
 Set `include_persistent_data` only when existing authorization covers permanent
 data. Review every returned consumer, mount, directory and blocking reason, then
 call `storage.cleanup.start` with `plan_id` and `idempotency_key`. Repeating the
@@ -129,6 +144,29 @@ receipts are saved together, including when a worker starts during cancellation
 or the service restarts. Running discovery checks cancellation before each batch and
 releases its execution slot between batches so queued cleanup can advance during
 a long scan.
+
+Temporary contention with another cleanup, revalidation or database operation
+can defer an unstarted group. The same job can finish independent groups,
+release its slot and resume through normal admission. Follow the original
+job. It retains completed receipts and rechecks the remaining targets before
+acting. An active consumer, pin, lease or changed target still holds removal.
+
+Plans have a five-minute lifetime. The worker gives time-sensitive removals
+an opportunity to run before expiry. For a delayed disposable action it can
+issue a successor plan only after revalidating the authorized selection,
+dependencies and current safety evidence. The job preserves the original
+`plan_id` and reports `refreshed_plan_ids` when a successor was needed.
+Existing loss consent never extends to a replacement plan. Check each receipt
+and its reason before claiming removal or counting recovered space. A hold
+can require a new observation, recovery evidence or explicit consent for
+changed consequences. Keep protected or unverified resources in place.
+
+For a Git worktree, `worktree_index_review_required` means the index
+inspection is incomplete or a flag can hide tracked changes. Use
+`project.checkout.remove.plan` for the registered copy where available.
+If the owner verifies the files and clears the flags as part of normal
+development, revalidate the worktree. A clean status alone cannot establish
+that these files are recoverable.
 
 When one source worktree or adopted rebuildable directory needs fresh checks, an administrator can call
 `storage.revalidate` with `artifact_id`, `expected_revision`, and

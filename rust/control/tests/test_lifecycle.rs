@@ -86,28 +86,47 @@ impl RandomSource for SequenceRandom {
     }
 }
 
-struct FixtureCommand;
+#[derive(Default)]
+struct FixtureCommand {
+    edit_while_hashing_receipts: AtomicBool,
+    // The test supervisor retains this adapter through terminal publication.
+    _lifetime: Option<std::sync::mpsc::Sender<()>>,
+}
 
 impl TestCommand for FixtureCommand {
     fn source_digest(
         &self,
         _executor: &Path,
-        _worktree: &Path,
-        _uid: u32,
+        worktree: &Path,
+        uid: u32,
         _gid: u32,
     ) -> Result<String, TestCommandError> {
-        Ok("a".repeat(64))
+        // Exercise the same tracked and untracked inputs as the executor.
+        // Native root fixtures simulate a different execution account.
+        if uid != rustix::process::getuid().as_raw() {
+            return Ok("a".repeat(64));
+        }
+        devcoordinator2_executor_core::source_digest(worktree)
+            .map_err(|error| TestCommandError::Command(error.to_string()))
     }
 
     fn receipts_match(
         &self,
         _executor: &Path,
-        _worktree: &Path,
-        _receipts: &[ArtifactReceipt],
-        _uid: u32,
+        worktree: &Path,
+        receipts: &[ArtifactReceipt],
+        uid: u32,
         _gid: u32,
     ) -> Result<bool, TestCommandError> {
-        Ok(true)
+        assert_eq!(uid, rustix::process::getuid().as_raw());
+        if self
+            .edit_while_hashing_receipts
+            .swap(false, Ordering::SeqCst)
+        {
+            std::fs::write(worktree.join("NOTES.md"), "edited during receipt check").unwrap();
+        }
+        devcoordinator2_executor_core::receipts_match(worktree, receipts)
+            .map_err(|error| TestCommandError::Command(error.to_string()))
     }
 
     fn executable(&self, _candidate: &Path, _uid: u32, _gid: u32) -> bool {
@@ -917,16 +936,69 @@ impl SystemdControl for FixtureSystemd {
 struct LifecycleWorld {
     capacity: CapacityBroker,
     config: Config,
-    database: Database,
     containers: devcoordinator2_control::test_containers::TestContainerService,
-    _temporary: tempfile::TempDir,
     worktree: PathBuf,
     lifecycle: TestLifecycle,
     systemd: Arc<FixtureSystemd>,
+    command: Arc<FixtureCommand>,
     events: Arc<Mutex<Vec<TestLifecycleEvent>>>,
     events_changed: Arc<Condvar>,
     caller: Caller,
     monotonic: Arc<FixtureMonotonic>,
+    // Fields drop in declaration order. The test owns the last database
+    // guard until detached supervisors have released their lifecycle.
+    _settlement: FixtureSettlement,
+    database: Database,
+    _temporary: tempfile::TempDir,
+}
+
+struct FixtureSettlement {
+    systemd: Arc<FixtureSystemd>,
+    released: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Drop for FixtureSettlement {
+    fn drop(&mut self) {
+        // Only simulated processes are reachable here. A failed assertion
+        // may have left one waiting for its fixture completion signal.
+        let runs = self
+            .systemd
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for process in runs.values() {
+            let mut state = process
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.done {
+                state.done = true;
+                state.exit = 1;
+                process.1.notify_all();
+            }
+        }
+        drop(runs);
+        // No value is sent. Disconnection means every handle dropped. Keep
+        // the original panic and its diagnostic output if teardown times out.
+        let release = self
+            .released
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv_timeout(Duration::from_secs(10));
+        if !matches!(
+            release,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            if std::thread::panicking() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test supervisor teardown timed out during failure"
+                );
+            } else {
+                panic!("test supervisor did not release its lifecycle fixture");
+            }
+        }
+    }
 }
 
 fn execute_admitted_database_setup(
@@ -1070,6 +1142,11 @@ command=["true"]
             CapacityBroker::new(database.clone(), config.capacity_socket_path()).unwrap();
         let logs = TestLogService::new(database.clone(), registry.clone());
         let systemd = Arc::new(FixtureSystemd::new());
+        let (lifetime, released) = std::sync::mpsc::channel();
+        let command = Arc::new(FixtureCommand {
+            _lifetime: Some(lifetime),
+            ..Default::default()
+        });
         let monotonic = Arc::new(FixtureMonotonic::new());
         let containers = devcoordinator2_control::test_containers::TestContainerService::new(
             &config,
@@ -1085,7 +1162,7 @@ command=["true"]
             logs,
             systemd.clone(),
             docker,
-            Arc::new(FixtureCommand),
+            command.clone(),
             TestRunStore,
             clock,
             monotonic.clone(),
@@ -1119,9 +1196,14 @@ command=["true"]
             database,
             containers,
             _temporary: temporary,
+            _settlement: FixtureSettlement {
+                systemd: systemd.clone(),
+                released: Mutex::new(released),
+            },
             worktree,
             lifecycle,
             systemd,
+            command,
             events,
             events_changed,
             caller,
@@ -1134,6 +1216,17 @@ command=["true"]
     }
 
     fn try_start(&self) -> Result<TestStarted, devcoordinator2_api::ProtocolError> {
+        self.start_or_replace(None)
+    }
+
+    fn replace(&self, active: &TestStarted) -> TestStarted {
+        self.start_or_replace(Some(active.run_id.clone())).unwrap()
+    }
+
+    fn start_or_replace(
+        &self,
+        replace_run_id: Option<String>,
+    ) -> Result<TestStarted, devcoordinator2_api::ProtocolError> {
         self.lifecycle.start(
             StartTest {
                 targets: Vec::new(),
@@ -1142,7 +1235,15 @@ command=["true"]
                 test: Some("all".into()),
                 checks: Vec::new(),
                 tier: ApiValidationTier::Release,
-                mode: devcoordinator2_api::params::StartMode::Replace,
+                mode: if replace_run_id.is_some() {
+                    devcoordinator2_api::params::StartMode::Replace
+                } else {
+                    devcoordinator2_api::params::StartMode::Attach
+                },
+                replace_run_id,
+                expected_worktree_id: None,
+                wait_for_slot: true,
+                deadline_at: None,
             },
             &self.caller,
         )
@@ -1178,7 +1279,11 @@ command=["true"]
                     test: Some("all".into()),
                     checks: Vec::new(),
                     tier: ApiValidationTier::Release,
-                    mode: devcoordinator2_api::params::StartMode::Replace,
+                    mode: devcoordinator2_api::params::StartMode::Attach,
+                    replace_run_id: None,
+                    expected_worktree_id: None,
+                    wait_for_slot: true,
+                    deadline_at: None,
                 },
                 &self.caller,
             )
@@ -1221,7 +1326,7 @@ command=["true"]
 }
 
 #[test]
-fn composed_targets_preserve_names_case_closure_and_latest_start_ownership() {
+fn composed_targets_preserve_names_case_closure_and_identified_run_ownership() {
     use devcoordinator2_executor_protocol::CheckPhase;
     let world = LifecycleWorld::new();
     let mut config = String::from("schema=2\n");
@@ -1258,7 +1363,11 @@ command=["true"]
         checks: Vec::new(),
         cases: BTreeMap::new(),
         tier: ApiValidationTier::Development,
-        mode: devcoordinator2_api::params::StartMode::Replace,
+        mode: devcoordinator2_api::params::StartMode::Attach,
+        replace_run_id: None,
+        expected_worktree_id: None,
+        wait_for_slot: true,
+        deadline_at: None,
     };
     let first = world
         .lifecycle
@@ -1266,6 +1375,15 @@ command=["true"]
         .unwrap();
     assert_eq!(world.systemd.starts.load(Ordering::SeqCst), 1);
     assert_eq!(first.targets, vec!["alpha", "beta"]);
+    let mut reversed = request.clone();
+    reversed.targets.reverse();
+    let same = world.lifecycle.start(reversed, &world.caller).unwrap();
+    assert!(same.attached);
+    assert_eq!(same.run_id, first.run_id);
+    world.assert_held_by(
+        world.start_selection(serde_json::json!({"targets":["alpha"],"tier":"development"})),
+        &first,
+    );
     let read_plan = || {
         ExecutionPlan::from_json(
             &std::fs::read(
@@ -1296,6 +1414,8 @@ command=["true"]
     );
 
     let mut focused = request.clone();
+    focused.mode = devcoordinator2_api::params::StartMode::Replace;
+    focused.replace_run_id = Some(first.run_id.clone());
     focused
         .cases
         .insert("alpha/cases".into(), vec!["second".into()]);
@@ -1325,6 +1445,16 @@ command=["true"]
         selected.case_selection.values().next().unwrap(),
         &vec!["second".to_owned()]
     );
+    assert_eq!(second.case_selection, selected.case_selection);
+    let case = |id| {
+        world.start_selection(serde_json::json!({
+            "targets":["alpha","beta"],"tier":"development","cases":{"alpha/cases":[id]}
+        }))
+    };
+    let same = case("second").unwrap();
+    assert!(same.attached);
+    assert_eq!(same.run_id, second.run_id);
+    world.assert_held_by(case("first"), &second);
 
     let mut invalid = request;
     invalid
@@ -1752,6 +1882,11 @@ fn interrupted_executor_retains_a_retry_receipt_without_rewriting_its_report() {
             .lifecycle
             .retry(
                 RetryTest {
+                    mode: devcoordinator2_api::params::StartMode::Attach,
+                    replace_run_id: None,
+                    expected_worktree_id: None,
+                    wait_for_slot: true,
+                    deadline_at: None,
                     path: world.worktree.display().to_string(),
                     test: Some("all".into()),
                     run_id: started.run_id,
@@ -2653,6 +2788,11 @@ fn legacy_terminal_snapshot_is_reconciled_and_can_recover_its_missing_retry_rece
             .lifecycle
             .retry(
                 RetryTest {
+                    mode: devcoordinator2_api::params::StartMode::Attach,
+                    replace_run_id: None,
+                    expected_worktree_id: None,
+                    wait_for_slot: true,
+                    deadline_at: None,
                     path: world.worktree.display().to_string(),
                     test: Some("all".into()),
                     run_id: started.run_id.clone(),
@@ -2677,6 +2817,11 @@ fn legacy_terminal_snapshot_is_reconciled_and_can_recover_its_missing_retry_rece
         .lifecycle
         .retry(
             RetryTest {
+                mode: devcoordinator2_api::params::StartMode::Attach,
+                replace_run_id: None,
+                expected_worktree_id: None,
+                wait_for_slot: true,
+                deadline_at: None,
                 path: world.worktree.display().to_string(),
                 test: Some("all".into()),
                 run_id: started.run_id,
@@ -2697,6 +2842,11 @@ fn passing_checks_do_not_become_retry_targets() {
     world.wait_status(TestStatus::Passed);
     let result = world.lifecycle.retry(
         RetryTest {
+            mode: devcoordinator2_api::params::StartMode::Attach,
+            replace_run_id: None,
+            expected_worktree_id: None,
+            wait_for_slot: true,
+            deadline_at: None,
             path: world.worktree.display().to_string(),
             test: Some("all".into()),
             run_id: started.run_id,
@@ -3049,7 +3199,7 @@ fn memory_emergency_does_not_stop_a_replacement_run_from_an_old_snapshot() {
         .relieve_memory_pressure(|| {
             samples += 1;
             if samples == 2 {
-                replacement = Some(world.start());
+                replacement = Some(world.replace(&original));
             }
             Some(HostMemory {
                 total: 100 * gib,
@@ -3412,6 +3562,10 @@ fn equivalent_start_attaches_to_the_active_run_by_default() {
         checks: Vec::new(),
         tier: ApiValidationTier::Release,
         mode: devcoordinator2_api::params::StartMode::Attach,
+        replace_run_id: None,
+        expected_worktree_id: None,
+        wait_for_slot: true,
+        deadline_at: None,
     };
     let attached = world
         .lifecycle
@@ -3465,6 +3619,11 @@ fn repeated_registration_start_and_retry_explain_a_held_relocation_fence() {
     let retry = || {
         world.lifecycle.retry(
             RetryTest {
+                mode: devcoordinator2_api::params::StartMode::Attach,
+                replace_run_id: None,
+                expected_worktree_id: None,
+                wait_for_slot: true,
+                deadline_at: None,
                 path: candidate.worktree_path.clone(),
                 test: Some("all".into()),
                 run_id: failed.run_id.clone(),
@@ -3597,7 +3756,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     );
 
     let superseded = world.start();
-    let successor = world.start();
+    let successor = world.replace(&superseded);
     assert_eq!(superseded.superseded_run_id, None);
     assert_ne!(superseded.run_id, successor.run_id);
     assert_eq!(
@@ -3616,6 +3775,11 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
         .lifecycle
         .retry(
             RetryTest {
+                mode: devcoordinator2_api::params::StartMode::Attach,
+                replace_run_id: None,
+                expected_worktree_id: None,
+                wait_for_slot: true,
+                deadline_at: None,
                 path: world.worktree.to_string_lossy().into_owned(),
                 test: Some("all".into()),
                 run_id: failed.run_id.clone(),
@@ -3645,7 +3809,11 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
             test: Some("all".into()),
             checks: Vec::new(),
             tier: ApiValidationTier::Release,
-            mode: devcoordinator2_api::params::StartMode::Replace,
+            mode: devcoordinator2_api::params::StartMode::Attach,
+            replace_run_id: None,
+            expected_worktree_id: None,
+            wait_for_slot: true,
+            deadline_at: None,
         },
         &world.caller,
     );
@@ -3673,7 +3841,11 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
             test: Some("all".into()),
             checks: Vec::new(),
             tier: ApiValidationTier::Release,
-            mode: devcoordinator2_api::params::StartMode::Replace,
+            mode: devcoordinator2_api::params::StartMode::Attach,
+            replace_run_id: None,
+            expected_worktree_id: None,
+            wait_for_slot: true,
+            deadline_at: None,
         },
         &world.caller,
     );
@@ -3699,7 +3871,11 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
             test: Some("all".into()),
             checks: Vec::new(),
             tier: ApiValidationTier::Release,
-            mode: devcoordinator2_api::params::StartMode::Replace,
+            mode: devcoordinator2_api::params::StartMode::Attach,
+            replace_run_id: None,
+            expected_worktree_id: None,
+            wait_for_slot: true,
+            deadline_at: None,
         },
         &world.caller,
     );
@@ -3790,7 +3966,7 @@ database="app_test"
         logs,
         systemd.clone(),
         docker.clone(),
-        Arc::new(FixtureCommand),
+        Arc::new(FixtureCommand::default()),
         TestRunStore,
         Arc::new(FixtureClock),
         Arc::new(FixtureMonotonic::new()),
@@ -3826,7 +4002,11 @@ database="app_test"
                 test: Some("database".into()),
                 checks: Vec::new(),
                 tier: ApiValidationTier::Release,
-                mode: devcoordinator2_api::params::StartMode::Replace,
+                mode: devcoordinator2_api::params::StartMode::Attach,
+                replace_run_id: None,
+                expected_worktree_id: None,
+                wait_for_slot: true,
+                deadline_at: None,
             },
             &caller,
         )
@@ -5054,7 +5234,7 @@ fn container_review_renamed_pending_intent_cannot_complete_while_its_container_e
         .retry(reference, &world.caller)
         .unwrap()
         .record;
-    let replacement = world.start();
+    let replacement = world.replace(&started);
     let leaked = docker.present.load(Ordering::SeqCst);
     docker.present.store(false, Ordering::SeqCst);
     world.systemd.finish(&replacement.unit);
@@ -5127,7 +5307,7 @@ fn container_zero_intent_authority_drift_cannot_fall_through_legacy_cleanup() {
             if field == "worktree" {
                 world.lifecycle.recover().unwrap();
             } else {
-                world.start();
+                world.replace(&started);
             }
             let protected = docker.present.load(Ordering::SeqCst);
             // Contain only this disposable simulated container, then stop the
@@ -5182,7 +5362,7 @@ fn valid_unrecorded_legacy_containers_still_cleanup_in_their_canonical_scope() {
         if startup {
             world.lifecycle.recover().unwrap();
         } else {
-            world.start();
+            world.replace(&started);
         }
         let removed = !docker.present.load(Ordering::SeqCst);
         world
@@ -5440,7 +5620,7 @@ fn work_context_recovery_skips_unavailable_worktree_and_records_interrupted_summ
         logs,
         systemd.clone(),
         Arc::new(FixtureDocker),
-        Arc::new(FixtureCommand),
+        Arc::new(FixtureCommand::default()),
         store,
         Arc::new(FixtureClock),
         Arc::new(FixtureMonotonic::new()),
@@ -5525,7 +5705,11 @@ fn deferred_recovery_cannot_erase_newly_admitted_release_runs() {
             test: Some("all".into()),
             checks: Vec::new(),
             tier: ApiValidationTier::Release,
-            mode: devcoordinator2_api::params::StartMode::Replace,
+            mode: devcoordinator2_api::params::StartMode::Attach,
+            replace_run_id: None,
+            expected_worktree_id: None,
+            wait_for_slot: true,
+            deadline_at: None,
         },
         &world.caller,
     );
@@ -5616,3 +5800,9 @@ fn reconciler_interrupts_unsupervised_state_once_and_preserves_history() {
     assert_eq!(store.read_history(&world.worktree).unwrap().len(), 1);
 }
 include!("test_lifecycle/producer_scratch_retention.rs");
+#[path = "test_lifecycle/focused_validation.rs"]
+mod focused_validation;
+#[path = "test_lifecycle/run_selection.rs"]
+mod run_selection;
+#[path = "test_lifecycle/start_continuation.rs"]
+mod start_continuation;

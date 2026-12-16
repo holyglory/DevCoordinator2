@@ -302,7 +302,8 @@ impl ReconcileCursor {
                                 s != "ownership_unknown" && s != "disposal_not_authorized"
                             });
                         }
-                        if old.last_activity_signature != record.last_activity_signature {
+                        let activity_changed = old.activity_changed(record);
+                        if activity_changed {
                             record.artifact.last_used_at_ms = Some(self.now);
                         } else {
                             record.artifact.last_used_at_ms = record
@@ -312,7 +313,8 @@ impl ReconcileCursor {
                         }
                         let changed = old.fingerprint != record.fingerprint
                             || old.ancestor_keys != record.ancestor_keys
-                            || old.last_activity_signature != record.last_activity_signature
+                            || activity_changed
+                            || old.worktree_baseline != record.worktree_baseline
                             || old.blockers != record.blockers
                             || old.artifact.dependencies != record.artifact.dependencies;
                         record.artifact.revision = old.artifact.revision + u64::from(changed);

@@ -1136,6 +1136,9 @@ impl Fixture {
                 if attached["attached"] != true || attached["run_id"] != accepted_run {
                     return Err("installer drain changed the accepted fixture run identity".into());
                 }
+                // This probe goes to the pre-migration schema-34 daemon.
+                // Its strict v2 envelope predates replace_run_id. The v3
+                // candidate is exercised separately with an exact owner.
                 let refused = client_as(
                     &client,
                     &socket,

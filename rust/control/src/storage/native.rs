@@ -37,6 +37,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn check_deadline(context: &Context) -> Result<(), ProtocolError> {
+    if context
+        .cleanup_deadline
+        .is_some_and(|(start, remaining)| start.elapsed() > Duration::from_millis(remaining))
+    {
+        return Err(blocked("plan_expired"));
+    }
+    Ok(())
+}
+
 pub trait Backend: Send + Sync {
     fn observe_checkout_step(
         &self,
@@ -86,7 +98,18 @@ pub trait Backend: Send + Sync {
         record: &Record,
         context: &Context,
         selected: &[String],
-    ) -> Result<(), ProtocolError>;
+    ) -> Result<(), ProtocolError> {
+        self.validate_with_worktree_baseline(record, context, selected)
+            .map(drop)
+    }
+    /// Capture the proof already computed during the native checks. Only
+    /// storage worktrees have this proof. Exact checkout plans bind their own.
+    fn validate_with_worktree_baseline(
+        &self,
+        record: &Record,
+        context: &Context,
+        selected: &[String],
+    ) -> Result<Option<String>, ProtocolError>;
     /// Validate a recognized source-worktree disposal intent without running
     /// the unbounded discovery context or full native safety checks.
     fn validate_disposal_intent(
@@ -273,12 +296,12 @@ impl Backend for HostBackend {
         self.discover_host_step(context, cursor, budget)
     }
 
-    fn validate(
+    fn validate_with_worktree_baseline(
         &self,
         r: &Record,
         context: &Context,
         selected: &[String],
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<String>, ProtocolError> {
         if r.artifact.protected {
             return Err(blocked("explicitly_protected"));
         }
@@ -451,11 +474,20 @@ impl Backend for HostBackend {
                 {
                     return Err(blocked("external_alias"));
                 }
+                let mut baseline = None;
                 if r.artifact.kind == api::Kind::Worktree {
                     if let Some(target) = context.checkout_removals.get(&r.artifact.artifact_id) {
                         self.validate_checkout_target(r, target, context)?;
                     } else {
-                        self.validate_worktree(r, path, git_root.as_deref(), context)?;
+                        let observed =
+                            self.validate_worktree(r, path, git_root.as_deref(), context)?;
+                        if r.worktree_baseline
+                            .as_ref()
+                            .is_some_and(|expected| *expected != observed)
+                        {
+                            return Err(blocked("git_baseline_changed"));
+                        }
+                        baseline = Some(observed);
                     }
                 } else if let Some(git) = git_root {
                     let git = context
@@ -527,11 +559,17 @@ impl Backend for HostBackend {
                     }
                     proof.validate()?;
                 }
-                Ok(())
+                if !context.discovering
+                    && r.directory_baseline.is_some()
+                    && measured.directory_baseline != r.directory_baseline
+                {
+                    return Err(blocked("activity_changed"));
+                }
+                Ok(baseline)
             }
-            Locator::Docker { .. } => self.validate_docker(r, context, selected),
-            Locator::Mount { .. } => self.validate_mount(r, context, selected),
-            Locator::Evidence { .. } => self.validate_evidence(r, context),
+            Locator::Docker { .. } => self.validate_docker(r, context, selected).map(|_| None),
+            Locator::Mount { .. } => self.validate_mount(r, context, selected).map(|_| None),
+            Locator::Evidence { .. } => self.validate_evidence(r, context).map(|_| None),
         }
     }
 
@@ -546,6 +584,7 @@ impl Backend for HostBackend {
             return Err(blocked("retained_release"));
         }
         self.validate(r, context, selected)?;
+        check_deadline(context)?;
         match &r.locator {
             Locator::Directory {
                 path,
@@ -590,13 +629,20 @@ impl Backend for HostBackend {
                         || revalidate::adopted_cargo_target(r)
                         || revalidate::adopted_node_install(r)
                     {
-                        return fs::remove_generated_tree(path, (*device, *inode), |identities| {
-                            if processes_reference_with_identities(&r.private_aliases, identities)?
-                            {
-                                return Err(blocked("active_process"));
-                            }
-                            Ok(())
-                        });
+                        return fs::remove_generated_tree(
+                            path,
+                            (*device, *inode),
+                            r.directory_baseline,
+                            |identities| {
+                                if processes_reference_with_identities(
+                                    &r.private_aliases,
+                                    identities,
+                                )? {
+                                    return Err(blocked("active_process"));
+                                }
+                                check_deadline(context)
+                            },
+                        );
                     }
                     fs::remove_tree(
                         path,
@@ -827,6 +873,8 @@ impl HostBackend {
             retention_eligible: false,
             ignored_review: None,
             next_output_baseline: None,
+            worktree_baseline: None,
+            directory_baseline: None,
             cargo_build: None,
         })
     }
@@ -856,6 +904,32 @@ pub(super) fn git_worktree_bytes(root: &Path, context: &Context) -> Result<Vec<u
         Some(WORKTREE_LIST_OUTPUT_LIMIT),
     )
     .map(|(stdout, _)| stdout)
+}
+
+// Status can be empty for changed tracked files marked skip-worktree or
+// assume-unchanged. Only a separate, exact checkout content proof can cover
+// such a file. Generic storage never has that proof.
+const INDEX_FLAGS: &[&str] = &["ls-files", "-v", "-z", "--cached"];
+
+fn index_needs_review(
+    listing: &[u8],
+    sources: Option<&super::checkout_sources::SourceScope>,
+) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if listing.is_empty() {
+        return false;
+    }
+    let Some(rows) = listing.strip_suffix(&[0]) else {
+        return true;
+    };
+    rows.split(|byte| *byte == 0).any(|row| match row {
+        [b'H', b' ', name @ ..] if !name.is_empty() => false,
+        [b'S' | b's' | b'h', b' ', name @ ..] if !name.is_empty() => {
+            let path = Path::new(std::ffi::OsStr::from_bytes(name));
+            sources.is_none_or(|scope| scope.file(path).is_none())
+        }
+        _ => true,
+    })
 }
 
 fn git_bytes_with_stderr_limit(
@@ -927,13 +1001,8 @@ fn git_bytes_with_stderr_limit(
         "/usr/bin/git"
     };
     let output = match output_limit {
-        Some(limit) => run_bounded_with_limit(
-            Path::new(program),
-            &arguments,
-            Duration::from_secs(30),
-            limit,
-        ),
-        None => run_bounded(Path::new(program), &arguments, Duration::from_secs(30)),
+        Some(limit) => run_bounded_with_limit(Path::new(program), &arguments, PROBE_TIMEOUT, limit),
+        None => run_bounded(Path::new(program), &arguments, PROBE_TIMEOUT),
     }
     .ok_or_else(|| unavailable("git_observation_unavailable"))?;
     if !output.status.success() || output.truncated {

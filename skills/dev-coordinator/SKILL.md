@@ -153,16 +153,37 @@ DevCoordinator confirmation or chat approval. Preserve server authorization,
 exact-target validation, permanent history, and any approval mechanism owned by
 the host or calling tool.
 
-Storage cleanup starts with a fresh scan and its completed job, followed by
-the inventory's concrete safety reasons. “Safe to delete” requires verified
-ownership and no current use; age or a stopped container alone is insufficient.
-Current deployments, including stopped deployments, remain protected. For a
-verified legacy group, bind the existing disposal authorization through
-`storage.legacy.register`, then inspect the complete cleanup plan, including
-dependent consumers and any permanent data. Existing authorization does not
-need another chat confirmation. Unknown ownership, changed identities, or
-missing observations remain blocked; never bypass a refusal with direct
-Docker, filesystem or mount changes.
+Edit or remove ordinary source files directly within the approved change.
+For managed cleanup, use `storage.inventory` and `storage.artifact.get` to
+resolve exact identities and safety reasons. Prefer `storage.revalidate` for
+an eligible worktree or registered rebuildable directory. Use a scoped
+`storage.scan` when discovery is needed or targeted checks cannot establish
+the required facts. Follow the returned job to completion. Current deployments
+stay protected even when stopped. For a verified legacy group, bind existing
+disposal authority through `storage.legacy.register`.
+
+Prepare `storage.cleanup.plan` or `project.checkout.remove.plan` for the
+original selection. Resolve project and checkout revisions with `project.status`
+and `project.checkout.get`. Review the exact effects and dependencies. For local
+requests, complete independent safe groups and report the reason for each hold.
+Keep coupled items together. Set `atomic: true` when the entire selection must
+pass review together. Preserve requested grouping on every follow-up.
+When a temporary resource lock delays cleanup, follow the original job. Let
+it retain completed receipts and resume after rechecking the remaining items.
+
+After a delay or an unrelated edit, use the service's new plan only after it
+rechecks the same target, contents, ownership, activity, recoverability,
+dependencies and protections. Preserve earlier plans, receipts and deadlines.
+Never revive expired consent for loss. Hold the affected group when contents,
+ownership or consequences change, credentials or protected data are present,
+or observations are incomplete. Keep independent work moving. Do not remove
+held items through direct Docker, filesystem or mount changes.
+
+If `worktree_index_review_required` blocks a worktree, inspect the exact
+registered copy with `project.checkout.remove.plan` where available.
+Treat `masked_tracked_files` as possible loss. Leave Git index flags
+intact and preserve the working files until a fresh review verifies them
+or the owner explicitly approves the specific loss.
 
 Keep active-use leases for tracked artifacts that ongoing work needs. Release
 them when the work ends. Automatic policy defaults are three inactive days for
@@ -254,11 +275,19 @@ cleanup. A check/case `timeout_seconds` is a failure ceiling that produces
 the outer containment watchdog.
 
 Compose independent checks for one worktree inside one schema-2 graph and
-start that graph once. Separate concurrent `test.start` calls for the same
-worktree invoke latest-start-wins, not parallel execution. When a start returns
-`superseded_run_id`, report that exact prior run as cancelled by replacement;
-never describe the replaced run as still running. Independent journeys belong
-in separate checks of that one graph, with only real dependencies between them.
+start that graph once. A focused run validates shared settings, the selection
+and its prerequisites. Inspect `config_diagnostics` for unrelated draft errors.
+Keep full configuration checks and correct anything that affects the run.
+
+For `test.start` and `test.retry`, count an attachment only when the running
+work covers the actual source and configuration, targets, checks, cases, tier
+and proof. Check the returned digests and selection. Earlier evidence describes
+the earlier source. Let the client wait for a different run to finish and
+continue the original request. Keep the caller connected and track the result.
+To intentionally stop one identified run and launch its replacement, specify
+`mode: "replace"` and its exact `replace_run_id`. If that run changes, inspect
+the new owner. Never carry the replacement decision over to another run.
+Report a returned `superseded_run_id` as the exact run replaced.
 
 Submit every dependency-ready leaf immediately. DevCoordinator's host-wide
 adaptive scheduler owns capacity admission; repositories must not encode host
@@ -303,12 +332,13 @@ and each top-level suggestion is an ordinary Plan `user_feedback` task, so
 agents must treat its replies and reopened state as current completion-ledger
 context.
 
-`test.start` with selected checks and `test.retry` with the original run identity and selected checks are
-diagnostic shortcuts with proof `selected` and `retry`, respectively. Retry
-only after the originating complete run finishes
-and only while its source, configuration, prerequisites, and declared artifact
-receipts still match. Neither selection nor retry is release proof; readiness
-still requires one fresh complete passing graph.
+Use `test.retry` with the original completed full run ID and failed check.
+Matching evidence permits diagnostic `retry` proof. If evidence is stale and
+the selection remains valid, the service runs it afresh with current
+prerequisites. Verify `fresh_from_run_id` and `selected` proof, retain the
+earlier evidence and report what actually ran. A missing or ambiguous
+selection needs diagnosis. Never substitute a different test. Release
+readiness still requires a fresh complete passing release graph.
 
 ## Plan, ledger, and decisions
 
@@ -324,19 +354,23 @@ not an instruction to select the first one.
 - Use the named wait operation when `waitable` is true and the target is
   needed. Supply a real deadline; `wait_deadline_reached` is a state report,
   not success.
-- Retry only when `retryable` is true and the state or source identity has
-  changed. Preserve the prior operation ID and result.
+- Replay a refused operation only when `retryable` is true and the required
+  condition has changed. A new review or fresh diagnostic run is a separate
+  operation. Use the named safe step, carry forward the original selection
+  and preserve the previous ID and result. Resolve missing administrative
+  details directly from the registry.
 - Inspect or repair when an option names an external prerequisite. Do not
   bypass a typed refusal with direct Docker, systemd, database, socket, or
   filesystem commands.
 - Ask the user only when `user_action_required` is true or the options expose
   a material scope, data, or publication choice.
 
-For a `tests_draining` response, inspect `test.admission.status`; continue
-independent work or use `test.admission.wait` with `deadline_at`. For a
-`worktree_busy` response, attach to or inspect the named run, wait with
-`test.wait`, or pass JSON `"mode":"replace"` only when replacing unfinished work is
-intentional. A normal `test.start` attaches to an equivalent active run.
+CLI and MCP starts and retries continue through supported contention while
+connected. Set `deadline_at` to bound the wait. Use `wait_for_slot: false`
+when the caller will handle contention directly. On `tests_draining`, inspect
+`test.admission.status` and use `test.admission.wait`. For `worktree_busy`,
+use `test.wait` for the identified run. After the wait, recheck admission
+and launch the preserved selection. Never infer completion from an open slot.
 
 For deployment.status with `readiness.source_state=changed_since_apply`, the
 preview is still usable for inspection but does not represent the latest

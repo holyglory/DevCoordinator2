@@ -1975,6 +1975,59 @@ fn case_broken_command_terminal_failure(world: &mut World) -> Result<(), String>
         !response.to_string().to_ascii_lowercase().contains("queued"),
         "broken executable falsely reported queued"
     );
+    // Both mistakes must still block their own requests. The independent
+    // command should run under the caller and report both draft locations.
+    let mut config = unit_config(&["/usr/bin/id".to_owned()], Some(60))?;
+    config.push_str(
+        r#"
+[[test.unit.check]]
+name = "later"
+tier = "release"
+command = ["/usr/bin/false"]
+tier_hint = "unused-field-value"
+[[test.draft.check]]
+name = "unfinished"
+tier = "release"
+command = ["/usr/bin/false"]
+requires = ["missing"]
+"#,
+    );
+    world.write_config(&config)?;
+    for request in [
+        json!({"path":world.repo,"test":"draft"}),
+        json!({"path":world.repo,"test":"unit","checks":["later"]}),
+    ] {
+        let refused = world.call("test.start", request)?;
+        ensure!(
+            error_code(&refused) == Some("repository_config_invalid"),
+            "an invalid selected definition was not rejected"
+        );
+    }
+    let started = world.start_fresh(
+        json!({"path":world.repo,"test":"unit","checks":["main"]}),
+        None,
+    )?;
+    let warnings = &started["config_diagnostics"];
+    ensure!(
+        warnings.as_array().is_some_and(|rows| rows.len() == 2)
+            && warnings[0]["field"] == "test.draft.check[0]"
+            && warnings[1]["field"] == "test.unit.check[1]"
+            && !warnings.to_string().contains("unused-field-value"),
+        "focused test omitted a draft error or disclosed its value"
+    );
+    let status = world.wait_run_status(&started, &["passed", "failed"], Duration::from_secs(60))?;
+    ensure!(
+        status["status"] == "passed"
+            && status["proof"] == "selected"
+            && status["readiness_eligible"] == false
+            && status["selection"] == json!(["main"]),
+        "valid focused test did not preserve its selection and evidence"
+    );
+    let tail = world.log_tail(test_run_id(&started)?, "main", "stdout")?;
+    ensure!(
+        response_text(&tail).contains(&format!("uid={}", world.harness.caller_uid)),
+        "focused command did not run under the caller"
+    );
     Ok(())
 }
 
@@ -2062,7 +2115,7 @@ fn case_cancel(world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
-fn case_supersession_latest_start_wins(world: &mut World) -> Result<(), String> {
+fn case_supersession_requires_the_identified_active_run(world: &mut World) -> Result<(), String> {
     let command = fixture_command(
         world,
         &[
@@ -2080,14 +2133,33 @@ fn case_supersession_latest_start_wins(world: &mut World) -> Result<(), String> 
         .ok_or_else(|| "first start omitted run_id".to_owned())?
         .to_owned();
     world.wait_file("active-log-ready", Duration::from_secs(20))?;
-    let second = world.call("test.start", json!({"path": world.repo, "mode":"replace"}))?;
+    world.write_owned("edited-input", "changed during validation")?;
+    for args in [
+        json!({"path": world.repo,"wait_for_slot":false}),
+        json!({"path": world.repo,"checks":["main"],"wait_for_slot":false}),
+    ] {
+        let held = world.call("test.start", args)?;
+        ensure!(
+            error_code(&held) == Some("worktree_busy")
+                && held["error"]["recovery"]["run_id"] == first_id
+                && held["error"]["recovery"]["waitable"] == true,
+            "different input or proof attached to the earlier run"
+        );
+    }
+    let replace = json!({"path": world.repo, "mode":"replace","replace_run_id":first_id});
+    let second = world.call("test.start", replace.clone())?;
     let second_data = data(&second)?;
     let second_id = second_data["run_id"]
         .as_str()
         .ok_or_else(|| "second start omitted run_id".to_owned())?;
     ensure!(
-        second_id != first_id,
-        "supersession reused the prior run id"
+        second_id != first_id && second_data["superseded_run_id"] == first_id,
+        "replacement did not stop the identified run"
+    );
+    let stale = world.call("test.start", replace)?;
+    ensure!(
+        error_code(&stale) == Some("worktree_busy"),
+        "a stale replacement was allowed to displace the successor"
     );
     let units = world.units()?;
     ensure!(units.len() == 1, "supersession left {} units", units.len());
@@ -3861,7 +3933,10 @@ fn case_postgres_removed_on_supersession_and_recovery(world: &mut World) -> Resu
         docker_ids("run", &first_id)?.len() == 1,
         "first PostgreSQL fixture did not start"
     );
-    let second = world.call("test.start", json!({"path": world.repo, "mode":"replace"}))?;
+    let second = world.call(
+        "test.start",
+        json!({"path": world.repo, "mode":"replace","replace_run_id":first_id}),
+    )?;
     let second_data = data(&second)?;
     let second_id = second_data["run_id"]
         .as_str()
@@ -4004,7 +4079,7 @@ fn case_governed_graph_runs_all_ready_checks_and_collects_safe_failures(
         &[],
     )?);
     world.write_config(&config)?;
-    data(&world.call("test.start", json!({"path": world.repo, "mode":"replace"}))?)?;
+    data(&world.call("test.start", json!({"path": world.repo}))?)?;
     wait_fifo_signals(&mut started_files, Duration::from_secs(30))?;
     for file in &mut release_files {
         file.write_all(b"1").map_err(|error| error.to_string())?;
@@ -4053,7 +4128,7 @@ fn case_static_cases_have_isolated_catalogued_streams(world: &mut World) -> Resu
     config.push_str(&command_json(&fixture_command(world, &["case-streams"]))?);
     config.push('\n');
     world.write_config(&config)?;
-    data(&world.call("test.start", json!({"path": world.repo, "mode":"replace"}))?)?;
+    data(&world.call("test.start", json!({"path": world.repo}))?)?;
     let final_status = world.wait_status(&["passed", "failed"], Duration::from_secs(120))?;
     ensure!(final_status["status"] == "passed", "static cases failed");
     let cases = final_status
@@ -4123,7 +4198,7 @@ fn case_event_completed_setup_stays_alive_for_dependent_check(
         &[artifact],
     )?);
     world.write_config(&config)?;
-    data(&world.call("test.start", json!({"path": world.repo, "mode":"replace"}))?)?;
+    data(&world.call("test.start", json!({"path": world.repo}))?)?;
     let final_status = world.wait_status(&["passed", "failed"], Duration::from_secs(120))?;
     ensure!(
         final_status["status"] == "passed",
@@ -4181,7 +4256,7 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         &[],
     )?);
     world.write_config(&config)?;
-    let started = world.start_fresh(json!({"path": world.repo, "mode":"replace"}), None)?;
+    let started = world.start_fresh(json!({"path": world.repo}), None)?;
     let failed = world.wait_run_status(&started, &["failed"], Duration::from_secs(120))?;
     let origin = failed["run_id"]
         .as_str()
@@ -4209,30 +4284,59 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         states == BTreeMap::from([("build", "reused"), ("verify", "failed")]),
         "retry states drifted: {states:?}"
     );
-    world.write_owned("fix.flag", "fixed")?;
-    let stale = world.call(
+    // Removing only the ignored build output leaves the source digest
+    // unchanged. The executor can no longer certify that prerequisite.
+    fs::remove_file(world.repo.join("build.bin")).map_err(|error| error.to_string())?;
+    let rebuilt = world.call(
         "test.retry",
         json!({"path": world.repo, "run_id": origin, "check": "verify"}),
     )?;
+    let rebuilt = world.wait_run_status(data(&rebuilt)?, &["failed"], Duration::from_secs(120))?;
     ensure!(
-        error_code(&stale).is_some()
-            && stale
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| message.to_ascii_lowercase().contains("stale")),
-        "stale retry was not rejected"
+        rebuilt["proof"] == "selected"
+            && rebuilt["readiness_eligible"] == false
+            && rebuilt["fresh_from_run_id"] == origin
+            && rebuilt["origin_run_id"].is_null()
+            && rebuilt["checks"].as_array().is_some_and(|checks| {
+                checks.len() == 2
+                    && checks
+                        .iter()
+                        .any(|row| row["name"] == "build" && row["status"] == "passed")
+                    && checks
+                        .iter()
+                        .any(|row| row["name"] == "verify" && row["status"] == "failed")
+            }),
+        "missing output did not trigger a fresh diagnostic with current prerequisites"
     );
-    let started = world.start_fresh(
-        json!({"path": world.repo, "checks": ["verify"]}),
-        Some(test_run_id(&retry)?),
+    world.write_owned("fix.flag", "fixed")?;
+    let fresh = world.call(
+        "test.retry",
+        json!({"path": world.repo, "run_id": origin, "check": "verify"}),
     )?;
+    let started = data(&fresh)?;
+    ensure!(
+        started["proof"] == "selected"
+            && started["readiness_eligible"] == false
+            && started["fresh_from_run_id"] == origin
+            && started["origin_run_id"].is_null()
+            && started["run_id"] != retry["run_id"],
+        "changed source did not receive a fresh diagnostic selection"
+    );
     let selected =
-        world.wait_run_status(&started, &["passed", "failed"], Duration::from_secs(120))?;
+        world.wait_run_status(started, &["passed", "failed"], Duration::from_secs(120))?;
     ensure!(selected["status"] == "passed", "selected run failed");
     ensure!(selected["proof"] == "selected", "selected proof drifted");
     ensure!(
-        selected["selection"] == json!(["verify"]),
-        "selection drifted"
+        selected["selection"] == json!(["verify"])
+            && selected["fresh_from_run_id"] == origin
+            && selected["readiness_eligible"] == false
+            && selected["checks"]
+                .as_array()
+                .is_some_and(|checks| checks.len() == 2
+                    && checks.iter().all(|row| row["status"] == "passed")
+                    && checks.iter().any(|row| row["name"] == "build")
+                    && checks.iter().any(|row| row["name"] == "verify")),
+        "fresh selection did not rerun the prerequisites and failed check"
     );
     let started = world.start_fresh(json!({"path": world.repo}), Some(test_run_id(&selected)?))?;
     let complete =
@@ -4264,7 +4368,7 @@ fn case_upgrade_drain_rejects_new_starts_and_stop_reason_is_operational(
             attached["attached"] == true && attached["run_id"] == started["run_id"],
             "drain did not preserve access to the accepted run"
         );
-        let refused = world.call("test.start", json!({"path": world.repo, "mode": "replace"}))?;
+        let refused = world.call("test.start", json!({"path": world.repo, "mode": "replace","replace_run_id":started["run_id"],"wait_for_slot":false}))?;
         ensure!(
             error_code(&refused) == Some("tests_draining"),
             "drain did not reject a new start"
@@ -4325,7 +4429,7 @@ fn case_repository_installer_drain_waits_then_restarts_and_reconnects(
             attached["attached"] == true && attached["run_id"] == started["run_id"],
             "installer drain did not preserve the accepted run identity"
         );
-        let refused = world.call("test.start", json!({"path": world.repo, "mode": "replace"}))?;
+        let refused = world.call("test.start", json!({"path": world.repo, "mode": "replace","replace_run_id":started["run_id"],"wait_for_slot":false}))?;
         ensure!(
             error_code(&refused) == Some("tests_draining"),
             "installer drain did not close admission"
@@ -7583,8 +7687,8 @@ fn cases() -> Vec<Case> {
         ),
         ("cancel", case_cancel),
         (
-            "supersession_latest_start_wins",
-            case_supersession_latest_start_wins,
+            "supersession_requires_identified_run",
+            case_supersession_requires_the_identified_active_run,
         ),
         (
             "flooder_is_complete_hash_bound_and_keeps_final_sentinel",

@@ -73,6 +73,21 @@
 - Submit governed dependency-ready work to the configured host-wide
   scheduler. Do not invent local worker limits, fake dependencies, or
   a second capacity controller.
+- Preserve the requested test selection through contention. Attach only
+  when the running test covers the same source, configuration, targets,
+  checks, cases, tier and proof. Recheck at launch. Otherwise use supported
+  waits and resume the original request when the slot opens. Replace work
+  only by intentionally naming the active run. A retry alone never gives
+  permission to stop another run.
+- Validate the shared settings, selected tests and their dependencies.
+  Report independent draft errors separately. Keep full configuration
+  checks available. When retry evidence is stale, run the same valid
+  selection afresh with current prerequisites and preserve the original
+  evidence. Keep diagnostic results separate from complete release proof.
+- Use typed recovery instructions to distinguish replay from a new
+  operation. Refresh stale administrative facts and continue safe work
+  within the original authorization. Preserve the refusal and the original
+  scope. Do not bypass a denied operation or extend a deadline.
 - Make cheap checks that can invalidate expensive downstream evidence real
   success dependencies. An ordinary failure does not cancel safe siblings.
   If the harness cannot express required concurrency, record the missing
@@ -139,9 +154,10 @@ the terminal-result check.
 
 1. Inspect the refusal and its typed recovery guidance, including whether
    independent work is safe, whether the condition is temporary, and which
-   wait operation is supported. A refused launch is not queued work and has
-   no accepted run to await. For example, a Coordinator upgrade or Rust
-   cutover can close test admission while existing accepted runs drain.
+   wait operation is supported. A refusal creates no accepted run. A
+   connected client can still own the original request and wait for a
+   slot. Keep that request open and avoid a second submission. For example,
+   an upgrade can close test admission while accepted runs drain.
 2. Continue independent authorized development, test authoring, source
    review, and permitted static checks while runtime testing is unavailable.
    Keep the affected acceptance checks and source identities explicit in
@@ -159,11 +175,13 @@ the terminal-result check.
    not require a separate runtime event integration. If the service cannot
    accept the wait, use its existing external availability watcher when
    supported; do not invent a source or repeatedly submit refused tests.
-4. After availability returns, read the authoritative state once, reconcile
-   any accepted runs, and submit the deferred checks for the intended source
-   candidate. A refused request must be submitted again after recovery; it
-   will not start by itself. Observe each accepted run through completion,
-   inspect its results, and repair failures before claiming verification.
+4. After availability returns, reconcile accepted runs and any continuing
+   client request. Let a connected client finish its supported wait and
+   resume the original selection. If the caller received a final refusal,
+   follow its recovery guidance for the deferred checks. If a response was
+   lost, check which runs actually started before submitting anything else.
+   Verify each accepted run against the intended source, inspect its final
+   results and repair failures before claiming verification.
 5. A wait deadline or lost connection requires diagnosis, not a completion
    claim or automatic abandonment. Resume a supported wait when recovery is
    still expected and the deadline is justified by current evidence. If

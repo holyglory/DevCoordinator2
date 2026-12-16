@@ -68,11 +68,31 @@ pub(crate) fn local_review_witness(
         .iter()
         .map(|target| &target.worktree_id)
         .collect::<Vec<_>>();
+    let (count, projection) = selection_snapshot(connection, &request.project_id, &ids)?;
+    if count != ids.len() as i64 {
+        return Ok(None);
+    }
+    let input = json(&(
+        "checkout-local-v1",
+        uid,
+        request,
+        bindings,
+        paths,
+        projection,
+    ))?;
+    Ok(Some(crate::storage::hash(input.as_bytes())))
+}
+
+fn selection_snapshot(
+    connection: &Connection,
+    project_id: &str,
+    ids: &[&String],
+) -> Result<(i64, String), DatabaseError> {
     // Compare configuration and exact operator-owned metadata, leaving out
     // refresh timestamps, estimates and unrelated branches/checkouts. Check
     // both the logical source and the actual Git owner (also for archived clones).
     // project_branches.head may be from a different physical clone.
-    let (count, projection) = connection.query_row(
+    connection.query_row(
         "WITH selected AS (
              SELECT c.worktree_id, jsonb_build_array(
                  c.repository_id,c.physical_repository_id,c.absolute_path,c.role,c.protected_role,
@@ -114,21 +134,36 @@ pub(crate) fn local_review_witness(
                 FROM project_repository_memberships WHERE project_id=p.project_id),
              (SELECT jsonb_agg(jsonb_build_array(worktree_id,facts) ORDER BY worktree_id) FROM selected)
          )::text FROM projects p WHERE p.project_id=$1",
-        params![request.project_id, json(&ids)?],
+        params![project_id, json(&ids)?],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-    )?;
-    if count != ids.len() as i64 {
-        return Ok(None);
+    ).map_err(Into::into)
+}
+
+/// Bind each selected checkout to the same project settings and ownership
+/// facts used for local review. A changed sibling cannot authorize this copy
+/// or invalidate a separate group. Keep the comparison private to storage.
+pub(crate) fn checkout_witnesses(
+    connection: &Connection,
+    project_id: &str,
+    ids: &[&String],
+) -> Result<BTreeMap<String, String>, DatabaseError> {
+    let (_, projection) = selection_snapshot(connection, project_id, ids)?;
+    let invalid = || DatabaseError::Domain(conflict("project_changed"));
+    let mut facts: Vec<serde_json::Value> =
+        serde_json::from_str(&projection).map_err(|_| invalid())?;
+    let selected = facts.pop().ok_or_else(invalid)?;
+    let mut hashes = BTreeMap::new();
+    if !selected.is_null() {
+        let settings = crate::storage::hash(json(&(project_id, facts))?.as_bytes());
+        for row in selected.as_array().ok_or_else(invalid)? {
+            let id = row.get(0).and_then(|id| id.as_str()).ok_or_else(invalid)?;
+            let digest = crate::storage::hash(json(&(&settings, row))?.as_bytes());
+            if hashes.insert(id.to_owned(), digest).is_some() {
+                return Err(invalid());
+            }
+        }
     }
-    let input = json(&(
-        "checkout-local-v1",
-        uid,
-        request,
-        bindings,
-        paths,
-        projection,
-    ))?;
-    Ok(Some(crate::storage::hash(input.as_bytes())))
+    Ok(hashes)
 }
 
 impl ProjectService {
@@ -345,7 +380,17 @@ impl ProjectService {
             let removed = job.receipts.iter().any(|receipt| {
                 receipt.artifact_id == target.artifact_id && receipt.status == "removed"
             }) && storage.checkout_target_absent(target)?;
-            if removed {
+            // Polling a running batch must not advance its own reviewed
+            // project revision while another exact item is being checked.
+            if removed
+                && matches!(
+                    job.state,
+                    storage_api::JobState::Completed
+                        | storage_api::JobState::Partial
+                        | storage_api::JobState::Cancelled
+                        | storage_api::JobState::Failed
+                )
+            {
                 self.checkout_record_removed(target, &job.job_id)?;
             }
             targets.push(removal::CheckoutResult {

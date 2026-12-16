@@ -39,6 +39,23 @@ command = ["true"]
     assert_eq!(value["tests"], serde_json::json!(["unit"]));
     assert_eq!(value["deployments"], serde_json::json!([]));
 
+    // The full probe must also reject mistakes outside the default test.
+    let path = temporary.path().join(".devcoordinator.toml");
+    let valid = std::fs::read_to_string(&path).unwrap();
+    for error in ["requires=['undeclared']", "tier_hint='development'"] {
+        let draft = format!(
+            "{valid}\n[[test.draft.check]]\nname='later'\ntier='release'\ncommand=['true']\n{error}\n"
+        );
+        std::fs::write(&path, draft).unwrap();
+        let rejected = Command::new(binary)
+            .arg("--validate-repository-config")
+            .arg(temporary.path())
+            .output()
+            .expect("full configuration probe");
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("test.draft"));
+    }
+
     std::fs::write(
         temporary.path().join(".devcoordinator.toml"),
         "schema = 1\n[test.unit]\ncommand = ['true']\n",

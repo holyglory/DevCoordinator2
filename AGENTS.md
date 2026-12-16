@@ -38,6 +38,12 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   project migration and installer workflow.
 - A dirty, stale, non-main, or non-fast-forward live checkout blocks service
   restart and readiness.
+- For managed cleanup, resolve current IDs and revisions from the registry.
+  Use targeted revalidation for supported artifacts. A delay or unrelated
+  revision can trigger a fresh review of the same safe action. Keep original
+  receipts and deadlines. Never renew expired loss consent. Verify per-item
+  results, keeping dependent resources and requested atomic batches together.
+  Ordinary authorized source changes and file removal use the normal Git workflow.
 
 ## Shared DevCoordinator2 test surface
 
@@ -146,6 +152,11 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 ## Validation
 
 - Run product lint/tests directly from this repository.
+- Exercise test admission and recovery in isolated fixtures. A matching run
+  covers the same source, configuration, selection, tier and proof. Preserve
+  different requests through contention and require explicit replacement of
+  the identified run. Test focused runs with unrelated invalid drafts, stale
+  retry evidence and current dependencies. Full release checks still apply.
 - Before complete skill validation, run the Rust workspace checks and build the
   release `devcoordinator2`, `devcoordinator2-tooling`,
   `devcoordinator2-executor`, and `devcoordinator2-migrate-authority` binaries, including the tooling self-test fixture

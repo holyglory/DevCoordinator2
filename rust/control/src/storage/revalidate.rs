@@ -74,7 +74,7 @@ impl StorageService {
             let job = api::Job {
                 job_id: super::new_id("sj").map_err(DatabaseError::Domain)?, kind: "revalidate".into(),
                 state: api::JobState::Queued, created_at_ms: now, started_at_ms: None, completed_at_ms: None,
-                actor: actor.clone(), plan_id: None, receipts: vec![], reclaimed_bytes: 0,
+                actor: actor.clone(), plan_id: None, refreshed_plan_ids: vec![], receipts: vec![], reclaimed_bytes: 0,
                 unmeasured_items: 0, scan_progress: None, error_code: None,
             };
             let key = input.idempotency_key.clone();
@@ -232,7 +232,7 @@ impl StorageService {
                     };
                     // First measurement after a managed run includes that run's own writes.
                     // Further changes always restart the inactivity period.
-                    if refreshed && record.last_activity_signature != bound.last_activity_signature
+                    if refreshed && bound.activity_changed(&record)
                         && (bound.cargo_build.is_none() || !bound.last_activity_signature.is_empty()) {
                         record.artifact.last_used_at_ms = Some(now);
                     }

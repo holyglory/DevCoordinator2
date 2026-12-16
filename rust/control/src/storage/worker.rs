@@ -1,3 +1,5 @@
+mod cleanup_groups;
+
 use super::{
     StorageService, blocked, conflict, db_error, hash, json,
     model::{Context, Discovery, Repository, atom},
@@ -5,6 +7,7 @@ use super::{
 };
 use crate::database::OptionalExtension;
 use crate::{access::Caller, database::DatabaseError, events::NewEvent};
+use cleanup_groups::GroupOutcome;
 use devcoordinator2_api::{
     ClientKind, ProtocolError,
     results::{OtherOwnedEvent, OwnedEvent},
@@ -753,6 +756,21 @@ impl StorageService {
             if *shutdown.borrow() {
                 break;
             }
+            // Dispatch already accepted requests before unrelated discovery work.
+            if let Ok(jobs) = self.blocking(|service| service.pending_jobs()).await {
+                for (job, uid) in jobs {
+                    if !active.insert(job.job_id.clone()) {
+                        continue;
+                    }
+                    let service = self.clone();
+                    let signal = shutdown.clone();
+                    let id = job.job_id.clone();
+                    workers.spawn(async move {
+                        service.run_job(job, uid, signal).await;
+                        (id, ())
+                    });
+                }
+            }
             if self
                 .discovery_requested
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -812,20 +830,6 @@ impl StorageService {
                 && let Some(deadline) = deadline
             {
                 next_scan = next_scan.min(deadline);
-            }
-            if let Ok(jobs) = self.blocking(|service| service.pending_jobs()).await {
-                for (job, uid) in jobs {
-                    if !active.insert(job.job_id.clone()) {
-                        continue;
-                    }
-                    let service = self.clone();
-                    let signal = shutdown.clone();
-                    let id = job.job_id.clone();
-                    workers.spawn(async move {
-                        service.run_job(job, uid, signal).await;
-                        (id, ())
-                    });
-                }
             }
             let delay = Duration::from_millis(
                 next_scan
@@ -891,22 +895,38 @@ impl StorageService {
 
     async fn run_job(&self, mut job: api::Job, uid: u32, mut shutdown: watch::Receiver<bool>) {
         let run = format!("storage-{}", job.job_id);
-        // Generic storage cleanup shares the job kind. Only a removal from
-        // a retained checkout plan gets a time-sensitive native turn. All
-        // execution-time authorization and expiry checks still apply.
-        let checkout_removal = if job.kind == "cleanup"
+        // A manual cleanup has one expiring plan, regardless of which API
+        // issued it. Automated jobs and already expired plans take ordinary
+        // turns. A priority grant carries no execution authority.
+        let deadline = if job.kind == "cleanup"
             && let Some(id) = job.plan_id.clone()
         {
-            self.blocking(move |service| Ok(service.stored_plan(&id)?.checkout_removal.is_some()))
-                .await
-                .unwrap_or(false)
+            self.blocking(move |service| {
+                service
+                    .database
+                    .read(|c| {
+                        Ok(c.query_row(
+                        "SELECT (plan_json#>>'{public,expires_at_ms}')::bigint FROM storage_plans
+                         WHERE plan_id=$1 AND plan_json#>>'{public,automatic}'='false'",
+                        [id],|r|r.get::<_,u64>(0),
+                    ).optional()?)
+                    })
+                    .map_err(db_error)
+            })
+            .await
+            .unwrap_or(None)
         } else {
-            false
+            None
         };
+        let now = self.now_ms();
         let registration = if job.kind == "checkout_review" {
             self.capacity.register_checkout_review(&run, uid)
-        } else if checkout_removal {
-            self.capacity.register_checkout_removal(&run, uid)
+        } else if let Some(deadline) = deadline.filter(|deadline| *deadline > now) {
+            self.capacity.register_expiring_cleanup(
+                &run,
+                uid,
+                Duration::from_millis(deadline - now),
+            )
         } else {
             self.capacity.register_run(&run, uid)
         };
@@ -1047,6 +1067,10 @@ impl StorageService {
                                 }
                             }
                         }
+                    } else if job.kind == "cleanup" {
+                        Ok(self
+                            .run_cleanup(&run, uid, &id, permit.take(), &mut shutdown)
+                            .await)
                     } else {
                         tokio::task::spawn_blocking(move || {
                             crate::database::maintenance_context(|| service.execute_job(&id))
@@ -1061,8 +1085,10 @@ impl StorageService {
                         })
                     };
                 if !(matches!(result, Ok(Ok(())))
-                    || matches!(job.kind.as_str(), "scan" | "revalidate" | "checkout_review")
-                        && *shutdown.borrow())
+                    || matches!(
+                        job.kind.as_str(),
+                        "scan" | "revalidate" | "checkout_review" | "cleanup"
+                    ) && *shutdown.borrow())
                 {
                     let failed_job = job.clone();
                     let _ = self
@@ -1233,54 +1259,56 @@ impl StorageService {
         self.execute_queued_job_for_fixture(id)
     }
 
-    fn execute_cleanup(&self, job: &api::Job) -> Result<(), ProtocolError> {
-        let plan = self.stored_plan(
-            job.plan_id
-                .as_deref()
-                .ok_or_else(|| blocked("cleanup_plan_missing"))?,
-        )?;
+    fn execute_group(
+        &self,
+        job: &api::Job,
+        review: &super::StoredPlan,
+        plan: &super::StoredPlan,
+    ) -> Result<GroupOutcome, ProtocolError> {
         let selected = plan
             .records
             .iter()
             .map(|r| r.artifact.artifact_id.clone())
             .collect::<Vec<_>>();
-        let _resources = self.lock_resources(&job.job_id, &plan.records)?;
-        let mut failed = BTreeSet::new();
         let prior = self.job(&job.job_id)?;
         // Retain the whole group's private definitions before the first
         // destructive step. Existing files are immutable and reused on restart.
-        for record in &plan.records {
+        for (index, record) in plan.records.iter().enumerate() {
             let state = self.job(&job.job_id)?.state;
             if matches!(state, api::JobState::Cancelling | api::JobState::Cancelled) {
-                return self.finish(&job.job_id, api::JobState::Cancelled, None);
+                return Ok(GroupOutcome::Settled);
             }
             if !prior
                 .receipts
                 .iter()
                 .any(|r| r.artifact_id == record.artifact.artifact_id && r.status == "removed")
+                && let Err(error) = self.backend.save_recovery(record, &job.job_id)
             {
-                self.backend.save_recovery(record, &job.job_id)?;
+                if cleanup_groups::transient(&error) {
+                    return Ok(GroupOutcome::Deferred(error));
+                }
+                self.hold_group(job, plan, Some(cleanup_groups::Hold::item(index, error)))?;
+                return Ok(GroupOutcome::Settled);
             }
         }
         let mut completed_resources = BTreeSet::new();
         for receipt in &prior.receipts {
-            if receipt.status != "removed" {
-                failed.insert(receipt.artifact_id.clone());
-            } else if let Some(r) = plan
-                .records
-                .iter()
-                .find(|r| r.artifact.artifact_id == receipt.artifact_id)
+            if receipt.status == "removed"
+                && let Some(r) = plan
+                    .records
+                    .iter()
+                    .find(|r| r.artifact.artifact_id == receipt.artifact_id)
             {
                 completed_resources.insert(r.resource_key.clone());
             }
         }
-        for original in &plan.records {
+        for (index, original) in plan.records.iter().enumerate() {
             let latest = self.job(&job.job_id)?;
             if matches!(
                 latest.state,
                 api::JobState::Cancelling | api::JobState::Cancelled
             ) {
-                return self.finish(&job.job_id, api::JobState::Cancelled, None);
+                return Ok(GroupOutcome::Settled);
             }
             let id = &original.artifact.artifact_id;
             if latest.receipts.iter().any(|r| r.artifact_id == *id) {
@@ -1291,14 +1319,6 @@ impl StorageService {
             let mut shared_removed = false;
             let mut space_before = None;
             let outcome = (|| {
-                if original
-                    .artifact
-                    .dependencies
-                    .iter()
-                    .any(|id| failed.contains(id))
-                {
-                    return Err(blocked("dependency_failed"));
-                }
                 if original.fingerprint != record.fingerprint
                     || original.resource_key != record.resource_key
                     || original.artifact.revision != record.artifact.revision
@@ -1306,7 +1326,7 @@ impl StorageService {
                     return Err(conflict("artifact_changed"));
                 }
                 let mut context = self.context()?;
-                self.checkout_job_context(&plan, &latest, id, &mut context)?;
+                self.checkout_job_context(review, plan, &latest, id, &mut context)?;
                 if (completed_resources.contains(&record.resource_key)
                     || record
                         .ancestor_keys
@@ -1336,17 +1356,7 @@ impl StorageService {
                         return Ok(());
                     }
                 }
-                for (scope, revision) in &plan.policies {
-                    if self
-                        .policy(api::Scope {
-                            repository_id: (!scope.is_empty()).then_some(scope.clone()),
-                        })?
-                        .revision
-                        != *revision
-                    {
-                        return Err(conflict("policy_changed"));
-                    }
-                }
+                self.cleanup_guard(plan, &mut context)?;
                 if plan.public.automatic
                     && !self
                         .base_artifacts(&BTreeMap::from([(
@@ -1387,9 +1397,7 @@ impl StorageService {
                     // The last checkout deadline and cancellation checks run after
                     // the space probe but before the first unlink. Any space freed
                     // during those checks belongs to other filesystem activity.
-                    if context.checkout_removals.contains_key(id)
-                        && matches!(error.message.as_str(), "plan_expired" | "cleanup_cancelled")
-                    {
+                    if matches!(error.message.as_str(), "plan_expired" | "cleanup_cancelled") {
                         attempted = false;
                         space_before = None;
                     }
@@ -1442,8 +1450,26 @@ impl StorageService {
                         space_change: space_change.clone(),
                     }
                 }
+                // Only an unattempted effect can wait without a receipt.
+                // A failed native effect always retains its partial result.
+                Err(error) if !attempted && cleanup_groups::transient(&error) => {
+                    return Ok(GroupOutcome::Deferred(error));
+                }
+                Err(error)
+                    if !attempted
+                        && matches!(
+                            error.message.as_str(),
+                            "plan_expired"
+                                | "policy_changed"
+                                | "project_changed"
+                                | "artifact_changed"
+                                | "cleanup_cancelled"
+                        ) =>
+                {
+                    self.hold_group(job, plan, Some(cleanup_groups::Hold::item(index, error)))?;
+                    return Ok(GroupOutcome::Settled);
+                }
                 Err(error) => {
-                    failed.insert(id.clone());
                     updated.blockers.push(error.message.clone());
                     updated.artifact.verified_at_ms = None;
                     api::ItemReceipt {
@@ -1481,29 +1507,19 @@ impl StorageService {
                         .min(allocation_bound)
                 })
                 .unwrap_or(0);
-            if receipt.status == "removed" {
+            let removed = receipt.status == "removed";
+            if removed {
                 completed_resources.insert(record.resource_key.clone());
             }
             let current = self.commit_item(&job.job_id, updated, receipt, added)?;
             self.publish(&current, "progress");
+            if !removed {
+                // A failed effect holds every unfinished member of its group.
+                self.hold_group(job, plan, None)?;
+                break;
+            }
         }
-        let latest = self.job(&job.job_id)?;
-        let state = if failed.is_empty() {
-            api::JobState::Completed
-        } else if latest
-            .receipts
-            .iter()
-            .any(|r| matches!(r.status.as_str(), "removed" | "partial"))
-        {
-            api::JobState::Partial
-        } else {
-            api::JobState::Failed
-        };
-        self.finish(
-            &job.job_id,
-            state,
-            (!failed.is_empty()).then(|| "cleanup_has_blocked_items".into()),
-        )
+        Ok(GroupOutcome::Settled)
     }
 
     fn queue_due_cleanup(&self, repository_id: Option<&str>) -> Result<(), ProtocolError> {
@@ -1532,6 +1548,7 @@ impl StorageService {
             }
             let plan = match self.plan_for_repository(
                 api::PlanRequest {
+                    atomic: None,
                     artifact_ids: vec![id],
                     automatic: true,
                     include_persistent_data: true,
@@ -1728,6 +1745,14 @@ impl StorageService {
                     job.state = state;
                     job.error_code = error;
                     job.completed_at_ms.get_or_insert(now);
+                    // A crash after the last receipt leaves no unfinished
+                    // group whose guard could release the previous claim.
+                    if job.kind == "cleanup" {
+                        c.execute(
+                            "DELETE FROM storage_resource_locks WHERE job_id=$1",
+                            [&job.job_id],
+                        )?;
+                    }
                 }
                 c.execute(
                     "UPDATE storage_jobs SET state=$1,job_json=$2 WHERE job_id=$3",
@@ -1748,9 +1773,10 @@ impl StorageService {
                 "finished"
             },
         );
-        if matches!(job.state, api::JobState::Completed)
-            && (job.kind == "legacy_registration"
-                || (job.kind == "cleanup" && job.receipts.iter().any(|r| r.status == "removed")))
+        if (matches!(job.state, api::JobState::Completed) && job.kind == "legacy_registration")
+            || (matches!(job.state, api::JobState::Completed | api::JobState::Partial)
+                && job.kind == "cleanup"
+                && job.receipts.iter().any(|r| r.status == "removed"))
         {
             // Completed removal can release another resource's final consumer.
             // Re-observe those dependencies without retrying a cancelled or
@@ -1898,13 +1924,13 @@ mod tests {
             Err(ProtocolError::new(self.code, self.message))
         }
 
-        fn validate(
+        fn validate_with_worktree_baseline(
             &self,
             _record: &super::super::model::Record,
             _context: &Context,
             _selected: &[String],
-        ) -> Result<(), ProtocolError> {
-            Ok(())
+        ) -> Result<Option<String>, ProtocolError> {
+            Ok(None)
         }
 
         fn validate_disposal_intent(
@@ -2047,6 +2073,79 @@ mod tests {
             .unwrap();
 
         check_cleanup_cancellation(&fixture, &service, &caller);
+        check_final_receipt_recovery(&fixture, &service, &caller);
+    }
+
+    fn check_final_receipt_recovery(fixture: &Fixture, service: &StorageService, caller: &Caller) {
+        use super::super::read_tests::{record, save};
+        let mut item = record("crash-after-last-receipt", service.now_ms());
+        save(service, &item);
+        let plan = service
+            .plan(
+                api::PlanRequest {
+                    artifact_ids: vec![item.artifact.artifact_id.clone()],
+                    atomic: None,
+                    automatic: false,
+                    include_persistent_data: false,
+                },
+                caller,
+            )
+            .unwrap();
+        let job = service
+            .start(
+                api::Start {
+                    plan_id: plan.plan_id,
+                    idempotency_key: "crash-after-last-receipt".into(),
+                },
+                caller,
+            )
+            .unwrap();
+        assert!(service.begin_job(&job.job_id).unwrap().is_some());
+        // A crash after the last committed receipt leaves a durable claim.
+        // Recovery must not repeat removal, replace the receipt or block the
+        // next operation until a second daemon restart.
+        fixture.database.call(|c| {
+            c.execute("INSERT INTO storage_resource_locks (resource_key,job_id,exclusive) VALUES ($1,$2,1)",
+                [&item.resource_key, &job.job_id])?;
+            Ok(())
+        }).unwrap();
+        item.artifact.revision += 1;
+        let receipt = api::ItemReceipt {
+            artifact_id: item.artifact.artifact_id.clone(),
+            status: "blocked".into(),
+            code: Some("active_process".into()),
+            measured_bytes_before: Some(64),
+            removed_at_ms: None,
+            space_change: None,
+        };
+        service
+            .commit_item(&job.job_id, item, receipt.clone(), 0)
+            .unwrap();
+        let restarted = super::super::read_tests::service(fixture);
+        restarted.recover_jobs().unwrap();
+        restarted
+            .execute_queued_job_for_fixture(&job.job_id)
+            .unwrap();
+        let final_job = restarted.job(&job.job_id).unwrap();
+        assert!(matches!(final_job.state, api::JobState::Failed));
+        assert_eq!(
+            json(&final_job.receipts).unwrap(),
+            json(&vec![receipt]).unwrap()
+        );
+        fixture
+            .database
+            .read(|c| {
+                assert!(
+                    !c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM storage_resource_locks WHERE job_id=$1)",
+                        [&job.job_id],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "finished cleanup left its claim behind"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     // A terminal cancellation and every item receipt must survive together,
@@ -2060,6 +2159,7 @@ mod tests {
         let plan = service
             .plan(
                 api::PlanRequest {
+                    atomic: None,
                     artifact_ids: ids.map(String::from).into(),
                     automatic: false,
                     include_persistent_data: false,

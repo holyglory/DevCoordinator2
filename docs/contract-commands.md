@@ -59,11 +59,25 @@ Args:
   defaults to the file's declared default.
 - `checks` (array of unique check names, optional) — diagnostic selection plus
   its transitive prerequisites. Omit for the complete graph.
+- `cases` maps checks to selected cases. `targets` identifies the requested
+  execution targets. Both participate in matching active work.
 - `tier` (`development|pre-merge|release`, optional; default `release`) — the
   cumulative validation tier to run.
+- `mode` defaults to `attach`. Intentional replacement requires both
+  `mode: "replace"` and the current owner's exact `replace_run_id`.
+- `expected_worktree_id` pins the worktree across a wait. If the path now
+  identifies a different checkout, the request stops before launch.
+- `wait_for_slot` defaults to true in CLI and MCP clients. Set it to false
+  for one immediate attempt. `deadline_at` is an absolute RFC 3339 deadline
+  across all waits for the original request.
 
-Omitting `checks` produces proof `complete`; supplying it produces proof
-`selected` and always sets `readiness_eligible` false.
+An unselected graph has `complete` proof. Selecting checks or cases produces
+`selected` proof and sets `readiness_eligible` false. Focused requests validate
+the whole document's syntax, shared settings, selected definitions and all
+effective dependencies. `config_diagnostics` reports unrelated draft errors by
+field and message when present. At most 16 diagnostics are returned, including
+an omission notice if necessary. Errors that affect execution stop the request.
+Full configuration validation still checks all definitions.
 
 Console requests address an exact registered worktree. After the usual caller
 authorization, repository code runs as its registered non-root account, so the
@@ -81,24 +95,43 @@ Result (only after the process exists):
   "test": "unit",
   "requested_tier": "release",
   "readiness_eligible": true,
+  "attached": false,
+  "source_digest": "<launch source digest>",
+  "config_digest": "<launch configuration digest>",
   "status": "running",
   "proof": "complete",
   "selection": [],
   "origin_run_id": null,
   "unit": "devcoordinator2-test-<worktree_id>-<suffix>.service",
-  "summary_path": "<worktree>/.devcoordinator/test/current/summary.json"
+  "summary_ref": "summary.json"
 }
 ```
 
 Errors: `repository_not_found`, `repository_config_invalid`,
 `worktree_busy`, `tests_draining`, `unit_stop_failed`, `test_start_failed`.
 Never `queued`.
-An equivalent active run is returned with `attached: true`. A different active
-run returns `worktree_busy` with attach, wait and explicit replacement choices.
-Pass `mode: "replace"` to retain latest-start-wins deliberately; a replacing
-start includes `superseded_run_id` with that exact active run. Compose
-independent same-worktree checks inside one schema-2 graph rather than
-starting competing named tests.
+The same rules apply to `test.start` and `test.retry`. A reply with
+`attached: true` refers to an equivalent active run. The daemon checks the
+actual worktree, source and configuration digests, test, targets, checks,
+case selection, tier, proof and applicable origin under admission. Earlier
+eligibility covers only the original source. A different request stays
+separate. Compose independent checks inside one schema-2 graph where possible.
+
+The daemon makes one attempt. On supported contention, connected CLI and MCP
+clients preserve the request, resolved test and known worktree identity, wait
+for the identified run or admission and try to launch again within the same
+deadline. The wait holds no worktree slot.
+Before the daemon resolves the checkout, a local client can also hold the
+requested directory open for identity comparison. If the path changes
+while waiting, verify the intended checkout before submitting a new request.
+If the connection drops before dispatch, `test_start_not_connected` allows
+resubmission. If dispatch might have succeeded, `test_start_outcome_unknown`
+requires inspection of `test.status` and the run's selection first.
+
+An immediate caller handles `worktree_busy` with `test.wait` on the reported
+run. For a deliberate replacement, first inspect the run. A changed owner
+invalidates the decision. Only a successful replacement returns the actual
+`superseded_run_id`.
 
 `test.admission.status` reports whether admission is `open` or `draining`,
 the bounded drain or startup recovery reason, lease state and active run IDs.
@@ -186,19 +219,29 @@ the test-level value is the outer watchdog. Neither can produce success.
 
 ## test.retry
 
-Args: `path`, optional `test`, `run_id` of an original completed full run, and
-one failed `check`. Result has the same running shape as `test.start`, with
-`proof: "retry"`, `selection: [check]`, and `origin_run_id` set. The
-target's prerequisite closure runs; a matching process-completed prerequisite
-with declared artifact receipts may be `reused`. Missing, unfinished,
-diagnostic, non-failed, source/config-changed, or artifact-stale origins fail
-before the current slot is changed. A retry never constitutes complete proof.
+Pass `path`, optional `test`, the `run_id` of an original completed full run
+and one failed `check`. The start controls for waiting and intentional
+replacement also apply. A retry alone cannot replace active work.
+
+| Result | Meaning |
+| --- | --- |
+| `proof: "retry"` and `origin_run_id` | Matching evidence permits reuse of completed prerequisites with verified artifact receipts. Other prerequisites run again. |
+| `proof: "selected"` and `fresh_from_run_id` | The old evidence went stale. The same valid selection runs afresh with current prerequisites. No prior result is reused. |
+| Invalid origin or selection | The previous result remains available for diagnosis. Inspect the origin and current definitions before choosing a different selection. |
+
+Both successful paths keep the old evidence and return diagnostic results.
+Release readiness requires a fresh complete passing release graph.
+Missing or corrupt evidence cannot establish a valid selection. Inspect
+`test.history` for `retry_origin_invalid` or `retry_selection_invalid` and
+compare the original request with the current configuration. A failed
+fingerprint comparison on well-formed evidence can trigger a fresh diagnostic.
 
 Registration, start and retry can return `busy` with
 `recovery.state=repository_registration_busy` when the database cannot
 complete the registration or relocation check. No new run has started.
-Retry the same request after the competing transaction finishes. Leave
-the original check, source and run identity intact.
+The connected CLI and MCP clients resume a refused start or retry within
+the original deadline. Other callers can resubmit the same selection when
+the transaction finishes. Leave the original check and run identity intact.
 
 ## test.status
 
