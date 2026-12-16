@@ -19,6 +19,7 @@ import {constants} from 'node:fs';
 import {verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
 import {verifyLiveAgentHub} from './verify-live-agent-hub.mjs';
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
+import {verifyLiveStartup} from './verify-localization.mjs';
 
 const mode=process.env.CONSOLE_VERIFY_MODE||'tickets';
 // Complete formal reports can include the 60-cell journey evidence and are
@@ -181,7 +182,7 @@ async function verifyV3({root,out,source,base,request,check}){
 async function observeNative({root,out,source,base,request,check,target,expectedCommit}){
   const html=await request('/'),pingReply=await request('/api/v3/ping','{}'),ping=JSON.parse(pingReply.body);
   check('native Console HTML is available',html.status===200&&html.type?.startsWith('text/html'));
-  if(target==='console-project-shell')check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
+  if(target==='console-project-shell'||target==='console-startup')check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
   check('installed daemon commit is identified',ping.ok&&/^[a-f0-9]{40}$/.test(ping.data.source_commit)&&(!expectedCommit||ping.data.source_commit===expectedCommit));
   const paths=execFileSync('git',['ls-files','-z','--','console'],{cwd:root,maxBuffer:1048576}).toString().split('\0').filter(file=>file&&!path.basename(file).startsWith('.')&&/\.(html|css|js|mjs|svg|woff2|ttf|pfb|bcmap|wasm|png|ico|json|txt)$/i.test(file)).sort();
   const assets=createHash('sha256').update('devcoordinator2-console-assets-v1\0');
@@ -191,7 +192,7 @@ async function observeNative({root,out,source,base,request,check,target,expected
 }
 
 async function main(){
-if(!['tickets','postgres-v3','projects','agent-hub','project-shell','project-usage'].includes(mode))fail('mode');
+if(!['tickets','postgres-v3','projects','agent-hub','project-shell','project-usage','console-startup'].includes(mode))fail('mode');
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const base=new URL(process.env.CONSOLE_VERIFY_BASE_URL);
@@ -213,11 +214,12 @@ if(mode==='postgres-v3'){
   await verifyV3({root,out,source,base,request,check});
 }else if(mode==='project-shell'){
   await verifyLiveProjectShell({root,out,source,base,request,check,observeNative});
-}else if(mode==='projects'||mode==='agent-hub'||mode==='project-usage'){
+}else if(mode==='projects'||mode==='agent-hub'||mode==='project-usage'||mode==='console-startup'){
   const [verifyJourney,target]={
     projects:[verifyLiveProjects,'project-explorer'],
     'agent-hub':[verifyLiveAgentHub,'agent-hub-console'],
     'project-usage':[verifyLiveProjectUsage,'console-project-usage'],
+    'console-startup':[verifyLiveStartup,'console-startup'],
   }[mode];
   await verifyJourney({root,out,base,request,check,checks});
   await fs.writeFile(path.join(out,'delivery.json'),JSON.stringify(await observeNative({root,out,source,base,request,check,target,expectedCommit:process.env.CONSOLE_VERIFY_SOURCE_COMMIT})),{mode:0o600,flag:'wx'});
@@ -244,4 +246,9 @@ try{
 await fs.writeFile(path.join(out,'journey.json'),JSON.stringify({checks,checked_at_ms:Date.now()},null,2),{mode:0o600,flag:'wx'});console.log(JSON.stringify({checks:checks.length,failures:0}));
 }finally{agent.destroy();}
 }
-main().catch(error=>{if(mode==='postgres-v3'||mode==='project-shell')console.error(JSON.stringify({error:mode==='project-shell'?'project_shell_evidence_refused':'v3_acceptance_refused',stage:error.stage||'native-observation'}));else console.error(error);process.exitCode=1;});
+main().catch(error=>{
+  const code={'postgres-v3':'v3_acceptance_refused','project-shell':'project_shell_evidence_refused','console-startup':'startup_evidence_refused'}[mode];
+  if(code)console.error(JSON.stringify({error:code,stage:error.stage||'native-observation'}));
+  else console.error(error);
+  process.exitCode=1;
+});

@@ -75,6 +75,31 @@
   </div>
 </div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
-
+<script>
+// Keep recovery in the document. One interruption can affect both the early
+// theme script and the deferred entry module, including its static imports.
+(() => {
+  if (!document.documentElement.dataset.theme) {
+    let saved;
+    try { saved = localStorage.getItem('dc2-theme'); } catch {}
+    document.documentElement.dataset.theme = saved === 'light' || saved === 'dark'
+      ? saved : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.getElementById('theme-toggle').disabled = true;
+  }
+  const entry = document.querySelector('script[type="module"][src="/bootstrap.mjs"]');
+  entry.addEventListener('error', () => {
+    const main = document.getElementById('main');
+    if (!main.querySelector(':scope > .skeleton')) return;
+    const message = document.createElement('p');
+    message.textContent = 'The Console could not load. Reload to try again.';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn';
+    retry.textContent = 'Reload';
+    retry.addEventListener('click', () => location.reload());
+    main.replaceChildren(message, retry);
+  }, { once: true });
+})();
+</script>
 </body>
 </html>
