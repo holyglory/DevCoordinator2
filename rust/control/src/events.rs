@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,12 +65,25 @@ pub struct EventService {
 }
 
 struct Dispatcher {
+    // Drop in this order. Disconnecting the only sender wakes the worker
+    // after queued commands, even when the bounded channel was full.
     sender: mpsc::SyncSender<Command>,
+    _scheduler: SchedulerThread,
 }
 
-impl Drop for Dispatcher {
+struct SchedulerThread(Option<thread::JoinHandle<()>>);
+
+impl Drop for SchedulerThread {
     fn drop(&mut self) {
-        let _ = self.sender.send(Command::Stop);
+        // The worker owns a database clone. Return only after it has
+        // released subscriptions and that clone. A visibility callback can
+        // itself release the last handle on the worker, which exits through
+        // the same disconnection path and must never try to join itself.
+        if let Some(worker) = self.0.take()
+            && worker.thread().id() != thread::current().id()
+        {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -78,7 +91,8 @@ impl Drop for Dispatcher {
 pub struct EventSubscription {
     id: u64,
     receiver: Option<oneshot::Receiver<Result<EventWaitResult, ProtocolError>>>,
-    sender: mpsc::SyncSender<Command>,
+    // Waiters may outlive the service. They must not keep its channel open.
+    dispatcher: Weak<Dispatcher>,
 }
 
 impl EventSubscription {
@@ -116,7 +130,9 @@ impl EventSubscription {
 
 impl Drop for EventSubscription {
     fn drop(&mut self) {
-        let _ = self.sender.send(Command::Cancel(self.id));
+        if let Some(dispatcher) = self.dispatcher.upgrade() {
+            let _ = dispatcher.sender.send(Command::Cancel(self.id));
+        }
     }
 }
 
@@ -124,7 +140,6 @@ enum Command {
     Register(Subscription),
     Published,
     Cancel(u64),
-    Stop,
 }
 
 struct Subscription {
@@ -147,7 +162,7 @@ impl EventService {
     pub fn new(database: Database) -> Result<Self, ProtocolError> {
         let (sender, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
         let scheduler_database = database.clone();
-        thread::Builder::new()
+        let scheduler = thread::Builder::new()
             .name("devcoordinator2-event-scheduler".to_owned())
             .spawn(move || scheduler_loop(scheduler_database, receiver))
             .map_err(|error| {
@@ -156,7 +171,10 @@ impl EventService {
             })?;
         Ok(Self {
             database,
-            dispatcher: Arc::new(Dispatcher { sender }),
+            dispatcher: Arc::new(Dispatcher {
+                sender,
+                _scheduler: SchedulerThread(Some(scheduler)),
+            }),
             next_subscription_id: Arc::new(AtomicU64::new(1)),
         })
     }
@@ -226,7 +244,7 @@ impl EventService {
         Ok(EventSubscription {
             id,
             receiver: Some(receiver),
-            sender: self.dispatcher.sender.clone(),
+            dispatcher: Arc::downgrade(&self.dispatcher),
         })
     }
 }
@@ -382,7 +400,6 @@ fn scheduler_loop(database: Database, receiver: mpsc::Receiver<Command>) {
             Some(Command::Cancel(id)) => {
                 subscriptions.remove(&id);
             }
-            Some(Command::Stop) => break,
         }
     }
 }
@@ -1172,15 +1189,63 @@ mod tests {
                 &timestamp(-100),
             ))
             .unwrap();
+        // A subscription can outlive every service handle. Its callback
+        // belongs only to the scheduler and must be released before the
+        // final service drop returns, even while the waiter is still held.
+        let provider: VisibilityProvider = Arc::new(|| Ok(EventVisibility::unrestricted()));
+        let outstanding = Arc::downgrade(&provider);
         let interrupted = service
-            .subscribe(
+            .subscribe_with_visibility(
                 wait(None, vec![filter("interrupted", EventCategory::Health)]),
-                EventVisibility::unrestricted(),
+                provider,
             )
             .unwrap();
+        let last = service.clone();
         drop(service);
+        assert!(
+            outstanding.upgrade().is_some(),
+            "a live service owns the wait"
+        );
+        drop(last);
+        let released = outstanding.upgrade().is_none();
         assert_eq!(
             receive(interrupted).await.unwrap_err().code,
+            ErrorCode::DaemonUnavailable
+        );
+        assert!(
+            released,
+            "shutdown returned while the scheduler still held the wait"
+        );
+
+        // A visibility callback can release the last service owner from
+        // the worker itself. It must still finish evaluation and close
+        // the interrupted wait, without blocking on its own thread.
+        let callback_service = EventService::new(database.clone()).unwrap();
+        let (handoff, owner) = mpsc::sync_channel::<EventService>(1);
+        let owner = Mutex::new(owner);
+        let requester = thread::current().id();
+        let (released, confirmation) = mpsc::channel();
+        let callback_wait = callback_service
+            .subscribe_with_visibility(
+                wait(None, vec![filter("callback", EventCategory::Health)]),
+                Arc::new(move || {
+                    if thread::current().id() != requester {
+                        let last = owner
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(3))
+                            .unwrap();
+                        drop(last);
+                        released.send(()).unwrap();
+                    }
+                    Ok(EventVisibility::unrestricted())
+                }),
+            )
+            .unwrap();
+        handoff.send(callback_service).unwrap();
+        confirmation.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            receive(callback_wait).await.unwrap_err().code,
             ErrorCode::DaemonUnavailable
         );
         let restarted = EventService::new(database).unwrap();
