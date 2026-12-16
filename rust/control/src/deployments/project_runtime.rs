@@ -13,6 +13,8 @@ pub(super) struct ProjectRuntime {
     project: Option<PathBuf>,
     native: PathBuf,
     removal: Option<binding::RemovalProof>,
+    #[cfg(target_os = "linux")]
+    legacy: Option<binding::legacy::Proof>,
 }
 
 impl Deployments {
@@ -76,6 +78,8 @@ impl Deployments {
             project,
             native,
             removal: None,
+            #[cfg(target_os = "linux")]
+            legacy: None,
         })
     }
 
@@ -99,8 +103,17 @@ impl Deployments {
     pub(super) fn verify_runtime_removal(
         &self,
         target: &DeploymentTarget,
+        allow_legacy: bool,
     ) -> Result<ProjectRuntime, ProtocolError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_legacy;
+        #[cfg(target_os = "linux")]
+        let legacy = self.preserve_legacy_runtime(target, allow_legacy)?;
         let mut runtime = self.project_runtime(target)?;
+        #[cfg(target_os = "linux")]
+        {
+            runtime.legacy = legacy;
+        }
         match &runtime.project {
             Some(project) => {
                 runtime.removal = Some(binding::verify_removal(
@@ -112,6 +125,20 @@ impl Deployments {
             None => binding::verify_unmanaged(&runtime.native)?,
         }
         Ok(runtime)
+    }
+
+    pub(super) fn recheck_preserved_runtime(
+        &self,
+        target: &DeploymentTarget,
+        runtime: &ProjectRuntime,
+    ) -> Result<bool, ProtocolError> {
+        #[cfg(target_os = "linux")]
+        if let Some(proof) = &runtime.legacy {
+            self.recheck_legacy_runtime(target, proof)?;
+            return Ok(true);
+        }
+        let _ = (target, runtime);
+        Ok(false)
     }
 
     pub(super) fn cleanup_project_runtime(
@@ -128,6 +155,7 @@ impl Deployments {
                 "deployment project root changed during removal",
             ));
         }
+        self.recheck_preserved_runtime(target, runtime)?;
         let removal = match &runtime.project {
             Some(project) => binding::remove(
                 project,
@@ -146,6 +174,17 @@ impl Deployments {
             }
         };
         match removal {
+            #[cfg(target_os = "linux")]
+            binding::Removal::Native if runtime.legacy.is_some() => {
+                // No recursive cleanup is authorized by a preservation review.
+                // Missing native is the replay of an already completed rmdir.
+                match &runtime.legacy.as_ref().unwrap().native {
+                    Some(native) => self
+                        .files
+                        .cleanup_empty_runtime_files(&target.deployment_id, native),
+                    None => Ok(()),
+                }
+            }
             binding::Removal::Native => self.files.cleanup_runtime_files(&target.deployment_id),
             binding::Removal::EmptyNative(directory) => self
                 .files

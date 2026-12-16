@@ -7636,6 +7636,10 @@ fn cases() -> Vec<Case> {
             project_runtime::managed_deployment_runtime_cross_mount,
         ),
         (
+            "legacy_first_apply_preservation",
+            project_runtime::legacy_first_apply_preservation,
+        ),
+        (
             "exact_candidate_keeps_data_route_and_rollback",
             case_exact_candidate_keeps_data_route_and_rollback,
         ),

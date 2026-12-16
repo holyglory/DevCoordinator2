@@ -3,6 +3,9 @@ use super::*;
 use devcoordinator2_control::deployment_state::DeploymentStore;
 use std::os::fd::AsRawFd;
 
+#[path = "project_runtime/legacy.rs"]
+mod legacy;
+
 const SLUG: &str = "runtime-fixture";
 
 pub(super) struct Runtime {
@@ -327,7 +330,7 @@ fn check_storage_mounts(world: &World) -> Result<StorageMounts, String> {
     Ok(mounts)
 }
 
-pub(super) fn managed_deployment_runtime_cross_mount(world: &mut World) -> Result<(), String> {
+fn start_cross_mount(world: &mut World) -> Result<(), String> {
     world.stop_daemon(false)?;
     fs::create_dir(world.state.join("projects")).map_err(|e| e.to_string())?;
     let policy_directory = world.base.join("sandbox-etc/devcoordinator2");
@@ -349,7 +352,16 @@ pub(super) fn managed_deployment_runtime_cross_mount(world: &mut World) -> Resul
     );
     // These are service-private mounts, removed by the existing stop-daemon
     // cleanup. No additional host bind or alternate removal path is installed.
+    Ok(())
+}
+
+pub(super) fn managed_deployment_runtime_cross_mount(world: &mut World) -> Result<(), String> {
+    start_cross_mount(world)?;
     managed_deployment_runtime(world)
+}
+
+pub(super) fn legacy_first_apply_preservation(world: &mut World) -> Result<(), String> {
+    legacy::first_apply_preservation(world)
 }
 
 pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {
