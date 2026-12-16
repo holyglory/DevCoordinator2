@@ -171,29 +171,62 @@ fn names(dir: &File) -> Result<Vec<OsString>, ProtocolError> {
     Ok(result)
 }
 
-pub fn measure(path: &Path) -> Result<Measurement, ProtocolError> {
-    let fd = open_directory(path)?;
-    let meta = fd
-        .metadata()
-        .map_err(|_| unavailable("directory_metadata_unavailable"))?;
-    let mut value = Measurement {
-        device: meta.dev(),
-        inode: meta.ino(),
-        bytes: 0,
+fn entry_digest(parent: u64, name: &[u8], stat: &unix::Stat) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"storage-directory-v1\0");
+    digest.update(parent.to_be_bytes());
+    // Include inode, owner, mode, size, link count, mtime and ctime. Restoring
+    // the old mtime after a write does not restore the inode's change time.
+    for field in hardlinks::snapshot(stat) {
+        digest.update(field.to_be_bytes());
+    }
+    digest.update(name);
+    digest.finalize().into()
+}
+
+fn observe_entry(value: &mut Measurement, parent: u64, name: &[u8], stat: &unix::Stat) {
+    // The incremental walk reads filesystem order and the full walk sorts
+    // names. Sum the name-bound SHA-256 values modulo 2^256 so both produce
+    // one order-independent result with constant extra memory per walk.
+    if let Some(total) = &mut value.directory_baseline {
+        let mut carry = 0u16;
+        for (byte, added) in total.iter_mut().zip(entry_digest(parent, name, stat)) {
+            let sum = u16::from(*byte) + u16::from(added) + carry;
+            *byte = sum as u8;
+            carry = sum >> 8;
+        }
+    }
+}
+
+fn measure_root(fd: &File) -> Result<Measurement, ProtocolError> {
+    let stat = unix::fstat(fd).map_err(|_| unavailable("directory_metadata_unavailable"))?;
+    Ok(Measurement {
+        device: stat.st_dev,
+        inode: stat.st_ino,
+        bytes: u64::try_from(stat.st_blocks)
+            .map_err(|_| unavailable("invalid_allocated_size"))?
+            .saturating_mul(512),
         newest_modified_ns: 0,
         entries: 0,
         nested_git: false,
         protected_metadata: false,
         multiply_linked: false,
-    };
-    walk_measure(&fd, 0, &mut value, &mut HashSet::new())?;
+        directory_baseline: Some(entry_digest(0, b"", &stat)),
+    })
+}
+
+pub fn measure(path: &Path) -> Result<Measurement, ProtocolError> {
+    let fd = open_directory(path)?;
+    let mut value = measure_root(&fd)?;
+    let mut seen = HashSet::from([(value.device, value.inode)]);
+    walk_measure(&fd, 0, &mut value, &mut seen)?;
     Ok(value)
 }
 
 /// A scan-owned, fd-relative traversal. A scheduler may retain this cursor
 /// between turns without rescanning earlier directory entries.
 pub struct MeasurementCursor {
-    stack: Vec<(File, Dir, usize)>,
+    stack: Vec<(File, Dir, usize, u64)>,
     seen: HashSet<(u64, u64)>,
     value: Measurement,
     links: Option<hardlinks::LinkClosure>,
@@ -202,27 +235,14 @@ pub struct MeasurementCursor {
 impl MeasurementCursor {
     pub fn new(path: &Path) -> Result<Self, ProtocolError> {
         let directory = open_directory(path)?;
-        let own = directory
-            .metadata()
-            .map_err(|_| unavailable("directory_metadata_unavailable"))?;
+        let value = measure_root(&directory)?;
         let entries =
             Dir::read_from(&directory).map_err(|_| unavailable("directory_read_failed"))?;
-        let mut seen = HashSet::new();
-        seen.insert((own.dev(), own.ino()));
         Ok(Self {
-            stack: vec![(directory, entries, 0)],
-            seen,
+            stack: vec![(directory, entries, 0, value.inode)],
+            seen: HashSet::from([(value.device, value.inode)]),
             links: None,
-            value: Measurement {
-                device: own.dev(),
-                inode: own.ino(),
-                bytes: own.blocks().saturating_mul(512),
-                newest_modified_ns: 0,
-                entries: 0,
-                nested_git: false,
-                protected_metadata: false,
-                multiply_linked: false,
-            },
+            value,
         })
     }
 
@@ -235,7 +255,7 @@ impl MeasurementCursor {
         let started = std::time::Instant::now();
         let mut visited = 0;
         while visited < max_entries.max(1) && (visited == 0 || started.elapsed() < budget) {
-            let Some((directory, entries, depth)) = self.stack.last_mut() else {
+            let Some((directory, entries, depth, parent)) = self.stack.last_mut() else {
                 if let Some(proof) = &self.links {
                     proof.validate()?;
                 }
@@ -263,6 +283,7 @@ impl MeasurementCursor {
             if stat.st_dev != self.value.device {
                 return Err(blocked("unexpected_filesystem"));
             }
+            observe_entry(&mut self.value, *parent, bytes, &stat);
             self.value.newest_modified_ns = self
                 .value
                 .newest_modified_ns
@@ -303,7 +324,7 @@ impl MeasurementCursor {
                     if let Some(proof) = &mut self.links {
                         proof.directory(&child, &stat)?;
                     }
-                    self.stack.push((child, entries, child_depth));
+                    self.stack.push((child, entries, child_depth, own.ino()));
                 }
                 unix::FileType::RegularFile | unix::FileType::Symlink => {
                     if let Some(proof) = &mut self.links {
@@ -363,6 +384,7 @@ fn walk_measure(
         if st.st_dev != out.device {
             return Err(blocked("unexpected_filesystem"));
         }
+        observe_entry(out, own.ino(), name.as_encoded_bytes(), &st);
         out.newest_modified_ns = out
             .newest_modified_ns
             .max(i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec));
@@ -917,7 +939,7 @@ mod cursor_tests {
             .join("dependency-1023/module-23.js")
             .metadata()
             .unwrap();
-        remove_generated_tree(&package, expected, |identities| {
+        remove_generated_tree(&package, expected, None, |identities| {
             assert_eq!(
                 identities.len(),
                 1 + directories * (1 + files_per_directory)
@@ -965,7 +987,7 @@ mod cursor_tests {
         }
         std::fs::hard_link(deps.join("part-0.o"), deps.join("alias.o")).unwrap();
         let expected = identity(&target).unwrap();
-        remove_generated_tree(&target, expected, |identities| {
+        remove_generated_tree(&target, expected, None, |identities| {
             assert_eq!(identities.len(), count + 5);
             Ok(())
         })
@@ -989,21 +1011,21 @@ mod cursor_tests {
         let expected = identity(&target).unwrap();
         let held = File::open(&alias).unwrap();
         let stat = held.metadata().unwrap();
-        let result = remove_generated_tree(&target, expected, |identities| {
+        let result = remove_generated_tree(&target, expected, None, |identities| {
             assert!(identities.contains(&(stat.dev(), stat.ino())));
             Err(blocked("active_process"))
         });
         assert_eq!(result.unwrap_err().message, "active_process");
         drop(held);
         let external = temp.path().join("outside");
-        let result = remove_generated_tree(&target, expected, |_| {
+        let result = remove_generated_tree(&target, expected, None, |_| {
             std::fs::hard_link(&alias, &external).unwrap();
             Ok(())
         });
         assert_eq!(result.unwrap_err().message, "external_alias");
         assert!(first.exists() && second.exists() && alias.exists() && external.exists());
         std::fs::remove_file(external).unwrap();
-        let result = remove_generated_tree(&target, expected, |_| {
+        let result = remove_generated_tree(&target, expected, None, |_| {
             std::fs::write(&alias, b"new output").unwrap();
             Ok(())
         });
@@ -1012,7 +1034,7 @@ mod cursor_tests {
 
         let protected = deps.join("auth.json");
         File::create(&protected).unwrap();
-        let result = remove_generated_tree(&target, expected, |_| Ok(()));
+        let result = remove_generated_tree(&target, expected, None, |_| Ok(()));
         assert_eq!(
             result.unwrap_err().message,
             "protected_source_or_credentials"
@@ -1052,6 +1074,8 @@ mod cursor_tests {
             assert!(turns < 100);
         };
         assert!(turns > 10);
+        assert!(bounded.directory_baseline.is_some());
+        assert_eq!(bounded.directory_baseline, complete.directory_baseline);
         assert_eq!(
             (bounded.bytes, bounded.entries, bounded.newest_modified_ns),
             (

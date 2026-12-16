@@ -675,11 +675,29 @@ pub struct RepositoryStatus {
     pub current_test: Option<CurrentTest>,
 }
 
+/// A configuration error outside the requested checks and their dependencies.
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestConfigDiagnostic {
+    pub field: String,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestStarted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_diagnostics: Vec<TestConfigDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub case_selection: BTreeMap<String, Vec<String>>,
+    /// Digests at launch. A later source edit requires a separate run.
+    pub source_digest: String,
+    pub config_digest: String,
+    /// The failed origin of a fresh selection. No retry evidence was reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_from_run_id: Option<String>,
     pub run_id: String,
     pub repository_id: String,
     pub worktree_id: String,
@@ -983,6 +1001,8 @@ pub struct TestSummary {
     pub proof: ProofKind,
     pub selection: Vec<String>,
     pub origin_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_from_run_id: Option<String>,
     pub requested_tier: crate::params::ValidationTier,
     pub readiness_eligible: bool,
     pub check_report_ref: String,

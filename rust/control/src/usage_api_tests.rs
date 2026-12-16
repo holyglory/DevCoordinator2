@@ -1,5 +1,5 @@
 use super::*;
-use crate::usage_api_fixture::{KEY, capability, response};
+use crate::usage_api_fixture::{KEY, MovingClock, capability, response};
 
 impl crate::automation_test_support::Fixture {
     // Read the producer before any Coordinator aggregation. Use the same
@@ -1331,7 +1331,13 @@ fn headline_parser_rejects_rich_deferred_and_wrong_scope_or_provenance_confusion
         directory.path(),
         &directory.path().join("home"),
         Some(cap),
-        |params| headline_response(params, 20),
+        |params| {
+            let mut answer = headline_response(params, 20);
+            if params["expectedSnapshot"].is_string() {
+                answer["snapshot"]["generation"] = json!(8);
+            }
+            answer
+        },
     );
     assert_eq!(
         CollectorApi::default()
@@ -1348,6 +1354,37 @@ fn headline_parser_rejects_rich_deferred_and_wrong_scope_or_provenance_confusion
             .as_deref(),
         Some("api_contract_unsupported"),
         "rich validation never accepts headline nulls"
+    );
+    let api = CollectorApi::default();
+    let views = intervals::CollectionViews::default();
+    let read = |key: &str, end| {
+        api.collection_headline(
+            &peer.source,
+            &views,
+            key,
+            10,
+            end,
+            Instant::now() + API_BUDGET,
+        )
+    };
+    read(KEY, 20).unwrap();
+    let other = KEY.replace('b', "c");
+    assert_eq!(
+        read(&other, 21).err().as_deref(),
+        Some("api_snapshot_inconsistent")
+    );
+    assert_eq!(
+        read(&other, 20).err().as_deref(),
+        Some("api_snapshot_inconsistent"),
+        "echoing the requested watermark cannot disguise a different generation"
+    );
+    let socket = peer.source.api_socket.as_ref().unwrap();
+    std::fs::rename(socket, directory.path().join("original.sock")).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    assert_eq!(
+        read(KEY, 20).err().as_deref(),
+        Some("api_socket_identity_mismatch"),
+        "a new socket cannot reuse the opening repository's cached result"
     );
 }
 
@@ -2349,16 +2386,6 @@ fn cold_waiter_hints_are_bounded_expire_and_preserve_source_isolation() {
         "expired waiters must release the revalidation turn"
     );
     assert!(api.0.0.lock().unwrap().cold_waiters.is_empty());
-}
-
-struct MovingClock(Arc<std::sync::atomic::AtomicU64>);
-impl crate::platform::Clock for MovingClock {
-    fn now_utc(&self) -> time::OffsetDateTime {
-        time::OffsetDateTime::from_unix_timestamp_nanos(
-            i128::from(self.0.load(std::sync::atomic::Ordering::SeqCst)) * 1_000_000,
-        )
-        .unwrap()
-    }
 }
 
 #[test]

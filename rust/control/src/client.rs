@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::{Instant, sleep, timeout};
 
+mod start;
+
 pub async fn call(
     socket_path: &Path,
     operation: impl Into<String>,
@@ -20,6 +22,25 @@ pub async fn call(
     client: ClientContext,
 ) -> Result<ResponseEnvelope, ProtocolError> {
     let operation = operation.into();
+    if matches!(operation.as_str(), "test.start" | "test.retry") {
+        if params["wait_for_slot"] == false {
+            return call_once(socket_path, operation, params, client)
+                .await
+                .map_err(start::uncertain_outcome);
+        }
+        let definition = devcoordinator2_api::operation(&operation).expect("known test operation");
+        (definition.validate_params)(&params)?;
+        return start::submit(socket_path, operation, params, client).await;
+    }
+    call_once(socket_path, operation, params, client).await
+}
+
+async fn call_once(
+    socket_path: &Path,
+    operation: String,
+    params: Value,
+    client: ClientContext,
+) -> Result<ResponseEnvelope, ProtocolError> {
     let definition = devcoordinator2_api::operation(&operation)
         .ok_or_else(|| ProtocolError::new(ErrorCode::OperationUnknown, "unknown operation"))?;
     (definition.validate_params)(&params)?;
@@ -45,17 +66,28 @@ pub async fn call(
             .await;
         }
         Ok(Err(error)) => {
-            return Err(ProtocolError::new(
+            let failed = ProtocolError::new(
                 ErrorCode::DaemonUnavailable,
                 format!("cannot reach daemon at {}", socket_path.display()),
             )
-            .with_detail(error.to_string()));
+            .with_detail(error.to_string());
+            if matches!(request.operation.as_str(), "test.start" | "test.retry")
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                )
+            {
+                return Err(start::not_connected(failed, &request.operation));
+            }
+            return Err(failed);
         }
         Err(_) => {
-            return Err(ProtocolError::new(
-                ErrorCode::DaemonUnavailable,
-                "daemon connection timed out",
-            ));
+            let failed =
+                ProtocolError::new(ErrorCode::DaemonUnavailable, "daemon connection timed out");
+            if matches!(request.operation.as_str(), "test.start" | "test.retry") {
+                return Err(start::not_connected(failed, &request.operation));
+            }
+            return Err(failed);
         }
     };
     let mut encoded = serde_json::to_vec(&request).map_err(|error| {
@@ -574,6 +606,60 @@ mod tests {
         assert!(recovery.waitable);
         assert_eq!(recovery.run_id.as_deref(), Some("accepted-run"));
         assert_eq!(recovery.options[0].operation.as_deref(), Some("test.wait"));
+    }
+
+    #[tokio::test]
+    async fn a_lost_test_start_reply_requires_inspection_and_never_resubmits() {
+        let temporary = tempfile::tempdir().unwrap();
+        let socket = temporary.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        for operation in ["test.start", "test.retry"] {
+            let mut params = serde_json::json!({"path":temporary.path()});
+            if operation == "test.retry" {
+                params["run_id"] = "t20261212T073106Z-a7cb24".into();
+                params["check"] = "unit".into();
+            }
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut raw = String::new();
+                BufReader::new(stream).read_line(&mut raw).await.unwrap();
+                let request: RequestEnvelope = serde_json::from_str(&raw).unwrap();
+                assert_eq!(request.operation, operation);
+                // Closing after the request was read gives the client no
+                // information about whether the launch was accepted.
+            };
+            let (response, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    call(&socket, operation, params, ClientContext::default()),
+                    server
+                )
+            })
+            .await
+            .unwrap();
+            let guidance = response.unwrap_err().recovery.unwrap();
+            assert_eq!(
+                guidance.state.as_deref(),
+                Some("test_start_outcome_unknown")
+            );
+            assert!(!guidance.retryable && !guidance.waitable);
+            assert_eq!(
+                guidance.options[0].operation.as_deref(),
+                Some("test.status")
+            );
+        }
+        drop(listener);
+        let error = call(
+            &socket,
+            "test.start",
+            serde_json::json!({"path":temporary.path()}),
+            ClientContext::default(),
+        )
+        .await
+        .unwrap_err();
+        let guidance = error.recovery.unwrap();
+        assert_eq!(guidance.state.as_deref(), Some("test_start_not_connected"));
+        assert!(guidance.retryable && !guidance.waitable);
+        assert_eq!(guidance.options[0].operation.as_deref(), Some("test.start"));
     }
 
     async fn delayed_reply(

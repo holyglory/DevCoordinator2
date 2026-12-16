@@ -84,6 +84,9 @@ async function verifyProjectNavigation({page,browser,base,cookieFor,check}) {
     assert.equal(await page.locator('#nav a[data-view=sketches], #nav [data-view=test-capacity], #nav [data-view=test-retention], #nav [data-view=agent-settings]').count(),0);
     assert.match(await page.locator('#nav-storage').innerText(),/Host storage/i);
     await page.locator('#nav a[data-view=admin]').click();
+    // The loading placeholder already has this heading while the previous
+    // project's rail is still on screen. Check the settled destination.
+    await page.locator('main:not([aria-busy]) #test-capacity-open').waitFor();
     await page.locator('main h1').filter({hasText:'Administration'}).waitFor();
     assert.equal(await page.locator('[data-project-list]:visible, [data-project-view]:visible').count(),0);
   }, page);
@@ -332,11 +335,23 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     } finally {release();await page.unroute('**/api/v3/event.wait',holdEvents);}
   },page);
   if (fixture.native) {
-    await check('Operator removes a remotely preserved temporary checkout through Console',async()=>{
+    // Keep each real removal in its own session. An unfinished dialog must
+    // stay in that case's evidence without intercepting later interactions.
+    async function checkRemoval(name, identity, worktreeId, run) {
       const context=await browser.newContext({viewport:{width:1487,height:1058}});
       try {
-        await context.addCookies([cookieFor('operator@example.test')]);const p=await context.newPage();p.setDefaultTimeout(30000);
-        await p.goto(`${route}?checkout=${fixture.safe_worktree_id}`);await p.locator('[data-pe-remove]').click();
+        await context.addCookies([cookieFor(identity)]);
+        const p=await context.newPage();
+        p.setDefaultTimeout(30000);
+        await check(name,async()=>{
+          await p.goto(`${route}?checkout=${worktreeId}`);
+          await p.locator(`[data-project-explorer][data-pe-checkout="${worktreeId}"] [data-pe-remove]`).click();
+          await run(p);
+        },p);
+      } finally {await context.close();}
+    }
+    await checkRemoval('Operator removes a remotely preserved temporary checkout through Console',
+      'operator@example.test',fixture.safe_worktree_id,async p=>{
         await p.locator('.pe-removal-dialog[data-removal-result=ready]').waitFor();
         const started=p.waitForResponse(r=>r.url().endsWith('/api/v3/project.checkout.remove.start'));
         await p.locator('.pe-removal-dialog [data-start]').click();const reply=await(await started).json();assert.equal(reply.ok,true);
@@ -345,10 +360,9 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
         const result=await call('project.checkout.remove.job',{project_id:id,job_id:reply.data.job.job_id},'operator@example.test');
         assert.equal(result.targets.find(t=>t.worktree_id===fixture.safe_worktree_id).fully_removed,true);
         assert.ok(await fs.stat(fixture.primary));
-      } finally {await context.close();}
-    });
-    await check('Dirty local data requires the explicit administrator approval shown in Console',async()=>{
-      await page.goto(`${route}?checkout=${fixture.dirty_worktree_id}`);await page.locator('[data-pe-remove]').click();
+      });
+    await checkRemoval('Dirty local data requires the explicit administrator approval shown in Console',
+      'owner@example.test',fixture.dirty_worktree_id,async page=>{
       const dialog=page.locator('.pe-removal-dialog[data-removal-result=review]');await dialog.waitFor();
       assert.match(await dialog.innerText(),/Local data may be lost/);
       await page.locator('.pe-removal-dialog footer [data-close]').click();assert.ok(await fs.stat(fixture.dirty));
@@ -362,7 +376,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       const result=await call('project.checkout.remove.job',{project_id:id,job_id:job.data.job.job_id});
       assert.equal(result.targets.find(t=>t.worktree_id===fixture.dirty_worktree_id).fully_removed,true);
       assert.match(await fs.readFile(path.join(fixture.primary,'unsaved-notes.txt'),'utf8'),/must survive/);
-    },page);
+    });
   }
   for (const theme of ['light','dark']) for(const width of [390,760,927,1050,1440,1487]) await check(`Project explorer ${theme} ${width}: visible tree and no horizontal page overflow`,async()=>{
     await page.setViewportSize({width,height:width===1487?1058:900});await page.emulateMedia({colorScheme:theme});

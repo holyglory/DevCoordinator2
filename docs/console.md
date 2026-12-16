@@ -106,6 +106,12 @@ language. The Console starts the application only after these files load.
 Unversioned assets revalidate using ETags rather than remaining immutable for an
 hour. The document's versioned asset requests also bypass caches populated by
 the earlier caching policy, so a normal refresh can load the redesigned code.
+The gateway can reuse compressed bytes for a bounded set of Console scripts
+and styles. It checks read access and the current file before replying,
+including on conditional and header-only requests. The validator covers
+the release, the file identity and the chosen encoding. Replacing a file
+while preserving its size and modification time invalidates its old tag.
+Concurrent requests for one unchanged representation can share compression.
 
 ## Destinations
 

@@ -60,7 +60,11 @@ pub(super) fn run_fixture_test(world: &World, nested: &Path) {
                 targets: vec![],
                 cases: Default::default(),
                 tier: devcoordinator2_api::params::ValidationTier::Development,
-                mode: devcoordinator2_api::params::StartMode::Replace,
+                mode: devcoordinator2_api::params::StartMode::Attach,
+                replace_run_id: None,
+                expected_worktree_id: None,
+                wait_for_slot: true,
+                deadline_at: None,
             },
             &world.caller,
         )

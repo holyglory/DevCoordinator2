@@ -186,7 +186,8 @@ impl GitProbe {
             WORKTREE_LIST_OUTPUT_LIMIT
         } else if matches!(
             args,
-            ["ls-files", "--stage", "-z"]
+            INDEX_FLAGS
+                | ["ls-files", "--stage", "-z"]
                 | ["ls-tree", "-r", "-z", "--full-tree", _]
                 | ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
                 | [
@@ -1479,6 +1480,10 @@ fn git_state_probed(
         context,
         probe,
     )?;
+    let flags = probe.observed(path, INDEX_FLAGS, context, "checkout_index_unverified")?;
+    if index_needs_review(&flags, Some(&source_scope)) {
+        source_scope.manual_losses.insert("masked_tracked_files");
+    }
     source_scope.opaque_log_owner = opaque_log_owner;
     let linked_proof = if let Some(roster) = linked_roster {
         // Preserve the selected local, tracking and remote refs exactly.

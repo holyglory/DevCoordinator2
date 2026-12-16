@@ -471,19 +471,42 @@ impl TestAdmission {
     /// Serialize starts for one worktree before entering the global drain gate.
     /// Waiting uses a condition variable and never a polling timer.
     pub fn start_guard_for(&self, worktree_id: &str) -> Result<StartGuard<'_>, AdmissionError> {
+        self.start_guard_with(self.worktree_guard(worktree_id, None)?)
+    }
+
+    /// Keep a worktree's launch and input checks together without holding the
+    /// global drain lock while fingerprinting a potentially large repository.
+    pub(crate) fn worktree_guard(
+        &self,
+        worktree_id: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<WorktreeStartPermit<'_>>, AdmissionError> {
         let mut active = self
             .worktree_starts
             .lock()
             .map_err(|_| AdmissionError::StatePoisoned)?;
-        while active.contains(worktree_id) {
+        if let Some(deadline) = deadline {
+            let (remaining, _) = self
+                .worktree_changed
+                .wait_timeout_while(
+                    active,
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                    |active| active.contains(worktree_id),
+                )
+                .map_err(|_| AdmissionError::StatePoisoned)?;
+            active = remaining;
+            if active.contains(worktree_id) {
+                return Ok(None);
+            }
+        } else {
             active = self
                 .worktree_changed
-                .wait(active)
+                .wait_while(active, |active| active.contains(worktree_id))
                 .map_err(|_| AdmissionError::StatePoisoned)?;
         }
         active.insert(worktree_id.to_owned());
         drop(active);
-        self.start_guard_with(Some(WorktreeStartPermit {
+        Ok(Some(WorktreeStartPermit {
             admission: self,
             worktree_id: worktree_id.to_owned(),
         }))
@@ -612,18 +635,7 @@ impl Drop for WorktreeStartPermit<'_> {
     }
 }
 
-impl<'a> StartGuard<'a> {
-    pub(crate) fn release_global(self) -> Option<WorktreeStartPermit<'a>> {
-        let Self {
-            worktree,
-            state,
-            file_lock,
-            ..
-        } = self;
-        drop(file_lock);
-        drop(state);
-        worktree
-    }
+impl StartGuard<'_> {
     pub fn started(&mut self, run_id: &str, unit: &str) -> Result<(), AdmissionError> {
         self.admission.started_locked(&mut self.state, run_id, unit)
     }

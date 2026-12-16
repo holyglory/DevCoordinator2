@@ -76,6 +76,14 @@ pub struct Record {
     pub retention_eligible: bool,
     #[serde(default)]
     pub ignored_review: Option<IgnoredReview>,
+    /// Opaque hash of the bound worktree's HEAD, branch, upstream and
+    /// published history. Old observations cannot supply a missing proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_baseline: Option<String>,
+    /// Generated directory or generic worktree membership and inode metadata.
+    /// A missing historical observation never permits automatic renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_baseline: Option<[u8; 32]>,
     /// Effective build manifest plus its tracked Next.js project inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_output_baseline: Option<String>,
@@ -84,6 +92,15 @@ pub struct Record {
 }
 
 impl Record {
+    /// Adding the first directory proof on a routine scan does not change
+    /// an older, still-valid explicit review. Renewal separately requires
+    /// that the original plan already held the proof.
+    pub(super) fn activity_changed(&self, observed: &Self) -> bool {
+        self.last_activity_signature != observed.last_activity_signature
+            || self.directory_baseline.is_some()
+                && self.directory_baseline != observed.directory_baseline
+    }
+
     /// Standard Next builds were historically inventoried with an unknown effect.
     /// Only a previously approved repository worktree may acquire the typed proof.
     pub(super) fn approved_legacy_next(&self) -> bool {
@@ -99,16 +116,20 @@ impl Record {
             && self.disposal_approved
     }
 
-    pub(super) fn can_bind_legacy_next(&self, observed: &Self) -> bool {
-        self.approved_legacy_next()
-            && observed.next_output_baseline.is_some()
+    /// Compare against the approved output even when the producer's manifest
+    /// is not yet verifiable. Size and mtime alone cannot prove continuity.
+    pub(super) fn same_legacy_next_output(&self, observed: &Self) -> bool {
+        self.directory_baseline.is_some()
+            && self.artifact.kind == observed.artifact.kind
+            && self.artifact.group_id == observed.artifact.group_id
+            && self.discovered_effect == observed.discovered_effect
             && self.locator == observed.locator
             && self.artifact.artifact_id == observed.artifact.artifact_id
             && self.resource_key == observed.resource_key
             && self.artifact.repository_id == observed.artifact.repository_id
             && self.private_aliases == observed.private_aliases
             && !self.last_activity_signature.is_empty()
-            && self.last_activity_signature == observed.last_activity_signature
+            && !self.activity_changed(observed)
     }
 }
 
@@ -125,6 +146,15 @@ pub struct StoredPlan {
     pub public: api::CleanupPlan,
     pub records: Vec<Record>,
     pub policies: BTreeMap<String, u64>,
+    /// Only the same trusted local operator can request automatic revalidation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_uid: Option<u32>,
+    /// Per-artifact repository, worktree and configured-root ownership.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_witnesses: BTreeMap<String, String>,
+    /// A comparison issued inside a cleanup job cannot be started separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_id: Option<String>,
     #[serde(default)]
     pub(crate) checkout_removal: Option<super::lifecycle::CheckoutPlanData>,
 }
@@ -159,6 +189,8 @@ pub struct Context {
     /// Earlier exact removals proved by this job's durable item receipts.
     pub(crate) checkout_removed: BTreeSet<String>,
     pub(crate) checkout_sampled_at: Option<std::time::Instant>,
+    /// Time left on the exact generic cleanup plan at the last live checks.
+    pub(crate) cleanup_deadline: Option<(std::time::Instant, u64)>,
     /// Nonroot execution identities proven for the selected archived independent clones.
     pub(crate) archived_clone_owners: BTreeMap<PathBuf, u32>,
     pub(crate) scan_pass: Option<super::scan_pages::ScanPass>,

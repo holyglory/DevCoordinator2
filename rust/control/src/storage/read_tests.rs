@@ -59,6 +59,8 @@ pub(super) fn record(id: &str, now: u64) -> Record {
         retention_eligible: false,
         ignored_review: None,
         next_output_baseline: None,
+        worktree_baseline: None,
+        directory_baseline: None,
         cargo_build: None,
     }
 }
@@ -555,6 +557,7 @@ fn native_storage_pages_match_current_safety_without_loading_the_catalog() {
     let plan = |id: &str| {
         service.plan(
             api::PlanRequest {
+                atomic: None,
                 artifact_ids: vec![id.into()],
                 automatic: false,
                 include_persistent_data: true,
@@ -596,11 +599,42 @@ fn native_storage_pages_match_current_safety_without_loading_the_catalog() {
             .map(|item| item.artifact_id)
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([
-            volume.artifact.artifact_id,
+            volume.artifact.artifact_id.clone(),
             backing.artifact.artifact_id,
-            child.artifact.artifact_id
+            child.artifact.artifact_id.clone()
         ])
     );
+
+    // A held member must prevent the dependent volume from being removed.
+    // An independent cache in the same request should still make progress.
+    child.artifact.protected = true;
+    let safe = record("independent-cache", now);
+    save(&service, &child);
+    save(&service, &safe);
+    let mixed = service
+        .plan(
+            api::PlanRequest {
+                atomic: None,
+                artifact_ids: vec![
+                    volume.artifact.artifact_id.clone(),
+                    safe.artifact.artifact_id.clone(),
+                ],
+                automatic: false,
+                include_persistent_data: true,
+            },
+            &caller,
+        )
+        .unwrap();
+    assert!(mixed.ready, "{mixed:?}");
+    assert_eq!(mixed.reclaimable_bytes, 64);
+    assert_eq!(mixed.items.len(), 4);
+    for item in &mixed.items {
+        assert_eq!(
+            item.blockers.is_empty(),
+            item.artifact_id == safe.artifact.artifact_id,
+            "{item:?}"
+        );
+    }
 
     // Registration historically updates JSON ownership before another scan
     // repairs the old scalar column. Reads must follow the recorded owner.

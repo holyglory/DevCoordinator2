@@ -339,6 +339,7 @@ impl CheckoutFixture {
     fn review_checkout_with_current_owners(&self) -> removal::ReviewJob {
         self.review(
             removal::Plan {
+                atomic: None,
                 project_id: "product".into(),
                 idempotency_key: format!(
                     "fixture-review-{}",
@@ -622,6 +623,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
     let scan = fixture.storage.job(&scan.job_id).unwrap();
     let review = fixture.review(
         removal::Plan {
+            atomic: None,
             project_id: "product".into(),
             idempotency_key: "review-after-large-relocation".into(),
             expected_project_revision: 1,
@@ -1026,6 +1028,7 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
     .unwrap();
     let inaccessible = fixture.review(
         removal::Plan {
+            atomic: None,
             project_id: "product".into(),
             idempotency_key: format!(
                 "fixture-review-{}",
@@ -1197,6 +1200,7 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
             .unwrap();
         assert_eq!(completed.job_id, job.job.job_id);
         assert_eq!(completed.plan_id.as_ref(), Some(&plan.plan_id));
+        assert!(completed.refreshed_plan_ids.is_empty());
         assert_eq!(original.public.created_at_ms, plan.created_at_ms);
         assert_eq!(original.public.expires_at_ms, plan.expires_at_ms);
         assert_eq!(completed.created_at_ms, admitted_at);
@@ -1850,6 +1854,7 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
     own_fixture_tree(corrupt.fixture._temporary.path());
     let review = corrupt.review(
         removal::Plan {
+            atomic: None,
             project_id: "product".into(),
             idempotency_key: "corrupt-native-object-review".into(),
             expected_project_revision: 1,
@@ -1921,6 +1926,7 @@ fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan
     fixture
         .review(
             removal::Plan {
+                atomic: None,
                 project_id: "product".into(),
                 idempotency_key: format!(
                     "fixture-review-{}",
@@ -2212,7 +2218,15 @@ fn reviewed_siblings_still_reject_external_membership_branch_and_archive_changes
                 .any(|t| t.worktree_id == "second-checkout" && !t.fully_removed)
         );
         if change == "archive" {
-            assert!(!fixture.checkout.exists());
+            // Approval binds the whole selection. A late change to its loss
+            // evidence must hold even the clean sibling before the first unlink.
+            assert!(fixture.checkout.join("source.txt").is_file());
+            assert_eq!(result.job.receipts.len(), 2);
+            assert!(
+                result.job.receipts.iter().all(|receipt| {
+                    receipt.status == "blocked" && receipt.removed_at_ms.is_none()
+                })
+            );
             assert_eq!(fs::read_to_string(&archive).unwrap(), "new evidence");
             assert!(
                 result
@@ -2793,6 +2807,7 @@ fn queued_review(fixture: &CheckoutFixture, key: &str) -> removal::ReviewJob {
         .service
         .checkout_remove_plan(
             removal::Plan {
+                atomic: None,
                 project_id: "product".into(),
                 idempotency_key: key.into(),
                 expected_project_revision: 1,
@@ -2890,6 +2905,7 @@ fn pending_review_exact_project_and_source_authorization_precedes_status_and_can
         .service
         .checkout_remove_plan(
             removal::Plan {
+                atomic: None,
                 project_id: "product".into(),
                 idempotency_key: "administrator-absolute-review".into(),
                 expected_project_revision: 1,
@@ -3739,6 +3755,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         .find(|row| row.absolute_path.as_deref() == fixture.checkout.to_str())
         .expect("registered real feature checkout");
     let request = removal::Plan {
+        atomic: None,
         project_id: project.clone(),
         idempotency_key: "review-after-pure-refresh".into(),
         expected_project_revision: u64::from(loaded.project.revision),
@@ -4114,3 +4131,6 @@ mod expired_database_tests;
 
 #[path = "review_throughput_tests.rs"]
 mod review_throughput_tests;
+
+#[path = "safe_recovery_tests.rs"]
+mod safe_recovery_tests;

@@ -438,6 +438,10 @@ pub struct RetireRepository {
 pub struct StartTest {
     #[schemars(length(min = 1))]
     pub path: String,
+    /// Require the worktree identified by an earlier admission attempt.
+    #[serde(default)]
+    #[schemars(regex(pattern = r"^w[0-9a-f]{16}$"))]
+    pub expected_worktree_id: Option<String>,
     #[serde(default)]
     pub test: Option<String>,
     #[serde(default)]
@@ -451,6 +455,19 @@ pub struct StartTest {
     pub tier: ValidationTier,
     #[serde(default)]
     pub mode: StartMode,
+    /// Required for mode=replace. Never stop a different owner of the slot.
+    #[serde(default)]
+    pub replace_run_id: Option<String>,
+    /// CLI and MCP continue this unstarted request using passive waits.
+    #[serde(default = "wait_for_test_slot")]
+    pub wait_for_slot: bool,
+    /// Absolute RFC 3339 admission deadline, shared by every continuation.
+    #[serde(default)]
+    pub deadline_at: Option<String>,
+}
+
+fn wait_for_test_slot() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -488,12 +505,27 @@ fn release_tier() -> ValidationTier {
 pub struct RetryTest {
     #[schemars(length(min = 1))]
     pub path: String,
+    /// Require the worktree identified by an earlier admission attempt.
+    #[serde(default)]
+    #[schemars(regex(pattern = r"^w[0-9a-f]{16}$"))]
+    pub expected_worktree_id: Option<String>,
     #[serde(default)]
     pub test: Option<String>,
     #[schemars(length(min = 1))]
     pub run_id: String,
     #[schemars(length(min = 1))]
     pub check: String,
+    #[serde(default)]
+    pub mode: StartMode,
+    /// ID of the active run to replace, distinct from the failed origin.
+    #[serde(default)]
+    pub replace_run_id: Option<String>,
+    /// CLI and MCP continue this unstarted request using passive waits.
+    #[serde(default = "wait_for_test_slot")]
+    pub wait_for_slot: bool,
+    /// Absolute RFC 3339 admission deadline, shared by every continuation.
+    #[serde(default)]
+    pub deadline_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, JsonSchema, PartialEq, Serialize, Deserialize)]

@@ -11,8 +11,9 @@ Rust daemon can link the same core without migrating the evidence format.
 
 The existing `.devcoordinator/test/current/` directory remains disposable
 control state. It contains the current plan, environment handoff, scratch,
-summary, and executor report and is removed only by the established
-latest-start-wins lifecycle.
+summary and executor report. An attachment leaves it intact. A new run can
+retire it only after the previous run finishes or an intentional replacement
+of the identified owner verifies that the old workload has stopped.
 
 Complete logs are written once, directly to stable caller-owned storage:
 

@@ -307,7 +307,11 @@ fn frozen_qa_reference_journey(historic: bool) {
         targets: Vec::new(),
         cases: Default::default(),
         tier: devcoordinator2_api::params::ValidationTier::Development,
-        mode: devcoordinator2_api::params::StartMode::Replace,
+        mode: devcoordinator2_api::params::StartMode::Attach,
+        replace_run_id: None,
+        expected_worktree_id: None,
+        wait_for_slot: true,
+        deadline_at: None,
     };
     write_owned(data.join("hold-qa"), "hold only this fixture QA reader\n");
     lifecycle.start(start.clone(), &world.caller).unwrap();

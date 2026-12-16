@@ -262,11 +262,18 @@ impl ReconcileCursor {
                         record.artifact.last_used_at_ms = Some(self.now);
                     }
                     if let Some(old) = self.existing.get(&record.artifact.artifact_id) {
+                        // A scan during local config edits must not copy the
+                        // approval onto changed files before a later clean
+                        // scan can authenticate the build manifest.
+                        let next_identity_changed = if old.approved_legacy_next() {
+                            !old.same_legacy_next_output(record)
+                        } else {
+                            old.next_output_baseline != record.next_output_baseline
+                                && (old.next_output_baseline.is_some() || old.disposal_approved)
+                        };
                         if old.artifact.removed_at_ms.is_some()
                             || old.resource_key != record.resource_key
-                            || (old.next_output_baseline != record.next_output_baseline
-                                && (old.next_output_baseline.is_some() || old.disposal_approved)
-                                && !old.can_bind_legacy_next(record))
+                            || next_identity_changed
                         {
                             record.artifact.revision = old.artifact.revision + 1;
                             record.artifact.observed_since_ms = self.now;
@@ -302,7 +309,8 @@ impl ReconcileCursor {
                                 s != "ownership_unknown" && s != "disposal_not_authorized"
                             });
                         }
-                        if old.last_activity_signature != record.last_activity_signature {
+                        let activity_changed = old.activity_changed(record);
+                        if activity_changed {
                             record.artifact.last_used_at_ms = Some(self.now);
                         } else {
                             record.artifact.last_used_at_ms = record
@@ -312,7 +320,8 @@ impl ReconcileCursor {
                         }
                         let changed = old.fingerprint != record.fingerprint
                             || old.ancestor_keys != record.ancestor_keys
-                            || old.last_activity_signature != record.last_activity_signature
+                            || activity_changed
+                            || old.worktree_baseline != record.worktree_baseline
                             || old.blockers != record.blockers
                             || old.artifact.dependencies != record.artifact.dependencies;
                         record.artifact.revision = old.artifact.revision + u64::from(changed);

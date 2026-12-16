@@ -43,7 +43,7 @@ use crate::docker::{DockerCli, DockerControl, ExactContainerId, ManagedLabelCont
 use crate::metrics_source::{HostMetricSource, MetricSource};
 use crate::platform::{Clock, HostMonotonicClock, HostRandom, MonotonicClock, RandomSource};
 use crate::repository::{Registry, resolve_worktree};
-use crate::repository_config::{TestSpec, load_composed_test_spec, load_test_spec};
+use crate::repository_config::TestSpec;
 use crate::systemd::{SystemdCli, SystemdControl, TransientUnitSpec, UnitProcess};
 use crate::test_admission::{AdmissionError, TestAdmission, WorktreeStartPermit};
 use crate::test_command::{HostTestCommand, TestCommand};
@@ -51,9 +51,13 @@ use crate::test_containers::{ContainerProtection, TestContainerService};
 use crate::test_databases::{DatabasePool, FixtureRun, add_shared_phases};
 use crate::test_logs::TestLogService;
 use crate::test_state::{
-    ENV_FILE, PLAN_FILE, PreparedRun, RetryEvidence, TestRunStore, api_tier, executor_tier,
-    initial_summary, terminal_status,
+    ENV_FILE, PLAN_FILE, RetryEvidence, TestRunStore, api_tier, executor_tier, initial_summary,
+    terminal_status,
 };
+use launch::RunCoverage;
+pub(crate) use launch::changed_worktree;
+
+mod launch;
 
 const CHECK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const LAUNCH_VERIFY: Duration = Duration::from_secs(10);
@@ -132,9 +136,7 @@ struct RunHandle {
     fixtures: Arc<FixtureRun>,
     work: Option<devcoordinator2_api::work_context::WorkAttribution>,
     run_id: String,
-    test: String,
-    targets: Vec<String>,
-    case_selection: BTreeMap<String, Vec<String>>,
+    coverage: RunCoverage,
     unit: String,
     worktree_id: String,
     worktree: PathBuf,
@@ -144,10 +146,6 @@ struct RunHandle {
     client: String,
     started_at: String,
     started_mono: f64,
-    proof: ProofKind,
-    selection: Vec<String>,
-    origin_run_id: Option<String>,
-    requested_tier: ValidationTier,
     current: File,
     stdout_bytes: Arc<AtomicU64>,
     stderr_bytes: Arc<AtomicU64>,
@@ -648,45 +646,35 @@ impl TestLifecycle {
                 "test and target composition are separate modes",
             ));
         }
-        self.start_inner(
-            &params.path,
-            params.test.as_deref(),
-            &params.checks,
-            executor_tier(params.tier),
-            None,
-            &params.targets,
-            &params.cases,
-            caller,
-            params.mode,
-        )
+        self.start_inner(params, None, caller)
     }
 
     pub fn retry(&self, params: RetryTest, caller: &Caller) -> Result<TestStarted, ProtocolError> {
         self.start_inner(
-            &params.path,
-            params.test.as_deref(),
-            std::slice::from_ref(&params.check),
-            ValidationTier::Release,
-            Some((&params.run_id, &params.check)),
-            &[],
-            &BTreeMap::new(),
+            StartTest {
+                path: params.path,
+                expected_worktree_id: params.expected_worktree_id,
+                test: params.test,
+                checks: vec![params.check],
+                cases: BTreeMap::new(),
+                targets: Vec::new(),
+                tier: devcoordinator2_api::params::ValidationTier::Release,
+                mode: params.mode,
+                replace_run_id: params.replace_run_id,
+                wait_for_slot: params.wait_for_slot,
+                deadline_at: params.deadline_at,
+            },
+            Some(&params.run_id),
             caller,
-            devcoordinator2_api::params::StartMode::Replace,
         )
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     fn start_inner(
         &self,
-        path: &str,
-        test_name: Option<&str>,
-        requested: &[String],
-        mut requested_tier: ValidationTier,
-        retry: Option<(&str, &str)>,
-        requested_targets: &[String],
-        requested_cases: &BTreeMap<String, Vec<String>>,
+        params: StartTest,
+        retry_run_id: Option<&str>,
         caller: &Caller,
-        mode: devcoordinator2_api::params::StartMode,
     ) -> Result<TestStarted, ProtocolError> {
         if caller.uid == 0 {
             return Err(ProtocolError::new(
@@ -694,70 +682,119 @@ impl TestLifecycle {
                 "repository code never runs as root; call as a non-root account",
             ));
         }
+        launch::validate_replacement(&params)?;
+        let deadline = params
+            .deadline_at
+            .as_deref()
+            .map(crate::request_deadline::parse_deadline)
+            .transpose()?;
+        launch::check_deadline(deadline)?;
         if *self.inner.recovering.borrow() {
             return Err(admission_error(AdmissionError::TestsDraining {
                 reason: RECOVERY_REASON.into(),
             }));
         }
+        let operation = if retry_run_id.is_some() {
+            "test.retry"
+        } else {
+            "test.start"
+        };
         let requester_uid = caller.uid;
-        let (registered, execution_uid, execution_gid) = self.execution_source(path, caller)?;
-        if retry.is_some() && requested.len() != 1 {
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                "retry and explicit check selection are separate modes",
-            ));
+        // Check a continuation before registration as well as after it. A
+        // rebound path must not implicitly register or run a different tree.
+        if let Some(expected) = &params.expected_worktree_id {
+            let (_, observed) = self.resolve(&params.path, caller)?;
+            if expected != &observed {
+                return Err(changed_worktree());
+            }
         }
+        let (registered, execution_uid, execution_gid) =
+            self.execution_source(&params.path, caller)?;
+        if params
+            .expected_worktree_id
+            .as_ref()
+            .is_some_and(|id| id != &registered.worktree_id)
+        {
+            return Err(changed_worktree());
+        }
+        let execution = (execution_uid, execution_gid);
         let worktree = PathBuf::from(&registered.worktree_path);
+        // No contender can enter between resolving this worktree's inputs,
+        // deciding which run owns the slot and publishing an accepted launch.
+        // Leave the global drain lock free during source and receipt checks.
+        let admission = &self.inner.admission;
+        let permit = if params.wait_for_slot {
+            admission.worktree_guard(&registered.worktree_id, deadline.map(|at| at.into_std()))
+        } else {
+            admission.try_worktree_guard(&registered.worktree_id)
+        }
+        .map_err(admission_error)?;
+        launch::check_deadline(deadline)?;
+        let _launch_guard = permit.ok_or_else(launch::launch_in_progress)?;
         self.inner
             .registry
             .ensure_test_input_execution_available(&worktree)?;
-        if mode == devcoordinator2_api::params::StartMode::Attach {
-            // An already accepted run remains attachable while admission is
-            // draining. This preserves its identity for inspection and wait
-            // operations without admitting a new run through the drain gate.
-            if let Some(active) = self.active_started(&registered.worktree_id, test_name)? {
-                return Ok(active);
-            }
-            let admission = self
-                .inner
-                .admission
-                .start_guard_for(&registered.worktree_id)
-                .map_err(admission_error)?;
-            let active = self.active_started(&registered.worktree_id, test_name)?;
-            drop(admission);
-            if let Some(active) = active {
-                return Ok(active);
-            }
+        if params.replace_run_id.is_some() || self.current_handle(&registered.worktree_id).is_none()
+        {
+            drop(self.inner.admission.start_guard().map_err(|error| {
+                launch::scoped(
+                    admission_error(error),
+                    &registered,
+                    operation,
+                    params.test.as_deref(),
+                )
+            })?);
         }
-        let restored = retry
-            .map(|(run_id, _)| self.inner.store.find_evidence(&worktree, run_id))
-            .transpose()
-            .map_err(state_start_error)?
-            .flatten();
-        let pending_origin = if let Some((run_id, _)) = retry {
-            self.inner
-                .store
-                .read_current_summary(&worktree)
-                .map_err(state_start_error)?
-                .filter(|summary| summary.run_id == run_id)
+        let origin = retry_run_id
+            .map(|run_id| {
+                self.retry_origin(&worktree, run_id, execution)
+                    .and_then(|origin| launch::validate_origin(origin, params.test.as_deref()))
+                    .map_err(|error| launch::invalid_retry_origin(error, run_id))
+            })
+            .transpose()?;
+        let requested_tier = origin.as_ref().map_or_else(
+            || executor_tier(params.tier),
+            |origin| origin.requested_tier,
+        );
+        let targets = origin
+            .as_ref()
+            .map_or(params.targets.as_slice(), |origin| &origin.targets);
+        let cases = origin
+            .as_ref()
+            .map_or(&params.cases, |origin| &origin.case_selection);
+        // An omitted test on retry refers to the failed named test, even if a
+        // new default has been chosen since. Compositions retain every target.
+        let test_name = if targets.is_empty() {
+            origin
+                .as_ref()
+                .map(|origin| origin.test.as_str())
+                .or(params.test.as_deref())
         } else {
             None
         };
-        let targets = restored
-            .as_ref()
-            .map(|evidence| evidence.targets.as_slice())
-            .or_else(|| {
-                pending_origin
-                    .as_ref()
-                    .map(|summary| summary.targets.as_slice())
-            })
-            .unwrap_or(requested_targets);
-        let specification = if targets.is_empty() {
-            load_test_spec(&worktree, test_name)
-        } else {
-            load_composed_test_spec(&worktree, targets)
-        }
-        .map_err(config_error)?;
+        let requested = &params.checks;
+        let invalid_selection = |error| launch::invalid_retry_selection(error, origin.as_ref());
+        let (specification, config_diagnostics) =
+            crate::repository_config::load_requested_test_spec(
+                &worktree,
+                test_name,
+                targets,
+                requested,
+                cases,
+                requested_tier,
+            )
+            .map_err(|error| invalid_selection(config_error(error)))?;
+        let scoped = |error| {
+            launch::scoped(
+                error,
+                &registered,
+                operation,
+                specification
+                    .targets
+                    .is_empty()
+                    .then_some(specification.name.as_str()),
+            )
+        };
         let resolve = |name: &String| {
             specification
                 .check_aliases
@@ -765,15 +802,6 @@ impl TestLifecycle {
                 .cloned()
                 .unwrap_or_else(|| name.clone())
         };
-        let cases = restored
-            .as_ref()
-            .map(|evidence| &evidence.case_selection)
-            .or_else(|| {
-                pending_origin
-                    .as_ref()
-                    .map(|summary| &summary.case_selection)
-            })
-            .unwrap_or(requested_cases);
         let case_selection = cases
             .iter()
             .map(|(check, cases)| (resolve(check), cases.clone()))
@@ -799,8 +827,6 @@ impl TestLifecycle {
                 .validate_case_selection(cases)
                 .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error.to_string()))?;
         }
-        let retry_check = retry.map(|(_, check)| resolve(&check.to_owned()));
-        let retry = retry.map(|(run, _)| (run, retry_check.as_deref().expect("retry selection")));
         let mut selections = requested.iter().map(resolve).collect::<Vec<_>>();
         for check in case_selection.keys() {
             if !selections.contains(check) {
@@ -814,77 +840,9 @@ impl TestLifecycle {
                 "Rust governed-test executor is unavailable; build the locked release target before starting tests",
             ));
         }
-        let source_digest = self
-            .inner
-            .command
-            .source_digest(
-                &self.inner.executor,
-                &worktree,
-                execution_uid,
-                execution_gid,
-            )
-            .map_err(command_start_error)?;
-        let origin = if let Some((run_id, check)) = retry {
-            let mut origin = self
-                .inner
-                .store
-                .find_evidence(&worktree, run_id)
-                .map_err(state_start_error)?;
-            if origin.is_none()
-                && let Some(summary) = self
-                    .inner
-                    .store
-                    .read_current_summary(&worktree)
-                    .map_err(state_start_error)?
-                && summary.run_id == run_id
-                && summary.status != TestStatus::Running
-                && let Some(current) = self
-                    .inner
-                    .store
-                    .open_current(&worktree)
-                    .map_err(state_start_error)?
-                && let Some(report) = self.inner.store.read_report(&current).map_err(|_| {
-                    ProtocolError::new(
-                        ErrorCode::TestStartFailed,
-                        "retained check report cannot establish retry evidence",
-                    )
-                })?
-                && report.run_id == run_id
-                && report.test == summary.test
-                && api_proof(report.proof) == summary.proof
-                && report.selection == summary.selection
-                && report.origin_run_id == summary.origin_run_id
-                && api_tier(report.requested_tier) == summary.requested_tier
-            {
-                self.inner
-                    .store
-                    .record_evidence(
-                        &worktree,
-                        &report,
-                        &summary.status,
-                        summary.work.as_ref(),
-                        execution_uid,
-                        execution_gid,
-                    )
-                    .map_err(state_start_error)?;
-                origin = self
-                    .inner
-                    .store
-                    .find_evidence(&worktree, run_id)
-                    .map_err(state_start_error)?;
-            }
-            let origin = origin.ok_or_else(|| {
-                ProtocolError::new(
-                    ErrorCode::TestStartFailed,
-                    format!("no completed evidence for run {run_id}"),
-                )
-            })?;
-            validate_retry(&origin, run_id, check, &specification, &source_digest)?;
-            requested_tier = origin.requested_tier;
-            Some(origin)
-        } else {
-            None
-        };
+        if let Some(origin) = origin.as_ref() {
+            validate_retry(origin, &requested[0], &specification).map_err(invalid_selection)?;
+        }
         if requested.iter().collect::<HashSet<_>>().len() != requested.len() {
             return Err(ProtocolError::new(
                 ErrorCode::ParamsInvalid,
@@ -909,7 +867,8 @@ impl TestLifecycle {
         let selected = if shared_requested && normal_requested.is_empty() {
             Vec::new()
         } else {
-            selected_closure(&specification.checks, &normal_requested, requested_tier)?
+            selected_closure(&specification.checks, &normal_requested, requested_tier)
+                .map_err(invalid_selection)?
         };
         for check in &selected {
             for case in check.cases.iter().flatten() {
@@ -940,46 +899,112 @@ impl TestLifecycle {
             execution_gid,
         )?;
 
+        // Inventory can block on systemd. Fingerprint only after it
+        // returns and leave the global drain gate open for other worktrees.
+        self.check_worktree_units(&registered.worktree_id)?;
+        let source_digest = self
+            .inner
+            .command
+            .source_digest(
+                &self.inner.executor,
+                &worktree,
+                execution_uid,
+                execution_gid,
+            )
+            .map_err(command_start_error)?;
+        let mut coverage = RunCoverage {
+            test: specification.name.clone(),
+            targets: specification.targets.clone(),
+            case_selection,
+            requested_tier,
+            selection: requested.to_vec(),
+            proof: if requested.is_empty() {
+                ProofKind::Complete
+            } else {
+                ProofKind::Selected
+            },
+            source_digest,
+            config_digest: specification.config_digest.clone(),
+            origin_run_id: None,
+            fresh_from_run_id: None,
+        };
+        let mut reused = BTreeMap::new();
+        if let Some(origin) = &origin {
+            if let Some(receipts) =
+                self.reusable_prerequisites(origin, &coverage, &selected, &worktree, execution)?
+            {
+                coverage.proof = ProofKind::Retry;
+                coverage.origin_run_id = Some(origin.run_id.clone());
+                reused = receipts;
+            } else {
+                coverage.fresh_from_run_id = Some(origin.run_id.clone());
+            }
+        }
+        // The configuration may itself be ignored by Git. Check it explicitly
+        // after fingerprinting and validating any reusable prerequisites.
+        if origin.is_some() && self.current_handle(&registered.worktree_id).is_some() {
+            // Receipt checking may take longer than fingerprinting the
+            // source. Neither attach nor replace using the pre-check digest.
+            self.verify_launch_inputs(&worktree, &coverage, execution)
+                .map_err(scoped)?;
+        } else if crate::repository_config::test_config_digest(&worktree).map_err(config_error)?
+            != coverage.config_digest
+        {
+            return Err(scoped(launch::changed_inputs()));
+        }
+        launch::check_deadline(deadline)?;
+        if params.replace_run_id.is_none()
+            && let Some(started) = self.attach(
+                &registered,
+                &coverage,
+                execution,
+                operation,
+                &config_diagnostics,
+            )?
+        {
+            // No new work is admitted by attaching, even during a drain.
+            return Ok(started);
+        }
+        // Validate the complete plan before an explicit replacement can
+        // stop the named owner or discard the current directory.
+        let run_id = self.run_id()?;
+        let mut plan = self.build_plan(
+            &specification,
+            &selected,
+            &run_id,
+            &worktree,
+            &coverage,
+            reused,
+        )?;
+        let shared_fixtures = add_shared_phases(&mut plan, &specification)
+            .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error))?;
+        plan.validate()
+            .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error.to_string()))?;
         let mut admission = self
             .inner
             .admission
-            .start_guard_for(&registered.worktree_id)
-            .map_err(admission_error)?;
+            .start_guard()
+            .map_err(|error| scoped(admission_error(error)))?;
+        launch::check_deadline(deadline)?;
         self.inner
             .store
             .check_start_storage(&worktree)
             .map_err(state_start_error)?;
-        let superseded_run_id = self.supersede_prior(&worktree, &registered.worktree_id)?;
-        let run_id = self.run_id()?;
+        let superseded_run_id = self.supersede_prior(
+            &worktree,
+            &registered.worktree_id,
+            params.replace_run_id.as_deref(),
+        )?;
         let prepared = self
             .inner
             .store
             .prepare(&worktree, &run_id, execution_uid, execution_gid)
             .map_err(state_start_error)?;
-        let proof = if retry.is_some() {
-            ProofKind::Retry
-        } else if requested.is_empty() {
-            ProofKind::Complete
-        } else {
-            ProofKind::Selected
-        };
         let started_at = self.timestamp()?;
         let client = client_name(caller);
-        let mut summary = initial_summary(
-            &run_id,
-            &specification.name,
-            &started_at,
-            requester_uid,
-            &client,
-            proof,
-            requested.to_vec(),
-            retry.map(|value| value.0.to_owned()),
-            requested_tier,
-        );
+        let mut summary = coverage.summary(&run_id, &started_at, requester_uid, &client);
         summary.execution_uid = (requester_uid != execution_uid).then_some(execution_uid);
         summary.work = caller.work.clone();
-        summary.targets = specification.targets.clone();
-        summary.case_selection = case_selection.clone();
         self.inner
             .store
             .prepare_log_metadata(&worktree, &summary, execution_uid, execution_gid)
@@ -1013,7 +1038,7 @@ impl TestLifecycle {
             self.cleanup_unstarted(&worktree, &run_id);
             return Err(admission_error(error));
         }
-        let _launch_guard = admission.release_global();
+        drop(admission);
         if let Err(error) = self.inner.capacity.register_run(&run_id, execution_uid) {
             let _ = self.inner.admission.finished(&run_id);
             self.cleanup_unstarted(&worktree, &run_id);
@@ -1041,40 +1066,6 @@ impl TestLifecycle {
         ) {
             self.rollback_accepted_start(&worktree, &run_id, &containers);
             return Err(state_start_error(error));
-        }
-        let mut plan = match self.build_plan(
-            &specification,
-            &selected,
-            &run_id,
-            &worktree,
-            &prepared,
-            &source_digest,
-            requested,
-            origin.as_ref(),
-            retry.map(|value| value.0),
-            requested_tier,
-            (execution_uid, execution_gid),
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.rollback_accepted_start(&worktree, &run_id, &containers);
-                return Err(error);
-            }
-        };
-        plan.case_selection = case_selection;
-        let shared_fixtures = match add_shared_phases(&mut plan, &specification) {
-            Ok(fixtures) => fixtures,
-            Err(error) => {
-                self.rollback_accepted_start(&worktree, &run_id, &containers);
-                return Err(ProtocolError::new(ErrorCode::ParamsInvalid, error));
-            }
-        };
-        if let Err(error) = plan.validate() {
-            self.rollback_accepted_start(&worktree, &run_id, &containers);
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                error.to_string(),
-            ));
         }
         let resources = plan
             .checks
@@ -1168,6 +1159,10 @@ impl TestLifecycle {
             ],
             scratch_directory: prepared.current_path.join("scratch"),
         };
+        if let Err(error) = self.verify_launch_inputs(&worktree, &coverage, execution) {
+            self.rollback_accepted_start(&worktree, &run_id, &containers);
+            return Err(scoped(error));
+        }
         let mut process = match self.inner.systemd.spawn_transient(&unit_specification) {
             Ok(process) => process,
             Err(error) => {
@@ -1193,11 +1188,9 @@ impl TestLifecycle {
         let handle = Arc::new(RunHandle {
             requester_uid,
             fixtures,
-            targets: specification.targets.clone(),
-            case_selection: plan.case_selection.clone(),
+            coverage,
             work: caller.work.clone(),
             run_id: run_id.clone(),
-            test: specification.name.clone(),
             unit: unit.clone(),
             worktree_id: registered.worktree_id.clone(),
             worktree: worktree.clone(),
@@ -1207,10 +1200,6 @@ impl TestLifecycle {
             client,
             started_at,
             started_mono: self.inner.monotonic.seconds(),
-            proof,
-            selection: requested.to_vec(),
-            origin_run_id: retry.map(|value| value.0.to_owned()),
-            requested_tier,
             current: prepared.current,
             stdout_bytes,
             stderr_bytes,
@@ -1241,24 +1230,7 @@ impl TestLifecycle {
                     return Err(error);
                 }
                 self.inner.reconcile_wake.notify_one();
-                let started = TestStarted {
-                    targets: specification.targets.clone(),
-                    run_id,
-                    repository_id: registered.repository_id,
-                    worktree_id: registered.worktree_id,
-                    test: specification.name,
-                    status: TestStatus::Running,
-                    proof: api_proof(proof),
-                    selection: requested.to_vec(),
-                    origin_run_id: retry.map(|value| value.0.to_owned()),
-                    requested_tier: api_tier(requested_tier),
-                    readiness_eligible: proof == ProofKind::Complete
-                        && requested_tier == ValidationTier::Release,
-                    attached: false,
-                    superseded_run_id,
-                    unit,
-                    summary_ref: "summary.json".into(),
-                };
+                let started = handle.started(false, superseded_run_id, config_diagnostics);
                 self.publish_event(TestLifecycleEvent {
                     kind: "test.started",
                     run_id: started.run_id.clone(),
@@ -1326,101 +1298,6 @@ impl TestLifecycle {
             })
     }
 
-    fn active_started(
-        &self,
-        worktree_id: &str,
-        requested_test: Option<&str>,
-    ) -> Result<Option<TestStarted>, ProtocolError> {
-        let active = self
-            .inner
-            .runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(worktree_id)
-            .cloned();
-        let Some(handle) = active else {
-            return Ok(None);
-        };
-        if let Some(requested) = requested_test
-            && requested != handle.test
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::WorktreeBusy,
-                "this worktree already has a different governed test running",
-            )
-            .with_recovery(recovery::Guidance {
-                class: recovery::Class::Conflict,
-                retryable: false,
-                waitable: true,
-                safe_to_continue: true,
-                state: Some("running".into()),
-                reason: "A different test owns this worktree's current run slot.".into(),
-                run_id: Some(handle.run_id.clone()),
-                deployment_id: None,
-                generation: None,
-                repository_id: Some(handle.repository_id.clone()),
-                options: vec![
-                    recovery::RecoveryOption {
-                        id: "attach".into(),
-                        action: recovery::Action::Continue,
-                        operation: Some("test.status".into()),
-                        effect: "Inspect or continue the existing run.".into(),
-                        target: Some(handle.run_id.clone()),
-                        cost: Some("immediate".into()),
-                        risk: Some("none".into()),
-                        prerequisites: vec![],
-                        independent_work_safe: true,
-                        user_action_required: false,
-                    },
-                    recovery::RecoveryOption {
-                        id: "wait".into(),
-                        action: recovery::Action::Wait,
-                        operation: Some("test.wait".into()),
-                        effect: "Wait for the existing run to finish.".into(),
-                        target: Some(handle.run_id.clone()),
-                        cost: Some("bounded by your deadline".into()),
-                        risk: Some("none".into()),
-                        prerequisites: vec![],
-                        independent_work_safe: true,
-                        user_action_required: false,
-                    },
-                    recovery::RecoveryOption {
-                        id: "replace".into(),
-                        action: recovery::Action::Replace,
-                        operation: Some("test.start".into()),
-                        effect: "Stop and replace the existing run.".into(),
-                        target: Some(handle.run_id.clone()),
-                        cost: Some("discards its remaining execution".into()),
-                        risk: Some("loses unfinished validation progress".into()),
-                        prerequisites: vec!["set mode=replace".into()],
-                        independent_work_safe: false,
-                        user_action_required: false,
-                    },
-                ],
-                field_errors: vec![],
-                example: None,
-            }));
-        }
-        Ok(Some(TestStarted {
-            targets: handle.targets.clone(),
-            run_id: handle.run_id.clone(),
-            repository_id: handle.repository_id.clone(),
-            worktree_id: handle.worktree_id.clone(),
-            test: handle.test.clone(),
-            status: TestStatus::Running,
-            proof: api_proof(handle.proof),
-            selection: handle.selection.clone(),
-            origin_run_id: handle.origin_run_id.clone(),
-            requested_tier: api_tier(handle.requested_tier),
-            readiness_eligible: handle.proof == ProofKind::Complete
-                && handle.requested_tier == ValidationTier::Release,
-            attached: true,
-            superseded_run_id: None,
-            unit: handle.unit.clone(),
-            summary_ref: "summary.json".into(),
-        }))
-    }
-
     pub fn status(&self, path: &str, caller: &Caller) -> Result<TestSummary, ProtocolError> {
         let (worktree, worktree_id) = self.resolve(path, caller)?;
         let mut summary = self
@@ -1438,6 +1315,7 @@ impl TestLifecycle {
                 .cloned()
         };
         if let Some(handle) = handle
+            && handle.run_id == summary.run_id
             && summary.status == TestStatus::Running
         {
             self.project_live(&mut summary, &handle)?;
@@ -2446,70 +2324,20 @@ impl TestLifecycle {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_plan(
         &self,
         specification: &TestSpec,
         selected: &[CheckPlan],
         run_id: &str,
         worktree: &Path,
-        prepared: &PreparedRun,
-        source_digest: &str,
-        requested: &[String],
-        origin: Option<&RetryEvidence>,
-        origin_run_id: Option<&str>,
-        requested_tier: ValidationTier,
-        execution: (u32, u32),
+        coverage: &RunCoverage,
+        reused: BTreeMap<String, Vec<devcoordinator2_executor_protocol::ArtifactReceipt>>,
     ) -> Result<ExecutionPlan, ProtocolError> {
+        let (current_path, log_path) = TestRunStore::run_paths(worktree, run_id);
         let selected_names = selected
             .iter()
             .map(|check| check.name.as_str())
             .collect::<HashSet<_>>();
-        let target_names = requested.iter().map(String::as_str).collect::<HashSet<_>>();
-        let mut reused = BTreeMap::new();
-        if let Some(origin) = origin {
-            for check in selected {
-                let Some(previous) = origin
-                    .checks
-                    .iter()
-                    .find(|previous| previous.name == check.name)
-                else {
-                    continue;
-                };
-                let expected = previous
-                    .artifacts
-                    .iter()
-                    .map(|artifact| artifact.path.as_str())
-                    .collect::<Vec<_>>();
-                if target_names.contains(check.name.as_str())
-                    || check.completion
-                        != devcoordinator2_executor_protocol::CompletionMode::Process
-                    || check.command.is_none()
-                    || previous.artifacts.is_empty()
-                    || expected
-                        != check
-                            .produces
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                    || !matches!(previous.status, LeafStatus::Passed | LeafStatus::Reused)
-                    || !self
-                        .inner
-                        .command
-                        .receipts_match(
-                            &self.inner.executor,
-                            worktree,
-                            &previous.artifacts,
-                            execution.0,
-                            execution.1,
-                        )
-                        .map_err(command_start_error)?
-                {
-                    continue;
-                }
-                reused.insert(check.name.clone(), previous.artifacts.clone());
-            }
-        }
         let checks = selected
             .iter()
             .cloned()
@@ -2534,13 +2362,6 @@ impl TestLifecycle {
                 Ok(check)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let proof = if origin_run_id.is_some() {
-            ProofKind::Retry
-        } else if requested.is_empty() {
-            ProofKind::Complete
-        } else {
-            ProofKind::Selected
-        };
         let plan = ExecutionPlan {
             database_checks: selected
                 .iter()
@@ -2557,18 +2378,17 @@ impl TestLifecycle {
             run_id: run_id.into(),
             test: specification.name.clone(),
             worktree_root: worktree.to_string_lossy().into_owned(),
-            current_dir: prepared.current_path.to_string_lossy().into_owned(),
-            log_dir: prepared.log_path.to_string_lossy().into_owned(),
-            requested_tier,
-            readiness_eligible: proof == ProofKind::Complete
-                && requested_tier == ValidationTier::Release,
-            proof,
-            selection: requested.to_vec(),
-            origin_run_id: origin_run_id.map(str::to_owned),
-            source_digest: source_digest.into(),
-            config_digest: specification.config_digest.clone(),
+            current_dir: current_path.to_string_lossy().into_owned(),
+            log_dir: log_path.to_string_lossy().into_owned(),
+            requested_tier: coverage.requested_tier,
+            readiness_eligible: coverage.readiness_eligible(),
+            proof: coverage.proof,
+            selection: coverage.selection.clone(),
+            origin_run_id: coverage.origin_run_id.clone(),
+            source_digest: coverage.source_digest.clone(),
+            config_digest: coverage.config_digest.clone(),
             reused,
-            case_selection: BTreeMap::new(),
+            case_selection: coverage.case_selection.clone(),
             postgres_databases: BTreeMap::new(),
             reused_qualifications: Default::default(),
             checks,
@@ -2829,22 +2649,15 @@ impl TestLifecycle {
             &handle.worktree,
             Some(&handle.run_id),
         );
-        let mut summary = initial_summary(
+        let mut summary = handle.coverage.summary(
             &handle.run_id,
-            &handle.test,
             &handle.started_at,
             handle.requester_uid,
             &handle.client,
-            handle.proof,
-            handle.selection.clone(),
-            handle.origin_run_id.clone(),
-            handle.requested_tier,
         );
         summary.execution_uid =
             (handle.requester_uid != handle.caller_uid).then_some(handle.caller_uid);
         summary.work = handle.work.clone();
-        summary.targets = handle.targets.clone();
-        summary.case_selection = handle.case_selection.clone();
         summary.report_issue = report_issue;
         terminal_status(
             &mut summary,
@@ -2943,7 +2756,7 @@ impl TestLifecycle {
         self.publish_event(TestLifecycleEvent {
             kind: "test.finished",
             run_id: handle.run_id.clone(),
-            test: handle.test.clone(),
+            test: handle.coverage.test.clone(),
             status: Some(status),
             exit_code,
             repository_id: handle.repository_id.clone(),
@@ -3023,53 +2836,72 @@ impl TestLifecycle {
         &self,
         worktree: &Path,
         worktree_id: &str,
+        replace_run_id: Option<&str>,
     ) -> Result<Option<String>, ProtocolError> {
-        let mut superseded_run_id = None;
-        let previous = self
-            .inner
-            .runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(worktree_id);
+        let previous = self.current_handle(worktree_id);
+        if let Some(expected) = replace_run_id
+            && previous
+                .as_ref()
+                .is_none_or(|owner| owner.run_id != expected)
+        {
+            return Err(launch::changed_owner(previous.as_deref()));
+        }
         if let Some(previous) = previous {
-            {
-                let mut state = previous
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.final_status.is_none() {
-                    superseded_run_id = Some(previous.run_id.clone());
-                    state.stop = Some(RequestedStop {
-                        status: TestStatus::Superseded,
-                        detail: None,
-                        termination: None,
-                    });
-                }
-            }
-            self.stop_unit(&previous.unit)?;
-            let state = previous
+            let mut state = previous
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (_state, wait) = previous
-                .finalized
-                .wait_timeout_while(state, STOP_WAIT, |state| state.final_status.is_none())
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if wait.timed_out() {
-                return Err(ProtocolError::new(
-                    ErrorCode::UnitStopFailed,
-                    "superseded test did not finalize after its unit stopped",
-                ));
+            if let Some(expected) = replace_run_id {
+                if previous.run_id != expected
+                    || state.final_status.is_some()
+                    || state.stop.is_some()
+                    || previous.finalizing.load(Ordering::Acquire)
+                {
+                    return Err(launch::changed_owner(Some(&previous)));
+                }
+                state.stop = Some(RequestedStop {
+                    status: TestStatus::Superseded,
+                    detail: None,
+                    termination: None,
+                });
+                drop(state);
+                if let Err(error) = self.stop_unit(&previous.unit) {
+                    // A failed stop cannot abandon ownership or authorize a
+                    // later caller to silently supersede this run.
+                    let mut state = previous
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state
+                        .stop
+                        .as_ref()
+                        .is_some_and(|stop| stop.status == TestStatus::Superseded)
+                        && state.final_status.is_none()
+                    {
+                        state.stop = None;
+                    }
+                    return Err(error);
+                }
+                let state = previous
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (state, wait) = previous
+                    .finalized
+                    .wait_timeout_while(state, STOP_WAIT, |state| state.final_status.is_none())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if wait.timed_out() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::UnitStopFailed,
+                        "superseded test did not finalize after its unit stopped",
+                    ));
+                }
+                if state.final_status != Some(TestStatus::Superseded) {
+                    return Err(launch::changed_owner(Some(&previous)));
+                }
+            } else if state.final_status.is_none() {
+                return Err(launch::changed_owner(Some(&previous)));
             }
-        }
-        let pattern = crate::ids::unit_glob(&self.inner.config.unit_prefix, worktree_id);
-        for unit in self
-            .inner
-            .systemd
-            .list_matching_units(&pattern)
-            .map_err(systemd_error)?
-        {
-            self.stop_unit(&unit)?;
         }
         let labels = BTreeMap::from([
             (
@@ -3083,7 +2915,7 @@ impl TestLifecycle {
             containers.retain(|container| !self.inner.databases.owns(container));
             self.remove_containers_scoped(&containers, worktree, None);
         }
-        Ok(superseded_run_id)
+        Ok(replace_run_id.map(str::to_owned))
     }
 
     fn stop_unit(&self, unit: &str) -> Result<(), ProtocolError> {
@@ -3332,31 +3164,18 @@ fn include_cleanup(configured: &[CheckPlan], mut selected: Vec<CheckPlan>) -> Ve
 
 fn validate_retry(
     origin: &RetryEvidence,
-    run_id: &str,
     check: &str,
     specification: &TestSpec,
-    source_digest: &str,
 ) -> Result<(), ProtocolError> {
-    if origin.run_id != run_id
-        || origin.proof != ProofKind::Complete
-        || !origin.selection.is_empty()
-    {
-        return Err(ProtocolError::new(
-            ErrorCode::TestStartFailed,
-            "a retry requires an original complete run",
-        ));
-    }
-    if origin.test != specification.name {
+    let source_test = if origin.targets.is_empty() {
+        specification.name.clone()
+    } else {
+        crate::repository_config::composed_test_name(&origin.config_digest, &specification.targets)
+    };
+    if origin.test != source_test || origin.targets != specification.targets {
         return Err(ProtocolError::new(
             ErrorCode::TestStartFailed,
             "retry evidence belongs to another test",
-        ));
-    }
-    if origin.source_digest != source_digest || origin.config_digest != specification.config_digest
-    {
-        return Err(ProtocolError::new(
-            ErrorCode::TestStartFailed,
-            "retry evidence is stale for current source or config",
         ));
     }
     if !specification
@@ -3370,13 +3189,15 @@ fn validate_retry(
             format!("unknown check: {check}"),
         ));
     }
-    if !origin.checks.iter().any(|candidate| {
-        candidate.name == check
-            && matches!(
-                candidate.status,
-                LeafStatus::Failed | LeafStatus::TimedOut | LeafStatus::Cancelled
-            )
-    }) {
+    if origin.status != RunStatus::Failed
+        || !origin.checks.iter().any(|candidate| {
+            candidate.name == check
+                && matches!(
+                    candidate.status,
+                    LeafStatus::Failed | LeafStatus::TimedOut | LeafStatus::Cancelled
+                )
+        })
+    {
         return Err(ProtocolError::new(
             ErrorCode::TestStartFailed,
             "only a failed, timed-out, or cancelled check from that complete run can retry",
@@ -3638,15 +3459,16 @@ where
 }
 
 fn report_matches(handle: &RunHandle, report: &ExecutionReport) -> bool {
+    let coverage = &handle.coverage;
     report.run_id == handle.run_id
-        && report.test == handle.test
-        && report.proof == handle.proof
-        && report.selection == handle.selection
-        && report.origin_run_id == handle.origin_run_id
-        && report.requested_tier == handle.requested_tier
-        && report.readiness_eligible
-            == (handle.proof == ProofKind::Complete
-                && handle.requested_tier == ValidationTier::Release)
+        && report.test == coverage.test
+        && report.proof == coverage.proof
+        && report.selection == coverage.selection
+        && report.origin_run_id == coverage.origin_run_id
+        && report.requested_tier == coverage.requested_tier
+        && report.source_digest == coverage.source_digest
+        && report.config_digest == coverage.config_digest
+        && report.readiness_eligible == coverage.readiness_eligible()
 }
 
 fn property<'a>(values: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -3766,12 +3588,13 @@ fn admission_error(error: AdmissionError) -> ProtocolError {
     if let AdmissionError::TestsDraining { reason } = error {
         let mut guidance = recovery::Guidance::transient(reason.clone(), "draining");
         guidance.reason =
-            format!("{reason}; new tests are refused until the Coordinator reopens admission");
+            format!("{reason}. New tests can start when the Coordinator reopens admission.");
+        guidance.retryable = true;
         guidance.options = vec![recovery::RecoveryOption {
             id: "wait-for-admission".into(),
             action: recovery::Action::Wait,
             operation: Some("test.admission.wait".into()),
-            effect: "Wait for test admission to reopen, then decide whether to start again.".into(),
+            effect: "Wait for test admission to reopen, then retry the original request.".into(),
             target: None,
             cost: Some("bounded by the supplied deadline".into()),
             risk: Some("none".into()),

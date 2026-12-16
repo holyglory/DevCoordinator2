@@ -9,6 +9,10 @@ pub struct Measurement {
     pub nested_git: bool,
     pub protected_metadata: bool,
     pub multiply_linked: bool,
+    /// Private evidence from the nofollow directory walk. Checkout snapshots
+    /// use their own content proof and never supply this observation.
+    #[serde(skip)]
+    pub(super) directory_baseline: Option<[u8; 32]>,
 }
 
 /// A zero-byte regular `.git` is neither a Git directory nor a gitdir pointer.
