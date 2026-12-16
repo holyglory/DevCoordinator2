@@ -1387,15 +1387,23 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
         135
     );
 
+    let list_tokens = || {
+        plane
+            .execute(
+                "usage.repositories",
+                json!({"range":"24h","wait_for_refresh":true}),
+                &authorized,
+            )
+            .unwrap()["repositories"][0]["total_tokens"]
+            .clone()
+    };
+    assert_eq!(list_tokens(), 135);
     relocate("moved");
-    let collection = plane
-        .execute(
-            "usage.repositories",
-            json!({"range":"24h","wait_for_refresh":true}),
-            &authorized,
-        )
-        .unwrap();
-    assert_eq!(collection["repositories"][0]["total_tokens"], 270);
+    assert_eq!(
+        list_tokens(),
+        270,
+        "a warm list must use the current checkout"
+    );
     assert_eq!(link(), other_key);
     assert_eq!(read("usage.repository")["totals"]["total_tokens"], 270);
     assert_eq!(
@@ -1452,15 +1460,49 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
 
 #[test]
 fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
-    use crate::usage_api_fixture::{ResponseGate, headline_response};
+    check_all_repository_ranges(105, false);
+}
+
+#[test]
+fn all_repositories_exceeding_the_display_entry_count_settle_across_ranges() {
+    check_all_repository_ranges(137, true);
+}
+
+fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
+    use crate::usage_api_fixture::{MovingClock, ResponseGate, headline_response};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    // More rows than both the display queue and the inner summary cache.
-    // Hold the first producer reply until all 105 rows have been requested.
+    // A failed assertion can leave an admitted loader holding the authority
+    // fixture past process exit. Release the producer first, then drain only
+    // this fixture's background work, outside every measured request.
+    struct Drain<'a>(&'a crate::usage::UsageService);
+    impl Drop for Drain<'_> {
+        fn drop(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let idle = self.0.wait_for_display_refresh(deadline)
+                && self.0.wait_for_collector_refresh(deadline);
+            if !std::thread::panicking() {
+                assert!(idle, "fixture usage refresh did not stop");
+            }
+        }
+    }
+
+    // Keep the first read in flight while the user switches ranges. Advance
+    // the clock within one UTC bucket so a retry must reuse the exact cutoff.
+    const HOUR: u64 = 3_600_000;
+    const DAY: u64 = 24 * HOUR;
+    const NOW: u64 = 37 * DAY + START;
+    const RANGES: [(&str, u64, u64); 3] = [
+        ("24h", 36 * DAY + HOUR, NOW),
+        ("7d", 30 * DAY + 6 * HOUR, NOW + 10_000),
+        ("30d", 8 * DAY, NOW + 20_000),
+    ];
+    let clock = Arc::new(AtomicU64::new(NOW));
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
     fixture.database.transaction(|tx| {
-        for i in 1..=104 {
+        for i in 1..count {
             let id = format!("repo-{i:03}");
             let path = root.join(&id);
             std::fs::create_dir(&path).unwrap();
@@ -1471,7 +1513,8 @@ fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
         Ok(())
     }).unwrap();
     let gate = ResponseGate::default();
-    let release = gate.release_on_drop();
+    let blocked = gate.clone();
+    let (arrived, first_request) = std::sync::mpsc::sync_channel(1);
     let mut cap = capability();
     cap["supportsTokenHeadlines"] = json!(true);
     let peer = Peer::with_identity(
@@ -1496,7 +1539,8 @@ fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
             })
         },
         move |params| {
-            gate.wait();
+            let _ = arrived.try_send(());
+            blocked.wait();
             let id = u64::from_str_radix(
                 params["repositoryKey"]
                     .as_str()
@@ -1508,8 +1552,11 @@ fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
             if params["includeReview"] == true {
                 return Ok(priced_response(params));
             }
-            let mut result = headline_response(params, START + WEEK);
-            let total = json!(120 + id);
+            let start = params["fromAt"].as_u64().unwrap();
+            let mut result = headline_response(params, NOW + 30_000);
+            result["snapshot"]["sourceWatermark"] =
+                json!(format!("usage-v2:headline:range-{start}:g7:w42"));
+            let total = json!(120 + id + start);
             result["report"]["providerTokens"][0]["measuredTokens"] = total.clone();
             result["report"]["providerTokens"][0]["exactTokens"] = total;
             Ok(result)
@@ -1520,124 +1567,178 @@ fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
         fixture.config.clone(),
         fixture.database.clone(),
         Arc::new(|_: &RouteAccessSection| Ok(())),
-        Arc::new(FixtureClock),
+        Arc::new(MovingClock(clock.clone())),
     )
     .unwrap();
+    let _drain = Drain(plane.usage());
+    let release = gate.release_on_drop();
     let user = Caller {
         work: None,
         ..caller()
     };
-    let read = |wait| {
-        plane
+    let read = |range: &str, wait| {
+        let before = Instant::now();
+        let report = plane
             .execute(
                 "usage.repositories",
-                json!({"range":"24h","wait_for_refresh":wait}),
+                json!({"range":range,"wait_for_refresh":wait}),
                 &user,
             )
-            .unwrap()
+            .unwrap();
+        let elapsed = before.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{range} wait={wait} took {elapsed:?}"
+        );
+        (report, elapsed)
     };
-    let before = Instant::now();
-    let cold = read(false);
-    let cold_duration = before.elapsed();
-    let before = Instant::now();
-    let duplicate = read(false);
-    let duplicate_duration = before.elapsed();
+    let cold = RANGES.map(|(range, _, end)| {
+        clock.store(end, Ordering::SeqCst);
+        let cold = read(range, false);
+        if range == "24h" {
+            first_request.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        cold
+    });
+    clock.store(NOW + 30_000, Ordering::SeqCst);
+    let duplicate = RANGES.map(|(range, _, _)| read(range, false));
+    if hold_across_wait {
+        let (held, elapsed) = read("24h", true);
+        assert!(held["repositories"].as_array().unwrap().iter().all(|row| {
+            row["coverage"]["snapshot"]["refreshing"] == true
+                && row["coverage"]["snapshot"]["refresh_failed"] == false
+                && row["total_tokens"].is_null()
+        }));
+        eprintln!("{count} repositories, source still occupied after {elapsed:?}");
+    }
     release.release();
-    assert!(
-        cold_duration < Duration::from_secs(1),
-        "cold list took {cold_duration:?}"
-    );
-    assert!(
-        duplicate_duration < Duration::from_secs(1),
-        "busy list took {duplicate_duration:?}"
-    );
-    assert_eq!(duplicate["repositories"], cold["repositories"]);
-    let loading = cold["repositories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| {
-            row["coverage"]["snapshot"]["refreshing"] == true && row["total_tokens"].is_null()
-        })
-        .count();
+
+    let mut loading = [0; 3];
+    for (index, (range, _, _)) in RANGES.iter().enumerate() {
+        let rows = &cold[index].0["repositories"];
+        assert_eq!(&duplicate[index].0["repositories"], rows);
+        assert_eq!(rows.as_array().unwrap().len(), count);
+        let rows = rows.as_array().unwrap();
+        loading[index] = rows
+            .iter()
+            .filter(|row| {
+                row["coverage"]["snapshot"]["refreshing"] == true
+                    && row["coverage"]["snapshot"]["refresh_failed"] == false
+                    && row["total_tokens"].is_null()
+            })
+            .count();
+        let failures = rows
+            .iter()
+            .filter(|row| row["coverage"]["snapshot"]["refresh_failed"] == true)
+            .count();
+        eprintln!(
+            "{range} of {count}: cold {:?}, occupied {:?}, loading {}, failed {failures}",
+            cold[index].1, duplicate[index].1, loading[index]
+        );
+    }
+
     let until = Instant::now() + Duration::from_secs(10);
     let mut longest_wait = Duration::ZERO;
     let populated = loop {
-        let before = Instant::now();
-        let report = read(true);
-        longest_wait = longest_wait.max(before.elapsed());
-        if !report["repositories"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["coverage"]["snapshot"]["refreshing"] == true)
-            || Instant::now() >= until
+        let reports = RANGES.map(|(range, _, _)| {
+            let (report, elapsed) = read(range, true);
+            longest_wait = longest_wait.max(elapsed);
+            report
+        });
+        if reports.iter().all(|report| {
+            report["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["coverage"]["snapshot"]["refreshing"] != true)
+        }) || Instant::now() >= until
         {
-            break report;
+            break reports;
         }
     };
-    assert_eq!(loading, 105, "a cold read left part of the list unadmitted");
-    assert!(
-        longest_wait < Duration::from_secs(1),
-        "continuation took {longest_wait:?}"
+    assert_eq!(
+        loading, [count; 3],
+        "a cold read left part of the list unadmitted"
     );
-    eprintln!(
-        "105 repositories, cold {cold_duration:?}, source occupied {duplicate_duration:?}, longest bounded continuation {longest_wait:?}"
-    );
-    let rows = populated["repositories"].as_array().unwrap();
-    assert_eq!(rows.len(), 105);
-    for row in rows {
-        let id = row["repository_id"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("repo-")
-            .unwrap_or("0")
-            .parse::<u64>()
-            .unwrap();
-        if id == 52 {
-            assert!(row["total_tokens"].is_null());
-            assert_eq!(
-                row["coverage"]["unavailable_reasons"]["mapping_unavailable"],
-                1
-            );
-        } else {
-            assert_eq!(row["total_tokens"], 120 + id, "wrong or missing row {id}");
+    eprintln!("{count} repositories, longest bounded continuation {longest_wait:?}");
+    for ((range, start, _), populated) in RANGES.into_iter().zip(populated) {
+        let rows = populated["repositories"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        for row in rows {
+            let id = row["repository_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("repo-")
+                .unwrap_or("0")
+                .parse::<u64>()
+                .unwrap();
+            assert_eq!(row["range"], range);
+            assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
+            assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], false);
+            if id == 52 {
+                assert!(row["total_tokens"].is_null());
+                assert_eq!(
+                    row["coverage"]["unavailable_reasons"]["mapping_unavailable"],
+                    1
+                );
+            } else {
+                assert_eq!(
+                    row["total_tokens"],
+                    120 + id + start,
+                    "wrong or missing {range} row {id}"
+                );
+                assert_eq!(
+                    row["coverage"]["sources"][0]["source_watermark"],
+                    format!("usage-v2:headline:range-{start}:g7:w42"),
+                    "the list must show the exact source publication"
+                );
+            }
+            for key in ["execution_wall_ms", "model_requests", "tool_calls"] {
+                assert!(row[key].is_null(), "deferred {key} must remain unknown");
+            }
         }
-        for key in ["execution_wall_ms", "model_requests", "tool_calls"] {
-            assert!(row[key].is_null(), "deferred {key} must remain unknown");
-        }
+        let (warm, _) = read(range, true);
+        assert_eq!(warm["repositories"], populated["repositories"]);
+        let envelope =
+            devcoordinator2_api::ResponseEnvelope::success("usage-regression", warm).unwrap();
+        let encoded = devcoordinator2_api::encode_response(&envelope);
+        eprintln!(
+            "{count} repositories, {range}, {} wire bytes",
+            encoded.len()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded).unwrap()["ok"],
+            true,
+            "response exceeded the transport limit"
+        );
     }
-    let warm = read(true);
-    assert_eq!(warm["repositories"], populated["repositories"]);
     let requests = peer.requests.lock().unwrap();
     let summaries: Vec<_> = requests
         .iter()
         .filter(|r| r["method"] == "localUsage/summary")
+        .map(|r| &r["params"])
         .collect();
-    assert_eq!(summaries.len(), 104);
-    let snapshot = headline_response(&summaries[0]["params"], START + WEEK);
-    assert!(summaries[0]["params"]["expectedSnapshot"].is_null());
-    assert!(
-        summaries[1..]
-            .iter()
-            .all(|request| request["params"]["expectedSnapshot"]
-                == snapshot["snapshot"]["sourceWatermark"]),
-        "a collection must not consume one producer view per repository"
-    );
-    assert!(
-        summaries
-            .iter()
-            .all(|r| r["params"]["includeReview"] == false
-                && r["params"]["repositoryKey"].is_string()
-                && r["params"]["fromAt"] == summaries[0]["params"]["fromAt"]
-                && r["params"]["toAt"] == summaries[0]["params"]["toAt"])
-    );
+    assert_eq!(summaries.len(), RANGES.len() * (count - 1));
+    for (range, start, end) in RANGES {
+        let batch: Vec<_> = summaries.iter().filter(|r| r["fromAt"] == start).collect();
+        assert_eq!(batch.len(), count - 1, "wrong {range} scope");
+        assert!(batch[0]["expectedSnapshot"].is_null());
+        let pinned = format!("usage-v2:headline:range-{start}:g7:w42");
+        assert!(
+            batch[1..].iter().all(|r| r["expectedSnapshot"] == pinned),
+            "all {range} reads must share one leased view"
+        );
+        assert!(batch.iter().all(|r| r["includeReview"] == false
+            && r["repositoryKey"].is_string()
+            && r["toAt"] == end));
+    }
+    // Each range must independently confirm the one failed mapping.
     assert_eq!(
         requests
             .iter()
             .filter(|r| r["method"] == "localUsage/repositoryIdentity")
             .count(),
-        105
+        count - 1 + RANGES.len()
     );
 }
 

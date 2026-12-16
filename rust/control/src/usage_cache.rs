@@ -1,4 +1,7 @@
-use devcoordinator2_api::results::{UsageRepository, UsageSnapshot};
+use super::Projection;
+use devcoordinator2_api::results::{
+    UsageCoverage, UsageLoading, UsageRepository, UsageRepositoryRow, UsageSnapshot,
+};
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -9,33 +12,168 @@ const FRESH_FOR: Duration = Duration::from_secs(30);
 const MAX_ENTRIES: usize = 128;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+// Query state can change while a saved measurement is retained. Reserve
+// space even when the initial response contains no loading information.
+const LOADING_BYTES: usize = 512;
+// In-flight list rows share a lease per source. Charge each row even if it
+// becomes the last owner of the socket identity, opening key and snapshot.
+const LEASE_BYTES_PER_SOURCE: usize = 2048;
+// A repository list retains only its small wire projection, in bounded
+// pages. Even empty or blocked rows count against the same byte budget.
+const ROWS_PER_PAGE: usize = 32;
 const MAX_PENDING: usize = 32;
 const MAX_WAIT: Duration = Duration::from_millis(650);
 
-type Loader = Box<dyn FnOnce() -> Result<UsageRepository, ProtocolError> + Send>;
-type Batch = VecDeque<(String, Loader)>;
+type Loader = Box<dyn FnOnce() -> Result<(Display, u64), ProtocolError> + Send>;
+type Batch = VecDeque<(usize, String, Loader)>;
 
 pub(super) struct Window {
     pub key: String,
     pub cutoff_ms: u64,
     pub empty: UsageRepository,
-    pub load: Box<dyn FnOnce(u64) -> Result<UsageRepository, ProtocolError> + Send>,
+    pub projection: Projection,
+    pub load: Box<dyn FnOnce(u64, Projection) -> Result<UsageRepository, ProtocolError> + Send>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct UsageCache(Arc<(Mutex<State>, Condvar)>);
 #[derive(Default)]
 struct State {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<usize, Page>,
     pending: VecDeque<Batch>,
     running: bool,
 }
+struct Page {
+    scope: Option<String>,
+    rows: HashMap<String, Entry>,
+    touched: Instant,
+    bytes: usize,
+}
+
+impl Page {
+    fn refreshing(&self) -> bool {
+        self.rows.values().any(|entry| entry.refreshing)
+    }
+}
+
+impl State {
+    // A row's full key, never its position in a list or a page, controls reuse.
+    // Reordered and overlapping requests can share work across page boundaries.
+    fn find(&self, scope: Option<&str>, key: &str) -> Option<usize> {
+        self.entries.iter().find_map(|(&id, page)| {
+            (page.scope.as_deref() == scope && page.rows.contains_key(key)).then_some(id)
+        })
+    }
+
+    fn reserve(&mut self, page: Option<usize>, growth: usize) -> bool {
+        if growth > MAX_ENTRY_BYTES
+            || page
+                .is_some_and(|id| self.entries[&id].bytes.saturating_add(growth) > MAX_ENTRY_BYTES)
+        {
+            return false;
+        }
+        let mut bytes = self.entries.values().map(|p| p.bytes).sum::<usize>();
+        while bytes.saturating_add(growth) > MAX_CACHE_BYTES
+            || (page.is_none() && self.entries.len() >= MAX_ENTRIES)
+        {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(id, p)| Some(**id) != page && !p.refreshing())
+                .min_by_key(|(_, p)| p.touched)
+                .map(|(&id, _)| id);
+            let Some(id) = oldest else { return false };
+            bytes -= self.entries.remove(&id).unwrap().bytes;
+        }
+        true
+    }
+
+    fn allocate(&mut self, scope: Option<&str>, bytes: usize) -> Option<usize> {
+        // Details and charts each have their own entry. Only compact rows
+        // from the same range, bucket and rate revision can share a page.
+        let page = scope.and_then(|scope| {
+            self.entries.iter().find_map(|(&id, page)| {
+                (page.scope.as_deref() == Some(scope)
+                    && page.rows.len() < ROWS_PER_PAGE
+                    && page.bytes.saturating_add(bytes) <= MAX_ENTRY_BYTES)
+                    .then_some(id)
+            })
+        });
+        if !self.reserve(page, bytes) {
+            return None;
+        }
+        let id = page.unwrap_or_else(|| {
+            (0..MAX_ENTRIES)
+                .find(|id| !self.entries.contains_key(id))
+                .unwrap()
+        });
+        let page = self.entries.entry(id).or_insert_with(|| Page {
+            scope: scope.map(str::to_owned),
+            rows: HashMap::new(),
+            touched: Instant::now(),
+            bytes: 0,
+        });
+        page.bytes += bytes;
+        Some(id)
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(untagged)]
+enum Display {
+    Detail(Box<UsageRepository>),
+    Row(Box<UsageRepositoryRow>),
+}
+
+impl Display {
+    fn new(report: UsageRepository, compact: bool) -> Self {
+        if !compact {
+            return Self::Detail(Box::new(report));
+        }
+        let wall = &report.time.execution_wall;
+        Self::Row(Box::new(UsageRepositoryRow {
+            repository_id: report.repository_id,
+            display_name: report.display_name,
+            range: report.range,
+            execution_wall_ms: (report.coverage.available_collectors > 0
+                && (wall.measured_ms != 0 || wall.unknown_intervals == 0))
+                .then_some(wall.measured_ms),
+            coverage: report.coverage,
+            total_tokens: report.totals.total_tokens,
+            model_requests: report.totals.model_requests,
+            tool_calls: report.totals.tool_calls,
+            cost: report.totals.cost,
+        }))
+    }
+
+    fn coverage(&self) -> &UsageCoverage {
+        match self {
+            Self::Detail(r) => &r.coverage,
+            Self::Row(r) => &r.coverage,
+        }
+    }
+
+    fn coverage_mut(&mut self) -> &mut UsageCoverage {
+        match self {
+            Self::Detail(r) => &mut r.coverage,
+            Self::Row(r) => &mut r.coverage,
+        }
+    }
+
+    fn has_detail(&self) -> bool {
+        match self {
+            Self::Detail(r) => r.totals.model_requests.is_some() && r.totals.total_tokens.is_some(),
+            Self::Row(r) => r.model_requests.is_some() && r.total_tokens.is_some(),
+        }
+    }
+}
+
 struct Entry {
     repository_id: String,
-    report: UsageRepository,
+    report: Display,
+    pending_projection: Option<Projection>,
     cutoff_ms: u64,
     completed: Option<Instant>,
-    touched: Instant,
     refreshing: bool,
     refresh_failed: bool,
     updated_at_ms: Option<u64>,
@@ -64,98 +202,140 @@ impl UsageCache {
             key,
             cutoff_ms,
             empty,
-            load: Box::new(load),
+            projection: Projection::Tokens,
+            load: Box::new(move |cutoff, _| load(cutoff)),
         })
     }
 
-    fn admit(state: &mut State, batch: &mut Batch, window: Window) -> UsageRepository {
+    fn admit(state: &mut State, batch: &mut Batch, scope: Option<&str>, window: Window) -> Display {
         let Window {
             key,
             cutoff_ms,
-            mut empty,
+            empty,
+            projection,
             load,
         } = window;
-        if !state.entries.contains_key(&key) && state.entries.len() >= MAX_ENTRIES {
-            let oldest = state
-                .entries
-                .iter()
-                .filter(|(_, e)| !e.refreshing)
-                .min_by_key(|(_, e)| e.touched)
-                .map(|(k, _)| k.clone());
-            if let Some(oldest) = oldest {
-                state.entries.remove(&oldest);
-            } else {
-                empty.coverage.snapshot = Some(UsageSnapshot {
+        let room = state.pending.len() < MAX_PENDING;
+        let compact = scope.is_some();
+        let id = if let Some(id) = state.find(scope, &key) {
+            id
+        } else {
+            let repository_id = empty.repository_id.clone();
+            let mut report = Display::new(empty, compact);
+            let bytes = report_bytes(&key, &report);
+            let Some((id, bytes)) = bytes
+                .filter(|_| room || compact)
+                .and_then(|bytes| state.allocate(scope, bytes).map(|id| (id, bytes)))
+            else {
+                // Capacity pressure is not a failed source read. Collection
+                // continuations retry admission once the bounded queue drains.
+                let deferred = compact && bytes.is_some();
+                report.coverage_mut().snapshot = Some(UsageSnapshot {
                     updated_at_ms: None,
-                    refreshing: false,
-                    refresh_failed: true,
+                    refreshing: deferred,
+                    refresh_failed: !deferred,
                     progress_completed: None,
                     progress_total: None,
-                    progress_stage: None,
+                    progress_stage: deferred.then(|| "cache_refresh".into()),
                 });
-                return empty;
-            }
-        }
-        let room = state.pending.len() < MAX_PENDING;
-        let entry = state.entries.entry(key.clone()).or_insert_with(|| Entry {
-            repository_id: empty.repository_id.clone(),
-            report: empty,
-            cutoff_ms,
-            completed: None,
-            touched: Instant::now(),
-            refreshing: false,
-            refresh_failed: false,
-            updated_at_ms: None,
-            bytes: 0,
-        });
-        entry.touched = Instant::now();
+                return report;
+            };
+            state.entries.get_mut(&id).unwrap().rows.insert(
+                key.clone(),
+                Entry {
+                    repository_id,
+                    report,
+                    pending_projection: None,
+                    cutoff_ms,
+                    completed: None,
+                    refreshing: false,
+                    refresh_failed: false,
+                    updated_at_ms: None,
+                    bytes,
+                },
+            );
+            id
+        };
+        let page = state.entries.get_mut(&id).unwrap();
+        page.touched = Instant::now();
+        let entry = page.rows.get_mut(&key).unwrap();
         let start = !entry.refreshing && entry.completed.is_none_or(|at| at.elapsed() >= FRESH_FOR);
-        if start {
-            // Pending source reads keep their exact cutoff across foreground
-            // retries. Only a completed display cycle may start a newer one.
-            if room && entry.completed.is_some() {
+        if start && (room || compact) {
+            // Pending source reads keep both the original cutoff and the
+            // batch's published view. A replacement loader built by a later
+            // continuation must not create another lease for the same row.
+            if entry.completed.take().is_some() {
                 entry.cutoff_ms = cutoff_ms;
             }
             entry.refreshing = room;
-            entry.refresh_failed = !room;
+            entry.refresh_failed = false;
+            let projection = entry.pending_projection.get_or_insert(projection);
+            if room {
+                let cutoff_ms = entry.cutoff_ms;
+                let projection = projection.clone();
+                batch.push_back((
+                    id,
+                    key,
+                    Box::new(move || {
+                        let report = load(cutoff_ms, projection)?;
+                        let generated = report.generated_at_ms;
+                        Ok((Display::new(report, compact), generated))
+                    }),
+                ));
+            }
         }
         let mut report = entry.report.clone();
-        let source = report.coverage.snapshot.take();
-        report.coverage.snapshot = Some(UsageSnapshot {
+        let source = report.coverage_mut().snapshot.take();
+        let refreshing = entry.refreshing || (compact && start && !room);
+        report.coverage_mut().snapshot = Some(UsageSnapshot {
             updated_at_ms: entry.updated_at_ms,
-            refreshing: entry.refreshing || source.as_ref().is_some_and(|s| s.refreshing),
+            refreshing: refreshing || source.as_ref().is_some_and(|s| s.refreshing),
             refresh_failed: entry.refresh_failed
+                || (!compact && start && !room)
                 || source.as_ref().is_some_and(|s| s.refresh_failed),
             progress_completed: source.as_ref().and_then(|s| s.progress_completed),
             progress_total: source.as_ref().and_then(|s| s.progress_total),
             // The merged refreshing flag also includes producer publication
-            // backlog. Keep an owned cache refresh distinguishable until it
-            // finishes, without inventing a count or duration estimate.
-            progress_stage: if entry.refreshing {
+            // backlog. Keep a cache refresh distinguishable until it finishes.
+            progress_stage: if refreshing {
                 Some("cache_refresh".into())
             } else {
                 source.as_ref().and_then(|s| s.progress_stage.clone())
             },
         });
-        let cutoff_ms = entry.cutoff_ms;
-        if start && room {
-            batch.push_back((key, Box::new(move || load(cutoff_ms))));
-        }
         report
     }
 
     pub(super) fn one(&self, window: Window) -> UsageRepository {
-        self.windows([window]).pop().expect("single usage window")
+        let Display::Detail(report) = self.windows(None, [window]).pop().unwrap() else {
+            unreachable!("detail and collection keys are distinct")
+        };
+        *report
     }
 
-    // Reserve all exact display entries together. A collection occupies
-    // one of the same 32 pending slots, never more than one loader per
-    // pinned entry (128 total). Rotate between batches after each read so
-    // independent detail and chart requests can still make progress.
-    pub(super) fn windows(
+    pub(super) fn collection(
         &self,
+        scope: &str,
         windows: impl IntoIterator<Item = Window>,
-    ) -> Vec<UsageRepository> {
+    ) -> Vec<UsageRepositoryRow> {
+        self.windows(Some(scope), windows)
+            .into_iter()
+            .map(|report| {
+                let Display::Row(row) = report else {
+                    unreachable!("detail and collection keys are distinct")
+                };
+                *row
+            })
+            .collect()
+    }
+
+    // One batch per request, one loader per exact window. The same worker
+    // rotates between batches after each row, including detail/chart reads.
+    fn windows(
+        &self,
+        scope: Option<&str>,
+        windows: impl IntoIterator<Item = Window>,
+    ) -> Vec<Display> {
         let (state, changed) = &*self.0;
         let mut state = state
             .lock()
@@ -163,7 +343,7 @@ impl UsageCache {
         let mut batch = Batch::new();
         let mut reports = windows
             .into_iter()
-            .map(|window| Self::admit(&mut state, &mut batch, window))
+            .map(|window| Self::admit(&mut state, &mut batch, scope, window))
             .collect::<Vec<_>>();
         if !batch.is_empty() {
             state.pending.push_back(batch);
@@ -186,14 +366,18 @@ impl UsageCache {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.running = false;
-                for (key, _) in std::mem::take(&mut state.pending).into_iter().flatten() {
-                    if let Some(entry) = state.entries.get_mut(&key) {
+                for (id, key, _) in std::mem::take(&mut state.pending).into_iter().flatten() {
+                    if let Some(entry) = state
+                        .entries
+                        .get_mut(&id)
+                        .and_then(|page| page.rows.get_mut(&key))
+                    {
                         entry.refreshing = false;
                         entry.refresh_failed = true;
                     }
                 }
                 for report in &mut reports {
-                    if let Some(snapshot) = report.coverage.snapshot.as_mut()
+                    if let Some(snapshot) = report.coverage_mut().snapshot.as_mut()
                         && snapshot.progress_stage.as_deref() == Some("cache_refresh")
                     {
                         snapshot.refreshing = false;
@@ -228,7 +412,7 @@ impl UsageCache {
                     }
                 }
             };
-            let Some((key, load)) = next else {
+            let Some((id, key, load)) = next else {
                 return;
             };
             let result = catch_unwind(AssertUnwindSafe(load)).unwrap_or_else(|_| {
@@ -237,130 +421,105 @@ impl UsageCache {
                     "usage refresh failed",
                 ))
             });
-            self.finish(&key, result);
+            self.finish(id, &key, result);
         }
     }
-    fn finish(&self, key: &str, result: Result<UsageRepository, ProtocolError>) {
+    fn finish(&self, id: usize, key: &str, result: Result<(Display, u64), ProtocolError>) {
+        // Measure the returned projection before locking. A large detail
+        // report must not prevent unrelated readers from seeing their rows.
+        let bytes = result.as_ref().ok().and_then(|(r, _)| report_bytes(key, r));
+        let pending = result.as_ref().is_ok_and(|(report, _)| {
+            // Successful stale reads retain measurements and report their
+            // pending source refresh as an event instead of a failure.
+            let coverage = report.coverage();
+            coverage
+                .unavailable_reasons
+                .keys()
+                .chain(coverage.events.keys())
+                .any(|reason| super::collector_api::is_pending(reason))
+        });
         let (state, changed) = &*self.0;
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bytes = result.as_ref().ok().and_then(report_bytes);
-        if let Some(bytes) = bytes {
-            while state
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != key)
-                .map(|(_, e)| e.bytes)
-                .sum::<usize>()
-                .saturating_add(bytes)
-                > MAX_CACHE_BYTES
-            {
-                let oldest = state
-                    .entries
-                    .iter()
-                    .filter(|(k, e)| k.as_str() != key && !e.refreshing)
-                    .min_by_key(|(_, e)| e.touched)
-                    .map(|(k, _)| k.clone());
-                if let Some(oldest) = oldest {
-                    state.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-        let room = bytes.is_some_and(|bytes| {
-            state
-                .entries
-                .iter()
-                .filter(|(k, _)| k.as_str() != key)
-                .map(|(_, e)| e.bytes)
-                .sum::<usize>()
-                .saturating_add(bytes)
-                <= MAX_CACHE_BYTES
-        });
-        if let Some(entry) = state.entries.get_mut(key) {
-            let pending = result.as_ref().is_ok_and(|report| {
-                // Successful stale reads retain measurements and report their
-                // pending source refresh as an event instead of a failure.
-                report
-                    .coverage
+        // Refreshing rows pin the page until their loader returns.
+        let entry = &state.entries[&id].rows[key];
+        let old_bytes = entry.bytes;
+        let usable = result.as_ref().is_ok_and(|(report, _)| {
+            // A partial token headline helps on a cold read. It must
+            // never evict a saved report that also has rich detail.
+            let coverage = report.coverage();
+            let loses_detail = entry.report.has_detail()
+                && coverage
                     .unavailable_reasons
-                    .keys()
-                    .chain(report.coverage.events.keys())
-                    .any(|reason| super::collector_api::is_pending(reason))
-            });
-            let usable = room
-                && result.as_ref().is_ok_and(|report| {
-                    // A partial token headline helps on a cold read. It must
-                    // never evict a saved report that also has rich detail.
-                    let loses_detail = entry.report.totals.model_requests.is_some()
-                        && entry.report.totals.total_tokens.is_some()
-                        && report
-                            .coverage
+                    .contains_key("detail_unavailable");
+            !loses_detail
+                && !coverage
+                    .unavailable_reasons
+                    .contains_key("source_unavailable")
+                && coverage.available_collectors >= entry.report.coverage().available_collectors
+                && (coverage.available_collectors > 0
+                    || coverage.configured_collectors == 0
+                    || (!coverage.unavailable_reasons.is_empty()
+                        && coverage
                             .unavailable_reasons
-                            .contains_key("detail_unavailable");
-                    !loses_detail
-                        && !report
-                            .coverage
-                            .unavailable_reasons
-                            .contains_key("source_unavailable")
-                        && report.coverage.available_collectors
-                            >= entry.report.coverage.available_collectors
-                        && (report.coverage.available_collectors > 0
-                            || report.coverage.configured_collectors == 0
-                            || (!report.coverage.unavailable_reasons.is_empty()
-                                && report
-                                    .coverage
-                                    .unavailable_reasons
-                                    .keys()
-                                    .all(|r| r == "mapping_unavailable")))
-                });
-            if let Ok(report) = &result
-                && (usable || (room && entry.updated_at_ms.is_none()))
-            {
+                            .keys()
+                            .all(|r| r == "mapping_unavailable")))
+        });
+        let replace = (usable || entry.updated_at_ms.is_none())
+            && bytes.is_some_and(|bytes| state.reserve(Some(id), bytes.saturating_sub(old_bytes)));
+        let page = state.entries.get_mut(&id).unwrap();
+        let entry = page.rows.get_mut(key).unwrap();
+        if let Ok((mut report, generated_at_ms)) = result {
+            if replace {
                 if usable {
                     entry.updated_at_ms = report
-                        .coverage
+                        .coverage()
                         .snapshot
                         .as_ref()
                         .and_then(|s| s.updated_at_ms)
-                        .or(Some(report.generated_at_ms));
+                        .or(Some(generated_at_ms));
                 }
-                entry.bytes = bytes.unwrap_or(0);
-                entry.report = report.clone();
-            } else if let Ok(report) = &result {
+                entry.bytes = bytes.unwrap();
+                page.bytes = page.bytes - old_bytes + entry.bytes;
+                entry.report = report;
+            } else {
                 // Preserve the last measured report while replacing its
                 // transient loading state with this attempt's metadata.
-                entry.report.coverage.loading = report.coverage.loading.clone();
+                entry.report.coverage_mut().loading =
+                    report.coverage_mut().loading.take().filter(loading_fits);
             }
-            entry.refresh_failed = !usable && !pending;
-            if !pending && !usable {
-                let coverage = &mut entry.report.coverage;
-                coverage.loading = None;
-                coverage
-                    .unavailable_reasons
-                    .retain(|key, _| !super::collector_api::is_pending(key));
-                coverage
-                    .events
-                    .retain(|key, _| !super::collector_api::is_pending(key));
-                if let Some(snapshot) = &mut coverage.snapshot
-                    && snapshot.progress_stage.as_deref() == Some("source_read")
-                {
-                    snapshot.progress_stage = None;
-                    snapshot.refreshing = coverage.sources.iter().any(|source| {
-                        source.freshness == "refreshing"
-                            || source.pending_entries > 0
-                            || source.pending_corrections > 0
-                    });
-                }
-            }
-            entry.refreshing = false;
-            // A foreground pending response is not a completed display
-            // snapshot. The next read must consult the source query cache
-            // instead of retaining an empty result for thirty seconds.
-            entry.completed = (!pending).then(Instant::now);
         }
+        let usable = usable && replace;
+        entry.refresh_failed = !usable && !pending;
+        if !pending && !usable {
+            let coverage = entry.report.coverage_mut();
+            coverage.loading = None;
+            coverage
+                .unavailable_reasons
+                .retain(|key, _| !super::collector_api::is_pending(key));
+            coverage
+                .events
+                .retain(|key, _| !super::collector_api::is_pending(key));
+            if let Some(snapshot) = &mut coverage.snapshot
+                && snapshot.progress_stage.as_deref() == Some("source_read")
+            {
+                snapshot.progress_stage = None;
+                snapshot.refreshing = coverage.sources.iter().any(|source| {
+                    source.freshness == "refreshing"
+                        || source.pending_entries > 0
+                        || source.pending_corrections > 0
+                });
+            }
+        }
+        entry.refreshing = false;
+        if !pending {
+            entry.pending_projection = None;
+        }
+        // A foreground pending response is not a completed display
+        // snapshot. The next read must consult the source query cache
+        // instead of retaining an empty result for thirty seconds.
+        entry.completed = (!pending).then(Instant::now);
         changed.notify_all();
     }
     pub(crate) fn wait(&self, repository_id: Option<&str>) {
@@ -369,42 +528,51 @@ impl UsageCache {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _waited =
-            self.0
-                .1
-                .wait_timeout_while(state, MAX_WAIT, |state| {
-                    state.entries.values().any(|e| {
-                        e.refreshing && repository_id.is_none_or(|id| e.repository_id == id)
-                    })
-                })
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _waited = self
+            .0
+            .1
+            .wait_timeout_while(state, MAX_WAIT, |state| {
+                state
+                    .entries
+                    .values()
+                    .flat_map(|page| page.rows.values())
+                    .any(|e| e.refreshing && repository_id.is_none_or(|id| e.repository_id == id))
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     #[cfg(test)]
     pub(crate) fn wait_until_idle(&self, deadline: Instant) -> bool {
         let (guard, changed) = &*self.0;
         let mut state = guard.lock().unwrap();
-        while state.entries.values().any(|entry| entry.refreshing) {
+        while state.entries.values().any(Page::refreshing) {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
             let (updated, waited) = changed.wait_timeout(state, remaining).unwrap();
             state = updated;
-            if waited.timed_out() && state.entries.values().any(|entry| entry.refreshing) {
+            if waited.timed_out() && state.entries.values().any(Page::refreshing) {
                 return false;
             }
         }
         true
     }
 }
+fn loading_fits(loading: &UsageLoading) -> bool {
+    std::mem::size_of::<UsageLoading>()
+        .saturating_add(loading.state.capacity())
+        .saturating_add(loading.estimate_basis.as_ref().map_or(0, String::capacity))
+        <= LOADING_BYTES
+}
+
 // Bound serialization without allocating a second copy. The multiplier covers
 // numeric-heavy structs, vectors and owned strings in display projections.
-fn report_bytes(report: &UsageRepository) -> Option<usize> {
+fn report_bytes(key: &str, report: &Display) -> Option<usize> {
     struct Counter(usize);
     impl std::io::Write for Counter {
         fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
             self.0 = self.0.saturating_add(value.len());
-            if self.0 > MAX_ENTRY_BYTES / 8 {
+            if self.0 > (MAX_ENTRY_BYTES - LOADING_BYTES) / 8 {
                 return Err(std::io::Error::other("snapshot too large"));
             }
             Ok(value.len())
@@ -413,9 +581,26 @@ fn report_bytes(report: &UsageRepository) -> Option<usize> {
             Ok(())
         }
     }
-    let mut count = Counter(0);
+    // Include the exact key, queued loader and row metadata even before
+    // the source answers. The key contains the root and selection strings.
+    if report
+        .coverage()
+        .loading
+        .as_ref()
+        .is_some_and(|loading| !loading_fits(loading))
+    {
+        return None;
+    }
+    let mut count = Counter(key.len().saturating_add(128));
     serde_json::to_writer(&mut count, report).ok()?;
-    Some(count.0.saturating_mul(8))
+    let leases = match report {
+        Display::Row(row) => {
+            (row.coverage.configured_collectors as usize).saturating_mul(LEASE_BYTES_PER_SOURCE)
+        }
+        Display::Detail(_) => 0,
+    };
+    let bytes = (count.0 * 8 + LOADING_BYTES).saturating_add(leases);
+    (bytes <= MAX_ENTRY_BYTES).then_some(bytes)
 }
 #[cfg(test)]
 mod tests {
@@ -454,9 +639,20 @@ mod tests {
             .lock()
             .unwrap()
             .entries
-            .get_mut(key)
+            .values_mut()
+            .find_map(|page| page.rows.get_mut(key))
             .unwrap()
             .completed = Some(Instant::now() - FRESH_FOR);
+    }
+
+    fn list_window(index: usize, cutoff_ms: u64) -> Window {
+        Window {
+            key: format!("list-{index}"),
+            cutoff_ms,
+            empty: report(None),
+            projection: Projection::Collection(Arc::default()),
+            load: Box::new(move |cutoff, _| Ok(report(Some(cutoff + index as u64)))),
+        }
     }
 
     #[test]
@@ -814,8 +1010,37 @@ mod tests {
         let snapshot = deferred.coverage.snapshot.unwrap();
         assert!(snapshot.refreshing);
         assert!(!snapshot.refresh_failed);
+        // The second list starts in a different order with a new tail.
+        // Shared rows keep the first cutoff even across a page boundary.
+        let last = ROWS_PER_PAGE * 2;
+        cache.collection("range", (0..=ROWS_PER_PAGE).map(|i| list_window(i, 100)));
+        cache.collection("range", (1..=last).rev().map(|i| list_window(i, 200)));
+        {
+            let state = cache.0.0.lock().unwrap();
+            assert_eq!(state.pending.len(), 3);
+            assert_eq!(state.entries.len(), 5);
+            assert_eq!(
+                state.pending.iter().map(Batch::len).sum::<usize>(),
+                last + 2
+            );
+            for page in state.entries.values() {
+                assert!(page.rows.len() <= ROWS_PER_PAGE);
+                assert!(page.bytes > 0 && page.bytes <= MAX_ENTRY_BYTES);
+                assert_eq!(
+                    page.bytes,
+                    page.rows.values().map(|r| r.bytes).sum::<usize>()
+                );
+            }
+        }
         release.send(()).unwrap();
         cache.wait(Some("fixture"));
+        let rows = cache.collection("range", (0..=last).map(|i| list_window(i, 300)));
+        for (i, row) in rows.iter().enumerate() {
+            let cutoff = if i <= ROWS_PER_PAGE { 100 } else { 200 };
+            assert_eq!(row.total_tokens, Some(cutoff + i as u64));
+            let snapshot = row.coverage.snapshot.as_ref().unwrap();
+            assert!(!snapshot.refreshing && !snapshot.refresh_failed);
+        }
     }
 
     #[test]
@@ -829,8 +1054,8 @@ mod tests {
             let mut state = cache.0.0.lock().unwrap();
             let entries = &mut state.entries;
             assert_eq!(entries.len(), MAX_ENTRIES);
-            assert!(!entries.contains_key("0"));
-            for entry in entries.values_mut() {
+            assert!(!entries.values().any(|page| page.rows.contains_key("0")));
+            for entry in entries.values_mut().flat_map(|page| page.rows.values_mut()) {
                 entry.refreshing = true;
             }
         }
@@ -875,13 +1100,71 @@ mod tests {
         let kept = cache.get("key".into(), report(None), || panic!("failure cooldown"));
         assert_eq!(kept.totals.total_tokens, Some(25));
         assert!(kept.coverage.snapshot.unwrap().refresh_failed);
+
+        // A pending projection can update loading metadata independently
+        // of saved values. That path must not retain an oversized string.
+        expire(&cache, "key");
+        cache.get("key".into(), report(None), || {
+            let mut large = report(Some(99));
+            large
+                .coverage
+                .events
+                .insert("api_refresh_pending".into(), 1);
+            large.coverage.loading = Some(devcoordinator2_api::results::UsageLoading {
+                state: "reading".into(),
+                elapsed_ms: 10,
+                estimated_remaining_ms: Some(5),
+                estimate_samples: 3,
+                estimate_basis: Some("x".repeat(MAX_ENTRY_BYTES)),
+            });
+            Ok(large)
+        });
+        cache.wait(None);
+        let saved = cache.get("key".into(), report(None), || Ok(report(Some(27))));
+        cache.wait(None);
+        assert_eq!(saved.totals.total_tokens, Some(25));
+        assert!(
+            saved.coverage.loading.is_none(),
+            "unaccounted loading metadata"
+        );
+        let recovered = cache.get("key".into(), report(None), || panic!("duplicate"));
+        assert_eq!(recovered.totals.total_tokens, Some(27));
+
+        // Individually small enough, but together larger than one page.
+        let oversized = |index| Window {
+            load: Box::new(move |_, _| {
+                let mut value = report(Some(900));
+                value.display_name = "x".repeat(MAX_ENTRY_BYTES / 16);
+                Ok(value)
+            }),
+            ..list_window(index, 100)
+        };
+        cache.collection("range", [list_window(0, 100), list_window(1, 100)]);
+        cache.wait(None);
+        expire(&cache, "list-0");
+        expire(&cache, "list-1");
+        cache.collection("range", [oversized(0), oversized(1)]);
+        assert!(cache.wait_until_idle(Instant::now() + Duration::from_secs(3)));
+        let rows = cache.collection("range", [list_window(0, 200), list_window(1, 200)]);
+        assert_eq!(rows[0].total_tokens, Some(900));
+        assert_eq!(rows[1].total_tokens, Some(101));
+        assert!(rows[1].coverage.snapshot.as_ref().unwrap().refresh_failed);
         let state = cache.0.0.lock().unwrap();
+        assert!(
+            state
+                .entries
+                .values()
+                .all(|page| page.bytes <= MAX_ENTRY_BYTES)
+        );
         assert!(state.entries.values().map(|e| e.bytes).sum::<usize>() <= MAX_CACHE_BYTES);
     }
 
     #[test]
     fn pending_reads_are_bounded_and_all_admitted_reads_finish() {
         let cache = UsageCache::default();
+        cache.collection("range", [list_window(1, 50)]);
+        cache.wait(None);
+        expire(&cache, "list-1");
         let (release, blocked) = mpsc::channel();
         let (started_tx, started) = mpsc::channel();
         cache.get("active".into(), report(None), move || {
@@ -896,9 +1179,22 @@ mod tests {
         }
         let refused = cache.get("overflow".into(), report(None), || panic!("queue overflow"));
         assert!(refused.coverage.snapshot.unwrap().refresh_failed);
+        let deferred = cache.collection("range", [list_window(0, 100), list_window(1, 100)]);
+        let pending = deferred[0].coverage.snapshot.as_ref().unwrap();
+        assert!(pending.refreshing && !pending.refresh_failed);
+        assert_eq!(deferred[0].total_tokens, None);
+        assert_eq!(deferred[1].total_tokens, Some(51));
+        let stale = deferred[1].coverage.snapshot.as_ref().unwrap();
+        assert!(stale.refreshing && !stale.refresh_failed);
+        assert_eq!(stale.updated_at_ms, Some(100));
         assert_eq!(cache.0.0.lock().unwrap().pending.len(), MAX_PENDING);
         release.send(()).unwrap();
         cache.wait(None);
+        cache.collection("range", [list_window(0, 200), list_window(1, 200)]);
+        cache.wait(None);
+        let completed = cache.collection("range", [list_window(0, 300), list_window(1, 300)]);
+        assert_eq!(completed[0].total_tokens, Some(100));
+        assert_eq!(completed[1].total_tokens, Some(101));
         for i in 0..MAX_PENDING {
             assert_eq!(
                 cache
