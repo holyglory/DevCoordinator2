@@ -1437,3 +1437,49 @@ Console. Verify its source identity and rendered journeys together before
 claiming a live handoff. The isolated screenshots establish no live result.
 
 final result: blocked
+
+### Agent hub after the Console startup repair, December 16
+
+The inbox still opens with the newest messages and the reply box together.
+The first comparison, A3, covered the earlier candidate. Startup changed
+files shared with the inbox, so A4 used a fresh browser run. An earlier
+review had exposed selected sample text in a screenshot of the rename field.
+The corrected screenshot tool masks it while preserving the focus outline.
+The A4 run used that correction and the startup repair together.
+
+All 346 cases passed across 36 journeys. Manual review covered the initial
+and full captures for every case and checked all 47 source files. The IDs
+below omit the common `formal-web-ui-` prefix.
+
+| Access | Light | Dark | Cases per theme |
+| --- | --- | --- | ---: |
+| First visit | mxqr2qqe-0645d18b | mxqr2xlz-a308de8d | 12 |
+| Administrator | mxqr3h81-1e2af5a0 | mxqr5r6f-4afadca4 | 121 |
+| Viewer | mxqr82y0-b16c2269 | mxqr8w8y-ea4a7d09 | 40 |
+
+The small confirmation windows leave most of the background visible.
+The dim layer, title and choices make each decision clear. The image
+preview keeps its original colors in both themes. A separate keyboard
+check reached the final instructions on the phone and returned focus on
+close. Viewers can open connection help and inspect message counts.
+Only administrators see the key and removal actions.
+
+For Product Design review `hub-inbox-startup-a4`, the current selection
+was still `s5524711960c6d28e`, revision 5. Compare A2 `00-selected.png`
+with A4 `rooms.png` at 1487 × 1058 in light mode, DPR 1. The headers end
+at 152 px, the list spans 433 px and the first avatar starts at 310 px.
+The browser shows the actual sender, times and remaining acknowledgements.
+The partial count sits below the message with a check mark. Text and
+outline icons differ slightly from the drawing. The separate PDF download
+adds space before the last post, which still fits above the composer at
+958 px. The `reply.png`, `night.png` and `night-phone.png` checks keep the
+file, counts and Send visible at desktop and phone sizes. No P0–P2 issue
+remains in this comparison.
+
+The comparison record links the source image, four captures, geometry,
+journey checks and findings. Its SHA-256 is
+`9928d6bb3878cdddee625e2e134b3b31712319c8c67c4f508bcaa60ee6a3e7de`.
+The shared Console check and delivery receipt belong to the same parent
+outcome, `p7ccc884f14da8f25`, after installation.
+
+Isolated Product Design comparison final result: passed

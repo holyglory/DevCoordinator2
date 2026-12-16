@@ -17,14 +17,22 @@
   };
   apply(selected === 'light' || selected === 'dark' ? selected : preference.matches ? 'dark' : 'light');
   document.addEventListener('dc2:localechange', () => apply(document.documentElement.dataset.theme));
-  document.addEventListener('DOMContentLoaded', () => {
+  function bindToggle() {
     apply(document.documentElement.dataset.theme);
-    document.getElementById('theme-toggle')?.addEventListener('click', () => {
+    const toggle = document.getElementById('theme-toggle');
+    if (!toggle) return;
+    toggle.disabled = false;
+    toggle.addEventListener('click', () => {
       selected = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       try { localStorage.setItem('dc2-theme', selected); } catch {}
       apply(selected);
     });
-  });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bindToggle, { once: true });
+  } else {
+    bindToggle();
+  }
   preference.addEventListener('change', () => {
     if (selected !== 'light' && selected !== 'dark') apply(preference.matches ? 'dark' : 'light');
   });
