@@ -107,7 +107,11 @@ Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
 is advancing. A step is one bounded batch. Its size varies with the work.
 `retry_reason` reports ownership contention or a temporary database outage
 until another step succeeds. These counters restart with the worker attempt.
-Cleanup still requires fresh evidence of ownership and use.
+Cleanup still requires fresh evidence of ownership and use. For a partially
+scanned storage root, a restart remeasures each directory before reusing its
+saved result. The check includes file identities and metadata, so rewriting a
+file and restoring its size and modification time still forces a fresh
+observation. Reuse preserves the original verification time.
 
 Stopped and failed deployments can still own current and rollback generations.
 Removing a source declaration alone keeps those selected generations protected.
@@ -180,6 +184,11 @@ status `blocked` and leave the bound target unverified. A newer observation or
 mutation prevents an older refresh from changing that target, even when its
 public revision did not change. Restarted jobs repeat their probes.
 
+For some failed revalidations, `storage.job.status` also returns `recovery`
+with current guidance for the reported error. A nonretryable result needs a
+fresh check or decision before another request. `storage.history` preserves
+the original job and receipts without attaching current guidance.
+
 Revalidation supports existing directory-backed source worktrees and explicitly
 adopted rebuildable direct children of configured storage roots. For a neutral
 root, its `unknown` directory classification stays unchanged: the existing
@@ -215,6 +224,29 @@ Selecting a directory also lists known nested directories affected by that
 removal. Their protection and ownership checks still apply. Aliases and nested
 data contribute to the planned space only once; each tracked identity retains
 its own result even when one containing-directory removal handles them together.
+
+## Older Next.js build registrations
+
+A standard `.next` directory may have been approved for disposal before the
+scanner could verify its build manifest. A scan or targeted revalidation can
+carry that approval forward only for the same repository, checkout, directory,
+aliases and file observations. This also applies while local configuration
+changes prevent the scanner from identifying the build. Restoring a file's
+original modification time or bytes cannot prove that the file stayed
+unchanged. Older registrations without the directory evidence need fresh
+review before the approval can transfer. A scan never extends the original
+cleanup deadline.
+
+For `next_build_inputs_changed`, keep the output in place and verify the
+source, configuration and generated files without discarding local changes.
+Submit `storage.scan` with the `repository_id` and a fresh `idempotency_key`.
+Wait for the job and check the exact output with `storage.artifact.get`.
+If ownership is unknown, register the current output only after confirming
+that its disposal is authorized. Use `storage.register` with `artifact_id`,
+the current `expected_revision`, the matching `repository_id`,
+`effect: "rebuildable"` and the actual `reason`. Call `storage.revalidate`
+with the returned revision and a fresh key. Check the receipt and all remaining
+protections before preparing a new cleanup plan.
 
 ## Legacy Docker ownership
 

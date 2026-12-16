@@ -682,6 +682,122 @@ fn generated_output_renewal_detects_writes_with_restored_timestamps_and_needs_pr
         "{completed:?}"
     );
     assert!(completed.refreshed_plan_ids.is_empty());
+    legacy_next_observation_requires_continuous_proof(&fixture);
+}
+
+// Exercise a change during the native walk. The public job can be paused at
+// the last safety check, but cannot deterministically interrupt this earlier probe.
+fn legacy_next_observation_requires_continuous_proof(fixture: &CheckoutFixture) {
+    use crate::storage::native::{DiscoveryBudget, ReobserveCursor};
+    let root = &fixture.fixture.repository;
+    let service = &fixture.storage;
+    let config = root.join("next.config.mjs");
+    let clean = "export default {distDir: '.next', output: 'standalone'};\n";
+    fs::write(&config, clean).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"next":"16.0.4"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), ".next/\n.devcoordinator/\n").unwrap();
+    git(
+        root,
+        &["add", ".gitignore", "package.json", "next.config.mjs"],
+    );
+    git(root, &["commit", "-qm", "bind the Next build inputs"]);
+    let output = root.join(".next");
+    fs::create_dir_all(output.join("server")).unwrap();
+    fs::create_dir_all(output.join("standalone")).unwrap();
+    for (name, body) in [
+        ("BUILD_ID", "test-build"),
+        ("routes-manifest.json", r#"{"version":3}"#),
+        ("build-manifest.json", r#"{"pages":{}}"#),
+        ("server/pages-manifest.json", "{}"),
+        ("standalone/package.json", "{}"),
+        ("standalone/server.js", "original()"),
+        (
+            "required-server-files.json",
+            r#"{"version":1,"config":{"distDir":".next","configFileName":"next.config.mjs","output":"standalone"},"files":[".next/BUILD_ID",".next/routes-manifest.json",".next/build-manifest.json",".next/server/pages-manifest.json"]}"#,
+        ),
+    ] {
+        fs::write(output.join(name), body).unwrap();
+    }
+    let edited = format!("{clean}// local edit\n");
+    fs::write(&config, &edited).unwrap();
+    own_fixture_tree(fixture.fixture._temporary.path());
+    let scan = service
+        .scan(
+            storage_api::Scan {
+                repository_id: Some("project-alpha".into()),
+                root: None,
+                idempotency_key: "legacy-next-observation".into(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    service
+        .execute_queued_job_for_fixture(&scan.job_id)
+        .unwrap();
+    let row = service
+        .records()
+        .unwrap()
+        .into_values()
+        .find(|r| r.artifact.name == ".next")
+        .expect("untyped project output");
+    assert!(row.next_output_baseline.is_none());
+    let owned = service
+        .register(
+            storage_api::Register {
+                artifact_id: row.artifact.artifact_id,
+                expected_revision: row.artifact.revision,
+                repository_id: row.artifact.repository_id,
+                effect: storage_api::Effect::Rebuildable,
+                reviewed_ignored_files: None,
+                reason: "Disposable isolated build".into(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    let bound = service.record(&owned.artifact_id).unwrap();
+    fs::write(&config, clean).unwrap();
+    let context = service.context().unwrap();
+    let server = output.join("standalone/server.js");
+    for rewrite in [false, true] {
+        let mut cursor = ReobserveCursor::default();
+        let step = |cursor: &mut ReobserveCursor| {
+            service
+                .backend
+                .reobserve_step(&bound, &context, cursor, DiscoveryBudget::default())
+        };
+        assert!(step(&mut cursor).unwrap().is_none());
+        if rewrite {
+            let at = fs::metadata(&server).unwrap().modified().unwrap();
+            fs::write(&server, "modified()").unwrap();
+            fs::File::open(&server).unwrap().set_modified(at).unwrap();
+            fs::write(&config, &edited).unwrap();
+        }
+        let mut result = step(&mut cursor);
+        for _ in 0..64 {
+            if !matches!(result, Ok(None)) || cursor.needs_context() {
+                break;
+            }
+            result = step(&mut cursor);
+        }
+        fs::write(&config, clean).unwrap();
+        if matches!(result, Ok(None)) && cursor.needs_context() {
+            result = step(&mut cursor);
+        }
+        if rewrite {
+            assert_eq!(
+                result.as_ref().err().map(|e| e.message.as_str()),
+                Some("next_build_inputs_changed"),
+                "an unverified middle observation was accepted after restoring the producer"
+            );
+            assert_eq!(fs::read(&server).unwrap(), b"modified()");
+        } else {
+            assert!(result.unwrap().unwrap().next_output_baseline.is_some());
+        }
+    }
 }
 
 #[test]

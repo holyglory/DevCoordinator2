@@ -1567,6 +1567,11 @@ mod tests {
                 "project.checkout.remove.plan",
             ),
             (
+                ErrorCode::StorageBlocked,
+                "next_build_inputs_changed",
+                "storage.artifact.get",
+            ),
+            (
                 ErrorCode::StorageConflict,
                 "approval_receipt_expired",
                 "project.checkout.remove.plan",
@@ -1643,6 +1648,40 @@ mod tests {
                 .into_body();
             assert_eq!(body.recovery.as_deref(), Some(&explicit));
         }
+        // The stored job predates optional advice. Only the matching status
+        // read can offer a next step, without echoing arbitrary diagnostics.
+        let prior = serde_json::json!({
+            "job_id":"sj-test", "kind":"revalidate", "state":"failed",
+            "created_at_ms":12, "completed_at_ms":15, "actor":"fixture",
+            "receipts":[{"artifact_id":"sa-test","status":"blocked","code":"artifact_changed"}],
+            "reclaimed_bytes":0, "error_code":"artifact_changed"
+        });
+        let mut job: storage::Job = serde_json::from_value(prior).unwrap();
+        assert!(job.recovery.is_none());
+        job.populate_recovery();
+        let status = serde_json::to_value(&job).unwrap();
+        assert_eq!(status["recovery"]["retryable"], false);
+        assert_eq!(
+            status["recovery"]["options"][0]["operation"],
+            "storage.artifact.get"
+        );
+        assert_eq!(status["recovery"]["options"][0]["target"], "sa-test");
+        job.state = storage::JobState::Running;
+        job.populate_recovery();
+        assert!(job.recovery.is_none());
+        job.state = storage::JobState::Failed;
+        job.kind = "cleanup".into();
+        job.populate_recovery();
+        assert!(job.recovery.is_none());
+        job.kind = "revalidate".into();
+        job.error_code = Some("unclassified native failure".into());
+        job.populate_recovery();
+        assert!(
+            serde_json::to_value(&job)
+                .unwrap()
+                .get("recovery")
+                .is_none()
+        );
         for (code, message) in [
             (ErrorCode::StorageBlocked, "ownership_conflict"),
             (ErrorCode::StorageConflict, "idempotency_key_reused"),

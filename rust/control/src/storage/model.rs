@@ -116,9 +116,13 @@ impl Record {
             && self.disposal_approved
     }
 
-    pub(super) fn can_bind_legacy_next(&self, observed: &Self) -> bool {
-        self.approved_legacy_next()
-            && observed.next_output_baseline.is_some()
+    /// Compare against the approved output even when the producer's manifest
+    /// is not yet verifiable. Size and mtime alone cannot prove continuity.
+    pub(super) fn same_legacy_next_output(&self, observed: &Self) -> bool {
+        self.directory_baseline.is_some()
+            && self.artifact.kind == observed.artifact.kind
+            && self.artifact.group_id == observed.artifact.group_id
+            && self.discovered_effect == observed.discovered_effect
             && self.locator == observed.locator
             && self.artifact.artifact_id == observed.artifact.artifact_id
             && self.resource_key == observed.resource_key

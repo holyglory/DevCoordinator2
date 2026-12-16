@@ -322,13 +322,7 @@ impl World {
             {
                 fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o666))
                     .map_err(|error| error.to_string())?;
-                if request_over_socket_with_timeout(
-                    &self.socket,
-                    &request("ping", json!({}), "other", None),
-                    Duration::from_millis(100),
-                )
-                .is_ok_and(|response| data(&response).is_ok())
-                {
+                if daemon_answers_ping(&self.socket, deadline) {
                     return Ok(());
                 }
             }
@@ -346,7 +340,7 @@ impl World {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "isolated daemon did not publish its socket; log={}",
+                    "isolated daemon did not answer a readiness ping; log={}",
                     self.base.join("daemon.log").display()
                 ));
             }
@@ -966,6 +960,22 @@ fn bounded_json(value: &Value) -> String {
 
 fn request_over_socket(socket: &Path, request: &Value) -> Result<Value, String> {
     request_over_socket_with_timeout(socket, request, Duration::from_secs(900))
+}
+
+fn daemon_answers_ping(socket: &Path, deadline: Instant) -> bool {
+    // The listener binds before recovery finishes. Abandoning a ping every
+    // 100 ms queues dead clients that can exhaust admission on the first read.
+    // Keep a single probe in flight within the original startup budget.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    request_over_socket_with_timeout(
+        socket,
+        &request("ping", json!({}), "other", None),
+        remaining,
+    )
+    .is_ok_and(|response| Instant::now() < deadline && data(&response).is_ok())
 }
 
 fn request_over_socket_with_timeout(
@@ -8420,14 +8430,31 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let socket = temporary.path().join("not-ready.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        assert!(
-            request_over_socket_with_timeout(
-                &socket,
-                &request("ping", json!({}), "other", None),
-                Duration::from_millis(20),
-            )
-            .is_err()
-        );
+        assert!(!daemon_answers_ping(&socket, Instant::now()));
+        assert!(!daemon_answers_ping(
+            &socket,
+            Instant::now() + Duration::from_millis(20)
+        ));
+
+        // A listening daemon can still be restoring authority. Its first
+        // accepted connection must stay alive until it can answer the ping.
+        let socket = temporary.path().join("recovering.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let responder = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = Vec::new();
+            stream.read_to_end(&mut input).unwrap();
+            let probe: Value = serde_json::from_slice(&input).unwrap();
+            assert_eq!(probe["operation"], "ping");
+            thread::sleep(Duration::from_millis(250));
+            let reply = json!({
+                "protocol":devcoordinator2_api::PROTOCOL_VERSION, "ok":true, "data":{}
+            });
+            stream.write_all(reply.to_string().as_bytes()).is_ok()
+        });
+        let ready = daemon_answers_ping(&socket, Instant::now() + Duration::from_secs(5));
+        let delivered = responder.join().unwrap();
+        assert!(ready && delivered, "discarded the first startup response");
     }
 
     #[test]

@@ -2976,6 +2976,121 @@
       "name": "storage.scan",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -3036,6 +3151,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -3149,6 +3323,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Guidance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -3279,6 +3464,121 @@
       "name": "storage.revalidate",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -3339,6 +3639,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -3452,6 +3811,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Guidance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -3958,6 +4328,121 @@
       "name": "storage.legacy.register",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -4018,6 +4503,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -4131,6 +4675,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Guidance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -5347,6 +5902,121 @@
       "name": "storage.cleanup.start",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -5407,6 +6077,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -5520,6 +6249,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Guidance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -5630,6 +6370,121 @@
       "name": "storage.job.status",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -5690,6 +6545,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -5803,6 +6717,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Guidance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -5913,6 +6838,121 @@
       "name": "storage.job.cancel",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -5973,6 +7013,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -6086,6 +7185,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Guidance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -6230,6 +7340,121 @@
       "name": "storage.history",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -6327,6 +7552,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -6385,6 +7621,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -16158,6 +17453,19 @@
       "name": "project.checkout.remove.plan",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
           "CheckoutEffect": {
             "additionalProperties": false,
             "properties": {
@@ -16336,6 +17644,108 @@
             ],
             "type": "object"
           },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -16433,6 +17843,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -16491,6 +17912,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "RemovalPlan": {
             "additionalProperties": false,
@@ -16786,6 +18266,19 @@
       "name": "project.checkout.remove.plan.status",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
           "CheckoutEffect": {
             "additionalProperties": false,
             "properties": {
@@ -16964,6 +18457,108 @@
             ],
             "type": "object"
           },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -17061,6 +18656,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -17119,6 +18725,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "RemovalPlan": {
             "additionalProperties": false,
@@ -17414,6 +19079,19 @@
       "name": "project.checkout.remove.plan.cancel",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
           "CheckoutEffect": {
             "additionalProperties": false,
             "properties": {
@@ -17592,6 +19270,108 @@
             ],
             "type": "object"
           },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
+            ],
+            "type": "object"
+          },
           "ItemReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -17689,6 +19469,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -17747,6 +19538,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "RemovalPlan": {
             "additionalProperties": false,
@@ -18226,6 +20076,19 @@
       "name": "project.checkout.remove.start",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
           "CheckoutResult": {
             "additionalProperties": false,
             "properties": {
@@ -18253,6 +20116,108 @@
               "artifact_id",
               "fully_removed",
               "task_stays_open"
+            ],
+            "type": "object"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
             ],
             "type": "object"
           },
@@ -18353,6 +20318,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -18411,6 +20387,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -18574,6 +20609,19 @@
       "name": "project.checkout.remove.job",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
           "CheckoutResult": {
             "additionalProperties": false,
             "properties": {
@@ -18601,6 +20649,108 @@
               "artifact_id",
               "fully_removed",
               "task_stays_open"
+            ],
+            "type": "object"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
             ],
             "type": "object"
           },
@@ -18701,6 +20851,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -18759,6 +20920,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,
@@ -18922,6 +21142,19 @@
       "name": "project.checkout.remove.cancel",
       "outputSchema": {
         "$defs": {
+          "Action": {
+            "enum": [
+              "wait",
+              "inspect",
+              "retry",
+              "continue",
+              "repair",
+              "replace",
+              "ask_user",
+              "stop"
+            ],
+            "type": "string"
+          },
           "CheckoutResult": {
             "additionalProperties": false,
             "properties": {
@@ -18949,6 +21182,108 @@
               "artifact_id",
               "fully_removed",
               "task_stays_open"
+            ],
+            "type": "object"
+          },
+          "Class": {
+            "description": "Bounded, provider-neutral guidance for recovering from a failed operation.\nThis is deliberately separate from the human-oriented error message so CLI,\nMCP and edge callers can make their own decision without guessing.",
+            "enum": [
+              "transient",
+              "conflict",
+              "invalid",
+              "external",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "FieldError": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "message"
+            ],
+            "type": "object"
+          },
+          "Guidance": {
+            "additionalProperties": false,
+            "properties": {
+              "class": {
+                "$ref": "#/$defs/Class"
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "example": true,
+              "field_errors": {
+                "items": {
+                  "$ref": "#/$defs/FieldError"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/$defs/RecoveryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safe_to_continue": {
+                "type": "boolean"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "waitable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "class",
+              "retryable",
+              "waitable",
+              "safe_to_continue",
+              "reason",
+              "options",
+              "field_errors"
             ],
             "type": "object"
           },
@@ -19049,6 +21384,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Guidance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+              },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
                 "items": {
@@ -19107,6 +21453,65 @@
               "failed"
             ],
             "type": "string"
+          },
+          "RecoveryOption": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/Action"
+              },
+              "cost": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effect": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "independent_work_safe": {
+                "type": "boolean"
+              },
+              "operation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prerequisites": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "risk": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_action_required": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "effect",
+              "prerequisites",
+              "independent_work_safe",
+              "user_action_required"
+            ],
+            "type": "object"
           },
           "ScanProgress": {
             "additionalProperties": false,

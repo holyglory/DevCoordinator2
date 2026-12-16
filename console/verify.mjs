@@ -2888,6 +2888,7 @@ async function main() {
   daemon.calls.length = 0; daemon.failNextTaskUpdate();
   await page.click(`[data-task-row="${P_G1}"] [data-elaborate-task]`);
   await waitForSettledCall(daemon, page, 'task.update');
+  await page.locator('.toast.bad').filter({ hasText: /Could not request elaboration/ }).first().waitFor();
   check('interaction: a failed elaboration request reports the failure and stays retryable',
     await page.locator(`[data-task-row="${P_G1}"] [data-elaborate-task]:not(:disabled)`).count() === 1
     && !/elaboration needed/.test(await page.innerText(`[data-task-row="${P_G1}"]`))
@@ -2997,13 +2998,30 @@ async function main() {
     !daemon.calls.some((call) => call.operation === 'plan.overview')
     && await page.locator('.plan-workspace[data-identity-proof="same-workspace"]').count() === 1);
 
+  // The write can finish while the old rows are still visible. The loading
+  // skeleton also has no rows. Require the subsequent read and its new chart.
+  async function updatePlanTask(taskId, action) {
+    const previous = await page.locator('[data-plan-viewport]').elementHandle();
+    const start = daemon.calls.length;
+    try {
+      await action();
+      const update = await daemon.waitForCall(call => daemon.calls.indexOf(call) >= start
+        && call.operation === 'task.update' && call.params.task_id === taskId);
+      await daemon.waitForCall(call => daemon.calls.indexOf(call) > daemon.calls.indexOf(update)
+        && call.operation === 'plan.overview' && call.params.repository_id === REPO);
+      await page.waitForFunction(old => !old.isConnected &&
+        !!document.querySelector('main:not([aria-busy]) [data-plan-viewport] [data-task-row]'), previous);
+    } finally {
+      await previous.dispose();
+    }
+  }
+
   daemon.calls.length = 0;
   await page.click(`[data-task-row="${P_UNSIZED}"] .plan-task-select`);
   await page.click(`[data-resize-task="${P_UNSIZED}"]`);
   await page.waitForSelector('dialog#estimate-dialog[open]');
   await page.fill('#estimate-form [name=estimated_loc]', '240');
-  await page.click('#estimate-form button[type=submit]');
-  await waitForSettledCall(daemon, page, 'task.update');
+  await updatePlanTask(P_UNSIZED, () => page.click('#estimate-form button[type=submit]'));
   await page.locator(`[data-task-row="${P_UNSIZED}"]`).filter({hasText:/~240 lines/}).waitFor();
   check('interaction: adding an estimate persists it and moves the task onto the measured scale',
     daemon.calls.some((call) => call.operation === 'task.update' && call.params.task_id === P_UNSIZED && call.params.estimated_loc === 240)
@@ -3021,8 +3039,7 @@ async function main() {
   await page.mouse.move(resizeBox.x + resizeBox.width / 2, resizeBox.y + resizeBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(resizeBox.x + resizeBox.width / 2 + 70, resizeBox.y + resizeBox.height / 2, { steps: 5 });
-  await page.mouse.up();
-  await waitForSettledCall(daemon, page, 'task.update');
+  await updatePlanTask(P_C2, () => page.mouse.up());
   const pointerResizeCall = daemon.calls.find((c) => c.operation === 'task.update' && c.params.task_id === P_C2 && c.params.estimated_loc > 200);
   check('interaction: dragging the selected bar handle updates its real estimate', !!pointerResizeCall, JSON.stringify(pointerResizeCall?.params));
   const persistedEstimate = pointerResizeCall?.params.estimated_loc;
@@ -3069,8 +3086,7 @@ async function main() {
   await page.click(`[data-resize-task="${P_C2}"]`);
   await page.waitForSelector('dialog#estimate-dialog[open]');
   await page.fill('#estimate-form [name=estimated_loc]', '275');
-  await page.click('#estimate-form button[type=submit]');
-  await waitForSettledCall(daemon, page, 'task.update');
+  await updatePlanTask(P_C2, () => page.click('#estimate-form button[type=submit]'));
   check('interaction: the resize dialog saves an exact estimate', daemon.calls.some((c) => c.operation === 'task.update' && c.params.task_id === P_C2 && c.params.estimated_loc === 275));
 
   if (await page.locator('.plan-selection:not(.collapsed) [data-plan-selection-toggle]').count()) {
@@ -3093,8 +3109,8 @@ async function main() {
     return { box: { x: box.x, y: box.y, width: box.width, height: box.height },
       hit: hit?.className || hit?.tagName || '' };
   });
-  await pointerDrag(`[data-drag-task="${P_C2}"]`, `[data-task-row="${P_C1}"] .glabel`, { x: 100, y: 28 });
-  await waitForSettledCall(daemon, page, 'task.update');
+  await updatePlanTask(P_C2, () => pointerDrag(`[data-drag-task="${P_C2}"]`,
+    `[data-task-row="${P_C1}"] .glabel`, { x: 100, y: 28 }));
   const reorderCall = daemon.calls.find((c) => c.operation === 'task.update');
   const dragEvents = await page.evaluate(() => window.__planDragEvents);
   const reorderedInView = reorderCall ? await page.waitForFunction(({ movedId, targetId }) => {
@@ -3113,8 +3129,8 @@ async function main() {
     const target = document.querySelector(`[data-drop-release="${releaseId}"]`);
     if (viewport && sourceRow && target) viewport.scrollTop = Math.max(0, ((sourceRow.offsetTop + target.offsetTop) / 2) - (viewport.clientHeight / 2));
   }, { sourceId: P_C2, releaseId: V_R2 });
-  await pointerDrag(`[data-drag-task="${P_C2}"]`, `[data-drop-release="${V_R2}"] .glabel`, { x: 45 });
-  await waitForSettledCall(daemon, page, 'task.update');
+  await updatePlanTask(P_C2, () => pointerDrag(`[data-drag-task="${P_C2}"]`,
+    `[data-drop-release="${V_R2}"] .glabel`, { x: 45 }));
   const dragMoveCall = daemon.calls.find((c) => c.operation === 'task.update' && c.params.task_id === P_C2);
   check('interaction: dropping a task on a release header moves it into that release',
     dragMoveCall && dragMoveCall.params.task_id === P_C2 && dragMoveCall.params.release_id === V_R2,
@@ -3131,8 +3147,7 @@ async function main() {
   await page.click(`[data-move-task="${P_G1}"]`);
   await page.waitForSelector('dialog#move-dialog[open]');
   await page.selectOption('#move-form [name=release_id]', V_R2);
-  await page.click('#move-form button[type=submit]');
-  await waitForSettledCall(daemon, page, 'task.update');
+  await updatePlanTask(P_G1, () => page.click('#move-form button[type=submit]'));
   const dialogMoveCall = daemon.calls.find((c) => c.operation === 'task.update');
   check('interaction: the move pop-up posts the chosen release',
     dialogMoveCall && dialogMoveCall.params.task_id === P_G1 && dialogMoveCall.params.release_id === V_R2,
@@ -3160,8 +3175,12 @@ async function main() {
   check('interaction: submitted owner feedback appears in the plan', /The export button fails for me/.test(await page.innerText('main')));
   daemon.calls.length = 0;
   await page.click(`[data-task-row="${P_G1}"] .plan-task-select`);
-  await page.click(`.plan-selection [data-cmd="task.update"]`);
-  await waitForSettledCall(daemon, page, 'task.update');
+  // Exercise an overview that outlasts the write and the following frames.
+  await page.route('**/api/v3/plan.overview', async route => {
+    await waitForRenderFrame(page);
+    await route.continue();
+  }, { times: 1 });
+  await updatePlanTask(P_G1, () => page.click('.plan-selection [data-cmd="task.update"]'));
   const dropCall = daemon.calls.find((c) => c.operation === 'task.update');
   check('interaction: the explicitly labelled drop action marks the task dropped immediately',
     dropCall && dropCall.params.task_id === P_G1 && dropCall.params.status === 'dropped',

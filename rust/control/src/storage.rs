@@ -1149,6 +1149,7 @@ impl StorageService {
                     .unwrap_or_else(worker::initial_progress),
             );
         }
+        job.populate_recovery();
         Ok(job)
     }
 
@@ -1318,6 +1319,7 @@ impl StorageService {
             actor: actor.clone(),
             plan_id,
             refreshed_plan_ids: Vec::new(),
+            recovery: None,
             receipts: Vec::new(),
             reclaimed_bytes: 0,
             unmeasured_items: 0,

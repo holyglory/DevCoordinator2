@@ -69,7 +69,9 @@ Args:
   identifies a different checkout, the request stops before launch.
 - `wait_for_slot` defaults to true in CLI and MCP clients. Set it to false
   for one immediate attempt. `deadline_at` is an absolute RFC 3339 deadline
-  across all waits for the original request.
+  across all waits for the original request. If omitted, these clients
+  allow one hour from the first request. The server still makes one
+  admission attempt per call.
 
 An unselected graph has `complete` proof. Selecting checks or cases produces
 `selected` proof and sets `readiness_eligible` false. Focused requests validate
@@ -724,6 +726,11 @@ journey. The typed registry is the schema authority:
 - `storage.cleanup.plan` binds exact identities, revisions, dependencies and
   effective policy. `storage.cleanup.start` executes that plan with an
   idempotency key. `storage.job.status|cancel` observe or cancel the operation.
+  When a targeted revalidation fails with `artifact_changed` or
+  `next_build_inputs_changed`, `storage.job.status` adds optional `recovery`
+  guidance. Compare the exact artifact and follow the new steps in
+  [storage management](storage.md). The earlier failure, receipts and
+  deadlines remain in history.
 
 Mutations require the current revision where specified. Plans expire after
 five minutes. Changed identities, active consumers, policy changes, protected

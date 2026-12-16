@@ -142,6 +142,11 @@ pub(crate) fn next_operation(
             | "approval_receipt_target_changed",
         ) => checkout_plan,
         (StorageConflict, "artifact_changed") if checkout => inspect_checkout,
+        (StorageBlocked, "next_build_inputs_changed") => (
+            Op::StorageArtifactGet,
+            "Inspect the same output, its source and build settings. Preserve local changes. Run storage.scan for that repository with a new key and retrieve the artifact again.",
+            "If disposal authority is missing, use storage.register only for a verified rebuildable output covered by current authorization. Revalidate its current revision and inspect the receipt before making a new plan. Keep the old refusal.",
+        ),
         (StorageConflict, "artifact_changed") => (
             Op::StorageArtifactGet,
             "Read the current artifact revision and protection reasons.",

@@ -24,6 +24,11 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   installer owner's window rather than advancing either source.
 - Keep that checkout on a clean `main` exactly fast-forwarded to
   `origin/main`. Fetch before consequential repository-wide work.
+- Before advancing the live checkout, check which files the running edge
+  serves. If it still reads the checkout, follow `docs/cutover.md` and use
+  `install repair-edge-source` to pin it to the installed release first.
+  Verify an authenticated test URL and the matching Console assets. Leave
+  an existing verified pin in place until the installer switches releases.
 - Develop in a separate linked worktree and merge through Git. Never stash,
   reset, clean, rebase, or develop directly in the live checkout.
 - New feature branches have a recorded intent, linked outcome and responsible

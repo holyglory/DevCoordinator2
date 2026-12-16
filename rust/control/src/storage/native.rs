@@ -550,12 +550,15 @@ impl Backend for HostBackend {
                     if fresh.nested_git {
                         return Err(blocked("nested_repository"));
                     }
-                    if fresh != measured {
-                        return Err(blocked("activity_changed"));
-                    }
+                    // Creating and removing an alias changes ctime even when
+                    // its reader still maps the inode. Report the live reader
+                    // first. Drift still blocks an inactive, changed target.
                     if processes_reference_with_identities(&r.private_aliases, &proof.identities())?
                     {
                         return Err(blocked("active_process"));
+                    }
+                    if fresh != measured {
+                        return Err(blocked("activity_changed"));
                     }
                     proof.validate()?;
                 }

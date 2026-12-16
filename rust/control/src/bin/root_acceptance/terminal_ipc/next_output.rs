@@ -345,20 +345,106 @@ pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Resu
     let original_time = fs::metadata(&generated)
         .and_then(|m| m.modified())
         .map_err(|e| e.to_string())?;
-    fs::write(&generated, vec![b'x'; 8192]).map_err(|e| e.to_string())?;
-    let (changed, _) = super::super::storage_cases::refreshed_target(
-        world,
-        &owned,
-        "standard-next-changed-output",
+    // A changed file remains changed even when the size and mtime match
+    // the original. This registration has no byte proof of a later restore.
+    for (bytes, key) in [
+        (vec![b'x'; 8192], "standard-next-changed-output"),
+        (b"generated".to_vec(), "standard-next-restored-bytes"),
+        (b"rewritten".to_vec(), "standard-next-restored-time"),
+    ] {
+        fs::write(&generated, &bytes).map_err(|e| e.to_string())?;
+        fs::File::open(&generated)
+            .and_then(|f| f.set_modified(original_time))
+            .map_err(|e| e.to_string())?;
+        let (changed, held) = super::super::storage_cases::refreshed_target(world, &owned, key)?;
+        ensure!(
+            changed["state"] == "failed"
+                && changed["error_code"] == "next_build_inputs_changed"
+                && held["deletable"] == false
+                && fs::read(&generated).map_err(|e| e.to_string())? == bytes,
+            "a changed legacy output acquired consent: {}",
+            bounded_json(&changed)
+        );
+        ensure!(
+            changed["receipts"][0]["status"] == "blocked"
+                && changed["receipts"][0]["code"] == changed["error_code"]
+                && changed["recovery"]["retryable"] == false
+                && changed["recovery"]["options"][0]["operation"] == "storage.artifact.get"
+                && changed["recovery"]["options"][0]["target"] == owned["artifact_id"],
+            "revalidation did not retain the refusal and identify the affected output: {}",
+            bounded_json(&changed)
+        );
+    }
+    // A routine inventory taken before the producer configuration is
+    // clean must never authorize the new bytes by updating the old baseline.
+    let config_file = "frontend/next.config.mjs";
+    let clean_config =
+        fs::read_to_string(world.repo.join(config_file)).map_err(|e| e.to_string())?;
+    world.write_owned(config_file, format!("{clean_config}// local config edit\n"))?;
+    scan(world, repo, "standard-next-untyped-rescan")?;
+    let untyped = world.call(
+        "storage.artifact.get",
+        json!({"artifact_id":owned["artifact_id"]}),
     )?;
+    world.write_owned(config_file, &clean_config)?;
+    scan(world, repo, "standard-next-changed-rescan")?;
+    let current = world.call(
+        "storage.artifact.get",
+        json!({"artifact_id":owned["artifact_id"]}),
+    )?;
+    let rewritten_held = data(&untyped)?["ownership"] != "cleanup_owned"
+        && data(&untyped)?["deletable"] == false
+        && data(&current)?["ownership"] != "cleanup_owned"
+        && data(&current)?["deletable"] == false
+        && fs::read(&generated).map_err(|e| e.to_string())? == b"rewritten";
+    // Simulate a registration stored before native directory evidence existed.
+    // An identical size and timestamp cannot stand in for that missing proof.
+    let prior = legacy_standard_consent(world, repo, "standard-next-pre-upgrade")?;
+    let prior_id = prior["artifact_id"]
+        .as_str()
+        .ok_or("missing legacy output")?;
+    let stripped = world.authority()?.transaction(|db| {
+        db.execute(
+            "UPDATE storage_artifacts SET record_json=record_json-'directory_baseline' WHERE artifact_id=$1
+             AND record_json->'directory_baseline' IS NOT NULL AND record_json->'next_output_baseline' IS NULL",
+            [prior_id],
+        ).map_err(devcoordinator2_control::database::DatabaseError::from)
+    }).map_err(|e|e.to_string())?;
+    ensure!(stripped == 1, "failed to create a pre-upgrade registration");
+    let (missing, held) = super::super::storage_cases::refreshed_target(
+        world,
+        &prior,
+        "standard-next-unproven-target",
+    )?;
+    scan(world, repo, "standard-next-unproven-rescan")?;
+    let rescanned = world.call("storage.artifact.get", json!({"artifact_id":prior_id}))?;
+    let missing_held = missing["state"] == "failed"
+        && missing["error_code"] == "next_build_inputs_changed"
+        && held["deletable"] == false
+        && data(&rescanned)?["ownership"] != "cleanup_owned"
+        && data(&rescanned)?["deletable"] == false
+        && fs::read(&generated).map_err(|e| e.to_string())? == b"generated";
     ensure!(
-        changed["state"] == "failed" && generated.exists(),
-        "a changed legacy output acquired consent"
+        rewritten_held && missing_held,
+        "an old disposal approval transferred without matching proof (rewrite held {}, missing evidence held {})",
+        rewritten_held,
+        missing_held
     );
-    fs::write(&generated, b"generated").map_err(|e| e.to_string())?;
-    fs::File::open(&generated)
-        .and_then(|f| f.set_modified(original_time))
-        .map_err(|e| e.to_string())?;
+    let history = world.call("storage.history", json!({"artifact_id":prior_id}))?;
+    ensure!(
+        data(&history)?["jobs"]
+            .as_array()
+            .is_some_and(
+                |jobs| jobs.iter().any(|job| job["job_id"] == missing["job_id"]
+                    && job["receipts"] == missing["receipts"]
+                    && job["error_code"] == missing["error_code"]
+                    && job.get("recovery").is_none())
+            ),
+        "job status guidance changed the historical revalidation evidence"
+    );
+    // Recreate the independently reviewed fixture with fresh, explicit
+    // registration. This output must stay untouched throughout revalidation.
+    let owned = legacy_standard_consent(world, repo, "standard-next-unchanged")?;
     let (observed, fresh) =
         super::super::storage_cases::refreshed_target(world, &owned, "standard-next-targeted")?;
     ensure!(

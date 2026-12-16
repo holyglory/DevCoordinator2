@@ -366,6 +366,40 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_progress: Option<ScanProgress>,
     pub error_code: Option<String>,
+    /// Recovery steps when a targeted revalidation fails. The original stored job stays unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Box<crate::recovery::Guidance>>,
+}
+
+impl Job {
+    /// Only known terminal failures can suggest a new operation. Neither
+    /// native diagnostic text nor saved request parameters enter the advice.
+    pub fn populate_recovery(&mut self) {
+        use crate::{ErrorCode, OperationId, recovery};
+        self.recovery = None;
+        if self.kind != "revalidate" || !matches!(self.state, JobState::Failed) {
+            return;
+        }
+        let Some(reason) = self.error_code.as_deref() else {
+            return;
+        };
+        let code = match reason {
+            "artifact_changed" => ErrorCode::StorageConflict,
+            "next_build_inputs_changed" => ErrorCode::StorageBlocked,
+            _ => return,
+        };
+        self.recovery =
+            recovery::next_operation(code, reason, Some(OperationId::StorageRevalidate))
+                .map(Box::new);
+        if let [receipt] = self.receipts.as_slice()
+            && receipt.status == "blocked"
+            && receipt.code.as_deref() == Some(reason)
+            && let Some(advice) = &mut self.recovery
+            && let Some(option) = advice.options.first_mut()
+        {
+            option.target = Some(receipt.artifact_id.clone());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]

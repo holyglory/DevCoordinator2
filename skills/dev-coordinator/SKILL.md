@@ -167,6 +167,13 @@ the required facts. Follow the returned job to completion. Current deployments
 stay protected even when stopped. For a verified legacy group, bind existing
 disposal authority through `storage.legacy.register`.
 
+Read `storage.job.status` for the terminal result and any recovery guidance.
+For `artifact_changed`, compare the current revision of the same artifact.
+For `next_build_inputs_changed`, check the output, source and build settings.
+Preserve local edits and scan that repository again with a fresh key. Register
+the current output only if it is proven rebuildable and the existing authority
+covers it. Revalidate and inspect the receipt before planning removal again.
+
 Prepare `storage.cleanup.plan` or `project.checkout.remove.plan` for the
 original selection. Resolve project and checkout revisions with `project.status`
 and `project.checkout.get`. Review the exact effects and dependencies. For local
@@ -371,8 +378,10 @@ not an instruction to select the first one.
   a material scope, data, or publication choice.
 
 CLI and MCP starts and retries continue through supported contention while
-connected. Set `deadline_at` to bound the wait. Use `wait_for_slot: false`
-when the caller will handle contention directly. On `tests_draining`, inspect
+connected. The default wait lasts up to one hour. Set `deadline_at` for a
+specific admission deadline. Keep the original client connected and avoid
+duplicate submissions. Use `wait_for_slot: false` when the caller will
+handle contention directly. On `tests_draining`, inspect
 `test.admission.status` and use `test.admission.wait`. For `worktree_busy`,
 use `test.wait` for the identified run. After the wait, recheck admission
 and launch the preserved selection. Never infer completion from an open slot.
