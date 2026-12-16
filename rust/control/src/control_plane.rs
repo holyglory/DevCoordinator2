@@ -938,7 +938,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.agent_hub.console_receive(params)
             };
     AgentHubConsoleSend => {
-                self.agent_hub.console_send(params)
+                self.agent_hub.console_send(params, caller)
             };
     AgentHubAdminAgentRemove => {
                 self.agent_hub.admin_remove_agent(params)
@@ -957,6 +957,8 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.agent_hub.settings_set(params)
             };
     AgentHubKeyRotate => self.agent_hub.key_rotate(params);
+    AgentHubKeyRename => self.agent_hub.key_rename(params);
+    AgentHubKeyRevoke => self.agent_hub.key_revoke(params);
     AgentHubActivity => self.agent_hub.activity(params);
     AgentHubRemote => self.agent_hub.remote(params, caller);
     Ping => {
@@ -2916,6 +2918,14 @@ mod tests {
                 serde_json::json!({"expected_revision":0}),
             ),
             (
+                "agent.hub.key.rename",
+                serde_json::json!({"expected_revision":0,"name":"New hub name"}),
+            ),
+            (
+                "agent.hub.key.revoke",
+                serde_json::json!({"expected_revision":0}),
+            ),
+            (
                 "agent.hub.admin.agent.remove",
                 serde_json::json!({"agent_id":first["agent"]["agent_id"]}),
             ),
@@ -3012,13 +3022,19 @@ mod tests {
         assert_eq!(rooms.len(), 2);
         assert_ne!(rooms[0]["room_id"], rooms[1]["room_id"]);
         assert!(rooms[0]["room_id"].as_str().unwrap() > rooms[1]["room_id"].as_str().unwrap());
-        assert_eq!(
-            rooms
-                .iter()
-                .find(|entry| entry["room_id"] == empty["room_id"])
-                .unwrap()["member_count"],
-            0
-        );
+        let empty_row = rooms
+            .iter()
+            .find(|entry| entry["room_id"] == empty["room_id"])
+            .unwrap();
+        assert_eq!(empty_row["member_count"], 0);
+        assert_eq!(empty_row.get("last_message_at"), Some(&Value::Null));
+        assert_eq!(empty_row.get("last_message_preview"), Some(&Value::Null));
+        let occupied = rooms
+            .iter()
+            .find(|entry| entry["room_id"] == room["room_id"])
+            .unwrap();
+        assert_eq!(occupied["last_message_at"], message["created_at"]);
+        assert_eq!(occupied["last_message_preview"], message["body"]);
         assert!(
             rooms
                 .iter()
@@ -3032,7 +3048,7 @@ mod tests {
             )
             .unwrap();
         assert!(no_messages["deliveries"].as_array().unwrap().is_empty());
-        plane.execute("agent.hub.console.send", serde_json::json!({"space":"private","room_id":empty["room_id"],"body":"retained without recipients"}), &viewer).unwrap();
+        plane.execute("agent.hub.console.send", serde_json::json!({"space":"private","room_id":empty["room_id"],"body":"retained without recipients","client_message_id":"reply-1"}), &viewer).unwrap();
         let zero = plane
             .execute(
                 "agent.hub.console.receive",
@@ -3046,7 +3062,45 @@ mod tests {
         );
         assert_eq!(zero["deliveries"][0]["acknowledged"], false);
 
-        let human = plane.execute("agent.hub.console.send", serde_json::json!({"space":"private","room_id":room["room_id"],"body":"human reply"}), &viewer).unwrap();
+        let reply = serde_json::json!({"space":"private","room_id":room["room_id"],"body":"human reply","client_message_id":"reply-1"});
+        let send = |caller: &Caller| {
+            plane
+                .execute("agent.hub.console.send", reply.clone(), caller)
+                .unwrap()
+        };
+        let human = send(&viewer);
+        assert_eq!(human["room_id"], room["room_id"]);
+        assert_eq!(send(&viewer)["message_id"], human["message_id"]);
+        let mut changed = reply.clone();
+        changed["body"] = "different reply".into();
+        assert_eq!(
+            plane
+                .execute("agent.hub.console.send", changed, &viewer)
+                .unwrap_err()
+                .code,
+            ErrorCode::ConfigurationConflict
+        );
+        let history = |after: &Value| {
+            plane
+                .execute(
+                    "agent.hub.console.receive",
+                    serde_json::json!({
+                        "space":"private", "room_id":room["room_id"],
+                        "limit":1, "newest_first":true, "after":after
+                    }),
+                    &viewer,
+                )
+                .unwrap()
+        };
+        let newest = history(&Value::Null);
+        assert_eq!(newest["deliveries"][0]["message"], human);
+        assert_eq!(newest["next"], human["message_id"]);
+        let oldest = history(&newest["next"]);
+        assert_eq!(
+            oldest["deliveries"][0]["message"]["message_id"],
+            message["message_id"]
+        );
+        assert_eq!(oldest["next"], Value::Null);
         let human_receipt = || {
             let monitored = plane
                 .execute(
@@ -3091,6 +3145,7 @@ mod tests {
             );
             assert_eq!(receipt["acknowledged"], index == 1);
         }
+        assert_ne!(send(&local())["message_id"], human["message_id"]);
 
         let bytes = b"dispatch attachment\n";
         let digest = sha2::Sha256::digest(bytes)
@@ -3153,6 +3208,10 @@ mod tests {
                 serde_json::json!({"space":"private","room_id":empty["room_id"],"after":message["message_id"]}),
             ),
             (
+                "agent.hub.console.receive",
+                serde_json::json!({"space":"private","room_id":room["room_id"],"newest_first":true,"after":public_message["message_id"]}),
+            ),
+            (
                 "agent.hub.console.rooms",
                 serde_json::json!({"space":"public","after":room["room_id"]}),
             ),
@@ -3188,6 +3247,10 @@ mod tests {
             .unwrap();
         assert_eq!(public_rooms["rooms"].as_array().unwrap().len(), 1);
         assert_eq!(public_rooms["rooms"][0]["room_id"], public_room["room_id"]);
+        assert_eq!(
+            public_rooms["rooms"][0]["last_message_preview"],
+            public_attachment["body"]
+        );
         for (revision, enabled, paused) in [(1, true, true), (2, false, false)] {
             plane.execute("agent.hub.settings.set", serde_json::json!({"expected_revision":revision,"public_enabled":enabled,"public_paused":paused}), &local()).unwrap();
             let directory = plane

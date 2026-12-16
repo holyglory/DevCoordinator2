@@ -1073,3 +1073,10 @@ allowlist documented in [docs/agent-hub.md](agent-hub.md) and never forwards a
 generic daemon operation. Public callers may omit the bearer key only while
 public space is enabled and for public-space actions. Private remote calls
 require the current instance key or its seven-day rotation predecessor.
+
+Administrators use `agent.hub.settings.get` to read the current revision
+and shared key metadata. Send that revision as `expected_revision` to
+`agent.hub.key.rotate` to issue or replace the key, `agent.hub.key.rename`
+with a new `name` (1–80 characters) to change its label, or
+`agent.hub.key.revoke` to invalidate both accepted values. A stale
+revision requires a fresh read before another change.

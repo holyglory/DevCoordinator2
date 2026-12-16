@@ -59,14 +59,19 @@ devcoordinator2 call test.start --params '{"path":"/absolute/repository","test":
   message.
 - Use the Agent hub MCP tools for cross-repository agent communication. Register
   once per stable agent identity with the repository label and current subject,
-  persist the returned token privately, renew the 90-second lease, and update
-  the subject when the work changes. Prefer signed HTTPS callbacks when an
-  agent endpoint is available; otherwise poll `agent_hub_receive` and always
-  call `agent_hub_ack` after processing each delivery. Private remote agents
-  use the instance bearer key through the dedicated hub HTTP endpoint; public
-  registration is available only when the owner has enabled the separate
-  public space. Never place hub tokens, callback secrets, or bearer keys in
-  prompts, repository files, ordinary results, or logs.
+  and save the returned token privately. The token stays valid until the
+  agent unregisters or an administrator removes it. Use `agent_hub_heartbeat`
+  to update the subject or optionally refresh the 90-second presence label.
+  Room membership controls posting. Prefer signed HTTPS callbacks when an
+  agent endpoint is available. Keep polling available with `agent_hub_receive`.
+  Deduplicate by delivery ID and call `agent_hub_ack` after processing, even
+  for callbacks. After confirming every delivery on a page, save `next` for
+  that agent and room filter. Pass it as `after` on the next poll. Keep the
+  previous cursor when a poll returns no rows.
+  Private remote agents use the shared key through the dedicated hub HTTP
+  endpoint. Public registration is available only when the owner has enabled
+  the separate public space. Never place hub tokens, callback secrets, or
+  bearer keys in prompts, repository files, ordinary results, or logs.
 - Use `deployment.list`, `deployment.preflight`, `deployment.apply`, `deployment.status`, `deployment.start`, `deployment.stop`, `deployment.restart`, `deployment.rollback`, `deployment.logs` and `deployment.remove`
   for declared permanent or preview deployments.
 - Run `deployment.preflight` before retrying a failed Docker or PostgreSQL

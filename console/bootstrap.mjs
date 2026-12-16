@@ -1,8 +1,24 @@
 import { i18n } from './i18n.mjs';
+const scripts = [
+  'glossary.js', 'artifact-content.js', 'artifacts.js', 'tests.js', 'workspace.js',
+  'usage-loading.js', 'performance.js', 'health.js', 'tickets.js', 'sketches.js',
+  'storage.js', 'project-explorer.js', 'project-shell.js', 'app.js',
+];
+function preload(file, module = false) {
+  const link = document.createElement('link');
+  link.rel = module ? 'modulepreload' : 'preload';
+  link.as = 'script';
+  link.href = `/${file}`;
+  link.fetchPriority = 'low';
+  document.head.append(link);
+}
 try {
+  // Start downloads while the locale files load. Keep the hub module lazy
+  // for other pages and wait for translations before running classic scripts.
+  if (window.DevCoordinatorNavigation.parse().view === 'agent-hub') preload('agent-hub.js', true);
+  for (const file of scripts) if (file !== 'app.js') preload(file);
   await i18n.ready;
-  // Fetch independent scripts together but execute in their existing global order.
-  await Promise.all(['glossary.js','artifact-content.js','artifacts.js','tests.js','workspace.js','usage-loading.js','performance.js','health.js','tickets.js','sketches.js','storage.js','project-explorer.js','project-shell.js','app.js'].map(file => new Promise((resolve,reject) => {
+  await Promise.all(scripts.map(file => new Promise((resolve,reject) => {
     const script = document.createElement('script'); script.src = `/${file}`; script.async = false;
     script.onload = resolve; script.onerror = () => reject(new Error('Console script unavailable'));
     document.body.appendChild(script);
