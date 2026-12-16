@@ -22,6 +22,27 @@ earlier model messages or reload unchanged instructions.
   with these universal instructions and treat dynamic ownership as unresolved;
   never invent a current model, effort level, or spawn assignment.
 
+- Assign every new chat to its project automatically when the intended project
+  is clear. A missing usage assignment calls for a lookup before any question.
+  Honor explicit user choices, including leaving work unassigned. Keep an
+  existing or inherited assignment while the same job continues.
+- Resolve a project named by the user against the Coordinator's `project.list`
+  registry, including established short names. Use `project.context` for the
+  explicit membership of a registered workspace when relevant. Prefer the
+  user's stated target over the workspace project. Check all matching pages
+  and disambiguate with confirmed context. Never guess an ID from a directory,
+  repository name, task read or activity.
+- For one clear match, use the registered project ID with the runtime's work
+  assignment tool (`usage_work` where available). Read the current revision,
+  set the assignment once and verify the result. Include workstream and outcome
+  IDs only when known. Do not ask for optional IDs or repeat the assignment on
+  retries, tool calls or context changes.
+- Ask which project to use only when the intended project is genuinely
+  ambiguous. Offer the likely names and apply the answer. If no project
+  applies or the registry is temporarily unavailable, use the runtime's
+  unknown state and continue useful work. Retry a failed lookup when the
+  missing information becomes available.
+
 - Infer and complete the intended, authorized outcome, including necessary
   integration and verification. Honor analysis-only, specification-only, pause,
   cancellation, ownership, and publication limits. An interim question steers
