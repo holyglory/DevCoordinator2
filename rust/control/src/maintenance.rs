@@ -131,7 +131,6 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
-    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
     active: Mutex<BTreeSet<String>>,
     due: Mutex<BTreeMap<String, u64>>,
@@ -141,10 +140,47 @@ struct Shared {
 /// queue; shutdown cooperatively cancels each current bounded step.
 #[derive(Clone)]
 pub struct Scheduler {
-    owner: Arc<()>,
     queue_capacity: usize,
-    shared: Arc<Shared>,
+    pool: Arc<WorkerPool>,
 }
+
+// Workers retain the queue but never the pool that owns their handles.
+// Drop runs exactly once, including a failed startup or concurrent final drops.
+struct WorkerPool {
+    shared: Arc<Shared>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn shutdown(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closed = true;
+        self.shared.ready.notify_all();
+        self.shared.changed.send_replace(());
+    }
+
+    fn shutdown_and_join(&self) {
+        self.shutdown();
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|p| p.into_inner()));
+        for worker in workers {
+            // A job may itself release the final scheduler handle.
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
 #[derive(Clone)]
 pub struct PeriodicJob {
     pub job: Arc<dyn Job>,
@@ -156,8 +192,71 @@ pub struct PeriodicJob {
     pub max_rows: u64,
     pub max_bytes: u64,
 }
+fn spawn_worker(
+    index: usize,
+    database: Database,
+    shared: Arc<Shared>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("dc2-maint-{index}"))
+        .spawn(move || run_worker(&database, &shared))
+}
+
+fn run_worker(database: &Database, shared: &Shared) {
+    loop {
+        let request = {
+            let mut queue = shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+            while queue.items.is_empty() && !queue.closed {
+                queue = shared.ready.wait(queue).unwrap_or_else(|p| p.into_inner());
+            }
+            if queue.items.is_empty() {
+                break;
+            }
+            // Bounded priority queue, FIFO within each priority.
+            let priority = queue.items.iter().map(|r| r.job.priority()).max().unwrap();
+            let index = queue
+                .items
+                .iter()
+                .position(|r| r.job.priority() == priority)
+                .unwrap();
+            queue.items.remove(index).unwrap()
+        };
+        let key = request.job.key();
+        let result = crate::database::maintenance_context(|| run_step(database, shared, &request));
+        if result.is_err() && request.interval.is_some() {
+            shared
+                .due
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone(), now_ms() + 5000);
+        }
+        shared
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        if matches!(&result, Ok(result) if !matches!(result.status, JobStatus::Deferred {..})) {
+            shared.changed.send_replace(());
+        }
+        let _ = request.reply.send(result);
+    }
+}
+
 impl Scheduler {
     pub fn new(database: Database, workers: usize, queue_capacity: usize) -> Result<Self, String> {
+        Self::start_with(database, workers, queue_capacity, spawn_worker)
+    }
+
+    fn start_with(
+        database: Database,
+        workers: usize,
+        queue_capacity: usize,
+        mut spawn: impl FnMut(
+            usize,
+            Database,
+            Arc<Shared>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Result<Self, String> {
         if workers == 0 || workers > 8 || queue_capacity == 0 || queue_capacity > 128 {
             return Err("invalid maintenance pool bounds".into());
         }
@@ -167,60 +266,26 @@ impl Scheduler {
                 closed: false,
             }),
             ready: Condvar::new(),
-            workers: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(BTreeSet::new()),
             due: Mutex::new(BTreeMap::new()),
             changed: watch::channel(()).0,
         });
+        let pool = Arc::new(WorkerPool {
+            shared,
+            workers: Mutex::new(Vec::with_capacity(workers)),
+        });
         for index in 0..workers {
-            let worker_state = shared.clone();
-            let database = database.clone();
-            let worker = std::thread::Builder::new()
-                .name(format!("dc2-maint-{index}"))
-                .spawn(move || {
-                    let shared=worker_state;
-                    loop {
-                        let request={
-                            let mut queue=shared.queue.lock().unwrap_or_else(|p|p.into_inner());
-                            while queue.items.is_empty() && !queue.closed {
-                                queue=shared.ready.wait(queue).unwrap_or_else(|p|p.into_inner());
-                            }
-                            if queue.items.is_empty() {break;}
-                            // Bounded priority queue, FIFO within each priority.
-                            let priority=queue.items.iter().map(|r|r.job.priority()).max().unwrap();
-                            let index=queue.items.iter().position(|r|r.job.priority()==priority).unwrap();
-                            queue.items.remove(index).unwrap()
-                        };
-                        let key = request.job.key();
-                        let result = crate::database::maintenance_context(|| {
-                            run_step(&database, &shared, &request)
-                        });
-                        if result.is_err() && request.interval.is_some() {
-                            shared.due.lock().unwrap_or_else(|p|p.into_inner()).insert(key.clone(),now_ms()+5000);
-                        }
-                        shared
-                            .active
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&key);
-                        if matches!(&result, Ok(result) if !matches!(result.status, JobStatus::Deferred {..})) {
-                            shared.changed.send_replace(());
-                        }
-                        let _ = request.reply.send(result);
-                    }
-                })
+            let worker = spawn(index, database.clone(), pool.shared.clone())
                 .map_err(|_| "maintenance worker could not start")?;
-            shared
-                .workers
+            pool.workers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(worker);
         }
         Ok(Self {
-            owner: Arc::new(()),
             queue_capacity,
-            shared,
+            pool,
         })
     }
     fn enqueue(
@@ -231,7 +296,8 @@ impl Scheduler {
         interval: Option<Duration>,
         forced: bool,
     ) -> Result<oneshot::Receiver<Result<JobResult, String>>, String> {
-        if self.shared.stop.load(Ordering::Acquire) {
+        let shared = &self.pool.shared;
+        if shared.stop.load(Ordering::Acquire) {
             return Err("maintenance scheduler is stopping".into());
         }
         let key = job.key();
@@ -243,8 +309,7 @@ impl Scheduler {
         {
             return Err("invalid maintenance job identity".into());
         }
-        if !self
-            .shared
+        if !shared
             .active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -253,9 +318,9 @@ impl Scheduler {
             return Err("maintenance job already scheduled".into());
         }
         let (reply, result) = oneshot::channel();
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let mut queue = shared.queue.lock().unwrap_or_else(|p| p.into_inner());
         if queue.closed || queue.items.len() >= self.queue_capacity {
-            self.shared
+            shared
                 .active
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -272,7 +337,7 @@ impl Scheduler {
             forced,
             reply,
         });
-        self.shared.ready.notify_one();
+        shared.ready.notify_one();
         Ok(result)
     }
     pub async fn submit_async(
@@ -296,17 +361,10 @@ impl Scheduler {
             .map_err(|_| "maintenance result unavailable")?
     }
     pub fn shutdown(&self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .closed = true;
-        self.shared.ready.notify_all();
-        self.shared.changed.send_replace(());
+        self.pool.shutdown();
     }
     pub fn retry_events(&self) -> watch::Receiver<()> {
-        self.shared.changed.subscribe()
+        self.pool.shared.changed.subscribe()
     }
     /// Wait for a real worker transition or an explicit retry/lease deadline.
     /// Neither wake source says the job completed: the caller must submit again
@@ -317,7 +375,7 @@ impl Scheduler {
         not_before_ms: Option<u64>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> bool {
-        if self.shared.stop.load(Ordering::Acquire) || *shutdown.borrow() {
+        if self.pool.shared.stop.load(Ordering::Acquire) || *shutdown.borrow() {
             return false;
         }
         let deadline = not_before_ms.map_or(Duration::from_secs(1), |due| {
@@ -327,20 +385,10 @@ impl Scheduler {
             _ = tokio::time::timeout(deadline, events.changed()) => {},
             _ = shutdown.changed() => return false,
         }
-        !self.shared.stop.load(Ordering::Acquire) && !*shutdown.borrow()
+        !self.pool.shared.stop.load(Ordering::Acquire) && !*shutdown.borrow()
     }
     pub fn shutdown_and_join(&self) {
-        self.shutdown();
-        let workers = std::mem::take(
-            &mut *self
-                .shared
-                .workers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
-        );
-        for worker in workers {
-            let _ = worker.join();
-        }
+        self.pool.shutdown_and_join();
     }
     pub async fn serve(&self, jobs: Vec<PeriodicJob>, mut shutdown: watch::Receiver<bool>) {
         let mut running = tokio::task::JoinSet::new();
@@ -368,7 +416,7 @@ impl Scheduler {
                     let now=now_ms();
                     for spec in &jobs {
                         let key=spec.job.key();
-                        let due=self.shared.due.lock().unwrap_or_else(|p|p.into_inner()).get(&key).copied().unwrap_or(0);
+                        let due=self.pool.shared.due.lock().unwrap_or_else(|p|p.into_inner()).get(&key).copied().unwrap_or(0);
                         let forced=expedited.contains(&key);
                         if due>now&&!forced{continue;}
                         if let Ok(wait)=self.enqueue(spec.job.clone(),Budget::new(spec.budget,spec.max_rows,spec.max_bytes),None,Some(spec.interval),forced) {
@@ -390,13 +438,6 @@ impl Scheduler {
         while signals.join_next().await.is_some() {}
         self.shutdown();
         while running.join_next().await.is_some() {}
-    }
-}
-impl Drop for Scheduler {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.owner) == 1 {
-            self.shutdown();
-        }
     }
 }
 fn now_ms() -> u64 {
