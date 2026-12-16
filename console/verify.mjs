@@ -2526,7 +2526,7 @@ async function main() {
     await waitForSettledCall(daemon,page,c=>c.operation==='health.history'&&c.params.minutes===minutes);
     check('Health '+range+' range reads the real history operation',daemon.calls.some(c=>c.operation==='health.history'&&c.params.minutes===minutes));
   }
-  // Dismissal, errors, permissions and recurrence use the real SQLite
+  // Dismissal, errors, permissions and recurrence use the real PostgreSQL
   // acceptance in verify-glossary.mjs with CONSOLE_VERIFY_HEALTH_ONLY=1.
 
   // Codex Usage: linked navigation, repository selection, truthful phase
