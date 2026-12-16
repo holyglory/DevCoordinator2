@@ -130,6 +130,26 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "agent.hub.key.rename": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "agent.hub.key.revoke": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "agent.hub.key.rotate": {
       "passiveWait": false,
       "policy": {

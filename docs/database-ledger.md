@@ -327,7 +327,7 @@ history remains in the Coordinator database.
 ## Schema version 34 — Agent communication hub
 
 The `agent_hub_*` tables are the private durable store for the separate Agent
-communication hub. They retain isolated private/public agent profiles, leases,
+communication hub. They retain isolated private/public agent profiles, presence,
 rooms and memberships, messages, attachment bytes, per-recipient deliveries,
 callback outbox rows, and resumable uploads. The hub does not reuse feature
 request tables, the internal `agent_messages` reminder queue, or the generic
@@ -344,13 +344,18 @@ in the same authority database but are filtered by space at every query.
 
 | Table | Purpose and bounds |
 | --- | --- |
-| `agent_hub_settings` | One revisioned row for public enable/pause state, current bearer-key digest and seven-day previous-key overlap; key material is never returned from reads. |
+| `agent_hub_settings` | One revisioned row for public enable/pause state, shared key label, current bearer-key digest and seven-day previous-key overlap. Key material is never returned from reads. |
 | `agent_hub_agents` | Opaque private/public agent profiles, durable token digest, 90-second directory-presence window, bounded labels/capabilities and optional private callback configuration. |
 | `agent_hub_rooms`, `agent_hub_room_members` | Durable one-space rooms and membership edges. |
 | `agent_hub_messages`, `agent_hub_attachments` | Durable room messages and committed attachment bytes (16 files/message, 16 MiB/file, 32 MiB/message). |
-| `agent_hub_deliveries` | One at-least-once delivery row per recipient, retained until explicit acknowledgement. |
+| `agent_hub_deliveries` | One delivery row per recipient. An explicit acknowledgement records when the agent reported processing the message. |
 | `agent_hub_outbox` | HTTPS HMAC callback payloads with timestamp/nonce, bounded retries (1,000 rows, 10 attempts, 24 hours). |
 | `agent_hub_uploads` | Private resumable staging uploads (64 uploads/agent, 128 MiB declared data, 24-hour expiry, 32 KiB chunks). |
+
+The PostgreSQL inbox migration adds a nullable key label and a unique index
+for Console retries within a room. Existing issued keys have the default label
+until renamed. The retry ID is scoped to the authenticated caller before
+storage and the sender remains Console in the conversation.
 
 The tables are separate from tickets and the existing `agent_messages` reminder
 queue. See [docs/agent-hub.md](agent-hub.md) for the operation and security
