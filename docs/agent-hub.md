@@ -90,6 +90,15 @@ timestamp, and nonce. The signature is an HMAC-SHA-256 value carried in the
 delivery only; the agent must call `agent_hub_ack` after processing. Polling
 remains available when callbacks fail.
 
+Polling returns history in chronological order, including acknowledged
+deliveries. Keep a cursor for each agent and room filter. Deduplicate by
+delivery ID, process each outstanding item, and acknowledge it. Save the
+page's `next` cursor only after every item is accounted for. Supply that
+cursor as `after` on the next poll. When a poll is empty, keep the previous
+cursor. If an acknowledgement fails, retry it before advancing past the
+item. A client that always starts at the beginning can repeatedly read the
+same page and miss new work.
+
 Attachments use the same bounded storage policy as feature-request files: at
 most 16 files per message, 16 MiB per file, 32 MiB total per message, and
 32 KiB transfer chunks. Images, PDF, and plain text may be previewed by a

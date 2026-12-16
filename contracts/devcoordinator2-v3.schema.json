@@ -73861,7 +73861,7 @@
           }
         ]
       },
-      "description": "Register an agent in the private or opt-in public hub space and issue its lease token.",
+      "description": "Register an agent in the private or opt-in public space and issue a durable identity token. The 90-second presence window only affects the directory.",
       "inputSchema": {
         "$defs": {
           "Space": {

@@ -704,6 +704,23 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
     await go('delivery',`&room=${room.room_id}`);
   });
   await check('Pausing public access blocks new remote work while retained Console history remains readable',async()=>{
+    const original=await call('agent.hub.settings.get');
+    try {
+      await verifyPublicPause();
+    } finally {
+      // A failure in a temporary browser context must not leave the shared
+      // fixture paused for independent key and rendering checks.
+      const current=await call('agent.hub.settings.get');
+      if(current.public_enabled!==original.public_enabled||current.public_paused!==original.public_paused){
+        await call('agent.hub.settings.set',{
+          expected_revision:current.revision,
+          public_enabled:original.public_enabled,
+          public_paused:original.public_paused,
+        });
+      }
+    }
+  });
+  async function verifyPublicPause(){
     await go('key');await page.locator(action('public-settings')).click();await page.locator(action('pause')).click();
     await page.locator(`${action('resume')}:not([disabled])`).waitFor();
     assert.equal((await call('agent.hub.settings.get')).public_paused,true);
@@ -713,7 +730,11 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
       const context=await browser.newContext();
       try {
         await context.addCookies([cookieFor(identity)]);const tab=await context.newPage();
-        await tab.goto(`${base}#/agent-hub?step=delivery&space=public&room=${publicRoom.room_id}`);await tab.locator('.hub-message-body').filter({hasText:'Public message fixture.'}).waitFor();
+        await tab.goto(`${base}#/agent-hub?step=delivery&space=public&room=${publicRoom.room_id}`);
+        await tab.locator(ready).waitFor();
+        await tab.locator('#hub-space[aria-checked="true"]').waitFor();
+        await tab.locator('.hub-message-body').filter({hasText:'Public message fixture.'}).waitFor();
+        assert.ok(await tab.locator('#hub-reply').isDisabled());
         assert.equal(await tab.locator(`${action('send')}:not([disabled])`).count(),0);
         const denied=await request('agent.hub.console.send',{space:'public',room_id:publicRoom.room_id,body:'Paused public reply'},identity);assert.equal(denied.ok,false);assert.equal(denied.error.code,'hub_disabled');
       } finally {await context.close();}
@@ -727,7 +748,7 @@ export async function verifyAgentHub({page,browser,base,call,request,cookieFor,o
     assert.ok((await call('agent.hub.console.receive',{space:'public',room_id:publicRoom.room_id})).deliveries.length>0);
     await page.locator(action('enable')).click();
     await page.locator(`${action('pause')}:not([disabled])`).waitFor();
-  });
+  }
   await check('Room history and key metadata survive reconnecting a new candidate authority to PostgreSQL',async()=>{
     await call('fixture.hub.reopen',{},null);
     assert.ok((await call('agent.hub.console.rooms',{space:'private'})).rooms.some(row=>row.room_id===room.room_id));
