@@ -93,7 +93,10 @@ capture; a failed cleanup blocks readiness. Read the post-capture cleanup
 contract in `references/journey_review_contract.md` before configuring it.
 
 Each checked cell automatically emits a redacted initial-viewport screenshot
-and full-page screenshot plus a changed visual-review queue. Screenshot hashes
+and full-page screenshot plus a changed visual-review queue. Keep highlighted
+native control values hidden in both images, including inside frames. A focused
+field can have an opaque mask. Verify its label, focus and geometry separately
+and use non-sensitive fixture assertions for the selected state. Screenshot hashes
 prove integrity only. Manual review repeats only for new cells or changed
 declared UI inputs or journey/theme intent, never because dynamic pixels differ.
 Read [references/journey_review_contract.md](references/journey_review_contract.md)

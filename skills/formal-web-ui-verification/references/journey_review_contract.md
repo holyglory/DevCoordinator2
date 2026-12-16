@@ -538,8 +538,12 @@ resource URL.
   the entire repository merely to avoid mapping ownership.
 - Every checked cell produces a redacted initial-viewport PNG and full-page
   PNG. Native control values, placeholders, selected labels, and declarative
-  fill payloads are removed or masked. Add `screenshotMasks` with a reason for
-  other sensitive regions.
+  fill payloads are removed or masked. Selection highlighting must not reveal
+  field values. Preserve focus and selection during capture. Mask focused
+  text controls and controls with potentially overriding inline styles in each
+  frame. Retain the surrounding labels for review. Check both image modes with
+  different synthetic selections and a visible label change. Add
+  `screenshotMasks` with a reason for other sensitive regions.
 - Every run also produces `journey-evidence.json`: an ordered, path-free
   Console index of the declared route/state/viewport cells, action kinds and
   outcomes, automatic finding kinds, and the two screenshot integrity records.

@@ -34,20 +34,22 @@ const MANUAL_REVIEW_SCHEMA_VERSION = 1;
 const MANUAL_REVIEW_KIND = "formal-web-ui-manual-review";
 const REVIEW_QUEUE_KIND = "formal-web-ui-review-queue";
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const NATIVE_TEXT_CONTROLS = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, select';
+// Layered important declarations outrank ordinary application rules, even
+// high-specificity selection styles. Keep the actual selection and focus intact.
 const SCREENSHOT_REDACTION_STYLE = `
-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
-textarea,
-select {
-  color: transparent !important;
-  -webkit-text-fill-color: transparent !important;
-  text-shadow: none !important;
-  caret-color: transparent !important;
-}
-input::placeholder,
-textarea::placeholder {
-  color: transparent !important;
-  -webkit-text-fill-color: transparent !important;
-  text-shadow: none !important;
+@layer {
+  ${NATIVE_TEXT_CONTROLS},
+  input::placeholder, textarea::placeholder,
+  input::selection, textarea::selection {
+    color: transparent !important;
+    -webkit-text-fill-color: transparent !important;
+    text-shadow: none !important;
+    caret-color: transparent !important;
+  }
+  input::selection, textarea::selection {
+    background-color: transparent !important;
+  }
 }
 `;
 
@@ -4872,7 +4874,10 @@ function screenshotActionValues(target) {
 }
 
 async function screenshotMasks(page, target, config) {
-  const masks = [];
+  // Browsers paint a focused selection separately. Native highlights and
+  // inline important styles can expose text despite a transparent foreground.
+  const protectedControls = `:is(${NATIVE_TEXT_CONTROLS}):is(:focus, [style*="!"])`;
+  const masks = page.frames().map((frame) => frame.locator(protectedControls));
   for (const entry of [...config.screenshotMasks, ...(target.screenshotMasks || [])]) {
     const locator = page.locator(entry.selector);
     try {
