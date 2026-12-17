@@ -92,6 +92,15 @@ pub struct Record {
 }
 
 impl Record {
+    /// Use the same physical scope during review, admission and native checks.
+    /// A hold survives even when the file is temporarily absent.
+    pub(super) fn contains_retained_data(&self, files: &BTreeSet<PathBuf>) -> bool {
+        let held =
+            |path: &std::path::Path| crate::deployment_state::retained::overlaps(files, path);
+        matches!(&self.locator, Locator::Directory {path, ..} if held(path))
+            || self.private_aliases.iter().any(|path| held(path))
+    }
+
     /// Adding the first directory proof on a routine scan does not change
     /// an older, still-valid explicit review. Renewal separately requires
     /// that the original plan already held the proof.
@@ -209,6 +218,7 @@ pub struct Context {
     pub roots: Vec<RootRecord>,
     pub deployment_repositories: BTreeMap<String, String>,
     pub current_paths: Vec<PathBuf>,
+    pub(crate) retained_process_data: BTreeSet<PathBuf>,
     pub ignored_reviews: BTreeMap<String, IgnoredReview>,
     pub current_container_ids: Vec<String>,
     pub current_projects: BTreeMap<String, String>,

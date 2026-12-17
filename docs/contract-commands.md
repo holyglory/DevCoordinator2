@@ -665,7 +665,10 @@ Reference args on every command except `list`: `path` (required) plus
   `delete_data` is true. Repository `persistent_paths` are never touched.
   For an already stopped private process, an exact local keep-data request may
   supply `retire_superseded` with `expected_generation`,
-  `successor_deployment_id` and `successor_generation`. See
+  `successor_deployment_id` and `successor_generation`. Retirement of a
+  detached runtime with a declared private file needs a separate version 3
+  operator review. The file stays in its original checkout, protected from
+  later cleanup. Keep the review and file metadata out of the API call. See
   [retiring a superseded process](deployment-diagnostics.md#retire-a-superseded-process)
   for required checks and detached mount recovery.
 - `deployment.set_domain {deployment_id, domain|null, port?, component?,

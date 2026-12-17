@@ -2,6 +2,7 @@
 //! cleanup engine. It shares jobs, locks, mutation intents and item receipts.
 use super::model::Context;
 use super::*;
+use crate::deployment_state::retained;
 use devcoordinator2_api::project::cleanup as checkout;
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +80,30 @@ pub(crate) struct CheckoutPlanData {
     pub targets: Vec<BoundCheckout>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub witnesses: BTreeMap<String, String>,
+}
+
+// Retirement is a storage protection even before inventory publication. Its
+// receipt need not advance the project revision or alter the checkout bytes.
+fn retained_targets(
+    connection: &crate::database::Connection,
+    targets: &[BoundCheckout],
+) -> Result<BTreeSet<usize>, DatabaseError> {
+    let paths = retained::paths(connection)?;
+    Ok(targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, target)| retained::overlaps(&paths, &target.binding.path).then_some(i))
+        .collect())
+}
+
+fn require_unheld(
+    connection: &crate::database::Connection,
+    data: &CheckoutPlanData,
+) -> Result<(), DatabaseError> {
+    if !retained_targets(connection, &data.targets)?.is_empty() {
+        return Err(DatabaseError::Domain(blocked("retained_process_data")));
+    }
+    Ok(())
 }
 
 /// Durable review input. The request connection only enqueues this bounded
@@ -836,8 +861,8 @@ impl StorageService {
     fn checkout_store_review(
         &self,
         request: &CheckoutReviewRequest,
-        records: Vec<Record>,
-        targets: Vec<BoundCheckout>,
+        mut records: Vec<Record>,
+        mut targets: Vec<BoundCheckout>,
         job_id: &str,
     ) -> Result<Option<checkout::RemovalPlan>, ProtocolError> {
         let now = self.now_ms();
@@ -848,6 +873,15 @@ impl StorageService {
             if !matches!(job.state,api::JobState::Running) || job.plan_id.is_some() {return Err(DatabaseError::Domain(blocked("checkout_review_not_running")));}
             let actor = &job.actor;
             let revision = Self::checkout_issuance_revision(connection, request, &targets, actor, uid)?;
+            // A long review may have observed individual targets before a
+            // concurrent retirement committed. Never advertise those as ready.
+            for i in retained_targets(connection, &targets)? {
+                for reasons in [&mut targets[i].observed.blockers, &mut records[i].blockers] {
+                    if !reasons.iter().any(|r| r == "retained_process_data") {
+                        reasons.push("retained_process_data".into());
+                    }
+                }
+            }
             let local_uid = (request.local_witness.is_some() && actor == &format!("uid:{uid}")).then_some(uid);
             let atomic = request.plan.atomic.unwrap_or(local_uid.is_none());
             let (mut plan, public) = Self::checkout_build_review(&request.plan.project_id, atomic, revision, &records, targets, local_uid, now).map_err(DatabaseError::Domain)?;
@@ -914,21 +948,37 @@ impl StorageService {
         connection: &crate::database::Connection,
         plan: &StoredPlan,
         refresh: bool,
+        approved: bool,
     ) -> Result<(), DatabaseError> {
         let data = plan.checkout_removal.as_ref().expect("checkout start");
-        if !refresh {
-            return Self::lock_checkout_project(connection, &data.public);
+        let revision = connection
+            .query_row(
+                "SELECT revision FROM projects WHERE project_id=$1 FOR UPDATE",
+                [&data.public.project_id],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| DatabaseError::Domain(conflict("project_changed")))?;
+        let held = retained_targets(connection, &data.targets)?;
+        if !held.is_empty()
+            && (approved
+                || plan.public.atomic
+                || !plan.groups(false).iter().any(|group| {
+                    group.iter().all(|i| {
+                        !held.contains(i)
+                            && data.targets[*i].observed.blockers.is_empty()
+                            && data.targets[*i].observed.possible_data_loss.is_empty()
+                    })
+                }))
+        {
+            return Err(DatabaseError::Domain(blocked("retained_process_data")));
         }
-        let revision = connection.query_row(
-            "SELECT revision FROM projects WHERE project_id=$1 FOR UPDATE",
-            [&data.public.project_id],
-            |row| row.get::<_, u64>(0),
-        )?;
         if revision == data.public.project_revision {
             return Ok(());
         }
-        if revision > data.public.project_revision {
-            let changed = Self::changed_checkouts(connection, data)?;
+        if refresh && revision > data.public.project_revision {
+            let mut changed = Self::changed_checkouts(connection, data)?;
+            changed.extend(held);
             for group in plan.groups(plan.public.atomic) {
                 if plan.disposable(&group) && group.iter().all(|i| !changed.contains(i)) {
                     return Ok(());
@@ -972,6 +1022,7 @@ impl StorageService {
             [&data.public.project_id],
             |row| row.get::<_, u64>(0),
         )?;
+        require_unheld(connection, data)?;
         if revision < data.public.project_revision
             || (revision != data.public.project_revision && !refresh)
             || (!data.witnesses.is_empty()
@@ -1028,6 +1079,7 @@ impl StorageService {
                 return Ok(prior.receipt);
             }
             Self::lock_checkout_project(connection, &data.public)?;
+            require_unheld(connection, data)?;
             let now = self.now_ms();
             if now > data.public.expires_at_ms {
                 return Err(DatabaseError::Domain(conflict("plan_expired")));

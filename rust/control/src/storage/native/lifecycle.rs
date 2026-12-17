@@ -899,7 +899,9 @@ fn checkout_uses(
     context: &Context,
 ) -> Result<Vec<String>, ProtocolError> {
     let mut uses = Vec::new();
-    if context
+    if crate::deployment_state::retained::overlaps(&context.retained_process_data, path) {
+        uses.push("retained_process_data".into());
+    } else if context
         .current_paths
         .iter()
         .any(|current| current.starts_with(path) || path.starts_with(current))

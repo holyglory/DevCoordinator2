@@ -305,6 +305,9 @@ impl Backend for HostBackend {
         if r.artifact.protected {
             return Err(blocked("explicitly_protected"));
         }
+        if r.contains_retained_data(&context.retained_process_data) {
+            return Err(blocked("retained_process_data"));
+        }
         if context.protected_resources.contains(&r.resource_key)
             || context.protected_ancestors.contains(&r.resource_key)
         {

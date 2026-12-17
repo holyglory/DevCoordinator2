@@ -90,6 +90,7 @@ struct World {
     cleanup_volumes: Vec<String>,
     cleanup_storage_mount_units: Vec<String>,
     project_runtime: Option<project_runtime::Runtime>,
+    intermediate_runtime: Option<project_runtime::Runtime>,
     successor_runtime: Option<project_runtime::Runtime>,
     cleanup_fixture_units: Vec<String>,
     builder_runtime: Option<tempfile::TempDir>,
@@ -239,6 +240,7 @@ impl World {
             cleanup_volumes: Vec::new(),
             cleanup_storage_mount_units: Vec::new(),
             project_runtime: None,
+            intermediate_runtime: None,
             successor_runtime: None,
             cleanup_fixture_units: Vec::new(),
             builder_runtime: None,
@@ -734,9 +736,13 @@ impl World {
                 failures.push(error);
             }
         }
-        for runtime in [self.project_runtime.take(), self.successor_runtime.take()]
-            .into_iter()
-            .flatten()
+        for runtime in [
+            self.project_runtime.take(),
+            self.intermediate_runtime.take(),
+            self.successor_runtime.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Err(error) = runtime.cleanup(&self.base) {
                 failures.push(error);
@@ -7776,6 +7782,10 @@ fn cases() -> Vec<Case> {
         (
             "legacy_process_retirement",
             project_runtime::legacy_process_retirement,
+        ),
+        (
+            "legacy_stateless_process_retirement",
+            project_runtime::legacy_stateless_process_retirement,
         ),
         (
             "exact_candidate_keeps_data_route_and_rollback",

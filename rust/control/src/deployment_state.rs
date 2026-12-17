@@ -1,5 +1,7 @@
 //! Schema-15 managed and observed deployment state.
 
+pub(crate) mod retained;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1186,7 +1188,7 @@ impl DeploymentStore {
     }
 
     pub fn delete_rows(&self, deployment_id: &str) -> Result<(), ProtocolError> {
-        self.delete_rows_with_receipt(deployment_id, None)
+        self.delete_rows_with_receipt(deployment_id, None, |_| Ok(()))
     }
 
     pub(crate) fn delete_superseded(
@@ -1194,8 +1196,10 @@ impl DeploymentStore {
         row: &DeploymentRow,
         guard: &devcoordinator2_api::params::SupersededDeployment,
         uid: u32,
+        retained: Option<&retained::RetainedFile>,
+        verify: impl FnOnce(&crate::database::Connection) -> Result<(), DatabaseError> + Send,
     ) -> Result<(), ProtocolError> {
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "repository_id": row.repository_id,
             "worktree_id": row.worktree_id,
             "created_at": row.created_at,
@@ -1203,7 +1207,15 @@ impl DeploymentStore {
             "actor_uid": uid,
             "handover": guard,
         });
-        self.delete_rows_with_receipt(&row.deployment_id, Some((row, value.to_string())))
+        let key = retained.map(|file| {
+            value["retained_file"] = serde_json::json!(file);
+            file.key(&row.deployment_id)
+        });
+        self.delete_rows_with_receipt(
+            &row.deployment_id,
+            Some((row, value.to_string(), key)),
+            verify,
+        )
     }
 
     pub(crate) fn retirement_receipt(
@@ -1235,12 +1247,13 @@ impl DeploymentStore {
     fn delete_rows_with_receipt(
         &self,
         deployment_id: &str,
-        receipt: Option<(&DeploymentRow, String)>,
+        receipt: Option<(&DeploymentRow, String, Option<String>)>,
+        verify: impl FnOnce(&crate::database::Connection) -> Result<(), DatabaseError> + Send,
     ) -> Result<(), ProtocolError> {
         let deployment_id = deployment_id.to_owned();
         self.database
             .transaction(move |transaction| {
-                if let Some((expected, receipt)) = receipt {
+                if let Some((expected, receipt, retained_key)) = receipt {
                     let current = transaction.query_row(
                         "SELECT deployment_id,repository_id,worktree_id,name,source,domain,spec_fingerprint,spec_json,state,current_generation,previous_generation,created_at,created_by_uid,client,updated_at,ttl_expires_at,public,domain_override FROM deployments WHERE deployment_id=$1 FOR UPDATE",
                         [&deployment_id], deployment_row,
@@ -1249,9 +1262,18 @@ impl DeploymentStore {
                         return Err(ProtocolError::new(ErrorCode::ConfigurationConflict,
                             "the retired deployment identity changed before commit").into());
                     }
+                    // This proof must survive a later incarnation replacing
+                    // the latest idempotency receipt for this deployment ID.
+                    if let Some(key) = retained_key
+                        && transaction.execute("INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING", (key, &receipt))? != 1
+                    {
+                        return Err(ProtocolError::new(ErrorCode::ConfigurationConflict,
+                            "the retained process data receipt already exists. Review the current owner before retrying").into());
+                    }
                     transaction.execute("INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (format!("retired_process:{deployment_id}"), receipt))?;
                 }
+                verify(transaction)?;
                 for table in [
                     "domain_routes",
                     "port_assignments",

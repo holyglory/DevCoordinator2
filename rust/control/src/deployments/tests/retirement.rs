@@ -139,6 +139,48 @@ command=["serve"]
         .store
         .set_deployment_runtime(&old.deployment_id, "stopped", Some(1), None)
         .unwrap();
+    // A changed file or owner discovered at the last transaction boundary
+    // rolls back both private receipts without releasing any deployment row.
+    let before = service.store.get(&old.deployment_id).unwrap().unwrap();
+    let kept = crate::deployment_state::retained::RetainedFile {
+        checkout: repository.clone(),
+        relative: "var/private/data".into(),
+        review_sha256: "e".repeat(64),
+    };
+    let failed = service
+        .store
+        .delete_superseded(
+            &before,
+            request.retire_superseded.as_ref().unwrap(),
+            caller.uid,
+            Some(&kept),
+            |c| {
+                let held = crate::deployment_state::retained::paths(c)?;
+                assert!(held.contains(&kept.checkout.join(&kept.relative)));
+                Err(ProtocolError::new(
+                    ErrorCode::ConfigurationConflict,
+                    "fixture changed before commit",
+                )
+                .into())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(failed.message, "fixture changed before commit");
+    assert_eq!(service.store.get(&old.deployment_id).unwrap(), Some(before));
+    assert!(
+        service
+            .store
+            .retirement_receipt(&old.deployment_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .database
+            .read(|c| crate::deployment_state::retained::paths(c))
+            .unwrap()
+            .is_empty()
+    );
     let removed = retire().unwrap();
     assert!(removed.removed && !removed.data_deleted);
     assert!(!retire().unwrap().removed);

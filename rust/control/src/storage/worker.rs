@@ -662,6 +662,15 @@ impl StorageService {
         // Candidate origins are selected-generation references even when the
         // declared checkout has since removed its deployment declaration.
         context.current_paths.extend(source_origins);
+        // Read after active deployments. Retirement atomically replaces the
+        // old checkout hold with its reviewed file, without a protection gap.
+        context.retained_process_data = self
+            .database
+            .read(|c| crate::deployment_state::retained::paths(c))
+            .map_err(db_error)?;
+        context
+            .current_paths
+            .extend(context.retained_process_data.iter().cloned());
         for (id, kind, binding) in components {
             if context.deployment_repositories.contains_key(&id) {
                 match kind.as_deref() {

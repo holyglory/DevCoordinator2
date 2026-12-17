@@ -1117,6 +1117,83 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
+    // A completed keep-data retirement can become durable after this review
+    // and before the next Explorer refresh. It overrides even an exact, live
+    // human loss approval. Neither that approval nor a queued start expires
+    // or changes in this fixture, so only the receipt can explain the hold.
+    {
+        let kept = CheckoutFixture::new();
+        let path = kept.checkout.join("ignored.bin");
+        fs::write(&path, "retained data").unwrap();
+        let plan = kept.plan();
+        assert!(plan.requires_approval && plan.blockers.is_empty());
+        let approval = kept.approve(&plan);
+        let mut start = kept.start(&plan, Some(approval.receipt_id));
+        let queued = kept
+            .service
+            .checkout_remove_start(start.clone(), &caller())
+            .unwrap();
+        let digest = "f".repeat(64);
+        let receipt = serde_json::json!({
+            "repository_id":"project-alpha","worktree_id":"feature-checkout",
+            "retained_file":{"checkout":kept.checkout,"relative":"ignored.bin","review_sha256":digest}
+        });
+        kept.fixture
+            .database
+            .transaction(|db| {
+                db.execute(
+                    "INSERT INTO meta(key,value) VALUES($1,$2)",
+                    params![
+                        format!("retired_process_data:d1111111111111111:{digest}"),
+                        receipt.to_string()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        start.idempotency_key.push_str("-after");
+        assert_eq!(
+            kept.service
+                .checkout_remove_start(start, &caller())
+                .unwrap_err()
+                .message,
+            "retained_process_data"
+        );
+        assert_eq!(
+            kept.service
+                .checkout_remove_approve(
+                    removal::Approve {
+                        project_id: "product".into(),
+                        plan_id: plan.plan_id.clone(),
+                        fingerprint: plan.fingerprint.clone(),
+                        idempotency_key: "after-retirement".into(),
+                        consent_decision_id: None,
+                    },
+                    &administrator()
+                )
+                .unwrap_err()
+                .message,
+            "retained_process_data"
+        );
+        kept.storage
+            .execute_queued_job_for_fixture(&queued.job.job_id)
+            .unwrap();
+        let (finished, _) = kept
+            .storage
+            .checkout_job("product", &queued.job.job_id)
+            .unwrap();
+        assert!(
+            matches!(finished.state, storage_api::JobState::Failed),
+            "{finished:?}"
+        );
+        assert!(finished.refreshed_plan_ids.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "retained data");
+        // Even a clean plan cannot remove an absent file's reserved location.
+        fs::remove_file(path).unwrap();
+        let after = kept.plan();
+        assert!(!after.ready && !after.blockers.is_empty());
+    }
+
     let replacement = CheckoutFixture::new();
     let plan = replacement.plan();
     fs::rename(

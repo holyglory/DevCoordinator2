@@ -3,6 +3,8 @@
 use super::*;
 use rustix::fs::{self as unix, AtFlags, Mode, OFlags, StatxFlags};
 
+#[path = "legacy/persistent.rs"]
+mod persistent;
 #[path = "legacy/trace.rs"]
 mod trace;
 
@@ -379,8 +381,8 @@ fn check_live_canary(unit: &str, expected_pid: u32, checkpoint: &str) -> Result<
 }
 
 /// Exercise the historical failure after a successful private process has
-/// served a real generation. Both deployments and the mounts are fixture-owned.
-pub(super) fn process_retirement(world: &mut World) -> Result<(), String> {
+/// served a real generation. All deployments and mounts are fixture-owned.
+pub(super) fn process_retirement(world: &mut World, with_data: bool) -> Result<(), String> {
     const DATA: &str = "var/private/retained.db";
     start_cross_mount(world)?;
     let projects = world.state.join("projects");
@@ -390,7 +392,12 @@ pub(super) fn process_retirement(world: &mut World) -> Result<(), String> {
     chown_path(&project, world.harness.caller_uid, world.harness.caller_gid)?;
     let mounts = check_storage_mounts(world)?;
     let command = command_json(&fixture_command(world, &["sleep", "3600"]))?;
-    world.write_owned(".gitignore", format!("/{DATA}\n"))?;
+    let persistent = if with_data {
+        world.write_owned(".gitignore", format!("/{DATA}\n/var/cache/\n"))?;
+        format!("persistent_paths=[\"{DATA}\"]")
+    } else {
+        String::new()
+    };
     world.write_config(&format!(
         r#"schema=2
 [deployment.web]
@@ -399,14 +406,21 @@ components=["owner"]
 [deployment.web.component.owner]
 type="process"
 command={command}
-persistent_paths=["{DATA}"]
+{persistent}
+[deployment.middle]
+source="worktree"
+components=["owner"]
+[deployment.middle.component.owner]
+type="process"
+command={command}
+{persistent}
 [deployment.next]
 source="worktree"
 components=["owner"]
 [deployment.next.component.owner]
 type="process"
 command={command}
-persistent_paths=["{DATA}"]
+{persistent}
 "#
     ))?;
     world.git(&["add", "."])?;
@@ -422,27 +436,34 @@ persistent_paths=["{DATA}"]
         next.to_str().ok_or("invalid worktree")?,
         "HEAD",
     ])?;
-    let retained = [
-        (&world.repo, "predecessor state"),
-        (&next, "successor state"),
-    ]
-    .into_iter()
-    .map(|(root, contents)| {
-        run_as(
-            world.harness.caller_uid,
-            world.harness.caller_gid,
-            root,
-            "/usr/bin/mkdir",
-            &["-p", "--", "var/private"],
-            &world.base,
-        )?;
-        let path = root.join(DATA);
-        fs::write(&path, contents).map_err(|e| e.to_string())?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-        chown_path(&path, world.harness.caller_uid, world.harness.caller_gid)?;
-        Ok((pin(&path)?, path, contents))
-    })
-    .collect::<Result<Vec<_>, String>>()?;
+    let middle = world.base.join("intermediate-source");
+    let mut retained = Vec::new();
+    let intermediate = if with_data {
+        fs::create_dir(&middle).map_err(|e| e.to_string())?;
+        chown_path(&middle, world.harness.caller_uid, world.harness.caller_gid)?;
+        world.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            middle.to_str().ok_or("invalid intermediate path")?,
+            "HEAD",
+        ])?;
+        for (root, contents) in [
+            (&world.repo, "predecessor state"),
+            (&middle, "intermediate state"),
+            (&next, "successor state"),
+        ] {
+            let path = persistent::seed(world, root, DATA, contents)?;
+            retained.push((pin(&path)?, path, contents));
+        }
+        let registered = world.call("repository.register", json!({"path":middle}))?;
+        let wid = data(&registered)?["worktree_id"]
+            .as_str()
+            .ok_or("missing intermediate checkout")?;
+        Some(DeploymentStore::deployment_id(wid, "middle", "worktree"))
+    } else {
+        None
+    };
     let old = data(&world.call("repository.register", json!({"path":world.repo}))?)?.clone();
     let new = data(&world.call("repository.register", json!({"path":next}))?)?.clone();
     let configured = data(&world.call("project.configure", json!({"expected_revision":0,
@@ -464,9 +485,17 @@ persistent_paths=["{DATA}"]
     );
     world.project_runtime = Some(Runtime::new(world, &id)?);
     world.successor_runtime = Some(Runtime::named(world, &successor, "next")?);
+    if let Some(owner) = &intermediate {
+        world.intermediate_runtime = Some(Runtime::named(world, owner, "middle")?);
+    }
     let rt = world.project_runtime.as_ref().unwrap();
     let next_rt = world.successor_runtime.as_ref().unwrap();
-    for (path, name) in [(&world.repo, "web@worktree"), (&next, "next@worktree")] {
+    let mut deployments = vec![(&world.repo, "web@worktree")];
+    if with_data {
+        deployments.push((&middle, "middle@worktree"));
+    }
+    deployments.push((&next, "next@worktree"));
+    for (path, name) in deployments {
         let response = world.call("deployment.apply", json!({"path":path,"name":name}))?;
         ensure!(
             data(&response)?["state"] == "running",
@@ -489,10 +518,46 @@ persistent_paths=["{DATA}"]
         stopped["state"] == "stopped" && serving["state"] == "running",
         "fixture handover did not stop the old owner and retain a serving successor"
     );
-    let transition =
-        sha256_hex(&serde_json::to_vec(&(stopped, serving)).map_err(|e| e.to_string())?);
+    let mut transitions = Vec::new();
+    let mut previous_status = stopped;
+    if let Some(owner) = &intermediate {
+        let handoff = world.call("deployment.status", json!({"deployment_id":owner}))?;
+        ensure!(
+            data(&handoff)?["state"] == "running",
+            "missing live intermediate owner"
+        );
+        transitions.push((
+            owner,
+            sha256_hex(
+                &serde_json::to_vec(&(previous_status, data(&handoff)?))
+                    .map_err(|e| e.to_string())?,
+            ),
+        ));
+        previous_status =
+            data(&world.call("deployment.stop", json!({"deployment_id":owner}))?)?.clone();
+        ensure!(
+            previous_status["state"] == "stopped",
+            "intermediate owner did not stop"
+        );
+    }
+    transitions.push((
+        &successor,
+        sha256_hex(&serde_json::to_vec(&(previous_status, serving)).map_err(|e| e.to_string())?),
+    ));
     let database = world.authority()?;
     let store = DeploymentStore::new(database.clone());
+    let mut successors = Vec::new();
+    for (owner, transition) in transitions {
+        let mut hop = json!({"deployment_id":owner,"generation":1,"commit":commit,"transition_sha256":transition});
+        if with_data {
+            let saved = store
+                .get(owner)
+                .map_err(|e| e.message)?
+                .ok_or("missing handover owner")?;
+            hop["deployment_spec_sha256"] = json!(sha256_hex(saved.spec_json.as_bytes()));
+        }
+        successors.push(hop);
+    }
     let row = store
         .get(&id)
         .map_err(|e| e.message)?
@@ -511,6 +576,14 @@ persistent_paths=["{DATA}"]
     ensure!(next_pid > 1, "successor has no serving process");
     drop(store);
     database.close().map_err(|e| e.to_string())?;
+    if with_data {
+        ensure!(
+            error_code(&world.call("deployment.remove", request.clone())?)
+                == Some("configuration_conflict"),
+            "retirement without a detached-data review was accepted"
+        );
+        rt.check_mount()?;
+    }
     let (unit_sha, lifecycle_sha, exdev_sha) = detach(world, rt)?;
     let payload = rt.backing.join("retained-package");
     fs::write(&payload, b"retained package and activation history").map_err(|e| e.to_string())?;
@@ -524,18 +597,30 @@ persistent_paths=["{DATA}"]
         parents.extend(path.ancestors().skip(1).map(Path::to_path_buf));
     }
     parents.extend(world.repo.ancestors().map(Path::to_path_buf));
-    let reviewed = json!({"version":2,"deployment_id":id,"project_id":project_id,
+    if with_data {
+        parents.extend(retained[0].1.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    let mut reviewed = json!({"version":2,"deployment_id":id,"project_id":project_id,
         "repository_id":row.repository_id,"worktree_id":row.worktree_id,"name":"web","component":"owner",
         "source_revision":devcoordinator2_control::SOURCE_COMMIT,
         "deployment_spec_sha256":sha256_hex(row.spec_json.as_bytes()),
-        "handover":{"predecessor_generation":1,"successors":[{
-            "deployment_id":successor,"generation":1,"commit":commit,"transition_sha256":transition}]},
+        "handover":{"predecessor_generation":1,"successors":successors},
         "evidence":{"failed_source_revision":devcoordinator2_control::SOURCE_COMMIT,
             "failed_generation_commit":previous.commit_hash,"failed_generation_fingerprint":previous.fingerprint,
             "mount_unit":rt.unit,"mount_unit_sha256":unit_sha,"removed_unit_lifecycle_sha256":lifecycle_sha,"exdev_sha256":exdev_sha},
         "parents":parents.iter().map(|p| pin(p)).collect::<Result<Vec<_>, _>>()?,
         "native":pin(&rt.native)?,"backing":pin(&rt.backing)?,"shortcut":pin(&rt.lookup)?});
     refuse(world, rt, &reviewed, request.clone(), "missing review")?;
+    if with_data {
+        persistent::review(
+            world,
+            rt,
+            &review_dir,
+            &request,
+            &mut reviewed,
+            &retained[0].1,
+        )?;
+    }
     let mut incorrect = reviewed.clone();
     incorrect["handover"]["successors"][0]["commit"] = json!("f".repeat(40));
     write_review(&review_dir, &id, &incorrect)?;
@@ -590,6 +675,10 @@ persistent_paths=["{DATA}"]
         "retirement replay was not idempotent"
     );
     check_live_canary(&next_unit, next_pid, "after process retirement and replay")?;
+    if with_data {
+        persistent::remove_sibling_cache(world, &row.repository_id)?;
+        persistent::check_protection(world, project_id, &row.worktree_id, &id, &digest, DATA)?;
+    }
     for (expected, path, contents) in &retained {
         check_pin(expected, path)?;
         ensure!(
@@ -606,6 +695,17 @@ persistent_paths=["{DATA}"]
         json!({"deployment_id":successor,"delete_data":false}),
     )?)?;
     next_rt.check_absent()?;
+    if let Some(owner) = &intermediate {
+        data(&world.call(
+            "deployment.remove",
+            json!({"deployment_id":owner,"delete_data":false}),
+        )?)?;
+        world
+            .intermediate_runtime
+            .as_ref()
+            .unwrap()
+            .check_absent()?;
+    }
     Ok(())
 }
 
