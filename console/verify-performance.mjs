@@ -286,6 +286,19 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   verify('activity cost status is labelled as cost data with an explicit reason', (await page.locator('.performance-cost-matrix th').allTextContents()).at(-1) === 'Cost data' && (await page.locator('.performance-cost-matrix tbody tr td:nth-child(5)').allTextContents()).every(text => text === 'No cost breakdown') && (await page.locator('[data-performance-cost-note]').textContent()) === 'Token counts are recorded; matching model prices are missing.');
   const denseHeader = await page.locator('.performance-top').evaluate(node => ({ height: node.getBoundingClientRect().height, width: node.getBoundingClientRect().width }));
   verify('unknown prices do not create a tall empty desktop header', denseHeader.width < 1000 || denseHeader.height <= 100, JSON.stringify(denseHeader));
+  const legends = page.locator('.performance-legend');
+  const overflow = await legends.evaluateAll(charts => charts.flatMap(chart => {
+    const bounds = chart.getBoundingClientRect();
+    return [...chart.children].filter(item => {
+      const box = item.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(item);
+      return [...range.getClientRects()].some(rect =>
+        rect.left < Math.max(box.left, bounds.left) - 1 || rect.right > Math.min(box.right, bounds.right) + 1);
+    }).map(item => item.innerText);
+  }));
+  verify('both chart legends fit their labels and remaining activity count',
+    await legends.count() === 2 && (await legends.first().innerText()).includes('3 more activities') && !overflow.length, JSON.stringify(overflow));
   verify('same activity in different phases is distinguishable', (await page.locator('.performance-cost-matrix').innerText()).includes('Coding · Planning') && (await page.locator('.performance-cost-matrix').innerText()).includes('Coding · Implementation'));
   daemon.setScenario(scenario);
   await page.reload();
