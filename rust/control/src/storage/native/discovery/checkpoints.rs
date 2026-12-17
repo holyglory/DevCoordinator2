@@ -5,7 +5,7 @@ use crate::storage::{
     OBSERVATION_FRESH_MS, hash, json,
     model::{Locator, Record},
     native::{WORKTREE_LIST_OUTPUT_LIMIT, git_bytes_with_stderr_limit},
-    scan_pages::{Coverage, PAGE, ScanPass},
+    scan_pages::{Coverage, DIRECTORY_PAGE, PAGE, ScanPass, SourcePriority},
 };
 use devcoordinator2_api::{ProtocolError, storage as api};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,6 +17,7 @@ pub(super) struct Capture {
     pub key: String,
     pub coverage: Coverage,
     pub directories: BTreeMap<PathBuf, String>,
+    directory_bytes: usize,
     observed: u64,
 }
 
@@ -190,6 +191,7 @@ impl SourceRoot {
             key,
             coverage,
             directories: BTreeMap::new(),
+            directory_bytes: 0,
             observed: context
                 .now_ms
                 .min(context.docker_snapshot_at_ms.unwrap_or(context.now_ms)),
@@ -198,6 +200,12 @@ impl SourceRoot {
 }
 
 impl Capture {
+    pub fn directory_batch_full(&self) -> bool {
+        // A single final path can cross this soft limit by at most one
+        // JSON-escaped filesystem path, still inside the 256 KiB turn.
+        self.directories.len() >= DIRECTORY_PAGE || self.directory_bytes >= 128 * 1024
+    }
+
     /// Adding an ignored build below a nested source folder changes neither
     /// the top directory nor ordinary Git status. Bind every directory we
     /// enumerated so a restart can check membership without reading its files.
@@ -206,6 +214,8 @@ impl Capture {
             && witness.is_some()
         {
             if let Some(value) = path.to_str().and_then(|_| directory_stamp(path)) {
+                // Allow six bytes per path byte for JSON control escapes.
+                self.directory_bytes += path.as_os_str().len() * 6 + value.len() + 8;
                 self.directories.insert(path.to_owned(), value);
             } else {
                 // Still finish ordinary discovery and use this route only as
@@ -258,6 +268,7 @@ impl Capture {
             *tracked_pages += usize::from(!tracked.is_empty());
             *directory_pages += usize::from(!self.directories.is_empty());
             self.directories.clear();
+            self.directory_bytes = 0;
         } else {
             pass.save(db, Some(&self.key), &out.records, tracked, measurements)?;
         }
@@ -266,8 +277,8 @@ impl Capture {
 }
 
 impl SourceCursor {
-    // Prefer unvisited sources, then the oldest observations. This gives
-    // expired siblings their turn even across multiple short-lived attempts.
+    // Visit untouched checkouts first, then the least recently interrupted,
+    // then the oldest completed observations. Keep discovery order for ties.
     // Keep the existing source-before-registered-root precedence for aliases.
     pub(super) fn schedule_sources(
         &mut self,
@@ -281,15 +292,16 @@ impl SourceCursor {
             .take(PAGE)
             .filter_map(SourceRoot::source_key)
             .collect::<Vec<_>>();
-        let done = pass.completed_sources(&backend.database, &keys)?;
+        let priorities = pass.source_priorities(&backend.database, &keys)?;
         for root in self.unchecked.drain(..PAGE.min(self.unchecked.len())) {
-            let age_order = if root.git.is_none() {
-                Some(u64::MAX)
+            let order = if root.git.is_none() {
+                Some(SourcePriority::Configured)
             } else {
-                root.source_key().and_then(|key| done.get(&key).copied())
+                root.source_key()
+                    .and_then(|key| priorities.get(&key).copied())
             };
-            if let Some(at) = age_order {
-                self.deferred.insert((at, self.deferred.len()), root);
+            if let Some(priority) = order {
+                self.deferred.insert((priority, self.deferred.len()), root);
             } else {
                 self.roots.push_back(root);
             }
@@ -318,8 +330,8 @@ impl SourceCursor {
             self.resume = Some(resume);
             return Ok(());
         }
-        if pass.number > 1 && root.git.is_some() {
-            pass.invalidate_root(&backend.database, &capture.key)?;
+        if root.git.is_some() {
+            pass.start_source(&backend.database, &capture.key, context.now_ms)?;
         }
         self.recapture = false;
         self.capture = Some(capture);
