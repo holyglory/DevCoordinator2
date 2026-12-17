@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub(super) struct ReconcileCursor {
     discovery: Discovery,
     pages: Option<super::scan_pages::ScanPass>,
+    oldest_source_at_ms: Option<u64>,
     after_staged: String,
     sequence: u64,
     now: u64,
@@ -42,6 +43,7 @@ impl ReconcileCursor {
         Ok(Self {
             discovery,
             pages: None,
+            oldest_source_at_ms: None,
             after_staged: String::new(),
             sequence,
             now: service.now_ms(),
@@ -62,9 +64,28 @@ impl ReconcileCursor {
         })
     }
 
-    pub(super) fn use_pages(&mut self, pass: super::scan_pages::ScanPass) {
+    pub(super) fn use_pages(
+        &mut self,
+        pass: super::scan_pages::ScanPass,
+        oldest_source_at_ms: Option<u64>,
+    ) {
+        self.oldest_source_at_ms = oldest_source_at_ms;
         self.pages = Some(pass);
         self.phase = 8;
+    }
+
+    fn tracked_source(
+        &self,
+        service: &StorageService,
+        old: &Record,
+    ) -> Result<bool, ProtocolError> {
+        Ok(old.artifact.kind == api::Kind::BuildOutput
+            && matches!(
+                &old.locator,
+                super::model::Locator::Directory { path, .. }
+                    if self.discovery.tracked_source_directories.contains(path)
+                        || self.pages.as_ref().map(|p|p.tracked(&service.database,path)).transpose()?.unwrap_or(false)
+            ))
     }
 
     pub(super) fn step(
@@ -75,6 +96,23 @@ impl ReconcileCursor {
         let started = Instant::now();
         let mut rows = 0u64;
         let mut bytes = 0u64;
+        // A pause during reconciliation can expire a receipt even if this
+        // checkout emitted no artifact rows. Keep its original observation.
+        let expired = self.oldest_source_at_ms.is_some_and(|at| {
+            let now = service.now_ms();
+            at > now || now.saturating_sub(at) > super::OBSERVATION_FRESH_MS
+        });
+        if expired
+            && !self
+                .discovery
+                .coverage_gaps
+                .iter()
+                .any(|g| g == "source_observation_stale")
+        {
+            self.discovery
+                .coverage_gaps
+                .push("source_observation_stale".into());
+        }
         match self.phase {
             0 => {
                 // Exact matches include removed tombstones: a newer scan must
@@ -147,12 +185,7 @@ impl ReconcileCursor {
                         self.existing_page.pop_front();
                         continue;
                     }
-                    let tracked_source_directory = old.artifact.kind == api::Kind::BuildOutput
-                        && matches!(
-                            &old.locator,
-                            super::model::Locator::Directory { path, .. }
-                                if self.discovery.tracked_source_directories.contains(path) || self.pages.as_ref().map(|p|p.tracked(&service.database,path)).transpose()?.unwrap_or(false)
-                        )
+                    let tracked_source_directory = self.tracked_source(service, old)?
                         && !old.artifact.protected
                         && !super::resource_is_covered(
                             &old.resource_key,
@@ -242,6 +275,23 @@ impl ReconcileCursor {
                         break;
                     }
                     rows += 1;
+                    // A long continuation can outlive its first observations.
+                    // Preserve their real ages and do not claim fresh coverage.
+                    if self.pages.is_some()
+                        && matches!(record.locator, super::model::Locator::Directory { .. })
+                        && record.artifact.verified_at_ms.is_some_and(|at| {
+                            at > self.now
+                                || self.now.saturating_sub(at) > super::OBSERVATION_FRESH_MS
+                        })
+                    {
+                        let gaps = &mut self.discovery.coverage_gaps;
+                        if !gaps.iter().any(|g| g == "source_observation_stale") {
+                            gaps.push("source_observation_stale".into());
+                        }
+                        self.discovery
+                            .complete_kinds
+                            .retain(|kind| *kind != record.artifact.kind);
+                    }
                     if let Some(pass) = &self.pages
                         && !record.blockers.iter().any(|b| b == "required_recovery")
                         && pass.required(service, record)?
@@ -425,6 +475,28 @@ impl ReconcileCursor {
                         continue;
                     }
                     let mut old = self.existing[id].clone();
+                    // The index can change or the evidence can expire during
+                    // a yield. Reconfirm this exception at the write, limiting
+                    // each turn to one native probe without holding a DB lock.
+                    let probe =
+                        removal && self.pages.is_some() && self.tracked_source(service, &old)?;
+                    if probe && rows > 0 {
+                        break;
+                    }
+                    let removal = removal
+                        && (!probe || super::native::still_tracked_source(&old, &self.context));
+                    if probe
+                        && !removal
+                        && !self
+                            .discovery
+                            .coverage_gaps
+                            .iter()
+                            .any(|g| g == "source_changed_during_discovery")
+                    {
+                        self.discovery
+                            .coverage_gaps
+                            .push("source_changed_during_discovery".into());
+                    }
                     old.artifact.revision += 1;
                     old.update_sequence = self.sequence;
                     if removal {
@@ -442,6 +514,9 @@ impl ReconcileCursor {
                     bytes = bytes.saturating_add(encoded.len() as u64);
                     rows += 1;
                     batch.push((old, encoded, removal));
+                    if probe {
+                        break;
+                    }
                 }
                 service.database.maintenance_transaction(|connection| {
                     super::scan_pages::verify_publication_root(connection,&self.context,&self.discovery.scan_root)?;
@@ -514,20 +589,12 @@ impl ReconcileCursor {
                 }
                 self.index = 0;
             }
-            10 => {
-                let pass = self.pages.as_ref().expect("paged scan cleanup");
-                return Ok((
-                    super::scan_pages::discard(&service.database, &pass.job)?,
-                    rows,
-                    bytes,
-                ));
-            }
             _ => {
+                // The worker commits the terminal receipt next. Its existing
+                // bounded sweeper reclaims private observations only after
+                // completion, so a restart during reclamation cannot requeue
+                // a published job with half its checkpoints already discarded.
                 if self.discovery.scan_root.is_some() || self.discovery.repository_id.is_some() {
-                    if self.pages.is_some() {
-                        self.phase = 10;
-                        return Ok((false, rows, bytes));
-                    }
                     return Ok((true, rows, bytes));
                 }
                 let filesystems = json(&self.discovery.filesystems)?;
@@ -537,10 +604,6 @@ impl ReconcileCursor {
                     connection.execute("UPDATE storage_scan_state SET last_scan_at_ms=$1,filesystem_json=$2,coverage_json=$3,last_global_sequence=$4 WHERE singleton=1 AND last_global_sequence<$4",crate::database::params![self.now as i64,filesystems,coverage,self.sequence as i64])?;
                     Ok(())
                 }).map_err(db_error)?;
-                if self.pages.is_some() {
-                    self.phase = 10;
-                    return Ok((false, 1, bytes));
-                }
                 return Ok((true, 1, bytes));
             }
         }

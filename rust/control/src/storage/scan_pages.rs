@@ -3,9 +3,34 @@
 use super::{StorageService, db_error, json, model::Record, parse};
 use crate::database::{Database, DatabaseError, OptionalExtension, params};
 use devcoordinator2_api::ProtocolError;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub(super) const PAGE: usize = 32;
+
+/// Flat-root receipts remain readable in both directions. Git keys carry their
+/// own version and never collide with an earlier unbound source page.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Coverage {
+    Flat(Vec<String>),
+    Source {
+        witness: Option<String>,
+        records: usize,
+        tracked_pages: usize,
+        directory_pages: usize,
+        gaps: Vec<String>,
+    },
+}
+
+impl Coverage {
+    pub fn gaps(&mut self) -> &mut Vec<String> {
+        match self {
+            Self::Flat(gaps) | Self::Source { gaps, .. } => gaps,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScanPass {
@@ -64,7 +89,12 @@ impl ScanPass {
                    pass=excluded.pass,captured_pass=excluded.captured_pass,
                    measurement=excluded.measurement,record_json=excluded.record_json,
                    lineage=excluded.lineage,created_at_ms=excluded.created_at_ms,root_key=excluded.root_key
-                 WHERE storage_scan_pages.pass<>excluded.pass")?;
+                 WHERE storage_scan_pages.pass<>excluded.pass OR (
+                   storage_scan_pages.captured_pass<>excluded.pass
+                   AND starts_with(storage_scan_pages.root_key,'source/')
+                   AND NOT EXISTS(SELECT 1 FROM storage_scan_roots r
+                     WHERE r.job_id=storage_scan_pages.job_id AND r.root_key=storage_scan_pages.root_key
+                       AND r.pass=storage_scan_pages.captured_pass))")?;
             for row in records {
                 let lineage=row.recovery_lineage.as_ref().filter(|_|row.recovery_verified);
                 let encoded=json(row).map_err(DatabaseError::Domain)?;
@@ -108,48 +138,192 @@ impl ScanPass {
         .map_err(db_error)
     }
 
-    pub fn finish_root(
+    /// Scheduling hints only. Reattachment separately verifies freshness,
+    /// current ownership and the complete captured incarnation.
+    pub fn completed_sources(
+        &self,
+        db: &Database,
+        keys: &[String],
+    ) -> Result<BTreeMap<String, u64>, ProtocolError> {
+        debug_assert!(keys.len() <= PAGE);
+        let keys = json(keys)?;
+        db.maintenance(|c| {
+            let mut query = c.prepare(
+                "SELECT root_key,captured_at_ms FROM storage_scan_roots
+                 WHERE job_id=$1 AND pass<$2 AND root_key IN (SELECT jsonb_array_elements_text($3::jsonb))",
+            )?;
+            Ok(query.query_map(params![self.job,self.number,keys],|r|Ok((r.get(0)?,r.get(1)?)))?
+                .collect::<Result<_,_>>()?)
+        }).map_err(db_error)
+    }
+
+    pub(super) fn finish_root(
         &self,
         db: &Database,
         root: &str,
-        gaps: &[String],
+        coverage: &Coverage,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        self.write_coverage(db, root, json(coverage)?, now)
+    }
+
+    fn write_coverage(
+        &self,
+        db: &Database,
+        root: &str,
+        coverage: String,
         now: u64,
     ) -> Result<(), ProtocolError> {
         db.maintenance_transaction(|c|{
             c.execute("INSERT INTO storage_scan_roots VALUES($1,$2,$3,$4,$5)
                 ON CONFLICT(job_id,root_key) DO UPDATE SET
-                  pass=excluded.pass,coverage=excluded.coverage,captured_at_ms=excluded.captured_at_ms",params![self.job,root,self.number,json(&gaps).map_err(DatabaseError::Domain)?,now as i64])?;
+                  pass=excluded.pass,coverage=excluded.coverage,captured_at_ms=excluded.captured_at_ms",params![self.job,root,self.number,coverage,now as i64])?;
             Ok(())
         }).map_err(db_error)
     }
 
-    pub fn resume_root(
+    /// The per-pass tracked index is deliberately mutable. Keep the underlying
+    /// root coverage in bounded chunks so a second interruption during adoption
+    /// cannot lose exceptions or attach another checkout's tracked paths.
+    pub fn save_tracked_coverage(
         &self,
         db: &Database,
         root: &str,
+        page: usize,
+        paths: &BTreeSet<PathBuf>,
         now: u64,
-    ) -> Result<Option<Vec<String>>, ProtocolError> {
-        if self.number == 1 {
-            return Ok(None);
-        }
+    ) -> Result<(), ProtocolError> {
+        debug_assert!(!paths.is_empty() && paths.len() <= PAGE);
+        self.write_coverage(db, &format!("{root}/tracked/{page}"), json(paths)?, now)
+    }
+
+    pub fn tracked_coverage(
+        &self,
+        db: &Database,
+        root: &str,
+        page: usize,
+    ) -> Result<Option<BTreeSet<PathBuf>>, ProtocolError> {
+        Ok(self
+            .coverage_chunk(db, root, &format!("{root}/tracked/{page}"))?
+            .filter(|paths: &BTreeSet<PathBuf>| !paths.is_empty() && paths.len() <= PAGE))
+    }
+
+    pub fn save_directories(
+        &self,
+        db: &Database,
+        root: &str,
+        page: usize,
+        paths: &BTreeMap<PathBuf, String>,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        debug_assert!(!paths.is_empty() && paths.len() <= PAGE);
+        self.write_coverage(db, &format!("{root}/directories/{page}"), json(paths)?, now)
+    }
+
+    pub fn directories(
+        &self,
+        db: &Database,
+        root: &str,
+        page: usize,
+    ) -> Result<Option<BTreeMap<PathBuf, String>>, ProtocolError> {
+        Ok(self
+            .coverage_chunk(db, root, &format!("{root}/directories/{page}"))?
+            .filter(|paths: &BTreeMap<PathBuf, String>| !paths.is_empty() && paths.len() <= PAGE))
+    }
+
+    fn coverage_chunk<T: serde::de::DeserializeOwned>(
+        &self,
+        db: &Database,
+        root: &str,
+        key: &str,
+    ) -> Result<Option<T>, ProtocolError> {
         let raw = db
             .maintenance(|c| {
                 c.query_row(
-                    "SELECT coverage FROM storage_scan_roots
-             WHERE job_id=$1 AND root_key=$2 AND pass<$3 AND captured_at_ms>=$4",
-                    params![
-                        self.job,
-                        root,
-                        self.number,
-                        now.saturating_sub(super::OBSERVATION_FRESH_MS) as i64
-                    ],
+                    "SELECT t.coverage FROM storage_scan_roots t
+                 JOIN storage_scan_roots r USING(job_id,pass)
+                 WHERE t.job_id=$1 AND t.root_key=$2 AND r.root_key=$3 AND r.pass<=$4",
+                    params![self.job, key, root, self.number],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()
                 .map_err(DatabaseError::from)
             })
             .map_err(db_error)?;
-        raw.map(|s| parse(&s)).transpose()
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub(super) fn resume_root(
+        &self,
+        db: &Database,
+        root: &str,
+        now: u64,
+    ) -> Result<Option<(Coverage, u64)>, ProtocolError> {
+        if self.number == 1 {
+            return Ok(None);
+        }
+        let raw = db
+            .maintenance(|c| {
+                c.query_row(
+                    "SELECT coverage,captured_at_ms FROM storage_scan_roots
+             WHERE job_id=$1 AND root_key=$2 AND pass<$3 AND captured_at_ms BETWEEN $4 AND $5",
+                    params![
+                        self.job,
+                        root,
+                        self.number,
+                        now.saturating_sub(super::OBSERVATION_FRESH_MS) as i64,
+                        now as i64
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)),
+                )
+                .optional()
+                .map_err(DatabaseError::from)
+            })
+            .map_err(db_error)?;
+        Ok(raw.and_then(|(raw, observed)| {
+            serde_json::from_str(&raw)
+                .ok()
+                .map(|value| (value, observed))
+        }))
+    }
+
+    pub fn invalidate_root(&self, db: &Database, root: &str) -> Result<(), ProtocolError> {
+        db.maintenance_transaction(|c| {
+            c.execute(
+                "DELETE FROM storage_scan_roots WHERE job_id=$1 AND root_key=$2 AND pass<=$3",
+                params![self.job, root, self.number],
+            )?;
+            Ok(())
+        })
+        .map_err(db_error)
+    }
+
+    /// Read, without publishing, exactly the rows still owned by this receipt.
+    /// A partial recapture, an alias or a relocation may have replaced some.
+    pub fn captured_page(
+        &self,
+        db: &Database,
+        root: &str,
+        after: &str,
+    ) -> Result<Vec<Record>, ProtocolError> {
+        let rows = db
+            .maintenance(|c| {
+                let mut q = c.prepare(
+                    "SELECT p.record_json FROM storage_scan_pages p
+                 JOIN storage_scan_roots r USING(job_id,root_key)
+                 WHERE p.job_id=$1 AND p.root_key=$2 AND p.captured_pass=r.pass
+                   AND p.pass<$4 AND p.artifact_id>$3
+                 ORDER BY p.artifact_id LIMIT 32",
+                )?;
+                Ok(
+                    q.query_map(params![self.job, root, after, self.number], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?,
+                )
+            })
+            .map_err(db_error)?;
+        rows.iter().map(|raw| parse(raw)).collect()
     }
 
     pub fn adopt_root(
@@ -164,6 +338,7 @@ impl ScanPass {
             let mut q=c.prepare("WITH batch AS (
                     SELECT p.artifact_id FROM storage_scan_pages p JOIN storage_scan_roots r USING(job_id,root_key)
                     WHERE p.job_id=$1 AND p.root_key=$2 AND p.captured_pass=r.pass AND p.artifact_id>$3
+                      AND p.pass<$4
                     ORDER BY p.artifact_id LIMIT 32
                  ) UPDATE storage_scan_pages p SET pass=$4 FROM batch
                    WHERE p.job_id=$1 AND p.artifact_id=batch.artifact_id RETURNING p.artifact_id")?;
@@ -176,8 +351,12 @@ impl ScanPass {
         let rows = db
             .maintenance(|c| {
                 let mut q = c.prepare(
-                    "SELECT record_json FROM storage_scan_pages
-                 WHERE job_id=$1 AND pass=$2 AND artifact_id>$3 ORDER BY artifact_id LIMIT 32",
+                    "SELECT p.record_json FROM storage_scan_pages p
+                 WHERE p.job_id=$1 AND p.pass=$2 AND p.artifact_id>$3
+                   AND (p.root_key IS NULL OR NOT starts_with(p.root_key,'source/') OR EXISTS(
+                     SELECT 1 FROM storage_scan_roots r WHERE r.job_id=p.job_id
+                       AND r.root_key=p.root_key AND r.pass=p.captured_pass))
+                 ORDER BY p.artifact_id LIMIT 32",
                 )?;
                 Ok(q.query_map(params![self.job, self.number, after], |r| {
                     r.get::<_, String>(0)
@@ -189,7 +368,19 @@ impl ScanPass {
     }
 
     pub fn seen(&self, db: &Database, id: &str) -> Result<bool, ProtocolError> {
-        db.maintenance(|c| c.query_row("SELECT EXISTS(SELECT 1 FROM storage_scan_pages WHERE job_id=$1 AND artifact_id=$2 AND pass=$3)",params![self.job,id,self.number],|r|r.get(0)).map_err(DatabaseError::from)).map_err(db_error)
+        db.maintenance(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM storage_scan_pages p
+            WHERE p.job_id=$1 AND p.artifact_id=$2 AND p.pass=$3
+              AND (p.root_key IS NULL OR NOT starts_with(p.root_key,'source/') OR EXISTS(
+                   SELECT 1 FROM storage_scan_roots r WHERE r.job_id=p.job_id
+                     AND r.root_key=p.root_key AND r.pass=p.captured_pass)))",
+                params![self.job, id, self.number],
+                |r| r.get(0),
+            )
+            .map_err(DatabaseError::from)
+        })
+        .map_err(db_error)
     }
 
     pub fn tracked(&self, db: &Database, path: &std::path::Path) -> Result<bool, ProtocolError> {

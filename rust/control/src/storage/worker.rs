@@ -335,6 +335,7 @@ impl StorageService {
                 return Err(error);
             }
             self.finish(id, api::JobState::Completed, None)?;
+            self.wake.notify_one();
             if state.context.scan_root.is_none() {
                 self.queue_due_cleanup(state.context.scan_repository_id.as_deref())?;
             }
@@ -389,7 +390,10 @@ impl StorageService {
             }
         }
         let mut reconcile = super::reconcile::ReconcileCursor::new(self, result, state.sequence)?;
-        reconcile.use_pages(state.context.scan_pass.clone().expect("durable scan pass"));
+        reconcile.use_pages(
+            state.context.scan_pass.clone().expect("durable scan pass"),
+            state.discovery.oldest_source_at_ms(),
+        );
         state.reconciliation = Some(reconcile);
         Ok(false)
     }
@@ -549,7 +553,7 @@ impl StorageService {
         let now = self.now_ms();
         let (repositories,worktrees,deployments,generations,source_origins,components,observed,containers,leases)=self.database.read(move|c|{
             let repositories={let mut q=c.prepare("SELECT repository_id,display_name,root_path,registered_by_uid FROM repositories ORDER BY repository_id")?;q.query_map([],|r|Ok(Repository {id:r.get(0)?,name:r.get(1)?,root:PathBuf::from(r.get::<_,String>(2)?),execution_uid:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?};
-            let worktrees={let mut q=c.prepare("SELECT repository_id,worktree_path FROM worktrees ORDER BY worktree_id")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?};
+            let worktrees={let mut q=c.prepare("SELECT repository_id,worktree_path,worktree_id FROM worktrees ORDER BY worktree_id")?;q.query_map([],|r|Ok(((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?)),r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?};
             let deployments={let mut q=c.prepare("SELECT d.deployment_id,d.repository_id,d.name,d.source,d.spec_json,w.worktree_path,d.current_generation IS NOT NULL OR d.previous_generation IS NOT NULL FROM deployments d JOIN worktrees w ON w.worktree_id=d.worktree_id")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,PathBuf::from(r.get::<_,String>(5)?),r.get::<_,bool>(6)?)))?.collect::<Result<Vec<_>,_>>()?};
             let generations={let mut q=c.prepare("SELECT g.deployment_id,g.path FROM generations g JOIN deployments d ON d.deployment_id=g.deployment_id WHERE g.number=d.current_generation OR g.number=d.previous_generation")?;q.query_map([],|r|Ok((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?))))?.collect::<Result<Vec<_>,_>>()?};
             let source_origins={let mut q=c.prepare("SELECT o.path FROM generation_source_origins o JOIN deployments d ON d.deployment_id=o.deployment_id WHERE o.number=d.current_generation OR o.number=d.previous_generation")?;q.query_map([],|r|Ok(PathBuf::from(r.get::<_,String>(0)?)))?.collect::<Result<Vec<_>,_>>()?};
@@ -561,7 +565,8 @@ impl StorageService {
         }).map_err(db_error)?;
         let mut context = Context {
             repositories,
-            worktrees,
+            worktrees: worktrees.iter().map(|(key, _)| key.clone()).collect(),
+            registered_worktrees: worktrees.into_iter().collect(),
             roots,
             scan_root: selected.cloned(),
             observed,
@@ -599,16 +604,16 @@ impl StorageService {
                 for field in bytes.split(|b| *b == 0) {
                     if let Some(path) = field.strip_prefix(b"worktree ") {
                         let path = PathBuf::from(std::ffi::OsString::from_vec(path.to_vec()));
-                        if path.is_absolute()
-                            && !context
-                                .worktrees
-                                .iter()
-                                .any(|(id, p)| id == &repository.id && p == &path)
-                        {
-                            context.worktrees.push((repository.id.clone(), path));
+                        let key = (repository.id.clone(), path);
+                        if !key.1.is_absolute() || !context.git_worktrees.insert(key.clone()) {
+                            context.git_worktree_gaps.insert(repository.id.clone());
+                        } else if !context.registered_worktrees.contains_key(&key) {
+                            context.worktrees.push(key);
                         }
                     }
                 }
+            } else {
+                context.git_worktree_gaps.insert(repository.id);
             }
         }
         let protected = self.database.read(|connection| {
@@ -1621,9 +1626,24 @@ impl StorageService {
     }
 
     fn pending_jobs(&self) -> Result<Vec<(api::Job, u32)>, ProtocolError> {
-        // A terminal backend failure or a cancellation before admission may
-        // leave private pages. Reclaim one bounded batch on this worker wake.
-        let retired=self.database.maintenance(|c|c.query_row("SELECT p.job_id FROM storage_scan_passes p JOIN storage_jobs j USING(job_id) WHERE j.state NOT IN ('running','queued','cancelling') ORDER BY p.job_id LIMIT 1",[],|r|r.get::<_,String>(0)).optional().map_err(DatabaseError::from)).map_err(db_error)?;
+        // A completed, failed or cancelled scan can leave private pages.
+        // Reclaim one bounded batch on this worker wake, including on restart.
+        // An older worker cannot infer completion for an unfamiliar kind or
+        // state. Leave that operation's private checkpoints to its owner.
+        let retired = self
+            .database
+            .maintenance(|c| {
+                c.query_row(
+                    "SELECT p.job_id FROM storage_scan_passes p JOIN storage_jobs j USING(job_id)
+                 WHERE j.kind='scan' AND j.state IN ('completed','cancelled','failed','partial')
+                 ORDER BY p.job_id LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DatabaseError::from)
+            })
+            .map_err(db_error)?;
         if let Some(id) = retired {
             super::scan_pages::discard(&self.database, &id)?;
             self.wake.notify_one();
@@ -1859,6 +1879,8 @@ pub(super) fn system_caller() -> Caller {
 
 #[cfg(test)]
 mod tests {
+    mod scan_restart;
+
     use super::*;
     use crate::automation_test_support::{Fixture, FixtureClock};
     use std::sync::{
@@ -1871,18 +1893,28 @@ mod tests {
     #[derive(Default)]
     struct ScanDocker {
         calls: AtomicUsize,
+        empty_inventory: bool,
         boundary: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl crate::docker::DockerControl for ScanDocker {
         fn invoke(
             &self,
-            _: crate::docker::DockerInvocation,
+            command: crate::docker::DockerInvocation,
         ) -> Result<crate::docker::DockerOutput, crate::docker::DockerError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some((entered, release)) = self.boundary.lock().unwrap().take() {
                 let _ = entered.send(());
                 release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            if self.empty_inventory && command.args().first().is_some_and(|arg| arg == "ps") {
+                return Ok(crate::docker::DockerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
             }
             Err(crate::docker::DockerError::CliUnavailable)
         }

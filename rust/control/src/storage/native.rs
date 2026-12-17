@@ -418,24 +418,7 @@ impl Backend for HostBackend {
                 if r.artifact.kind == api::Kind::Backup && !context.discovering {
                     self.validate_backup_floor(r, context)?;
                 }
-                self.validate_mount_consumers(r, context, selected)?;
-                if context
-                    .current_paths
-                    .iter()
-                    .any(|p| path.starts_with(p) || p.starts_with(path))
-                {
-                    return Err(blocked("current_deployment"));
-                }
-                if context
-                    .active_worktrees
-                    .iter()
-                    .any(|p| path.starts_with(p) || p.starts_with(path))
-                {
-                    return Err(blocked("active_worktree"));
-                }
-                if processes_reference(&r.private_aliases)? {
-                    return Err(blocked("active_process"));
-                }
+                self.validate_directory_use(r, path, context, selected)?;
                 let measured = if context.discovering {
                     context
                         .discovery_measurements
@@ -523,18 +506,7 @@ impl Backend for HostBackend {
                         return Err(blocked("tracked_source"));
                     }
                 }
-                let allowed_mount = r
-                    .artifact
-                    .dependencies
-                    .iter()
-                    .any(|id| selected.contains(id));
-                if fs::mount_targets()?
-                    .iter()
-                    .any(|p| p == path || p.starts_with(path))
-                    && !allowed_mount
-                {
-                    return Err(blocked("mounted_path"));
-                }
+                validate_mounted_path(r, path, selected)?;
                 #[cfg(target_os = "linux")]
                 if closed_links_allowed && measured.multiply_linked {
                     if node_install && !next_output {
@@ -770,7 +742,55 @@ fn generated_kind(kind: api::Kind) -> bool {
     )
 }
 
+fn validate_mounted_path(
+    record: &Record,
+    path: &Path,
+    selected: &[String],
+) -> Result<(), ProtocolError> {
+    let allowed_mount = record
+        .artifact
+        .dependencies
+        .iter()
+        .any(|id| selected.contains(id));
+    if fs::mount_targets()?
+        .iter()
+        .any(|p| p == path || p.starts_with(path))
+        && !allowed_mount
+    {
+        return Err(blocked("mounted_path"));
+    }
+    Ok(())
+}
+
 impl HostBackend {
+    fn validate_directory_use(
+        &self,
+        record: &Record,
+        path: &Path,
+        context: &Context,
+        selected: &[String],
+    ) -> Result<(), ProtocolError> {
+        self.validate_mount_consumers(record, context, selected)?;
+        if context
+            .current_paths
+            .iter()
+            .any(|p| path.starts_with(p) || p.starts_with(path))
+        {
+            return Err(blocked("current_deployment"));
+        }
+        if context
+            .active_worktrees
+            .iter()
+            .any(|p| path.starts_with(p) || p.starts_with(path))
+        {
+            return Err(blocked("active_worktree"));
+        }
+        if processes_reference(&record.private_aliases)? {
+            return Err(blocked("active_process"));
+        }
+        Ok(())
+    }
+
     fn relocated_artifact_id(&self, encoded: &str) -> Result<Option<String>, ProtocolError> {
         // The JSONB index selects the exact evidence locator or physical
         // directory first. The history check is then an indexed lookup for
@@ -884,6 +904,54 @@ impl HostBackend {
             cargo_build: None,
         })
     }
+}
+
+fn contains_tracked_source(
+    checkout: &Path,
+    path: &Path,
+    context: &Context,
+) -> Result<bool, ProtocolError> {
+    let path = path.to_str().ok_or_else(|| blocked("non_utf8_path"))?;
+    let (files, warning) = git_bytes_with_stderr(
+        checkout,
+        &["--literal-pathspecs", "ls-files", "-z", "--", path],
+        context,
+    )?;
+    if !warning.is_empty() {
+        return Err(unavailable("source_discovery_incomplete"));
+    }
+    Ok(!files.is_empty())
+}
+
+/// A tracked exception changes an earlier catalogue classification. Check
+/// the same physical directory and its own checkout's live index at the write.
+pub(super) fn still_tracked_source(old: &Record, context: &Context) -> bool {
+    let Locator::Directory {
+        path,
+        device,
+        inode,
+        root,
+        git_root: Some(main),
+    } = &old.locator
+    else {
+        return false;
+    };
+    let Some(id) = &old.artifact.repository_id else {
+        return false;
+    };
+    context
+        .repositories
+        .iter()
+        .any(|r| r.id == *id && r.root == *main)
+        && !context.git_worktree_gaps.contains(id)
+        && context.git_worktrees.contains(&(id.clone(), root.clone()))
+        && !context
+            .worktrees
+            .iter()
+            .any(|(other, p)| p == root && other != id)
+        && path.starts_with(root)
+        && fs::identity(path).ok() == Some((*device, *inode))
+        && matches!(contains_tracked_source(root, path, context), Ok(true))
 }
 
 pub(super) fn git_bytes(
