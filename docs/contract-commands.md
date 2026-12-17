@@ -829,7 +829,13 @@ Deduplicated while active; one recovery each.
   counts, execution time and cost remain unknown. Sources without compact
   support return measured fields from a validated rich summary. The optional
   `wait_for_refresh` flag waits up to 650 ms for display entries to settle.
-  Further reads share unfinished requests.
+  Further reads share unfinished requests. The worker confirms identities
+  before requesting a common snapshot. A confirmed expiry permits one new
+  snapshot with the same cutoff. A repeated expiry is reported as
+  `api_snapshot_expired`. A saved list retains its last complete measurements
+  and their original times if the replacement also expires. A newly confirmed
+  missing mapping still takes effect. An unrelated parameter error remains
+  `api_params_invalid` for that request.
 - `usage.repository {repository_id, range?}` returns one content-free combined
   report: coverage/source counts, provider-native top-level token categories,
   fixed UTC phase buckets, activity and outcome totals, API-equivalent cost

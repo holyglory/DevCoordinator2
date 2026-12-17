@@ -484,9 +484,12 @@ not contradict them.
   database copies; bound the cache to 128 entries and reuse snapshots for 30
   seconds after a refresh completes. For a list this period starts when the
   last requested row finishes. Preserve the cutoff while a collection is in
-  progress. If a pinned read reports invalid parameters, allow one new view
-  for that collection and recheck all its rows. Never mix publication
-  generations in a completed list. A failed refresh retains prior measured
+  progress. Check identities before opening the source view. If the producer
+  confirms a pinned view has expired, allow one new view for that collection
+  and recheck all its rows. Stop using a repeatedly expired view. Preserve
+  genuine parameter errors on the affected request. Never mix publication
+  generations in a completed list. Count saved and staged rows against the
+  same memory limits. A failed refresh retains prior measured
   values with explicit saved-time/failure status, while an empty cache shows
   loading or unavailable rather than zero. Bounded completion waits update
   active pages without polling or overwriting a different route/range.
