@@ -241,7 +241,7 @@ impl ProgressService {
             .filter(|task| task.status != "dropped")
             .collect::<Vec<_>>();
         let token_coverage = TokenCoverage {
-            snapshot: usage.coverage.snapshot.clone(),
+            snapshot: crate::usage::progress_snapshot(&usage.coverage),
             state: usage.coverage.state.clone(),
             has_gaps: usage.coverage.has_gaps,
             configured_collectors: usage.coverage.configured_collectors,
