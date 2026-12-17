@@ -601,6 +601,9 @@ by appending `retained` or `reverted` to that record with its exact
 `efficiency.followUpOf` reference and evidence for both outcomes. If the
 next window arrives first, cite that reference, explain the deferral and
 preserve the action. See `docs/project-automation-api.md` for the wire fields.
+If the installed Coordinator still supports only version 1 during an upgrade,
+follow the universal module's transition instructions and preserve the
+measurement in decision history until version 2 is available.
 
 ### Explicit clock reuse
 

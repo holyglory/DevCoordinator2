@@ -126,6 +126,13 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
 ### Improvement decision protocol
 
 Use a version 2 `review.record` for each daily or bottleneck review.
+Check the running Coordinator's `review.prepare.interpretation_rules`.
+During an upgrade, if the installed schema accepts only version 1, use that
+schema and its completion rules. Supplement missing categories from the
+authoritative usage report. Record the change, owner, baseline reference and
+next measurement in decision history and check those decisions at the next
+review. Carry open actions into version 2 when supported. A rejected version 2
+record on a current server needs correction, never a downgrade.
 
 1. **Hypothesis.** Name the observed delay, affected outcome, scope, baseline,
    evidence and uncertainty. Connect a measured activity to an agent choice,
