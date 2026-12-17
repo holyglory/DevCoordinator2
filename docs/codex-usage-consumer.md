@@ -41,6 +41,28 @@ an expired snapshot is an explicit failure rather than permission to combine
 different generations. Detailed performance reads use finite windows and
 bounded pages. Cached snapshots do not authorize a full-history foreground scan.
 
+## Worktree selection
+
+The default `usage.repository` request omits `worktree_ids` and includes
+unassigned work. It returns the consolidated repository view. Each explicit
+ID must belong to this repository. A path, project assignment or branch
+name cannot prove which worktree produced an observation.
+
+Clearing the Console selection sends `worktree_ids: []` and
+`include_unassigned: false`. Nothing can match. After authorization and
+registration checks the service returns an unobserved result for that exact
+selection, with no measured total, loading state or source request. An
+empty list with unassigned work included asks for unassigned history only.
+Omitting the list while excluding unassigned work asks for attributed
+history only. Both filters need proof from the source.
+
+The current version of the producer does not supply individual checkout
+identities. A missing registered mapping is `worktree_mapping_unavailable`.
+When the producer cannot supply the requested attribution the reason is
+`worktree_attribution_unavailable`. Neither result establishes a measured
+zero. The consumer keeps genuine source errors and never substitutes the
+unfiltered total. A pending read does not prove availability.
+
 ## Explicit work context
 
 Coordinator retains a content-free declaration when an authorized governed
