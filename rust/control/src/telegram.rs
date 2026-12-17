@@ -1677,6 +1677,17 @@ fn ensure_private_owner(path: &Path, owner_uid: u32) -> Result<(), ProtocolError
             "Telegram media storage is unavailable.",
         ));
     }
+    if std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.uid() == owner_uid)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    if rustix::process::geteuid().as_raw() != 0 {
+        return Err(telegram_unavailable(
+            "Telegram media storage is unavailable.",
+        ));
+    }
     let path_bytes = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
     // SAFETY: path_bytes is a NUL-terminated path owned for this call and the
