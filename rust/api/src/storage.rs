@@ -332,6 +332,25 @@ pub struct ItemReceipt {
     pub space_change: Option<SpaceChange>,
 }
 
+impl ItemReceipt {
+    /// Only echo an opaque item ID from a blocked observation. Historical
+    /// diagnostic strings or partially measured effects are not targets.
+    fn blocked_reason(&self) -> Option<&str> {
+        if self.status != "blocked"
+            || self.removed_at_ms.is_some()
+            || self.space_change.is_some()
+            || !(1..=128).contains(&self.artifact_id.len())
+            || !self
+                .artifact_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        {
+            return None;
+        }
+        self.code.as_deref()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScanProgress {
@@ -366,7 +385,7 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_progress: Option<ScanProgress>,
     pub error_code: Option<String>,
-    /// Recovery steps when a targeted revalidation fails. The original stored job stays unchanged.
+    /// Status-only next steps for recognized holds. The original stored job stays unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Box<crate::recovery::Guidance>>,
 }
@@ -377,12 +396,22 @@ impl Job {
     pub fn populate_recovery(&mut self) {
         use crate::{ErrorCode, OperationId, recovery};
         self.recovery = None;
-        if self.kind != "revalidate" || !matches!(self.state, JobState::Failed) {
+        if !matches!(self.state, JobState::Failed) {
             return;
         }
         let Some(reason) = self.error_code.as_deref() else {
             return;
         };
+        if self.kind == "checkout_review" && self.plan_id.is_none() && self.receipts.is_empty() {
+            self.recovery = recovery::cleanup_hold(reason, OperationId::ProjectCheckoutRemovePlan)
+                .map(Box::new);
+            return;
+        }
+        // A cleanup job has no public discriminator for checkout vs artifact
+        // plans. Its originating plan must be established by the status reader.
+        if self.kind != "revalidate" {
+            return;
+        }
         let code = match reason {
             "artifact_changed" => ErrorCode::StorageConflict,
             "next_build_inputs_changed" => ErrorCode::StorageBlocked,
@@ -392,12 +421,76 @@ impl Job {
             recovery::next_operation(code, reason, Some(OperationId::StorageRevalidate))
                 .map(Box::new);
         if let [receipt] = self.receipts.as_slice()
-            && receipt.status == "blocked"
-            && receipt.code.as_deref() == Some(reason)
+            && receipt.blocked_reason() == Some(reason)
             && let Some(advice) = &mut self.recovery
             && let Some(option) = advice.options.first_mut()
         {
             option.target = Some(receipt.artifact_id.clone());
+        }
+    }
+
+    /// Suggest one next step for a confirmed, unattempted hold. The original
+    /// receipts remain authoritative for every other member of the selection.
+    pub fn populate_cleanup_recovery(&mut self, plan: &CleanupPlan, source: crate::OperationId) {
+        use crate::OperationId as Op;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        self.recovery = None;
+        if self.kind != "cleanup"
+            || !matches!(self.state, JobState::Failed | JobState::Partial)
+            || self.error_code.as_deref() != Some("cleanup_has_blocked_items")
+            || self.plan_id.as_ref() != Some(&plan.plan_id)
+            || !matches!(
+                source,
+                Op::StorageCleanupStart | Op::ProjectCheckoutRemoveStart
+            )
+        {
+            return;
+        }
+
+        let items: BTreeMap<_, _> = plan
+            .items
+            .iter()
+            .map(|item| (&item.artifact_id, item))
+            .collect();
+        let mut seen = BTreeSet::new();
+        if items.len() != plan.items.len()
+            || self
+                .receipts
+                .iter()
+                .any(|r| !items.contains_key(&r.artifact_id) || !seen.insert(&r.artifact_id))
+        {
+            return;
+        }
+        for receipt in &self.receipts {
+            let Some(reason) = receipt.blocked_reason() else {
+                continue;
+            };
+            let item = items[&receipt.artifact_id];
+            if item.blockers.iter().any(|b| b != reason)
+                || !matches!(
+                    (source, item.effect),
+                    (Op::ProjectCheckoutRemoveStart, Effect::SourceWorktree)
+                        | (
+                            Op::StorageCleanupStart,
+                            Effect::Rebuildable | Effect::SourceWorktree
+                        )
+                )
+            {
+                continue;
+            }
+            let Some(mut advice) = crate::recovery::cleanup_hold(reason, source) else {
+                continue;
+            };
+            let option = &mut advice.options[0];
+            if option.operation.as_deref() == Some(Op::StorageArtifactGet.name()) {
+                option.target = Some(receipt.artifact_id.clone());
+            }
+            option.prerequisites.push(
+                "Check the blocked receipts for this reason. Keep coupled and atomic groups together. Preserve protected items, prior approvals and every receipt. Never repeat a completed or partial effect.".into()
+            );
+            self.recovery = Some(Box::new(advice));
+            break;
         }
     }
 }

@@ -2,6 +2,178 @@
 //! Only the marked isolated checkout fixture supplies these paths.
 use super::*;
 
+/// Both authorized status reads must project the same guidance from the
+/// sealed outcome. Neither may add it to durable history or change receipts.
+pub(super) fn check_status_advice(
+    fixture: &CheckoutFixture,
+    job: &storage_api::Job,
+    reason: &str,
+    operation: &str,
+) {
+    let generic = fixture.storage.job(&job.job_id).unwrap();
+    assert_eq!(job.recovery, generic.recovery);
+    let advice = job
+        .recovery
+        .as_ref()
+        .expect("next operation for a terminal hold");
+    assert_eq!(advice.reason, reason);
+    assert!(!advice.retryable && !advice.waitable && advice.example.is_none());
+    assert_eq!(advice.options[0].operation.as_deref(), Some(operation));
+    let serialized = serde_json::to_value(job).unwrap();
+    let original: String = fixture
+        .fixture
+        .database
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT job_json FROM storage_jobs WHERE job_id=$1",
+                [&job.job_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let original: serde_json::Value = serde_json::from_str(&original).unwrap();
+    assert!(original.get("recovery").is_none());
+    assert_eq!(serialized["error_code"], original["error_code"]);
+    assert_eq!(serialized["receipts"], original["receipts"]);
+    assert_eq!(serialized["plan_id"], original["plan_id"]);
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn changed_membership_during_review_and_after_admission_requires_a_new_review() {
+    for when in ["review", "admitted", "project_revision"] {
+        let fixture = CheckoutFixture::new();
+        let change_members = || {
+            let extra = fixture.fixture._temporary.path().join("another-checkout");
+            git(
+                &fixture.fixture.repository,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    extra.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+        };
+        if when == "review" {
+            let review = queued_review(&fixture, "delayed-membership-review");
+            let id = &review.job.job_id;
+            fixture
+                .storage
+                .begin_checkout_review_for_fixture(id)
+                .unwrap();
+            let mut cursor = None;
+            let mut changed = false;
+            for _ in 0..128 {
+                match fixture.storage.execute_checkout_review_step(
+                    id,
+                    &mut cursor,
+                    Default::default(),
+                ) {
+                    Ok(false) => {
+                        let (_, request) = fixture.storage.checkout_review(id).unwrap();
+                        if !changed && request.progress.phase.as_deref() == Some("contents") {
+                            change_members();
+                            changed = true;
+                        }
+                    }
+                    Err(error) => {
+                        assert!(changed);
+                        assert_eq!(error.message, "checkout_git_membership_changed");
+                        fixture
+                            .storage
+                            .fail_checkout_review_for_fixture(id, error)
+                            .unwrap();
+                        break;
+                    }
+                    Ok(true) => panic!("a changed membership produced a plan"),
+                }
+            }
+            let status = fixture
+                .service
+                .checkout_remove_plan_status(
+                    removal::JobReference {
+                        project_id: review.project_id,
+                        job_id: id.clone(),
+                    },
+                    &caller(),
+                )
+                .unwrap();
+            assert!(status.plan.is_none() && status.job.receipts.is_empty());
+            assert!(matches!(status.job.state, storage_api::JobState::Failed));
+            check_status_advice(
+                &fixture,
+                &status.job,
+                "checkout_git_membership_changed",
+                "project.refresh",
+            );
+            let replay = queued_review(&fixture, "delayed-membership-review");
+            assert_eq!(replay.job.job_id, status.job.job_id);
+            assert!(replay.plan.is_none());
+            let fresh = fixture.reviewed_checkout();
+            assert_ne!(fresh.job.job_id, status.job.job_id);
+            assert_eq!(
+                fresh.plan.unwrap().targets[0].worktree_id,
+                "feature-checkout"
+            );
+        } else {
+            if when == "project_revision" {
+                fs::write(fixture.checkout.join("draft"), "keep the reviewed contents").unwrap();
+            }
+            let plan = fixture.plan();
+            let approval = plan
+                .requires_approval
+                .then(|| fixture.approve(&plan).receipt_id);
+            let job = fixture
+                .service
+                .checkout_remove_start(fixture.start(&plan, approval), &caller())
+                .unwrap();
+            let (reason, next) = if when == "admitted" {
+                change_members();
+                ("checkout_git_membership_changed", "project.refresh")
+            } else {
+                fixture
+                    .fixture
+                    .database
+                    .transaction(|c| {
+                        c.execute(
+                            "UPDATE projects SET revision=revision+1 WHERE project_id='product'",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                ("project_changed", "project.checkout.remove.plan")
+            };
+            fixture
+                .storage
+                .execute_queued_job_for_fixture(&job.job.job_id)
+                .unwrap();
+            let status = fixture
+                .service
+                .checkout_remove_job(
+                    removal::JobReference {
+                        project_id: job.project_id,
+                        job_id: job.job.job_id,
+                    },
+                    &caller(),
+                )
+                .unwrap();
+            assert!(matches!(status.job.state, storage_api::JobState::Failed));
+            assert_eq!(
+                status.job.error_code.as_deref(),
+                Some("cleanup_has_blocked_items")
+            );
+            assert_eq!(status.job.receipts[0].code.as_deref(), Some(reason));
+            assert!(!status.targets[0].fully_removed);
+            check_status_advice(&fixture, &status.job, reason, next);
+        }
+        assert!(fixture.checkout.join("source.txt").is_file());
+    }
+}
+
 fn review_pair(
     fixture: &CheckoutFixture,
     atomic: Option<bool>,
@@ -880,6 +1052,14 @@ fn storage_targeted_revalidation_holds_drift_and_pins_without_stopping_safe_cach
         "{partial:?}"
     );
     assert!(!path.join("edge").exists());
+    assert!(
+        fixture
+            .storage
+            .job(&partial.job_id)
+            .unwrap()
+            .recovery
+            .is_none()
+    );
     assert_eq!(
         fixture
             .storage
@@ -1016,6 +1196,19 @@ fn storage_targeted_revalidation_holds_drift_and_pins_without_stopping_safe_cach
     );
     assert_eq!(result.receipts[1].code.as_deref(), Some("activity_changed"));
     assert_eq!(result.receipts[2].status, "removed");
+    let status = fixture.storage.job(&result.job_id).unwrap();
+    check_status_advice(
+        &fixture,
+        &status,
+        "activity_changed",
+        "storage.artifact.get",
+    );
+    let options = &status.recovery.as_ref().unwrap().options;
+    assert_eq!(options.len(), 1);
+    assert_eq!(
+        options[0].target.as_ref(),
+        Some(&rows["changed"].artifact_id)
+    );
     assert!(!path.join("unchanged").exists());
     assert_eq!(
         fs::read_to_string(path.join("changed/output")).unwrap(),

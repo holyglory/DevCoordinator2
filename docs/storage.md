@@ -206,6 +206,17 @@ with current guidance for the reported error. A nonretryable result needs a
 fresh check or decision before another request. `storage.history` preserves
 the original job and receipts without attaching current guidance.
 
+The same status read can explain a failed checkout review and a failed or
+partially completed cleanup. Read every receipt. The optional guidance
+identifies one recognized hold and a next step, such as inspecting a busy
+artifact with `storage.artifact.get`. It never restarts the job. Where a new
+plan is appropriate, keep the same grouping and options, omit completed
+items and review the current state of the remaining targets and dependencies.
+Keep protected resources in place. If the stored request and plan cannot
+establish which operation was attempted, the original result remains
+available without a suggested action. See [checkout removal](project-explorer.md)
+for changed Git registrations.
+
 Revalidation supports existing directory-backed source worktrees and explicitly
 adopted rebuildable direct children of configured storage roots. For a neutral
 root, its `unknown` directory classification stays unchanged: the existing

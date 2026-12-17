@@ -1657,6 +1657,7 @@ mod tests {
             "reclaimed_bytes":0, "error_code":"artifact_changed"
         });
         let mut job: storage::Job = serde_json::from_value(prior).unwrap();
+        check_terminal_cleanup_guidance(job.clone());
         assert!(job.recovery.is_none());
         job.populate_recovery();
         let status = serde_json::to_value(&job).unwrap();
@@ -1671,6 +1672,22 @@ mod tests {
         assert!(job.recovery.is_none());
         job.state = storage::JobState::Failed;
         job.kind = "cleanup".into();
+        job.populate_recovery();
+        assert!(job.recovery.is_none());
+        job.kind = "checkout_review".into();
+        job.receipts.clear();
+        job.error_code = Some("checkout_git_membership_changed".into());
+        job.populate_recovery();
+        let advice = job.recovery.as_ref().expect("failed checkout review");
+        assert_eq!(
+            advice.options[0].operation.as_deref(),
+            Some("project.refresh")
+        );
+        assert_eq!(advice.reason, "checkout_git_membership_changed");
+        assert!(!advice.retryable && !advice.waitable && advice.example.is_none());
+        let steps = advice.options[0].prerequisites.join(" ");
+        assert!(steps.contains("project.checkout.remove.plan") && steps.contains("new"));
+        job.error_code = Some("unclassified native failure".into());
         job.populate_recovery();
         assert!(job.recovery.is_none());
         job.kind = "revalidate".into();
@@ -1704,6 +1721,179 @@ mod tests {
                     .all(|option| option.operation.is_none())
             );
         }
+    }
+
+    fn check_terminal_cleanup_guidance(mut job: storage::Job) {
+        use OperationId as Op;
+        use storage::{Effect, JobState};
+        let mut plan: storage::CleanupPlan = serde_json::from_value(serde_json::json!({
+            "plan_id":"sp-reviewed", "created_at_ms":12, "expires_at_ms":14,
+            "items":[{"artifact_id":"sa-test","revision":1,"name":"/private/fixture",
+                "kind":"build_output","effect":"rebuildable","blockers":[]}],
+            "automatic":false,"ready":true,"reclaimable_bytes":4,"includes_persistent_data":false
+        }))
+        .unwrap();
+        job.kind = "cleanup".into();
+        job.plan_id = Some(plan.plan_id.clone());
+        job.error_code = Some("cleanup_has_blocked_items".into());
+        for (source, reason, operation) in [
+            (
+                Op::StorageCleanupStart,
+                "plan_expired",
+                Op::StorageCleanupPlan,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "artifact_changed",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "activity_changed",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "checks_expired",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "active_lease",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "plan_expired",
+                Op::ProjectCheckoutRemovePlan,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "approval_receipt_expired",
+                Op::ProjectCheckoutRemovePlan,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "approval_receipt_target_changed",
+                Op::ProjectCheckoutRemovePlan,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "project_changed",
+                Op::ProjectCheckoutRemovePlan,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "checkout_git_membership_changed",
+                Op::ProjectRefresh,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "checkout_git_head_changed",
+                Op::ProjectCheckoutGet,
+            ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "checkout_contents_changed",
+                Op::ProjectCheckoutGet,
+            ),
+        ] {
+            let checkout = source == Op::ProjectCheckoutRemoveStart;
+            plan.items[0].effect = if checkout {
+                Effect::SourceWorktree
+            } else {
+                Effect::Rebuildable
+            };
+            plan.items[0].kind = if checkout {
+                storage::Kind::Worktree
+            } else {
+                storage::Kind::BuildOutput
+            };
+            job.receipts[0].code = Some(reason.into());
+            job.populate_recovery();
+            assert!(
+                job.recovery.is_none(),
+                "bare job does not identify a plan type"
+            );
+            job.populate_cleanup_recovery(&plan, source);
+            let response = ResponseEnvelope::success("fixture", &job).unwrap();
+            let encoded = encode_response(&response);
+            let ResponseEnvelope::Success { data, .. } = serde_json::from_slice(&encoded).unwrap()
+            else {
+                panic!("status did not serialize")
+            };
+            assert_eq!(data["error_code"], "cleanup_has_blocked_items");
+            assert_eq!(data["receipts"][0]["code"], reason);
+            let advice = &data["recovery"];
+            assert_eq!(advice["reason"], reason);
+            assert_eq!(advice["retryable"], false);
+            assert_eq!(advice["waitable"], false);
+            assert!(advice["example"].is_null());
+            assert!(!advice.to_string().contains("/private/"));
+            assert_eq!(advice["options"][0]["operation"], operation.name());
+            assert!(
+                !super::operation(operation.name())
+                    .unwrap()
+                    .policy
+                    .destructive()
+            );
+        }
+        let source = Op::StorageCleanupStart;
+        plan.items[0].effect = Effect::Rebuildable;
+        plan.items[0].kind = storage::Kind::BuildOutput;
+        for code in [
+            "explicitly_protected",
+            "protected_source_or_credentials",
+            "checkout_git_membership_changed",
+            "project_changed",
+            "artifact_changed /private/fixture",
+            "storage_worker_interrupted",
+        ] {
+            job.receipts[0].code = Some(code.into());
+            job.populate_cleanup_recovery(&plan, source);
+            assert!(job.recovery.is_none(), "{code}");
+        }
+        job.receipts[0].code = Some("artifact_changed".into());
+        for state in [
+            JobState::Queued,
+            JobState::Running,
+            JobState::Cancelling,
+            JobState::Cancelled,
+            JobState::Completed,
+        ] {
+            job.state = state;
+            job.populate_cleanup_recovery(&plan, source);
+            assert!(job.recovery.is_none());
+        }
+        job.state = JobState::Partial;
+        for status in ["removed", "partial", "cancelled"] {
+            job.receipts[0].status = status.into();
+            job.populate_cleanup_recovery(&plan, source);
+            assert!(job.recovery.is_none());
+        }
+        job.receipts[0].status = "blocked".into();
+        for effect in [
+            Effect::PermanentData,
+            Effect::RecoveryCopy,
+            Effect::RetainedEvidence,
+            Effect::Unknown,
+        ] {
+            plan.items[0].effect = effect;
+            job.populate_cleanup_recovery(&plan, source);
+            assert!(job.recovery.is_none());
+        }
+        plan.items[0].effect = Effect::Rebuildable;
+        job.receipts[0].artifact_id = "/private/fixture".into();
+        job.populate_cleanup_recovery(&plan, source);
+        assert!(job.recovery.is_none());
+        plan.items[0]
+            .artifact_id
+            .clone_from(&job.receipts[0].artifact_id);
+        job.populate_cleanup_recovery(&plan, source);
+        assert!(
+            job.recovery.is_none(),
+            "unsafe IDs cannot be offered as a target"
+        );
     }
 
     #[test]

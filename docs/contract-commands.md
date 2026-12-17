@@ -748,6 +748,14 @@ journey. The typed registry is the schema authority:
   guidance. Compare the exact artifact and follow the new steps in
   [storage management](storage.md). The earlier failure, receipts and
   deadlines remain in history.
+  Failed checkout reviews and blocked cleanup receipts may also carry
+  guidance on `storage.job.status`. For checkout operations, read
+  `job.recovery` on `project.checkout.remove.plan.status` or
+  `project.checkout.remove.job`. It describes one recognized hold.
+  Follow the inspection or new review indicated by the operation and
+  prerequisites. These terminal replies have `retryable: false` and
+  `waitable: false`. They preserve the original error and item results.
+  Missing or inconsistent plan references can leave guidance absent.
 
 Mutations require the current revision where specified. Plans expire after
 five minutes. Changed identities, active consumers, policy changes, protected

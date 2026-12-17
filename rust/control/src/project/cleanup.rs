@@ -246,7 +246,8 @@ impl ProjectService {
         request: removal::JobReference,
         caller: &Caller,
     ) -> Result<removal::ReviewJob, ProtocolError> {
-        let (job, review) = self.checkout_authorize_review(&request, caller)?;
+        let (mut job, review) = self.checkout_authorize_review(&request, caller)?;
+        job.populate_recovery();
         let plan = if matches!(job.state, storage_api::JobState::Completed) {
             let stored = self.cleanup_storage()?.stored_plan(
                 job.plan_id

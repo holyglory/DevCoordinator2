@@ -117,6 +117,15 @@ leave that group intact. Follow `project.checkout.remove.job` and inspect
 every target, including held items, before reporting which copies were
 removed. Never use a fresh review to bypass a changed owner or a hard hold.
 
+On either status read, check `job.recovery` when a review fails or an item
+is held. If Git registrations changed, run `project.refresh` and follow
+`project.job.status`. Compare `project.status` and `project.checkout.get`
+against the original project and each unresolved checkout. Check the latest
+revisions, ownership and intended effects. For a new review, preserve the
+requested grouping and use a new key with `project.checkout.remove.plan`.
+Reusing the original key returns the original job. A new review cannot
+extend a deadline or restore expired approval.
+
 When a job removes several linked worktrees, none of the selected copies counts
 as a place to recover another copy's history. Before removing the next copy,
 the worker checks the full Git inventory. It accounts for an earlier removal
