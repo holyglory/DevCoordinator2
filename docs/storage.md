@@ -202,6 +202,16 @@ or the service restarts. Running discovery checks cancellation before each batch
 releases its execution slot between batches so queued cleanup can advance during
 a long scan.
 
+A service stop pauses cleanup. The worker checks for shutdown between groups,
+during safety checks and before recording a new removal intent. It discards
+an interrupted safety check. An operation already admitted can finish and
+save its receipt. If a crash left an intent without a receipt, the same job
+keeps its resource claim across another stop until recovery can reconcile it.
+After restart, follow the original job with `storage.job.status`. Completed
+items keep their receipts and an explicit cancellation still applies. Restart
+preserves the original review groups, including an atomic selection. It never
+extends loss consent or reissues a partially executed group.
+
 Temporary contention with another cleanup, revalidation or database operation
 can defer an unstarted group. The same job can finish independent groups,
 release its slot and resume through normal admission. Follow the original

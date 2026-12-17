@@ -319,6 +319,12 @@ not contradict them.
   Bound database waits for the entire page so the normal client can receive
   a useful diagnostic. When a transient read fails, suggest retrying that
   page with the same filter. Never repeat a cleanup to recover its receipt.
+- **REQ-CLEANUP-07** (2026-12-17) Stop admitting new removal steps when
+  shutdown is observed. Finish a step that already recorded its intent and
+  save its result. Leave unfinished cleanup resumable under the original job.
+  On restart reconcile unresolved intents first, retain completed receipts
+  and respect cancellation, dependency groups, atomic review and approval
+  deadlines. Never use a restart to extend permission to discard data.
 
 ## Event notifications (REQ-EVENT)
 
