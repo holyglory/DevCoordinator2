@@ -107,10 +107,19 @@ Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
 is advancing. A step is one bounded batch. Its size varies with the work.
 `retry_reason` reports ownership contention or a temporary database outage
 until another step succeeds. These counters restart with the worker attempt.
-Keep following the same job ID after a restart. The worker visits source
-checkouts without a completed observation first, then revisits the oldest
-observations. After publishing the result, it records completion before
-reclaiming private checkpoint pages in small batches.
+Keep following the same job ID after a restart. The worker visits untouched
+source checkouts first, then interrupted checkouts starting with the one
+least recently attempted, then the oldest completed observations. Starting
+a checkout leaves a private scheduling hint even before the first page.
+For older scans the first saved page can provide that hint. An interrupted
+checkout still needs a fresh walk. A hint or partial page never counts as
+completed coverage or authorizes cleanup.
+
+The worker groups up to 128 directory stamps in a page, subject to a byte
+limit. Artifact pages keep their separate limit of 32 records. A large
+directory walk can therefore advance farther per step without raising the
+limit on artifact records. After publishing the result, the worker records
+completion before reclaiming private checkpoint pages in small batches.
 
 The worker checks the repository and checkout registration, Git revision,
 index and working state, directory identities and tracked paths before
