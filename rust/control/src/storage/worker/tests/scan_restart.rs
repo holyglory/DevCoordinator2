@@ -26,6 +26,10 @@ fn service_at(fixture: &Fixture, at: i64) -> StorageService {
 }
 
 fn prepare(fixture: &Fixture) -> Vec<PathBuf> {
+    prepare_with_links(fixture, &["a", "b", "c"])
+}
+
+fn prepare_with_links(fixture: &Fixture, links: &[&str]) -> Vec<PathBuf> {
     let main = &fixture.repository;
     std::fs::create_dir(main.join("build")).unwrap();
     std::fs::write(main.join("build/source"), b"tracked").unwrap();
@@ -44,7 +48,7 @@ fn prepare(fixture: &Fixture) -> Vec<PathBuf> {
         ],
     );
     let mut paths = vec![main.clone()];
-    for name in ["a", "b", "c"] {
+    for name in links {
         let path = fixture._temporary.path().join(name);
         git(
             main,
@@ -879,6 +883,201 @@ fn changed_source_mid_traversal_does_not_publish_unsealed_rows() {
         }
     }
     panic!("worker produced no staged observation");
+}
+
+#[test]
+fn interrupted_large_checkouts_take_turns_without_reusing_unsealed_pages() {
+    let fixture = Fixture::new();
+    let roots = prepare_with_links(&fixture, &["a", "b"]);
+    for (index, root) in roots.iter().enumerate() {
+        // Even long, highly escaped names must stay inside the turn's byte budget.
+        let prefix = if index == 2 {
+            "\u{1}".repeat(240)
+        } else {
+            "project".into()
+        };
+        for n in 0..384 {
+            std::fs::create_dir(root.join(format!("{prefix}-{n}"))).unwrap();
+        }
+    }
+    let id = global(&service_at(&fixture, 1000));
+    let mut order = Vec::new();
+    let mut keys = Vec::new();
+    for pass in 1..=6_i64 {
+        let service = service_at(&fixture, 900 + 100 * pass);
+        service.recover_jobs().unwrap();
+        assert!(service.begin_job(&id).unwrap().is_some());
+        let mut cursor = None;
+        for _ in 0..1500 {
+            assert!(!step(&service, &id, &mut cursor));
+            let page =
+                fixture
+                    .database
+                    .read(|c| {
+                        c.query_row(
+                        "SELECT root_key, jsonb_object_keys(coverage), octet_length(coverage::text)
+                         FROM storage_scan_roots WHERE job_id=$1 AND pass=$2
+                           AND root_key LIKE '%/directories/0' LIMIT 1",
+                        crate::database::params![id, pass],
+                        |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_,i32>(2)?)),
+                    )
+                    .optional()
+                    .map_err(DatabaseError::from)
+                    })
+                    .unwrap();
+            if let Some((key, path, bytes)) = page {
+                assert!(bytes < 160 * 1024);
+                keys.push(key.strip_suffix("/directories/0").unwrap().to_owned());
+                let path = PathBuf::from(path);
+                let index = roots
+                    .iter()
+                    .position(|root| path.starts_with(root))
+                    .unwrap();
+                order.push(index);
+                // Change a previously enumerated subtree after losing the cursor.
+                // Unsealed pages may affect order, never what gets inspected.
+                if pass == 1 {
+                    std::fs::create_dir(path.join("dist")).unwrap();
+                    // Pre-upgrade jobs have real directory pages but no
+                    // explicit start marker. They must yield too.
+                    fixture
+                        .database
+                        .call(|c| {
+                            assert_eq!(
+                                c.execute(
+                                    "DELETE FROM storage_scan_roots WHERE job_id=$1
+                             AND pass=1 AND root_key LIKE '%/started'",
+                                    [&id],
+                                )?,
+                                1
+                            );
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                break;
+            }
+        }
+        assert_eq!(order.len(), pass as usize);
+        assert!(outputs(&service).is_empty());
+        let sealed: i64 = fixture
+            .database
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM storage_scan_roots
+                     WHERE job_id=$1 AND coverage ? 'records'",
+                    [&id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(sealed, 0);
+    }
+    assert_eq!(
+        order,
+        [0, 1, 2, 0, 1, 2],
+        "unsealed roots must yield to untouched and older siblings"
+    );
+    // Two very short attempts cannot even fill a directory page. The
+    // second must still move past the first, without sealing any work.
+    for (pass, expected) in [(7_i64, &keys[0]), (8, &keys[1])] {
+        let service = service_at(&fixture, 900 + 100 * pass);
+        service.recover_jobs().unwrap();
+        assert!(service.begin_job(&id).unwrap().is_some());
+        let mut cursor = None;
+        let mut marker = None;
+        for _ in 0..100 {
+            assert!(!step(&service, &id, &mut cursor));
+            marker = fixture
+                .database
+                .read(|c| {
+                    c.query_row(
+                        "SELECT root_key FROM storage_scan_roots WHERE job_id=$1 AND pass=$2",
+                        crate::database::params![id, pass],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(DatabaseError::from)
+                })
+                .unwrap();
+            if marker.is_some() {
+                break;
+            }
+        }
+        assert_eq!(marker.unwrap(), format!("{expected}/started"));
+        assert!(outputs(&service).is_empty());
+    }
+    let resumed = service_at(&fixture, 1800);
+    finish(&resumed, &id, through_sources(&resumed, &id));
+    let observed = outputs(&resumed);
+    assert_eq!(observed.len(), roots.len() + 1);
+    assert!(observed.values().all(|at| *at == 1_800_000));
+}
+
+#[test]
+fn dense_source_observation_and_recheck_use_bounded_directory_batches() {
+    let fixture = Fixture::new();
+    let roots = prepare_with_links(&fixture, &[]);
+    for n in 0..1024 {
+        std::fs::create_dir(roots[0].join(format!("package-{n}"))).unwrap();
+    }
+    let first = service_at(&fixture, 1000);
+    let id = global(&first);
+    let observe = |service: &StorageService| {
+        service.recover_jobs().unwrap();
+        assert!(service.begin_job(&id).unwrap().is_some());
+        let mut cursor = None;
+        for turn in 1..=500 {
+            assert!(
+                !service
+                    .execute_scan_step(
+                        &id,
+                        &mut cursor,
+                        DiscoveryBudget {
+                            entries: DISCOVERY_ENTRIES,
+                            elapsed: Duration::from_millis(25)
+                        },
+                    )
+                    .unwrap()
+            );
+            if cursor.as_ref().unwrap().discovery.phase() == "test_evidence" {
+                return (turn, cursor);
+            }
+        }
+        panic!("source discovery never reached its next phase");
+    };
+    let (initial, _) = observe(&first);
+    let (pages, directories, bytes) = fixture
+        .database
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*),sum((SELECT count(*) FROM jsonb_object_keys(coverage)))::bigint,
+                            max(octet_length(coverage::text))
+                     FROM storage_scan_roots WHERE job_id=$1 AND root_key LIKE '%/directories/%'",
+                [&id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i32>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    let resumed = service_at(&fixture, 1100);
+    let (checked, cursor) = observe(&resumed);
+    finish(&resumed, &id, cursor);
+    eprintln!(
+        "dense source directories={directories} chunks={pages} initial turns={initial} restart turns={checked} max bytes={bytes}"
+    );
+    assert!(directories >= 1024);
+    assert_eq!(outputs(&resumed)[&roots[0].join("dist")], 1_000_000);
+    assert!(bytes < 256 * 1024);
+    assert!(
+        pages <= 10,
+        "a 32-record database page must not force a scheduler turn for every 32 directory stamps"
+    );
 }
 
 #[test]
