@@ -5,6 +5,7 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 
 // Deterministic resource samples isolate the incident acceptance from host
 // load. Incident reads/writes/permissions and PostgreSQL are never mocked here.
@@ -34,6 +35,84 @@ async function holdHealthReads(page, operations) {
     for (const operation of operations) await page.unroute(`**/api/v3/${operation}`, hold);
     if (errors.length) throw errors[0];
   };
+}
+
+function healthGeometry(page) {
+  return page.evaluate(() => ({
+    historyHeight: document.querySelector('#hi-history').getBoundingClientRect().height,
+    repositoryTop: document.querySelector('#hi-repositories-heading').getBoundingClientRect().top,
+    trendsHeight: document.querySelector('.hi-trends').getBoundingClientRect().height,
+    incidentHeight: document.querySelector('.hi-incidents').getBoundingClientRect().height,
+    hostTop: document.querySelector('.hi-host').getBoundingClientRect().top,
+  }));
+}
+
+async function verifyIncidentResize(page) {
+  const button = page.locator('#hi-selected-detail [data-hi-disposition]');
+  await button.focus();
+  const original = await button.elementHandle();
+  try {
+    for (const [width, height, parent] of [[1440, 1024, '.hi-detail-host'], [390, 844, '[data-hi-row]']]) {
+      await page.setViewportSize({width, height});
+      const detail = page.locator(`${parent} #hi-selected-detail`);
+      await detail.waitFor({state:'attached', timeout:1500});
+      assert.equal(await detail.count(), 1);
+      assert.equal(await button.evaluate((element, expected) => element === expected && element === document.activeElement, original), true);
+    }
+    return await button.isVisible();
+  } finally { await original.dispose(); }
+}
+
+// The installed check only reads incident data. Exercise focus movement without
+// changing the disposition of an owner's incident.
+export async function verifyLiveHealth({root, base, check}) {
+  const commit = process.env.CONSOLE_VERIFY_SOURCE_COMMIT;
+  check('Health requires the installed commit', /^[a-f0-9]{40}$/.test(commit || ''));
+  const { chromium } = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root, 'ci/playwright'), 'package.json'))('playwright');
+  const browser = await chromium.launch({ args: [`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`] });
+  try {
+    for (const [width, height, theme] of [[1440, 1024, 'light'], [320, 844, 'light'], [401, 844, 'dark'], [390, 844, 'dark']]) {
+      const page = await browser.newPage({ viewport: { width, height }, colorScheme: theme, locale: 'en-US' });
+      const verify = (label, passed) => check(`Health ${width} ${label}`, passed);
+      const release = await holdHealthReads(page, ['health.incidents']);
+      let writes = 0, errors = 0;
+      page.on('request', request => { if (request.url().endsWith('/api/v3/health.incident.update')) writes++; });
+      page.on('pageerror', () => errors++);
+      try {
+        const response = await page.goto(base.href + '#/health');
+        verify('opens the installed revision', response?.status() === 200 &&
+          response.headers()['x-ui-source-revision']?.replace(/^git:/, '') === commit);
+        await page.locator('.hi-host').waitFor();
+        await page.locator('.hi-incidents[aria-busy="true"]').waitFor();
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        const before = await healthGeometry(page);
+        verify('shows host capacity before the incident reply', await page.locator('.hi-capacity-cell').count() === 4);
+        await release();
+        await page.locator('#hi-incidents-toggle .hi-count').waitFor();
+        const after = await healthGeometry(page);
+        verify('keeps the incident row and host chart in place',
+          Math.abs(after.incidentHeight - before.incidentHeight) <= 1 && Math.abs(after.hostTop - before.hostTop) <= 1);
+        verify('keeps the repository heading in place', Math.abs(after.repositoryTop - before.repositoryTop) <= 1);
+        verify('fits the window', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        if (width === 390) {
+          await page.locator('#hi-incidents-toggle').click();
+          const item = page.locator('[data-hi-select]').first();
+          if (!await item.isVisible() && await page.locator('[data-hi-dismissed]').isVisible()) {
+            await page.locator('[data-hi-dismissed]').click();
+            await item.waitFor();
+          }
+          if (await item.isVisible()) {
+            await item.click();
+            verify('keeps focus on the same action across both layouts', await verifyIncidentResize(page));
+          } else {
+            verify('reports the empty incident list', await page.locator('.hi-inbox-empty').isVisible());
+          }
+        }
+        verify('leaves incident dispositions untouched', writes === 0);
+        verify('has no browser exceptions', errors === 0);
+      } finally { await release(); await page.close(); }
+    }
+  } finally { await browser.close(); }
 }
 
 export async function verifyHealth({ page, browser, base, call, request, check, cookieFor, out, root }) {
@@ -86,18 +165,24 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
     }, page);
     await check(`Health ${width}: history arrival keeps the chart and repository layout stable`, async () => {
       const release = await holdHealthReads(page, ['health.history']);
+      const releaseIncidents = await holdHealthReads(page, ['health.incidents']);
       try {
         await page.goto('about:blank');
         await page.goto(`${base}#/health`);
         await page.locator('.hi-host').waitFor();
-        const geometry = () => page.evaluate(() => ({ historyHeight: document.querySelector('#hi-history').getBoundingClientRect().height, repositoryTop: document.querySelector('#hi-repositories-heading').getBoundingClientRect().top, trendsHeight: document.querySelector('.hi-trends').getBoundingClientRect().height }));
-        const before = await geometry();
+        const before = await healthGeometry(page);
         await release(); await page.locator('#hi-history svg').first().waitFor();
-        const after = await geometry();
-        await fs.writeFile(path.join(out, `health-history-layout-${width}.json`), JSON.stringify({ before, after }));
-        assert.ok(Math.abs(after.historyHeight - before.historyHeight) <= 1, JSON.stringify({ before, after }));
-        assert.ok(Math.abs(after.repositoryTop - before.repositoryTop) <= 1, JSON.stringify({ before, after }));
-      } finally { await release(); }
+        await page.locator('.hi-incidents[aria-busy="true"]').waitFor();
+        const withHistory = await healthGeometry(page);
+        await releaseIncidents(); await page.locator('#hi-incidents-toggle .hi-count').waitFor();
+        const after = await healthGeometry(page);
+        const evidence = JSON.stringify({ before, withHistory, after });
+        await fs.writeFile(path.join(out, `health-history-layout-${width}.json`), evidence);
+        for (const field of Object.keys(before)) {
+          const values = [before[field], withHistory[field], after[field]];
+          assert.ok(Math.max(...values) - Math.min(...values) <= 1, `${field}: ${evidence}`);
+        }
+      } finally { await Promise.all([release(), releaseIncidents()]); }
     }, page);
   }
   await page.goto('about:blank');
@@ -158,27 +243,49 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
     },page);
   }
   await check('Changing width preserves the same detail and keyboard focus',async()=>{
-    const button=page.locator('[data-hi-disposition]');await button.focus();
-    await page.setViewportSize({width:1440,height:1024});
-    await page.locator('.hi-detail-host #hi-selected-detail').waitFor({state:'attached',timeout:1500});
-    assert.equal(await page.locator('[data-hi-disposition]').evaluate(e=>e===document.activeElement),true);
-    assert.equal(await page.locator('.hi-detail-host #hi-selected-detail').count(),1);
-    await page.setViewportSize({width:390,height:844});
-    await page.locator('[data-hi-row] #hi-selected-detail').waitFor({state:'attached',timeout:1500});
-    assert.equal(await page.locator('[data-hi-row] #hi-selected-detail').count(),1);
-    assert.equal(await page.locator('[data-hi-disposition]').evaluate(e=>e===document.activeElement),true);
+    assert.equal(await verifyIncidentResize(page), true);
   },page);
   await check('Search filters the inbox without replacing the focused control',async()=>{
     const field=page.locator('[data-hi-search]');await field.fill('unmatched condition');assert.equal(await page.locator('[data-hi-row]:visible').count(),0);assert.ok(await page.getByText('No incidents match your search.').isVisible());
     assert.equal(await field.evaluate(e=>e===document.activeElement),true);await field.fill('Kaizen');assert.equal(await page.locator('[data-hi-row]:visible').count(),1);await field.fill('');
   },page);
-  await check('Dismiss is saved in SQLite and visible in a new browser context',async()=>{
+  await check('Dismiss is saved in PostgreSQL and visible in a new browser context',async()=>{
     await page.locator(`[data-hi-select="${web.incident_id}"]`).click();
     if(!await page.locator('#hi-selected-detail').isVisible())await page.locator(`[data-hi-select="${web.incident_id}"]`).click();
     await page.locator('[data-hi-disposition]').click();await page.waitForFunction(()=>document.querySelector('.hi-count')?.textContent==='1');
     assert.equal((await list('attention')).attention_count,1);assert.equal((await list('dismissed')).incidents[0].incident_id,web.incident_id);
-    const ctx=await browser.newContext({viewport:{width:390,height:844}});try{await ctx.addCookies([cookieFor('owner@example.test')]);const p=await ctx.newPage();await p.goto(`${base}#/health`);await p.locator('#hi-incidents-toggle').waitFor();assert.equal(await p.locator('.hi-count').innerText(),'1');await p.locator('[data-hi-dismissed]').click();await p.locator(`[data-hi-select="${web.incident_id}"]`).click();await p.locator('[data-hi-disposition="escalated"]').click();await p.waitForFunction(()=>document.querySelector('.hi-count')?.textContent==='2');}finally{await ctx.close();}
+    const ctx = await browser.newContext();
+    const layouts = [];
+    try {
+      await ctx.addCookies([cookieFor('owner@example.test')]);
+      const p = await ctx.newPage();
+      // The extra dismissed-items link can wrap the title on either side of the 400px breakpoint.
+      for (const width of [320, 401, 390]) {
+        await p.setViewportSize({width, height:844});
+        await p.goto('about:blank');
+        const release = await holdHealthReads(p, ['health.incidents']);
+        try {
+          await p.goto(`${base}#/health`);
+          await p.locator('.hi-host').waitFor();
+          await p.locator('.hi-incidents[aria-busy="true"]').waitFor();
+          const before = await healthGeometry(p);
+          await release();
+          await p.locator('[data-hi-dismissed]').waitFor();
+          assert.equal(await p.locator('.hi-count').innerText(), '1');
+          const after = await healthGeometry(p);
+          const fits = await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
+          layouts.push({width, before, after, fits});
+        } finally { await release(); }
+      }
+      await p.locator('[data-hi-dismissed]').click();
+      await p.locator(`[data-hi-select="${web.incident_id}"]`).click();
+      await p.locator('[data-hi-disposition="escalated"]').click();
+      await p.waitForFunction(() => document.querySelector('.hi-count')?.textContent === '2');
+    } finally { await ctx.close(); }
     assert.equal((await list('attention')).attention_count,2);
+    await fs.writeFile(path.join(out, 'health-dismissed-layout.json'), JSON.stringify(layouts));
+    assert.ok(layouts.every(({before, after, fits}) => fits && Math.abs(before.incidentHeight - after.incidentHeight) <= 1
+      && Math.abs(before.hostTop - after.hostTop) <= 1), JSON.stringify(layouts));
   },page);
   await check('Failure to persist never hides the incident or reports success',async()=>{
     await page.reload();await page.locator('#hi-incidents-toggle').click();await page.locator(`[data-hi-select="${web.incident_id}"]`).click();
@@ -236,9 +343,9 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
         waitFor:{selector:'#hi-history svg',renderFrames:2},
         states:[{name:'expanded-incident',actions:[{action:'click',selector:'#hi-incidents-toggle'},{action:'click',selector:`[data-hi-select="${web.incident_id}"]`}],primaryJourney:'incident',priorityOverrideReason:'The owner selected an incident',regions:[{selector:'#hi-selected-detail',role:'primary-content',journey:'incident'}],continuation:{kind:'in-page',anchor:'#hi-selected-detail .hi-answer h3',focusWithin:'#hi-selected-detail',maxScrollDelta:8},waitFor:{selector:'#hi-selected-detail .hi-answer',renderFrames:2}}]};
       target.states[0].geometryAssertions=geometry('#hi-selected-detail','#hi-selected-detail .hi-answer:first-of-type h3','.hi-inbox-row.selected .hi-row-copy strong');
-      const viewports=[{name:'phone',width:390,height:844,colorScheme:theme},{name:'before-inline-boundary',width:759,height:1024,colorScheme:theme},{name:'inline-boundary',width:760,height:1024,colorScheme:theme},{name:'intermediate',width:761,height:1024,colorScheme:theme},{name:'desktop',width:1440,height:1024,colorScheme:theme},{name:'wide',width:1487,height:1058,colorScheme:theme}];
+      const viewports=[{name:'small-phone',width:320,height:844,colorScheme:theme},{name:'phone',width:390,height:844,colorScheme:theme},{name:'compact-boundary',width:400,height:844,colorScheme:theme},{name:'after-compact-boundary',width:401,height:844,colorScheme:theme},{name:'before-inline-boundary',width:759,height:1024,colorScheme:theme},{name:'inline-boundary',width:760,height:1024,colorScheme:theme},{name:'intermediate',width:761,height:1024,colorScheme:theme},{name:'desktop',width:1440,height:1024,colorScheme:theme},{name:'wide',width:1487,height:1058,colorScheme:theme}];
       const fixtureDataShapes=['base','expanded-incident'].map(state=>({id:`health-${state}`,revision:'health-focus-v1',target:target.name,route:'/',state,conditionalDom:[state==='base'?'.hi-host':'#hi-selected-detail .hi-answer'],layoutEffect:'Real persisted incident responses and repository groups populate the existing responsive Health layout.'}));
-      const config={fixtureDataShapes,repoRoot:root,playwrightModuleDir:process.env.CONSOLE_VERIFY_PLAYWRIGHT?path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT,'node_modules'):'/opt/holyskills-validation-runtime/node_modules',cookies:[`dc2_session=${cookieFor('owner@example.test').value}`],targets:[target],viewports,requiredCoverage:['base','expanded-incident'].flatMap(state=>viewports.map(v=>({target:target.name,state,viewport:v.name,width:v.width}))),maxPageCount:12,performance:{ttfbMs:50,lcpMs:800,ttfbLocalOnly:true},screenshotMasks:[{selector:'#who-email',reason:'Account identity is private'}]};
+      const config={fixtureDataShapes,repoRoot:root,playwrightModuleDir:process.env.CONSOLE_VERIFY_PLAYWRIGHT?path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT,'node_modules'):'/opt/holyskills-validation-runtime/node_modules',cookies:[`dc2_session=${cookieFor('owner@example.test').value}`],targets:[target],viewports,requiredCoverage:['base','expanded-incident'].flatMap(state=>viewports.map(v=>({target:target.name,state,viewport:v.name,width:v.width}))),maxPageCount:viewports.length*2,performance:{ttfbMs:50,lcpMs:800,ttfbLocalOnly:true},screenshotMasks:[{selector:'#who-email',reason:'Account identity is private'}]};
       const input=path.join(formalOut,'input.private.json');await fs.writeFile(input,JSON.stringify(config),{mode:0o600});
       try {const result=await promisify(execFile)(process.execPath,[path.join(root,'skills/formal-web-ui-verification/scripts/formal_web_ui_verify.mjs'),'--config',input,'--json-out',path.join(formalOut,'report.json'),'--markdown-out',path.join(formalOut,'report.md'),'--screenshot-dir',path.join(formalOut,'screenshots')],{cwd:root,maxBuffer:1024*1024});await fs.writeFile(path.join(formalOut,'receipt.json'),result.stdout);}finally{await fs.rm(input);}
       const report=JSON.parse(await fs.readFile(path.join(formalOut,'report.json'),'utf8'));

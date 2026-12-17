@@ -486,13 +486,22 @@ exact source candidate and retained report, not an earlier pass count.
 The Health acceptance journey uses `CONSOLE_VERIFY_HEALTH_ONLY=1` with the
 real PostgreSQL-backed Console fixture. It checks explicit escalation, development
 and agent-handled exclusions, persistent dismissal, recurrence, access denial,
-failure recovery, and repository grouping. `HEALTH_FORMAL=1` additionally checks
-collapsed and expanded states at 390, 760, 761, and 1440 pixels in both themes.
-The 760/761 boundary checks inline-to-adjacent detail placement and focus.
-Reports retain automatic results and viewport/full-page screenshots for manual
-review; fixture metrics are deterministic while incident operations use the
-real API and database. The installed Console also needs a separate real-data
-check before delivery.
+failure recovery, and repository grouping. It holds back independent replies
+to check that the host chart and repository heading stay in place as counts
+arrive, including when **View dismissed** makes the title wrap.
+`HEALTH_FORMAL=1` checks collapsed and expanded states at 320, 390, 400,
+401, 759, 760, 761, 1440 and 1487 pixels in both themes. The 760/761
+boundary checks inline and adjacent detail placement. The interaction
+check keeps focus on the same action through a resize in each direction.
+Reports retain automatic results and viewport and full-page screenshots
+for manual review. Host metrics use fixed samples. Incident operations
+use the real API and database.
+
+After installation, run the native Console verification with
+`CONSOLE_VERIFY_MODE=console-health`, the installed commit and a reviewed
+capability inventory. Four browser sizes compare the loading and settled
+layout. When an incident is available, the phone opens the first item
+and checks focus across layouts. The check leaves incident status unchanged.
 
 The Deployments attribution gate gives different repositories distinct managed
 and observed deployments. Switching repositories must replace the collection
