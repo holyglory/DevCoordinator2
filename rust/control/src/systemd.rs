@@ -115,6 +115,16 @@ pub trait SystemdControl: Send + Sync + 'static {
         unit: &str,
         properties: &[&str],
     ) -> Result<Vec<(String, String)>, SystemdError>;
+    /// A final observation must not open another full systemctl timeout.
+    /// In-memory adapters can answer synchronously through their normal read.
+    fn show_unit_with_timeout(
+        &self,
+        unit: &str,
+        properties: &[&str],
+        _timeout: Duration,
+    ) -> Result<Vec<(String, String)>, SystemdError> {
+        self.show_unit(unit, properties)
+    }
     fn list_matching_units(&self, pattern: &str) -> Result<Vec<String>, SystemdError>;
     fn stop_unit(&self, unit: &str) -> Result<(), SystemdError>;
     fn reset_failed(&self, unit: &str) -> Result<(), SystemdError>;
@@ -291,6 +301,15 @@ impl SystemdControl for SystemdCli {
         unit: &str,
         properties: &[&str],
     ) -> Result<Vec<(String, String)>, SystemdError> {
+        self.show_unit_with_timeout(unit, properties, SYSTEMCTL_TIMEOUT)
+    }
+
+    fn show_unit_with_timeout(
+        &self,
+        unit: &str,
+        properties: &[&str],
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>, SystemdError> {
         validate_atom("unit", unit)?;
         if properties.is_empty() || properties.iter().any(|value| !valid_property(value)) {
             return Err(SystemdError::Invalid(
@@ -306,7 +325,7 @@ impl SystemdControl for SystemdCli {
                 OsString::from(properties.join(",")),
                 OsString::from("--no-pager"),
             ],
-            SYSTEMCTL_TIMEOUT,
+            timeout.min(SYSTEMCTL_TIMEOUT),
         )?;
         if !output.status.success() {
             return Ok(Vec::new());
@@ -971,6 +990,16 @@ mod tests {
         // An inventory failure must never establish absence for an owner stop.
         std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
         assert!(cli.list_matching_units("*.service").is_err());
+        // A final launch read uses its own shorter bound even if the manager
+        // never answers. Keep one process so the fixture cannot orphan a child.
+        std::fs::write(&script, "#!/bin/sh\nexec /bin/sleep 3\n").unwrap();
+        let started = Instant::now();
+        let result =
+            cli.show_unit_with_timeout("one.service", &["MainPID"], Duration::from_millis(50));
+        assert!(
+            matches!(result, Err(SystemdError::Invocation { message, .. }) if message == "timed out")
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

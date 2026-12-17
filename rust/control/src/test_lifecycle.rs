@@ -61,6 +61,7 @@ mod launch;
 
 const CHECK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const LAUNCH_VERIFY: Duration = Duration::from_secs(10);
+const LAUNCH_CONFIRMATION: Duration = Duration::from_secs(1);
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const LOOP_WAKE: Duration = Duration::from_millis(50);
 const TIMESTAMP_FORMAT: &[FormatItem<'static>] =
@@ -218,6 +219,14 @@ impl Drain {
             .take()
             .is_none_or(|join| join.join().is_ok_and(|result| result.is_ok()));
         joined && !self.failed.load(Ordering::SeqCst)
+    }
+
+    fn finish_both(stdout: Self, stderr: Self) -> bool {
+        // A failure in one stream must not detach the other writer while
+        // its run is being finalized or the worktree is being released.
+        let out_complete = stdout.finish();
+        let err_complete = stderr.finish();
+        out_complete && err_complete
     }
 
     fn failure_flag(&self) -> Arc<AtomicBool> {
@@ -1248,7 +1257,10 @@ impl TestLifecycle {
             Err(error) => {
                 let _ = self.stop_unit(&unit);
                 let exit = process.wait().ok();
-                self.finalize(&handle, exit, stdout.finish() && stderr.finish());
+                Drain::finish_both(stdout, stderr);
+                // Preserve the actual exit and report, but a rejected launch
+                // cannot certify a passing run even if the child exited zero.
+                self.finalize(&handle, exit, false);
                 Err(error)
             }
         }
@@ -2402,75 +2414,141 @@ impl TestLifecycle {
         process: &mut dyn UnitProcess,
         capture_failures: &[Arc<AtomicBool>],
     ) -> Result<LaunchState, ProtocolError> {
-        let started = self.inner.monotonic.seconds();
-        let mut mismatch = None;
-        while self.inner.monotonic.seconds() - started < LAUNCH_VERIFY.as_secs_f64() {
+        let deadline = self.inner.monotonic.seconds() + LAUNCH_VERIFY.as_secs_f64();
+        let observation_failed = || {
+            launch::unconfirmed(
+                handle,
+                "unit_observation_failed",
+                "The system manager could not confirm the test unit.",
+            )
+        };
+        let check_capture = || {
             if capture_failures
                 .iter()
                 .any(|failed| failed.load(Ordering::SeqCst))
             {
-                return Err(ProtocolError::new(
-                    ErrorCode::TestStartFailed,
-                    "executor output capture failed during launch",
+                return Err(launch::unconfirmed(
+                    handle,
+                    "capture_failed",
+                    "Executor output capture failed during launch.",
                 ));
             }
-            let properties = self
-                .inner
-                .systemd
-                .show_unit(&handle.unit, &["ActiveState", "MainPID", "ExecMainStatus"])
-                .map_err(systemd_error)?;
-            let active = property(&properties, "ActiveState");
-            let pid = property(&properties, "MainPID")
-                .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0);
-            if active == Some("active") && pid > 0 {
-                if let Some(uids) = self.inner.systemd.process_uids(pid)
-                    && uids.iter().any(|uid| *uid != handle.caller_uid)
-                {
-                    mismatch = Some(uids);
-                } else {
-                    return Ok(LaunchState::Active);
-                }
-            }
-            if let Some(status) = process.try_wait().map_err(|error| {
-                ProtocolError::new(
-                    ErrorCode::TestStartFailed,
-                    "cannot observe systemd-run process",
+            Ok(())
+        };
+        let poll_launcher = |process: &mut dyn UnitProcess| {
+            process.try_wait().map_err(|_| {
+                launch::unconfirmed(
+                    handle,
+                    "launcher_unavailable",
+                    "The systemd-run process could not be observed.",
                 )
-                .with_detail(error.to_string())
-            })? {
-                let ran = self
-                    .inner
+            })
+        };
+        let mut final_read = false;
+        let mut mismatched = false;
+        loop {
+            check_capture()?;
+            // A manager read started within the window may finish after it
+            // with a stale snapshot. Confirm the same child and unit once,
+            // without restarting the ten-second window or spawning again.
+            let exited = if final_read {
+                poll_launcher(process)?
+            } else {
+                None
+            };
+            // --pipe reports the exact child's exit even after collection.
+            if exited.is_some_and(|status| status.success()) && !mismatched {
+                return Ok(LaunchState::Exited);
+            }
+            let fields = &["ActiveState", "MainPID", "Result", "ExecMainStatus"];
+            let properties = if final_read {
+                self.inner
                     .systemd
-                    .show_unit(&handle.unit, &["Result", "ExecMainStatus"])
-                    .map_err(systemd_error)?;
-                let result = property(&ran, "Result").unwrap_or("");
-                let exec = property(&ran, "ExecMainStatus")
-                    .and_then(|value| value.parse::<i32>().ok())
-                    .unwrap_or(0);
-                if status.success() || (!result.is_empty() && (1..200).contains(&exec)) {
+                    .show_unit_with_timeout(&handle.unit, fields, LAUNCH_CONFIRMATION)
+            } else {
+                self.inner.systemd.show_unit(&handle.unit, fields)
+            };
+            check_capture()?;
+            if matches!(properties, Err(crate::systemd::SystemdError::Invalid(_))) {
+                return Err(observation_failed());
+            }
+            let observed = properties.as_deref().unwrap_or_default();
+            let active = property(observed, "ActiveState") == Some("active");
+            let owner = property(observed, "MainPID")
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|pid| active && *pid != 0)
+                .and_then(|pid| self.inner.systemd.process_uids(pid));
+            let status = match exited {
+                Some(status) => Some(status),
+                None => poll_launcher(process)?,
+            };
+            // A later matching PID or successful launcher cannot undo an
+            // observed process running under the wrong account.
+            mismatched |= owner.is_some_and(|uids| uids != [handle.caller_uid; 4]);
+            if owner.is_some() && !mismatched && status.is_none() {
+                return Ok(LaunchState::Active);
+            }
+            if mismatched && (status.is_some() || final_read) {
+                return Err(launch::unconfirmed(
+                    handle,
+                    "unit_identity_mismatch",
+                    "The unit process owner did not match the test execution account.",
+                ));
+            }
+            if let Some(status) = status {
+                if status.success() {
                     return Ok(LaunchState::Exited);
                 }
-                return Err(ProtocolError::new(
-                    ErrorCode::TestStartFailed,
-                    format!("launch failed (systemd-run exit {status})"),
+                // A failed check is still an executed test. A nonzero
+                // launcher status alone cannot distinguish it from a failed
+                // launch. Only the exact unit can confirm an executor exit.
+                let ran = if final_read {
+                    properties
+                } else {
+                    self.inner.systemd.show_unit_with_timeout(
+                        &handle.unit,
+                        &["Result", "ExecMainStatus"],
+                        LAUNCH_CONFIRMATION,
+                    )
+                };
+                check_capture()?;
+                if let Ok(ran) = ran
+                    && property(&ran, "Result").is_some_and(|value| !value.is_empty())
+                    && property(&ran, "ExecMainStatus")
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .is_some_and(|code| (1..200).contains(&code))
+                {
+                    return Ok(LaunchState::Exited);
+                }
+                return Err(launch::unconfirmed(
+                    handle,
+                    "launcher_failed",
+                    &format!("Launch failed (systemd-run exit {status})."),
+                ));
+            }
+            // A failed invocation that consumed the entire window may be
+            // just as inconclusive as a stale read. Never retry early errors
+            // or issue a second confirmation.
+            if properties.is_err() && (final_read || self.inner.monotonic.seconds() < deadline) {
+                return Err(observation_failed());
+            }
+            if final_read {
+                if active {
+                    return Err(launch::unconfirmed(
+                        handle,
+                        "unit_identity_unavailable",
+                        "The reported unit process and its owner could not be verified.",
+                    ));
+                }
+                return Err(launch::unconfirmed(
+                    handle,
+                    "launch_unconfirmed",
+                    "No running test process or completed launcher was confirmed in time.",
                 ));
             }
             thread::sleep(LOOP_WAKE);
+            final_read = mismatched || self.inner.monotonic.seconds() >= deadline;
         }
-        if let Some(mismatch) = mismatch {
-            return Err(ProtocolError::new(
-                ErrorCode::TestStartFailed,
-                format!(
-                    "unit process uids {mismatch:?} do not match caller {}",
-                    handle.caller_uid
-                ),
-            ));
-        }
-        Err(ProtocolError::new(
-            ErrorCode::TestStartFailed,
-            "unit did not become active in time",
-        ))
     }
 
     fn spawn_reaper(
@@ -2517,8 +2595,7 @@ impl TestLifecycle {
                     }
                 };
                 let _ = waiter.join();
-                let streams_complete = stdout.finish() && stderr.finish();
-                lifecycle.finalize(&handle, exit, streams_complete);
+                lifecycle.finalize(&handle, exit, Drain::finish_both(stdout, stderr));
                 let _ = lifecycle.inner.systemd.reset_failed(&handle.unit);
                 let mut runs = lifecycle
                     .inner
@@ -2539,7 +2616,7 @@ impl TestLifecycle {
             })
     }
 
-    fn finalize(&self, handle: &RunHandle, exit: Option<ExitStatus>, streams_complete: bool) {
+    fn finalize(&self, handle: &RunHandle, exit: Option<ExitStatus>, completion_verified: bool) {
         if handle
             .finalizing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2601,7 +2678,7 @@ impl TestLifecycle {
                 Some(STORAGE_EXHAUSTED_EXIT),
                 Some(RunTerminationReason::StorageExhausted),
             )
-        } else if streams_complete
+        } else if completion_verified
             && exit.as_ref().is_some_and(ExitStatus::success)
             && report
                 .as_ref()

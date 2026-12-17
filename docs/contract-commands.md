@@ -88,7 +88,14 @@ and includes `execution_uid` only when the execution account differs. A client
 cannot choose that account through request parameters. CLI/local-agent requests
 retain their existing execution identity.
 
-Result (only after the process exists):
+The daemon confirms a running process under the expected execution account
+or a completed launch before returning the start result. A manager read that
+outlasts the ten-second observation window can leave the result uncertain.
+The daemon checks the same launcher and unit once more, with a one-second
+limit on that final manager call. It never submits another launch. A short
+run may already have finished by the time the client reads `test.status`.
+
+Example start result
 
 ```json
 {
@@ -129,6 +136,11 @@ while waiting, verify the intended checkout before submitting a new request.
 If the connection drops before dispatch, `test_start_not_connected` allows
 resubmission. If dispatch might have succeeded, `test_start_outcome_unknown`
 requires inspection of `test.status` and the run's selection first.
+If the launcher started but verification failed, `test_start_failed` includes
+the run ID in its recovery guidance. Inspect that run with `test.status`
+before deciding whether to submit another request. A rejected launch
+preserves the observed exit code and cannot produce passing evidence, even
+if the launcher later reports success.
 
 An immediate caller handles `worktree_busy` with `test.wait` on the reported
 run. For a deliberate replacement, first inspect the run. A changed owner

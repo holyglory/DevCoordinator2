@@ -8,12 +8,18 @@ not contradict them.
 
 ## Tests (REQ-TEST)
 
-- **REQ-TEST-01** (revised 2026-12-16) The daemon admits a start or retry,
+- **REQ-TEST-01** (revised 2026-12-17) The daemon admits a start or retry,
   attaches to matching work or returns a typed refusal. There is no queued
   run. Connected clients preserve different requests through bounded waits for
   the slot or admission and continue without holding admission capacity.
   An elapsed deadline, a lost connection or a refusal cannot certify a launch.
   Report `running` only after a real process exists.
+  When a slow system manager leaves launch unconfirmed at the observation
+  deadline, check the same launcher and unit once more within a bounded
+  interval. Never launch another copy. Recognize completed short runs even
+  after unit collection. Reject an observed account mismatch and require
+  a verifiable account for a running process. Finish both output streams
+  before finalizing. A rejected launch cannot establish a passing result.
 - **REQ-TEST-02** (revised 2026-12-16) One current test slot exists per Git
   worktree. Compare the source and configuration digests, test, targets,
   checks, cases, tier, proof and applicable origin. Check again under admission
@@ -696,9 +702,10 @@ not contradict them.
 
 ## Phase 1 acceptance checklist (executed in this delivery)
 
-1. `test start` on a sample repo returns `running` only after the process
-   exists; a broken command returns a terminal `test_start_failed`
-   (REQ-TEST-01).
+1. `test start` confirms the process or its completion before acknowledging
+   the launch. A slow observation preserves the same run and its actual
+   result. An unconfirmed launch returns a terminal `test_start_failed`.
+   A test command that runs and fails retains its failed result (REQ-TEST-01).
 2. Equivalent requests attach. Different selections and changed source stay
    separate. A retry preserves a newer active run. Replacing the identified
    owner leaves exactly one unit and removes the old disposable directory.
