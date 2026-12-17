@@ -312,6 +312,13 @@ not contradict them.
   is incomplete or contradictory. Offer only an inspection or new review
   for the unresolved work. Preserve every prior result and deadline.
   A new review never renews approval for loss.
+- **REQ-CLEANUP-06** (2026-12-17) Keep cleanup history readable after an
+  artifact leaves the inventory. Return each matching job once with its
+  original receipts. A caller following the returned cursor must be able to
+  read every retained job even when several share a creation millisecond.
+  Bound database waits for the entire page so the normal client can receive
+  a useful diagnostic. When a transient read fails, suggest retrying that
+  page with the same filter. Never repeat a cleanup to recover its receipt.
 
 ## Event notifications (REQ-EVENT)
 

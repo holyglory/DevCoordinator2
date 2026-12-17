@@ -7278,7 +7278,16 @@
               "null"
             ]
           },
+          "before_job_id": {
+            "description": "Use the previous page's next_before_job_id only with its matching before_ms\nin 0..=i64::MAX. Together they exclude just the last key in descending order.",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "before_ms": {
+            "description": "Exclusive creation time. Values above i64::MAX alone include all stored times.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -7312,7 +7321,16 @@
                   "null"
                 ]
               },
+              "before_job_id": {
+                "description": "Use the previous page's next_before_job_id only with its matching before_ms\nin 0..=i64::MAX. Together they exclude just the last key in descending order.",
+                "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "before_ms": {
+                "description": "Exclusive creation time. Values above i64::MAX alone include all stored times.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": [
@@ -7754,6 +7772,13 @@
               "$ref": "#/$defs/Job"
             },
             "type": "array"
+          },
+          "next_before_job_id": {
+            "description": "Present only when the page splits a creation millisecond. Pass as\nbefore_job_id together with next_before_ms as before_ms for the next page.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "next_before_ms": {
             "format": "uint64",

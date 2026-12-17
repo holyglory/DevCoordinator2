@@ -99,8 +99,27 @@ Supply an `idempotency_key` and follow the returned `job_id` through
 `storage.job.status` and `event.wait`. Discovery runs through bounded maintenance
 workers. `storage.inventory` supports project, filesystem, kind, safety and name
 filters with bounded offset pagination. `storage.artifact.get` exposes one
-artifact's safety, ownership, size, last use and dependencies. `storage.history`
-retains per-item results after removal.
+artifact's safety, ownership, size, last use and dependencies.
+
+Use `storage.history` to read the original jobs and their per-item receipts,
+including after removal. Omit `artifact_id` for all jobs. An artifact filter
+matches retained receipts, so the artifact need not be in the current inventory.
+Several matching steps in one job still return one job with all its receipts.
+The newest jobs appear first. The default page contains up to 20 jobs.
+
+To continue, keep the same filter and limit and pass `next_before_ms` back
+as `before_ms`. If the response also includes `next_before_job_id`, pass it
+as `before_job_id` on that next request. This includes jobs created in the
+same millisecond that would otherwise fall between pages. Drop the companion
+when the next response omits it. Stop when `next_before_ms` is null.
+
+History uses a receipt index for one artifact and a chronological index for
+the unfiltered list. A six-second database budget covers connection waits,
+statement preparation and execution. This leaves time to return a diagnostic
+within the ordinary ten-second client timeout. Keep the last complete page
+on a retryable failure. Retry only the same `storage.history` read, with the
+original filter, cursor and limit. A failed read says nothing about whether
+a cleanup succeeded. Never resubmit the cleanup to fetch its result.
 
 During a running scan, `storage.job.status` includes `scan_progress`.
 Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
@@ -220,8 +239,9 @@ public revision did not change. Restarted jobs repeat their probes.
 
 For some failed revalidations, `storage.job.status` also returns `recovery`
 with current guidance for the reported error. A nonretryable result needs a
-fresh check or decision before another request. `storage.history` preserves
-the original job and receipts without attaching current guidance.
+fresh check or decision before another request. A successful `storage.history`
+read preserves the original job and receipts without attaching current
+guidance. Read errors can carry separate guidance for fetching the page.
 
 The same status read can explain a failed checkout review and a failed or
 partially completed cleanup. Read every receipt. The optional guidance
