@@ -265,7 +265,7 @@
   "label_token_use": "Përdorim tokenësh",
   "label_tasks": "Detyra",
   "label_planned_lines": "Rreshta të planifikuar",
-  "label_tokens": "Shenja",
+  "label_tokens": "Tokenë",
   "label_total_tokens": "Total tokenësh",
   "label_model_requests": "Kërkesa modeli",
   "label_tool_calls": "Thirrje mjetesh",

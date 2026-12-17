@@ -66,5 +66,6 @@
   "refreshAfterApply": "Ndryshimet po zbatohen; rifreskoni gjendjen para një veprimi tjetër të ciklit të jetës",
   "applyRunning": "Zbatimi i ndryshimeve është tashmë në vijim",
   "editDomain": "Redakto domenin për {name}@{source}",
-  "repositoryLabel": "Depo"
+  "repositoryLabel": "Depo",
+  "recordedState": "Gjendja e regjistruar"
 }

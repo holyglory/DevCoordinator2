@@ -66,5 +66,6 @@
   "refreshAfterApply": "Az alkalmazás folyamatban van. Újabb indítási vagy leállítási művelet előtt frissítse az állapotot.",
   "applyRunning": "Az alkalmazás már folyamatban van",
   "editDomain": "{name}@{source} domainjének szerkesztése",
-  "repositoryLabel": "Tárház"
+  "repositoryLabel": "Tárház",
+  "recordedState": "Rögzített állapot"
 }

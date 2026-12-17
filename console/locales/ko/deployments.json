@@ -66,5 +66,6 @@
   "refreshAfterApply": "적용 중입니다. 다른 실행 상태 작업을 하기 전에 상태를 새로 고치세요",
   "applyRunning": "이미 적용 중입니다",
   "editDomain": "{name}@{source}의 도메인 편집",
-  "repositoryLabel": "저장소"
+  "repositoryLabel": "저장소",
+  "recordedState": "기록된 상태"
 }

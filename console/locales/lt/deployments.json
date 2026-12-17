@@ -70,5 +70,6 @@
   "refreshAfterApply": "Vyksta taikymas; prieš kitą gyvavimo ciklo veiksmą atnaujinkite būseną",
   "applyRunning": "Taikymas jau vyksta",
   "editDomain": "Redaguoti domeną: {name}@{source}",
-  "repositoryLabel": "Saugykla"
+  "repositoryLabel": "Saugykla",
+  "recordedState": "Užregistruota būsena"
 }

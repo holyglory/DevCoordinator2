@@ -79,9 +79,13 @@ body.evidence-shell { overflow: visible; }
 .workspace-narrow .progress-identity { grid-column: 1 / -1; }
 .workspace-narrow .progress-window { white-space: normal; }
 .workspace-narrow .progress-actions { grid-column: 1 / -1; justify-content: flex-start; flex-wrap: wrap; white-space: normal; }
-.workspace-narrow .progress-forecast > .progress-forecast-summary { grid-template-columns: minmax(0, 1fr) auto; }
-.workspace-narrow .progress-forecast-summary > strong { grid-column: 1 / -1; }
-.workspace-narrow .progress-forecast-summary > span { white-space: normal; }
+@media (min-width: 561px) {
+  .workspace-narrow .progress-forecast > .progress-forecast-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workspace-narrow .progress-forecast-summary > strong { grid-column: 1 / -1; }
+}
+@media (max-width: 560px) {
+  .workspace-narrow .progress-context { grid-template-columns: minmax(0, 1fr); }
+}
 .workspace-narrow .progress-forecast > .progress-forecast-quality, .workspace-narrow .progress-forecast-quality ul { grid-template-columns: minmax(0, 1fr); }
 .evidence-composer { position: absolute; z-index: 20; right: 16px; bottom: 8px; width: min(340px, calc(100% - 24px)); height: fit-content; max-height: calc(100dvh - 88px); overflow: auto; padding: 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--panel); color: var(--fg); box-shadow: var(--shadow); }
 .evidence-composer[hidden] { display: none; }

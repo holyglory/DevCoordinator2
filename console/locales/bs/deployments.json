@@ -68,5 +68,6 @@
   "refreshAfterApply": "Primjena je u toku; osvježite status prije sljedeće radnje životnog ciklusa",
   "applyRunning": "Primjena je već u toku",
   "editDomain": "Uredi domenu za {name}@{source}",
-  "repositoryLabel": "Repozitorij"
+  "repositoryLabel": "Repozitorij",
+  "recordedState": "Zabilježeno stanje"
 }

@@ -68,5 +68,6 @@
   "refreshAfterApply": "Muutoksia otetaan käyttöön. Päivitä tila ennen seuraavaa käynnistys- tai pysäytystoimintoa.",
   "applyRunning": "Muutosten käyttöönotto on jo käynnissä",
   "editDomain": "Muokkaa käyttöönoton {name}@{source} verkkotunnusta",
-  "repositoryLabel": "Tietovarasto"
+  "repositoryLabel": "Tietovarasto",
+  "recordedState": "Tallennettu tila"
 }

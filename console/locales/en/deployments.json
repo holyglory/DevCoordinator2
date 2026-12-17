@@ -66,5 +66,6 @@
   "refreshAfterApply": "Apply in progress; refresh status before another lifecycle action",
   "applyRunning": "Apply already in progress",
   "editDomain": "Edit domain for {name}@{source}",
-  "repositoryLabel": "Repository"
+  "repositoryLabel": "Repository",
+  "recordedState": "Recorded state"
 }

@@ -388,6 +388,15 @@ work, but completed usage-v2 reads with only publication backlog do not start
 immediate or repeated refresh requests. Snapshots without usage-v2 source
 provenance retain the legacy refresh continuation behavior.
 
+Progress omits the private source list. Its token snapshot reports
+`progress_stage: "producer_publication"` when verified usage-v2 evidence
+shows a publication delay after the owned reads have finished. The page
+can stop waiting even when `refreshing` remains true. A loader, a pending
+source or an active `cache_refresh` or `source_read` still takes priority.
+Only one configured, available collector with a valid positive
+`freshest_at_ms` no later than the current time can supply a single
+measurement cutoff. A multi-source result keeps its saved-time label.
+
 ## Verification and activation
 
 Acceptance exercises authorized context ingestion and `review.prepare` through

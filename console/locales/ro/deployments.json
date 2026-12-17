@@ -68,5 +68,6 @@
   "refreshAfterApply": "Aplicare în curs. Actualizează starea înainte de a efectua altă acțiune.",
   "applyRunning": "Aplicarea este deja în curs",
   "editDomain": "Editează domeniul pentru {name}@{source}",
-  "repositoryLabel": "Depozit de cod"
+  "repositoryLabel": "Depozit de cod",
+  "recordedState": "Stare înregistrată"
 }
