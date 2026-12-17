@@ -499,7 +499,13 @@ impl Job {
 #[serde(deny_unknown_fields)]
 pub struct HistoryRequest {
     pub artifact_id: Option<String>,
+    /// Exclusive creation time. Values above i64::MAX alone include all stored times.
     pub before_ms: Option<u64>,
+    /// Use the previous page's next_before_job_id only with its matching before_ms
+    /// in 0..=i64::MAX. Together they exclude just the last key in descending order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^[A-Za-z0-9._:-]{1,128}$"))]
+    pub before_job_id: Option<String>,
     pub limit: Option<u16>,
 }
 
@@ -508,6 +514,10 @@ pub struct HistoryRequest {
 pub struct History {
     pub jobs: Vec<Job>,
     pub next_before_ms: Option<u64>,
+    /// Present only when the page splits a creation millisecond. Pass as
+    /// before_job_id together with next_before_ms as before_ms for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_job_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

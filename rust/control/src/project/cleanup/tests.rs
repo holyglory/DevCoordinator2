@@ -741,41 +741,10 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
 }
 
 fn original_auth_catalogs(checkout: &Path) {
-    // Reconstruct the public version-1 resources at 8a2927a from their
-    // byte-identical renamed catalogs. Agent Hub was added after the rename.
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
-    let destination = checkout.join("console/locales");
-    fs::create_dir_all(&destination).unwrap();
-    let manifest = fs::read_to_string(source.join("manifest.json"))
-        .unwrap()
-        .replace("/auth-messages.json", "/auth.json")
-        .replace(",\n        \"agent-hub\": [\n          \"en/agent-hub.json\"\n        ]", "")
-        .replace(",\n    \"agent-hub\": {\n      \"sourceLocale\": \"en\",\n      \"status\": \"source-only\"\n    }", "");
-    fs::write(destination.join("manifest.json"), &manifest).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-    assert_eq!(manifest["version"], 1);
-    let locales = manifest["locales"].as_array().unwrap();
-    assert_eq!(locales.len(), 47);
-    for locale in locales {
-        let tag = locale["tag"].as_str().unwrap();
-        let relative = format!("{tag}/auth.json");
-        assert_eq!(locale["files"]["auth"], serde_json::json!([relative]));
-        let bytes = fs::read(source.join(tag).join("auth-messages.json")).unwrap();
-        let mut messages: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let plural = messages
-            .as_object_mut()
-            .unwrap()
-            .remove("retrySeconds")
-            .unwrap();
-        assert_eq!(plural["argument"], "count");
-        let forms: std::collections::BTreeMap<String, String> =
-            serde_json::from_value(plural["forms"].clone()).unwrap();
-        assert!(forms.contains_key("other"));
-        let messages: std::collections::BTreeMap<String, String> =
-            serde_json::from_value(messages).unwrap();
-        assert!(messages.contains_key("openConsole") && messages.contains_key("signIn"));
-        fs::create_dir(destination.join(tag)).unwrap();
-        fs::write(destination.join(relative), bytes).unwrap();
+    for (relative, bytes) in crate::automation_test_support::public_sign_in_v1() {
+        let path = checkout.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
 }
 

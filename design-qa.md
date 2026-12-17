@@ -1634,3 +1634,29 @@ The tracked Console file manifest has SHA-256
 `7a176607f26131b3c93f27c08a4de4ea6d7bd2a5afa1973a2d51300e115f971e`.
 
 Isolated Product Design comparison final result: passed
+
+### Repeat comparison after shared Performance changes
+
+The integrated Console at `92baa0ba` passed the same 1,046 cases in 194 runs.
+Manual inspection covered the initial view and full page for every case.
+All five approved targets above remained current. Review
+`audit-dc2-progress-20261217-a5` compared those targets at their original
+sizes and themes with the following captures.
+
+| Journey | Viewport SHA-256 prefix | Result |
+| --- | --- | --- |
+| Atlas and Sketches | `32ef2d8a30f5`, phone `c97da342291c` | Search and Details stay within the project directory. |
+| Clock-divider branch | `f4dcfc2944e9`, `5d4dcd899d47` | The link reaches the active copy. The three commits and editable details remain reachable after scrolling. |
+| Five retired volumes | `f6d4e7e42db3` | The warning precedes Delete. Sixteen additional views show the inspector and filters without the background mask. |
+| Seven days of Performance | `bb9b59af716e`, `6625bcfd135c` | The summary, missing rates, charts and six rows fit. Keyboard focus opens the period total of 6,400,000 and its breakdown. |
+| Release checks room | `4f9799423abe` | The acknowledgement, attachment and composer fit. Scrolling reveals further rooms. |
+
+Two slow paints in keyboard navigation and one in the observed deployment
+view required fresh runs of each affected group. All passed at the original
+limits. The two P3 observations and the comparison limits above still apply.
+No P0, P1 or P2 finding remains. The paired evidence for `pfdc432072d9d03e4`
+has SHA-256 `5f065c0ce940f44be28aec51f738f953d62d304c7d2e3136f80c7db8d5142980`.
+The tracked Console file manifest has SHA-256
+`1da238040a937588436ad3ed9570d341c518815817c153363ffee290cfa4c464`.
+
+Isolated Product Design comparison final result: passed

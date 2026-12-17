@@ -730,6 +730,23 @@ journey. The typed registry is the schema authority:
 
 - `storage.inventory`, `storage.artifact.get`, `storage.history` return bounded
   cached inventory and receipts. No filesystem walk runs in an ordinary read.
+  History returns distinct jobs in descending creation time and job ID order.
+  The optional `artifact_id` matches a retained receipt. The default `limit`
+  is 20, clamped to 1–50. The optional `before_ms` alone excludes its entire
+  millisecond. Use `next_before_ms` as the next `before_ms` until null.
+  Only when the page splits a tie, also copy `next_before_job_id` to
+  `before_job_id`. The pair excludes the last returned job and continues
+  within that millisecond. The companion requires a timestamp in the range
+  0–9223372036854775807 and a 1–128 byte job ID using ASCII letters, digits,
+  period, colon, underscore or hyphen. An invalid pair returns
+  `params_invalid` with `invalid_storage_history_cursor`. A larger unsigned
+  timestamp alone includes all stored timestamps.
+  Database timeouts return `storage_unavailable` with
+  `storage_history_timeout`. Pool unavailability can also return
+  `storage_unavailable`. A client response timeout remains
+  `daemon_unavailable`. Transient history errors with `recovery.retryable`
+  allow another read with the same arguments. They have no waitable job and
+  confer no authority to retry a mutation.
 - `storage.scan` and `storage.legacy.register` return a durable job immediately.
   To scan one registered root, read its ID and revision with
   `storage.roots.list`, then pass

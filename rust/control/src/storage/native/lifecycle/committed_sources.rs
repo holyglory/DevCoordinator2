@@ -27,6 +27,27 @@ fn bundle_digest<'a>(files: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Strin
     crate::storage::hex(&digest.finalize())
 }
 
+// The deletion and mutation journeys require a privileged host. Check the
+// inputs for both in the ordinary workspace suite, before either can run
+// against a stale reconstruction of the historical bundle.
+#[test]
+fn public_sign_in_fixture_matches_the_reviewed_bundle() {
+    let files = crate::automation_test_support::public_sign_in_v1();
+    let proofs = files
+        .iter()
+        .map(|(path, bytes)| {
+            assert!(matches!(source_kind(path), Some(SourceKind::PublicAuthV1)));
+            let file = SourceKind::PublicAuthV1.proof(false, bytes).unwrap();
+            (path.as_os_str().as_bytes(), file)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(proofs.len(), 48);
+    assert_eq!(
+        bundle_digest(proofs.iter().map(|(name, file)| (*name, file.digest()))),
+        AUTH_V1_CONTENT
+    );
+}
+
 /// Only exact regular stage-zero entries matching HEAD can become source
 /// exceptions. Neither a tracked name nor a clean status is sufficient.
 pub(super) fn observe(

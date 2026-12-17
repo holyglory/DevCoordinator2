@@ -146,6 +146,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "agent_hub_inbox",
         include_str!("../migrations/0028_agent_hub_inbox.sql"),
     ),
+    (
+        29,
+        "storage_history_lookup",
+        include_str!("../migrations/0029_storage_history_lookup.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

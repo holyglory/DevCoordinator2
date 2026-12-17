@@ -154,6 +154,9 @@ async fn call_once(
 fn response_timeout_error(request: &RequestEnvelope, message: &str) -> ProtocolError {
     use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
     let error = ProtocolError::new(ErrorCode::DaemonUnavailable, message);
+    if request.operation == "storage.history" {
+        return crate::storage::history_retry(error);
+    }
     if !matches!(
         request.operation.as_str(),
         "test.artifact.catalog" | "test.artifact.file"
@@ -720,12 +723,17 @@ mod tests {
             ("review.record", 16, true),
             ("review.prepare", 21, false),
             ("review.receipt", 11, false),
+            ("storage.history", 11, false),
         ] {
             let params = match operation {
                 "review.prepare" => serde_json::json!({
                     "repository_id":"fixture", "window_start_ms":1, "window_end_ms":2
                 }),
                 "review.receipt" => serde_json::json!({"reference":"review-fixture@1"}),
+                "storage.history" => {
+                    serde_json::json!({"artifact_id":"private-fixture","before_ms":40,
+                        "before_job_id":"private-cursor","limit":2})
+                }
                 "review.record" => serde_json::json!({
                     "expected_revision":0,
                     "record":{
@@ -750,6 +758,16 @@ mod tests {
                 succeeds,
                 "{operation} at {delay_seconds}s: {result:?}"
             );
+            if operation == "storage.history" {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+                assert!(!format!("{error:?}").contains("private-fixture"));
+                assert!(!format!("{error:?}").contains("private-cursor"));
+                let advice = error.recovery.expect("recover the same retained page");
+                assert!(advice.retryable && !advice.waitable);
+                assert_eq!(advice.options[0].operation.as_deref(), Some(operation));
+                assert!(advice.options[0].effect.contains("before_job_id"));
+            }
         }
     }
 }
