@@ -58799,6 +58799,26 @@
       "name": "performance.overview",
       "outputSchema": {
         "$defs": {
+          "ActivityPage": {
+            "additionalProperties": false,
+            "properties": {
+              "offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_rows": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "total_rows"
+            ],
+            "type": "object"
+          },
           "CoverageState": {
             "enum": [
               "complete",
@@ -59115,10 +59135,21 @@
             "additionalProperties": false,
             "properties": {
               "activities": {
+                "description": "With no activity_page these are all repository activities, repeated\non each outcome page. For a slice, append by offset and follow\noutcomes.nextCursor until it is null, including pages without outcomes.",
                 "items": {
                   "$ref": "#/$defs/UsageActivity"
                 },
                 "type": "array"
+              },
+              "activity_page": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ActivityPage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "coverage": {
                 "$ref": "#/$defs/UsageCoverage"
@@ -60033,6 +60064,66 @@
       "name": "performance.reviews",
       "outputSchema": {
         "$defs": {
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "Baseline": {
             "additionalProperties": false,
             "properties": {
@@ -60078,7 +60169,7 @@
             "type": "object"
           },
           "Disposition": {
-            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
             "enum": [
               "proposed",
               "applied",
@@ -60230,9 +60321,49 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
               "experiment": {
                 "$ref": "#/$defs/OptimizationExperiment"
               },
@@ -60249,6 +60380,7 @@
                 "type": "string"
               },
               "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -60467,6 +60599,86 @@
       "name": "performance.review",
       "outputSchema": {
         "$defs": {
+          "ActivityPage": {
+            "additionalProperties": false,
+            "properties": {
+              "offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_rows": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "total_rows"
+            ],
+            "type": "object"
+          },
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "Baseline": {
             "additionalProperties": false,
             "properties": {
@@ -60513,6 +60725,16 @@
           },
           "Comparison2": {
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EfficiencyComparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "explanation": {
                 "type": "string"
               },
@@ -60559,7 +60781,7 @@
             "type": "string"
           },
           "Disposition": {
-            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
             "enum": [
               "proposed",
               "applied",
@@ -60569,6 +60791,31 @@
               "unchanged"
             ],
             "type": "string"
+          },
+          "EfficiencyComparison": {
+            "properties": {
+              "after_cost": {
+                "$ref": "#/$defs/UsageCost"
+              },
+              "api_cost_usd_micros": {
+                "$ref": "#/$defs/MetricChange"
+              },
+              "before_cost": {
+                "$ref": "#/$defs/UsageCost",
+                "description": "Canonical per-outcome components and pricing coverage, never repository allocations."
+              },
+              "design_time_ms": {
+                "$ref": "#/$defs/MetricChange",
+                "description": "Ordered decision criteria. A smaller cost breaks an exact time tie."
+              }
+            },
+            "required": [
+              "design_time_ms",
+              "api_cost_usd_micros",
+              "before_cost",
+              "after_cost"
+            ],
+            "type": "object"
           },
           "Evidence": {
             "properties": {
@@ -60965,6 +61212,35 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "PhaseTime": {
             "additionalProperties": false,
             "properties": {
@@ -61073,6 +61349,17 @@
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
               "experiment": {
                 "$ref": "#/$defs/OptimizationExperiment"
               },
@@ -61089,6 +61376,7 @@
                 "type": "string"
               },
               "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -61125,10 +61413,21 @@
             "additionalProperties": false,
             "properties": {
               "activities": {
+                "description": "With no activity_page these are all repository activities, repeated\non each outcome page. For a slice, append by offset and follow\noutcomes.nextCursor until it is null, including pages without outcomes.",
                 "items": {
                   "$ref": "#/$defs/UsageActivity"
                 },
                 "type": "array"
+              },
+              "activity_page": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ActivityPage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "coverage": {
                 "$ref": "#/$defs/UsageCoverage"
@@ -62893,7 +63192,7 @@
           }
         ]
       },
-      "description": "Prepare bounded canonical usage and outcome evidence without scheduling work.",
+      "description": "Read canonical activity, outcome, cost and timing evidence and any pending agent workflow measurement.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -63042,6 +63341,86 @@
       "name": "review.prepare",
       "outputSchema": {
         "$defs": {
+          "ActivityPage": {
+            "additionalProperties": false,
+            "properties": {
+              "offset": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_rows": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "total_rows"
+            ],
+            "type": "object"
+          },
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "AlarmCapability": {
             "additionalProperties": false,
             "properties": {
@@ -63068,12 +63447,68 @@
             ],
             "type": "object"
           },
+          "Baseline": {
+            "additionalProperties": false,
+            "properties": {
+              "evidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "interpretation": {
+                "type": "string"
+              },
+              "missingMeasurements": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "evidenceRefs",
+              "interpretation",
+              "missingMeasurements"
+            ],
+            "type": "object"
+          },
+          "Comparison": {
+            "additionalProperties": false,
+            "properties": {
+              "inputChangeReason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "narrative": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "narrative"
+            ],
+            "type": "object"
+          },
           "CoverageState": {
             "enum": [
               "complete",
               "partial",
               "unavailable",
               "unobserved"
+            ],
+            "type": "string"
+          },
+          "Disposition": {
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
+            "enum": [
+              "proposed",
+              "applied",
+              "retained",
+              "reverted",
+              "inconclusive",
+              "unchanged"
             ],
             "type": "string"
           },
@@ -63167,6 +63602,120 @@
             "required": [
               "measured_ms",
               "unknown_intervals"
+            ],
+            "type": "object"
+          },
+          "Observation": {
+            "additionalProperties": false,
+            "properties": {
+              "evidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "interpretation": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ObservationKind"
+              }
+            },
+            "required": [
+              "kind",
+              "interpretation",
+              "evidenceRefs"
+            ],
+            "type": "object"
+          },
+          "ObservationKind": {
+            "enum": [
+              "user_wait",
+              "intentional_validation",
+              "avoidable_work",
+              "other"
+            ],
+            "type": "string"
+          },
+          "OptimizationExperiment": {
+            "additionalProperties": false,
+            "properties": {
+              "alternatives": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "baseline": {
+                "$ref": "#/$defs/Baseline"
+              },
+              "chosenAction": {
+                "type": "string"
+              },
+              "comparison": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "disposition": {
+                "$ref": "#/$defs/Disposition"
+              },
+              "evidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "hypothesis": {
+                "type": "string"
+              },
+              "observations": {
+                "items": {
+                  "$ref": "#/$defs/Observation"
+                },
+                "type": "array"
+              },
+              "preservesQuality": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "resultEvidenceRefs": {
+                "items": {
+                  "$ref": "#/$defs/EvidenceRef"
+                },
+                "type": "array"
+              },
+              "rollbackCondition": {
+                "type": "string"
+              },
+              "scopeRepoId": {
+                "type": "string"
+              },
+              "successCriteria": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "hypothesis",
+              "evidenceRefs",
+              "alternatives",
+              "chosenAction",
+              "baseline",
+              "successCriteria",
+              "rollbackCondition",
+              "disposition",
+              "resultEvidenceRefs",
+              "scopeRepoId",
+              "preservesQuality",
+              "reason",
+              "observations"
             ],
             "type": "object"
           },
@@ -63348,6 +63897,35 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "PhaseTime": {
             "additionalProperties": false,
             "properties": {
@@ -63453,14 +64031,88 @@
             ],
             "type": "object"
           },
+          "ReviewRecord": {
+            "additionalProperties": false,
+            "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
+              "experiment": {
+                "$ref": "#/$defs/OptimizationExperiment"
+              },
+              "outcomeId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projectId": {
+                "type": "string"
+              },
+              "repositoryId": {
+                "type": "string"
+              },
+              "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "windowEndMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "windowStartMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workstreamId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "version",
+              "repositoryId",
+              "projectId",
+              "windowStartMs",
+              "windowEndMs",
+              "experiment"
+            ],
+            "type": "object"
+          },
           "ReviewUsage": {
             "additionalProperties": false,
             "properties": {
               "activities": {
+                "description": "With no activity_page these are all repository activities, repeated\non each outcome page. For a slice, append by offset and follow\noutcomes.nextCursor until it is null, including pages without outcomes.",
                 "items": {
                   "$ref": "#/$defs/UsageActivity"
                 },
                 "type": "array"
+              },
+              "activity_page": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ActivityPage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "coverage": {
                 "$ref": "#/$defs/UsageCoverage"
@@ -63489,6 +64141,42 @@
               "tools",
               "semantics",
               "outcomes"
+            ],
+            "type": "object"
+          },
+          "Revision": {
+            "additionalProperties": false,
+            "properties": {
+              "completed": {
+                "type": "boolean"
+              },
+              "record": {
+                "$ref": "#/$defs/ReviewRecord"
+              },
+              "record_id": {
+                "type": "string"
+              },
+              "recorded_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reference": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "reference",
+              "record_id",
+              "revision",
+              "recorded_at_ms",
+              "completed",
+              "record"
             ],
             "type": "object"
           },
@@ -64366,6 +65054,17 @@
               "null"
             ]
           },
+          "pending_follow_up": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Revision"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Apply the measured result to this exact record. A separate review\nciting it can defer the measurement without closing the action."
+          },
           "repository_id": {
             "type": "string"
           },
@@ -64438,9 +65137,69 @@
           }
         ]
       },
-      "description": "Append an evidence-backed review revision with optimistic concurrency.",
+      "description": "Record a version 2 agent workflow review. Measure applied changes on comparable verified outcomes by wall time first, then official API cost.",
       "inputSchema": {
         "$defs": {
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "Baseline": {
             "additionalProperties": false,
             "properties": {
@@ -64486,7 +65245,7 @@
             "type": "object"
           },
           "Disposition": {
-            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
             "enum": [
               "proposed",
               "applied",
@@ -64638,9 +65397,49 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
               "experiment": {
                 "$ref": "#/$defs/OptimizationExperiment"
               },
@@ -64657,6 +65456,7 @@
                 "type": "string"
               },
               "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -64720,6 +65520,66 @@
         {
           "inputSchema": {
             "$defs": {
+              "AgentEfficiency": {
+                "additionalProperties": false,
+                "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+                "properties": {
+                  "activity": {
+                    "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                    "type": "string"
+                  },
+                  "baseline": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/OutcomeTiming"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "comparableWork": {
+                    "description": "Repeatable unit of work with the same acceptance criteria.",
+                    "type": "string"
+                  },
+                  "followUpOf": {
+                    "description": "The exact pending applied revision, including its @revision suffix.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "nextMeasurement": {
+                    "description": "When and how the next comparable outcome will be measured.",
+                    "type": "string"
+                  },
+                  "owner": {
+                    "type": "string"
+                  },
+                  "result": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/OutcomeTiming"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "workflowChange": {
+                    "description": "Change to the agent's method, or why the method is staying the same.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "activity",
+                  "workflowChange",
+                  "comparableWork",
+                  "owner",
+                  "nextMeasurement"
+                ],
+                "type": "object"
+              },
               "Baseline": {
                 "additionalProperties": false,
                 "properties": {
@@ -64765,7 +65625,7 @@
                 "type": "object"
               },
               "Disposition": {
-                "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+                "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
                 "enum": [
                   "proposed",
                   "applied",
@@ -64917,9 +65777,49 @@
                 ],
                 "type": "object"
               },
+              "OutcomeTiming": {
+                "additionalProperties": false,
+                "description": "One outcome from task start to verification, including elapsed waits.",
+                "properties": {
+                  "outcomeId": {
+                    "type": "string"
+                  },
+                  "quality": {
+                    "$ref": "#/$defs/EvidenceRef"
+                  },
+                  "startedAtMs": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "verifiedAtMs": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "outcomeId",
+                  "startedAtMs",
+                  "verifiedAtMs",
+                  "quality"
+                ],
+                "type": "object"
+              },
               "ReviewRecord": {
                 "additionalProperties": false,
                 "properties": {
+                  "efficiency": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/AgentEfficiency"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Required for version 2. Absent on historical version 1 receipts."
+                  },
                   "experiment": {
                     "$ref": "#/$defs/OptimizationExperiment"
                   },
@@ -64936,6 +65836,7 @@
                     "type": "string"
                   },
                   "version": {
+                    "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                     "format": "uint8",
                     "maximum": 255,
                     "minimum": 0,
@@ -65001,6 +65902,66 @@
       "name": "review.record",
       "outputSchema": {
         "$defs": {
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "Baseline": {
             "additionalProperties": false,
             "properties": {
@@ -65046,7 +66007,7 @@
             "type": "object"
           },
           "Disposition": {
-            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
             "enum": [
               "proposed",
               "applied",
@@ -65198,9 +66159,49 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
               "experiment": {
                 "$ref": "#/$defs/OptimizationExperiment"
               },
@@ -65217,6 +66218,7 @@
                 "type": "string"
               },
               "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -65388,6 +66390,66 @@
       "name": "review.show",
       "outputSchema": {
         "$defs": {
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "Baseline": {
             "additionalProperties": false,
             "properties": {
@@ -65433,7 +66495,7 @@
             "type": "object"
           },
           "Disposition": {
-            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
             "enum": [
               "proposed",
               "applied",
@@ -65585,9 +66647,49 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
               "experiment": {
                 "$ref": "#/$defs/OptimizationExperiment"
               },
@@ -65604,6 +66706,7 @@
                 "type": "string"
               },
               "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -65758,6 +66861,66 @@
       "name": "review.receipt",
       "outputSchema": {
         "$defs": {
+          "AgentEfficiency": {
+            "additionalProperties": false,
+            "description": "Optimize the agent's wall time to a verified result first, then the\nofficial API-equivalent token cost of comparable work.",
+            "properties": {
+              "activity": {
+                "description": "Agent activity in the usage breakdown, or unclassified when unknown.",
+                "type": "string"
+              },
+              "baseline": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comparableWork": {
+                "description": "Repeatable unit of work with the same acceptance criteria.",
+                "type": "string"
+              },
+              "followUpOf": {
+                "description": "The exact pending applied revision, including its @revision suffix.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nextMeasurement": {
+                "description": "When and how the next comparable outcome will be measured.",
+                "type": "string"
+              },
+              "owner": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OutcomeTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflowChange": {
+                "description": "Change to the agent's method, or why the method is staying the same.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "workflowChange",
+              "comparableWork",
+              "owner",
+              "nextMeasurement"
+            ],
+            "type": "object"
+          },
           "Baseline": {
             "additionalProperties": false,
             "properties": {
@@ -65803,7 +66966,7 @@
             "type": "object"
           },
           "Disposition": {
-            "description": "Proposed and applied reviews are drafts. Retained and reverted reviews\nrequire post-baseline canonical measurements and verified quality evidence.",
+            "description": "A proposal is a draft. In version 2 an applied action completes the daily\nreview but remains pending until that record gets a measured revision.",
             "enum": [
               "proposed",
               "applied",
@@ -65955,9 +67118,49 @@
             ],
             "type": "object"
           },
+          "OutcomeTiming": {
+            "additionalProperties": false,
+            "description": "One outcome from task start to verification, including elapsed waits.",
+            "properties": {
+              "outcomeId": {
+                "type": "string"
+              },
+              "quality": {
+                "$ref": "#/$defs/EvidenceRef"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "verifiedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "outcomeId",
+              "startedAtMs",
+              "verifiedAtMs",
+              "quality"
+            ],
+            "type": "object"
+          },
           "ReviewRecord": {
             "additionalProperties": false,
             "properties": {
+              "efficiency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentEfficiency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Required for version 2. Absent on historical version 1 receipts."
+              },
               "experiment": {
                 "$ref": "#/$defs/OptimizationExperiment"
               },
@@ -65974,6 +67177,7 @@
                 "type": "string"
               },
               "version": {
+                "description": "Use version 2 for new writes. Version 1 receipts remain readable.",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,

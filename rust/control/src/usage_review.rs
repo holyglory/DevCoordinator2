@@ -116,6 +116,7 @@ impl CodexUsage {
             coverage: report.coverage,
             totals: report.totals,
             activities: report.activities,
+            activity_page: None,
             time: report.time,
             tools: report.tools,
             semantics: report.semantics,

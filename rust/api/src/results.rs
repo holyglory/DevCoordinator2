@@ -2605,6 +2605,45 @@ pub struct UsageCost {
 }
 
 impl UsageCost {
+    /// Gross input includes reads and writes. Keep signed corrections, and
+    /// only narrow after the complete subtraction so intermediates cannot wrap.
+    pub fn uncached_input(&self) -> Option<i64> {
+        let gross = i128::from(self.input_tokens?);
+        let reads = i128::from(self.cached_input_tokens?);
+        let writes = i128::from(self.cache_write_tokens?);
+        i64::try_from(gross - reads - writes).ok()
+    }
+
+    /// Use the producer's valuation. An incomplete subtotal can still be
+    /// displayed, but must never win a price comparison.
+    pub fn comparable_api_cost(&self) -> Option<u64> {
+        if self.status != "complete"
+            || self.basis != "api_equivalent"
+            || self.currency != "USD"
+            || !matches!(self.processing_tier.as_str(), "standard" | "mixed")
+            || self.unknown_tokens != 0
+            || self.unknown_requests.unwrap_or(0) != 0
+            || self.unknown_observations.unwrap_or(0) != 0
+            || !self.unavailable_reasons.is_empty()
+            || !self
+                .rate_card_refs
+                .iter()
+                .any(|card| !card.trim().is_empty())
+            || self.uncached_input_tokens? != self.uncached_input()?
+            || self.output_tokens.is_none()
+        {
+            return None;
+        }
+        let total = self.estimated_usd_micros?;
+        let components = self
+            .input_usd_micros?
+            .checked_add(self.cached_input_usd_micros?)?
+            .checked_add(self.cache_write_usd_micros?)?
+            .checked_add(self.output_usd_micros?)?;
+        // The source rounds its four disjoint prices independently.
+        (total.checked_sub(components)? <= 3).then_some(total)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.estimated_usd_micros.is_none()
             && self.input_usd_micros.is_none()

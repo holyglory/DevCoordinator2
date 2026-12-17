@@ -2756,7 +2756,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
                 1
             );
             assert_eq!(report.totals.cost.cache_write_tokens, None);
-            assert_eq!(report.totals.cost.uncached_input_tokens, Some(20));
+            assert_eq!(report.totals.cost.uncached_input_tokens, None);
             for (name, value) in [
                 ("input_tokens", 100),
                 ("cached_input_tokens", 80),

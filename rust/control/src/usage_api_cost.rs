@@ -5,6 +5,51 @@ use devcoordinator2_api::cost_component::{CostComponent, decode_cost_components}
 use serde::{Deserialize, Deserializer, de::Error};
 use std::collections::BTreeMap;
 
+pub(super) fn validate_review_costs(review: &super::ReviewUsage) -> Result<(), String> {
+    let outcomes = &review.outcomes;
+    let costs = [
+        &review.totals.cost,
+        &outcomes.totals.cost,
+        &outcomes.attributed.cost,
+        &outcomes.unattributed.cost,
+    ]
+    .into_iter()
+    .chain(review.activities.iter().map(|activity| &activity.cost))
+    .chain(outcomes.rows.iter().map(|row| &row.effort.cost));
+    for cost in costs.filter(|cost| !cost.is_empty()) {
+        // Historical producers omitted components on some review rows. Keep
+        // those rows readable without treating them as fully priced tasks.
+        if cost.basis != "api_equivalent"
+            || cost.currency != "USD"
+            || !matches!(cost.status.as_str(), "complete" | "partial" | "unavailable")
+            || cost
+                .rate_card_refs
+                .iter()
+                .chain(&cost.rate_card_ref)
+                .any(|card| {
+                    card.trim().is_empty() || card.len() > 128 || card.chars().any(char::is_control)
+                })
+            || cost.unavailable_reasons.len() > 64
+            || cost.unavailable_reasons.keys().any(|reason| {
+                reason.is_empty()
+                    || reason.len() > 64
+                    || !reason
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            || (cost.status == "complete"
+                && cost.input_tokens.is_some()
+                && cost.cached_input_tokens.is_some()
+                && cost.cache_write_tokens.is_some()
+                && cost.uncached_input_tokens.is_some()
+                && cost.uncached_input_tokens != cost.uncached_input())
+        {
+            return Err("api_contract_unsupported".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireSourceCost {

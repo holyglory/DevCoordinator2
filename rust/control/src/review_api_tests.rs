@@ -250,6 +250,13 @@ fn performance_cost_components_accept_scalar_null_and_measured_transport_values(
         assert_eq!(result.cost.unknown_observations, Some(unknown), "{name}");
         let usage = result.usage.unwrap();
         assert_eq!(usage.activities.len(), 1, "{name}");
+        let activity = &usage.activities[0].cost;
+        assert_eq!(activity.input_usd_micros, expected, "{name}");
+        assert_eq!(
+            activity.cached_input_usd_micros, expected_remainder,
+            "{name}"
+        );
+        assert_eq!(activity.unknown_observations, Some(unknown), "{name}");
         assert_eq!(usage.outcomes.rows.len(), 1, "{name}");
         assert_eq!(
             usage.outcomes.totals.cost.unknown_observations,
@@ -347,7 +354,7 @@ fn performance_headlines_preserve_exact_components_and_nullable_deferred_counts(
             assert!(result["cost"][amount].is_null());
         }
         assert_eq!(result["cost"]["input_tokens"], 100);
-        assert_eq!(result["cost"]["uncached_input_tokens"], 20);
+        assert_eq!(result["cost"]["uncached_input_tokens"], Value::Null);
         assert_eq!(result["cost"]["cache_write_tokens"], Value::Null);
         assert_eq!(
             result["coverage"]["state"], "complete",
@@ -513,7 +520,7 @@ fn signed_components_survive_headline_and_rich_transport_without_changing_totals
                             for (field, quantity) in [
                                 ("inputTokens", -4),
                                 ("cachedInputTokens", -2),
-                                ("uncachedInputTokens", -2),
+                                ("uncachedInputTokens", -9),
                                 ("outputTokens", output),
                                 ("reasoningTokens", -1),
                                 ("cacheWriteTokens", 7),
@@ -560,7 +567,7 @@ fn signed_components_survive_headline_and_rich_transport_without_changing_totals
                 assert_eq!(result["totals"][field], expected);
                 assert_eq!(result["cost"][field], expected);
             }
-            assert_eq!(result["cost"]["uncached_input_tokens"], -2 * source_count);
+            assert_eq!(result["cost"]["uncached_input_tokens"], -9 * source_count);
             assert_eq!(result["cost"]["cache_write_tokens"], 7 * source_count);
             assert_eq!(
                 result["cost"]["estimated_usd_micros"],
@@ -702,6 +709,10 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
                 let mut value = response(params, START + WEEK, 135);
                 value["review"]["time"]["execution_wall"] =
                     json!({"measured_ms":wall,"unknown_intervals":unknown_wall});
+                value["review"]["time"]["request_to_delivery"] =
+                    json!({"measured_ms":wall + 5,"unknown_intervals":unknown_wall});
+                value["review"]["time"]["phases"] =
+                    json!([{"phase":"testing","measured_ms":wall,"unknown_intervals":unknown_wall}]);
                 value["review"]["time"]["summed_agent_active"] =
                     json!({"measured_ms":wall * 2,"unknown_intervals":unknown_wall});
                 value["review"]["outcomes"]["totals"]["elapsedExecutionMs"] =
@@ -739,6 +750,25 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
         );
         assert_eq!(
             prepared.usage.time.execution_wall.unknown_intervals,
+            expected_unknown
+        );
+        assert_eq!(
+            prepared.usage.time.request_to_delivery.measured_ms,
+            expected_wall + 5
+        );
+        assert_eq!(
+            prepared.usage.time.request_to_delivery.unknown_intervals,
+            sources
+                .iter()
+                .map(|s| s.1)
+                .sum::<u64>()
+                .max(u64::from(sources.len() > 1))
+        );
+        assert_eq!(prepared.usage.time.phases.len(), 1);
+        assert_eq!(prepared.usage.time.phases[0].phase, "testing");
+        assert_eq!(prepared.usage.time.phases[0].measured_ms, expected_wall);
+        assert_eq!(
+            prepared.usage.time.phases[0].unknown_intervals,
             expected_unknown
         );
         assert_eq!(
@@ -1034,6 +1064,36 @@ fn activity_response(params: &Value, count: usize) -> Value {
             cost: UsageCost::default(),
         })
         .collect();
+    if count == 40 {
+        review.activities[0].operations = Some(2);
+        review.activities[0].cost = UsageCost {
+            basis: "api_equivalent".into(),
+            currency: "USD".into(),
+            processing_tier: "standard".into(),
+            status: "unavailable".into(),
+            input_tokens: Some(17),
+            cached_input_tokens: Some(8),
+            cache_write_tokens: Some(2),
+            uncached_input_tokens: Some(7),
+            output_tokens: Some(3),
+            reasoning_tokens: Some(1),
+            unknown_observations: Some(1),
+            unavailable_reasons: [("rate_card_missing".into(), 1)].into(),
+            ..Default::default()
+        };
+        review.tools.outcomes[0].count = 13;
+        review.tools.families = (0..13)
+            .map(|i| devcoordinator2_api::results::ToolFamily {
+                family: if i == 0 {
+                    "/private/tool".into()
+                } else {
+                    format!("tool_{i}")
+                },
+                count: 1,
+            })
+            .collect();
+        value["report"]["counts"]["tools"] = json!(13);
+    }
     if let Some(first) = review.outcomes.rows.first_mut() {
         first.effort.provider_total_tokens = OutcomeMeasurement {
             measured: total - 25,
@@ -1047,6 +1107,13 @@ fn activity_response(params: &Value, count: usize) -> Value {
             exact: Some(10),
             unknown: 0,
         };
+        next.effort
+            .activities
+            .insert("coding".into(), next.effort.provider_total_tokens.clone());
+        first.effort.activities.insert(
+            "research".into(),
+            first.effort.provider_total_tokens.clone(),
+        );
         review.outcomes.rows.push(next);
         review.outcomes.total_rows = 2;
         review.outcomes.attributed.operations = 2;
@@ -1124,7 +1191,6 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
         serde_json::to_vec(&usage).unwrap().len() > 16 * 1024,
         "fixture must cross the compact review ceiling"
     );
-    assert!(serde_json::to_vec(&usage).unwrap().len() <= 64 * 1024);
     assert_eq!(shown.total_tokens.measured, 800);
     assert_eq!(usage.outcomes.totals.activities.len(), 8);
     for measurement in usage.outcomes.totals.activities.values() {
@@ -1143,7 +1209,18 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
                 && activity.cost.estimated_usd_micros.is_none())
     );
     for activity in &usage.activities {
-        assert_eq!(activity.operations, None);
+        if activity.phase == "planning" && activity.activity == "coding" {
+            assert_eq!(activity.operations, Some(2));
+            assert_eq!(activity.cost.input_tokens, Some(17));
+            assert_eq!(activity.cost.cached_input_tokens, Some(8));
+            assert_eq!(activity.cost.cache_write_tokens, Some(2));
+            assert_eq!(activity.cost.uncached_input_tokens, Some(7));
+            assert_eq!(activity.cost.output_tokens, Some(3));
+            assert_eq!(activity.cost.reasoning_tokens, Some(1));
+            assert_eq!(activity.cost.unavailable_reasons["rate_card_missing"], 1);
+        } else {
+            assert_eq!(activity.operations, None);
+        }
         assert_eq!(
             activity.cost.model_requests, None,
             "activity token observations do not establish unique request counts"
@@ -1185,19 +1262,73 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
     assert_eq!(next.outcomes.totals.activities.len(), 8);
     assert_eq!(next.outcomes.rows[0].outcome_id, "other-outcome");
 
-    let packet: Prepared = serde_json::from_value(
-        plane
+    let mut request = input();
+    request.outcome_limit = Some(1);
+    let prepare = |request: &Prepare| {
+        let result = plane
             .execute(
                 "review.prepare",
-                serde_json::to_value(input()).unwrap(),
+                serde_json::to_value(request).unwrap(),
                 &authorized,
             )
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(serde_json::to_vec(&packet.usage).unwrap().len() <= 16 * 1024);
+            .unwrap();
+        let envelope = devcoordinator2_api::ResponseEnvelope::success("review", result).unwrap();
+        let wire: Value =
+            serde_json::from_slice(&devcoordinator2_api::encode_response(&envelope)).unwrap();
+        assert_eq!(wire["ok"], true);
+        serde_json::from_value::<Prepared>(wire["data"].clone()).unwrap()
+    };
+    let packet = prepare(&request);
+    assert!(serde_json::to_vec(&packet.usage).unwrap().len() > 16 * 1024);
+    assert_eq!(packet.usage.activities, usage.activities);
+    assert!(!packet.usage.coverage.token_observations.is_empty());
+    assert!(!packet.usage.coverage.events.is_empty());
+    assert!(!packet.usage.outcomes.kinds.is_empty());
+    assert_eq!(
+        packet.usage.outcomes.rows[0].effort.activities["research"].measured,
+        775
+    );
+    assert_eq!(packet.usage.tools.families.len(), 13);
+    assert!(
+        packet
+            .usage
+            .tools
+            .families
+            .iter()
+            .any(|row| row.family == "unknown")
+    );
+    assert!(
+        !serde_json::to_string(&packet)
+            .unwrap()
+            .contains("/private/tool")
+    );
+    assert!(
+        packet
+            .usage
+            .tools
+            .outcomes
+            .iter()
+            .any(|row| row.outcome == "completed" && row.count == 13)
+    );
     assert!(packet.usage.outcomes.totals.activities.is_empty());
     let scoped: devcoordinator2_api::performance::ReviewResult = serde_json::from_value(plane.execute("performance.review", json!({"repository_id":"project-alpha", "reference":saved.reference, "outcome_limit":1}), &authorized).unwrap()).unwrap();
+    let mut same_window = scoped.usage.clone();
+    same_window
+        .outcomes
+        .next_cursor
+        .clone_from(&packet.usage.outcomes.next_cursor);
+    assert_eq!(packet.usage, same_window);
+    request.outcome_cursor = Some(packet.usage.outcomes.next_cursor.unwrap());
+    let last = prepare(&request).usage;
+    assert_eq!(last.activities, scoped.usage.activities);
+    assert_eq!(last.coverage, scoped.usage.coverage);
+    assert_eq!(last.outcomes.kinds, scoped.usage.outcomes.kinds);
+    assert_eq!(last.outcomes.rows[0].outcome_id, "other-outcome");
+    assert_eq!(
+        last.outcomes.rows[0].effort.activities["coding"].measured,
+        10
+    );
+    assert!(last.outcomes.next_cursor.is_none());
     assert_eq!(scoped.usage.activities.len(), 40);
     assert!(
         scoped.usage.outcomes.totals.activities.is_empty(),
@@ -1226,12 +1357,34 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
 }
 
 #[test]
-fn performance_activity_breakdowns_fail_explicitly_beyond_display_bound() {
+fn oversized_activity_matrices_continue_without_duplicate_or_missing_categories() {
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
     let peer = Peer::start(root, &root.join("large-source"), |params| {
-        activity_response(params, 200)
+        if params["workstreamId"].is_null() {
+            return activity_response(params, 450);
+        }
+        let mut response = activity_response(params, 180);
+        let mix = response["review"]["outcomes"]["rows"][1]["effort"]["activities"]
+            .as_object_mut()
+            .unwrap();
+        for i in 0..1400 {
+            mix.insert(
+                format!("category_{i}"),
+                json!({"measured":0,"exact":null,"unknown":1}),
+            );
+        }
+        response
     });
+    let authorized = caller();
+    crate::usage_context::ingest(
+        &fixture.database,
+        authorized.uid,
+        "project-alpha",
+        authorized.work.as_ref().unwrap(),
+        START + 1,
+    )
+    .unwrap();
     fixture.config.codex_usage_sources = vec![peer.source.clone()];
     let plane = ControlPlane::with_adapters(
         fixture.config.clone(),
@@ -1240,9 +1393,101 @@ fn performance_activity_breakdowns_fail_explicitly_beyond_display_bound() {
         Arc::new(FixtureClock),
     )
     .unwrap();
-    let error = plane.execute("performance.overview", json!({"repository_id":"project-alpha", "window_start_ms":START, "window_end_ms":START + WEEK, "outcome_limit":1}), &Caller {work:None, ..caller()}).unwrap_err();
-    assert_eq!(error.code, ErrorCode::ParamsInvalid);
-    assert!(error.message.contains("exceeds the supported size"));
+    let caller = Caller {
+        work: None,
+        ..authorized
+    };
+    for operation in ["review.prepare", "performance.overview"] {
+        let mut params = json!({"repository_id":"project-alpha", "window_start_ms":START + 3, "window_end_ms":START + WEEK, "outcome_limit":1});
+        let mut names = std::collections::BTreeSet::new();
+        let mut count = 0;
+        let mut pages = 0;
+        loop {
+            let result = plane.execute(operation, params.clone(), &caller).unwrap();
+            let envelope = devcoordinator2_api::ResponseEnvelope::success(
+                "x".repeat(devcoordinator2_api::MAX_REQUEST_BYTES),
+                result,
+            )
+            .unwrap();
+            let wire = devcoordinator2_api::encode_response(&envelope);
+            let reply: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(reply["ok"], true);
+            let usage = &reply["data"]["usage"];
+            assert_eq!(usage["activity_page"]["offset"], count);
+            assert_eq!(usage["activity_page"]["total_rows"], 450);
+            assert_eq!(usage["totals"]["total_tokens"], 9000);
+            let rows = usage["activities"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(names.insert(row["activity"].as_str().unwrap().to_owned()));
+                assert_eq!(row["provenance"]["declared"], 20);
+                assert_eq!(row["total_tokens"], 20);
+            }
+            count += rows.len();
+            pages += 1;
+            let cursor = &usage["outcomes"]["nextCursor"];
+            if cursor.is_null() {
+                break;
+            }
+            if pages == 1 {
+                let id = cursor.as_str().unwrap().split_once(':').unwrap().0;
+                let mut invalid = params.clone();
+                for position in ["0", "0:0", "0:450", "0:451", "1:0", "0::1"] {
+                    invalid["outcome_cursor"] = json!(format!("{id}:{position}"));
+                    assert_eq!(
+                        plane
+                            .execute(operation, invalid.clone(), &caller)
+                            .unwrap_err()
+                            .code,
+                        ErrorCode::ParamsInvalid
+                    );
+                }
+                invalid["outcome_cursor"] = cursor.clone();
+                invalid["window_start_ms"] = json!(START + 1);
+                assert_eq!(
+                    plane.execute(operation, invalid, &caller).unwrap_err().code,
+                    ErrorCode::ParamsInvalid
+                );
+            }
+            params["outcome_cursor"] = cursor.clone();
+        }
+        assert!(pages > 1);
+        assert_eq!(count, 450);
+        assert_eq!(
+            names,
+            (0..450).map(|i| format!("activity_{i:03}")).collect()
+        );
+    }
+
+    // The full table fits beside the first outcome. A larger second row
+    // must continue without repeating the table or losing its own mix.
+    let mut params = serde_json::to_value(input()).unwrap();
+    let first = plane
+        .execute("review.prepare", params.clone(), &caller)
+        .unwrap();
+    assert_eq!(first["usage"]["activities"].as_array().unwrap().len(), 180);
+    assert!(first["usage"]["activity_page"].is_null());
+    assert_eq!(
+        first["usage"]["outcomes"]["rows"].as_array().unwrap().len(),
+        1
+    );
+    params["outcome_cursor"] = first["usage"]["outcomes"]["nextCursor"].clone();
+    let last = plane.execute("review.prepare", params, &caller).unwrap();
+    let usage = &last["usage"];
+    assert_eq!(
+        usage["activity_page"],
+        json!({"offset":180,"total_rows":180})
+    );
+    assert_eq!(usage["activities"], json!([]));
+    assert_eq!(usage["outcomes"]["rows"][0]["outcomeId"], "other-outcome");
+    assert_eq!(
+        usage["outcomes"]["rows"][0]["effort"]["activities"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1401
+    );
+    assert!(usage["outcomes"]["nextCursor"].is_null());
 }
 
 #[test]

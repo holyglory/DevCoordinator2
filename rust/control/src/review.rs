@@ -15,6 +15,8 @@ const REVIEW_USAGE_BUDGET: std::time::Duration = std::time::Duration::from_milli
 
 #[path = "review_evidence.rs"]
 mod evidence;
+#[path = "review_followup.rs"]
+pub(crate) mod followup;
 #[path = "review_pages.rs"]
 mod pages;
 #[path = "performance.rs"]
@@ -33,6 +35,7 @@ pub(crate) struct ReviewService {
 #[derive(Clone, Copy, PartialEq)]
 enum EvidenceUse {
     Context,
+    Measured { verified_at_ms: u64 },
     Baseline { end_ms: u64 },
     Result { start_ms: u64, end_ms: u64 },
 }
@@ -60,7 +63,9 @@ impl ReviewService {
     }
 
     pub(crate) fn prepare(&self, params: Prepare, now_ms: u64) -> Result<Prepared, ProtocolError> {
-        self.prepare_until(params, now_ms, Instant::now() + REVIEW_USAGE_BUDGET)
+        let (prepared, window) =
+            self.prepare_until(params, now_ms, Instant::now() + REVIEW_USAGE_BUDGET)?;
+        self.usage_page(prepared, window, |p| &mut p.usage)
     }
 
     fn prepare_until(
@@ -68,7 +73,7 @@ impl ReviewService {
         params: Prepare,
         now_ms: u64,
         deadline: Instant,
-    ) -> Result<Prepared, ProtocolError> {
+    ) -> Result<(Prepared, pages::Window), ProtocolError> {
         page(params.offset, params.limit)?;
         window(params.window_start_ms, params.window_end_ms)?;
         if params.window_end_ms > now_ms || now_ms > i64::MAX as u64 {
@@ -78,8 +83,7 @@ impl ReviewService {
             text(workstream, 1, 100)?;
         }
         let repository = self.repository(&params.repository_id)?;
-        let mut usage = self.outcome_usage(&repository, &params, deadline)?;
-        compact_review_cost_details(&mut usage);
+        let (usage, window) = self.outcome_usage(&repository, &params, deadline)?;
         let mut gaps = Vec::new();
         if usage.outcomes.coverage != "complete" {
             gaps.push(format!(
@@ -107,7 +111,8 @@ impl ReviewService {
         }
         let repository_id = params.repository_id.clone();
         let end = timestamp(params.window_end_ms)?;
-        let (mut evidence, worktrees, decisions, next_decision) = self.database.read(move |connection| {
+        let (mut evidence, worktrees, decisions, next_decision, pending_follow_up) = self.database.read(|connection| {
+            let pending = followup::pending(connection, &repository_id, params.workstream_id.as_deref())?;
             let mut tasks = connection.prepare("SELECT task_id,title,status,outcome FROM tasks WHERE repository_id=$1 AND created_at<$2 ORDER BY seq LIMIT 1001")?;
             let evidence = tasks.query_map(crate::database::params![repository_id,end], |row| Ok(Evidence {
                 work: None,
@@ -129,7 +134,7 @@ impl ReviewService {
             let has_more = decisions.len() > usize::from(params.limit);
             decisions.truncate(usize::from(params.limit));
             let next = has_more.then(|| decisions.last().expect("nonempty page").0);
-            Ok((evidence, worktrees, decisions.into_iter().map(|(_, evidence)| evidence).collect::<Vec<_>>(), next))
+            Ok((evidence, worktrees, decisions.into_iter().map(|(_, evidence)| evidence).collect::<Vec<_>>(), next, pending))
         }).map_err(database_error)?;
         if evidence.len() > 1000 {
             gaps.push("task_evidence_truncated".into());
@@ -223,7 +228,8 @@ impl ReviewService {
             }
         }
         let next_offset = (end < evidence.len()).then_some(end as u32);
-        Ok(Prepared {
+        let prepared = Prepared {
+            pending_follow_up,
             repository_id: params.repository_id.clone(), workstream_id: params.workstream_id,
             window_start_ms: params.window_start_ms, window_end_ms: params.window_end_ms, generated_at_ms: now_ms,
             source_refs: vec![usage_ref(&params.repository_id, params.window_start_ms, params.window_end_ms)],
@@ -232,12 +238,16 @@ impl ReviewService {
             evidence: evidence[start..end].to_vec(), next_offset,
             standing_decisions: decisions, next_before_decision_seq: next_decision,
             interpretation_rules: vec![
+                "Review agent efficiency. Compare wall time from task start to verified outcome first, then official API cost for comparable work.".into(),
+                "Preserve every activity and separate uncached input, cached input, cache writes and output. Leave unpriced usage unknown.".into(),
+                "Use review.record version 2. Measure pending_follow_up by appending to that record, or cite its reference in efficiency.followUpOf and explain the deferral in a separate review.".into(),
                 "User waiting is not avoidable agent work.".into(),
                 "Intentional repeated release validation is not waste; preserve required quality gates.".into(),
                 "Repository totals do not establish per-task attribution or explain causality.".into(),
                 "Decision excerpts are bounded; follow decision.tail/search for full rationale and supersession.".into(),
             ],
-        })
+        };
+        Ok((prepared, window))
     }
 
     pub(crate) fn record(
@@ -246,6 +256,11 @@ impl ReviewService {
         actor: &str,
         now_ms: u64,
     ) -> Result<Revision, ProtocolError> {
+        if params.record.version != 2 {
+            return Err(invalid(
+                "New review revisions require version 2 and efficiency",
+            ));
+        }
         crate::review_validation::record(&params.record)?;
         let encoded =
             serde_json::to_string(&params.record).map_err(|_| invalid("Cannot encode review"))?;
@@ -254,7 +269,8 @@ impl ReviewService {
         }
         let record = &params.record;
         let deadline = Instant::now() + REVIEW_USAGE_BUDGET;
-        let prepared = self.prepare_until(
+        // Verification must see every outcome, even those on later wire pages.
+        let (prepared, _) = self.prepare_until(
             Prepare {
                 repository_id: record.repository_id.clone(),
                 workstream_id: record.workstream_id.clone(),
@@ -320,7 +336,14 @@ impl ReviewService {
                     || previous.outcome_id != stored.record.outcome_id || previous.window_start_ms != stored.record.window_start_ms || previous.window_end_ms != stored.record.window_end_ms {
                     return Err(invalid("Review revisions cannot change repository, workstream or window identity").into());
                 }
+                if review_completed(&previous)
+                    && (matches!(previous.experiment.disposition, Disposition::Retained | Disposition::Reverted)
+                        || matches!(stored.record.experiment.disposition, Disposition::Proposed | Disposition::Applied))
+                {
+                    return Err(invalid("A completed review cannot be reopened. Start a new review for subsequent work").into());
+                }
             }
+            followup::validate(transaction, &stored)?;
             transaction.execute("INSERT INTO review_records(record_id,revision,repository_id,window_start_ms,window_end_ms,record_json,actor,recorded_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 crate::database::params![record_id,revision,stored.record.repository_id,stored.record.window_start_ms as i64,stored.record.window_end_ms as i64,encoded,actor,now_ms as i64])?;
             schedule::complete(transaction, &stored)?;
@@ -343,7 +366,7 @@ impl ReviewService {
                 if records.len() == usize::from(params.limit) || bytes + encoded.len() > 24_576 { more = true; break; }
                 bytes += encoded.len();
                 let record: ReviewRecord = serde_json::from_str(&encoded).map_err(|_| invalid("Stored review is invalid"))?;
-let completed = review_completed(&record);
+                let completed = review_completed(&record);
                 let record_id: String = row.get(0)?;
                 let revision: u32 = row.get(1)?;
                 records.push(Revision { reference: format!("{record_id}@{revision}"), record_id, revision, recorded_at_ms: row.get::<_, i64>(2)? as u64, completed, record });
@@ -366,7 +389,7 @@ let completed = review_completed(&record);
             let (encoded, recorded_at_ms) = connection.query_row("SELECT record_json,recorded_at_ms FROM review_records WHERE record_id=$1 AND revision=$2", crate::database::params![record_id,revision],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))).optional()?.ok_or_else(|| invalid("Review revision not found"))?;
             let record: ReviewRecord = serde_json::from_str(&encoded).map_err(|_| invalid("Stored review is invalid"))?;
-let completed = review_completed(&record);
+            let completed = review_completed(&record);
             Ok(Revision { reference: params.reference, record_id, revision, recorded_at_ms, completed, record })
         }).map_err(database_error)
     }
@@ -402,7 +425,10 @@ fn review_completed(record: &ReviewRecord) -> bool {
                 && crate::review_validation::record(record).is_ok()
         }
         Disposition::Inconclusive | Disposition::Unchanged => true,
-        Disposition::Proposed | Disposition::Applied => false,
+        Disposition::Applied => {
+            record.version == 2 && crate::review_validation::record(record).is_ok()
+        }
+        Disposition::Proposed => false,
     }
 }
 

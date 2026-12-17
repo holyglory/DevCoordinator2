@@ -14,6 +14,30 @@ pub(crate) mod expired_run;
 #[cfg(test)]
 use std::path::PathBuf;
 
+// A newer daily receipt can defer measurement. Preserve active baselines
+// independently of the policy's most recently completed review.
+fn pending_reviews() -> String {
+    format!(
+        "SELECT a.* FROM ({}) a JOIN review_policies p
+         ON p.repository_id=a.repository_id
+         AND p.workstream_key=coalesce(a.record_json->'workstreamId','null'::jsonb)::text
+         WHERE p.active=1",
+        crate::review::followup::OPEN_ACTIONS,
+    )
+}
+
+fn protected_reviews(c: &crate::database::Connection) -> Result<Vec<String>, DatabaseError> {
+    let mut query = c.prepare(&format!(
+        "SELECT r.record_json FROM review_records r JOIN review_policies p
+         ON p.last_receipt=r.revision_ref WHERE p.active=1
+         UNION ALL SELECT record_json FROM ({}) pending",
+        pending_reviews()
+    ))?;
+    Ok(query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 #[cfg(test)]
 pub(crate) type ProtectionSnapshot = BTreeMap<PathBuf, BTreeSet<String>>;
 
@@ -124,14 +148,7 @@ pub(crate) fn protection_snapshot(
                     .query_map([], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let reviews = {
-                let mut query = c.prepare(
-                    "SELECT r.record_json FROM review_records r JOIN review_policies p ON p.last_receipt=r.record_id||'@'||r.revision WHERE p.active=1",
-                )?;
-                query
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
+            let reviews = protected_reviews(c)?;
             let feedback = {
                 let mut query = c.prepare(
                     "SELECT DISTINCT f.worktree_id,f.run_id FROM visual_feedback f JOIN tasks t ON t.task_id=f.task_id WHERE f.deleted_at IS NULL AND t.status NOT IN ('done','dropped')",
@@ -241,7 +258,7 @@ pub(crate) fn protected_runs(
         let now=time::OffsetDateTime::now_utc().unix_timestamp()*1000;
         let leases={let mut q=c.prepare("SELECT lease_json FROM storage_leases WHERE expires_at_ms>$1")?;q.query_map([now],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
         let deliveries={let mut q=c.prepare("SELECT receipt_json FROM release_evidence ORDER BY (receipt_json::jsonb->>'checked_at_ms')::bigint DESC")?;q.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
-        let reviews={let mut q=c.prepare("SELECT r.record_json FROM review_records r JOIN review_policies p ON p.last_receipt=r.record_id||'@'||r.revision WHERE p.active=1")?;q.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
+        let reviews = protected_reviews(c)?;
         Ok((worktree_id,records,leases,deliveries,reviews))
     }).map_err(db_error)?;
     let mut protected = BTreeSet::new();
@@ -382,16 +399,40 @@ fn selected_runs_are_protected_on(
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
-        c.query_row("WITH invalid_delivery AS MATERIALIZED(SELECT source_rowid FROM dc2_delivery_protection_heads WHERE worktree_id IS NULL OR run_id IS NULL OR checked_at_ms IS NULL ORDER BY source_rowid,scope_kind,owner_id,target LIMIT 1),invalid_review AS MATERIALIZED(SELECT repository_id,workstream_key,ordinal FROM dc2_active_review_runs WHERE valid=0 ORDER BY repository_id,workstream_key,ordinal LIMIT 1) SELECT
+        let mut sql = format!(
+            "WITH pending_runs AS MATERIALIZED (
+              SELECT x.worktree_id, x.run_id, x.valid FROM ({}) a
+              JOIN dc2_review_run_refs x USING(record_id,revision)
+          ), ",
+            pending_reviews()
+        );
+        sql.push_str("invalid_delivery AS MATERIALIZED(SELECT source_rowid FROM dc2_delivery_protection_heads WHERE worktree_id IS NULL OR run_id IS NULL OR checked_at_ms IS NULL ORDER BY source_rowid,scope_kind,owner_id,target LIMIT 1),invalid_review AS MATERIALIZED(SELECT repository_id,workstream_key,ordinal FROM dc2_active_review_runs WHERE valid=0 ORDER BY repository_id,workstream_key,ordinal LIMIT 1) SELECT
           EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=ANY(string_to_array($2,'|')) AND (jsonb_typeof(a.record_json#>'{artifact,protected}') IS DISTINCT FROM 'boolean' OR a.record_json#>>'{locator,type}' IS DISTINCT FROM 'evidence' OR octet_length(a.record_json::text)>262144)),
           EXISTS(SELECT 1 FROM storage_artifacts a WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=ANY(string_to_array($2,'|')) AND a.record_json#>'{artifact,protected}'='true'::jsonb),
           EXISTS(SELECT 1 FROM storage_artifacts a JOIN dc2_storage_lease_artifacts l ON l.artifact_id=a.artifact_id AND l.expires_at_ms>$4 WHERE a.kind='evidence' AND a.removed_at_ms IS NULL AND a.record_json#>>'{locator,worktree}'=$1 AND a.record_json#>>'{locator,run_id}'=ANY(string_to_array($2,'|'))),
           EXISTS(SELECT 1 FROM dc2_delivery_protection_heads WHERE worktree_id=$3 AND run_id=ANY(string_to_array($2,'|')) AND (scope_kind='target' OR qualified=0)),
-          $3::text IS NOT NULL AND EXISTS(SELECT 1 FROM invalid_review),
-          EXISTS(SELECT 1 FROM dc2_active_review_runs WHERE valid=1 AND worktree_id=$3 AND run_id=ANY(string_to_array($2,'|'))),
+          $3::text IS NOT NULL AND (EXISTS(SELECT 1 FROM invalid_review) OR EXISTS(SELECT 1 FROM pending_runs WHERE valid=0)),
+          EXISTS(SELECT 1 FROM dc2_active_review_runs WHERE valid=1 AND worktree_id=$3 AND run_id=ANY(string_to_array($2,'|')))
+            OR EXISTS(SELECT 1 FROM pending_runs WHERE valid=1 AND worktree_id=$3 AND run_id=ANY(string_to_array($2,'|'))),
           EXISTS(SELECT 1 FROM visual_feedback f JOIN tasks t ON t.task_id=f.task_id WHERE f.worktree_id=$3 AND f.run_id=ANY(string_to_array($2,'|')) AND f.deleted_at IS NULL AND t.status NOT IN ('done','dropped')),
-          EXISTS(SELECT 1 FROM invalid_delivery)",
-          crate::database::params![path,selection,owner,now],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?))).map_err(DatabaseError::from)
+          EXISTS(SELECT 1 FROM invalid_delivery)");
+        c.query_row(
+            &sql,
+            crate::database::params![path, selection, owner, now],
+            |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, bool>(7)?,
+                ))
+            },
+        )
+        .map_err(DatabaseError::from)
     }?;
     if invalid_record {
         return Err(unavailable("stored_evidence_record_invalid").into());
@@ -638,6 +679,7 @@ mod tests {
     fn review_record(reference: &str) -> String {
         serde_json::to_string(&ReviewRecord {
             version: 1,
+            efficiency: None,
             repository_id: "r1".into(),
             project_id: "p1".into(),
             workstream_id: Some("w1".into()),

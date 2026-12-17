@@ -170,7 +170,10 @@ struct SourceReport {
     loading: Option<UsageLoading>,
     source_snapshot: Option<devcoordinator2_api::results::UsageSourceSnapshot>,
     supplied_cost: Option<UsageCost>,
+    supplied_activity_costs: BTreeMap<(String, String), UsageCost>,
     snapshot: Option<devcoordinator2_api::results::UsageSnapshot>,
+    supplied_request_ms: Option<u64>,
+    supplied_phase_ms: BTreeMap<String, u64>,
     supplied_execution_wall: Option<MeasuredTime>,
     supplied_agent_active: Option<MeasuredTime>,
     database_schema: u32,
@@ -1636,6 +1639,8 @@ fn combine(
     let mut agent_intervals: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut phase_intervals: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut phase_unknown = BTreeMap::new();
+    let mut supplied_phase_ms = BTreeMap::<String, u64>::new();
+    let mut supplied_request_ms: Option<u64> = None;
     let mut activity_costs = BTreeMap::<(String, String), CostBuckets>::new();
     let mut outcome_costs = BTreeMap::<String, CostBuckets>::new();
     let mut request_unknown = 0_u64;
@@ -1723,6 +1728,16 @@ fn combine(
                 .extend_from_slice(intervals);
         }
         request_unknown = request_unknown.saturating_add(report.request_unknown);
+        // Distinct collectors' scalar spans may overlap. Only the longest
+        // observed span is a lower bound when both are positive.
+        if let Some(ms) = report.supplied_request_ms {
+            let current = supplied_request_ms.get_or_insert(0);
+            if *current > 0 && ms > 0 {
+                request_unknown = request_unknown.max(1);
+                increment(&mut coverage_events, "request_to_delivery_overlap_unknown");
+            }
+            *current = (*current).max(ms);
+        }
         execution_unknown = execution_unknown.saturating_add(report.execution_unknown);
         agent_unknown = agent_unknown.saturating_add(report.agent_unknown);
         if let Some(wall) = &report.supplied_execution_wall {
@@ -1742,6 +1757,14 @@ fn combine(
             agent_unknown = agent_unknown.saturating_add(active.unknown_intervals);
         }
         merge_counts(&mut phase_unknown, &report.phase_unknown);
+        for (phase, ms) in &report.supplied_phase_ms {
+            let current = supplied_phase_ms.entry(phase.clone()).or_default();
+            if *current > 0 && *ms > 0 {
+                let unknown = phase_unknown.entry(phase.clone()).or_default();
+                *unknown = (*unknown).max(1);
+            }
+            *current = (*current).max(*ms);
+        }
         operation_count = operation_count.saturating_add(report.operation_count);
         model_requests = model_requests.saturating_add(report.model_request_count);
         tool_calls = tool_calls.saturating_add(report.tool_count);
@@ -1878,10 +1901,7 @@ fn combine(
         total_cost.reasoning_tokens = tokens
             .get("output_tokens_details.reasoning_tokens")
             .and_then(|v| i64::try_from(*v).ok());
-        total_cost.uncached_input_tokens = total_cost
-            .input_tokens
-            .zip(total_cost.cached_input_tokens)
-            .and_then(|(input, cached)| input.checked_sub(cached));
+        total_cost.uncached_input_tokens = total_cost.uncached_input();
     }
     let mut model_rows = total_cost_buckets
         .models
@@ -1924,10 +1944,29 @@ fn combine(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|(phase, activity)| {
-            let value = activities
-                .get(&(phase.clone(), activity.clone()))
-                .copied()
-                .unwrap_or(0);
+            let key = (phase.clone(), activity.clone());
+            let value = activities.get(&key).copied().unwrap_or(0);
+            // Only sources that measured this category contribute. A missing
+            // component on one of them must not turn a subtotal into a price
+            // or request count for the whole category.
+            let mut prices = Vec::new();
+            let mut missing_price = !failures.is_empty();
+            let mut missing_operations = false;
+            for (_, report) in reports {
+                if report.activities.contains_key(&key) {
+                    if let Some(price) = report.supplied_activity_costs.get(&key) {
+                        prices.push(price.clone());
+                    } else {
+                        missing_price = true;
+                    }
+                    missing_operations |= !report.activity_operations.contains_key(&key);
+                }
+            }
+            let price = match prices.as_slice() {
+                [] => activity_costs.get(&key).map(cost_from_buckets),
+                [price] if !missing_price => Some(price.clone()),
+                _ => Some(collector_api::merge_costs(&prices, missing_price)),
+            };
             UsageActivity {
                 phase: phase.clone(),
                 activity: activity.clone(),
@@ -1936,23 +1975,21 @@ fn combine(
                     .filter(|total| *total > 0)
                     .map(|total| value as f64 / total as f64),
                 operations: activity_operations
-                    .get(&(phase.clone(), activity.clone()))
-                    .copied(),
+                    .get(&key)
+                    .copied()
+                    .filter(|_| !missing_operations),
                 provenance: activity_provenance
                     .iter()
                     .filter(|((p, a, _), _)| p == &phase && a == &activity)
                     .map(|((_, _, provenance), count)| (provenance.clone(), *count))
                     .collect(),
-                cost: activity_costs
-                    .get(&(phase.clone(), activity.clone()))
-                    .map(cost_from_buckets)
-                    .unwrap_or_else(|| UsageCost {
-                        status: "unavailable".into(),
-                        basis: "api_equivalent".into(),
-                        currency: "USD".into(),
-                        processing_tier: "standard".into(),
-                        ..Default::default()
-                    }),
+                cost: price.unwrap_or_else(|| UsageCost {
+                    status: "unavailable".into(),
+                    basis: "api_equivalent".into(),
+                    currency: "USD".into(),
+                    processing_tier: "standard".into(),
+                    ..Default::default()
+                }),
             }
         })
         .collect::<Vec<_>>();
@@ -1987,14 +2024,17 @@ fn combine(
             .estimated_usd_micros
             .cmp(&left.cost.estimated_usd_micros)
     });
-    let request_ms = request_intervals
+    let interval_request_ms = request_intervals
         .iter()
         .map(|(_, end)| *end)
         .max()
         .zip(request_intervals.iter().map(|(start, _)| *start).min())
         .map_or(0, |(end, start)| end.saturating_sub(start));
-    if contributed > 0 && request_intervals.is_empty() && request_unknown == 0 {
-        request_unknown = 1;
+    let request_ms = interval_request_ms.max(supplied_request_ms.unwrap_or_default());
+    if (contributed > 0 && request_intervals.is_empty() && supplied_request_ms.is_none())
+        || (interval_request_ms > 0 && supplied_request_ms.is_some_and(|ms| ms > 0))
+    {
+        request_unknown = request_unknown.max(1);
     }
     let execution_ms = interval_execution_ms.max(supplied_execution_ms);
     let agent_ms = agent_intervals
@@ -2004,18 +2044,27 @@ fn combine(
     let phases = phase_intervals
         .keys()
         .chain(phase_unknown.keys())
+        .chain(supplied_phase_ms.keys())
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|phase| PhaseTime {
-            measured_ms: union_ms(
+        .map(|phase| {
+            let intervals = union_ms(
                 phase_intervals
                     .get(&phase)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
-            ),
-            unknown_intervals: phase_unknown.get(&phase).copied().unwrap_or(0),
-            phase,
+            );
+            let supplied = supplied_phase_ms.get(&phase).copied().unwrap_or(0);
+            PhaseTime {
+                measured_ms: intervals.max(supplied),
+                unknown_intervals: phase_unknown
+                    .get(&phase)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(u64::from(intervals > 0 && supplied > 0)),
+                phase,
+            }
         })
         .collect();
     let points = series
@@ -2048,7 +2097,6 @@ fn combine(
             .cmp(&left.count)
             .then_with(|| left.family.cmp(&right.family))
     });
-    family_rows.truncate(12);
     let snapshots = reports
         .iter()
         .filter_map(|(_, report)| report.snapshot.as_ref())

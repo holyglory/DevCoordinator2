@@ -2071,6 +2071,10 @@ fn validate_projection(
         || match projection {
             QueryProjection::Rich => {
                 summary.review.is_none()
+                    || summary
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| r.activity_page.is_some())
                     || summary.report.projection.is_some()
                     || matches!(summary.report.counts, Counts::Deferred)
             }
@@ -2157,6 +2161,9 @@ fn validate_projection(
     {
         return Err("api_snapshot_inconsistent".into());
     }
+    if let Some(review) = &summary.review {
+        cost_wire::validate_review_costs(review)?;
+    }
     if let Some(cost) = &summary.report.cost {
         let provider_total = summary
             .report
@@ -2193,6 +2200,7 @@ fn validate_projection(
             || !matches!(cost.status.as_str(), "complete" | "partial" | "unavailable")
             || (cost.status == "complete"
                 && (components.iter().any(Option::is_none)
+                    || cost.usage_cost().comparable_api_cost().is_none()
                     || total
                         .zip(cost.estimated_usd_micros)
                         .is_none_or(|(parts, total)| total < parts || total - parts > 3)
@@ -2312,7 +2320,14 @@ impl Summary {
             token_buckets_observed: vec![false; buckets],
             bucket_coverage: vec![CoverageState::Unobserved; buckets],
             // Aggregated durations cannot be unioned across collectors. Do not invent intervals.
-            request_unknown: 1,
+            request_unknown: self
+                .review
+                .as_ref()
+                .map_or(1, |r| r.time.request_to_delivery.unknown_intervals),
+            supplied_request_ms: self
+                .review
+                .as_ref()
+                .map(|r| r.time.request_to_delivery.measured_ms),
             execution_unknown: u64::from(self.review.is_none()),
             agent_unknown: u64::from(self.review.is_none()),
             ..Default::default()
@@ -2374,6 +2389,67 @@ impl Summary {
                 if a.exact_tokens.is_none() || a.unknown_observations > 0 {
                     increment(&mut result.coverage_events, "partial");
                 }
+            }
+        }
+        if let Some(review) = &self.review {
+            // These are repository rows even when the outcome projection is
+            // workstream-scoped. The report already accounts for their tokens
+            // by provenance. Attach each category's other measurements once.
+            let mut seen = BTreeSet::new();
+            for row in &review.activities {
+                let key = (safe_phase(&row.phase), safe_label(&row.activity));
+                if !seen.insert(key.clone())
+                    || result
+                        .activities
+                        .get(&key)
+                        .is_some_and(|tokens| *tokens != row.total_tokens)
+                {
+                    result.supplied_activity_costs.remove(&key);
+                    result.activity_operations.remove(&key);
+                    increment(&mut result.coverage_events, "activity_projection_mismatch");
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    result.activities.entry(key.clone())
+                {
+                    // A zero-token operation still contributes effort. A
+                    // positive row without matching token evidence cannot
+                    // establish a category price.
+                    if row.total_tokens != 0 {
+                        increment(&mut result.coverage_events, "activity_projection_mismatch");
+                        continue;
+                    }
+                    slot.insert(0);
+                }
+                if let Some(operations) = row.operations {
+                    result.activity_operations.insert(key.clone(), operations);
+                }
+                if !row.cost.is_empty() {
+                    result.supplied_activity_costs.insert(key, row.cost.clone());
+                }
+            }
+            for phase in &review.time.phases {
+                let name = safe_phase(&phase.phase);
+                let current = result.supplied_phase_ms.entry(name.clone()).or_default();
+                let unknown = result.phase_unknown.entry(name).or_default();
+                *unknown = unknown
+                    .saturating_add(phase.unknown_intervals)
+                    .max(u64::from(*current > 0 && phase.measured_ms > 0));
+                *current = (*current).max(phase.measured_ms);
+            }
+            for outcome in &review.tools.outcomes {
+                let count = result
+                    .tool_outcomes
+                    .entry(safe_label(&outcome.outcome))
+                    .or_default();
+                *count = count.saturating_add(outcome.count);
+            }
+            for family in &review.tools.families {
+                let count = result
+                    .tool_families
+                    .entry(safe_label(&family.family))
+                    .or_default();
+                *count = count.saturating_add(family.count);
             }
         }
         // The caller checks coverage before accepting filtered results.
@@ -2453,9 +2529,12 @@ pub(super) fn merge_costs(costs: &[UsageCost], source_gaps: bool) -> UsageCost {
     let mut result = UsageCost {
         basis: "api_equivalent".into(),
         currency: "USD".into(),
-        processing_tier: if !costs.is_empty()
-            && costs.iter().all(|cost| cost.processing_tier == "unknown")
+        processing_tier: if costs.iter().any(|cost| cost.processing_tier == "mixed")
+            || (costs.iter().any(|cost| cost.processing_tier == "standard")
+                && costs.iter().any(|cost| cost.processing_tier == "unknown"))
         {
+            "mixed".into()
+        } else if !costs.is_empty() && costs.iter().all(|cost| cost.processing_tier == "unknown") {
             "unknown".into()
         } else {
             "standard".into()
@@ -2526,6 +2605,7 @@ pub(super) fn merge_costs(costs: &[UsageCost], source_gaps: bool) -> UsageCost {
         partial |= cost.status != "complete";
         result.unknown_tokens = result.unknown_tokens.saturating_add(cost.unknown_tokens);
         refs.extend(cost.rate_card_refs.clone());
+        refs.extend(cost.rate_card_ref.clone());
         for card in &cost.matched_rate_cards {
             if !result.matched_rate_cards.contains(card) {
                 result.matched_rate_cards.push(card.clone());

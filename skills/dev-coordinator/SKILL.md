@@ -585,8 +585,22 @@ leased `review.delivery` route automatically when the policy is used. Other
 clients receive existing agent messages through normal tool responses. Claim and
 acknowledge messages; `alarm_ack` acknowledges native alarm delivery only. Neither
 acknowledgement completes a review. No review worker or runtime work block is
-created. Use bounded usage evidence, `review.prepare` and a reasoned improvement
-decision before `review.record`.
+created.
+
+Review **agent efficiency**. Read every `review.prepare` page, including any
+`pending_follow_up`. Preserve all activity categories and their measured
+time, uncached input, cached input, cache writes, output, official API cost and
+coverage. Count each component once. Follow the universal performance review
+module for the full report. Optimize wall time to a verified outcome first,
+then official API cost at equal time, preserving all required checks.
+
+Write version 2 `review.record` with `efficiency`, a specific agent workflow
+decision, owner and next measurement. An `applied` receipt completes the daily
+review and leaves a pending measurement. Compare the next like-for-like result
+by appending `retained` or `reverted` to that record with its exact
+`efficiency.followUpOf` reference and evidence for both outcomes. If the
+next window arrives first, cite that reference, explain the deferral and
+preserve the action. See `docs/project-automation-api.md` for the wire fields.
 
 ### Explicit clock reuse
 

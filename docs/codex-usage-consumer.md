@@ -283,11 +283,14 @@ custom period boundaries remain unchanged. Pending overview and review
 measurements use loading text until their bounded source read completes, rather
 than claiming that data is unavailable or that the period has no outcomes.
 
-Compact review usage pages retain their 16 KiB evidence-packet budget. Dedicated
-Performance usage pages retain measured activity, outcome, kind, and coverage
-breakdowns within a 64 KiB page budget; a page that cannot fit fails explicitly.
-Complete Performance results are bounded to 128 KiB, leaving room for the
-transport envelope. A repository-wide Performance chart may aggregate canonical
+Review and Performance reads retain the full activity, outcome, kind, cost,
+time and coverage breakdowns. There is no review-specific byte cap. Follow
+`usage.outcomes.nextCursor` to the end of the frozen result, including pages
+without outcome rows. When the transport requires activity slices,
+`usage.activity_page` supplies the offset and total row count. Append those
+rows in order. Without that field the activity table is complete and can
+repeat across pages. Count repeated aggregates only once.
+A repository-wide Performance chart may aggregate canonical
 repository activity rows when the producer omits that aggregate map. Explicit
 producer maps remain intact, and repository rows never allocate activity to a
 named workstream or outcome.
