@@ -107,11 +107,28 @@ Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
 is advancing. A step is one bounded batch. Its size varies with the work.
 `retry_reason` reports ownership contention or a temporary database outage
 until another step succeeds. These counters restart with the worker attempt.
-Cleanup still requires fresh evidence of ownership and use. For a partially
-scanned storage root, a restart remeasures each directory before reusing its
-saved result. The check includes file identities and metadata, so rewriting a
-file and restoring its size and modification time still forces a fresh
-observation. Reuse preserves the original verification time.
+Keep following the same job ID after a restart. The worker visits source
+checkouts without a completed observation first, then revisits the oldest
+observations. After publishing the result, it records completion before
+reclaiming private checkpoint pages in small batches.
+
+The worker checks the repository and checkout registration, Git revision,
+index and working state, directory identities and tracked paths before
+reusing a completed source observation. It remeasures generated directories
+and directories in a partially scanned storage root. Rewriting a file there
+and restoring its size and modification time still forces a fresh observation.
+For a linked checkout the worker can retain the historical size and Git
+history assessment without repeating the full walk. It keeps the original
+verification time and checks current consumers, processes and mounts for
+items that could become eligible for removal.
+
+Missing, changed or expired evidence requires a new observation. A change
+during discovery can leave a `source_changed_during_discovery` gap. If a
+long scan outlives earlier observations, `source_observation_stale` warns
+that coverage is incomplete. Use targeted revalidation for an eligible item
+or follow the next scan. Cleanup still checks current ownership, activity,
+content and recoverability. Resuming a scan cannot renew a cleanup plan
+or extend consent.
 
 Stopped and failed deployments can still own current and rollback generations.
 Removing a source declaration alone keeps those selected generations protected.

@@ -718,6 +718,20 @@ impl HostBackend {
         if !warning.is_empty() || super::index_needs_review(&flags, None) {
             return Err(blocked("worktree_index_review_required"));
         }
+        self.validate_worktree_ignored(record, path, context)?;
+        let baseline = self.worktree_baseline(path, main, context)?;
+        if processes_reference(&[path.into()])? {
+            return Err(blocked("active_worktree"));
+        }
+        Ok(baseline)
+    }
+
+    pub(super) fn validate_worktree_ignored(
+        &self,
+        record: &Record,
+        path: &Path,
+        context: &Context,
+    ) -> Result<(), ProtocolError> {
         let (ignored, ignored_stderr) = git_bytes_with_stderr(
             path,
             &[
@@ -743,11 +757,7 @@ impl HostBackend {
         if !ignored.is_empty() && record.ignored_review.is_none() {
             return Err(blocked("unreviewed_ignored_files"));
         }
-        let baseline = self.worktree_baseline(path, main, context)?;
-        if processes_reference(&[path.into()])? {
-            return Err(blocked("active_worktree"));
-        }
-        Ok(baseline)
+        Ok(())
     }
 
     /// Exact remote proof plus the local source/configuration that selected it.

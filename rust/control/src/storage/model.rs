@@ -215,6 +215,11 @@ pub struct Context {
     pub active_worktrees: Vec<PathBuf>,
     pub repositories: Vec<Repository>,
     pub worktrees: Vec<(String, PathBuf)>,
+    /// A persisted worktree and a live Git checkout are independent facts.
+    /// Only their current binding can qualify a prior source observation.
+    pub(crate) registered_worktrees: BTreeMap<(String, PathBuf), String>,
+    pub(crate) git_worktrees: BTreeSet<(String, PathBuf)>,
+    pub(crate) git_worktree_gaps: BTreeSet<String>,
     pub roots: Vec<RootRecord>,
     pub deployment_repositories: BTreeMap<String, String>,
     pub current_paths: Vec<PathBuf>,

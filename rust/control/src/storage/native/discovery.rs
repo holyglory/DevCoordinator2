@@ -1,12 +1,14 @@
 //! Scan continuations keep filesystem enumeration and measurement off request turns.
-use super::{HostBackend, git_bytes};
+mod checkpoints;
+use super::HostBackend;
 use crate::storage::{
-    blocked, fs,
+    fs,
     model::{Context, Discovery},
     unavailable,
 };
+use checkpoints::{Capture, Resume, ResumeStep};
 use devcoordinator2_api::{ProtocolError, storage as api};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -31,6 +33,10 @@ pub struct DiscoveryCursor {
 }
 
 impl DiscoveryCursor {
+    pub(in crate::storage) fn oldest_source_at_ms(&self) -> Option<u64> {
+        self.host.as_ref()?.sources.oldest_source_at_ms
+    }
+
     pub(crate) fn phase(&self) -> &'static str {
         match self
             .host
@@ -77,12 +83,17 @@ struct Candidate {
 }
 type SourceTraversal = (SourceRoot, Vec<(PathBuf, std::fs::ReadDir, usize)>);
 struct SourceCursor {
+    /// Age is also required for checkouts that emitted only tracked exceptions.
+    oldest_source_at_ms: Option<u64>,
     roots: VecDeque<SourceRoot>,
+    unchecked: VecDeque<SourceRoot>,
+    deferred: BTreeMap<(u64, usize), SourceRoot>,
     current: Option<SourceTraversal>,
     pending: Option<(Candidate, fs::MeasurementCursor, u64)>,
-    capture: Option<String>,
+    capture: Option<Capture>,
     measurements: std::collections::BTreeMap<String, String>,
-    resume: Option<(String, String)>,
+    resume: Option<Resume>,
+    recapture: bool,
     traced_dependencies: Option<Candidate>,
     had_gap: bool,
 }
@@ -96,8 +107,7 @@ fn tracked_source_directory(
         return Ok(false);
     };
     let checkout = if root.worktree { &root.path } else { git };
-    let path = path.to_str().ok_or_else(|| blocked("non_utf8_path"))?;
-    Ok(!git_bytes(checkout, &["ls-files", "-z", "--", path], context)?.is_empty())
+    super::contains_tracked_source(checkout, path, context)
 }
 
 fn classify_unconfigured_directory(
@@ -178,20 +188,44 @@ impl SourceCursor {
                 worktree: false,
             });
         }
+        let unchecked = if context
+            .scan_pass
+            .as_ref()
+            .is_some_and(|pass| pass.number > 1)
+            && context.scan_root.is_none()
+        {
+            std::mem::take(&mut roots)
+        } else {
+            VecDeque::new()
+        };
         Self {
+            oldest_source_at_ms: None,
             roots,
+            unchecked,
+            deferred: BTreeMap::new(),
             current: None,
             pending: None,
             capture: None,
             measurements: Default::default(),
             resume: None,
+            recapture: false,
             traced_dependencies: None,
             had_gap: false,
         }
     }
 
+    fn note_source_age(&mut self, observed: u64) {
+        self.oldest_source_at_ms = Some(self.oldest_source_at_ms.unwrap_or(observed).min(observed));
+    }
+
     fn gap(&mut self, out: &mut Discovery, message: &str) {
         self.had_gap = true;
+        if let Some(capture) = self.capture.as_mut() {
+            let gaps = capture.coverage.gaps();
+            if !gaps.iter().any(|old| old == message) {
+                gaps.push(message.into());
+            }
+        }
         if !out.coverage_gaps.iter().any(|old| old == message) {
             out.coverage_gaps.push(message.into());
         }
@@ -204,15 +238,24 @@ impl SourceCursor {
         out: &mut Discovery,
     ) -> Result<(), ProtocolError> {
         if let Some(pass) = &context.scan_pass
-            && (!out.records.is_empty() || !out.tracked_source_directories.is_empty())
+            && (!out.records.is_empty()
+                || !out.tracked_source_directories.is_empty()
+                || self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|c| !c.directories.is_empty()))
         {
-            pass.save(
-                &backend.database,
-                self.capture.as_deref(),
-                &out.records,
-                &out.tracked_source_directories,
-                &self.measurements,
-            )?;
+            if let Some(capture) = self.capture.as_mut() {
+                capture.save(pass, backend, out, &self.measurements)?;
+            } else {
+                pass.save(
+                    &backend.database,
+                    None,
+                    &out.records,
+                    &out.tracked_source_directories,
+                    &self.measurements,
+                )?;
+            }
             self.measurements.clear();
             out.records.clear();
             out.tracked_source_directories.clear();
@@ -239,20 +282,27 @@ impl SourceCursor {
         loop {
             if context.scan_pass.is_some()
                 && (out.records.len() >= crate::storage::scan_pages::PAGE
+                    || self
+                        .capture
+                        .as_ref()
+                        .is_some_and(|c| c.directories.len() >= crate::storage::scan_pages::PAGE)
                     || out.tracked_source_directories.len() >= crate::storage::scan_pages::PAGE)
             {
                 self.flush(backend, context, out)?;
                 return Ok(false);
             }
-            if let Some((root, after)) = &mut self.resume {
-                match context
-                    .scan_pass
-                    .as_ref()
-                    .expect("resuming durable scan")
-                    .adopt_root(&backend.database, root, after)?
-                {
-                    Some(next) => *after = next,
-                    None => self.resume = None,
+            if let Some(resume) = self.resume.as_mut() {
+                match resume.step(backend, context, budget)? {
+                    ResumeStep::Continue => {}
+                    ResumeStep::Done(observed) => {
+                        self.note_source_age(observed);
+                        self.resume = None;
+                    }
+                    ResumeStep::Recapture(root) => {
+                        self.resume = None;
+                        self.roots.push_front(*root);
+                        self.recapture = true;
+                    }
                 }
                 return Ok(false);
             }
@@ -297,7 +347,7 @@ impl SourceCursor {
                             );
                             if pass.resume_measurement(
                                 &backend.database,
-                                root,
+                                &root.key,
                                 &stamp,
                                 context.now_ms,
                             )? {
@@ -371,7 +421,15 @@ impl SourceCursor {
                 continue;
             }
             if self.current.is_none() {
-                let Some(root) = self.roots.pop_front() else {
+                if self.roots.is_empty() && !self.unchecked.is_empty() {
+                    self.schedule_sources(backend, context)?;
+                    return Ok(false);
+                }
+                let Some(root) = self
+                    .roots
+                    .pop_front()
+                    .or_else(|| self.deferred.pop_first().map(|(_, root)| root))
+                else {
                     if !self.had_gap {
                         out.complete_kinds.extend([
                             api::Kind::BuildOutput,
@@ -384,6 +442,11 @@ impl SourceCursor {
                     return Ok(true);
                 };
                 entries += 1;
+                if root.git.is_some() && fs::identity(&root.path).is_err() {
+                    self.recapture = false;
+                    self.gap(out, "source_discovery_unavailable");
+                    continue;
+                }
                 if let Some(configured) = context
                     .roots
                     .iter()
@@ -404,50 +467,20 @@ impl SourceCursor {
                 {
                     out.filesystems.push(filesystem);
                 }
-                // A registered flat root has no Git-tracked-path exceptions. Its
-                // stable registration, actual directory identity and timestamps
-                // bind the checkpoint; nested measurements retain their original
-                // timestamps and all ordinary fresh removal checks.
-                if let Some(pass) = &context.scan_pass
-                    && let Some(group) = root.group_id.as_ref()
+                if root.git.is_some()
+                    && root
+                        .repository_id
+                        .as_ref()
+                        .is_some_and(|id| context.git_worktree_gaps.contains(id))
                 {
-                    use std::os::unix::fs::MetadataExt;
-                    if let Ok(stat) = std::fs::symlink_metadata(&root.path) {
-                        let revision = context
-                            .roots
-                            .iter()
-                            .find(|r| &r.root.root_id == group)
-                            .map(|r| r.root.revision);
-                        let key = crate::storage::hash(
-                            crate::storage::json(&(
-                                group,
-                                revision,
-                                &root.path,
-                                stat.dev(),
-                                stat.ino(),
-                                stat.mtime(),
-                                stat.mtime_nsec(),
-                            ))?
-                            .as_bytes(),
-                        );
-                        let checkpoint =
-                            match pass.resume_root(&backend.database, &key, context.now_ms) {
-                                Ok(value) => value,
-                                Err(error) => {
-                                    self.roots.push_front(root);
-                                    return Err(error);
-                                }
-                            };
-                        if let Some(gaps) = checkpoint {
-                            self.had_gap |= !gaps.is_empty();
-                            for gap in gaps {
-                                self.gap(out, &gap);
-                            }
-                            self.resume = Some((key, String::new()));
-                            return Ok(false);
-                        }
-                        self.capture = Some(key);
-                    }
+                    self.gap(out, "worktree_discovery_incomplete");
+                }
+                if let Err(error) = self.begin_root(backend, context, &root) {
+                    self.roots.push_front(root);
+                    return Err(error);
+                }
+                if self.resume.is_some() {
+                    return Ok(false);
                 }
                 let directory = match std::fs::read_dir(&root.path) {
                     Ok(directory) => directory,
@@ -477,16 +510,9 @@ impl SourceCursor {
             let (root, parent, depth, entry) = {
                 let (root, stack) = self.current.as_mut().expect("selected source root");
                 let Some((parent, directory, depth)) = stack.last_mut() else {
+                    let root = root.clone();
                     self.flush(backend, context, out)?;
-                    if let (Some(key), Some(pass)) = (self.capture.as_ref(), &context.scan_pass) {
-                        pass.finish_root(
-                            &backend.database,
-                            key,
-                            &out.coverage_gaps,
-                            context.now_ms,
-                        )?;
-                    }
-                    self.capture = None;
+                    self.seal_root(backend, context, &root, out)?;
                     self.current = None;
                     return Ok(false);
                 };
@@ -627,6 +653,9 @@ impl SourceCursor {
             let child_depth = depth + 1;
             match std::fs::read_dir(&entry_path) {
                 Ok(directory) => {
+                    if let Some(capture) = self.capture.as_mut() {
+                        capture.note_directory(&entry_path);
+                    }
                     let (_, stack) = self.current.as_mut().expect("selected source root");
                     stack.push((entry_path, directory, child_depth));
                 }
@@ -680,12 +709,28 @@ impl HostBackend {
             }
         });
         state.context.now_ms = context.now_ms;
+        // A shared dependency observation can expire during a large scan.
+        // Replace it between checkouts. Never update earlier page timestamps
+        // or mix consumer snapshots within a pending measurement.
+        if state.phase == 1
+            && state.sources.current.is_none()
+            && state.sources.resume.is_none()
+            && state.context.docker_snapshot_at_ms.is_some_and(|at| {
+                at > context.now_ms
+                    || context.now_ms.saturating_sub(at) > crate::storage::OBSERVATION_FRESH_MS
+            })
+        {
+            state.context.docker_snapshot = None;
+            state.context.docker_snapshot_at_ms = None;
+            state.phase = 0;
+        }
         match state.phase {
             0 => {
                 match self.container_rows() {
                     Ok(rows) => {
                         state.context.docker_snapshot = Some(std::sync::Arc::new(rows));
                         state.context.docker_snapshot_at_ms = Some(context.now_ms);
+                        state.context.docker_unavailable = false;
                     }
                     Err(error) => {
                         state.context.docker_unavailable = true;
@@ -926,7 +971,7 @@ mod tests {
                 crate::storage::scan_pages::ScanPass::open(&service, &receipt.job_id).unwrap();
             assert_eq!(resumed.sequence, pass.sequence);
             context.scan_pass = Some(resumed);
-            let mut source = SourceCursor::new(&context);
+            source = SourceCursor::new(&context);
             let mut turns = 0;
             loop {
                 turns += 1;
@@ -967,7 +1012,7 @@ mod tests {
         let mut reconciliation =
             crate::storage::reconcile::ReconcileCursor::new(&service, result, pass.sequence)
                 .unwrap();
-        reconciliation.use_pages(resumed);
+        reconciliation.use_pages(resumed, source.oldest_source_at_ms);
         let mut turns = 0;
         loop {
             let (done, rows, _) = reconciliation.step(&service, budget.elapsed).unwrap();
@@ -984,6 +1029,14 @@ mod tests {
             crate::storage::json(&service.record("unrelated-existing").unwrap()).unwrap(),
             peer_before
         );
+        // The worker normally retires these pages after its terminal receipt.
+        // This direct reconciliation fixture drives the same bounded cleanup.
+        let mut reclaimed = 0;
+        while !crate::storage::scan_pages::discard(&service.database, &receipt.job_id).unwrap() {
+            reclaimed += 1;
+            assert!(reclaimed < count / 16);
+        }
+        assert!(reclaimed >= count / crate::storage::scan_pages::PAGE);
         assert!(
             service
                 .database
