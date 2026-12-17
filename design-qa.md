@@ -1483,3 +1483,80 @@ The shared Console check and delivery receipt belong to the same parent
 outcome, `p7ccc884f14da8f25`, after installation.
 
 Isolated Product Design comparison final result: passed
+
+## Performance keyboard controls and Health loading — 2026-12-17
+
+The Performance breakdown used to cover the next control after a keyboard
+user moved away. Enter or Space opens it. Escape returns focus to the
+number. Tab moves to Exact values and Shift+Tab moves back to Recorded
+when leaving Period. Both moves close the breakdown and show the new
+focus outline.
+
+Manual review caught a second problem after the first 84 browser cases
+passed. At 1523 px, the count of additional activities crossed into the
+next chart. At 927 px it touched the divider. The text inherited an
+8 px column intended for a colour marker. The chart now reserves that
+column only for entries with a marker. The new text measurement caught
+the defect in 14 of 14 English cases. Checking all 47 languages, seven
+widths and two themes found 602 overflows before the fix and none after.
+
+The replacement run covered 84 cases in light and dark modes. The two
+reports are `formal-web-ui-mxqt91l1-3e1b8adc` and
+`formal-web-ui-mxqtaent-f51cc7d7`. All 168 initial and full-page
+captures passed manual review. In both phone themes the keyboard and
+wheel reached the last column of the 40-row table. One initial return
+measurement caught the scroll one pixel before the start. A repeat
+observed both endpoints at 0 and 234 px. The page itself stayed within
+390 px.
+
+### Performance comparison
+
+Product Design review `health-performance-20261217-a3` used the current
+selection `s5f8db40349080d73` at revision 9. Compare the source with
+`reference-dark-settled.png` at 1523 × 1033 and
+`full-dark-settled.png` at 1810 × 1226. The four summaries share a
+79 px band with the range controls. The period, coverage notice, two
+charts and first six activity rows fit at the reference size. The
+current project navigation is taller than the earlier repository tabs.
+The test data has different activity names, totals and missing prices.
+The outline and amounts remain legible in `reference-dark-period.png`,
+`phone-dark-lifetime.png` and `phone-light-dismissed.png`. The count
+fits on its own line at 1523 px. The two Exact values controls can then
+sit one line apart, a P3 spacing difference. No P0–P2 finding remains
+for this change.
+
+### Health incident strip
+
+Health previously moved the charts by 5 to 16 px when the incident count
+arrived. The collapsed strip now reserves 57 px. On narrow screens the
+title can wrap next to View dismissed. The host and repository headings
+held their positions with the incident and history requests delayed
+separately. The same action kept keyboard focus while resizing the
+expanded view from phone to desktop and back.
+
+The 36 settled cases passed under `formal-web-ui-mxqsh393-a3cbb927`
+and `formal-web-ui-mxqshixs-ae4251ea`. The 18 waiting cases passed
+under `formal-web-ui-mxqtc0w9-042df774` and
+`formal-web-ui-mxqtc6wz-209832d7`. Manual review covered all initial
+and full-page captures. The review used the same user interface files
+and verifier as the combined candidate.
+
+Health has no current selected sketch. The same review retained three
+historical comparisons to check the recorded behaviour. The dark desktop
+captures `incident-dark-1487-open.png` and
+`incident-dark-1487-collapsed.png` keep the list and details side by
+side or show just the strip above the charts, as in
+`s6434256fdab0b3d1` and `s6a1aa030267029d0`. The dark phone capture
+`incident-dark-427-open.png` shows the explanation below the selected
+incident as in `sbdb2c8aa3abc5ea4`. At double density the capture is one
+pixel wider than the historical image. Active and Dismissed filters take
+more vertical space, and Details & logs sits below the primary action.
+No current design approval is inferred from these historical images.
+
+The comparison manifest for `p3ce442bab74d587f` and `pa6bf5968629675cf`
+links the original images, 36 captures, six formal and manual reports,
+interaction checks and the earlier rejection. Its SHA-256 is
+`fdce611dd01d1601f218ac91b85da85fc6ecf1ce2b29919a124cfdc5e83c5445`.
+The shared Console and delivery checks follow installation.
+
+Isolated Performance comparison and Health behaviour review passed.
