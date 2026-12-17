@@ -7,7 +7,7 @@ use super::{
 };
 use crate::database::OptionalExtension;
 use crate::{access::Caller, database::DatabaseError, events::NewEvent};
-use cleanup_groups::GroupOutcome;
+use cleanup_groups::{GroupOutcome, Shutdown, Step};
 use devcoordinator2_api::{
     ClientKind, ProtocolError,
     results::{OtherOwnedEvent, OwnedEvent},
@@ -415,7 +415,8 @@ impl StorageService {
         &self,
         job: &str,
         record: &super::model::Record,
-    ) -> Result<(), ProtocolError> {
+        shutdown: Shutdown<'_>,
+    ) -> Result<Step, ProtocolError> {
         let job = job.to_owned();
         let record = record.clone();
         let now = self.now_ms();
@@ -437,6 +438,11 @@ impl StorageService {
                 if revision != record.artifact.revision as i64 {
                     return Err(DatabaseError::Domain(conflict("artifact_changed")));
                 }
+                // Admission can wait for either row. Once the intent starts,
+                // finish the effect and receipt before yielding to shutdown.
+                if shutdown.requested() {
+                    return Ok(Step::Paused);
+                }
                 c.execute(
                     "INSERT INTO storage_item_intents VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
                     crate::database::params![
@@ -447,7 +453,7 @@ impl StorageService {
                         now as i64
                     ],
                 )?;
-                Ok(())
+                Ok(Step::Complete)
             })
             .map_err(db_error)
     }
@@ -529,6 +535,21 @@ impl StorageService {
         selected: Option<&api::ScanRoot>,
         repository: Option<&str>,
     ) -> Result<Context, ProtocolError> {
+        self.context_until(selected, repository, Shutdown::default())?
+            .ok_or_else(|| blocked("storage_worker_interrupted"))
+    }
+
+    // A single context can require a native Git probe per repository and
+    // thousands of checkout reads. Never return partial safety observations.
+    fn context_until(
+        &self,
+        selected: Option<&api::ScanRoot>,
+        repository: Option<&str>,
+        shutdown: Shutdown<'_>,
+    ) -> Result<Option<Context>, ProtocolError> {
+        if shutdown.requested() {
+            return Ok(None);
+        }
         let roots = self.root_records()?;
         let root_path = selected
             .map(|scope| {
@@ -599,6 +620,9 @@ impl StorageService {
             .into_iter()
             .filter(|r| overlaps_root(&r.root))
         {
+            if shutdown.requested() {
+                return Ok(None);
+            }
             if let Ok(bytes) = super::native::git_worktree_bytes(&repository.root, &context) {
                 use std::os::unix::ffi::OsStringExt;
                 for field in bytes.split(|b| *b == 0) {
@@ -634,11 +658,17 @@ impl StorageService {
             .iter()
             .filter(|(_, path)| overlaps_root(path))
         {
+            if shutdown.requested() {
+                return Ok(None);
+            }
             if !matches!(crate::test_logs::active_run_id(path), Ok(None)) {
                 context.active_worktrees.push(path.clone());
             }
         }
         for (id, repo, name, source, spec, path, selected) in deployments {
+            if shutdown.requested() {
+                return Ok(None);
+            }
             // Stopped or failed deployments can still own the current and
             // rollback generations even if their source declaration changed.
             // An unvisited deployment keeps its stored protections without opening its checkout.
@@ -715,7 +745,7 @@ impl StorageService {
         }
         context.current_paths.sort();
         context.current_paths.dedup();
-        Ok(context)
+        Ok((!shutdown.requested()).then_some(context))
     }
 
     pub fn register_legacy(
@@ -1186,6 +1216,13 @@ impl StorageService {
 
     /// Finite execution boundary used by the native worker and acceptance fixtures.
     pub fn execute_job(&self, id: &str) -> Result<(), ProtocolError> {
+        self.execute_job_until(id, Shutdown::default())
+    }
+
+    fn execute_job_until(&self, id: &str, shutdown: Shutdown<'_>) -> Result<(), ProtocolError> {
+        if shutdown.requested() {
+            return Ok(());
+        }
         let job = self.job(id)?;
         let key = id.to_owned();
         let raw = self
@@ -1255,7 +1292,7 @@ impl StorageService {
                 }).map_err(db_error)?;
                 self.finish(id, api::JobState::Completed, None)?;
             }
-            "cleanup" => self.execute_cleanup(&job)?,
+            "cleanup" => self.execute_cleanup(&job, shutdown)?,
             "checkout_review" => {
                 let mut cursor = None;
                 loop {
@@ -1288,6 +1325,7 @@ impl StorageService {
         job: &api::Job,
         review: &super::StoredPlan,
         plan: &super::StoredPlan,
+        shutdown: Shutdown<'_>,
     ) -> Result<GroupOutcome, ProtocolError> {
         let selected = plan
             .records
@@ -1298,6 +1336,9 @@ impl StorageService {
         // Retain the whole group's private definitions before the first
         // destructive step. Existing files are immutable and reused on restart.
         for (index, record) in plan.records.iter().enumerate() {
+            if shutdown.requested() {
+                return Ok(GroupOutcome::Paused);
+            }
             let state = self.job(&job.job_id)?.state;
             if matches!(state, api::JobState::Cancelling | api::JobState::Cancelled) {
                 return Ok(GroupOutcome::Settled);
@@ -1327,6 +1368,9 @@ impl StorageService {
             }
         }
         for (index, original) in plan.records.iter().enumerate() {
+            if shutdown.requested() {
+                return Ok(GroupOutcome::Paused);
+            }
             let latest = self.job(&job.job_id)?;
             if matches!(
                 latest.state,
@@ -1349,7 +1393,9 @@ impl StorageService {
                 {
                     return Err(conflict("artifact_changed"));
                 }
-                let mut context = self.context()?;
+                let Some(mut context) = self.context_until(None, None, shutdown)? else {
+                    return Ok(Step::Paused);
+                };
                 self.checkout_job_context(review, plan, &latest, id, &mut context)?;
                 if (completed_resources.contains(&record.resource_key)
                     || record
@@ -1359,12 +1405,12 @@ impl StorageService {
                     && self.backend.absent(&record, &context)?
                 {
                     shared_removed = true;
-                    return Ok(());
+                    return Ok(Step::Complete);
                 }
                 let resuming = self.has_intent(&job.job_id, &record)?;
                 if resuming {
                     if self.backend.absent(&record, &context)? {
-                        return Ok(());
+                        return Ok(Step::Complete);
                     }
                     if matches!(record.locator, super::model::Locator::Mount { .. })
                         || context
@@ -1377,7 +1423,7 @@ impl StorageService {
                         if !self.backend.absent(&record, &context)? {
                             return Err(blocked("removal_unverified"));
                         }
-                        return Ok(());
+                        return Ok(Step::Complete);
                     }
                 }
                 self.cleanup_guard(plan, &mut context)?;
@@ -1394,8 +1440,18 @@ impl StorageService {
                 {
                     return Err(blocked("automatic_policy_not_due"));
                 }
+                if shutdown.requested() {
+                    return Ok(Step::Paused);
+                }
                 self.backend.validate(&record, &context, &selected)?;
-                self.persist_intent(&job.job_id, &record)?;
+                if shutdown.requested()
+                    || matches!(
+                        self.persist_intent(&job.job_id, &record, shutdown)?,
+                        Step::Paused
+                    )
+                {
+                    return Ok(Step::Paused);
+                }
                 self.backend.save_recovery(&record, &job.job_id)?;
                 // Probe a surviving parent on the resource's actual filesystem.
                 // A bind-backed Docker volume therefore measures the backing
@@ -1444,7 +1500,7 @@ impl StorageService {
                 if !self.backend.absent(&record, &context)? {
                     return Err(blocked("removal_unverified"));
                 }
-                Ok(())
+                Ok(Step::Complete)
             })();
             let now = self.now_ms();
             let space_change = space_before.and_then(|(path, before)| {
@@ -1461,7 +1517,8 @@ impl StorageService {
             let mut updated = record.clone();
             updated.artifact.revision += 1;
             let receipt = match outcome {
-                Ok(()) => {
+                Ok(Step::Paused) => return Ok(GroupOutcome::Paused),
+                Ok(Step::Complete) => {
                     updated.artifact.removed_at_ms = Some(now);
                     updated.artifact.deletable = false;
                     updated.artifact.automatic_eligible = false;

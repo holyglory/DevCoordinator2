@@ -644,6 +644,291 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn shutdown_preserves_the_effect_in_flight_and_resumes_remaining_cleanup() {
+        for case in [
+            "independent",
+            "before-intent",
+            "pending-intent",
+            "atomic",
+            "coupled",
+            "cancel",
+        ] {
+            check_shutdown(case).await;
+        }
+    }
+
+    async fn check_shutdown(case: &str) {
+        use crate::automation_test_support::{Fixture, FixtureClock};
+        use crate::storage::StorageService;
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        use tokio::{sync::watch, time::timeout};
+
+        let fixture = Fixture::new();
+        let root = fixture._temporary.path().join("retained");
+        let caller = crate::storage::worker::system_caller();
+        let db = &fixture.database;
+        let service = || {
+            let db = Database::connect_existing(db.persistence().config()).unwrap();
+            StorageService::with_backend(
+                fixture.config.clone(),
+                db.clone(),
+                Arc::new(FixtureClock),
+                crate::capacity::CapacityBroker::new(
+                    db.clone(),
+                    fixture.config.socket_path.clone(),
+                )
+                .unwrap(),
+                crate::events::EventService::new(db.clone()).unwrap(),
+                Arc::new(HostBackend::with_docker(
+                    fixture.config.clone(),
+                    db,
+                    Arc::new(NoHostDocker),
+                )),
+            )
+        };
+        let storage = service();
+        db.transaction(|c| {
+            c.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at)
+                       VALUES('r2222222222222222',$1,'retained','t',$2,'t')",
+                crate::database::params![root.to_string_lossy(),caller.uid])?;
+            c.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at)
+                       VALUES('w2','r2222222222222222',$1,'t','t')",[root.to_str().unwrap()])?;
+            Ok(())
+        }).unwrap();
+        let leaf = |id: &str| {
+            root.join(".devcoordinator/test/logs/runs")
+                .join(id)
+                .join("checks/check/cases/case")
+        };
+        let ids = ["batch-a", "batch-b", "batch-c"].map(|run| {
+            publish_run(&root, run);
+            let mut record: Record = serde_json::from_str(&artifact_record(&root, run)).unwrap();
+            record.artifact.protected = false;
+            record.artifact.verified_at_ms = Some(storage.now_ms());
+            if case == "coupled" && run == "batch-c" {
+                record.artifact.dependencies = vec!["sa-batch-a".into(), "sa-batch-b".into()];
+            }
+            crate::storage::read_tests::save(&storage, &record);
+            record.artifact.artifact_id
+        });
+        let plan = storage
+            .plan(
+                api::PlanRequest {
+                    atomic: Some(case == "atomic"),
+                    artifact_ids: ids.to_vec(),
+                    automatic: false,
+                    include_persistent_data: false,
+                },
+                &caller,
+            )
+            .unwrap();
+        assert!(plan.ready, "{plan:?}");
+        let request = api::Start {
+            plan_id: plan.plan_id.clone(),
+            idempotency_key: "stop-after-unlink".into(),
+        };
+        let queued = storage.start(request.clone(), &caller).unwrap();
+        let pending = case == "pending-intent";
+        if pending {
+            // Model a crash immediately after the intent committed. A second
+            // shutdown must leave the unresolved effect's claim in place.
+            let bound = storage
+                .stored_plan(&plan.plan_id)
+                .unwrap()
+                .records
+                .remove(0);
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO storage_resource_locks VALUES ($1,$2,1)",
+                    [&bound.resource_key, &queued.job_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO storage_item_intents VALUES ($1,$2,$3,$4,$5)",
+                    crate::database::params![
+                        queued.job_id,
+                        ids[0],
+                        bound.fingerprint,
+                        bound.artifact.revision as i64,
+                        storage.now_ms() as i64
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let (stop, signal) = watch::channel(false);
+        // Stop either at the final row check for intent admission, or after
+        // the native unlink at receipt insertion. Observe the actual lock wait.
+        let before_intent = case == "before-intent" || pending;
+        let worker = db
+            .transaction(|tx| {
+                if before_intent {
+                    tx.query_row(
+                        "SELECT 1 FROM storage_artifacts WHERE artifact_id=$1 FOR UPDATE",
+                        [&ids[0]],
+                        |_| Ok(()),
+                    )?;
+                } else {
+                    tx.execute_batch("LOCK TABLE storage_item_receipts IN SHARE MODE")?;
+                }
+                let active = storage.clone();
+                let task = tokio::spawn(async move { active.serve(signal).await });
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{case} did not reach the selected lock"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(leaf("batch-a").is_dir(), before_intent);
+                assert!(leaf("batch-b").is_dir());
+                stop.send(true).unwrap();
+                Ok(task)
+            })
+            .unwrap();
+        timeout(Duration::from_secs(30), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let paused = storage.job(&queued.job_id).unwrap();
+        let completed = usize::from(!before_intent);
+        assert_eq!(
+            paused.receipts.len(),
+            completed,
+            "shutdown must stop before the second removal"
+        );
+        assert!(paused.receipts.iter().all(|r| r.status == "removed"));
+        assert!(matches!(paused.state, api::JobState::Running));
+        assert!(paused.started_at_ms.is_some());
+        assert!(paused.completed_at_ms.is_none());
+        assert!(paused.error_code.is_none());
+        assert_eq!(storage.capacity.snapshot().unwrap().active, 0);
+        assert_eq!(leaf("batch-a").is_dir(), before_intent);
+        assert!(leaf("batch-b").is_dir() && leaf("batch-c").is_dir());
+        db.read(|c| {
+            let counts = c.query_row(
+                "SELECT
+                (SELECT count(*) FROM storage_item_intents WHERE job_id=$1),
+                (SELECT count(*) FROM storage_item_receipts WHERE job_id=$1),
+                (SELECT count(*) FROM storage_resource_locks WHERE job_id=$1)",
+                [&queued.job_id],
+                |r| {
+                    Ok((
+                        r.get::<_, usize>(0)?,
+                        r.get::<_, usize>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                },
+            )?;
+            assert_eq!(counts.0, completed + usize::from(pending));
+            assert_eq!(counts.1, completed);
+            assert_eq!(counts.2 > 0, pending, "unresolved claim for {case}");
+            Ok(())
+        })
+        .unwrap();
+        if case == "cancel" {
+            let cancelled = storage
+                .cancel(
+                    api::JobReference {
+                        job_id: queued.job_id.clone(),
+                    },
+                    &caller,
+                )
+                .unwrap();
+            assert!(matches!(cancelled.state, api::JobState::Cancelling));
+        }
+        drop(storage);
+
+        let mut restarted = service();
+        if matches!(case, "atomic" | "coupled") {
+            restarted.clock = Arc::new(crate::platform::FixedClock(
+                time::OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(plan.expires_at_ms + 1) * 1_000_000,
+                )
+                .unwrap(),
+            ));
+        }
+        let (stop, signal) = watch::channel(false);
+        let active = restarted.clone();
+        let task = tokio::spawn(async move { active.serve(signal).await });
+        let result = timeout(Duration::from_secs(30), async {
+            loop {
+                let job = restarted.job(&queued.job_id).unwrap();
+                if job.completed_at_ms.is_some() {
+                    break job;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.refreshed_plan_ids, paused.refreshed_plan_ids);
+        assert_eq!(result.created_at_ms, queued.created_at_ms);
+        assert_eq!(result.started_at_ms, paused.started_at_ms);
+        assert_eq!(result.plan_id.as_deref(), Some(plan.plan_id.as_str()));
+        assert_eq!(result.receipts.len(), ids.len());
+        db.read(|c| {
+            let locks = c.query_row(
+                "SELECT count(*) FROM storage_resource_locks WHERE job_id=$1",
+                [&queued.job_id],
+                |r| r.get::<_, usize>(0),
+            )?;
+            assert_eq!(locks, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&result.receipts[..completed]).unwrap(),
+            serde_json::to_value(&paused.receipts).unwrap()
+        );
+        for (receipt, id) in result.receipts.iter().zip(ids) {
+            assert_eq!(receipt.artifact_id, id);
+        }
+        match case {
+            "cancel" => {
+                assert!(matches!(result.state, api::JobState::Cancelled));
+                assert!(result.receipts[1..].iter().all(|r| r.status == "cancelled"));
+            }
+            "atomic" | "coupled" => {
+                assert!(matches!(result.state, api::JobState::Partial), "{result:?}");
+                assert_eq!(result.receipts[1].code.as_deref(), Some("plan_expired"));
+                assert_eq!(
+                    result.receipts[2].code.as_deref(),
+                    Some(crate::storage::cleanup::held_code(case == "atomic"))
+                );
+            }
+            _ => {
+                assert!(
+                    matches!(result.state, api::JobState::Completed),
+                    "{result:?}"
+                );
+                assert!(result.receipts.iter().all(|r| r.status == "removed"));
+            }
+        }
+        let held = !matches!(result.state, api::JobState::Completed);
+        assert_eq!(leaf("batch-b").is_dir(), held);
+        assert_eq!(leaf("batch-c").is_dir(), held);
+        assert_eq!(
+            restarted.start(request, &caller).unwrap().job_id,
+            queued.job_id
+        );
+    }
+
     #[test]
     fn native_discovery_maps_snapshot_across_multiple_worktrees() {
         let temporary = TempDir::new().unwrap();

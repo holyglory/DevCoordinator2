@@ -8,11 +8,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct ResourceGuard {
     database: Database,
-    job: String,
+    job: Option<String>,
+}
+
+impl ResourceGuard {
+    /// Keep a crashed job's unresolved claim durable across another stop.
+    /// Startup reacquires it for the same job. Terminal writes also clear it.
+    pub(super) fn retain_for_recovery(mut self) {
+        self.job = None;
+    }
 }
 impl Drop for ResourceGuard {
     fn drop(&mut self) {
-        let job = self.job.clone();
+        let Some(job) = self.job.take() else {
+            return;
+        };
         let _ = self.database.call(move |c| {
             c.execute("DELETE FROM storage_resource_locks WHERE job_id=$1", [job])?;
             Ok(())
@@ -65,7 +75,7 @@ impl StorageService {
         }).map_err(db_error)?;
         Ok(ResourceGuard {
             database: self.database.clone(),
-            job: job.into(),
+            job: Some(job.into()),
         })
     }
 }
