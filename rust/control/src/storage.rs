@@ -47,6 +47,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub const SAFETY_FRESH_MS: u64 = 300_000;
@@ -1250,12 +1251,18 @@ impl StorageService {
     }
 
     pub fn history(&self, p: api::HistoryRequest) -> Result<api::History, ProtocolError> {
+        // The ordinary caller has ten seconds for the entire exchange. Leave
+        // room for authorization, job decoding, response encoding and IPC.
+        let deadline = Instant::now() + Duration::from_secs(6);
         let limit = p.limit.unwrap_or(20).clamp(1, 50) as usize;
         let before = p.before_ms.unwrap_or(i64::MAX as u64);
-        let rows=self.database.read(move|c| {
-            let mut q=c.prepare("SELECT job_json FROM storage_jobs WHERE created_at_ms < $1 AND ($2::text IS NULL OR EXISTS(SELECT 1 FROM storage_item_receipts i WHERE i.job_id=storage_jobs.job_id AND i.artifact_id=$2)) ORDER BY created_at_ms DESC,job_id DESC LIMIT $3")?;
-            Ok(q.query_map(crate::database::params![before as i64,p.artifact_id,(limit+1) as u32],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
-        }).map_err(db_error)?;
+        let (sql, params) =
+            history_query(p.artifact_id.as_deref(), before as i64, (limit + 1) as u32);
+        let rows = self
+            .database
+            .read_query_before(deadline, sql, params, |row| row.get::<_, String>(0))
+            .map_err(history_read_error)?
+            .ok_or_else(|| history_retry(unavailable("storage_history_timeout")))?;
         let more = rows.len() > limit;
         let jobs = rows
             .into_iter()
@@ -1966,6 +1973,63 @@ pub(crate) fn unavailable(code: &str) -> ProtocolError {
 pub(crate) fn not_found(code: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::StorageNotFound, code)
 }
+/// Drive filtered reads from receipt keys, independent of the current
+/// catalogue. Multiple steps count once and the original job stays intact.
+fn history_query(
+    artifact: Option<&str>,
+    before: i64,
+    limit: u32,
+) -> (&'static str, Vec<crate::database::Value>) {
+    match artifact {
+        Some(id) => (
+            "SELECT j.job_json FROM (
+                 SELECT DISTINCT job_id FROM storage_item_receipts WHERE artifact_id=$1
+             ) AS matching JOIN storage_jobs j USING(job_id)
+             WHERE j.created_at_ms<$2 ORDER BY j.created_at_ms DESC,j.job_id DESC LIMIT $3",
+            crate::database::params![id, before, limit],
+        ),
+        None => (
+            "SELECT job_json FROM storage_jobs WHERE created_at_ms<$1
+             ORDER BY created_at_ms DESC,job_id DESC LIMIT $2",
+            crate::database::params![before, limit],
+        ),
+    }
+}
+
+fn history_read_error(error: DatabaseError) -> ProtocolError {
+    use crate::database::Error;
+    match error {
+        DatabaseError::Query(e) if e.is_timeout() => {
+            history_retry(unavailable("storage_history_timeout"))
+        }
+        DatabaseError::Query(Error::Pool(_) | Error::Closed) => history_retry(db_error(error)),
+        DatabaseError::Query(Error::Postgres(ref e)) if e.is_closed() => {
+            history_retry(db_error(error))
+        }
+        other => db_error(other),
+    }
+}
+
+pub(crate) fn history_retry(error: ProtocolError) -> ProtocolError {
+    use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
+    let mut guidance = Guidance::transient(&error.message, "storage_history_read");
+    guidance.retryable = true;
+    guidance.waitable = false;
+    guidance.options.push(RecoveryOption {
+        id: "retry-history-read".into(),
+        action: Action::Retry,
+        operation: Some(devcoordinator2_api::OperationId::StorageHistory.name().into()),
+        effect: "Retry only the same storage.history read with the original artifact filter, before_ms cursor and limit. Keep the prior page and never repeat cleanup.".into(),
+        target: None,
+        cost: None,
+        risk: None,
+        prerequisites: vec![],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    error.with_recovery(guidance)
+}
+
 pub(crate) fn db_error(error: DatabaseError) -> ProtocolError {
     match error {
         DatabaseError::Domain(e) => e,

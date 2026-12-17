@@ -346,12 +346,18 @@ impl Persistence {
         }
     }
     pub fn acquire(&self, lane: Lane) -> Result<Connection> {
+        self.acquire_with_timeout(lane, self.pools.config.connection_timeout)
+    }
+
+    /// A request with less time left than the pool allows can shorten its
+    /// own wait without changing pool capacity or the configured timeout.
+    pub fn acquire_with_timeout(&self, lane: Lane, timeout: Duration) -> Result<Connection> {
         if self.pools.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
         let mut client = self
             .pool(lane)
-            .get_timeout(self.pools.config.connection_timeout)?;
+            .get_timeout(timeout.min(self.pools.config.connection_timeout))?;
         self.reset_session(&mut client, lane)?;
         Ok(Connection::new(client))
     }

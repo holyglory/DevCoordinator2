@@ -240,6 +240,55 @@ impl Database {
                 })
         })
     }
+    /// One deadline covers pool admission, preparation and execution of a
+    /// read. None means the deadline elapsed before a complete page was ready.
+    pub(crate) fn read_query_before<T: Send>(
+        &self,
+        deadline: Instant,
+        sql: &str,
+        params: Vec<Value>,
+        map: impl FnMut(&Row<'_>) -> Result<T> + Send,
+    ) -> std::result::Result<Option<Vec<T>>, DatabaseError> {
+        blocking(|| {
+            let lane = if MAINTENANCE_CONTEXT.with(Cell::get) {
+                Lane::Maintenance
+            } else {
+                Lane::Read
+            };
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let connection = self.inner.acquire_with_timeout(lane, wait)?;
+            let tx = connection.unchecked_transaction()?;
+            tx.execute_batch("SET TRANSACTION READ ONLY")?;
+            // Preparing a statement can itself wait for a relation lock.
+            // Charge that wait before executing and retain stricter settings.
+            let arm = || -> Result<bool> {
+                let millis = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(self.inner.config().statement_timeout)
+                    .as_millis()
+                    .min(i32::MAX as u128);
+                if millis == 0 {
+                    return Ok(false);
+                }
+                tx.execute_batch(&format!("SET LOCAL statement_timeout={millis}"))?;
+                Ok(true)
+            };
+            if !arm()? {
+                return Ok(None);
+            }
+            let mut query = tx.prepare(sql)?;
+            if !arm()? {
+                return Ok(None);
+            }
+            let rows = query.query_map(params, map)?.collect::<Result<Vec<_>>>()?;
+            drop(query);
+            tx.commit()?;
+            Ok((Instant::now() < deadline).then_some(rows))
+        })
+    }
+
     pub fn read_transaction<T, F>(&self, work: F) -> std::result::Result<T, DatabaseError>
     where
         T: Send,
