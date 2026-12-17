@@ -161,6 +161,9 @@
         ],
         "performance": [
           "sq/performance.json"
+        ],
+        "storage": [
+          "sq/storage.json"
         ]
       }
     },
@@ -226,6 +229,9 @@
         ],
         "performance": [
           "ca/performance.json"
+        ],
+        "storage": [
+          "ca/storage.json"
         ]
       }
     },
@@ -289,6 +295,9 @@
         ],
         "performance": [
           "hy/performance.json"
+        ],
+        "storage": [
+          "hy/storage.json"
         ]
       }
     },
@@ -352,6 +361,9 @@
         ],
         "performance": [
           "az/performance.json"
+        ],
+        "storage": [
+          "az/storage.json"
         ]
       }
     },
@@ -417,6 +429,9 @@
         ],
         "performance": [
           "de/performance.json"
+        ],
+        "storage": [
+          "de/storage.json"
         ]
       }
     },
@@ -482,6 +497,9 @@
         ],
         "performance": [
           "fr/performance.json"
+        ],
+        "storage": [
+          "fr/storage.json"
         ]
       }
     },
@@ -547,6 +565,9 @@
         ],
         "performance": [
           "nl/performance.json"
+        ],
+        "storage": [
+          "nl/storage.json"
         ]
       }
     },
@@ -610,6 +631,9 @@
         ],
         "performance": [
           "bs/performance.json"
+        ],
+        "storage": [
+          "bs/storage.json"
         ]
       }
     },
@@ -674,6 +698,9 @@
         ],
         "performance": [
           "hr/performance.json"
+        ],
+        "storage": [
+          "hr/storage.json"
         ]
       }
     },
@@ -739,6 +766,9 @@
         ],
         "performance": [
           "sr-Cyrl/performance.json"
+        ],
+        "storage": [
+          "sr-Cyrl/storage.json"
         ]
       }
     },
@@ -804,6 +834,9 @@
         ],
         "performance": [
           "sr-Latn/performance.json"
+        ],
+        "storage": [
+          "sr-Latn/storage.json"
         ]
       }
     },
@@ -867,6 +900,9 @@
         ],
         "performance": [
           "bg/performance.json"
+        ],
+        "storage": [
+          "bg/storage.json"
         ]
       }
     },
@@ -931,6 +967,9 @@
         ],
         "performance": [
           "el/performance.json"
+        ],
+        "storage": [
+          "el/storage.json"
         ]
       }
     },
@@ -995,6 +1034,9 @@
         ],
         "performance": [
           "tr/performance.json"
+        ],
+        "storage": [
+          "tr/storage.json"
         ]
       }
     },
@@ -1058,6 +1100,9 @@
         ],
         "performance": [
           "cs/performance.json"
+        ],
+        "storage": [
+          "cs/storage.json"
         ]
       }
     },
@@ -1121,6 +1166,9 @@
         ],
         "performance": [
           "da/performance.json"
+        ],
+        "storage": [
+          "da/storage.json"
         ]
       }
     },
@@ -1184,6 +1232,9 @@
         ],
         "performance": [
           "et/performance.json"
+        ],
+        "storage": [
+          "et/storage.json"
         ]
       }
     },
@@ -1247,6 +1298,9 @@
         ],
         "performance": [
           "fi/performance.json"
+        ],
+        "storage": [
+          "fi/storage.json"
         ]
       }
     },
@@ -1311,6 +1365,9 @@
         ],
         "performance": [
           "sv/performance.json"
+        ],
+        "storage": [
+          "sv/storage.json"
         ]
       }
     },
@@ -1374,6 +1431,9 @@
         ],
         "performance": [
           "ka/performance.json"
+        ],
+        "storage": [
+          "ka/storage.json"
         ]
       }
     },
@@ -1439,6 +1499,9 @@
         ],
         "performance": [
           "hu/performance.json"
+        ],
+        "storage": [
+          "hu/storage.json"
         ]
       }
     },
@@ -1502,6 +1565,9 @@
         ],
         "performance": [
           "is/performance.json"
+        ],
+        "storage": [
+          "is/storage.json"
         ]
       }
     },
@@ -1565,6 +1631,9 @@
         ],
         "performance": [
           "ga/performance.json"
+        ],
+        "storage": [
+          "ga/storage.json"
         ]
       }
     },
@@ -1630,6 +1699,9 @@
         ],
         "performance": [
           "it/performance.json"
+        ],
+        "storage": [
+          "it/storage.json"
         ]
       }
     },
@@ -1693,6 +1765,9 @@
         ],
         "performance": [
           "lv/performance.json"
+        ],
+        "storage": [
+          "lv/storage.json"
         ]
       }
     },
@@ -1756,6 +1831,9 @@
         ],
         "performance": [
           "lt/performance.json"
+        ],
+        "storage": [
+          "lt/storage.json"
         ]
       }
     },
@@ -1819,6 +1897,9 @@
         ],
         "performance": [
           "lb/performance.json"
+        ],
+        "storage": [
+          "lb/storage.json"
         ]
       }
     },
@@ -1882,6 +1963,9 @@
         ],
         "performance": [
           "mt/performance.json"
+        ],
+        "storage": [
+          "mt/storage.json"
         ]
       }
     },
@@ -1946,6 +2030,9 @@
         ],
         "performance": [
           "ro/performance.json"
+        ],
+        "storage": [
+          "ro/storage.json"
         ]
       }
     },
@@ -2009,6 +2096,9 @@
         ],
         "performance": [
           "cnr-Latn/performance.json"
+        ],
+        "storage": [
+          "cnr-Latn/storage.json"
         ]
       }
     },
@@ -2072,6 +2162,9 @@
         ],
         "performance": [
           "cnr-Cyrl/performance.json"
+        ],
+        "storage": [
+          "cnr-Cyrl/storage.json"
         ]
       }
     },
@@ -2135,6 +2228,9 @@
         ],
         "performance": [
           "mk/performance.json"
+        ],
+        "storage": [
+          "mk/storage.json"
         ]
       }
     },
@@ -2201,6 +2297,9 @@
         ],
         "performance": [
           "nb/performance.json"
+        ],
+        "storage": [
+          "nb/storage.json"
         ]
       }
     },
@@ -2264,6 +2363,9 @@
         ],
         "performance": [
           "nn/performance.json"
+        ],
+        "storage": [
+          "nn/storage.json"
         ]
       }
     },
@@ -2327,6 +2429,9 @@
         ],
         "performance": [
           "pl/performance.json"
+        ],
+        "storage": [
+          "pl/storage.json"
         ]
       }
     },
@@ -2392,6 +2497,9 @@
         ],
         "performance": [
           "pt/performance.json"
+        ],
+        "storage": [
+          "pt/storage.json"
         ]
       }
     },
@@ -2455,6 +2563,9 @@
         ],
         "performance": [
           "sk/performance.json"
+        ],
+        "storage": [
+          "sk/storage.json"
         ]
       }
     },
@@ -2518,6 +2629,9 @@
         ],
         "performance": [
           "sl/performance.json"
+        ],
+        "storage": [
+          "sl/storage.json"
         ]
       }
     },
@@ -2583,6 +2697,9 @@
         ],
         "performance": [
           "es/performance.json"
+        ],
+        "storage": [
+          "es/storage.json"
         ]
       }
     },
@@ -2646,6 +2763,9 @@
         ],
         "performance": [
           "rm/performance.json"
+        ],
+        "storage": [
+          "rm/storage.json"
         ]
       },
       "intlFallbacks": [
@@ -2712,6 +2832,9 @@
         ],
         "performance": [
           "uk/performance.json"
+        ],
+        "storage": [
+          "uk/storage.json"
         ]
       }
     },
@@ -2777,6 +2900,9 @@
         ],
         "performance": [
           "ru/performance.json"
+        ],
+        "storage": [
+          "ru/storage.json"
         ]
       }
     },
@@ -2842,6 +2968,9 @@
         ],
         "performance": [
           "zh-Hans/performance.json"
+        ],
+        "storage": [
+          "zh-Hans/storage.json"
         ]
       }
     },
@@ -2905,6 +3034,9 @@
         ],
         "performance": [
           "zh-Hant/performance.json"
+        ],
+        "storage": [
+          "zh-Hant/storage.json"
         ]
       }
     },
@@ -2968,6 +3100,9 @@
         ],
         "performance": [
           "ja/performance.json"
+        ],
+        "storage": [
+          "ja/storage.json"
         ]
       }
     },
@@ -3032,6 +3167,9 @@
         ],
         "performance": [
           "ko/performance.json"
+        ],
+        "storage": [
+          "ko/storage.json"
         ]
       }
     }

@@ -110,5 +110,6 @@
   "closeProjects": "Projektlista bezárása",
   "moreProjects": "További projektek",
   "noProjects": "Nincs elérhető projekt.",
-  "loadingProjects": "Projektek betöltése…"
+  "loadingProjects": "Projektek betöltése…",
+  "destination_storage": "Tárhely"
 }

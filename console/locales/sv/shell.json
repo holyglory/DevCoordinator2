@@ -110,5 +110,6 @@
   "closeProjects": "Stäng projektlistan",
   "moreProjects": "Fler projekt",
   "noProjects": "Inga projekt är tillgängliga.",
-  "loadingProjects": "Läser in projekt…"
+  "loadingProjects": "Läser in projekt…",
+  "destination_storage": "Lagring"
 }

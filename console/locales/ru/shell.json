@@ -110,5 +110,6 @@
   "closeProjects": "Закрыть список проектов",
   "moreProjects": "Ещё проекты",
   "noProjects": "Нет доступных проектов.",
-  "loadingProjects": "Загрузка проектов…"
+  "loadingProjects": "Загрузка проектов…",
+  "destination_storage": "Хранилище"
 }

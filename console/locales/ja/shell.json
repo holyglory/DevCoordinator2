@@ -110,5 +110,6 @@
   "closeProjects": "プロジェクト一覧を閉じる",
   "moreProjects": "他のプロジェクト",
   "noProjects": "利用可能なプロジェクトはありません。",
-  "loadingProjects": "プロジェクトを読み込み中…"
+  "loadingProjects": "プロジェクトを読み込み中…",
+  "destination_storage": "ストレージ"
 }

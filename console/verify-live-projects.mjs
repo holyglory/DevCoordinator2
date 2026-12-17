@@ -73,6 +73,27 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
     const matches = await page.locator('.usage-metric .v').first().evaluate((element, count) =>
       element.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), data.totals.total_tokens);
     check(`Usage shows the measured ${range} provider total and breakdown`, matches && await page.locator('.usage-lower').isVisible());
+    const timeAndTools = await page.locator('.usage-lower').evaluate((section, input) => {
+      const {t, number} = window.DevCoordinatorI18n;
+      const displayed = [...section.querySelectorAll('.usage-rail strong')].map(el => el.textContent);
+      if (displayed.length !== input.durations.length || !input.durations.every((item, index) => {
+        if (item.unknown_intervals && !item.measured_ms) return displayed[index] === '—';
+        if (!item.measured_ms) return displayed[index] === t('common.durationSeconds', {seconds:0});
+        return displayed[index] !== '—';
+      })) return false;
+      const outcomes = section.lastElementChild;
+      if (!input.outcomes.length) {
+        return input.calls === 0 ? outcomes.textContent.includes(t('usage.no_tool_outcomes_in_this_window_4f3fa4'))
+          : outcomes.textContent.includes(t('common.unavailable')) && (input.calls == null ||
+            outcomes.textContent.includes(t('usage.tool_calls_da5122')) && outcomes.textContent.includes(number(input.calls)));
+      }
+      const values = [...outcomes.querySelectorAll('.usage-outcomes > div:not(.usage-outcome-total)')];
+      return values.length === input.outcomes.length && input.outcomes.every(({outcome, count}) =>
+        values.some(row => row.firstElementChild.textContent === t('usage.tool_' + outcome)
+          && row.querySelector('strong').textContent === number(count)));
+    }, {durations:[data.time.request_to_delivery, data.time.execution_wall, data.time.summed_agent_active],
+      calls:data.totals.tool_calls, outcomes:data.tools.outcomes});
+    check(`Usage distinguishes measured time and tool counts from missing breakdowns for ${range}`, timeAndTools);
     const bars = await page.locator('.usage-phase-chart [data-usage-chart-point]').evaluateAll((points, series) => {
       const expected = new Map();
       for (const [index, bucket] of series.entries()) {
@@ -106,6 +127,59 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
         element.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}),
       reloaded.totals.total_tokens);
       check('Reload shows the provider total returned by the new Usage request', current);
+      const scope = page.locator('.usage-worktree-scope-popover');
+      const toggle = page.locator('[data-usage-worktree-scope-toggle]');
+      const apply = scope.locator('[data-usage-worktree-apply]');
+      const choices = scope.locator('[data-usage-worktree-id]');
+      const selectedCopy = choices.first();
+      const focused = () => toggle.evaluate(node => document.activeElement === node);
+      await toggle.press('Enter');
+      check('Usage shows the registered worktrees in its selection dialog', await choices.count() > 1
+        && await scope.isVisible() && await scope.locator('[data-usage-worktree-all]').isChecked());
+      const id = await selectedCopy.getAttribute('data-usage-worktree-id');
+      for (const empty of [false, true]) {
+        const response = page.waitForResponse(async result => {
+          if (new URL(result.url()).pathname !== '/api/v3/usage.repository' || !result.ok()) return false;
+          const {data} = await result.json();
+          const selection = data?.worktree_scope;
+          const keys = selection?.selected_worktree_ids;
+          return data?.repository_id === repository && data.range === range && !selection?.include_unassigned
+            && (empty ? keys?.length === 0 : keys?.length === 1 && keys[0] === id)
+            && !data.coverage.loading && !['cache_refresh','source_read'].includes(data.coverage.snapshot?.progress_stage);
+        }, {timeout});
+        if (empty) await toggle.press('Enter');
+        await scope.locator('[data-usage-worktree-clear]').press('Enter');
+        if (!empty) await selectedCopy.press('Space');
+        await apply.press('Enter');
+        const {data: selected} = await (await response).json();
+        const supported = !empty && selected.worktree_scope.attribution_available;
+        await page.locator(supported ? '.usage-metrics' : '.usage-worktree-unavailable').waitFor({timeout});
+        await page.locator('[data-usage-loading]').waitFor({state:'hidden',timeout});
+        const held = selected.totals.total_tokens == null && !await page.locator('.usage-metrics').count();
+        const reason = Object.keys(selected.coverage.unavailable_reasons || {});
+        if (empty) {
+          check('Clearing all worktrees leaves an unmeasured selection without a failed read',
+            held && !reason.length && selected.coverage.state === 'unobserved' && !selected.worktree_scope.attribution_available
+            && !selected.coverage.snapshot?.refresh_failed && !await page.locator('.usage-coverage-indicator.bad').count()
+            && await focused());
+        } else {
+          check('A single worktree shows only attributable usage or a neutral explanation',
+            await focused() && (supported
+              ? await page.locator('.usage-metric .v').first().evaluate((node, count) => count != null
+                && node.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), selected.totals.total_tokens)
+              : held && reason.length > 0 && reason.every(key => ['worktree_mapping_unavailable','worktree_attribution_unavailable'].includes(key))
+                && await page.locator('.usage-coverage-indicator.setup').count() === 1));
+        }
+      }
+      await toggle.press('Enter');
+      await scope.locator('[data-usage-worktree-all]').check();
+      const all = await measure('usage', range, () => apply.press('Enter'));
+      await page.locator('.usage-trend-row').waitFor({timeout});
+      await page.locator('[data-usage-loading]').waitFor({state:'hidden',timeout});
+      check('Selecting all worktrees restores the measured repository total and focus',
+        all.worktree_scope?.selected_worktree_ids == null && all.worktree_scope?.include_unassigned && await focused()
+        && await page.locator('.usage-metric .v').first().evaluate((node, count) =>
+          node.textContent === window.DevCoordinatorI18n.number(count, {notation:'compact',maximumFractionDigits:1}), all.totals.total_tokens));
     }
   }
   for (const period of ['day','hour','week']) {

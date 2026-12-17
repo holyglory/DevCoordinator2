@@ -110,5 +110,6 @@
   "closeProjects": "關閉專案清單",
   "moreProjects": "更多專案",
   "noProjects": "沒有可用的專案。",
-  "loadingProjects": "正在載入專案…"
+  "loadingProjects": "正在載入專案…",
+  "destination_storage": "儲存"
 }

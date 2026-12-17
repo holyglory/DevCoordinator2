@@ -48,21 +48,21 @@
   "unestimatedTasks": {
     "argument": "count",
     "forms": {
-      "one": "{count} tasc tá níl meas",
-      "other": "{count} tascanna tá níl meas",
-      "few": "{count} tasks have no estimate",
-      "many": "{count} tasks have no estimate",
-      "two": "{count} tasks have no estimate"
+      "one": "Tasc gan mheastachán: {count}",
+      "other": "Tascanna gan mheastachán: {count}",
+      "few": "Tascanna gan mheastachán: {count}",
+      "many": "Tascanna gan mheastachán: {count}",
+      "two": "Tascanna gan mheastachán: {count}"
     }
   },
   "remainingTasks": {
     "argument": "count",
     "forms": {
-      "one": "{count} tasc fanann",
-      "other": "{count} tascanna fan",
-      "few": "{count} tasks remain",
-      "many": "{count} tasks remain",
-      "two": "{count} tasks remain"
+      "one": "Tasc fágtha: {count}",
+      "other": "Tascanna fágtha: {count}",
+      "few": "Tascanna fágtha: {count}",
+      "many": "Tascanna fágtha: {count}",
+      "two": "Tascanna fágtha: {count}"
     }
   },
   "allEstimated": "gach fágtha tasc tá a meas",

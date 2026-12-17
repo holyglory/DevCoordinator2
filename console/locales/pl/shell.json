@@ -110,5 +110,6 @@
   "closeProjects": "Zamknij listę projektów",
   "moreProjects": "Więcej projektów",
   "noProjects": "Brak dostępnych projektów.",
-  "loadingProjects": "Wczytywanie projektów…"
+  "loadingProjects": "Wczytywanie projektów…",
+  "destination_storage": "Pamięć masowa"
 }

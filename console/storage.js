@@ -3,7 +3,7 @@
   'use strict';
   const terminal = new Set(['completed', 'partial', 'failed', 'cancelled']);
   function create({api, esc, bytes, icon}) {
-    const s = { rows: [], total: 0, next: null, inventory: null, repositories: [], selected: new Map(), detail: null, plan: null, policy: null, job: null, error: null, loading: false, read: 0, epoch: 0, repository: '', filesystem: '', kind: '', safety: '', query: '', dialog: null, signal: null, root: null };
+    const s = { rows: [], total: 0, next: null, inventory: null, repositories: [], selected: new Map(), detail: null, returnFocus: null, plan: null, policy: null, job: null, error: null, loading: false, read: 0, planRead: 0, epoch: 0, repository: '', filesystem: '', kind: '', safety: '', query: '', dialog: null, signal: null, root: null };
     const i18n = () => window.DevCoordinatorI18n;
     const t = (key, args = {}) => i18n().t(`storage.${key}`, args);
     const h = (key, args = {}) => esc(t(key, args));
@@ -11,8 +11,69 @@
     const key = () => crypto.randomUUID();
     const compact = (value, limit = 18) => value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
     const reason = code => { try { return t(`reason_${code}`); } catch { return t('reason_unknown'); } };
+    const owners = new Set(['managed', 'recognized', 'cleanup_owned', 'retention_owned',
+      'observed_cleanup_candidate', 'docker_host_network', 'local_builder_cache']);
+    const ownership = code => h(owners.has(code) ? `owner_${code}` : 'unknown_ownership');
     const selectedRows = () => s.rows.filter(row => s.selected.get(row.artifact_id) === row.revision && row.deletable);
     const current = () => s.rows.find(row => row.artifact_id === s.detail);
+    // A plan can learn about a new lease after inventory was read. Keep
+    // direct holds on that inventory row even if it is deselected. A hold
+    // caused only by another selection member ends with that selection.
+    const holds = new WeakMap();
+    const selectionOnly = new Set(['atomic_selection_blocked', 'coupled_item_blocked',
+      'persistent_data_not_selected', 'automatic_policy_not_due']);
+    const protectedReasons = new Set(['explicitly_protected', 'protected_shared_data', 'required_evidence', 'required_recovery']);
+    const inUseReasons = new Set(['active_lease', 'active_consumer', 'active_process', 'active_worktree',
+      'active_evidence', 'current_deployment', 'dependency_in_use']);
+    function reviewed(row) {
+      const reasons = holds.get(row) || s.plan?.items.find(item => item.artifact_id === row.artifact_id)?.blockers;
+      if (!row.deletable || !reasons?.length) return row;
+      const safety = reasons.some(code => protectedReasons.has(code)) ? 'protected'
+        : reasons.some(code => inUseReasons.has(code)) ? 'in_use' : 'needs_review';
+      return { ...row, safety, reasons, deletable:false, eligible_at_ms:null };
+    }
+    const ready = plan => plan?.atomic && plan.ready && !plan.items.some(item => item.blockers.length);
+    function clearPlan() {
+      s.plan = null;
+      s.planSelection = null;
+      return ++s.planRead;
+    }
+    async function reviewSelection(ids, ticket, automatic) {
+      const valid = () => !s.signal.aborted && ticket === s.planRead;
+      let plan;
+      try {
+        plan = await api('storage.cleanup.plan', {
+          artifact_ids:ids, include_persistent_data:!automatic, automatic, atomic:true,
+        });
+      } catch (error) {
+        if (valid()) fault(error);
+        return;
+      }
+      if (!valid()) return;
+      const items = new Map(plan.items.map(item => [item.artifact_id, item]));
+      // Dependencies may extend the plan. Every selected item must still
+      // appear exactly once at the reviewed revision, with the same options.
+      if (plan.atomic !== true || plan.automatic !== automatic || plan.includes_persistent_data !== !automatic
+        || items.size !== plan.items.length || ids.length !== s.selected.size
+        || ids.some(id => !s.selected.has(id) || items.get(id)?.revision !== s.selected.get(id))) {
+        for (const row of s.rows) {
+          if (s.selected.has(row.artifact_id) && !holds.has(row)) holds.set(row, ['artifact_changed']);
+        }
+        fault({code:'storage_conflict'});
+        return;
+      }
+      for (const row of s.rows) {
+        const item = items.get(row.artifact_id);
+        if (!item) continue;
+        const direct = item.blockers.filter(code => !selectionOnly.has(code));
+        if (direct.length) holds.set(row, direct);
+        else if (!item.blockers.length && row.revision === item.revision) holds.delete(row);
+      }
+      s.plan = plan;
+      s.planSelection = ids.join(',');
+      draw();
+      return plan;
+    }
     const safetyIcon = row => row.safety === 'safe' ? 'circle-check' : ['protected', 'in_use'].includes(row.safety) ? 'lock' : 'alert-triangle';
     function safety(row) { return `<span class="storage-safety ${esc(row.safety)}">${icon(safetyIcon(row))}<span>${h(`safety_${row.safety}`)}</span></span>`; }
     function size(rows) {
@@ -59,21 +120,22 @@
         const first = rows[0];
         return `<tr class="storage-group"><th colspan="6">${icon('folder')}<strong>${esc(first.repository_name || t('shared'))}</strong>${first.group_name ? `<span>${esc(first.group_name)}</span>` : ''}</th></tr>${rows.map((row, index) => `<tr class="storage-row${s.detail === row.artifact_id ? ' selected' : ''}" data-storage-row="${esc(row.artifact_id)}">
           <td class="storage-check">${row.deletable ? `<input type="checkbox" data-storage-select="${esc(row.artifact_id)}" aria-label="${esc(t('select_named', {name:row.name}))}"${s.selected.has(row.artifact_id) ? ' checked' : ''}>` : ''}</td>
-          <td><button type="button" class="storage-name" data-storage-inspect="${esc(row.artifact_id)}"${row.artifact_id === s.rows[0]?.artifact_id ? ' data-storage-first-inspect="true"' : ''} aria-expanded="${s.detail === row.artifact_id}">${icon(row.kind === 'volume' ? 'database' : 'folder')}<span>${esc(row.name)}<small class="storage-mobile-type">${h('kind_' + row.kind)}</small></span></button></td><td class="storage-type">${h('kind_' + row.kind)}</td><td class="storage-size">${esc(bytes(row.allocated_bytes))}</td><td class="storage-used">${esc(date(row.last_used_at_ms))}</td><td>${safety(row)}</td></tr>`).join('')}`;
+          <td><button type="button" class="storage-name" data-storage-inspect="${esc(row.artifact_id)}" data-ui-continuation-anchor="inspected-artifact"${row.artifact_id === s.rows[0]?.artifact_id ? ' data-storage-first-inspect="true"' : ''} aria-expanded="${s.detail === row.artifact_id}">${icon(row.kind === 'volume' ? 'database' : 'folder')}<span>${esc(row.name)}<small class="storage-mobile-type">${h('kind_' + row.kind)}</small></span></button></td><td class="storage-type">${h('kind_' + row.kind)}</td><td class="storage-size">${esc(bytes(row.allocated_bytes))}</td><td class="storage-used">${esc(date(row.last_used_at_ms))}</td><td>${safety(reviewed(row))}</td></tr>`).join('')}`;
       }).join('')}</tbody></table>`;
     }
     function inspector(row) {
+      const status = reviewed(row);
       const selection = selectedRows();
       const items = s.plan?.items || [];
       const permanent = [...selection, ...items].some(i => ['permanent_data','recovery_copy','source_worktree','runtime_resource'].includes(i.effect));
       const active = s.job && !terminal.has(s.job.state);
       const blockers = [...new Set(items.flatMap(item => item.blockers))];
-      return `<aside class="storage-inspector" role="dialog" data-ui-contextual-overlay="artifact details overlay" aria-label="${h('details')}" tabindex="-1"><header>${icon(row.kind === 'volume' ? 'database' : 'folder')}<div><h2>${esc(row.name)}</h2><p>${esc(row.repository_name || t('shared'))}</p></div><button class="btn storage-icon" id="storage-close" aria-label="${h('close')}">${icon('x')}</button></header>
-        <dl class="storage-facts"><div><dt>${h('size')}</dt><dd>${esc(bytes(row.allocated_bytes))}</dd></div><div><dt>${h('type')}</dt><dd>${h('kind_' + row.kind)}</dd></div><div><dt>${h('ownership')}</dt><dd>${esc(row.ownership || t('unknown_ownership'))}</dd></div><div><dt>${h('last_used')}</dt><dd>${esc(date(row.last_used_at_ms))}</dd></div><div><dt>${h('last_checked')}</dt><dd>${esc(date(row.verified_at_ms))}</dd></div><div><dt>${h('scheduled_deletion')}</dt><dd>${esc(row.eligible_at_ms ? date(row.eligible_at_ms) : '—')}</dd></div></dl>
-        <section><h3>${row.deletable ? h('why_safe') : h('why_keep')}</h3>${safety(row)}<ul class="storage-reasons">${row.reasons.map(code => `<li>${esc(reason(code))}</li>`).join('')}</ul>${row.eligible_at_ms && !row.automatic_eligible && row.deletable ? `<p class="muted">${h('automatic_after', {date:date(row.eligible_at_ms)})}</p>` : ''}</section>
+      return `<aside id="storage-inspector" class="storage-inspector" role="dialog" data-ui-contextual-overlay="artifact details overlay" aria-label="${h('details')}" tabindex="-1"><header>${icon(row.kind === 'volume' ? 'database' : 'folder')}<div><h2>${esc(row.name)}</h2><p>${esc(row.repository_name || t('shared'))}</p></div><button class="btn storage-icon" id="storage-close" aria-label="${h('close')}">${icon('x')}</button></header>
+        <dl class="storage-facts"><div><dt>${h('size')}</dt><dd>${esc(bytes(row.allocated_bytes))}</dd></div><div><dt>${h('type')}</dt><dd>${h('kind_' + row.kind)}</dd></div><div><dt>${h('ownership')}</dt><dd>${ownership(row.ownership)}</dd></div><div><dt>${h('last_used')}</dt><dd>${esc(date(row.last_used_at_ms))}</dd></div><div><dt>${h('last_checked')}</dt><dd>${esc(date(row.verified_at_ms))}</dd></div><div><dt>${h('scheduled_deletion')}</dt><dd>${esc(row.eligible_at_ms ? date(row.eligible_at_ms) : '—')}</dd></div></dl>
+        <section><h3>${status.deletable ? h('why_safe') : h('why_keep')}</h3>${safety(status)}<ul class="storage-reasons">${status.reasons.map(code => `<li>${esc(reason(code))}</li>`).join('')}</ul>${status.eligible_at_ms && !row.automatic_eligible && status.deletable ? `<p class="muted">${h('automatic_after', {date:date(row.eligible_at_ms)})}</p>` : ''}</section>
         ${row.dependencies?.length ? `<section><h3>${h('dependencies')}</h3><ul class="storage-dependencies">${row.dependencies.map(name => `<li>${esc(name)}</li>`).join('')}</ul></section>` : ''}
         ${selection.length && row.deletable && s.selected.has(row.artifact_id) ? `<section><h3>${h('selected', {count:selection.length})}<span>${esc(size(selection))}</span></h3>${s.plan ? `${dependencies(items)}${blockers.length ? `<ul class="storage-reasons storage-blockers">${blockers.map(code => `<li>${esc(reason(code))}</li>`).join('')}</ul>` : ''}` : `<p class="muted">${h('checking_selection')}</p>`}</section>
-          <section class="storage-delete"><h3>${permanent ? h('permanent_title') : h('rebuildable_title')}</h3><p>${permanent ? h('permanent_body') : h('rebuildable_body')}</p><button class="btn btn-danger" id="storage-delete"${s.plan?.ready && !active ? '' : ' disabled'}>${icon('trash')}<span>${h('delete_selected')}</span><strong>${esc(size(selection))}</strong></button></section>` : ''}
+          <section class="storage-delete"><h3>${permanent ? h('permanent_title') : h('rebuildable_title')}</h3>${ready(s.plan) ? `<p>${permanent ? h('permanent_body') : h('rebuildable_body')}</p>` : ''}<button class="btn btn-danger" id="storage-delete"${ready(s.plan) && !s.plan.automatic && !active ? '' : ' disabled'}>${icon('trash')}<span>${h('delete_selected')}</span><strong>${esc(size(selection))}</strong></button></section>` : ''}
         <div class="storage-inspector-actions"><button class="btn" id="storage-protect"${active ? ' disabled' : ''}>${icon('shield')}<span>${row.protected ? h('unprotect') : h('protect')}</span></button>${row.safety === 'needs_review' && row.reasons.every(r => ['ownership_unknown','disposal_not_authorized','owner_state_unverified'].includes(r)) ? `<button class="btn" id="storage-review">${h('review_ownership')}</button>` : ''}</div>
         ${s.policy ? `<section class="storage-policy-summary"><h3>${h('policy_title')}</h3><dl><div><dt>${h('caches')}</dt><dd>${h('days', {count:s.policy.cache_idle_seconds/86400})}</dd></div><div><dt>${h('other_artifacts')}</dt><dd>${h('days', {count:s.policy.data_idle_seconds/86400})}</dd></div></dl><span>${s.policy.automatic ? h('automatic_on') : h('automatic_off')}</span></section>` : ''}
       </aside>`;
@@ -94,6 +156,21 @@
       const replacement = focus ? s.root.querySelector(`#${CSS.escape(focus)}`) : null;
       if (replacement) { replacement.focus({preventScroll:true}); if (typeof start === 'number' && replacement.setSelectionRange) replacement.setSelectionRange(start, end); }
     }
+    function openDetails(id, trigger) {
+      s.detail = id;
+      s.returnFocus = trigger;
+      draw();
+      s.root.querySelector('#storage-inspector')?.focus({preventScroll:true});
+    }
+    function closeDetails() {
+      const {detail, returnFocus} = s;
+      s.detail = null;
+      s.returnFocus = null;
+      draw();
+      const fallback = s.root.querySelector(`[data-storage-inspect="${CSS.escape(detail)}"]`);
+      const trigger = returnFocus && s.root.querySelector(returnFocus);
+      (trigger && !trigger.disabled ? trigger : fallback)?.focus();
+    }
     function bind() {
       const $ = selector => s.root.querySelector(selector);
       $('#storage-scan').onclick = scan;
@@ -103,20 +180,45 @@
       $('#storage-history').onclick = history;
       $('#storage-retry')?.addEventListener('click', () => load());
       $('#storage-more')?.addEventListener('click', () => load(true));
-      $('#storage-close')?.addEventListener('click', () => { const id=s.detail;s.detail=null;draw();s.root.querySelector(`[data-storage-inspect="${CSS.escape(id)}"]`)?.focus(); });
+      $('#storage-close')?.addEventListener('click', closeDetails);
+      $('#storage-inspector')?.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !event.defaultPrevented) {
+          event.preventDefault();
+          closeDetails();
+        }
+      });
       $('#storage-query').oninput = event => { s.query=event.target.value; clearTimeout(s.searchTimer);s.searchTimer=setTimeout(() => load(),200); };
-      for (const [id,prop] of [['project','repository'],['disk','filesystem'],['kind','kind'],['safety','safety']]) $(`#storage-${id}`).onchange = event => {s[prop]=event.target.value;s.selected.clear();s.plan=null;load();};
-      $('#storage-select-all')?.addEventListener('change', event => {s.rows.filter(r => r.deletable).forEach(r => event.target.checked ? s.selected.set(r.artifact_id,r.revision) : s.selected.delete(r.artifact_id));prepare();});
-      $('#storage-eligible').onclick = () => {s.rows.filter(r => r.automatic_eligible).forEach(r => s.selected.set(r.artifact_id,r.revision));prepare();};
-      s.root.querySelectorAll('[data-storage-select]').forEach(input => input.onchange = () => {const row=s.rows.find(r => r.artifact_id===input.dataset.storageSelect);if(input.checked&&row?.deletable)s.selected.set(row.artifact_id,row.revision);else s.selected.delete(input.dataset.storageSelect);prepare();});
-      s.root.querySelectorAll('[data-storage-inspect]').forEach(button => button.onclick = () => {s.detail=button.dataset.storageInspect;draw();s.root.querySelector('.storage-inspector')?.focus({preventScroll:true});});
+      for (const [id,prop] of [['project','repository'],['disk','filesystem'],['kind','kind'],['safety','safety']]) $(`#storage-${id}`).onchange = event => {s[prop]=event.target.value;s.selected.clear();load();};
+      $('#storage-select-all')?.addEventListener('change', event => {
+        for (const row of s.rows.filter(r => r.deletable)) {
+          if (event.target.checked) s.selected.set(row.artifact_id, row.revision);
+          else s.selected.delete(row.artifact_id);
+        }
+        prepare('#storage-select-all');
+      });
+      $('#storage-eligible').onclick = () => {
+        s.rows.filter(r => r.automatic_eligible && r.deletable).forEach(r => s.selected.set(r.artifact_id, r.revision));
+        prepare('#storage-eligible');
+      };
+      s.root.querySelectorAll('[data-storage-select]').forEach(input => input.onchange = () => {
+        const id = input.dataset.storageSelect;
+        const row = s.rows.find(r => r.artifact_id === id);
+        if (input.checked && row?.deletable) s.selected.set(id, row.revision);
+        else s.selected.delete(id);
+        prepare(`[data-storage-select="${CSS.escape(id)}"]`);
+      });
+      s.root.querySelectorAll('[data-storage-inspect]').forEach(button => button.onclick = () => {
+        const id = button.dataset.storageInspect;
+        openDetails(id, `[data-storage-inspect="${CSS.escape(id)}"]`);
+      });
       $('#storage-delete')?.addEventListener('click', remove);
-      $('#storage-protect')?.addEventListener('click', async () => {const row=current();try{const updated=await api('storage.protection.set',{artifact_id:row.artifact_id,expected_revision:row.revision,protected:!row.protected},false);s.selected.delete(row.artifact_id);s.plan=null;s.safety='';const index=s.rows.findIndex(item=>item.artifact_id===updated.artifact_id);if(index<0)s.rows.unshift(updated);else s.rows[index]=updated;s.detail=updated.artifact_id;s.total=Math.max(s.total,s.rows.length);draw();}catch(error){fault(error);}});
+      $('#storage-protect')?.addEventListener('click', async () => {const row=current();try{const updated=await api('storage.protection.set',{artifact_id:row.artifact_id,expected_revision:row.revision,protected:!row.protected},false);s.selected.delete(row.artifact_id);clearPlan();s.safety='';const index=s.rows.findIndex(item=>item.artifact_id===updated.artifact_id);if(index<0)s.rows.unshift(updated);else s.rows[index]=updated;s.detail=updated.artifact_id;s.total=Math.max(s.total,s.rows.length);draw();}catch(error){fault(error);}});
       $('#storage-review')?.addEventListener('click', review);
       $('#storage-cancel-job')?.addEventListener('click', async () => {try{s.job=await api('storage.job.cancel',{job_id:s.job.job_id},false);draw();}catch(error){fault(error);}});
     }
     async function load(more=false) {
       const read=++s.read, epoch=s.epoch;
+      if (!more) clearPlan();
       s.loading=true;s.error=null;draw();
       try {
         const [inventoryRead, policyRead] = await Promise.allSettled([
@@ -133,13 +235,18 @@
         s.loading=false;draw();
       }catch(error){s.loading=false;fault(error);}
     }
-    async function prepare() {
+    async function prepare(trigger) {
       const ids=selectedRows().map(r=>r.artifact_id);
-      const ticket=++s.planRead;
-      s.plan=null;s.error=null;if(ids.length&&!current())s.detail=ids[0];draw();
+      const ticket=clearPlan();
+      s.error = null;
+      if (ids.length) openDetails(ids.includes(s.detail) ? s.detail : ids[0], trigger);
+      else {
+        draw();
+        s.root.querySelector(trigger)?.focus({preventScroll:true});
+      }
       if(!ids.length)return;
       if(ids.length>200){s.error=t('selection_limit');draw();return;}
-      try {const plan=await api('storage.cleanup.plan',{artifact_ids:ids,include_persistent_data:true});if(ticket===s.planRead){s.plan=plan;s.planSelection=ids.join(',');draw();}}catch(error){fault(error);}
+      await reviewSelection(ids, ticket, false);
     }
     async function watch(job) {
       const epoch=s.epoch;let cursor=null;s.job=job;draw();
@@ -150,7 +257,7 @@
           if(epoch!==s.epoch||s.signal.aborted)return;
           s.job=await api('storage.job.status',{job_id:job.job_id});draw();
         }
-        if(epoch===s.epoch&&!s.signal.aborted){s.selected.clear();s.plan=null;await load();}
+        if(epoch===s.epoch&&!s.signal.aborted){s.selected.clear();await load();}
       }catch(error){fault(error);}
     }
     async function scan() {try {await watch(await api('storage.scan',{repository_id:s.repository||null,idempotency_key:key()},false));}catch(error){fault(error);}}
@@ -159,17 +266,18 @@
       if (!rows.length) { s.error = t('nothing_eligible'); draw(); return; }
       s.selected.clear(); rows.forEach(row => s.selected.set(row.artifact_id, row.revision));
       s.detail = rows[0].artifact_id;
+      const ticket = clearPlan();
+      draw();
       try {
-        const plan = await api('storage.cleanup.plan', { artifact_ids: rows.map(row => row.artifact_id), automatic: true, include_persistent_data: false });
-        s.plan = plan; s.planSelection = rows.map(row => row.artifact_id).join(','); draw();
-        if (!plan.ready) return;
-        s.plan = null; draw();
+        const plan = await reviewSelection(rows.map(row => row.artifact_id), ticket, true);
+        if (!ready(plan) || s.plan !== plan) return;
+        clearPlan(); draw();
         await watch(await api('storage.cleanup.start', { plan_id: plan.plan_id, idempotency_key: key() }, false));
       } catch (error) { fault(error); }
     }
     async function remove() {
-      if(!s.plan?.ready||selectedRows().map(r=>r.artifact_id).join(',')!==s.planSelection)return;
-      const plan=s.plan;s.plan=null;draw();
+      if(!ready(s.plan)||s.plan.automatic||selectedRows().map(r=>r.artifact_id).join(',')!==s.planSelection)return;
+      const plan=s.plan;clearPlan();draw();
       try {await watch(await api('storage.cleanup.start',{plan_id:plan.plan_id,idempotency_key:key()},false));}catch(error){await load();fault(error);}
     }
     function dialog(title,content) {
@@ -197,7 +305,7 @@
       try {const result=await api('storage.history',{artifact_id:s.detail,limit:20});const d=dialog(t('history'),`<ol class="storage-history">${result.jobs.map(job=>`<li><button class="storage-name" data-job="${esc(job.job_id)}"><span>${h('job_'+job.state)}<small>${esc(date(job.created_at_ms))}</small></span><span>${h('job_items',{count:job.receipts.length})}</span></button></li>`).join('')}</ol>${!result.jobs.length?`<p>${h('no_history')}</p>`:''}`);d.querySelectorAll('[data-job]').forEach(button=>button.onclick=async()=>{try{s.job=await api('storage.job.status',{job_id:button.dataset.job});d.close();draw();if(!terminal.has(s.job.state))watch(s.job);}catch(error){fault(error);}});}catch(error){fault(error);}
     }
     async function show(root,administrator,signal) {
-      s.epoch++;s.root=root;s.signal=signal;s.planRead=0;s.loading=true;s.error=null;
+      s.epoch++;s.root=root;s.signal=signal;clearPlan();s.loading=true;s.error=null;
       await i18n().ensure('storage');
       if(!administrator){root.innerHTML=`<h1>${h('title')}</h1><p>${h('denied')}</p>`;return;}
       signal.addEventListener('abort',()=>{clearTimeout(s.searchTimer);s.dialog?.close();},{once:true});

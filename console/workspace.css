@@ -362,6 +362,7 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 .workspace-content { min-width: 0; }
 [data-project-shell] .workspace-content { container-type: inline-size; container-name: project-pane; }
 .project-rail {
+  container: project-directory / inline-size;
   position: sticky;
   inset-block-start: 0;
   display: flex;
@@ -392,6 +393,14 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 .project-search input { width: 100%; min-width: 0; border: 0; box-shadow: none; background: transparent; color: var(--fg); font: inherit; outline: none; padding: 6px 3px; }
 .project-search input::placeholder { color: var(--muted); opacity: 1; }
 .project-search .pe-icon { width: 18px; height: 18px; flex-basis: 18px; }
+/* The rail is resizable independently of the page. Keep the localized
+   search prompt readable even at the 180px minimum. */
+@container project-directory (max-width: 235px) {
+  .project-search { margin-inline: 8px; padding-inline: 5px; gap: 6px; }
+}
+@container project-directory (max-width: 209px) {
+  .project-search .pe-icon { display: none; }
+}
 [data-project-list] { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; padding: 0 6px 4px 0; }
 [data-project-list] a, .project-choices a {
   display: flex; align-items: center; gap: 21px; flex: 0 0 auto; min-height: 47px; min-width: 0;
@@ -454,10 +463,14 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 [data-project-shell] .mockup-gallery .mockup-heading { margin: 0 0 24px; }
 [data-project-shell] .mockup-gallery .mockup-heading h1,
 [data-project-shell] .mockup-gallery .mockup-heading h1>a { font-size: 27px; line-height: 1.3; margin: 0; font-weight: 650; letter-spacing: -.035em; }
-[data-project-shell] .mockup-gallery .mockup-search { margin: 0 0 19px; gap: 15px; }
+[data-project-shell] .mockup-gallery .mockup-search { margin: 0 0 19px; gap: 15px; flex-wrap: wrap; }
 [data-project-shell] .mockup-gallery .mockup-search input, [data-project-shell] .mockup-gallery .mockup-search>button { min-height: 43px; }
 [data-project-shell] .mockup-search>button, [data-project-shell] .mockup-search>details { font-size: 16px; }
 [data-project-shell] .mockup-search>button { padding-inline: 18px; }
+[data-project-shell] .mockup-search>details { margin-inline-start: auto; }
+@media (max-width: 420px) {
+  [data-project-shell] .mockup-search>label { flex-basis: 100%; }
+}
 [data-project-shell] .mockup-gallery [data-collection]>.notice { padding: 15px; font-size: 17px; line-height: 1.5; color: var(--fg); }
 
 @media (hover:hover) and (min-width:761px) {

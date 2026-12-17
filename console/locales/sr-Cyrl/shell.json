@@ -110,5 +110,6 @@
   "closeProjects": "Затвори списак пројеката",
   "moreProjects": "Још пројеката",
   "noProjects": "Нема доступних пројеката.",
-  "loadingProjects": "Учитавање пројеката…"
+  "loadingProjects": "Учитавање пројеката…",
+  "destination_storage": "Складиште"
 }

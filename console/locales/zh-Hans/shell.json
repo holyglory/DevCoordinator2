@@ -110,5 +110,6 @@
   "closeProjects": "关闭项目列表",
   "moreProjects": "更多项目",
   "noProjects": "没有可用项目。",
-  "loadingProjects": "正在加载项目…"
+  "loadingProjects": "正在加载项目…",
+  "destination_storage": "存储"
 }

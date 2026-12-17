@@ -110,5 +110,6 @@
   "closeProjects": "Sulge projektide loend",
   "moreProjects": "Veel projekte",
   "noProjects": "Saadaolevaid projekte pole.",
-  "loadingProjects": "Projektide laadimine…"
+  "loadingProjects": "Projektide laadimine…",
+  "destination_storage": "Salvestusruum"
 }

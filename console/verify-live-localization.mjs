@@ -11,6 +11,9 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const url = new URL(process.env.CONSOLE_VERIFY_BASE_URL);
 if (url.protocol !== 'https:' || url.pathname !== '/' || url.username || url.password || url.search || url.hash) throw new Error('An exact HTTPS Console origin is required');
 const source = process.env.CONSOLE_VERIFY_SOURCE_SHA256;
+const commit = process.env.CONSOLE_VERIFY_SOURCE_COMMIT;
+const completion = process.env.CONSOLE_VERIFY_COMPLETION;
+if (completion && !/^[a-f0-9]{40}$/.test(commit || '')) throw new Error('The installed commit is required for delivery');
 if (!/^[a-f0-9]{64}$/.test(source || '')) throw new Error('The accepted run source digest is required');
 if (!process.env.DEVCOORDINATOR_EVIDENCE_DIR) throw new Error('Run through the native self-validation executor');
 const relativeOutput = process.env.CONSOLE_VERIFY_OUT;
@@ -37,9 +40,59 @@ const browser = await chromium.launch({ headless: true, args: loopback ? [`--hos
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
 const page = await context.newPage(); const checks = []; let pageErrors = 0;
 page.on('pageerror', () => pageErrors++);
+const mutations = [];
+page.on('request', request => {
+  const operation = new URL(request.url()).pathname.split('/api/v3/')[1];
+  if (operation === 'bug.report' || (operation?.startsWith('storage.') && !['storage.inventory','storage.policy.get'].includes(operation))) {
+    mutations.push(operation);
+  }
+});
 const check = (name, pass) => { checks.push({ name, passed: Boolean(pass) }); if (!pass) throw new Error(name); };
+async function verifyStorageLanguages() {
+  await page.goto(url.href + '#/storage');
+  await page.locator('.storage-list[aria-busy="false"]').waitFor();
+  const first = page.locator('[data-storage-first-inspect]');
+  check('Storage opens the populated inventory', await first.isVisible() && !await page.locator('#storage-retry').count());
+  await first.click();
+  const inspector = page.locator('.storage-inspector');
+  const owner = inspector.locator('.storage-facts dd').nth(2);
+  const title = await inspector.locator('h2').textContent();
+  for (const entry of manifest.locales.filter(entry => entry.status === 'enabled')) {
+    const tag = entry.tag;
+    const messages = Object.assign({}, ...await Promise.all(entry.files.storage.map(async file =>
+      JSON.parse(await fs.readFile(path.join(root, 'console/locales', file), 'utf8')))));
+    await page.locator('#language-toggle').click();
+    await page.locator('#language-menu input').fill(tag);
+    await page.locator(`.language-option[data-locale="${tag}"]`).first().click();
+    await page.waitForFunction(tag => document.documentElement.lang === tag && document.getElementById('language-menu').hidden, tag);
+    check(`${tag}: Storage keeps the inspected item`, await page.locator('html').getAttribute('lang') === tag
+      && await inspector.locator('h2').textContent() === title && await first.getAttribute('aria-expanded') === 'true');
+    const names = Object.entries(messages).filter(([key]) => key.startsWith('owner_') || key === 'unknown_ownership');
+    const text = await owner.textContent();
+    check(`${tag}: Storage translates labels and ownership`, await page.locator('.storage-heading h1').textContent() === messages.title
+      && await page.locator('#storage-query').getAttribute('placeholder') === messages.search
+      && names.some(([, label]) => label === text));
+  }
+  await inspector.locator('#storage-close').click();
+  check('Storage returns focus to the inspected row', await first.evaluate(node => node === document.activeElement));
+  await page.setViewportSize({width:390, height:844});
+  await first.click();
+  check('Phone storage inspector receives focus', await inspector.evaluate(node => node === document.activeElement));
+  await page.keyboard.press('Escape');
+  check('Phone Escape restores focus without a write', !await inspector.count() && await first.evaluate(node => node === document.activeElement));
+  const policy = page.locator('#storage-policy');
+  await policy.click();
+  const dialog = page.locator('dialog.storage-dialog[open]');
+  check('Phone policy shows the backup floor', await dialog.locator('input[name="backups"]').getAttribute('min') === '2');
+  await dialog.locator('[data-cancel]').click();
+  await dialog.waitFor({state:'detached'});
+  check('Phone policy cancel restores focus', await policy.evaluate(node => node === document.activeElement));
+}
+
 try {
-  await page.goto(`${url.href}#/bugs`); await page.locator('#bug-form').waitFor();
+  const opened = await page.goto(`${url.href}#/bugs`);
+  if (commit) check('Installed language page revision matches', opened?.headers()['x-ui-source-revision']?.replace(/^git:/, '') === commit);
+  await page.locator('#bug-form').waitFor();
   const draft = page.locator('#bug-form input[name="summary"]'); await draft.fill('Unsaved localization verification draft');
   const route = page.url(); await page.locator('#bug-form').evaluate(node => node.dataset.translationProof = 'kept');
   for (const tag of locales) {
@@ -47,6 +100,7 @@ try {
     await page.locator(`.language-option[data-locale="${tag}"]`).first().click();
     await page.waitForFunction(tag => document.documentElement.lang === tag, tag);
     check(`${tag}: locale active`, await page.locator('html').getAttribute('lang') === tag);
+    check(`${tag}: registered language code`, await page.locator('#language-toggle [data-language-tag]').textContent() === tag.split('-')[0].toUpperCase());
     check(`${tag}: route and form preserved`, page.url() === route && await page.locator('#bug-form[data-translation-proof="kept"]').count() === 1);
     check(`${tag}: unsaved draft preserved`, await draft.inputValue() === 'Unsaved localization verification draft');
     check(`${tag}: preference cookie`, (await context.cookies()).some(cookie => cookie.name === 'dc2-locale' && cookie.value === tag));
@@ -58,12 +112,18 @@ try {
   check('Every enabled locale is available', await page.locator('.language-results section').last().locator('.language-option').count() === locales.length);
   await page.locator('#language-menu').screenshot({ path: path.join(output, 'language-menu.png') });
   await page.keyboard.press('Escape'); check('Escape restores focus', await page.locator('#language-toggle').evaluate(node => node === document.activeElement));
+  if (completion) await verifyStorageLanguages();
+  check('Language checks send no bug or storage changes', mutations.length === 0);
   check('No page errors', pageErrors === 0);
   const response = await request('/');
   const pingResponse = await request('/api/v3/ping', '{}'); const ping = JSON.parse(pingResponse.body);
   check('Native route returns HTML', response.status === 200 && response.type?.split(';')[0] === 'text/html');
   check('Running daemon source identified', pingResponse.status === 200 && ping.ok === true && /^[a-f0-9]{40}$/.test(ping.data?.source_commit || ''));
-  const paths = execFileSync('git', ['ls-files', '-z', '--', 'console'], { cwd: root, timeout: 2000, maxBuffer: 65536 }).toString('utf8').split('\0').filter(file => file && !path.basename(file).startsWith('.') && /\.(html|css|js|mjs|svg|woff2|ttf|pfb|bcmap|wasm|png|ico|json|txt)$/i.test(file)).sort();
+  if (commit) {
+    check('Running daemon matches the installed commit', ping.data.source_commit === commit);
+    check('Native Console matches the source index', response.body.equals(await fs.readFile(path.join(root, 'console/index.html'))));
+  }
+  const paths = execFileSync('git', ['ls-files', '-z', '--', 'console'], { cwd: root, timeout: 2000, maxBuffer: 1048576 }).toString('utf8').split('\0').filter(file => file && !path.basename(file).startsWith('.') && /\.(html|css|js|mjs|svg|woff2|ttf|pfb|bcmap|wasm|png|ico|json|txt)$/i.test(file)).sort();
   check('Console source file list present', paths.length > 0 && paths.length <= 4096 && paths.every(file => file.startsWith('console/')));
   const assets = createHash('sha256').update('devcoordinator2-console-assets-v1\0');
   for (const file of paths) {
@@ -73,8 +133,8 @@ try {
   }
   await fs.writeFile(path.join(output, 'journey.json'), JSON.stringify({ checks, locales, checked_at_ms: response.checked }, null, 2), { mode: 0o600 });
   if (checks.some(check => !check.passed)) throw new Error('Published Console assets do not match the checked source; see journey.json');
+  if (completion) await fs.copyFile(completion, path.join(output, 'completion.json'), fs.constants.COPYFILE_EXCL);
   await fs.writeFile(path.join(output, 'response.html'), response.body, { mode: 0o600 });
   await fs.writeFile(path.join(output, 'delivery.json'), JSON.stringify({ version: 1, kind: 'native-console', target: 'console-localization', source_sha256: source, file: 'response.html', observed_sha256: createHash('sha256').update(response.body).digest('hex'), checked_at_ms: response.checked, access: url.href, observation: 'web_route_passed', native_console: { daemon_source_commit: ping.data.source_commit, assets_sha256: assets.digest('hex'), http_status: response.status, content_type: response.type } }), { mode: 0o600 });
-  await fs.writeFile(path.join(output, 'journey.json'), JSON.stringify({ checks, locales, checked_at_ms: response.checked }, null, 2), { mode: 0o600 });
   console.log(JSON.stringify({ checks: checks.length, failures: 0 }));
 } finally { await browser.close(); agent.destroy(); }

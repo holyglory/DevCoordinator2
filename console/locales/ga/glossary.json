@@ -38,7 +38,7 @@
   "find_concepts_979b82": "faigh coincheapa",
   "cancel_19766e": "cealaigh",
   "save_concept_7ca2db": "sábháil coincheap",
-  "en_ru_pt_br_3c5dc6": "Aistriúchán Gaeilge: en, ru, pt-BR",
+  "en_ru_pt_br_3c5dc6": "en, ru, pt-BR",
   "preferred_term_ea72b3": "rogha téarma",
   "allowed_forms_one_per_line_b507da": "ceadaithe foirmeacha — aon in aghaidh líne",
   "deprecated_forms_one_per_line_c22a26": "dímheasta foirmeacha — aon in aghaidh líne",
@@ -70,11 +70,11 @@
   "shared_revision_value1_value2_projects_9f53bb": {
     "argument": "value2",
     "forms": {
-      "one": "comhroinnte leasú {value1} · {value2} tionscadal",
-      "other": "comhroinnte leasú {value1} · {value2} tionscadail",
-      "few": "Shared revision {value1} · {value2} projects",
-      "many": "Shared revision {value1} · {value2} projects",
-      "two": "Shared revision {value1} · {value2} projects"
+      "one": "Leasú comhroinnte {value1} · {value2} tionscadal",
+      "other": "Leasú comhroinnte {value1} · {value2} tionscadal",
+      "few": "Leasú comhroinnte {value1} · {value2} thionscadal",
+      "many": "Leasú comhroinnte {value1} · {value2} dtionscadal",
+      "two": "Leasú comhroinnte {value1} · {value2} thionscadal"
     }
   },
   "this_project_uses_shared_revision_value1_revisio_c1cf8c": "Úsáideann an tionscadal seo athbhreithniú comhroinnte {value1}. Tá athbhreithniú {value2} ar fáil.",

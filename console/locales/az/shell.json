@@ -110,5 +110,6 @@
   "closeProjects": "Layihə siyahısını bağla",
   "moreProjects": "Daha çox layihə",
   "noProjects": "Əlçatan layihə yoxdur.",
-  "loadingProjects": "Layihələr yüklənir…"
+  "loadingProjects": "Layihələr yüklənir…",
+  "destination_storage": "Saxlama sahəsi"
 }

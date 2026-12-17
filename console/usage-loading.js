@@ -8,6 +8,9 @@ window.DevCoordinatorUsageLoading = (() => {
     const snapshot = coverage?.snapshot;
     if (!snapshot?.refreshing) return false;
     if (['cache_refresh', 'source_read'].includes(snapshot.progress_stage)) return true;
+    // Progress reports only its aggregate. The daemon has checked source
+    // provenance for this stage, so the page has no read left to continue.
+    if (snapshot.progress_stage === 'producer_publication') return false;
     // A usage-v2 publication backlog can remain refreshing after our read ends.
     // Older snapshots lack that provenance and retain their refresh contract.
     return !(coverage.sources || []).some(source => source.contract_version === 1 && source.format_version === 3 && source.source_watermark?.startsWith('usage-v2:'));

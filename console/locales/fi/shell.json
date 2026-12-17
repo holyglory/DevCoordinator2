@@ -110,5 +110,6 @@
   "closeProjects": "Sulje projektiluettelo",
   "moreProjects": "Lisää projekteja",
   "noProjects": "Projekteja ei ole käytettävissä.",
-  "loadingProjects": "Ladataan projekteja…"
+  "loadingProjects": "Ladataan projekteja…",
+  "destination_storage": "Tallennustila"
 }

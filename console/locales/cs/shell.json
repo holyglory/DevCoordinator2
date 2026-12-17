@@ -110,5 +110,6 @@
   "closeProjects": "Zavřít seznam projektů",
   "moreProjects": "Další projekty",
   "noProjects": "Žádné projekty nejsou dostupné.",
-  "loadingProjects": "Načítání projektů…"
+  "loadingProjects": "Načítání projektů…",
+  "destination_storage": "Úložiště"
 }

@@ -30,7 +30,7 @@
   "ttl_76f601": "TTL",
   "actions_ff8059": "Działania",
   "health_9959ad": "← Stan systemu",
-  "show_deployments_value2_7bd0ee": "Pokaż wdrożenies ({value2})",
+  "show_deployments_value2_7bd0ee": "Pokaż wdrożenia ({value2})",
   "value1_cores_cfde1b": {
     "argument": "value1",
     "forms": {
@@ -44,7 +44,7 @@
   "remove_value4_container_06505c": "Usuń kontener {value4}",
   "value1_critical_a27eba": "{value1} krytyczne",
   "reported_signal_b070ed": "zgłoszony sygnał",
-  "reported_signals_22350f": "zgłoszony sygnałs",
+  "reported_signals_22350f": "zgłoszone sygnały",
   "no_dismissed_incidents_375c5b": "Brak ukrytych incydentów.",
   "no_reported_incidents_need_attention_ea3a12": "Żaden zgłoszony incydent nie wymaga uwagi.",
   "collapse_be6eb1": "Zwiń",
@@ -87,7 +87,7 @@
   "review_storage": "Sprawdź pamięć masową",
   "view_resource_use": "Wyświetl użycie zasobów",
   "incident_explanation": "Wyjaśnienie incydentu",
-  "dismissed": "Ukryjed",
+  "dismissed": "Ukryte",
   "critical": "Krytyczny",
   "warning": "Ostrzeżenie",
   "detected": "Wykryto",

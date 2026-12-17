@@ -1,15 +1,15 @@
 {
-  "component_ce54f0": "componentă",
-  "summary_8e76a9": "Traducere română: Summary",
-  "expected_actual_2457a7": "așteptat / actual",
-  "steps_1de3df": "pași",
-  "seen_8894cf": "Traducere română: Seen",
-  "correlations_f54dae": "Traducere română: Correlations",
-  "open_bugs_dce3d4": "deschide erori",
-  "report_a_bug_f75e0b": "raport un eroare",
-  "report_b6ce78": "raport",
-  "bounded_atomic_records_only_no_secrets_raw_logs__2abc9d": "Bounded atomic records doar: nu secrets, raw jurnale, sau privat căi.",
+  "component_ce54f0": "Componentă",
+  "summary_8e76a9": "Rezumat",
+  "expected_actual_2457a7": "Rezultat așteptat / obținut",
+  "steps_1de3df": "Pași",
+  "seen_8894cf": "Observat",
+  "correlations_f54dae": "Corelații",
+  "open_bugs_dce3d4": "Erori deschise",
+  "report_a_bug_f75e0b": "Raportează o eroare",
+  "report_b6ce78": "Raportează",
+  "bounded_atomic_records_only_no_secrets_raw_logs__2abc9d": "Folosește înregistrări scurte și de sine stătătoare, fără secrete, jurnale brute sau căi private.",
   "close_310ff2": "închide",
-  "expected": "așteptat",
-  "actual": "actual"
+  "expected": "Rezultat așteptat",
+  "actual": "Rezultat obținut"
 }

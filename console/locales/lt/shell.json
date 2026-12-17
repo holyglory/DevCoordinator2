@@ -110,5 +110,6 @@
   "closeProjects": "Uždaryti projektų sąrašą",
   "moreProjects": "Daugiau projektų",
   "noProjects": "Nėra prieinamų projektų.",
-  "loadingProjects": "Įkeliami projektai…"
+  "loadingProjects": "Įkeliami projektai…",
+  "destination_storage": "Saugyklos vieta"
 }

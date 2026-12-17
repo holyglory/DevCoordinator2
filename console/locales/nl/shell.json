@@ -110,5 +110,6 @@
   "closeProjects": "Projectlijst sluiten",
   "moreProjects": "Meer projecten",
   "noProjects": "Er zijn geen projecten beschikbaar.",
-  "loadingProjects": "Projecten laden…"
+  "loadingProjects": "Projecten laden…",
+  "destination_storage": "Opslag"
 }

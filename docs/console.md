@@ -88,7 +88,9 @@ in the current Console language, the native name, the locale tag and one to
 three representative country flags; flags are supplementary and do not identify
 the language. Choosing a language updates marked interface copy and locale-aware
 formatting in place, keeps the current route, focus, scroll position and open
-drafts, and stores the choice locally. **Use browser language** clears the
+drafts, and stores the choice locally. The button shows the language code from
+the catalog. Both Montenegrin scripts show **CNR** even where the browser uses
+Serbian locale data for number formatting. **Use browser language** clears the
 explicit choice. Browser language preferences that do not have a complete
 catalog are not offered as supported choices. Message catalogs are split by
 locale and feature namespace, loaded on demand, and fall back to English when a
@@ -324,13 +326,29 @@ Concurrent requests for one unchanged representation can share compression.
    request counts appear when Codex supplies the detailed report. A failed
    detail read keeps the measured summary visible. When a Codex environment
    falls behind, the timestamp shows how far its measurements extend, even
-   after a successful page refresh. Selecting only some
-   worktrees never substitutes the whole repository's total.
-   Repository details lead with one
-   continuous total/request/tool/execution strip and a stacked UTC token chart
-   whose only additive basis is provider `total_tokens`, grouped by work phase.
-   Ranked activities, separate request-wall/execution-union/summed-agent rails,
-   tool outcomes, exact bucket values, and data-completeness details follow.
+   after a successful page refresh.
+
+   Select all worktrees for the repository total. When only some worktrees
+   are selected, the page requires matching attribution before showing a
+   total. A missing mapping is a setup gap. A separate failed read still
+   shows an error. Clearing all checkboxes explains how to select a copy
+   without suggesting the source failed. Escape discards an unfinished
+   selection. A background refresh preserves the open dialog and its draft.
+   Applying a change discards pending replies for the earlier selection
+   and returns keyboard focus to the selector unless focus has moved.
+   The detailed view starts with total tokens, an estimated API cost in USD,
+   model requests and cache efficiency. A dash means the measurement is
+   unavailable. A measured zero stays visible. If the total cost is zero,
+   individual prices still appear and their share of cost shows a dash.
+   When the provider includes individual models, select one to see its
+   input, cached input, output and price coverage.
+   The stacked UTC chart groups the provider's `total_tokens` by work phase.
+   Focus or hover over a bar for its time, counts and proportional estimate.
+   Ranked activities, separate timing measurements, tool outcomes, exact
+   bucket values and data completeness follow. If a duration has unknown
+   intervals and no measured time, the page shows a dash. If the provider
+   reports a tool count without the results, that count remains visible
+   beside an unavailable breakdown.
    The interface calls each configured input a **Codex environment**. The
    consequence-first status remains visible; a small adjacent information hint
    opens on request to explain that each environment is a separate local Codex
@@ -466,6 +484,35 @@ delivered-release protections. The Codex Usage interaction pass additionally
 proves linked navigation, repository selection, phase stacks, all time ranges,
 focus restoration, separate timing rails, plain complete/missing/empty/unavailable
 data explanations, and exact non-hover values and large-scale axis-label separation.
+
+Run the translated Console journey with `CONSOLE_VERIFY_TRANSLATIONS_ONLY=1`
+and `CONSOLE_VERIFY_LOCALE` set to each enabled tag in
+`console/locales/manifest.json`. It checks the current project links, search
+and filters, the Performance controls and storage details in both themes.
+It opens Progress directly while token data is loading, checks the
+screen reader announcement and waits for the measured values. This
+journey must work before the browser visits Usage.
+On Usage it checks worktree selection, measurement freshness, the first
+and selected model, chart descriptions, time and tool results. The dialog
+must fit across the transition from phone to tablet width. The activity
+headings must line up with the values even
+when the available width hides the decorative bars. Performance checks
+include the price explanation and keyboard access to the token breakdown.
+The storage cases include protected data, the minimum backup count, a new
+reservation on a selection and keyboard focus after closing the inspector.
+They also check a mismatched review, the end of a reservation and a late
+reply for the previous selection. These checks never start a removal.
+The phone pass resizes across the points where table columns change. A safety
+label must stay readable even if wrapping it one letter per line would fit.
+
+After deployment, run `console/verify-live-localization.mjs` through the
+native self-validation executor for `console-localization`. Provide the
+installed commit, source digest and reviewed `CONSOLE_VERIFY_COMPLETION`
+inventory. The authenticated check switches every enabled language with a
+draft open, reloads the last choice and switches again with a storage item
+open. It checks the installed files, daemon revision and focus after Escape
+or Cancel. It requires a populated inventory and leaves the draft unsent.
+
 `CONSOLE_VERIFY_LOCALIZATION_ONLY=1` also checks startup recovery after
 interrupting individual and simultaneous downloads. For installed releases,
 run `console/verify-live-tickets.mjs` through the native self-validation

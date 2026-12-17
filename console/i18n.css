@@ -5,11 +5,20 @@
 
 .ti-world{--ti:url("/icons/tabler/world.svg")}
 .language-menu[popover]{position:fixed;inset:auto;margin:0;max-width:none}.language-menu[popover]:not(:popover-open){display:none}.language-picker[data-in-dialog]{float:inline-end;margin-inline-start:8px}.dialog-head>.language-picker[data-in-dialog]{float:none;order:2}.dialog-head>.language-picker[data-in-dialog]~.dialog-close{order:3}
-@media(max-width:600px){
+@media(max-width:700px){
   .top{gap:4px}
   .top .who{gap:4px}
   .top #theme-toggle{width:32px;min-width:32px;padding-inline:5px;font-size:0}
   .top #theme-toggle::before{content:'◐';font-size:14px;line-height:1}
+}
+@media(max-width:600px){
   .top #language-toggle{min-width:32px;padding-inline:5px}
   .top #language-toggle .ti{width:14px;height:14px}
+}
+@media(max-width:390px){
+  .top{padding-inline:5px;gap:3px}
+  .top .who{gap:3px}
+  .top .brand{font-size:12px;letter-spacing:-.55px}
+  .top #language-toggle .ti{display:none}
+  .top .who>a.btn{flex-shrink:1;min-width:30px;white-space:normal;text-align:center;padding:3px;line-height:1.2}
 }

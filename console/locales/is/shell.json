@@ -110,5 +110,6 @@
   "closeProjects": "Loka verkefnalista",
   "moreProjects": "Fleiri verkefni",
   "noProjects": "Engin verkefni eru tiltæk.",
-  "loadingProjects": "Hleð verkefnum…"
+  "loadingProjects": "Hleð verkefnum…",
+  "destination_storage": "Geymslurými"
 }

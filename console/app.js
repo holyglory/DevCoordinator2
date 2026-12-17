@@ -3071,6 +3071,15 @@ function utcBucket(ms, includeDate = false) {
 // Only report a cutoff for a source that says its publication is behind.
 function usageThroughText(coverage) {
   const sources = coverage.sources || [];
+  if (!sources.length && coverage.snapshot?.progress_stage === 'producer_publication'
+    && coverage.configured_collectors === 1 && coverage.available_collectors === 1) {
+    const time = coverage.freshest_at_ms;
+    if (Number.isSafeInteger(time) && time > 0 && time <= Date.now()) {
+      return window.DevCoordinatorI18n.t('common.usageThrough', {
+        value: window.DevCoordinatorI18n.date(time, { dateStyle: 'medium', timeStyle: 'short' }),
+      });
+    }
+  }
   const times = sources
     .filter(source => source.pending_entries > 0 || ['stale', 'failed'].includes(source.freshness))
     .map(source => source.watermark_at_ms)
@@ -3087,7 +3096,7 @@ function usageSnapshotText(coverage) {
   const pending = window.DevCoordinatorUsageLoading.pending(coverage);
   if (pending && snapshot.progress_total > 0 && Number(snapshot.progress_completed || 0) < Number(snapshot.progress_total)) {
     const percent = Math.min(100, Math.round((Number(snapshot.progress_completed || 0) / Number(snapshot.progress_total)) * 100));
-    return `Indexing usage cache · ${percent}%`;
+    return window.DevCoordinatorI18n.t('common.usageIndexingCache') + ` · ${percent}%`;
   }
   const through = usageThroughText(coverage);
   if (through) {
@@ -3097,8 +3106,8 @@ function usageSnapshotText(coverage) {
   }
   if (!snapshot.updated_at_ms) return (pending ? window.DevCoordinatorI18n.t("common.loading_usage_0134e9") : window.DevCoordinatorI18n.t("common.usage_unavailable_refresh_failed_a2ed62"));
   const saved = ago(new Date(snapshot.updated_at_ms).toISOString());
-  if (snapshot.refresh_failed) return 'Refresh failed; showing saved usage · ' + saved;
-  return (pending ? 'Updating saved usage · ' : 'Usage snapshot · ') + saved;
+  const message = snapshot.refresh_failed ? 'usageRefreshFailedSaved' : pending ? 'usageUpdatingSaved' : 'usageSavedAt';
+  return window.DevCoordinatorI18n.t('common.' + message, { time: saved });
 }
 
 function usageRebuildProgress(coverage) {
@@ -3107,8 +3116,11 @@ function usageRebuildProgress(coverage) {
   const completed = Number(snapshot?.progress_completed || 0);
   if (!snapshot || !Number.isFinite(total) || total <= 0 || completed >= total) return '';
   const percent = Math.min(100, Math.max(0, Math.round((completed / total) * 100)));
-  const stage = String(snapshot.progress_stage || 'usage cache').replaceAll('_', ' ');
-  return `<div class="usage-rebuild-progress" role="status" aria-live="polite"><div class="usage-rebuild-progress-head"><strong>Rebuilding usage cache</strong><span>${esc(stage)}</span><b>${percent}%</b></div><progress max="${total}" value="${Math.min(completed, total)}">${percent}%</progress><small>${window.DevCoordinatorI18n.formatted('number', completed)} / ${window.DevCoordinatorI18n.formatted('number', total)} records</small></div>`;
+  const stage = snapshot.progress_stage === 'source_read' ? usageMessage('readingSource')
+    : snapshot.progress_stage === 'token_observations' ? usageMessage('readingTokens')
+    : snapshot.progress_stage && snapshot.progress_stage !== 'cache_refresh'
+      ? esc(String(snapshot.progress_stage).replaceAll('_', ' ')) : '';
+  return `<div class="usage-rebuild-progress" role="status" aria-live="polite"><div class="usage-rebuild-progress-head"><strong>${usageMessage('rebuildingCache')}</strong><span>${stage}</span><b>${percent}%</b></div><progress max="${total}" value="${Math.min(completed, total)}">${percent}%</progress><small>${window.DevCoordinatorI18n.markup('usage.cacheRecords', { done: completed, total })}</small></div>`;
 }
 
 function usageViewIdentity() {
@@ -3120,7 +3132,8 @@ function usageRefreshContext(waiting) {
   const opened = ['.progress-exact'].filter((selector) => main.querySelector(selector)?.open);
   const focus = document.activeElement;
   const attribute = focus?.hasAttribute('data-progress-period') ? 'data-progress-period'
-    : focus?.hasAttribute('data-codex-range') ? 'data-codex-range' : null;
+    : focus?.hasAttribute('data-codex-range') ? 'data-codex-range'
+    : focus?.hasAttribute('data-usage-worktree-scope-toggle') ? 'data-usage-worktree-scope-toggle' : null;
   const value = attribute ? focus.getAttribute(attribute) : null;
   return () => {
     for (const selector of opened) { const details = main.querySelector(selector); if (details) details.open = true; }
@@ -3168,11 +3181,30 @@ function usageWorktreeRequest(repositoryId) {
 function usageWorktreeScopeMarkup(scope) {
   if (!scope) return '';
   const selected = new Set(scope.selectedIds);
-  const label = scope.allSelected ? 'All worktrees' : `${scope.selectedIds.length} worktree${scope.selectedIds.length === 1 ? '' : 's'} selected`;
-  return `<div class="usage-worktree-scope"><button type="button" class="usage-worktree-scope-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="usage-worktree-scope-popover" data-usage-worktree-scope-toggle>${esc(`Worktree scope · ${label}`)}</button><div class="usage-worktree-scope-popover" id="usage-worktree-scope-popover" role="dialog" aria-label="Worktree scope" tabindex="-1" hidden><strong>Worktree scope</strong><p>Select all checkouts for a consolidated repository total, or choose a subset. Separate totals are available only when Codex has worktree-level attribution.</p><div class="usage-worktree-scope-list"><label class="usage-worktree-option usage-worktree-all"><input type="checkbox" data-usage-worktree-all ${scope.allSelected ? 'checked' : ''}><span><strong>All worktrees</strong><small>${scope.worktrees.length} registered checkouts · consolidated repository total</small></span></label>${scope.worktrees.map((worktree) => `<label class="usage-worktree-option" title="${esc(worktree.worktree_path)}"><input type="checkbox" data-usage-worktree-id="${esc(worktree.worktree_id)}" ${selected.has(worktree.worktree_id) ? 'checked' : ''}><span><strong>${esc(worktree.label)}</strong><small>${worktree.available === true ? 'Attributed total available' : 'Separate total unavailable'} · ${esc(worktree.worktree_path)}</small></span></label>`).join('')}</div><div class="usage-worktree-scope-actions"><button type="button" class="btn btn-small" data-usage-worktree-clear>Clear</button><button type="button" class="btn btn-small btn-primary" data-usage-worktree-apply>Apply</button></div></div></div>`;
+  const { t, markup, computedAttribute, computedMarkup } = window.DevCoordinatorI18n;
+  const title = () => t('usage.treeScope');
+  const label = () => scope.allSelected ? t('usage.treeAll') : t('usage.treeSelected', { count: selected.size });
+  return `<div class="usage-worktree-scope">
+    <button type="button" class="usage-worktree-scope-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="usage-worktree-scope-popover" data-usage-worktree-scope-toggle>${computedMarkup(() => [title(), label()].join(' · '))}</button>
+    <div class="usage-worktree-scope-popover" id="usage-worktree-scope-popover" role="dialog" aria-label="${esc(title())}" ${computedAttribute('aria-label', title)}
+      data-ui-contextual-overlay="The temporary worktree selector covers the underlying usage totals while choosing copies" tabindex="-1" hidden>
+      <strong data-ui-continuation-anchor>${usageMessage('treeScope')}</strong><p>${usageMessage('treeHelp')}</p>
+      <div class="usage-worktree-scope-list">
+        <label class="usage-worktree-option usage-worktree-all"><input type="checkbox" data-usage-worktree-all ${scope.allSelected ? 'checked' : ''}>
+          <span><strong>${usageMessage('treeAll')}</strong><small>${markup('usage.treeRegistered', { count: scope.worktrees.length })}</small></span></label>
+        ${scope.worktrees.map(worktree => `<label class="usage-worktree-option" title="${esc(worktree.worktree_path)}">
+          <input type="checkbox" data-usage-worktree-id="${esc(worktree.worktree_id)}" ${selected.has(worktree.worktree_id) ? 'checked' : ''}>
+          <span><strong>${esc(worktree.label)}</strong><small>${usageMessage(worktree.available === true ? 'treeDetail' : 'treeNoDetail')} · ${esc(worktree.worktree_path)}</small></span></label>`).join('')}
+      </div>
+      <div class="usage-worktree-scope-actions">
+        <button type="button" class="btn btn-small" data-usage-worktree-clear>${usageMessage('treeClear')}</button>
+        <button type="button" class="btn btn-small btn-primary" data-usage-worktree-apply>${usageMessage('treeApply')}</button>
+      </div>
+    </div>
+  </div>`;
 }
 
-function bindUsageWorktreeScope(root, repositoryId, scope) {
+function bindUsageWorktreeScope(root, repositoryId, scope, saved) {
   if (!scope) return;
   const control = $('.usage-worktree-scope', root);
   const toggle = $('[data-usage-worktree-scope-toggle]', root);
@@ -3190,19 +3222,62 @@ function bindUsageWorktreeScope(root, repositoryId, scope) {
     if (restoreFocus) toggle.focus();
   };
   const outside = (event) => { if (!control.contains(event.target)) close(false); };
-  const open = () => { draft = new Set(state.usageWorktreeSelection.get(repositoryId) || scope.selectedIds); refreshChecks(); popover.hidden = false; toggle.setAttribute('aria-expanded', 'true'); document.addEventListener('pointerdown', outside, true); popover.focus({ preventScroll: true }); };
+  const controls = () => [popover, ...popover.querySelectorAll('input, button')];
+  const list = $('.usage-worktree-scope-list', popover);
+  const open = (prior) => {
+    draft = prior?.draft ?? new Set(state.usageWorktreeSelection.get(repositoryId) || scope.selectedIds);
+    refreshChecks();
+    popover.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    document.addEventListener('pointerdown', outside, { capture: true, signal: viewAbort.signal });
+    list.scrollTop = prior?.scrollTop ?? 0;
+    controls()[prior?.focusIndex ?? 0]?.focus({ preventScroll: true });
+    // Keep Apply in reach on short screens without pulling the user back
+    // when an in-flight refresh restores an existing dialog.
+    if (!prior) popover.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  };
   toggle.addEventListener('click', () => popover.hidden ? open() : close(true));
   all.addEventListener('change', () => { draft = all.checked ? new Set(scope.worktrees.map((worktree) => worktree.worktree_id)) : new Set(); refreshChecks(); });
   popover.querySelectorAll('[data-usage-worktree-id]').forEach((input) => input.addEventListener('change', () => { if (input.checked) draft.add(input.dataset.usageWorktreeId); else draft.delete(input.dataset.usageWorktreeId); refreshChecks(); }));
   $('[data-usage-worktree-clear]', popover).addEventListener('click', () => { draft.clear(); refreshChecks(); });
-  $('[data-usage-worktree-apply]', popover).addEventListener('click', () => { state.usageWorktreeSelection.set(repositoryId, [...draft]); state.usageWorktreeAllSelection.set(repositoryId, draft.size === scope.worktrees.length); close(true); void viewCodexUsage(repositoryId); });
-  popover.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); close(true); } });
+  $('[data-usage-worktree-apply]', popover).addEventListener('click', async () => {
+    state.usageWorktreeSelection.set(repositoryId, [...draft]);
+    state.usageWorktreeAllSelection.set(repositoryId, draft.size === scope.worktrees.length);
+    close(true);
+    // Cancel outstanding reads for the previous selection, including its
+    // pending refresh. The route and period can be identical for both.
+    const updated = render();
+    const signal = viewAbort.signal;
+    await updated;
+    if (!signal.aborted && document.activeElement === document.body) {
+      $('[data-usage-worktree-scope-toggle]', root)?.focus({ preventScroll: true });
+    }
+  });
+  popover.addEventListener('keydown', event => {
+    if (event.key === 'Escape' || event.key === 'Tab' && event.shiftKey && (event.target === popover || event.target === all)) {
+      event.preventDefault();
+      close(true);
+    }
+  });
+  control.addEventListener('focusout', event => {
+    if (event.relatedTarget && !control.contains(event.relatedTarget)) close();
+  });
+  if (saved) open(saved);
+  // A continuation reuses this exact repository list. Read the draft when
+  // it finishes so edits made while the response was in flight survive.
+  return () => {
+    if (popover.hidden || !popover.isConnected) return null;
+    const snapshot = { draft, focusIndex: controls().indexOf(document.activeElement), scrollTop: list.scrollTop };
+    close();
+    return snapshot;
+  };
 }
 
 function usageWorktreeUnavailable(scope) {
-  if (scope?.empty) return '<section class="usage-worktree-unavailable" role="status"><strong>No worktrees selected</strong><p>Select a worktree to view its usage.</p></section>';
   if (!scope?.unavailable) return '';
-  return '<section class="usage-worktree-unavailable" role="status"><strong>Worktree-specific usage unavailable</strong><p>Codex currently records this repository at its common Git root, so separate totals for the selected worktrees cannot be proven. Select all worktrees to view the consolidated repository total.</p></section>';
+  return `<section class="usage-worktree-unavailable" role="status">
+    <strong data-ui-continuation-anchor>${scope.empty ? usageMessage('treeNone') : window.DevCoordinatorI18n.markup('common.usageTreeUnavailable')}</strong>
+    <p>${usageMessage(scope.empty ? 'treeChoose' : 'treeWhy')}</p></section>`;
 }
 
 const usageRefreshTimers = new Map();
@@ -3238,12 +3313,19 @@ function continueUsageRefresh(coverages, refresh, waiting) {
   usageRefreshTimers.set(identity, { timer, controller });
 }
 
+function worktreeCoverageGap(coverage) {
+  const keys = Object.keys(coverage?.unavailable_reasons || {});
+  return coverage?.state === 'unavailable' && keys.length > 0
+    && keys.every(key => ['worktree_mapping_unavailable', 'worktree_attribution_unavailable'].includes(key));
+}
+
 function coverageKind(value) {
   const coverage = value && typeof value === 'object' ? value : null;
   const stateName = coverage?.state || value;
   if (coverage && window.DevCoordinatorUsageLoading.pending(coverage)) return 'indexing';
   if (coverage?.snapshot?.refresh_failed) return coverage.snapshot.updated_at_ms ? 'warn' : 'bad';
   if (coverage?.unavailable_reasons?.indexing) return 'indexing';
+  if (worktreeCoverageGap(coverage)) return 'setup';
   if (stateName === 'unavailable' && Object.keys(coverage?.unavailable_reasons || {}).length && Object.keys(coverage.unavailable_reasons).every(reason => ['mapping_pending', 'mapping_unavailable'].includes(reason))) {
     return 'setup';
   }
@@ -3254,12 +3336,13 @@ function coverageKind(value) {
 function coverageText(coverage, compact = false) {
   const pending = window.DevCoordinatorUsageLoading.pending(coverage);
   if (coverage.unavailable_reasons?.detail_unavailable) {
-    return window.DevCoordinatorI18n.t(pending ? 'common.usageLoadingDetails' : 'usage.detailsFailed');
+    return window.DevCoordinatorI18n.t(pending ? 'common.usageLoadingDetails' : 'common.usageDetailsFailed');
   }
   if (pending || coverage.snapshot?.refresh_failed) {
     if (!coverage.snapshot?.updated_at_ms) return (pending ? window.DevCoordinatorI18n.t("common.loading_usage_0134e9") : window.DevCoordinatorI18n.t("common.usage_refresh_failed_51e310"));
     return (coverage.snapshot.refresh_failed ? window.DevCoordinatorI18n.t("common.saved_usage_refresh_failed_c2c289") : window.DevCoordinatorI18n.t("common.saved_usage_updating_35ffa5"));
   }
+  if (worktreeCoverageGap(coverage)) return window.DevCoordinatorI18n.t('common.usageTreeUnavailable');
   const configured = Number(coverage.configured_collectors || 0);
   const included = Number(coverage.contributing_collectors || 0);
   if (coverage.unavailable_reasons?.indexing) return window.DevCoordinatorI18n.t("common.updating_usage_data_c2a58f");
@@ -3287,6 +3370,9 @@ function coverageText(coverage, compact = false) {
 function coverageExplanation(coverage) {
   const introduction = window.DevCoordinatorI18n.t("common.a_codex_environment_is_a_separately_configured_l_2a80d8");
   if (coverage.unavailable_reasons?.detail_unavailable) return coverageText(coverage);
+  if (worktreeCoverageGap(coverage) && !coverage.snapshot?.refresh_failed && !window.DevCoordinatorUsageLoading.pending(coverage)) {
+    return window.DevCoordinatorI18n.t('usage.treeWhy');
+  }
   if (window.DevCoordinatorUsageLoading.pending(coverage) && coverage.state === 'unavailable') {
     return introduction + ' ' + coverageText(coverage);
   }
@@ -3324,12 +3410,13 @@ function coverageMark(coverage, compact = false) {
   return `<span class="usage-coverage-mark ${coverageKind(coverage)}"><i aria-hidden="true"></i>${window.DevCoordinatorI18n.computedMarkup(() => coverageText(coverage, compact))}</span>${coverage.snapshot?.updated_at_ms ? `<small class="muted">Saved ${window.DevCoordinatorI18n.computedMarkup(() => ago(new Date(coverage.snapshot.updated_at_ms).toISOString()))}</small>` : ''}`;
 }
 
-function coverageHint(coverage) {
+function coverageHint(coverage, scope) {
   const hintId = 'usage-coverage-hint';
   const titleId = `${hintId}-title`;
-  const state = coverageKind(coverage);
-  const summary = coverageText(coverage);
-  return `<div class="usage-coverage-line"><span class="usage-coverage-indicator ${state}" title="${esc(summary)}" aria-hidden="true"></span><button type="button" class="usage-coverage-hint-toggle" aria-label="${esc(summary)}" aria-haspopup="dialog" aria-expanded="false" aria-controls="${hintId}" data-usage-coverage-hint-toggle data-i18n-attrs='{"aria-label":"usage.explain_codex_usage_data_completeness_63247d"}'>${planIcon('info-circle')}</button><div class="usage-coverage-popover" id="${hintId}" role="dialog" aria-labelledby="${titleId}" tabindex="-1" data-ui-allow-overlap="Open information hint intentionally overlays dashboard content" data-ui-contextual-overlay="Open usage explanation overlays dashboard content while its dialog is focused" hidden><strong id="${titleId}" data-ui-continuation-anchor><span data-i18n="usage.about_codex_environments_4a2e3e">About Codex environments</span></strong><p>${window.DevCoordinatorI18n.computedMarkup(() => coverageExplanation(coverage))}</p></div></div>`;
+  const state = scope?.empty ? 'setup' : coverageKind(coverage);
+  const summary = () => scope?.empty ? window.DevCoordinatorI18n.t('usage.treeNone') : coverageText(coverage);
+  const worktrees = scope?.empty || (state === 'setup' && worktreeCoverageGap(coverage));
+  return `<div class="usage-coverage-line"><span class="usage-coverage-indicator ${state}" title="${esc(summary())}" ${window.DevCoordinatorI18n.computedAttribute('title', summary)} aria-hidden="true"></span><button type="button" class="usage-coverage-hint-toggle" aria-label="${esc(window.DevCoordinatorI18n.t('usage.explain_codex_usage_data_completeness_63247d'))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="${hintId}" data-usage-coverage-hint-toggle data-i18n-attrs='{"aria-label":"usage.explain_codex_usage_data_completeness_63247d"}'>${planIcon('info-circle')}</button><div class="usage-coverage-popover" id="${hintId}" role="dialog" aria-labelledby="${titleId}" tabindex="-1" data-ui-allow-overlap="Open information hint intentionally overlays dashboard content" data-ui-contextual-overlay="Open usage explanation overlays dashboard content while its dialog is focused" hidden><strong id="${titleId}" data-ui-continuation-anchor>${usageMessage(worktrees ? 'treeScope' : 'about_codex_environments_4a2e3e')}</strong><p>${scope?.empty ? usageMessage('treeChoose') : window.DevCoordinatorI18n.computedMarkup(() => coverageExplanation(coverage))}</p></div></div>`;
 }
 
 function bindCoverageHint(root = main) {
@@ -3391,15 +3478,11 @@ function usagePhaseChart(series, totalCost = null) {
     let y = top + ih;
     const pointTokens = Number(point.total_tokens || 0);
     const proportionalCost = overallCost != null && allTokens > 0 ? overallCost * pointTokens / allTokens : null;
-    const bucket = utcBucket(point.bucket_start_ms, true);
-    const estimate = proportionalCost == null ? 'cost unavailable'
-      : `${window.DevCoordinatorI18n.number(proportionalCost, { style: 'currency', currency: 'USD' })} proportional estimate`;
     return USAGE_PHASES.map((phase) => {
       const value = Number(point.phases?.[phase] || 0);
       if (!value) return '';
       const h = (value / roundedMax) * ih; y -= h;
-      const tooltip = `${bucket} · ${window.DevCoordinatorI18n.t("common.phase_" + phase)} · ${window.DevCoordinatorI18n.number(value)} tokens · ${estimate}`;
-      return `<rect tabindex="0" role="button" data-usage-chart-point="${index}" data-usage-chart-start="${point.bucket_start_ms}" data-usage-chart-phase="${esc(phase)}" data-usage-chart-tokens="${value}" data-usage-chart-total="${pointTokens}" data-usage-chart-cost="${proportionalCost == null ? '' : proportionalCost}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${Math.max(.5, h).toFixed(2)}" class="usage-phase-${phase}"><title>${esc(tooltip)}</title></rect>`;
+      return `<rect tabindex="0" role="button" data-usage-chart-point="${index}" data-usage-chart-start="${point.bucket_start_ms}" data-usage-chart-phase="${esc(phase)}" data-usage-chart-tokens="${value}" data-usage-chart-total="${pointTokens}" data-usage-chart-cost="${proportionalCost == null ? '' : proportionalCost}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${Math.max(.5, h).toFixed(2)}" class="usage-phase-${phase}"><title></title></rect>`;
     }).join('');
   }).join('');
   const labelEvery = Math.max(1, Math.ceil(series.length / 8));
@@ -3409,7 +3492,16 @@ function usagePhaseChart(series, totalCost = null) {
     return `<text x="${x.toFixed(2)}" y="${height - 13}" text-anchor="middle">${esc(utcBucket(point.bucket_start_ms, index === 0))}</text>`;
   }).join('');
   const chartLabel = window.DevCoordinatorI18n.t("usage.provider_reported_total_tokens_by_work_phase_d1895d");
-  return `<div class="usage-chart-scroll" aria-label="${esc(chartLabel)}"><svg class="usage-phase-chart" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="usage-chart-title usage-chart-desc"><title id="usage-chart-title" data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</title><desc id="usage-chart-desc" data-i18n="usage.stacked_utc_time_buckets_exact_values_are_listed_993096">Stacked UTC time buckets. Exact values are listed after the charts.</desc>${grid}${bars}${labels}<text x="4" y="${top + 3}" class="usage-axis-title" data-i18n="usage.tokens_a039df">Tokens</text></svg><div class="usage-chart-tooltip" data-usage-chart-tooltip role="status" hidden></div></div>`;
+  return `<div class="usage-chart-scroll" aria-label="${esc(chartLabel)}" data-i18n-attrs='{"aria-label":"usage.provider_reported_total_tokens_by_work_phase_d1895d"}'><svg class="usage-phase-chart" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="usage-chart-title usage-chart-desc"><title id="usage-chart-title" data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</title><desc id="usage-chart-desc" data-i18n="usage.stacked_utc_time_buckets_exact_values_are_listed_993096">Stacked UTC time buckets. Exact values are listed after the charts.</desc>${grid}${bars}${labels}<text x="4" y="${top + 3}" class="usage-axis-title" data-i18n="usage.tokens_a039df">Tokens</text></svg><div class="usage-chart-tooltip" data-usage-chart-tooltip role="status" hidden></div></div>`;
+}
+
+function usageBarTitle(point) {
+  const { t, number, locale } = window.DevCoordinatorI18n;
+  const bucket = utcBucket(Number(point.usageChartStart), true);
+  const tokens = number(Number(point.usageChartTokens)) + ' ' + t('common.label_tokens').toLocaleLowerCase(locale);
+  const estimate = point.usageChartCost === '' ? t('usage.costUnavailable')
+    : number(Number(point.usageChartCost), { style:'currency', currency:'USD' }) + ' ' + t('usage.proportional');
+  return [bucket, t('common.phase_' + point.usageChartPhase), tokens, estimate].join(' · ');
 }
 
 function bindUsageChartTooltip(root) {
@@ -3418,19 +3510,25 @@ function bindUsageChartTooltip(root) {
   if (!chart || !tooltip) return;
   const show = (point) => {
     const index = Number(point.dataset.usageChartPoint);
-    const phase = point.dataset.usageChartPhase.replaceAll('_', ' ');
+    const phase = 'common.phase_' + point.dataset.usageChartPhase;
     const tokens = Number(point.dataset.usageChartTokens || 0);
     const total = Number(point.dataset.usageChartTotal || 0);
     const cost = point.dataset.usageChartCost === '' ? null : Number(point.dataset.usageChartCost);
     const rect = point.getBoundingClientRect();
     const box = chart.getBoundingClientRect();
-    tooltip.innerHTML = `<strong>${esc(phase)}</strong><span>${esc(utcBucket(Number(point.dataset.usageChartStart), true))} · bucket ${index + 1}</span><dl><div><dt>Phase tokens</dt><dd>${window.DevCoordinatorI18n.formatted('number', tokens)}</dd></div><div><dt>Bucket tokens</dt><dd>${window.DevCoordinatorI18n.formatted('number', total)}</dd></div><div><dt>Estimated cost</dt><dd>${cost == null ? '—' : esc(costAmount({ estimated_usd_micros: Math.round(cost * 1000000), status: 'partial' }))}</dd></div></dl><small>Proportional API-equivalent allocation · hover or focus another bar</small>`;
+    tooltip.innerHTML = `<strong>${window.DevCoordinatorI18n.markup(phase)}</strong>
+      <span>${window.DevCoordinatorI18n.computedMarkup(() => utcBucket(Number(point.dataset.usageChartStart), true))} · ${usageMessage('bucket')} ${index + 1}</span>
+      <dl><div><dt>${usageMessage('phaseTokens')}</dt><dd>${window.DevCoordinatorI18n.formatted('number', tokens)}</dd></div>
+      <div><dt>${usageMessage('bucketTokens')}</dt><dd>${window.DevCoordinatorI18n.formatted('number', total)}</dd></div>
+      <div><dt>${usageMessage('estimatedCost')}</dt><dd>${cost == null ? '—' : usagePrice({ estimated_usd_micros: Math.round(cost * 1000000), status: 'partial' })}</dd></div></dl>
+      <small>${usageMessage('chartHelp')}</small>`;
     tooltip.hidden = false;
     const x = Math.max(8, Math.min(rect.left - box.left + rect.width / 2 - 110, box.width - 228));
     tooltip.style.left = `${x}px`;
     tooltip.style.top = `${Math.max(8, rect.top - box.top - tooltip.offsetHeight - 10)}px`;
   };
   chart.querySelectorAll('[data-usage-chart-point]').forEach((point) => {
+    window.DevCoordinatorI18n.bind(point.querySelector('title'), () => usageBarTitle(point.dataset));
     point.addEventListener('pointerenter', () => show(point));
     point.addEventListener('focus', () => show(point));
     point.addEventListener('click', () => show(point));
@@ -3441,18 +3539,24 @@ function bindUsageChartTooltip(root) {
   chart.addEventListener('pointerleave', () => { if (!chart.contains(document.activeElement)) tooltip.hidden = true; });
 }
 
-function usageMetric(label, value, detail = '') {
-  return `<div class="usage-metric"><div class="k">${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.label(label))}</div><div class="v">${esc(value)}</div>${detail ? `<div class="usage-metric-detail">${detail}</div>` : ''}</div>`;
+function usageMessage(key) {
+  return window.DevCoordinatorI18n.markup('usage.' + key);
+}
+
+function usageMetric(label, value, detail) {
+  const { computedMarkup } = window.DevCoordinatorI18n;
+  return `<div class="usage-metric"><div class="k">${window.DevCoordinatorI18n.markup(label)}</div>
+    <div class="v">${computedMarkup(value)}</div>${detail ? `<div class="usage-metric-detail">${computedMarkup(detail)}</div>` : ''}</div>`;
 }
 
 function costValue(cost) {
-  if (!cost || cost.estimated_usd_micros == null) return null;
+  if (!cost || cost.status === 'unavailable' || cost.estimated_usd_micros == null) return null;
   return Number(cost.estimated_usd_micros) / 1000000;
 }
 
 function costAmount(cost, options = {}) {
   const value = costValue(cost);
-  if (value == null || cost?.status === 'unavailable') return '—';
+  if (value == null) return '—';
   return window.DevCoordinatorI18n.number(value, {
     style: 'currency', currency: 'USD', minimumFractionDigits: value < 0.01 ? 4 : 2,
     maximumFractionDigits: value < 0.01 ? 4 : 2, ...options,
@@ -3460,24 +3564,24 @@ function costAmount(cost, options = {}) {
 }
 
 function costBasis(cost) {
-  if (!cost || cost.status === 'unavailable') return 'API-equivalent estimate unavailable';
-  return cost.status === 'partial' ? 'API-equivalent estimate · partial rate coverage' : 'API-equivalent estimate';
+  const { t } = window.DevCoordinatorI18n;
+  if (!cost || cost.status === 'unavailable') return t('usage.noEstimate');
+  const label = t('usage.label_api_equivalent_estimate');
+  return cost.status === 'partial' ? label + ' · ' + t('usage.partialRates') : label;
 }
 
-function costRateCardLabel(cost) {
-  const refs = Array.isArray(cost?.rate_card_refs) ? cost.rate_card_refs.filter(Boolean) : [];
-  return refs.length ? refs.join(', ') : (cost?.rate_card_ref || 'rate card unavailable');
+function usageCostStatus(cost, unavailable) {
+  if (cost?.status === 'complete') return 'common.status_complete';
+  if (cost?.status === 'partial') return 'common.status_partial';
+  return unavailable;
 }
 
-function costComponents(cost) {
-  if (!cost) return '';
-  const parts = [
-    ['Input', cost.input_usd_micros],
-    ['Cache read', cost.cached_input_usd_micros],
-    ['Cache write', cost.cache_write_usd_micros],
-    ['Output', cost.output_usd_micros],
-  ].filter(([, value]) => value != null).map(([label, value]) => `${label} ${costAmount({ ...cost, estimated_usd_micros: value })}`);
-  return parts.join(' · ');
+function usagePrice(cost) {
+  return window.DevCoordinatorI18n.computedMarkup(() => costAmount(cost));
+}
+
+function usageShare(share) {
+  return share == null ? '—' : window.DevCoordinatorI18n.formatted('percent', share / 100, { minimumFractionDigits:1 });
 }
 
 function activityRows(data) {
@@ -3487,10 +3591,16 @@ function activityRows(data) {
     if (row && !first.includes(row)) first.push(row);
   }
   if (!first.length) return "<p class=\"muted\"><span data-i18n=\"usage.no_classified_token_activity_in_this_window_f460d0\">No classified token activity in this window.</span></p>";
-  return `<div class="usage-activity-table" role="table" aria-label="Activity breakdown" data-i18n-attrs='{"aria-label":"usage.activity_breakdown_7ebc89"}'><div class="usage-activity-head" role="row"><span><span data-i18n="usage.work_activity_bf3178">Work activity</span></span><span><span data-i18n="usage.total_tokens_e7601c">Total tokens</span></span><span>API-equivalent estimate</span><span>%</span></div>${first.map((row) => {
-    const label = window.DevCoordinatorI18n.activity(row.activity);
+  return `<div class="usage-activity-table" role="table" aria-label="Activity breakdown" data-i18n-attrs='{"aria-label":"usage.activity_breakdown_7ebc89"}'><div class="usage-activity-head" role="row">
+    <span role="columnheader">${usageMessage('work_activity_bf3178')}</span>
+    <span role="columnheader">${usageMessage('total_tokens_e7601c')}</span>
+    <span role="columnheader">${usageMessage('label_api_equivalent_estimate')}</span>
+    <span role="columnheader">%</span></div>${first.map((row) => {
     const percent = row.share == null ? null : row.share * 100;
-    return `<div class="usage-activity-row" role="row"><span class="usage-activity-name"><i class="usage-phase-${esc(row.phase)}" aria-hidden="true"></i>${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.activity(row.activity))}</span><span class="usage-activity-bar"><i class="usage-phase-${esc(row.phase)}" style="width:${Math.max(1, percent || 0).toFixed(1)}%"></i></span><strong title="" ${window.DevCoordinatorI18n.computedAttribute("title", () => Number(row.total_tokens).toLocaleString(window.DevCoordinatorI18n.locale))}>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })}</strong><strong class="usage-cost-value" title="${esc(costBasis(row.cost))}">${esc(costAmount(row.cost))}</strong><span>${percent == null ? '—' : `${percent.toFixed(1)}%`}</span></div>`;
+    return `<div class="usage-activity-row" role="row"><span role="rowheader" class="usage-activity-name"><i class="usage-phase-${esc(row.phase)}" aria-hidden="true"></i>${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.activity(row.activity))}</span><span aria-hidden="true" class="usage-activity-bar"><i class="usage-phase-${esc(row.phase)}" style="width:${(percent > 0 ? Math.min(100, Math.max(1, percent)) : 0).toFixed(1)}%"></i></span>
+      <strong role="cell" title="" ${window.DevCoordinatorI18n.computedAttribute("title", () => window.DevCoordinatorI18n.number(row.total_tokens))}>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })}</strong>
+      <strong role="cell" class="usage-cost-value" title="${esc(costBasis(row.cost))}" ${window.DevCoordinatorI18n.computedAttribute('title', () => costBasis(row.cost))}>${usagePrice(row.cost)}</strong>
+      <span role="cell">${usageShare(percent)}</span></div>`;
   }).join('')}</div>`;
 }
 
@@ -3506,29 +3616,71 @@ function usageUnavailableSummary(coverage) {
 }
 
 function outcomeCostPulse(data) {
+  const { markup, computedMarkup, formatted } = window.DevCoordinatorI18n;
   const rows = [...(data.outcomes || [])].sort((a, b) => (b.cost?.estimated_usd_micros || 0) - (a.cost?.estimated_usd_micros || 0)).slice(0, 8);
-  if (!rows.length) return '<p class="muted">No outcome-attributed cost measurements are available in this window.</p>';
-  return `<section class="usage-outcome-pulse"><div class="usage-section-title"><div><h2>Outcome cost pulse</h2><p class="muted">Outcomes ranked by API-equivalent estimate from provider-reported usage.</p></div><details class="usage-cost-basis"><summary>Rate-card basis</summary><p>Standard public API rates are used for an API-equivalent estimate. This is operational insight, not a bill or subscription summary.</p></details></div><div class="tablewrap"><table><thead><tr><th>#</th><th>Outcome</th><th>Tokens</th><th>API-equivalent estimate</th><th>Coverage</th><th>Share</th></tr></thead><tbody>${rows.map((row, index) => { const share = data.totals?.total_tokens ? (Number(row.total_tokens) / Number(data.totals.total_tokens) * 100) : null; return `<tr><td>${index + 1}</td><td class="wrap"><strong>${esc(row.title || row.outcome_id)}</strong></td><td>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })}</td><td><strong>${esc(costAmount(row.cost))}</strong><small class="muted">${esc(costBasis(row.cost))}</small></td><td>${row.cost?.status === 'complete' ? '<span class="badge ok">Complete</span>' : row.cost?.status === 'partial' ? '<span class="badge warn">Partial</span>' : '<span class="badge">Unavailable</span>'}</td><td>${share == null ? '—' : `${share.toFixed(1)}%`}</td></tr>`; }).join('')}</tbody></table></div></section>`;
+  if (!rows.length) {
+    const status = data.outcomes ? usageMessage('noOutcomeCosts')
+      : usageMessage('costByOutcome') + ' · ' + markup('common.unavailable');
+    return `<p class="muted">${status}</p>`;
+  }
+  return `<section class="usage-outcome-pulse"><div class="usage-section-title">
+    <div><h2>${usageMessage('costByOutcome')}</h2><p class="muted">${usageMessage('outcomeRanking')}</p></div>
+    <details class="usage-cost-basis"><summary>${usageMessage('priceBasis')}</summary><p>${usageMessage('estimateMethod')}</p></details>
+    </div><div class="tablewrap"><table>
+    <thead><tr><th>#</th><th>${usageMessage('outcome')}</th><th>${markup('common.label_tokens')}</th>
+      <th>${usageMessage('label_api_equivalent_estimate')}</th><th>${usageMessage('costCoverage')}</th><th>${usageMessage('share')}</th></tr></thead>
+    <tbody>${rows.map((row, index) => {
+      const share = data.totals?.total_tokens ? Number(row.total_tokens) / Number(data.totals.total_tokens) * 100 : null;
+      const tone = row.cost?.status === 'complete' ? 'ok' : row.cost?.status === 'partial' ? 'warn' : '';
+      return `<tr><td>${index + 1}</td><td class="wrap"><strong>${esc(row.title || row.outcome_id)}</strong></td>
+        <td>${formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })}</td>
+        <td><strong>${usagePrice(row.cost)}</strong><small class="muted">${computedMarkup(() => costBasis(row.cost))}</small></td>
+        <td><span class="badge ${tone}">${markup(usageCostStatus(row.cost, 'common.unavailable'))}</span></td>
+        <td>${usageShare(share)}</td></tr>`;
+    }).join('')}</tbody></table></div></section>`;
 }
 
-function modelCostPulse(data) {
-  const rows = [...(data.models || [])]
+function usageModelDetail(row) {
+  const { markup, formatted, computedMarkup } = window.DevCoordinatorI18n;
+  const cost = row.cost || {};
+  const values = [
+    ['usage.total_tokens_e7601c', row.total_tokens],
+    ['usage.requests', row.model_requests],
+    ['usage.modelInput', cost.input_tokens],
+    ['common.cachedInput', cost.cached_input_tokens],
+    ['usage.modelOutput', cost.output_tokens],
+    ['usage.unknownSamples', cost.unknown_observations],
+  ];
+  return `<div class="usage-model-detail-body">
+    <div class="usage-model-detail-head"><strong data-ui-continuation-anchor>${esc(row.model)}</strong>
+      <span>${markup(usageCostStatus(row.cost, 'usage.noRates'))}</span></div>
+    <div class="usage-model-detail-total"><strong>${usagePrice(row.cost)}</strong><small>${markup('common.apiEquivalentUsd')}</small></div>
+    <dl>${values.map(([id, value]) => `<div><dt>${markup(id)}</dt><dd>${formatted('number', value)}</dd></div>`).join('')}</dl>
+    <p class="muted">${computedMarkup(() => costBasis(row.cost))}${cost.rate_card_refs?.length ? ' · ' + esc(cost.rate_card_refs.join(', ')) : ''}</p>
+  </div>`;
+}
+
+function usageModelRows(data) {
+  return [...(data.models || [])]
     .sort((a, b) => (b.cost?.estimated_usd_micros || 0) - (a.cost?.estimated_usd_micros || 0)
       || Number(b.total_tokens || 0) - Number(a.total_tokens || 0))
     .slice(0, 8);
+}
+
+function modelCostPulse(data) {
+  const rows = usageModelRows(data);
   if (!rows.length) return '';
   const palette = ['var(--chart-blue)', 'var(--chart-teal)', 'var(--chart-violet)', 'var(--line-strong)'];
   const total = costValue(data.totals?.cost);
   const first = rows[0];
-  const detail = (row) => `<div class="usage-model-detail-body"><div class="usage-model-detail-head"><strong data-ui-continuation-anchor>${esc(row.model)}</strong><span>${row.cost?.status === 'complete' ? 'Complete estimate' : row.cost?.status === 'partial' ? 'Partial estimate' : 'No rate coverage'}</span></div><div class="usage-model-detail-total"><strong>${esc(costAmount(row.cost))}</strong><small>API-equivalent USD</small></div><dl><div><dt>Total tokens</dt><dd>${window.DevCoordinatorI18n.formatted('number', row.total_tokens)}</dd></div><div><dt>Requests</dt><dd>${window.DevCoordinatorI18n.formatted('number', row.model_requests)}</dd></div><div><dt>Input</dt><dd>${window.DevCoordinatorI18n.formatted('number', row.cost?.input_tokens)}</dd></div><div><dt>Cached input</dt><dd>${window.DevCoordinatorI18n.formatted('number', row.cost?.cached_input_tokens)}</dd></div><div><dt>Output</dt><dd>${window.DevCoordinatorI18n.formatted('number', row.cost?.output_tokens)}</dd></div><div><dt>Unknown observations</dt><dd>${window.DevCoordinatorI18n.formatted('number', row.cost?.unknown_observations)}</dd></div></dl><p class="muted">${esc(costBasis(row.cost))}${row.cost?.rate_card_refs?.length ? ` · ${esc(row.cost.rate_card_refs.join(', '))}` : ''}</p></div>`;
   const rowsMarkup = rows.map((row, index) => {
-    const knownCost = row.cost?.estimated_usd_micros != null;
-    const share = total != null && knownCost ? (Number(row.cost.estimated_usd_micros) / (total * 1000000) * 100) : null;
-    const bar = share == null ? 0 : Math.max(2, Math.min(100, share));
-    const status = row.cost?.status === 'complete' ? 'Complete' : row.cost?.status === 'partial' ? 'Partial' : 'Unpriced';
-    return `<button type="button" class="usage-model-row${index === 0 ? ' selected' : ''}" data-usage-model-index="${index}" aria-pressed="${index === 0}"><span class="usage-model-swatch" style="background:${palette[index % palette.length]}"></span><span class="usage-model-name"><strong>${esc(row.model)}</strong><small>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })} tokens · ${window.DevCoordinatorI18n.formatted('number', row.model_requests)} requests</small></span><span class="usage-model-bar"><i style="width:${bar.toFixed(1)}%"></i></span><strong class="usage-model-amount">${esc(costAmount(row.cost))}</strong><span class="usage-model-share">${share == null ? '—' : `${share.toFixed(1)}%`}</span><span class="badge ${status === 'Complete' ? 'ok' : status === 'Partial' ? 'warn' : ''}">${status}</span><span class="usage-model-chevron" aria-hidden="true">›</span></button>`;
+    const price = costValue(row.cost);
+    const share = total > 0 && price != null ? price / total * 100 : null;
+    const bar = share > 0 ? Math.max(2, Math.min(100, share)) : 0;
+    const tone = row.cost?.status === 'complete' ? 'ok' : row.cost?.status === 'partial' ? 'warn' : '';
+    return `<button type="button" class="usage-model-row${index === 0 ? ' selected' : ''}" data-usage-model-index="${index}" aria-pressed="${index === 0}"><span class="usage-model-swatch" style="background:${palette[index % palette.length]}"></span><span class="usage-model-name"><strong>${esc(row.model)}</strong><small>${window.DevCoordinatorI18n.formatted('number', row.total_tokens, { notation: 'compact', maximumFractionDigits: 1 })} ${usageMessage('tokens_a039df')} · ${window.DevCoordinatorI18n.formatted('number', row.model_requests)} ${usageMessage('requests')}</small></span><span class="usage-model-bar"><i style="width:${bar.toFixed(1)}%"></i></span><strong class="usage-model-amount">${usagePrice(row.cost)}</strong><span class="usage-model-share">${usageShare(share)}</span><span class="badge ${tone}">${window.DevCoordinatorI18n.markup(usageCostStatus(row.cost, 'usage.unpriced'))}</span><span class="usage-model-chevron" aria-hidden="true">›</span></button>`;
   }).join('');
-  return `<section class="usage-model-pulse" data-usage-model-ledger><div class="usage-section-title"><div><h2>Cost ledger by model</h2><p class="muted">Select a model to inspect token components, rate coverage, and request cost.</p></div><span class="muted">${rows.length} models</span></div><div class="usage-model-ledger-list">${rowsMarkup}</div><aside class="usage-model-detail" data-usage-model-detail tabindex="-1" aria-live="polite" aria-atomic="true">${detail(first)}</aside></section>`;
+  return `<section class="usage-model-pulse" data-usage-model-ledger><div class="usage-section-title"><div><h2>${usageMessage('modelCosts')}</h2><p class="muted">${usageMessage('selectModel')}</p></div><span class="muted">${usageMessage("models")} · ${rows.length}</span></div><div class="usage-model-ledger-list">${rowsMarkup}</div><aside class="usage-model-detail" data-usage-model-detail tabindex="-1" aria-live="polite" aria-atomic="true">${usageModelDetail(first)}</aside></section>`;
 }
 
 function bindUsageModelLedger(root, data) {
@@ -3536,10 +3688,7 @@ function bindUsageModelLedger(root, data) {
   if (!ledger) return;
   const detail = ledger.querySelector('[data-usage-model-detail]');
   const rows = [...ledger.querySelectorAll('[data-usage-model-index]')];
-  const models = [...(data.models || [])]
-    .sort((a, b) => (b.cost?.estimated_usd_micros || 0) - (a.cost?.estimated_usd_micros || 0)
-      || Number(b.total_tokens || 0) - Number(a.total_tokens || 0))
-    .slice(0, rows.length);
+  const models = usageModelRows(data);
   const render = (index) => {
     rows.forEach((row, rowIndex) => {
       const selected = rowIndex === index;
@@ -3548,8 +3697,7 @@ function bindUsageModelLedger(root, data) {
     });
     const model = models[index];
     if (!model || !detail) return;
-    const cost = model.cost || {};
-    detail.innerHTML = `<div class="usage-model-detail-body"><div class="usage-model-detail-head"><strong data-ui-continuation-anchor>${esc(model.model)}</strong><span>${cost.status === 'complete' ? 'Complete estimate' : cost.status === 'partial' ? 'Partial estimate' : 'No rate coverage'}</span></div><div class="usage-model-detail-total"><strong>${esc(costAmount(cost))}</strong><small>API-equivalent USD</small></div><dl><div><dt>Total tokens</dt><dd>${window.DevCoordinatorI18n.formatted('number', model.total_tokens)}</dd></div><div><dt>Requests</dt><dd>${window.DevCoordinatorI18n.formatted('number', model.model_requests)}</dd></div><div><dt>Input</dt><dd>${window.DevCoordinatorI18n.formatted('number', cost.input_tokens)}</dd></div><div><dt>Cached input</dt><dd>${window.DevCoordinatorI18n.formatted('number', cost.cached_input_tokens)}</dd></div><div><dt>Output</dt><dd>${window.DevCoordinatorI18n.formatted('number', cost.output_tokens)}</dd></div><div><dt>Unknown observations</dt><dd>${window.DevCoordinatorI18n.formatted('number', cost.unknown_observations)}</dd></div></dl><p class="muted">${esc(costBasis(cost))}${cost.rate_card_refs?.length ? ` · ${esc(cost.rate_card_refs.join(', '))}` : ''}</p></div>`;
+    detail.innerHTML = usageModelDetail(model);
     detail.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
   };
   rows.forEach((row, index) => row.addEventListener('click', () => render(index)));
@@ -3564,41 +3712,49 @@ function bindUsageModelLedger(root, data) {
 
 function timeRails(data) {
   const rows = [
-    ['Request-to-delivery wall', data.time.request_to_delivery],
-    ['Execution wall union', data.time.execution_wall],
-    ['Summed agent active', data.time.summed_agent_active],
+    ['common.label_request_to_delivery_wall', data.time.request_to_delivery],
+    ['common.label_execution_wall_union', data.time.execution_wall],
+    ['common.label_summed_agent_active', data.time.summed_agent_active],
   ];
   const max = Math.max(...rows.map(([, value]) => value.measured_ms), 1);
-  return `<div class="usage-rails">${rows.map(([label, value], index) => `<div class="usage-rail"><div><span>${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.label(label))}</span><strong>${window.DevCoordinatorI18n.computedMarkup(() => durationMs(value.measured_ms))}</strong></div><div class="usage-rail-track"><i class="usage-rail-${index}" style="width:${((value.measured_ms / max) * 100).toFixed(1)}%"></i></div>${value.unknown_intervals ? `<span class="muted">${window.DevCoordinatorI18n.markup("usage.unknownIntervals", { count: value.unknown_intervals })}</span>` : ''}</div>`).join('')}<p class="muted usage-time-note"><span data-i18n="usage.separate_measurements_they_are_not_added_togethe_329294">Separate measurements; they are not added together.</span></p></div>`;
+  return `<div class="usage-rails">${rows.map(([label, value], index) => `<div class="usage-rail"><div><span>${window.DevCoordinatorI18n.markup(label)}</span><strong>${window.DevCoordinatorI18n.computedMarkup(() => durationMs(value.unknown_intervals && !value.measured_ms ? null : value.measured_ms))}</strong></div><div class="usage-rail-track"><i class="usage-rail-${index}" style="width:${((value.measured_ms / max) * 100).toFixed(1)}%"></i></div>${value.unknown_intervals ? `<span class="muted">${window.DevCoordinatorI18n.markup("usage.unknownIntervals", { count: value.unknown_intervals })}</span>` : ''}</div>`).join('')}<p class="muted usage-time-note"><span data-i18n="usage.separate_measurements_they_are_not_added_togethe_329294">Separate measurements; they are not added together.</span></p></div>`;
 }
 
 function toolOutcomeRows(data) {
-  if (!data.tools.outcomes.length) return "<p class=\"muted\"><span data-i18n=\"usage.no_tool_outcomes_in_this_window_4f3fa4\">No tool outcomes in this window.</span></p>";
+  if (!data.tools.outcomes.length) {
+    const calls = data.totals.tool_calls;
+    const label = calls === 0 ? usageMessage('no_tool_outcomes_in_this_window_4f3fa4')
+      : window.DevCoordinatorI18n.markup('common.unavailable');
+    const count = calls == null || calls === 0 ? ''
+      : ` · ${usageMessage('tool_calls_da5122')} ${window.DevCoordinatorI18n.formatted('number', calls)}`;
+    return `<p class="muted">${label}${count}</p>`;
+  }
   const total = data.tools.outcomes.reduce((sum, row) => sum + row.count, 0);
   const order = ['completed', 'failed', 'interrupted', 'rejected', 'unknown'];
   const rows = [...data.tools.outcomes].sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
-  return `<div class="usage-outcomes">${rows.map((row) => `<div><span><i class="usage-outcome-${esc(row.outcome)}" aria-hidden="true"></i>${esc(row.outcome[0].toUpperCase() + row.outcome.slice(1))}</span><strong>${window.DevCoordinatorI18n.formatted('number', row.count)}</strong><span>${total ? `${((row.count / total) * 100).toFixed(1)}%` : '—'}</span></div>`).join('')}<div class="usage-outcome-total"><span><span data-i18n="usage.total_c9b3c3">Total</span></span><strong>${window.DevCoordinatorI18n.formatted('number', total)}</strong><span>${total ? '100%' : '—'}</span></div></div>`;
+  return `<div class="usage-outcomes">${rows.map((row) => `<div><span><i class="usage-outcome-${esc(row.outcome)}" aria-hidden="true"></i>${order.includes(row.outcome) ? usageMessage('tool_' + row.outcome) : esc(row.outcome)}</span><strong>${window.DevCoordinatorI18n.formatted('number', row.count)}</strong><span>${usageShare(total ? row.count / total * 100 : null)}</span></div>`).join('')}<div class="usage-outcome-total"><span><span data-i18n="usage.total_c9b3c3">Total</span></span><strong>${window.DevCoordinatorI18n.formatted('number', total)}</strong><span>${total ? window.DevCoordinatorI18n.formatted('percent', 1) : '—'}</span></div></div>`;
 }
 
 function usageMeasurements(data) {
   const { coverage, totals } = data;
-  const total = usageMetric('Total tokens', compactNumber(totals.total_tokens), 'Provider-reported');
+  const total = usageMetric('common.label_total_tokens', () => compactNumber(totals.total_tokens), () => window.DevCoordinatorI18n.t('usage.reportedByProvider'));
   const cache = totals.input_tokens > 0 && totals.cached_input_tokens != null && totals.cached_input_tokens >= 0 && totals.cached_input_tokens <= totals.input_tokens
-    ? `${((totals.cached_input_tokens / totals.input_tokens) * 100).toFixed(1)}%` : null;
-  const efficiency = usageMetric('Cache efficiency', cache ?? '—', 'Cached input / input tokens');
+    ? totals.cached_input_tokens / totals.input_tokens : null;
+  const efficiency = usageMetric('usage.label_cache_efficiency', () => window.DevCoordinatorI18n.percent(cache, { minimumFractionDigits: 1 }), () => window.DevCoordinatorI18n.t('usage.cachedRatio'));
   // Token summaries have no measured time buckets, costs or request counts.
   // Keep the breakdown when any source supplied a detailed report.
   const summaries = coverage.unavailable_reasons?.detail_unavailable;
   if (summaries > 0 && summaries === coverage.available_collectors) {
-    return `<div class="usage-metrics usage-token-summary" data-ui-verify-min-content-inset="12">${total}${cache ? efficiency : ''}</div>`;
+    return `<div class="usage-metrics usage-token-summary" data-ui-verify-min-content-inset="12">${total}${cache != null ? efficiency : ''}</div>`;
   }
-  return `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${total}${usageMetric('API-equivalent estimate', costAmount(totals.cost), costBasis(totals.cost))}${usageMetric('Model requests', compactNumber(totals.model_requests))}${efficiency}</div>
+  return `<div class="usage-metrics" data-ui-verify-min-content-inset="12">${total}${usageMetric('usage.label_api_equivalent_estimate', () => costAmount(totals.cost), () => costBasis(totals.cost))}${usageMetric('common.label_model_requests', () => compactNumber(totals.model_requests))}${efficiency}</div>
     <div class="usage-trend-row"><section class="usage-primary" data-ui-region="usage-primary-trend"><div class="usage-section-title"><h2><span data-i18n="usage.provider_reported_total_tokens_by_work_phase_d1895d">Provider-reported total tokens by work phase</span></h2></div>${phaseLegend()}${usagePhaseChart(data.series, data.totals.cost)}</section>${modelCostPulse(data)}</div>
     ${outcomeCostPulse(data)}
     <div class="usage-lower"><section><h2><span data-i18n="usage.activity_breakdown_7ebc89">Activity breakdown</span></h2>${activityRows(data)}</section><section><h2><span data-i18n="usage.time_breakdown_ca0aca">Time breakdown</span> <span class="muted"><span data-i18n="usage.separate_not_added_together_6dbbe5">(separate, not added together)</span></span></h2>${timeRails(data)}</section><section><h2><span data-i18n="usage.tool_outcomes_3a7a68">Tool outcomes</span></h2>${toolOutcomeRows(data)}</section></div>`;
 }
 
-const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null) => {
+const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null, readDraft = null) => {
+  const signal = viewAbort.signal;
   const waitForRefresh = loadedRepositories !== null;
   const identity = usageViewIdentity();
   const loading = currentUsageLoadingController();
@@ -3614,35 +3770,42 @@ const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null) => 
       throw error;
     }),
   ]);
+  if (signal.aborted || identity !== usageViewIdentity()) return;
   const scope = usageWorktreeScope(repositoryId, repositoryList, workspace.current()?.name || data.display_name);
   if (scope && data.worktree_scope) {
     const reported = new Map((data.worktree_scope.worktrees || []).map((row) => [row.worktree_id, row]));
     scope.worktrees = scope.worktrees.map((row) => ({ ...row, available: reported.get(row.worktree_id)?.available }));
-    scope.unavailable = scope.empty || Boolean(data.worktree_scope.selected_worktree_ids && !data.worktree_scope.attribution_available);
+    const ids = data.worktree_scope.selected_worktree_ids;
+    const returned = new Set(ids ?? []);
+    const matches = returned.size === scope.selectedIds.length && scope.selectedIds.every(id => returned.has(id));
+    if (ids != null || !scope.allSelected) {
+      scope.unavailable = scope.empty || !matches || !data.worktree_scope.attribution_available
+        || data.worktree_scope.include_unassigned !== false;
+    }
   }
-  if (identity !== usageViewIdentity()) return;
   const restore = usageRefreshContext(waitForRefresh);
+  const draft = readDraft?.();
   const pending = window.DevCoordinatorUsageLoading.pending(data.coverage);
   const noMeasurements = data.coverage.state === 'unavailable' && data.totals.total_tokens == null;
   const showMeasurements = !scope?.unavailable && !noMeasurements;
-  const caption = data.coverage.unavailable_reasons?.detail_unavailable
+  const caption = () => data.coverage.unavailable_reasons?.detail_unavailable
     ? [usageThroughText(data.coverage), !pending && coverageText(data.coverage)].filter(Boolean).join(' · ')
     : noMeasurements && (pending || !data.coverage.snapshot?.refresh_failed) ? ''
     : data.coverage.snapshot ? usageSnapshotText(data.coverage)
-    : data.coverage.freshest_at_ms ? 'Data current ' + ago(new Date(data.coverage.freshest_at_ms).toISOString()) : '';
+    : data.coverage.freshest_at_ms ? window.DevCoordinatorI18n.t('usage.dataCurrent', { time: ago(new Date(data.coverage.freshest_at_ms).toISOString()) }) : '';
   main.innerHTML = `<section class="usage-dashboard" data-ui-region="codex-usage-dashboard">
-    <div class="usage-context"><div class="usage-title"><span class="usage-repo-mark" aria-hidden="true">${planIcon('focus-centered')}</span><h1>${destinationLink('Codex Usage', navigation.featureHref('usage', workspace.repositoryId))}</h1></div><div class="usage-range"><div class="usage-range-tools">${usageWorktreeScopeMarkup(scope)}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div></div><div class="usage-coverage">${coverageHint(data.coverage)}${window.DevCoordinatorUsageLoading.markup()}${caption ? `<span class="muted">${esc(caption)}</span>` : ''}${usageRebuildProgress(data.coverage)}</div></div>
+    <div class="usage-context"><div class="usage-title"><span class="usage-repo-mark" aria-hidden="true">${planIcon('focus-centered')}</span><h1>${destinationLink('Codex Usage', navigation.featureHref('usage', workspace.repositoryId))}</h1></div><div class="usage-range"><div class="usage-range-tools">${usageWorktreeScopeMarkup(scope)}${seg(['24h', '7d', '30d'], state.codexUsageRange, 'codex-range')}</div></div><div class="usage-coverage">${coverageHint(data.coverage, scope)}${window.DevCoordinatorUsageLoading.markup()}${caption() ? `<span class="muted">${window.DevCoordinatorI18n.computedMarkup(caption)}</span>` : ''}${usageRebuildProgress(data.coverage)}</div></div>
     ${usageWorktreeUnavailable(scope)}
     ${!scope?.unavailable && noMeasurements ? (pending ? skeleton(4) : usageUnavailableSummary(data.coverage)) : ''}
     ${showMeasurements ? usageMeasurements(data) : ''}
   </section>`;
   loading.update(loadingKey, data.coverage);
   bindCoverageHint(main);
-  bindUsageWorktreeScope(main, repositoryId, scope);
+  const captureDraft = bindUsageWorktreeScope(main, repositoryId, scope, draft);
   bindUsageModelLedger(main, data);
   bindUsageChartTooltip(main);
   restore();
-  continueUsageRefresh([data.coverage], () => viewCodexUsage(repositoryId, repositoryList), waitForRefresh);
+  continueUsageRefresh([data.coverage], () => viewCodexUsage(repositoryId, repositoryList, captureDraft), waitForRefresh);
   bindSeg(main, 'codex-range', (range) => {
     state.codexUsageRange = range;
     render().then(() => $(`[data-codex-range="${range}"]`, main)?.focus());
@@ -3732,7 +3895,8 @@ function progressPointTarget(point, index, { x, y, width, height, period, label,
     ? `${progressDate(point.bucket_start_ms, true)} · ${utcBucket(point.bucket_start_ms)}–${utcBucket(point.bucket_end_ms)} UTC`
     : period === 'week' ? `${progressDate(point.bucket_start_ms)} – ${progressDate(point.bucket_end_ms - 1, true)} · UTC`
       : `${progressDate(point.bucket_start_ms, true)} · UTC`;
-  return `<g class="progress-point-target" data-progress-point="${index}" data-progress-date="${esc(when)}" data-progress-label="${esc(label)}" data-progress-values="${esc(JSON.stringify(values))}" tabindex="${index === first ? 0 : -1}" role="button" aria-label="${esc(`${label}: show values for ${when}`)}"><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${width.toFixed(1)}" height="${height.toFixed(1)}" rx="3"/></g>`;
+  const showValues = `${label}: ${when}`;
+  return `<g class="progress-point-target" data-progress-point="${index}" data-progress-date="${esc(when)}" data-progress-label="${esc(label)}" data-progress-values="${esc(JSON.stringify(values))}" tabindex="${index === first ? 0 : -1}" role="button" aria-label="${esc(showValues)}"><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${width.toFixed(1)}" height="${height.toFixed(1)}" rx="3"/></g>`;
 }
 
 let progressChartEvents;
@@ -3873,13 +4037,14 @@ function progressEvidenceLane(data, {
   const observed = observedValues.length > 0;
   const coverage = cls === 'tests' ? data.coverage.tests : data.coverage.tokens;
   const snapshotText = cls === 'tokens' ? usageSnapshotText(coverage) : '';
+  const live = cls === 'tokens' ? ' role="status" aria-live="polite"' : '';
   const missingReasons = Object.keys(coverage.unavailable_reasons || {});
   const noRepositoryHistory = missingReasons.length > 0
     && missingReasons.every((reason) => reason === 'mapping_unavailable');
   const unavailable = (coverage.snapshot?.refreshing || coverage.snapshot?.refresh_failed ? snapshotText : '') || (cls === 'tests'
     ? 'No test runs recorded for this period.'
     : coverage.state === 'unobserved' || noRepositoryHistory ? 'No token data recorded for this period.' : 'Some token data is missing.');
-  if (!observed) return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small>${esc(detail)}</small></div><p>${esc(unavailable)}</p><strong>—</strong></div>`;
+  if (!observed) return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small>${esc(detail)}</small></div><p${live}>${esc(unavailable)}</p><strong>—</strong></div>`;
   const width = Math.max(650, 220 + values.length * 38); const height = 58;
   const left = 168; const right = 92; const top = 8; const bottom = 8;
   const chartWidth = width - left - right;
@@ -3892,16 +4057,17 @@ function progressEvidenceLane(data, {
     x: x(index) - 16, y: Math.max(0, Math.min(height - 28, y(value) - 14)), width: 32, height: 28,
     period: data.period, label, first: values.findIndex(item => item != null),
     values: cls === 'tests'
-      ? [[label, new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 2 }).format(value)], ['Tests passed', Number(data.series[index].tests_passed).toLocaleString(window.DevCoordinatorI18n.locale)], ['Recorded test runs', Number(data.series[index].test_runs).toLocaleString(window.DevCoordinatorI18n.locale)]]
-      : [['Tokens', Number(value).toLocaleString(window.DevCoordinatorI18n.locale)], ['Token data', bucketDataStatus(data.series[index].token_coverage)]],
+      ? [[label, new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 2 }).format(value)], [window.DevCoordinatorI18n.t('progress.tests_e5c9d7'), Number(data.series[index].tests_passed).toLocaleString(window.DevCoordinatorI18n.locale)], [window.DevCoordinatorI18n.t('progress.task_4bc74b'), Number(data.series[index].test_runs).toLocaleString(window.DevCoordinatorI18n.locale)]]
+      : [[window.DevCoordinatorI18n.t('progress.total_tokens_e7601c'), Number(value).toLocaleString(window.DevCoordinatorI18n.locale)], [window.DevCoordinatorI18n.t('progress.token_data_fffeb5'), bucketDataStatus(data.series[index].token_coverage)]],
   })).join('');
   const summary = summarize
     ? summarize(observedValues)
     : [...values].reverse().find((value) => value != null);
-  const note = snapshotText || (coverage.state === 'complete' ? detail : cls === 'tokens'
-    ? 'Measured total; missing buckets stay blank.'
-    : 'Some data is missing; gaps stay blank.');
-  return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small>${esc(note)}</small></div><svg class="progress-evidence-chart" viewBox="0 0 ${width} ${height}" role="group" aria-label="${esc(label)} across this period"><line x1="${left}" x2="${width - right}" y1="${height - bottom}" y2="${height - bottom}" class="progress-grid-h"/>${polylines}${dots}${pointTargets}</svg><strong aria-label="${esc(`${label} measured in this period: ${format(summary)}`)}">${esc(format(summary))}</strong></div>`;
+  const note = snapshotText || (coverage.state === 'complete' ? detail
+    : window.DevCoordinatorI18n.t('progress.missing_information_stays_blank_and_is_never_cou_f03048'));
+  const chartLabel = label;
+  const measuredLabel = `${label}: ${format(summary)}`;
+  return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small${live}>${esc(note)}</small></div><svg class="progress-evidence-chart" viewBox="0 0 ${width} ${height}" role="group" aria-label="${esc(chartLabel)}"><line x1="${left}" x2="${width - right}" y1="${height - bottom}" y2="${height - bottom}" class="progress-grid-h"/>${polylines}${dots}${pointTargets}</svg><strong aria-label="${esc(measuredLabel)}">${esc(format(summary))}</strong></div>`;
 }
 
 function progressPulseChart(data) {
@@ -3944,7 +4110,9 @@ function renderProgressDashboard(data, repositoryId) {
     state.progressSelectedTaskId = visibleWork[0]?.task_id || null;
   }
   const selected = data.release_work.find((task) => task.task_id === state.progressSelectedTaskId) || null;
-  const periodLabels = { hour: 'Hour', day: 'Day', week: 'Week' };
+  const periodLabels = Object.fromEntries(['hour', 'day', 'week'].map((period) => {
+    try { return [period, new Intl.DisplayNames(window.DevCoordinatorI18n.locale, { type: 'dateTimeField' }).of(period)]; } catch { return [period, period]; }
+  }));
   const context = `<header class="progress-context" data-ui-region="progress-context"><div class="progress-identity"><h1>${destinationLink('Progress', navigation.featureHref('progress', repositoryId))}</h1></div><output class="progress-window">${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.start_ms))} – ${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.end_ms, true))} · UTC</output><div class="progress-period">${seg(['hour', 'day', 'week'], state.progressPeriod, 'progress-period', (period) => periodLabels[period])}</div><div class="progress-actions"><button class="btn btn-primary" type="button" data-progress-open-task${selected ? '' : ' disabled'}><span data-i18n="progress.open_selected_in_plan_a6478f">Open selected in plan</span></button><a href="${esc(navigation.featureHref('plan', repositoryId))}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></div></header>`;
   const workspace = `<div class="progress-workspace" data-ui-region="progress-primary"><section class="progress-pulse"><div class="progress-section-heading"><div><h2><span data-i18n="progress.daily_progress_87dd95">Daily progress</span></h2><span>${window.DevCoordinatorI18n.markup("progress.aligned_" + state.progressPeriod)}</span></div></div>${progressPulseChart(data)}</section>${progressReleaseWork(data, repositoryId)}</div>`;
   main.innerHTML = `<section class="progress-dashboard">${context}${progressForecastStrip(data)}${workspace}${progressComparison(data)}${progressExactTable(data)}</section>`;

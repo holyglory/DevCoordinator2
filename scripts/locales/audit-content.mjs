@@ -3,6 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sourceMatches } from './source-matches.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const localeRoot = path.join(root, 'console/locales');
@@ -33,11 +34,8 @@ const isTechnical = value => {
   const words = text.split(/\s+/).filter(Boolean);
   return words.length === 1 && technical.has(text);
 };
-const exact = (sourceValue, translatedValue) => {
-  if (typeof sourceValue === 'string') return translatedValue === sourceValue && !isTechnical(sourceValue);
-  if (!sourceValue || typeof translatedValue !== 'object') return false;
-  return Object.entries(sourceValue.forms || {}).some(([form, text]) => translatedValue.forms?.[form] === text && !isTechnical(text));
-};
+const exact = (sourceValue, translatedValue) =>
+  sourceMatches(sourceValue, translatedValue).some(({ value }) => !isTechnical(value));
 const entries = requested
   ? manifest.locales.filter(entry => entry.tag === requested)
   : manifest.locales.filter(entry => entry.tag !== manifest.sourceLocale && (includeDrafts || entry.status === 'enabled'));

@@ -110,5 +110,6 @@
   "closeProjects": "Κλείσιμο λίστας έργων",
   "moreProjects": "Περισσότερα έργα",
   "noProjects": "Δεν υπάρχουν διαθέσιμα έργα.",
-  "loadingProjects": "Φόρτωση έργων…"
+  "loadingProjects": "Φόρτωση έργων…",
+  "destination_storage": "Αποθήκευση"
 }

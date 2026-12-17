@@ -339,5 +339,15 @@
   "usageLoadingReviews": "Loading review history…",
   "usageEstimateExceeded": "Taking longer than estimated",
   "usageEstimateSeconds": "Estimated remaining: about {count} sec",
-  "usageEstimateMinutes": "Estimated remaining: about {count} min"
+  "usageEstimateMinutes": "Estimated remaining: about {count} min",
+  "apiEquivalentUsd": "API-equivalent USD",
+  "inputTokens": "Input tokens",
+  "cachedInput": "Cached input",
+  "outputTokens": "Output tokens",
+  "usageIndexingCache": "Indexing usage cache",
+  "usageRefreshFailedSaved": "Refresh failed. Showing saved usage · {time}",
+  "usageUpdatingSaved": "Updating saved usage · {time}",
+  "usageSavedAt": "Usage snapshot · {time}",
+  "usageTreeUnavailable": "Worktree-specific usage unavailable",
+  "usageDetailsFailed": "Some usage details couldn’t load. Reload the page to try again."
 }

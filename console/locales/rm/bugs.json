@@ -1,15 +1,15 @@
 {
-  "component_ce54f0": "component",
-  "summary_8e76a9": "Rumantsch: Summary",
-  "expected_actual_2457a7": "spetgà / actual",
-  "steps_1de3df": "passs",
-  "seen_8894cf": "Rumantsch: Seen",
-  "correlations_f54dae": "Rumantsch: Correlations",
-  "open_bugs_dce3d4": "avrir bugs",
-  "report_a_bug_f75e0b": "rapport ina bug",
-  "report_b6ce78": "rapport",
-  "bounded_atomic_records_only_no_secrets_raw_logs__2abc9d": "Bounded atomic records mo: na secrets, raw protocols, ni private vias.",
+  "component_ce54f0": "Cumponenta",
+  "summary_8e76a9": "Resum",
+  "expected_actual_2457a7": "Spetgà ed effectiv",
+  "steps_1de3df": "Pass",
+  "seen_8894cf": "Vesì",
+  "correlations_f54dae": "Correlaziuns",
+  "open_bugs_dce3d4": "Errurs avertas",
+  "report_a_bug_f75e0b": "Annunziar ina errur",
+  "report_b6ce78": "Annunziar",
+  "bounded_atomic_records_only_no_secrets_raw_logs__2abc9d": "Mo endataziuns curtas per in singul cas. Nagins secrets, protocols betg elavurads u sendas privatas.",
   "close_310ff2": "serrar",
-  "expected": "spetgà",
-  "actual": "Rumantsch: Actual"
+  "expected": "Spetgà",
+  "actual": "Effectiv"
 }

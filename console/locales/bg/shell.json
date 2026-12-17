@@ -110,5 +110,6 @@
   "closeProjects": "Затваряне на списъка с проекти",
   "moreProjects": "Още проекти",
   "noProjects": "Няма достъпни проекти.",
-  "loadingProjects": "Зареждане на проектите…"
+  "loadingProjects": "Зареждане на проектите…",
+  "destination_storage": "Съхранение"
 }
