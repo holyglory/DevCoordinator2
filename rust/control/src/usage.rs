@@ -68,7 +68,7 @@ const SUPPORTED_TAXONOMY: u32 = 1;
 enum Projection {
     Full,
     Tokens,
-    Collection(Arc<collector_api::intervals::CollectionViews>),
+    Collection(collector_api::intervals::CollectionRow),
     Headline,
 }
 
@@ -535,7 +535,7 @@ impl CodexUsage {
                 width * count as u64,
                 1,
                 true,
-                Projection::Collection(views.clone()),
+                Projection::Collection(collector_api::intervals::CollectionRow::new(views.clone())),
                 rates.clone(),
                 None,
             )
@@ -753,11 +753,19 @@ impl CodexUsage {
         }
         let usage = self.clone();
         let repository = repository.clone();
+        let prepare = matches!(projection, Projection::Collection(_)).then(|| {
+            let usage = usage.clone();
+            let repository = repository.clone();
+            Box::new(move |row: collector_api::intervals::CollectionRow| {
+                row.prepare(&usage, &repository);
+            }) as cache::Prepare
+        });
         cache::Window {
             key,
             cutoff_ms: end_ms,
             empty,
             projection,
+            prepare,
             load: Box::new(move |cutoff_ms, projection| {
                 // Identity mapping belongs to this existing background loader,
                 // never the Console request. One shared budget bounds every path.
@@ -813,7 +821,7 @@ impl CodexUsage {
         let mut progress = Vec::new();
         let source_deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
         let deadline = Some(source_deadline);
-        for source in &self.config.codex_usage_sources {
+        for (index, source) in self.config.codex_usage_sources.iter().enumerate() {
             let source_snapshot = source_progress(source);
             let source_indexing = source_snapshot
                 .as_ref()
@@ -840,13 +848,19 @@ impl CodexUsage {
                 increment(&mut failures, "worktree_mapping_unavailable");
                 continue;
             }
-            match self.repository_key_until(
-                source,
-                repository,
-                now_ms,
-                resolve_missing,
-                source_deadline,
-            ) {
+            let prepared = match &projection {
+                Projection::Collection(row) => row.key(index, source),
+                _ => None,
+            };
+            match prepared.unwrap_or_else(|| {
+                self.repository_key_until(
+                    source,
+                    repository,
+                    now_ms,
+                    resolve_missing,
+                    source_deadline,
+                )
+            }) {
                 Ok(key) => {
                     match self.read_source(
                         source,
@@ -1015,6 +1029,17 @@ impl CodexUsage {
         resolve_missing: bool,
         deadline: Instant,
     ) -> Result<String, ProtocolError> {
+        self.repository_proof(source, repository, resolve_missing, deadline)
+            .map(|(key, _)| key)
+    }
+
+    fn repository_proof(
+        &self,
+        source: &CodexUsageSource,
+        repository: &RepositoryRecord,
+        resolve_missing: bool,
+        deadline: Instant,
+    ) -> Result<(String, Instant), ProtocolError> {
         if !has_usage_v2_manifest(source) {
             return Err(source_error("legacy_source_unsupported"));
         }
@@ -1256,10 +1281,10 @@ impl CodexUsage {
             if selected_keys.is_some() {
                 return Err("worktree_attribution_unavailable".into());
             }
-            let summary = if let Projection::Collection(views) = projection {
+            let summary = if let Projection::Collection(row) = projection {
                 self.api.collection_headline(
                     source,
-                    views,
+                    &row.views,
                     repository_key,
                     start_ms,
                     end_ms,

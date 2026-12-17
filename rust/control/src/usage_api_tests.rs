@@ -1232,6 +1232,10 @@ fn collector_rpc_errors_use_fixed_numeric_categories_without_private_text() {
             "api_params_invalid",
         ),
         (
+            json!({"code":-32602,"message":"local usage snapshot changed; restart pagination"}),
+            "api_params_invalid", // an unpinned request cannot lose its pin
+        ),
+        (
             json!({"code":-32600,"message":private}),
             "api_request_invalid",
         ),

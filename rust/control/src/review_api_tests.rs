@@ -1882,15 +1882,20 @@ fn progress_distinguishes_a_completed_chart_from_an_active_read() {
 fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readable() {
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
+    let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let available = restored.clone();
     let peer = Peer::with_identity(
         root,
         &root.join("usage-home"),
         Some(capability()),
         Vec::new(),
-        |path| match path.file_name().unwrap().to_str().unwrap() {
+        move |path| match path.file_name().unwrap().to_str().unwrap() {
             "repo" => Ok(Some(KEY.to_owned())),
             "moved" => Ok(Some(KEY.replace('b', "c"))),
             "unmapped" => Ok(None),
+            "restored" => Ok(available
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| KEY.to_owned())),
             "invalid" => Ok(Some("fixture-private".into())),
             _ => Err(json!({"code":-32603})),
         },
@@ -2064,6 +2069,25 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
             json!(root.join("invalid"))
         ]
     );
+    drop(requests);
+    relocate("restored");
+    assert_eq!(
+        list_row()["coverage"]["unavailable_reasons"]["mapping_unavailable"],
+        1
+    );
+    restored.store(true, std::sync::atomic::Ordering::SeqCst);
+    let different_range = plane
+        .execute(
+            "usage.repositories",
+            json!({"range":"7d","wait_for_refresh":true}),
+            &authorized,
+        )
+        .unwrap();
+    assert_eq!(
+        different_range["repositories"][0]["total_tokens"], 135,
+        "a prior negative probe cannot disable another collection's lookup"
+    );
+    assert_eq!(link(), KEY);
 }
 
 #[test]
@@ -2082,6 +2106,353 @@ fn all_repositories_restart_a_rejected_lease_once_without_mixing_publications() 
 }
 
 #[test]
+fn all_repositories_survive_slow_identity_gaps_across_parallel_continuations() {
+    check_all_repository_ranges(105, ListLease::Congested);
+}
+
+#[test]
+fn repository_list_checks_source_identity_again_after_preparation() {
+    use crate::usage_api_fixture::ResponseGate;
+    use std::time::Duration;
+
+    let mut fixture = Fixture::new();
+    register_list_roots(&fixture, 2, |_, path| std::fs::create_dir(path).unwrap());
+    let root = fixture._temporary.path();
+    let gate = ResponseGate::default();
+    let blocked = gate.clone();
+    let (observed, next_root) = std::sync::mpsc::channel();
+    let peer = Peer::with_identity(
+        root,
+        &root.join("usage-home"),
+        Some(capability()),
+        vec![],
+        move |path| {
+            if path.ends_with("repo-001") {
+                observed.send(()).unwrap();
+                blocked.wait();
+                Ok(Some(KEY.into()))
+            } else {
+                Ok(None)
+            }
+        },
+        |_| panic!("never send a summary using a different socket"),
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = candidate_usage_plane(&fixture, START + WEEK);
+    let _drain = DrainUsage(plane.usage());
+    let release = gate.release_on_drop();
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |wait| {
+        plane
+            .execute(
+                "usage.repositories",
+                json!({"range":"24h","wait_for_refresh":wait}),
+                &user,
+            )
+            .unwrap()
+    };
+    read(false);
+    next_root.recv_timeout(Duration::from_secs(3)).unwrap();
+    let socket = peer.source.api_socket.as_ref().unwrap();
+    std::fs::rename(socket, root.join("original.sock")).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    release.release();
+    let settled = read(true);
+    let rows = settled["repositories"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row["total_tokens"].is_null());
+        assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], true);
+        assert_eq!(
+            row["coverage"]["unavailable_reasons"],
+            json!({"api_socket_identity_mismatch":1}),
+            "neither a missing nor a confirmed identity may cross a socket change"
+        );
+    }
+}
+
+#[test]
+fn repository_list_stops_a_twice_expired_view_without_showing_two_publications() {
+    check_repeated_list_expiry(false);
+    check_repeated_list_expiry(true);
+}
+
+fn check_repeated_list_expiry(warm: bool) {
+    use crate::usage_api_fixture::{ResponseGate, headline_response};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut fixture = Fixture::new();
+    register_list_roots(&fixture, 9, |_, path| std::fs::create_dir(path).unwrap());
+    let root = fixture._temporary.path();
+    let mut cap = capability();
+    cap["supportsTokenHeadlines"] = json!(true);
+    let gate = ResponseGate::default();
+    let blocked = gate.clone();
+    let (observed, next_view) = std::sync::mpsc::channel();
+    let attempts = AtomicUsize::new(0);
+    let peer = Peer::with_identity(
+        root,
+        &root.join("usage-home"),
+        Some(cap),
+        vec![],
+        |path| {
+            let id = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("repo-")
+                .unwrap_or("0")
+                .parse::<usize>()
+                .unwrap();
+            Ok(Some(format!("repo_{id:040x}")))
+        },
+        move |params| {
+            if params["expectedSnapshot"].is_null() {
+                attempts.fetch_add(1, Ordering::SeqCst);
+            }
+            let view = attempts.load(Ordering::SeqCst) - usize::from(warm);
+            let id = usize::from_str_radix(
+                params["repositoryKey"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("repo_"),
+                16,
+            )
+            .unwrap();
+            if view == 2 && id == 1 {
+                observed.send(()).unwrap();
+                blocked.wait();
+            }
+            if (view == 1 && id >= 5) || (view == 2 && id >= 3) {
+                return Err(json!({"code":-32602,
+                    "message":"local usage snapshot changed; restart pagination"}));
+            }
+            let mut answer = headline_response(params, START + WEEK);
+            answer["snapshot"]["sourceWatermark"] =
+                json!(format!("usage-v2:headline:view-{view}:g7:w42"));
+            Ok(answer)
+        },
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = candidate_usage_plane(&fixture, START + WEEK);
+    let _drain = DrainUsage(plane.usage());
+    let release = gate.release_on_drop();
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |wait| {
+        plane
+            .execute(
+                "usage.repositories",
+                json!({"range":"24h","wait_for_refresh":wait}),
+                &user,
+            )
+            .unwrap()
+    };
+    if warm {
+        let previous = read(true);
+        assert!(
+            previous["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["coverage"]["sources"][0]["source_watermark"]
+                    == "usage-v2:headline:view-0:g7:w42")
+        );
+        plane.usage().expire_collector_cache();
+        plane.usage().expire_repository_lists();
+    }
+    let started = Instant::now();
+    while next_view.try_recv().is_err() {
+        read(false);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let during = read(false);
+    let rows = during["repositories"].as_array().unwrap();
+    if !warm {
+        assert_eq!(
+            rows[0]["coverage"]["sources"][0]["source_watermark"],
+            "usage-v2:headline:view-2:g7:w42"
+        );
+    }
+    for row in &rows[usize::from(!warm)..] {
+        if warm {
+            assert_eq!(
+                row["coverage"]["sources"][0]["source_watermark"],
+                "usage-v2:headline:view-0:g7:w42",
+                "retain the last complete list during restart"
+            );
+        } else {
+            assert!(
+                row["total_tokens"].is_null(),
+                "old publication visible during restart"
+            );
+        }
+        assert_eq!(row["coverage"]["snapshot"]["refreshing"], true);
+        assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], false);
+    }
+    release.release();
+    let settled = read(true);
+    assert_eq!(read(true), settled);
+    for (i, row) in settled["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
+        assert_eq!(
+            row["coverage"]["snapshot"]["refresh_failed"],
+            warm || i >= 3
+        );
+        if warm {
+            assert_eq!(row["total_tokens"], 120);
+            assert!(row["coverage"]["loading"].is_null());
+            assert_eq!(
+                row["coverage"]["sources"][0]["source_watermark"],
+                "usage-v2:headline:view-0:g7:w42"
+            );
+            assert_eq!(row["coverage"]["events"]["api_snapshot_stale"], 1);
+            assert_eq!(row["coverage"]["events"]["api_snapshot_expired"], 1);
+            assert_eq!(row["coverage"]["snapshot"]["updated_at_ms"], START + WEEK);
+        } else if i >= 3 {
+            assert!(row["total_tokens"].is_null());
+            assert_eq!(
+                row["coverage"]["unavailable_reasons"],
+                json!({"api_snapshot_expired":1})
+            );
+        } else {
+            assert_eq!(row["total_tokens"], 120);
+            assert_eq!(
+                row["coverage"]["sources"][0]["source_watermark"],
+                "usage-v2:headline:view-2:g7:w42"
+            );
+        }
+    }
+    let requests = peer.requests.lock().unwrap();
+    let calls = requests
+        .iter()
+        .filter(|r| r["method"] == "localUsage/summary")
+        .count();
+    assert_eq!(
+        calls,
+        10 + usize::from(warm) * 9,
+        "one rejection per view, no more requests on the dead pin"
+    );
+}
+
+#[test]
+fn repository_list_bounds_transient_identity_and_producer_contention() {
+    use crate::usage_api_fixture::headline_response;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    for (stalls, busy, failures, terminal) in [
+        (1, "", 0, None),
+        (2, "", 0, Some("api_handshake_incomplete")),
+        (0, "reader_busy", 1, None),
+        (0, "snapshot_capacity_busy", 1, None),
+        (0, "reader_busy", 2, Some("api_source_unavailable")),
+        (0, "reader_unavailable", 1, Some("api_source_unavailable")),
+        (0, "other_source", 1, Some("api_source_unavailable")),
+    ] {
+        let mut fixture = Fixture::new();
+        let root = fixture._temporary.path();
+        let mut cap = capability();
+        cap["supportsTokenHeadlines"] = json!(true);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let attempts = connections.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let responses = reads.clone();
+        let peer = Peer::with_handshake(
+            root,
+            &root.join("usage-home"),
+            Some(cap),
+            vec![],
+            move || {
+                if attempts.fetch_add(1, Ordering::SeqCst) < stalls {
+                    // The client has a 650 ms socket deadline. Hold the
+                    // connection through that deadline without accepting it.
+                    std::thread::sleep(Duration::from_secs(1));
+                    return false;
+                }
+                true
+            },
+            |_| Ok(Some(KEY.into())),
+            move |params| {
+                if responses.fetch_add(1, Ordering::SeqCst) < failures {
+                    let (source, reason) = if busy == "other_source" {
+                        ("fixture-private", "reader_busy")
+                    } else {
+                        ("usage-v2", busy)
+                    };
+                    return Err(json!({"code":-32603,"message":"fixture-private",
+                        "data":{"source":source,"coverage":"unavailable",
+                            "reason":reason,"retryable":true}}));
+                }
+                Ok(headline_response(params, START + WEEK))
+            },
+        );
+        fixture.config.codex_usage_sources = vec![peer.source.clone()];
+        let plane = candidate_usage_plane(&fixture, START + WEEK);
+        let _drain = DrainUsage(plane.usage());
+        let user = Caller {
+            work: None,
+            ..caller()
+        };
+        let read = || {
+            let before = Instant::now();
+            let response = plane
+                .execute(
+                    "usage.repositories",
+                    json!({"range":"24h","wait_for_refresh":true}),
+                    &user,
+                )
+                .unwrap();
+            assert!(before.elapsed() < Duration::from_secs(1));
+            assert!(!response.to_string().contains("fixture-private"));
+            response["repositories"][0].clone()
+        };
+        let started = Instant::now();
+        let row = loop {
+            let row = read();
+            let status = &row["coverage"]["snapshot"];
+            if status["refreshing"] != true {
+                break row;
+            }
+            assert_eq!(status["refresh_failed"], false);
+            assert!(row["total_tokens"].is_null());
+            assert!(started.elapsed() < Duration::from_secs(10));
+        };
+        assert_eq!(
+            row["coverage"]["snapshot"]["refresh_failed"],
+            terminal.is_some(),
+            "stalls={stalls}, source={busy}, failures={failures}"
+        );
+        if let Some(reason) = terminal {
+            assert!(row["total_tokens"].is_null());
+            assert_eq!(row["coverage"]["unavailable_reasons"], json!({(reason):1}));
+        } else {
+            assert_eq!(row["total_tokens"], 120);
+        }
+        assert_eq!(read(), row);
+        let summaries = failures + usize::from(terminal.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), summaries);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            (stalls + 1).min(2) + summaries
+        );
+    }
+}
+
+#[test]
 #[ignore = "runs the full collection beyond the thirty-second display freshness interval"]
 fn all_repositories_slow_mixed_ranges_settle_before_revalidation() {
     check_all_repository_ranges(105, ListLease::Slow);
@@ -2092,6 +2463,7 @@ enum ListLease {
     Ready,
     Delayed,
     Expired,
+    Congested,
     Slow,
 }
 
@@ -2162,15 +2534,20 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         std::sync::Mutex::new(std::collections::BTreeMap::<u64, (u64, Option<Instant>)>::new());
     let slow = lease == ListLease::Slow;
     let rotating = lease == ListLease::Expired;
-    let full_size = slow || rotating;
+    let congested = lease == ListLease::Congested;
+    let full_size = slow || rotating || congested;
     let missing = move |id: u64| id == 52 || (full_size && (31..52).contains(&id));
     let watermark = |start, attempt| format!("usage-v2:headline:range-{start}-{attempt}:g7:w42");
+    let resolving = arrived.clone();
     let peer = Peer::with_identity(
         root,
         &root.join("usage-home"),
         Some(cap),
         vec![],
         move |path| {
+            if congested {
+                let _ = resolving.try_send(());
+            }
             let i = path
                 .file_name()
                 .unwrap()
@@ -2180,6 +2557,12 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 .unwrap_or("0")
                 .parse::<u64>()
                 .unwrap();
+            if congested && missing(i) {
+                // Three lists cross the same run of 22 absent roots. Each
+                // response fits its IPC budget, but a contiguous run exceeds
+                // five seconds even if a restarted list runs by itself.
+                std::thread::sleep(Duration::from_millis(245));
+            }
             Ok((!missing(i)).then(|| format!("repo_{i:040x}")))
         },
         move |params| {
@@ -2206,15 +2589,23 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
             let (attempt, last_response) = attempts.entry(start).or_default();
             if params["expectedSnapshot"].is_null() {
                 *attempt += 1;
-            } else if (rotating && id == 70 && (*attempt == 1 || start == RANGES[2].1))
+            } else if (rotating && id == 70 && *attempt == 1)
                 || params["expectedSnapshot"] != watermark(start, *attempt)
-                || (slow && last_response.is_none_or(|at| at.elapsed() > Duration::from_secs(5)))
+                || ((slow || congested)
+                    && last_response.is_none_or(|at| at.elapsed() > Duration::from_secs(5)))
             {
-                // Expiry and a persistent parameter rejection share the same
-                // public JSON-RPC code. Neither private payload is admissible.
-                return Err(
-                    json!({"code":-32602, "message":"fixture-private", "data":"fixture-private"}),
-                );
+                return Err(json!({
+                    "code":-32602,
+                    "message":"local usage snapshot changed; restart pagination"
+                }));
+            } else if rotating
+                && ((id == 4 && start == RANGES[0].1) || (id == 70 && start == RANGES[2].1))
+            {
+                // A genuine parameter error uses the same code. Neither this
+                // row nor the rest of the collection should be retried for it.
+                return Err(json!({"code":-32602,
+                        "message":"local usage snapshot changed; restart pagination fixture-private",
+                        "data":"fixture-private"}));
             }
             if slow {
                 std::thread::sleep(Duration::from_millis(140));
@@ -2335,11 +2726,26 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     }
 
     let began = Instant::now();
-    let until = began + Duration::from_secs(if slow { 90 } else { 10 });
+    let until = began
+        + Duration::from_secs(if slow {
+            90
+        } else if congested {
+            55
+        } else {
+            10
+        });
     let mut longest_wait = Duration::ZERO;
     let populated = loop {
-        let reports = RANGES.map(|(range, _, _)| {
-            let (report, elapsed) = read(range, true);
+        let progress = if congested {
+            std::thread::scope(|scope| {
+                RANGES
+                    .map(|(range, _, _)| scope.spawn(move || read(range, true)))
+                    .map(|request| request.join().unwrap())
+            })
+        } else {
+            RANGES.map(|(range, _, _)| read(range, true))
+        };
+        let reports = progress.map(|(report, elapsed)| {
             longest_wait = longest_wait.max(elapsed);
             report
         });
@@ -2365,6 +2771,21 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         "a cold read left part of the list unadmitted"
     );
     eprintln!("{count} repositories, longest bounded continuation {longest_wait:?}");
+    if congested {
+        let failures = populated.each_ref().map(|report| {
+            report["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["coverage"]["unavailable_reasons"]["api_params_invalid"] == 1)
+                .count()
+        });
+        eprintln!(
+            "Parallel collections after slow mapping gaps settled in {:?}, invalid rows {failures:?}",
+            began.elapsed()
+        );
+        assert_eq!(failures, [0; 3]);
+    }
     if slow {
         assert!(began.elapsed() > Duration::from_secs(30));
         eprintln!("Three slow ranges settled in {:?}", began.elapsed());
@@ -2383,7 +2804,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 .parse::<u64>()
                 .unwrap();
             assert_eq!(row["range"], range);
-            if rotating && id == 70 && range == "30d" {
+            if rotating && ((id == 70 && range == "30d") || (id == 4 && range == "24h")) {
                 assert!(row["total_tokens"].is_null());
                 assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
                 assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], true);
@@ -2460,8 +2881,15 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         assert!((mapped..=mapped * expected_attempts as usize).contains(&batch.len()));
         assert!(batch[0]["expectedSnapshot"].is_null());
         let mut attempt = 0;
-        for request in &batch {
+        for (index, request) in batch.iter().enumerate() {
             if request["expectedSnapshot"].is_null() {
+                if attempt > 0 {
+                    assert_eq!(
+                        batch[index - 1]["repositoryKey"],
+                        format!("repo_{:040x}", 70),
+                        "only a rejected snapshot permits restarting {range}"
+                    );
+                }
                 attempt += 1;
             } else {
                 assert_eq!(
@@ -2482,9 +2910,10 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         .filter(|r| r["method"] == "localUsage/repositoryIdentity")
         .count();
     if full_size {
-        assert!(
-            (83 + 22 * RANGES.len()..=83 + 22 * RANGES.len() * expected_attempts as usize)
-                .contains(&confirmations)
+        assert_eq!(
+            confirmations,
+            83 + 22 * RANGES.len(),
+            "a publication restart must preserve this cycle's identity confirmations"
         );
     } else {
         assert_eq!(confirmations, count - 1 + RANGES.len());
@@ -3501,7 +3930,9 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
     // successful but unobserved identities, existing non-repositories and
     // absent roots through the same candidate's real identity resolver.
     register_list_roots(fixture, 105, |index, path| {
-        if index <= 82 {
+        // Keep the 22 missing identities together between two groups
+        // of measured/unobserved roots, not beyond the last pinned read.
+        if !(31..=52).contains(&index) {
             assert!(
                 std::process::Command::new("git")
                     .args(["init", "--quiet", "--template="])
@@ -3511,7 +3942,7 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
                     .status
                     .success()
             );
-        } else if index <= 90 {
+        } else if index <= 38 {
             std::fs::create_dir(path).unwrap();
         }
     });
@@ -3536,16 +3967,20 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
     };
     let started = Instant::now();
     let ranges = ["24h", "7d", "30d"];
+    let parallel = |wait| {
+        std::thread::scope(|scope| {
+            ranges
+                .map(|range| scope.spawn(move || read(range, wait)))
+                .map(|request| request.join().unwrap())
+        })
+    };
     for _ in 0..2 {
-        for range in ranges {
-            assert_eq!(
-                read(range, false)["repositories"].as_array().unwrap().len(),
-                105
-            );
+        for report in parallel(false) {
+            assert_eq!(report["repositories"].as_array().unwrap().len(), 105);
         }
     }
     let reports = loop {
-        let reports = ranges.map(|range| read(range, true));
+        let reports = parallel(true);
         if reports.iter().all(|report| {
             report["repositories"]
                 .as_array()

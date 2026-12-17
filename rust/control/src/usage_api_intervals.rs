@@ -2,6 +2,7 @@
 //! preclude an hourly series, request exact smaller spans and accept them as
 //! a group only if they describe the same published source data.
 use super::*;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const UNAVAILABLE: &str = "api_interval_unavailable";
@@ -43,6 +44,130 @@ struct CollectionView {
     window: (u64, u64),
     requested: Instant,
     snapshot: Option<Snapshot>,
+    expired: bool,
+}
+
+// A row is already scoped by the display key (including repository ID and
+// root), its immutable source configuration and the current refresh cycle.
+// Keep even a confirmed absent identity within that boundary. In particular
+// it must never become a durable link or a negative lookup for other reads.
+#[derive(Clone)]
+struct CollectionLink {
+    identity: Option<SocketIdentity>,
+    checked: Instant,
+    result: Result<String, String>,
+}
+
+struct PreparedLinks {
+    root: PathBuf,
+    by_source: Vec<CollectionLink>,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::usage) struct CollectionRow {
+    pub(in crate::usage) views: Arc<CollectionViews>,
+    links: Arc<OnceLock<PreparedLinks>>,
+}
+
+impl CollectionRow {
+    pub(in crate::usage) fn new(views: Arc<CollectionViews>) -> Self {
+        Self {
+            views,
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::usage) fn prepare(&self, usage: &CodexUsage, repository: &RepositoryRecord) {
+        self.links.get_or_init(|| {
+            let deadline = Instant::now() + QUERY_TIMEOUT;
+            // A second range can arrive after this list has swept through
+            // the entire link cache. Reuse a still-current positive proof
+            // already charged to that display row, never its measurement.
+            let other = usage.cache.prepared_row(repository);
+            let by_source = usage
+                .config
+                .codex_usage_sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    let identity = source.api_socket.as_deref().and_then(socket_identity);
+                    if let Some(link) = other
+                        .as_ref()
+                        .and_then(|row| row.links.get())
+                        .and_then(|links| links.by_source.get(index))
+                        && link.result.is_ok()
+                        && identity.is_some()
+                        && identity == link.identity
+                        && link.checked.elapsed() < SOURCE_READ_BUDGET
+                        && has_usage_v2_manifest(source)
+                    {
+                        return link.clone();
+                    }
+                    let resolve = || usage.repository_proof(source, repository, true, deadline);
+                    let mut proof = resolve();
+                    // A congested local server can miss a short handshake or
+                    // identity deadline. Retry only that read, once, within the
+                    // existing background budget. Never retry a refused identity.
+                    if proof.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.message.as_str(),
+                            "api_handshake_incomplete"
+                                | "api_handshake_timeout"
+                                | "api_initialize_timeout"
+                                | "api_identity_timeout"
+                                | "query_budget_exhausted"
+                        )
+                    }) && Instant::now() + API_BUDGET < deadline
+                        && source.api_socket.as_deref().and_then(socket_identity) == identity
+                    {
+                        proof = resolve();
+                    }
+                    let checked = proof
+                        .as_ref()
+                        .map_or_else(|_| Instant::now(), |(_, at)| *at);
+                    CollectionLink {
+                        identity,
+                        checked,
+                        result: proof.map(|(key, _)| key).map_err(|error| error.message),
+                    }
+                })
+                .collect();
+            PreparedLinks {
+                root: repository.root_path.clone(),
+                by_source,
+            }
+        });
+    }
+
+    pub(in crate::usage) fn has_confirmation(&self, root: &Path) -> bool {
+        self.links.get().is_some_and(|links| {
+            links.root == root && links.by_source.iter().any(|link| link.result.is_ok())
+        })
+    }
+
+    pub(in crate::usage) fn key(
+        &self,
+        index: usize,
+        source: &CodexUsageSource,
+    ) -> Option<Result<String, ProtocolError>> {
+        let Some(link) = self
+            .links
+            .get()
+            .and_then(|links| links.by_source.get(index))
+        else {
+            return Some(Err(source_error("api_refresh_failed")));
+        };
+        if source.api_socket.as_deref().and_then(socket_identity) != link.identity {
+            return Some(Err(source_error("api_socket_identity_mismatch")));
+        }
+        if !has_usage_v2_manifest(source)
+            || link.checked.elapsed() >= SOURCE_READ_BUDGET
+            || link.result.as_ref().is_err_and(|reason| is_pending(reason))
+        {
+            return None;
+        }
+        Some(link.result.clone().map_err(source_error))
+    }
 }
 
 #[derive(Default)]
@@ -53,9 +178,12 @@ pub(in crate::usage) struct CollectionViews {
 }
 
 impl CollectionViews {
-    // The producer uses the same JSON-RPC code for an expired snapshot and
-    // invalid parameters. Retry one whole collection, never individual rows
-    // against a different publication, and never retry a second rejection.
+    pub(in crate::usage) fn exhausted(&self) -> bool {
+        self.restarted && self.rejected.load(Ordering::Acquire)
+    }
+
+    // Retry one whole collection for confirmed expiry, never individual
+    // rows against a different publication or an arbitrary parameter error.
     pub(in crate::usage) fn restart(&self) -> Option<Arc<Self>> {
         if self.restarted || !self.rejected.load(Ordering::Acquire) {
             return None;
@@ -65,6 +193,7 @@ impl CollectionViews {
             // Preserve each source's original socket identity and window.
             view.requested = Instant::now();
             view.snapshot = None;
+            view.expired = false;
         }
         Some(Arc::new(Self {
             opened: Mutex::new(opened),
@@ -120,6 +249,9 @@ impl CollectorApi {
             if view.window != (start, end) {
                 return Err("api_snapshot_inconsistent".into());
             }
+            if view.expired {
+                return Err("api_snapshot_expired".into());
+            }
             if view.snapshot.is_none() || view.repository == repository {
                 let opening = self.collection_opening(
                     source,
@@ -152,10 +284,9 @@ impl CollectorApi {
             if let Some(snapshot) = &view.snapshot {
                 let result =
                     self.pinned_headline(source, repository, start, end, snapshot, deadline);
-                if !views.restarted
-                    && result
-                        .as_ref()
-                        .is_err_and(|reason| reason == "api_params_invalid")
+                if result
+                    .as_ref()
+                    .is_err_and(|reason| reason == "api_snapshot_expired")
                 {
                     // The unpinned opener may still be cached even though its
                     // pin was rejected. Invalidate only that exact publication.
@@ -168,6 +299,15 @@ impl CollectorApi {
                     {
                         state.entries.remove(&key);
                     }
+                    drop(state);
+                    // A second expiry is terminal for this source. Continuing
+                    // to send its dead pin cannot fill any more rows.
+                    view.expired = true;
+                    views
+                        .opened
+                        .lock()
+                        .map_err(|_| "api_busy")?
+                        .insert(id, view);
                     views.rejected.store(true, Ordering::Release);
                 }
                 return result;
@@ -203,6 +343,7 @@ impl CollectorApi {
                     window: (start, end),
                     requested,
                     snapshot,
+                    expired: false,
                 },
             );
         }
