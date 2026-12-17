@@ -146,6 +146,7 @@
   "reviewRevision": "Αναθεώρηση {number}",
   "verifiedDelivery": "Επαληθευμένη παράδοση",
   "verificationPending": "Εκκρεμεί επαλήθευση",
+  "timeToOutcome": "Χρόνος έως το επαληθευμένο αποτέλεσμα",
   "label_active_agent_time": "Ενεργός χρόνος πράκτορα",
   "label_elapsed_execution_time": "Διάρκεια εκτέλεσης",
   "label_recorded_waiting_time": "Καταγεγραμμένος χρόνος αναμονής",

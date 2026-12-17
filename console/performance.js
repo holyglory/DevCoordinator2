@@ -24,7 +24,7 @@ window.DevCoordinatorPerformance = (() => {
     const exact = value => value ? [text('measured_tokens_ca4840'), integer(value.measured),
       value.exact == null ? text('incomplete_measurement_3407ad') : ''].filter(Boolean).join(' · ') : window.DevCoordinatorI18n.t('common.unavailable');
     const integer = value => value == null ? '—' : Number(value).toLocaleString(window.DevCoordinatorI18n.locale);
-    const usd = micros => micros == null ? '—' : new Intl.NumberFormat(window.DevCoordinatorI18n.locale, { style: 'currency', currency: 'USD', minimumFractionDigits: Number(micros) < 10000 ? 4 : 2, maximumFractionDigits: Number(micros) < 10000 ? 4 : 2 }).format(Number(micros) / 1000000);
+    const usd = micros => micros == null ? '—' : new Intl.NumberFormat(window.DevCoordinatorI18n.locale, { style: 'currency', currency: 'USD', minimumFractionDigits: Number(micros) < 10000 ? 4 : 2, maximumFractionDigits: 6 }).format(Number(micros) / 1000000);
     const text = key => window.DevCoordinatorI18n.t('performance.' + key);
     const costStatus = cost => ['complete', 'partial'].includes(cost?.status) ? cost.status : 'unavailable';
     const costState = cost => text(costStatus(cost) === 'complete' ? 'pricesComplete' : costStatus(cost) === 'partial' ? 'pricesPartial' : 'pricingUnavailable');
@@ -54,7 +54,7 @@ window.DevCoordinatorPerformance = (() => {
         `<div><dt>${window.DevCoordinatorI18n.markup(name)}</dt><dd>${value == null
           ? window.DevCoordinatorI18n.markup('common.unavailable') : translated(() => format(value))}</dd></div>`).join('');
       const accessibleName = () => window.DevCoordinatorI18n.t('performance.showDetails', { name: getLabel() });
-      return `<span class="performance-token-detail"><button type="button" class="performance-token-detail-button" data-performance-token-detail="${id}" aria-expanded="false" aria-controls="${id}" ${liveAttribute("aria-label", accessibleName)}>${translated(() => amount(measurement))}</button><span class="performance-token-popover" id="${id}" role="dialog" data-i18n-attrs='{"aria-label":"performance.tokenDetails"}' aria-label="${esc(text('tokenDetails'))}" data-ui-contextual-overlay="Token breakdown temporarily overlays surrounding measurements" hidden><strong data-ui-continuation-anchor>${translated(getLabel)}</strong><dl>${components(rows, integer)}</dl><dl class="performance-cost-detail">${components(costs, usd)}</dl><small>${translated(() => costState(cost))} · ${message("standardBasis")}</small></span></span>`;
+      return `<span class="performance-token-detail"><button type="button" class="performance-token-detail-button" data-performance-token-detail="${id}" aria-expanded="false" aria-controls="${id}" ${liveAttribute("aria-label", accessibleName)}>${translated(() => amount(measurement))}</button><span class="performance-token-popover" id="${id}" role="dialog" data-i18n-attrs='{"aria-label":"performance.tokenDetails"}' aria-label="${esc(text('tokenDetails'))}" data-ui-contextual-overlay="Token breakdown temporarily overlays surrounding measurements" hidden><strong data-ui-continuation-anchor>${translated(getLabel)}</strong><dl>${components(rows, integer)}</dl><dl class="performance-cost-detail">${components(costs, usd)}</dl><small>${translated(() => costState(cost))} · ${message(cost.processing_tier === 'standard' ? 'standardBasis' : 'apiEquivalentCost')}</small></span></span>`;
     }
     function placeTokenPopover(button, popover) {
       const viewport = window.visualViewport;
@@ -133,7 +133,7 @@ window.DevCoordinatorPerformance = (() => {
       return sources;
     }
     function costMatrix(usage) {
-      const activityRows = (usage.activities || []).filter(row => row.total_tokens || row.cost?.estimated_usd_micros != null);
+      const activityRows = usage.activities || [];
       if (!activityRows.length) return '';
       const phases = new Map();
       for (const row of activityRows) {
@@ -145,7 +145,7 @@ window.DevCoordinatorPerformance = (() => {
         : activityLabel(row.activity);
       const note = missingRates(usage.totals?.cost) ? 'missingRatesNote'
         : activityRows.some(row => row.cost?.model_requests == null || costStatus(row.cost) === 'unavailable') ? 'missingBreakdownNote' : null;
-      return `<section class="performance-cost-matrix"><div class="performance-section-head"><div><h2>${message("activityBreakdown")}</h2><p class="muted">${message("activityCostNote")}</p></div><small class="muted">${message("standardBasis")}</small></div><div class="tablewrap"><table><thead><tr><th>${message("activity_38da15")}</th><th>${window.DevCoordinatorI18n.markup("common.label_tokens")}</th><th>${window.DevCoordinatorI18n.markup("common.apiEquivalentUsd")}</th><th>${window.DevCoordinatorI18n.markup('performance.requests')}</th><th>${window.DevCoordinatorI18n.markup('performance.costData')}</th></tr></thead><tbody>${activityRows.map(row => `<tr><td>${translated(() => rowLabel(row))}</td><td>${tokenDetail(() => rowLabel(row), { measured: row.total_tokens, exact: usage.coverage.state === 'complete' ? row.total_tokens : null }, row.cost)}</td><td><strong>${translated(() => costAmount(row.cost))}</strong></td><td>${row.cost?.model_requests == null ? window.DevCoordinatorI18n.markup('performance.notRecorded') : translated(() => integer(row.cost.model_requests))}</td><td><span class="performance-status ${costStatus(row.cost)}">${window.DevCoordinatorI18n.computedMarkup(() => costAvailability(row.cost, true))}</span></td></tr>`).join('')}</tbody></table></div>${note ? `<p class="performance-cost-note muted" data-performance-cost-note>${window.DevCoordinatorI18n.markup('performance.' + note)}</p>` : ''}</section>`;
+      return `<section class="performance-cost-matrix"><div class="performance-section-head"><div><h2>${message("activityBreakdown")}</h2><p class="muted">${message("activityCostNote")}</p></div><small class="muted">${message(usage.totals?.cost?.processing_tier === 'standard' ? 'standardBasis' : 'apiEquivalentCost')}</small></div><div class="tablewrap"><table><thead><tr><th>${message("activity_38da15")}</th><th>${window.DevCoordinatorI18n.markup("common.label_tokens")}</th><th>${window.DevCoordinatorI18n.markup("common.apiEquivalentUsd")}</th><th>${window.DevCoordinatorI18n.markup('performance.requests')}</th><th>${window.DevCoordinatorI18n.markup('performance.costData')}</th></tr></thead><tbody>${activityRows.map(row => `<tr><td>${translated(() => rowLabel(row))}</td><td>${tokenDetail(() => rowLabel(row), { measured: row.total_tokens, exact: usage.coverage.state === 'complete' ? row.total_tokens : null }, row.cost)}</td><td><strong>${translated(() => costAmount(row.cost))}</strong></td><td>${row.cost?.model_requests == null ? window.DevCoordinatorI18n.markup('performance.notRecorded') : translated(() => integer(row.cost.model_requests))}</td><td><span class="performance-status ${costStatus(row.cost)}">${window.DevCoordinatorI18n.computedMarkup(() => costAvailability(row.cost, true))}</span></td></tr>`).join('')}</tbody></table></div>${note ? `<p class="performance-cost-note muted" data-performance-cost-note>${window.DevCoordinatorI18n.markup('performance.' + note)}</p>` : ''}</section>`;
     }
     function selection(repositoryId) {
       let session = sessions.get(repositoryId);
@@ -379,13 +379,43 @@ window.DevCoordinatorPerformance = (() => {
         if (item.available && ref.kind === 'run' && ref.reference.includes('/')) { const [worktree, run] = ref.reference.split('/'); href = navigation.featureHref('tests', repositoryId, { run, worktree }); }
         return `<li>${item.available && ref.kind === 'release' ? `<button class="btn btn-small" type="button" data-performance-release="${esc(ref.reference)}"><span data-i18n="performance.view_delivery_evidence_c18555">View delivery evidence</span></button>` : ''}${href ? `<a href="${esc(href)}">${esc(item.title)}</a>` : `<strong>${esc(item.title)}</strong>`}${!item.available ? "<span class=\"muted\"> <span data-i18n=\"performance.evidence_unavailable_492fe7\">· Evidence unavailable</span></span>" : ''}${item.body ? `<p>${esc(item.body)}</p>` : ''}</li>`;
       }
+      function comparisonMetrics(comparison) {
+        const { efficiency, metrics, verified_improvement } = comparison;
+        const rows = efficiency ? [efficiency.design_time_ms, efficiency.api_cost_usd_micros, ...metrics] : metrics;
+        const labels = {
+          design_time_ms: 'performance.timeToOutcome',
+          api_cost_usd_micros: 'performance.apiEquivalentCost',
+          tokens: 'common.label_tokens',
+          active_agent_ms: 'performance.label_active_agent_time',
+          elapsed_execution_ms: 'performance.label_elapsed_execution_time',
+          recorded_wait_ms: 'performance.label_recorded_waiting_time',
+        };
+        return rows.map(metric => {
+          const price = metric.metric === 'api_cost_usd_micros';
+          const time = !price && metric.metric !== 'tokens';
+          const title = () => window.DevCoordinatorI18n.t(labels[metric.metric]);
+          const format = value => price ? usd(value.exact) : amount(value, time);
+          const max = Math.max(metric.before.measured, metric.after.measured, 1);
+          const values = [['Before', metric.before], ['After', metric.after]].map(([label, value]) => {
+            const side = () => window.DevCoordinatorI18n.label(label);
+            const meter = value.exact == null && !value.measured ? '' : `<meter min="0" max="${max}" value="${value.measured}" ${liveAttribute("aria-label", () => `${title()} · ${side()} · ${format(value)}`)}></meter>`;
+            return `<div><span>${translated(side)}</span><strong>${translated(() => format(value))}</strong>${meter}</div>`;
+          }).join('');
+          const change = Math.abs(metric.reduction);
+          const delta = metric.reduction == null ? message('incomplete_measurement_3407ad')
+            : message(metric.reduction > 0 ? 'reduction' : metric.reduction < 0 ? 'increase' : 'status_unchanged')
+              + (change ? ' ' + translated(() => price ? usd(change) : time ? durationMs(change) : compactNumber(change)) : '')
+              + (metric.reduction_percent == null ? '' : ` (${Math.abs(metric.reduction_percent).toFixed(1)}%)`);
+          return `<div class="performance-metric"><h4>${translated(title)}</h4><div class="performance-before-after">${values}</div><p class="${metric.reduction > 0 && verified_improvement ? 'performance-gain' : 'muted'}">${delta}</p></div>`;
+        }).join('');
+      }
       function showReview(data) {
         reviewData = data; const r = data.review; const e = r.record.experiment;
         window.DevCoordinatorI18n.bind(find('scope-title'), () => window.DevCoordinatorI18n.t("performance.review_usage_value1_a681eb", {value1: period(r.record.windowStartMs, r.record.windowEndMs)}));
         showUsage(data.usage);
         const text = (title, value) => value ? `<h3>${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.label(title))}</h3><p>${esc(value)}</p>` : '';
         find('reader').innerHTML = `<div class="performance-section-head"><h2>${window.DevCoordinatorI18n.computedMarkup(() => date(r.recorded_at_ms))} · ${message("review_c97ace")}</h2>${badge(e.disposition)}</div><p class="muted">${message("reviewRevision", { number: r.revision })}${(r.completed ? '' : window.DevCoordinatorI18n.markup("performance.review_in_progress_bf2daa"))}</p>${e.chosenAction ? `<h3>${message('decisionHeading')}</h3><p>${esc(e.chosenAction)}</p>` : ''}
-          <section class="performance-comparison"><h3><span data-i18n="performance.performance_comparison_fc2574">Performance comparison</span></h3>${data.comparisons.length ? data.comparisons.map(comparison => `<div>${comparison.verified_improvement ? "<strong class=\"performance-gain\"><span data-i18n=\"performance.verified_improvement_70cd1e\">Verified improvement</span></strong>" : "<strong><span data-i18n=\"performance.comparison_not_verified_as_an_improvement_63ee70\">Comparison not verified as an improvement</span></strong>"}<p class="muted">${window.DevCoordinatorI18n.computedMarkup(() => period(comparison.window_start_ms, comparison.window_end_ms))}</p>${comparison.metrics.map(metric => { const time = metric.metric !== 'tokens'; const title = () => window.DevCoordinatorI18n.t({tokens:'common.label_tokens',active_agent_ms:'performance.label_active_agent_time',elapsed_execution_ms:'performance.label_elapsed_execution_time',recorded_wait_ms:'performance.label_recorded_waiting_time'}[metric.metric]); const max = Math.max(metric.before.measured, metric.after.measured, 1); return `<div class="performance-metric"><h4>${translated(title)}</h4><div class="performance-before-after">${[['Before', metric.before], ['After', metric.after]].map(([label, value]) => `<div><span>${translated(() => window.DevCoordinatorI18n.label(label))}</span><strong>${window.DevCoordinatorI18n.computedMarkup(() => amount(value, time))}</strong><meter min="0" max="${max}" value="${value.measured}" ${liveAttribute("aria-label", () => `${title()} · ${window.DevCoordinatorI18n.label(label)} · ${amount(value, time)}`)}></meter></div>`).join('')}</div><p class="${metric.reduction > 0 && comparison.verified_improvement ? 'performance-gain' : 'muted'}">${(metric.reduction == null ? window.DevCoordinatorI18n.markup("performance.incomplete_measurement_3407ad") : `${message(metric.reduction > 0 ? 'reduction' : metric.reduction < 0 ? 'increase' : 'status_unchanged')}${metric.reduction ? ': ' + esc(time ? durationMs(Math.abs(metric.reduction)) : compactNumber(Math.abs(metric.reduction))) : ''}${metric.reduction_percent == null ? '' : ` (${Math.abs(metric.reduction_percent).toFixed(1)}%)`}`)}</p></div>`; }).join('')}<p class="muted">${esc(comparison.explanation)}</p></div>`).join('') : "<p class=\"muted\"><span data-i18n=\"performance.no_verified_before_and_after_measurements_are_re_8de459\">No verified before-and-after measurements are recorded for this review.</span></p>"}</section>
+          <section class="performance-comparison"><h3><span data-i18n="performance.performance_comparison_fc2574">Performance comparison</span></h3>${data.comparisons.length ? data.comparisons.map(comparison => `<div>${comparison.verified_improvement ? "<strong class=\"performance-gain\"><span data-i18n=\"performance.verified_improvement_70cd1e\">Verified improvement</span></strong>" : "<strong><span data-i18n=\"performance.comparison_not_verified_as_an_improvement_63ee70\">Comparison not verified as an improvement</span></strong>"}<p class="muted">${window.DevCoordinatorI18n.computedMarkup(() => period(comparison.window_start_ms, comparison.window_end_ms))}</p>${comparisonMetrics(comparison)}<p class="muted">${esc(comparison.explanation)}</p></div>`).join('') : "<p class=\"muted\"><span data-i18n=\"performance.no_verified_before_and_after_measurements_are_re_8de459\">No verified before-and-after measurements are recorded for this review.</span></p>"}</section>
           <details open><summary><span data-i18n="performance.reasoning_and_alternatives_db7b7b">Reasoning and alternatives</span></summary>${text('Hypothesis', e.hypothesis)}<h3><span data-i18n="performance.alternatives_considered_73534c">Alternatives considered</span></h3><ul>${e.alternatives.map(value => `<li>${esc(value)}</li>`).join('')}</ul>${text('Rationale', e.reason)}${text('Baseline', e.baseline.interpretation)}${text('Comparison', e.comparison?.narrative)}${text('Changed inputs', e.comparison?.inputChangeReason)}${text('Success criteria', e.successCriteria)}${text('Revert condition', e.rollbackCondition)}${e.observations.map(o => text(activityLabel(o.kind), o.interpretation)).join('')}</details>
           <details><summary><span data-i18n="performance.evidence_and_measurement_coverage_5fff3b">Evidence and measurement coverage</span></summary><ul class="performance-evidence">${data.evidence.map(evidenceMarkup).join('')}</ul>${e.baseline.missingMeasurements.length ? `<h3><span data-i18n="performance.recorded_measurement_gaps_503313">Recorded measurement gaps</span></h3><ul>${e.baseline.missingMeasurements.map(gap => `<li>${window.DevCoordinatorI18n.computedMarkup(() => activityLabel(gap))}</li>`).join('')}</ul>` : ''}<p>${esc(data.usage.outcomes.basis)}</p></details>
           <details data-performance-revisions><summary><span data-i18n="performance.revision_history_5ae0d3">Revision history</span></summary><div data-performance-revision-list></div><div data-performance-revision-more></div></details>`;
@@ -445,7 +475,8 @@ window.DevCoordinatorPerformance = (() => {
         const costTarget = find('period-cost');
         costTarget.innerHTML = costPending ? window.DevCoordinatorI18n.markup('performance.loading_ba3bbb') : data.cost?.estimated_usd_micros != null ? esc(costAmount(data.cost)) : window.DevCoordinatorI18n.computedMarkup(() => costAvailability(data.cost));
         costTarget.classList.toggle('performance-cost-unavailable', costPending || data.cost?.estimated_usd_micros == null);
-        const basis = () => costPending ? text('standardBasis') : `${costState(data.cost)} · ${text('standardBasis')}`;
+        const basisLabel = () => text(data.cost?.processing_tier === 'standard' ? 'standardBasis' : 'apiEquivalentCost');
+        const basis = () => costPending ? basisLabel() : `${costState(data.cost)} · ${basisLabel()}`;
         window.DevCoordinatorI18n.bind(find('cost-status'), basis);
         window.DevCoordinatorI18n.bind(costTarget, basis, 'title');
       }

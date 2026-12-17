@@ -17,8 +17,19 @@ struct Snapshot {
 const LIFETIME: Duration = Duration::from_secs(300);
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REVIEW_PAGE_BYTES: usize = 16 * 1024;
-const MAX_PERFORMANCE_PAGE_BYTES: usize = 64 * 1024;
+// The response echoes the caller's request ID. ControlPlane also attaches
+// up to two generated review reminders outside the operation's result.
+const RESULT_SPACE: usize =
+    devcoordinator2_api::MAX_RESPONSE_BYTES - devcoordinator2_api::MAX_REQUEST_BYTES - 2 * 4096;
+
+pub(super) struct Window {
+    scope: String,
+    id: String,
+    created: Instant,
+    limit: usize,
+    offset: usize,
+    activity_offset: Option<usize>,
+}
 
 impl ReviewService {
     pub(super) fn outcome_usage(
@@ -26,7 +37,7 @@ impl ReviewService {
         repository: &RepositoryRecord,
         params: &Prepare,
         deadline: Instant,
-    ) -> Result<ReviewUsage, ProtocolError> {
+    ) -> Result<(ReviewUsage, Window), ProtocolError> {
         self.scoped_usage(repository, params, deadline, false)
     }
     pub(super) fn performance_usage(
@@ -34,7 +45,7 @@ impl ReviewService {
         repository: &RepositoryRecord,
         params: &Prepare,
         deadline: Instant,
-    ) -> Result<ReviewUsage, ProtocolError> {
+    ) -> Result<(ReviewUsage, Window), ProtocolError> {
         self.scoped_usage(repository, params, deadline, true)
     }
     fn scoped_usage(
@@ -43,7 +54,7 @@ impl ReviewService {
         params: &Prepare,
         deadline: Instant,
         tokens_only: bool,
-    ) -> Result<ReviewUsage, ProtocolError> {
+    ) -> Result<(ReviewUsage, Window), ProtocolError> {
         let limit = params.outcome_limit.unwrap_or(8);
         if !(1..=MAX_OUTCOME_LIMIT).contains(&limit) {
             return Err(invalid(&format!(
@@ -65,9 +76,15 @@ impl ReviewService {
             let (id, offset) = cursor
                 .split_once(':')
                 .ok_or_else(|| invalid("Invalid outcome cursor"))?;
-            let offset = offset
-                .parse::<usize>()
-                .map_err(|_| invalid("Invalid outcome cursor"))?;
+            let parse = |value: &str| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| invalid("Invalid outcome cursor"))
+            };
+            let (offset, activity_offset) = match offset.split_once(':') {
+                Some((row, activity)) => (parse(row)?, Some(parse(activity)?)),
+                None => (parse(offset)?, None),
+            };
             let snapshots = self
                 .snapshots
                 .0
@@ -79,7 +96,28 @@ impl ReviewService {
                 .ok_or_else(|| {
                     invalid("Outcome cursor expired or changed scope; start a new first page")
                 })?;
-            return page(&snapshot.usage, id, offset, limit as usize, tokens_only);
+            let usage = Arc::clone(&snapshot.usage);
+            let created = snapshot.created;
+            drop(snapshots);
+            if (offset == 0 && activity_offset.unwrap_or(0) == 0)
+                || offset > usage.outcomes.rows.len()
+                || activity_offset.is_some_and(|start| start > usage.activities.len())
+                || (offset == usage.outcomes.rows.len()
+                    && activity_offset.is_none_or(|start| start == usage.activities.len()))
+            {
+                return Err(invalid("Outcome cursor is outside the snapshot"));
+            }
+            return Ok((
+                (*usage).clone(),
+                Window {
+                    scope,
+                    id: id.into(),
+                    created,
+                    limit: limit as usize,
+                    offset,
+                    activity_offset,
+                },
+            ));
         }
         let read = if tokens_only {
             UsageService::performance_window
@@ -94,10 +132,7 @@ impl ReviewService {
             params.window_end_ms,
             deadline,
         )?;
-        if tokens_only
-            && params.workstream_id.is_none()
-            && usage.outcomes.totals.activities.is_empty()
-        {
+        if params.workstream_id.is_none() && usage.outcomes.totals.activities.is_empty() {
             // Repository activity rows are a measured repository summary.
             // They can fill its missing chart aggregate, but cannot
             // allocate effort to a named workstream or outcome.
@@ -165,23 +200,108 @@ impl ReviewService {
         // retain rate-card IDs and measured components without repeating the
         // full catalog in every activity/outcome row.
         super::compact_review_cost_details(&mut usage);
-        let bytes = serde_json::to_vec(&usage)
-            .map_err(|_| invalid("Cannot encode usage"))?
-            .len();
-        if bytes > MAX_SNAPSHOT_BYTES {
-            return Err(invalid(
-                "Outcome snapshot exceeds the supported size; narrow the window",
-            ));
-        }
         let created = Instant::now();
         let id: String = Sha256::digest(format!("{scope}:{created:?}").as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let result = page(&usage, &id, 0, limit as usize, tokens_only)?;
-        if result.outcomes.next_cursor.is_none() {
-            return Ok(result);
+        Ok((
+            usage,
+            Window {
+                scope,
+                id,
+                created,
+                limit: limit as usize,
+                offset: 0,
+                activity_offset: None,
+            },
+        ))
+    }
+
+    // Measure the actual operation result, including decisions, comparisons
+    // and coverage. Only row vectors are paged. Everything else is repeated.
+    pub(super) fn usage_page<T: serde::Serialize>(
+        &self,
+        mut result: T,
+        window: Window,
+        usage: impl Fn(&mut T) -> &mut ReviewUsage,
+    ) -> Result<T, ProtocolError> {
+        let Window {
+            scope,
+            id,
+            created,
+            limit,
+            offset,
+            activity_offset,
+        } = window;
+        let report = usage(&mut result);
+        let rows = std::mem::take(&mut report.outcomes.rows);
+        let activities = std::mem::take(&mut report.activities);
+        // Reserve the largest possible cursor and slice metadata before
+        // accounting for rows, so changing digit widths never skips a row.
+        report.outcomes.next_cursor = Some(format!("{id}:{}:{}", rows.len(), activities.len()));
+        report.activity_page = Some(ActivityPage {
+            offset: activities.len(),
+            total_rows: activities.len(),
+        });
+        let mut room = RESULT_SPACE.saturating_sub(size(&result)?);
+        let mut start = activity_offset.unwrap_or(0);
+        let mut end = offset;
+        let mut activity_end = start;
+        let report = usage(&mut result);
+        // In the usual case, repeat the complete activity table with every
+        // outcome page. A larger later outcome may need all available space.
+        if offset > 0
+            && activity_offset.is_none()
+            && size(&activities)? + size(&rows[offset])? > room
+        {
+            start = activities.len();
+            activity_end = start;
         }
+        while activity_end < activities.len() && fits(&activities[activity_end], &mut room)? {
+            activity_end += 1;
+        }
+        while end < rows.len() && end - offset < limit && fits(&rows[end], &mut room)? {
+            end += 1;
+        }
+        let more = end < rows.len() || activity_end < activities.len();
+        if more && end == offset && activity_end == start {
+            return Err(invalid(
+                "A single review entry exceeds the transport capacity",
+            ));
+        }
+        let sliced = activity_offset.is_some()
+            || start > 0
+            || activity_end < activities.len()
+            || (more && end == offset);
+        report.activity_page = sliced.then_some(ActivityPage {
+            offset: start,
+            total_rows: activities.len(),
+        });
+        report.outcomes.next_cursor = more.then(|| {
+            if sliced {
+                format!("{id}:{end}:{activity_end}")
+            } else {
+                format!("{id}:{end}")
+            }
+        });
+        report.outcomes.rows = rows[offset..end].to_vec();
+        report.activities = activities[start..activity_end].to_vec();
+        if !more || offset != 0 || activity_offset.is_some() {
+            return bounded_result(result);
+        }
+        let mut snapshot = report.clone();
+        snapshot.outcomes.rows = rows;
+        snapshot.outcomes.next_cursor = None;
+        snapshot.activities = activities;
+        snapshot.activity_page = None;
+        let bytes = size(&snapshot)?;
+        if bytes > MAX_SNAPSHOT_BYTES {
+            return Err(invalid(
+                "Outcome snapshot exceeds the supported size; narrow the window",
+            ));
+        }
+        let result = bounded_result(result)?;
         let mut snapshots = self
             .snapshots
             .0
@@ -205,7 +325,7 @@ impl ReviewService {
             id,
             Snapshot {
                 scope,
-                usage: Arc::new(usage),
+                usage: Arc::new(snapshot),
                 created,
                 bytes,
             },
@@ -214,77 +334,23 @@ impl ReviewService {
     }
 }
 
-fn page(
-    usage: &ReviewUsage,
-    id: &str,
-    offset: usize,
-    limit: usize,
-    performance: bool,
-) -> Result<ReviewUsage, ProtocolError> {
-    let max_bytes = if performance {
-        MAX_PERFORMANCE_PAGE_BYTES
-    } else {
-        MAX_REVIEW_PAGE_BYTES
+fn size(value: &impl serde::Serialize) -> Result<usize, ProtocolError> {
+    serde_json::to_vec(value)
+        .map(|wire| wire.len())
+        .map_err(|_| invalid("Cannot encode review response"))
+}
+
+fn fits(row: &impl serde::Serialize, room: &mut usize) -> Result<bool, ProtocolError> {
+    let Some(remaining) = room.checked_sub(size(row)? + 1) else {
+        return Ok(false);
     };
-    let rows = &usage.outcomes.rows;
-    if offset > rows.len() || offset > 0 && offset == rows.len() {
-        return Err(invalid("Outcome cursor is outside the snapshot"));
+    *room = remaining;
+    Ok(true)
+}
+
+pub(super) fn bounded_result<T: serde::Serialize>(result: T) -> Result<T, ProtocolError> {
+    if size(&result)? > RESULT_SPACE {
+        return Err(invalid("Review metadata exceeds the transport capacity"));
     }
-    let mut result = usage.clone();
-    let mut end = offset.saturating_add(limit).min(rows.len());
-    loop {
-        result.outcomes.rows = rows[offset..end].to_vec();
-        result.outcomes.next_cursor = (end < rows.len()).then(|| format!("{id}:{end}"));
-        let encoded_bytes = serde_json::to_vec(&result)
-            .map_err(|_| invalid("Cannot encode usage"))?
-            .len();
-        if encoded_bytes <= max_bytes {
-            return Ok(result);
-        }
-        if end <= offset + 1 {
-            if performance {
-                return Err(invalid(&format!(
-                    "Performance usage page exceeds the supported size ({encoded_bytes} bytes); narrow the window"
-                )));
-            }
-            // A single review row can still exceed the packet ceiling when
-            // the surrounding repository has a large provenance/tool matrix.
-            // Preserve headline measurements and cost components, while
-            // dropping secondary breakdowns that are available from the
-            // dedicated Usage/Performance surfaces.
-            let mut bounded = result.clone();
-            bounded.activities.clear();
-            bounded.outcomes.totals.activities.clear();
-            bounded.outcomes.attributed.activities.clear();
-            bounded.tools.outcomes.clear();
-            bounded.tools.families.clear();
-            bounded.outcomes.kinds.clear();
-            bounded.coverage.events.clear();
-            bounded.coverage.token_observations.clear();
-            for effort in [
-                &mut bounded.outcomes.totals,
-                &mut bounded.outcomes.attributed,
-                &mut bounded.outcomes.unattributed,
-            ] {
-                effort.activities.clear();
-            }
-            for row in &mut bounded.outcomes.rows {
-                row.effort.activities.clear();
-            }
-            if serde_json::to_vec(&bounded)
-                .map_err(|_| invalid("Cannot encode usage"))?
-                .len()
-                <= max_bytes
-            {
-                return Ok(bounded);
-            }
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                format!(
-                    "Usage page exceeds the supported size ({encoded_bytes} bytes); narrow the window"
-                ),
-            ));
-        }
-        end -= 1;
-    }
+    Ok(result)
 }

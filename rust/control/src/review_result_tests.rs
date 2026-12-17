@@ -14,20 +14,53 @@ fn run_ref(run: &str) -> EvidenceRef {
     }
 }
 
-fn measured_fixture() -> (Fixture, Record, u64) {
+pub(super) fn applied_fixture() -> (Fixture, Record, u64) {
+    applied_with_prices(None)
+}
+
+fn applied_with_prices(prices: Option<(u64, u64)>) -> (Fixture, Record, u64) {
     let mut fixture = Fixture::new();
     let mut request = super::tests::record(&fixture);
     let home = fixture.repository.parent().unwrap().join("usage-source");
     let now = 1_700_000_000_000u64;
-    let peer =
-        crate::usage_api_fixture::Peer::start(fixture._temporary.path(), &home, move |params| {
+    let peer = crate::usage_api_fixture::Peer::start(
+        fixture._temporary.path(),
+        &home,
+        move |params| {
             let tokens = if params["fromAt"].as_u64().unwrap_or(0) >= now - 49_999 {
                 60
             } else {
                 100
             };
-            crate::usage_api_fixture::response(params, now, tokens)
-        });
+            let mut value = crate::usage_api_fixture::response(params, now, tokens);
+            let task = if tokens == 100 { "spec" } else { "next" };
+            let mut effort = value["review"]["outcomes"]["totals"].clone();
+            if let Some((before, after)) = prices {
+                let price = if task == "spec" { before } else { after };
+                // Fixture prices are disjoint, and reasoning is part of output.
+                effort["cost"] = json!({
+                    "basis":"api_equivalent","currency":"USD","processing_tier":"standard","status":"complete",
+                    "input_tokens": tokens-10, "cached_input_tokens":30,"cache_write_tokens":5,
+                    "uncached_input_tokens":tokens-45,"output_tokens":10,"reasoning_tokens":7,
+                    "input_usd_micros":price-15, "cached_input_usd_micros":2,
+                    "cache_write_usd_micros":3,"output_usd_micros":10,
+                    "estimated_usd_micros":price,"priced_observations":1,"unknown_observations":0,
+                    "rate_card_refs":["fixture-price@1"]
+                });
+            }
+            let outcomes = &mut value["review"]["outcomes"];
+            outcomes["rows"] = json!([{"outcomeId":task,"workstreamId":"spec","effort":effort}]);
+            outcomes["attributed"] = effort;
+            outcomes["unattributed"] =
+                serde_json::to_value(devcoordinator2_api::outcomes::OutcomeEffort::default())
+                    .unwrap();
+            outcomes["unattributedReasons"] = json!({});
+            outcomes["coverage"] = json!("complete");
+            outcomes["totalRows"] = json!(1);
+            value["review"]["activities"][0]["total_tokens"] = json!(tokens);
+            value
+        },
+    );
     fixture.config.codex_usage_sources = vec![peer.source.clone()];
     fixture.usage_peer = Some(peer);
     fixture.service = ReviewService::new(
@@ -45,7 +78,25 @@ fn measured_fixture() -> (Fixture, Record, u64) {
         (BEFORE, now - 58_000, now - 52_000),
         (AFTER, now - 25_000, now - 20_000),
     ];
-    std::fs::write(directory.join("history.json"), serde_json::to_vec(&json!({"schema":2,"runs":runs.iter().map(|(run,start,end)| json!({"run_id":run,"test":"focused","status":"passed","started_at":timestamp(*start).unwrap(),"finished_at":timestamp(*end).unwrap(),"duration_seconds":5.0,"exit_code":0})).collect::<Vec<_>>()})).unwrap()).unwrap();
+    fixture.database.call(move |connection| {
+        let start = timestamp(now - 60_000).unwrap();
+        let next = timestamp(now - 26_000).unwrap();
+        connection.execute("UPDATE tasks SET created_at=$1 WHERE task_id='spec'", [&start])?;
+        connection.execute("INSERT INTO tasks(task_id,repository_id,seq,position,title,outcome,kind,status,created_at,created_by,updated_at) VALUES('next','project-alpha',2,2,'Next change','Same verification','improvement','in_progress',$1,'fixture',$1)", [&next])?;
+        Ok(())
+    }).unwrap();
+    let history = runs.iter().map(|(run,start,end)| {
+        let task = if *run == BEFORE { "spec" } else { "next" };
+        json!({"run_id":run,"test":"focused","status":"passed","started_at":timestamp(*start).unwrap(),
+            "finished_at":timestamp(*end).unwrap(),"duration_seconds":5.0,"exit_code":0,
+            "work":{"source":"request","context":{"version":1,"native_project_id":"project-alpha",
+                "thread_id":"fixture-thread","workstream_id":"spec","outcome_id":task}}})
+    }).collect::<Vec<_>>();
+    std::fs::write(
+        directory.join("history.json"),
+        serde_json::to_vec(&json!({"schema":2,"runs":history})).unwrap(),
+    )
+    .unwrap();
     std::fs::write(directory.join("evidence.json"), serde_json::to_vec(&json!({"schema":2,"runs":runs.iter().map(|(run,_,_)| json!({"run_id":run,"test":"focused","proof":"selected","status":"passed","source_digest":"a".repeat(64),"config_digest":"b".repeat(64),"requested_tier":"development","readiness_eligible":false,"selection":[],"checks":[]})).collect::<Vec<_>>()})).unwrap()).unwrap();
     request.record.window_start_ms = now - 60_000;
     request.record.window_end_ms = now - 49_999;
@@ -58,29 +109,76 @@ fn measured_fixture() -> (Fixture, Record, u64) {
     request.record.experiment.baseline.missing_measurements = before.coverage_gaps;
     request.record.experiment.baseline.interpretation =
         "One measured model request used 100 provider-reported tokens before the change.".into();
-    request.record.experiment.result_evidence_refs = vec![
-        usage_ref("project-alpha", now - 49_999, now),
-        run_ref(AFTER),
-    ];
-    request.record.experiment.comparison = Some(Comparison { narrative: "The same focused workload used 100 tokens before and 60 after; its passing validation preserves quality. This is an evidence-backed interpretation, not machine-proved causality.".into(), input_change_reason: None });
-    request.record.experiment.disposition = Disposition::Retained;
+    request.record.efficiency = Some(AgentEfficiency {
+        activity: "coding".into(),
+        workflow_change: "Reuse parsed configuration during agent discovery.".into(),
+        comparable_work: "A change to the same configuration, with the same focused validation."
+            .into(),
+        owner: "implementation agent".into(),
+        next_measurement:
+            "At the next verified change compare wall time first, then priced token cost.".into(),
+        follow_up_of: None,
+        baseline: Some(OutcomeTiming {
+            outcome_id: "spec".into(),
+            started_at_ms: now - 60_000,
+            verified_at_ms: now - 52_000,
+            quality: run_ref(BEFORE),
+        }),
+        result: None,
+    });
+    request.record.experiment.disposition = Disposition::Applied;
     request.record.experiment.hypothesis = "Reusing unchanged configuration removes a redundant tool read from the same bounded workload.".into();
     request.record.experiment.chosen_action =
         "Reuse parsed configuration for identical inputs while preserving all required validation."
             .into();
-    request.record.experiment.success_criteria = "Reduce observed tokens for the same request while its focused quality verification still passes.".into();
+    request.record.experiment.success_criteria =
+        "Reduce time to passing verification, then API cost at equal time.".into();
     request.record.experiment.rollback_condition =
         "Revert reuse if changed inputs become stale or the required quality verification fails."
             .into();
-    request.record.experiment.reason = "The before/after source records show fewer tokens and one less tool call for the same workload; the result run passes.".into();
+    request.record.experiment.reason =
+        "Repeating discovery on unchanged inputs delayed the agent's accepted result.".into();
     request.record.experiment.observations[0].kind = ObservationKind::AvoidableWork;
     request.record.experiment.observations[0].interpretation = "The baseline repeats a configuration read that the result avoids. Intentional repeated quality validation is retained, not classified as waste.".into();
+    (fixture, request, now)
+}
+
+pub(super) fn measured_fixture() -> (Fixture, Record, u64) {
+    measured_with_prices(None)
+}
+
+fn measured_with_prices(prices: Option<(u64, u64)>) -> (Fixture, Record, u64) {
+    let (fixture, mut request, now) = applied_with_prices(prices);
+    let applied = fixture
+        .service
+        .record(request.clone(), "fixture", now - 49_999)
+        .unwrap();
+    request.expected_revision = applied.revision;
+    request.record_id = Some(applied.record_id);
+    let efficiency = request.record.efficiency.as_mut().unwrap();
+    efficiency.follow_up_of = Some(applied.reference);
+    efficiency.result = Some(OutcomeTiming {
+        outcome_id: "next".into(),
+        started_at_ms: now - 26_000,
+        verified_at_ms: now - 20_000,
+        quality: run_ref(AFTER),
+    });
+    request.record.experiment.result_evidence_refs = vec![
+        usage_ref("project-alpha", now - 49_999, now),
+        run_ref(AFTER),
+    ];
+    request.record.experiment.comparison = Some(Comparison { narrative: "The same focused workload took eight seconds before and six after with passing verification. API pricing is unavailable.".into(), input_change_reason: None });
+    request.record.experiment.disposition = Disposition::Retained;
+    let before = fixture
+        .service
+        .prepare(prepare(&request.record), now)
+        .unwrap();
     let after = fixture
         .service
         .usage
         .review_window(
             &fixture.service.repository("project-alpha").unwrap(),
-            None,
+            request.record.workstream_id.as_deref(),
             now - 49_999,
             now,
             Instant::now() + QUERY_TIMEOUT,
@@ -132,7 +230,161 @@ fn change_run(fixture: &Fixture, file: &str, field: &str, value: serde_json::Val
 }
 
 #[test]
-fn review_result_single_record_compares_real_windows_and_keeps_intentional_repeat_valid() {
+fn review_compares_verified_time_before_complete_task_prices_even_when_tokens_drop() {
+    for (duration, prices, retain) in [
+        (6000, Some((60, 90)), true),
+        (9000, Some((90, 60)), false),
+        (8000, None, false),
+        (8000, Some((90, 60)), true),
+        (8000, Some((60, 90)), false),
+    ] {
+        let (fixture, mut request, now) = measured_with_prices(prices);
+        let sample = request
+            .record
+            .efficiency
+            .as_mut()
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap();
+        sample.started_at_ms = sample.verified_at_ms - duration;
+        let start = timestamp(sample.started_at_ms).unwrap();
+        fixture
+            .database
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE tasks SET created_at=$1 WHERE task_id='next'",
+                    [&start],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let saved = fixture.service.record(request.clone(), "fixture", now);
+        if !retain {
+            assert!(saved.unwrap_err().message.contains("Retention needs"));
+            request.record.experiment.disposition = Disposition::Reverted;
+            assert!(
+                fixture
+                    .service
+                    .record(request, "fixture", now)
+                    .unwrap()
+                    .completed
+            );
+            continue;
+        }
+        let report = fixture
+            .service
+            .performance_review(
+                devcoordinator2_api::performance::Review {
+                    repository_id: "project-alpha".into(),
+                    reference: saved.unwrap().reference,
+                    outcome_cursor: None,
+                    outcome_limit: None,
+                },
+                now,
+            )
+            .unwrap();
+        let compared = &report.comparisons[0];
+        assert!(compared.verified_improvement);
+        let evidence = compared.efficiency.as_ref().unwrap();
+        assert_eq!(evidence.design_time_ms.after.exact, Some(duration));
+        assert_eq!(
+            evidence
+                .api_cost_usd_micros
+                .before
+                .exact
+                .zip(evidence.api_cost_usd_micros.after.exact),
+            prices
+        );
+        assert_eq!(evidence.after_cost.uncached_input_tokens, Some(15));
+        assert_eq!(evidence.after_cost.cached_input_tokens, Some(30));
+        assert_eq!(evidence.after_cost.cache_write_tokens, Some(5));
+        assert_eq!(evidence.after_cost.output_tokens, Some(10));
+        assert_eq!(evidence.after_cost.reasoning_tokens, Some(7));
+    }
+}
+
+#[test]
+fn review_checks_plan_timestamps_and_matching_verification_for_non_delivery_work() {
+    let (fixture, mut request, now) = applied_fixture();
+    let done = timestamp(now - 52_000).unwrap();
+    let first = timestamp(now - 59_000).unwrap();
+    fixture.database.call(move |connection| {
+        connection.execute("UPDATE tasks SET status='done',verification='Specification reviewed against all acceptance cases' WHERE task_id='spec'", [])?;
+        connection.execute("INSERT INTO plan_events(repository_id,subject_kind,subject_id,event,to_value,actor,at)
+            VALUES('project-alpha','task','spec','status','in_progress','fixture',$1),('project-alpha','task','spec','status','done','fixture',$2)",[first,done])?;
+        Ok(())
+    }).unwrap();
+    let quality = EvidenceRef {
+        kind: EvidenceKind::Outcome,
+        reference: "spec".into(),
+    };
+    request.record.experiment.baseline.evidence_refs[1] = quality.clone();
+    request
+        .record
+        .efficiency
+        .as_mut()
+        .unwrap()
+        .baseline
+        .as_mut()
+        .unwrap()
+        .quality = quality;
+    assert!(
+        fixture
+            .service
+            .record(request.clone(), "fixture", now)
+            .is_err()
+    );
+    request
+        .record
+        .efficiency
+        .as_mut()
+        .unwrap()
+        .baseline
+        .as_mut()
+        .unwrap()
+        .started_at_ms = now - 59_000;
+    assert!(
+        fixture
+            .service
+            .record(request, "fixture", now)
+            .unwrap()
+            .completed
+    );
+}
+
+#[test]
+fn review_rejects_claimed_start_finish_or_outcome_without_matching_evidence() {
+    let (fixture, request, now) = measured_fixture();
+    for scenario in 0..4 {
+        let mut changed = request.clone();
+        let sample = changed
+            .record
+            .efficiency
+            .as_mut()
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap();
+        match scenario {
+            0 => sample.started_at_ms += 1,
+            1 => sample.verified_at_ms -= 1,
+            2 => sample.outcome_id = "spec".into(),
+            _ => {
+                changed.record.experiment.result_evidence_refs[0] =
+                    usage_ref("project-alpha", now - 24_000, now)
+            }
+        }
+        assert!(
+            fixture.service.record(changed, "fixture", now).is_err(),
+            "{scenario}"
+        );
+    }
+    assert!(fixture.service.record(request, "fixture", now).is_ok());
+}
+
+#[test]
+fn review_result_follow_up_compares_real_windows_and_keeps_intentional_repeat_valid() {
     for disposition in [Disposition::Retained, Disposition::Reverted] {
         let (fixture, mut request, now) = measured_fixture();
         request.record.experiment.disposition = disposition;
@@ -142,7 +394,7 @@ fn review_result_single_record_compares_real_windows_and_keeps_intentional_repea
         let expected = request.record.clone();
         let result = fixture.service.record(request, "fixture", now).unwrap();
         assert!(result.completed);
-        assert_eq!(result.revision, 1);
+        assert_eq!(result.revision, 2);
         assert_eq!(result.record, expected);
         let shown = fixture
             .service
@@ -162,9 +414,13 @@ fn review_result_single_record_compares_real_windows_and_keeps_intentional_repea
             shown.comparisons[0].metrics[0].reduction_percent,
             Some(40.0)
         );
-        // The API leaves wall/active timing unknown; a token reduction alone
-        // is not verified improvement.
-        assert!(!shown.comparisons[0].verified_improvement);
+        let efficiency = shown.comparisons[0].efficiency.as_ref().unwrap();
+        assert_eq!(efficiency.design_time_ms.reduction, Some(2000.0));
+        assert_eq!(efficiency.api_cost_usd_micros.reduction, None);
+        assert_eq!(
+            shown.comparisons[0].verified_improvement,
+            expected.experiment.disposition == Disposition::Retained
+        );
         assert!(
             shown
                 .evidence
@@ -381,8 +637,11 @@ fn review_result_delivery_receipts_require_actual_timely_qualification() {
 
 #[test]
 fn review_result_legacy_receipt_needs_one_validated_append_not_history_rewriting() {
-    let (fixture, mut request, now) = measured_fixture();
+    let (fixture, mut request, now) = applied_fixture();
     let mut legacy = serde_json::to_value(&request.record).unwrap();
+    legacy["version"] = json!(1);
+    legacy["experiment"]["disposition"] = json!("retained");
+    legacy.as_object_mut().unwrap().remove("efficiency");
     legacy["experiment"]
         .as_object_mut()
         .unwrap()

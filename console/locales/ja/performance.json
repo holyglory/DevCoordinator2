@@ -146,6 +146,7 @@
   "reviewRevision": "第{number}版",
   "verifiedDelivery": "提供を確認済み",
   "verificationPending": "確認待ち",
+  "timeToOutcome": "結果の検証完了までの時間",
   "label_active_agent_time": "エージェントの稼働時間",
   "label_elapsed_execution_time": "実行にかかった時間",
   "label_recorded_waiting_time": "記録された待ち時間",

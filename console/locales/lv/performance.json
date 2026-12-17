@@ -149,6 +149,7 @@
   "reviewRevision": "Redakcija {number}",
   "verifiedDelivery": "Piegāde pārbaudīta",
   "verificationPending": "Gaida pārbaudi",
+  "timeToOutcome": "Laiks līdz pārbaudītam rezultātam",
   "label_active_agent_time": "Aģenta aktīvais laiks",
   "label_elapsed_execution_time": "Izpildes ilgums",
   "label_recorded_waiting_time": "Reģistrētais gaidīšanas laiks",

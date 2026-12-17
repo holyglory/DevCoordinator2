@@ -69,7 +69,11 @@ impl ReviewService {
             let repo = repo.clone();
             let workstream = p.workstream_id.clone();
             move |c| {
-            let mut q=c.prepare("SELECT record_id,revision,record_json FROM review_records WHERE repository_id=$1 AND record_json->>'workstreamId' IS NOT DISTINCT FROM $2 AND record_json#>>'{experiment,disposition}' IN ('retained','reverted','inconclusive','unchanged') ORDER BY window_end_ms DESC,revision DESC LIMIT 32")?;
+            let mut q=c.prepare("SELECT record_id,revision,record_json FROM review_records
+                WHERE repository_id=$1 AND record_json->>'workstreamId' IS NOT DISTINCT FROM $2
+                  AND (record_json#>>'{experiment,disposition}' IN ('retained','reverted','inconclusive','unchanged')
+                    OR (record_json->>'version'='2' AND record_json#>>'{experiment,disposition}'='applied'))
+                ORDER BY window_end_ms DESC,rowid DESC LIMIT 32")?;
             let rows=q.query_map(crate::database::params![repo,workstream],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
             Ok(rows.into_iter().find_map(|(id,revision,json)|serde_json::from_str::<ReviewRecord>(&json).ok().filter(review_completed).map(|record|(record.window_end_ms,format!("{id}@{revision}")))))
         }}).map_err(database_error)?;
@@ -319,13 +323,13 @@ impl ReviewService {
                 let message_id = crate::ids::agent_message_id()
                     .map_err(|_| invalid("Cannot allocate reminder"))?;
                 let summary = format!(
-                    "Performance review {} for {} / {}: window [{start},{end}). Last receipt: {}. Inspect bounded usage evidence; use review.prepare then review.record. A message acknowledgement is not completion. {}",
+                    "Performance review {} for {} / {} in [{start},{end}). Last receipt {}. Use review.prepare and review.record v2. Measure pending_follow_up or cite it and explain the delay. Compare agent wall time to a verified result first, then official API cost. Keep all activity and token breakdowns. Acknowledge this message separately. {}",
                     if escalation { "escalation" } else { "due" },
                     repo,
                     scope,
                     receipt.as_deref().unwrap_or("none"),
                     if escalation {
-                        "Complete the review or obtain an explicit user override; override leaves it outstanding."
+                        "Complete the review or obtain an explicit user override. An override leaves the review outstanding."
                     } else {
                         "Act before unrelated work."
                     }
@@ -346,6 +350,20 @@ pub(super) fn complete(
     }
     let r = &revision.record;
     let key = scope_key(&r.workstream_id);
+    if matches!(
+        r.experiment.disposition,
+        Disposition::Retained | Disposition::Reverted
+    ) {
+        // Only update the exact receipt still on file. A measurement does
+        // not cover a new review window, even after a clock reset.
+        let applied = r.efficiency.as_ref().and_then(|e| e.follow_up_of.as_ref());
+        tx.execute(
+            "UPDATE review_policies SET last_receipt=$1
+             WHERE repository_id=$2 AND workstream_key=$3 AND last_receipt=$4",
+            crate::database::params![revision.reference, r.repository_id, key, applied],
+        )?;
+        return Ok(());
+    }
     tx.execute("UPDATE review_policies SET window_start_ms=$1,window_end_ms=$1+interval_ms,last_receipt=$2,next_reminder_at_ms=CASE WHEN active=1 THEN $1+interval_ms ELSE NULL END WHERE repository_id=$3 AND workstream_key=$4 AND window_start_ms>=$5 AND window_end_ms<=$1",crate::database::params![r.window_end_ms as i64,revision.reference,r.repository_id,key,r.window_start_ms as i64])?;
     tx.execute("UPDATE review_reminders SET resolved=1 WHERE repository_id=$1 AND workstream_key=$2 AND window_start_ms>=$3 AND window_end_ms<=$4",crate::database::params![r.repository_id,key,r.window_start_ms as i64,r.window_end_ms as i64])?;
     // A message receipt records transport handling only; resolution is separate.

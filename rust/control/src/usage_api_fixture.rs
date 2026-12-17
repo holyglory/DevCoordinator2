@@ -301,12 +301,15 @@ impl Peer {
                 let handshake = handshake.clone();
                 let messages = messages.clone();
                 child_handles.lock().unwrap().push(std::thread::spawn(move || {
-                    if !handshake() {
-                        return;
-                    }
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
+                    if !handshake() {
+                        // Withhold the upgrade until the client abandons the request.
+                        // The socket timeout above bounds a broken client.
+                        std::io::copy(&mut &stream, &mut std::io::sink()).unwrap();
+                        return;
+                    }
                     let mut ws = tungstenite::accept(stream).unwrap();
                     let init: Value =
                         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();

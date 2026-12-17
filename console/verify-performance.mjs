@@ -29,6 +29,9 @@ export function performanceFixture(operation, params, scenario = {}) {
       const names = ['coding', 'configuration', 'repository_analysis', 'diagnosis', 'work_planning', 'research', 'test_authoring', 'integration_testing'];
       const phases = ['planning', 'implementation', 'testing', 'deployment', 'reporting'];
       activityRows.splice(0, activityRows.length, ...Array.from({ length: 40 }, (_, index) => ({ phase: phases[index % 5], activity: names[Math.floor(index / 5)], total_tokens: total / 40, operations: null, cost: unavailableCost })));
+      // The final operation took time even though no provider tokens were observed.
+      activityRows[38].total_tokens += activityRows[39].total_tokens;
+      Object.assign(activityRows[39], { total_tokens: 0, operations: 1, timing: { active_agent_ms: metric(800) } });
       const activities = {};
       for (const row of activityRows) activities[row.activity] = { measured: (activities[row.activity]?.measured || 0) + row.total_tokens, exact: null, unknown: 0 };
       const unpricedTotal = { ...unavailableCost, model_requests: 40, unavailable_reasons: { rate_card_missing: 40 } };
@@ -40,9 +43,17 @@ export function performanceFixture(operation, params, scenario = {}) {
       totals: { total_tokens: scenario.usageUnavailable ? null : total, cost: cost(total) }, activities: scenario.empty || scenario.usageUnavailable ? [] : activityRows, time: {}, tools: {}, semantics: {},
       outcomes: { schemaVersion: 1, coverage: scenario.usageUnavailable ? 'unavailable' : 'complete', totals: scenario.usageUnavailable ? { ...effort(0), providerTotalTokens: { measured: 0, exact: null, unknown: 1 } } : totals, attributed: effort(6240000 * base), unattributed: effort(160000 * base), unattributedReasons: { outcome_not_declared: 1 }, rows: scenario.empty || scenario.usageUnavailable ? [] : next ? rows.slice(2) : rows.slice(0, 2), totalRows: scenario.empty || scenario.usageUnavailable ? 0 : 4, nextCursor: next || scenario.empty || scenario.usageUnavailable ? null : 'fixture:2', kinds: { improvement: metric(4000000 * base), user_feedback: metric(1600000 * base), goal: metric(640000 * base), unattributed: metric(160000 * base) }, basis: 'Provider total observations are counted once. Missing attribution remains explicit.' } };
   };
+  function sliceActivities(u) {
+    if (!scenario.performanceDense || params.totals_only || scenario.usageUnavailable) return;
+    const offset = params.outcome_cursor === 'activities-23' ? 23 : 0;
+    u.activity_page = { offset, total_rows: u.activities.length };
+    u.activities = offset ? u.activities.slice(offset) : u.activities.slice(0, 23);
+    u.outcomes.nextCursor = offset ? null : 'activities-23';
+  }
   if (operation === 'performance.overview') {
     const total = params.window_start_ms === 0 ? 32000000 : 6400000;
     const u = usage(total, !!params.outcome_cursor);
+    sliceActivities(u);
     if (scenario.performanceHeadlinePending && params.totals_only && params.window_start_ms !== 0) {
       u.coverage = { ...u.coverage, state: 'partial', loading: { state: 'reading', elapsed_ms: 0 }, snapshot: { refreshing: true, updated_at_ms: end, progress_stage: 'source_read' } };
     }
@@ -56,13 +67,19 @@ export function performanceFixture(operation, params, scenario = {}) {
   if (operation === 'performance.reviews') return { total_reviews: scenario.empty ? 12 * 0 : 12, next_before: params.before || scenario.empty ? null : 20, records: scenario.empty ? [] : params.record_id ? [{ review: makeReview(params.record_id, params.before ? 1 : 2), revision_count: 2 }] : params.before ? [{ review: makeReview('review-older', 1, 'inconclusive'), revision_count: 1 }] : [{ review: makeReview('review-new', 2), revision_count: 2 }, { review: makeReview('review-unchanged', 1, 'unchanged'), revision_count: 1 }] };
   const [id, revision] = params.reference.split('@'); const r = makeReview(id, Number(revision), id.includes('older') ? 'inconclusive' : 'retained');
   const reviewUsage = usage(1000000, !!params.outcome_cursor);
+  sliceActivities(reviewUsage);
   if (scenario.performanceWorkstream) {
     const repositoryUsage = usage(6400000, !!params.outcome_cursor);
     reviewUsage.totals = repositoryUsage.totals;
     reviewUsage.activities = repositoryUsage.activities;
     if (!scenario.performanceWorkstreamCost) reviewUsage.outcomes.totals.cost = { status: 'unavailable', basis: 'api_equivalent', currency: 'USD', processing_tier: 'standard', estimated_usd_micros: null };
   }
-  return { review: r, usage: reviewUsage, evidence: [{ source: { kind: 'decision', reference: 'QUALITY' }, title: 'Keep verification quality', body: 'Preserve the quality checks while reducing repeated reads.', available: true }, { source: { kind: 'outcome', reference: 'p1111111111111101' }, title: 'Faster usage queries', body: '', available: true }, { source: { kind: 'run', reference: 'w1/expired-run' }, title: 'Run evidence', body: '', available: false }], comparisons: id.includes('older') ? [] : [{ source: { kind: 'usage', reference: 'fixture' }, window_start_ms: end - 3600000, window_end_ms: end, verified_improvement: true, explanation: 'Comparable workload and passing quality evidence.', metrics: [{ metric: 'tokens', before: metric(1000000), after: metric(750000), reduction: 250000, reduction_percent: 25 }, { metric: 'active_agent_ms', before: metric(42000), after: metric(28000), reduction: 14000, reduction_percent: 100 / 3 }] }] };
+  const efficiency = revision === '2' && id === 'review-new' ? {
+    design_time_ms: { metric: 'design_time_ms', before: metric(120000), after: metric(60000), reduction: 60000, reduction_percent: 50 },
+    api_cost_usd_micros: { metric: 'api_cost_usd_micros', before: metric(500000), after: metric(600001), reduction: -100001, reduction_percent: -20.0002 },
+  } : null;
+  if (efficiency) r.record.version = 2;
+  return { review: r, usage: reviewUsage, evidence: [{ source: { kind: 'decision', reference: 'QUALITY' }, title: 'Keep verification quality', body: 'Preserve the quality checks while reducing repeated reads.', available: true }, { source: { kind: 'outcome', reference: 'p1111111111111101' }, title: 'Faster usage queries', body: '', available: true }, { source: { kind: 'run', reference: 'w1/expired-run' }, title: 'Run evidence', body: '', available: false }], comparisons: id.includes('older') ? [] : [{ source: { kind: 'usage', reference: 'fixture' }, window_start_ms: end - 3600000, window_end_ms: end, verified_improvement: true, efficiency, explanation: 'Comparable workload and passing quality evidence.', metrics: [{ metric: 'tokens', before: metric(1000000), after: metric(750000), reduction: 250000, reduction_percent: 25 }, { metric: 'active_agent_ms', before: metric(42000), after: metric(28000), reduction: 14000, reduction_percent: 100 / 3 }] }] };
 }
 
 export async function verifyPerformance({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
@@ -281,7 +298,9 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   daemon.setScenario({ ...scenario, performanceDense: true });
   await page.locator('[data-performance-refresh]').click();
   await page.locator('.performance-cost-matrix tbody tr').nth(39).waitFor();
+  verify('activity continuation is automatic even with no outcome rows', daemon.calls.some(call => call.operation === 'performance.overview' && call.params.outcome_cursor === 'activities-23'));
   verify('large activity matrix keeps every measured row and explains missing prices', await page.locator('.performance-cost-matrix tbody tr').count() === 40 && (await page.locator('[data-performance-period-cost]').innerText()) === 'No matching rates');
+  verify('zero-token effort survives pagination', (await page.locator('.performance-cost-matrix tbody tr').last().innerText()).includes('Integration testing · Reporting'));
   verify('missing activity counts stay visibly unknown', (await page.locator('.performance-cost-matrix tbody tr td:nth-child(4)').allTextContents()).every(text => text === 'Not recorded'));
   verify('activity cost status is labelled as cost data with an explicit reason', (await page.locator('.performance-cost-matrix th').allTextContents()).at(-1) === 'Cost data' && (await page.locator('.performance-cost-matrix tbody tr td:nth-child(5)').allTextContents()).every(text => text === 'No cost breakdown') && (await page.locator('[data-performance-cost-note]').textContent()) === 'Token counts are recorded; matching model prices are missing.');
   const denseHeader = await page.locator('.performance-top').evaluate(node => ({ height: node.getBoundingClientRect().height, width: node.getBoundingClientRect().width }));
@@ -332,6 +351,10 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   await page.locator('[data-performance-reader] .performance-gain').first().waitFor();
   verify('selecting review changes only scoped usage', (await page.locator('[data-performance-scope-total]').innerText()).includes('1M') && (await page.locator('[data-performance-period-total]').innerText()).includes('6.4') && (await page.locator('[data-performance-lifetime]').innerText()).includes('32'));
   verify('comparison and rationale are present', (await page.locator('[data-performance-reader]').innerText()).includes('25.0%') && (await page.locator('[data-performance-reader]').innerText()).includes('Alternatives considered'));
+  const compared = page.locator('[data-performance-reader] .performance-metric');
+  verify('time to outcome and official price lead the comparison even when cost increases',
+    (await compared.locator('h4').allTextContents()).slice(0, 3).join('|') === 'Time to verified outcome|API-equivalent cost|Tokens'
+    && (await compared.nth(1).innerText()).includes('$0.600001') && (await compared.nth(1).innerText()).includes('Increase'));
   verify('review selection moves focus to its reader', await page.locator('[data-performance-reader]').evaluate(e => document.activeElement === e));
   daemon.setScenario({ ...scenario, performanceReviewPendingOnce: true, performanceHoldPending: true });
   await page.reload();

@@ -152,6 +152,7 @@
   "reviewRevision": "Revízia {number}",
   "verifiedDelivery": "Dodanie overené",
   "verificationPending": "Čaká na overenie",
+  "timeToOutcome": "Čas do overenia výsledku",
   "label_active_agent_time": "Čas aktivity agenta",
   "label_elapsed_execution_time": "Uplynutý čas vykonávania",
   "label_recorded_waiting_time": "Zaznamenaný čas čakania",

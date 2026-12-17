@@ -146,6 +146,7 @@
   "reviewRevision": "修訂版 {number}",
   "verifiedDelivery": "已確認交付",
   "verificationPending": "等待確認",
+  "timeToOutcome": "取得已驗證結果所需時間",
   "label_active_agent_time": "代理程式活動時間",
   "label_elapsed_execution_time": "執行所需時間",
   "label_recorded_waiting_time": "記錄的等待時間",

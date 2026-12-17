@@ -146,6 +146,7 @@
   "reviewRevision": "Versiun {number}",
   "verifiedDelivery": "Furniziun verifitgada",
   "verificationPending": "Spetga la verificaziun",
+  "timeToOutcome": "Temp fin al resultat verifitgà",
   "label_active_agent_time": "Temp activ da l’agent",
   "label_elapsed_execution_time": "Durada da l’execuziun",
   "label_recorded_waiting_time": "Temp da spetga registrà",

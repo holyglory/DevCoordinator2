@@ -155,6 +155,7 @@
   "reviewRevision": "Leagan {number}",
   "verifiedDelivery": "Seachadadh deimhnithe",
   "verificationPending": "Ag fanacht le deimhniú",
+  "timeToOutcome": "Am go dtí toradh fíoraithe",
   "label_active_agent_time": "Am gníomhach an ghníomhaire",
   "label_elapsed_execution_time": "Am rite caite",
   "label_recorded_waiting_time": "Am feithimh taifeadta",

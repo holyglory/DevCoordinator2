@@ -2605,6 +2605,65 @@ pub struct UsageCost {
 }
 
 impl UsageCost {
+    pub fn priced_tier(tier: &str) -> bool {
+        matches!(
+            tier,
+            "standard" | "fast" | "flex" | "batch" | "ultrafast" | "mixed"
+        )
+    }
+
+    /// Gross input includes reads and writes. Keep signed corrections, and
+    /// only narrow after the complete subtraction so intermediates cannot wrap.
+    pub fn uncached_input(&self) -> Option<i64> {
+        let gross = i128::from(self.input_tokens?);
+        let reads = i128::from(self.cached_input_tokens?);
+        let writes = i128::from(self.cache_write_tokens?);
+        i64::try_from(gross - reads - writes).ok()
+    }
+
+    /// Validate the complete source fields before interpreting rounding.
+    fn price_and_components(&self) -> Option<(u64, u64)> {
+        if self.status != "complete"
+            || self.basis != "api_equivalent"
+            || self.currency != "USD"
+            || !Self::priced_tier(&self.processing_tier)
+            || self.unknown_tokens != 0
+            || self.unknown_requests.unwrap_or(0) != 0
+            || self.unknown_observations.unwrap_or(0) != 0
+            || !self.unavailable_reasons.is_empty()
+            || !self
+                .rate_card_refs
+                .iter()
+                .any(|card| !card.trim().is_empty())
+            || self.uncached_input_tokens? != self.uncached_input()?
+            || self.output_tokens.is_none()
+        {
+            return None;
+        }
+        let total = self.estimated_usd_micros?;
+        let components = self
+            .input_usd_micros?
+            .checked_add(self.cached_input_usd_micros?)?
+            .checked_add(self.cache_write_usd_micros?)?
+            .checked_add(self.output_usd_micros?)?;
+        Some((total, components))
+    }
+
+    /// Historical producers could round an aggregate above four truncated
+    /// components by up to three microdollars. Keep those reports readable.
+    pub fn valid_reported_price(&self) -> bool {
+        self.price_and_components()
+            .and_then(|(total, parts)| total.checked_sub(parts))
+            .is_some_and(|delta| delta <= 3)
+    }
+
+    /// The official valuation sums four individually rounded charges.
+    /// A partial or inconsistent price cannot win an efficiency comparison.
+    pub fn comparable_api_cost(&self) -> Option<u64> {
+        let (total, components) = self.price_and_components()?;
+        (total == components).then_some(total)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.estimated_usd_micros.is_none()
             && self.input_usd_micros.is_none()
@@ -2649,9 +2708,32 @@ pub struct UsageActivity {
     pub total_tokens: u64,
     pub share: Option<f64>,
     pub operations: Option<u64>,
+    /// Observed operation links. Absence means the producer did not supply
+    /// that breakdown, and a recorded zero does not rule out unlinked work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_operations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_operations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<UsageActivityTiming>,
     pub provenance: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "UsageCost::is_empty")]
     pub cost: UsageCost,
+}
+
+/// Time measured for this repository category only. Different categories
+/// may overlap. Their durations cannot be added to recover time to outcome.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageActivityTiming {
+    /// Sum of independently measured agent activity.
+    pub active_agent_ms: crate::outcomes::OutcomeMeasurement,
+    /// Union of execution intervals. Overlapping source unions have no exact total.
+    pub elapsed_execution_ms: crate::outcomes::OutcomeMeasurement,
+    /// Union of observed waits. Unobserved waits have no exact duration.
+    pub recorded_wait_ms: crate::outcomes::OutcomeMeasurement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_reasons: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

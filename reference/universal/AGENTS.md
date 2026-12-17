@@ -129,12 +129,15 @@ earlier model messages or reload unchanged instructions.
   the overdue state visible, adds no new grace-period clock, and does not
   permit new scope or indefinite continuation. Mandatory host/tool controls
   still apply.
-- Review continuing work daily and on deduplicated evidenced bottlenecks.
-  Prioritize elapsed time to the next useful result without weakening scope,
-  correctness, or required verification. Use hypothesis → options → chosen
-  action → measurement → keep/revert, never totals alone. Automatically change
-  only the reviewed repository and current authorized scope. Do not classify
-  user waiting or intentional required release revalidation as waste.
+- Review how the agent works daily and on deduplicated evidenced bottlenecks.
+  Optimize design time first (wall time to a verified outcome), then token
+  cost at official API rates. Preserve scope, correctness and required checks.
+  Report every activity category, separate uncached input, cached input and
+  output, and identify gaps. Compare alternatives, apply a reversible workflow
+  change within the reviewed repository and authorized scope when warranted,
+  then measure the next comparable outcome. A daily receipt leaves an applied
+  change open until measured. Follow `modules/performance-review.md`. Protect
+  user waiting and required release revalidation from being counted as waste.
 - Submit dependency-ready work concurrently, preserve ownership boundaries,
   track every asynchronous operation, and verify completion. Required running
   or queued work remains part of the active task: wait instead of sending a

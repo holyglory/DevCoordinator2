@@ -152,6 +152,7 @@
   "reviewRevision": "Revize {number}",
   "verifiedDelivery": "Dodání ověřeno",
   "verificationPending": "Čeká na ověření",
+  "timeToOutcome": "Čas do ověření výsledku",
   "label_active_agent_time": "Doba aktivity agenta",
   "label_elapsed_execution_time": "Uplynulá doba běhu",
   "label_recorded_waiting_time": "Zaznamenaná doba čekání",

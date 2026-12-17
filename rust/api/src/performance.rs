@@ -99,12 +99,24 @@ pub struct MetricChange {
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize, Deserialize)]
+pub struct EfficiencyComparison {
+    /// Ordered decision criteria. A smaller cost breaks an exact time tie.
+    pub design_time_ms: MetricChange,
+    pub api_cost_usd_micros: MetricChange,
+    /// Canonical per-outcome components and pricing coverage, never repository allocations.
+    pub before_cost: UsageCost,
+    pub after_cost: UsageCost,
+}
+
+#[derive(Clone, Debug, JsonSchema, Serialize, Deserialize)]
 pub struct Comparison {
     pub source: EvidenceRef,
     pub window_start_ms: u64,
     pub window_end_ms: u64,
     pub verified_improvement: bool,
     pub explanation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<EfficiencyComparison>,
     pub metrics: Vec<MetricChange>,
 }
 
