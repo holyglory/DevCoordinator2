@@ -1148,15 +1148,33 @@ impl StorageService {
             .database
             .read(move |c| {
                 c.query_row(
-                    "SELECT job_json FROM storage_jobs WHERE job_id=$1",
+                    // Both cleanup routes use the same job kind. Resolve the
+                    // exact submitted plan only for a terminal hold. A missing
+                    // or inconsistent binding leaves the original job readable
+                    // without guessing which operation created it.
+                    "SELECT j.job_json, p.plan_json->'public',
+                        CASE WHEN p.plan_json#>>'{checkout_removal,public,plan_id}'=p.plan_id
+                            AND p.plan_json#>>'{checkout_removal,public,project_id}'=j.request_json->>'project_id'
+                            AND p.plan_json#>>'{checkout_removal,public,fingerprint}'=j.request_json->>'fingerprint'
+                          THEN true
+                          WHEN p.plan_json->'checkout_removal'='null'::jsonb
+                            AND j.request_json->'project_id' IS NULL
+                            AND j.request_json->'fingerprint' IS NULL
+                            AND j.request_json->'approval_receipt_id' IS NULL
+                          THEN false END
+                     FROM storage_jobs j LEFT JOIN storage_plans p
+                       ON j.kind='cleanup' AND j.state IN ('failed','partial')
+                       AND p.plan_id=j.job_json->>'plan_id' AND p.plan_id=j.request_json->>'plan_id'
+                     WHERE j.job_id=$1",
                     [id],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?,r.get::<_, Option<String>>(1)?,r.get::<_, Option<bool>>(2)?)),
                 )
                 .optional()
                 .map_err(DatabaseError::from)
             })
             .map_err(db_error)?;
-        let mut job: api::Job = parse(&value.ok_or_else(|| not_found("job_not_found"))?)?;
+        let (raw, plan, checkout) = value.ok_or_else(|| not_found("job_not_found"))?;
+        let mut job: api::Job = parse(&raw)?;
         if job.kind == "scan" && matches!(job.state, api::JobState::Running) {
             job.scan_progress = Some(
                 self.scan_progress
@@ -1168,6 +1186,19 @@ impl StorageService {
             );
         }
         job.populate_recovery();
+        if let (Some(raw), Some(checkout)) = (plan, checkout)
+            && let Ok(plan) = serde_json::from_str::<api::CleanupPlan>(&raw)
+        {
+            use devcoordinator2_api::OperationId;
+            job.populate_cleanup_recovery(
+                &plan,
+                if checkout {
+                    OperationId::ProjectCheckoutRemoveStart
+                } else {
+                    OperationId::StorageCleanupStart
+                },
+            );
+        }
         Ok(job)
     }
 

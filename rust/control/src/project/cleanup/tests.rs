@@ -1290,6 +1290,23 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
         assert!(completed.receipts[0].space_change.is_none());
         assert!(completed.receipts[0].removed_at_ms.is_none());
         assert_eq!(completed.receipts[0].code.as_deref(), Some("plan_expired"));
+        let result = queued
+            .service
+            .checkout_remove_job(
+                removal::JobReference {
+                    project_id: "product".into(),
+                    job_id: completed.job_id.clone(),
+                },
+                &caller(),
+            )
+            .unwrap();
+        safe_recovery_tests::check_status_advice(
+            &queued,
+            &result.job,
+            "plan_expired",
+            "project.checkout.remove.plan",
+        );
+        assert!(!result.targets[0].fully_removed);
         assert_eq!(
             fs::read_to_string(queued.checkout.join("draft")).unwrap(),
             "unfinished"

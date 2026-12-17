@@ -1174,6 +1174,16 @@ impl StorageService {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_checkout_review_for_fixture(
+        &self,
+        id: &str,
+        failure: ProtocolError,
+    ) -> Result<(), ProtocolError> {
+        self.checkout_review(id)?;
+        self.finish(id, api::JobState::Failed, Some(failure.message))
+    }
+
     /// Finite execution boundary used by the native worker and acceptance fixtures.
     pub fn execute_job(&self, id: &str) -> Result<(), ProtocolError> {
         let job = self.job(id)?;
@@ -2114,12 +2124,24 @@ mod tests {
             .unwrap();
 
         check_cleanup_cancellation(&fixture, &service, &caller);
-        check_final_receipt_recovery(&fixture, &service, &caller);
+        for (reason, next) in [
+            ("active_process", "storage.artifact.get"),
+            ("plan_expired", "storage.cleanup.plan"),
+        ] {
+            check_final_receipt_recovery(&fixture, &service, &caller, reason, next);
+        }
     }
 
-    fn check_final_receipt_recovery(fixture: &Fixture, service: &StorageService, caller: &Caller) {
+    fn check_final_receipt_recovery(
+        fixture: &Fixture,
+        service: &StorageService,
+        caller: &Caller,
+        reason: &str,
+        next: &str,
+    ) {
         use super::super::read_tests::{record, save};
-        let mut item = record("crash-after-last-receipt", service.now_ms());
+        let key = format!("crash-after-last-receipt-{reason}");
+        let mut item = record(&key, service.now_ms());
         save(service, &item);
         let plan = service
             .plan(
@@ -2136,7 +2158,7 @@ mod tests {
             .start(
                 api::Start {
                     plan_id: plan.plan_id,
-                    idempotency_key: "crash-after-last-receipt".into(),
+                    idempotency_key: key,
                 },
                 caller,
             )
@@ -2154,7 +2176,7 @@ mod tests {
         let receipt = api::ItemReceipt {
             artifact_id: item.artifact.artifact_id.clone(),
             status: "blocked".into(),
-            code: Some("active_process".into()),
+            code: Some(reason.into()),
             measured_bytes_before: Some(64),
             removed_at_ms: None,
             space_change: None,
@@ -2169,9 +2191,46 @@ mod tests {
             .unwrap();
         let final_job = restarted.job(&job.job_id).unwrap();
         assert!(matches!(final_job.state, api::JobState::Failed));
+        let advice = final_job.recovery.as_ref().expect("known terminal hold");
+        assert_eq!(advice.reason, reason);
+        assert!(!advice.retryable && !advice.waitable);
+        assert_eq!(advice.options[0].operation.as_deref(), Some(next));
+        assert_eq!(
+            advice.options[0].target.as_ref(),
+            (next == "storage.artifact.get").then_some(&receipt.artifact_id)
+        );
+        let history = restarted
+            .history(api::HistoryRequest {
+                artifact_id: Some(receipt.artifact_id.clone()),
+                before_ms: None,
+                limit: Some(5),
+            })
+            .unwrap();
+        let sealed = history
+            .jobs
+            .iter()
+            .find(|row| row.job_id == job.job_id)
+            .unwrap();
+        assert!(sealed.recovery.is_none());
+        assert_eq!(
+            sealed.error_code.as_deref(),
+            Some("cleanup_has_blocked_items")
+        );
         assert_eq!(
             json(&final_job.receipts).unwrap(),
             json(&vec![receipt]).unwrap()
+        );
+        // A pre-upgrade record can lack a reliable discriminator. Expiry
+        // alone cannot distinguish a checkout from artifact cleanup.
+        fixture.database.call(|c| {
+            c.execute("UPDATE storage_plans SET plan_json=plan_json-'checkout_removal' WHERE plan_id=$1", [job.plan_id.as_ref().unwrap()])?;
+            Ok(())
+        }).unwrap();
+        let unbound = restarted.job(&job.job_id).unwrap();
+        assert!(unbound.recovery.is_none());
+        assert_eq!(
+            json(&unbound.receipts).unwrap(),
+            json(&final_job.receipts).unwrap()
         );
         fixture
             .database

@@ -90,6 +90,34 @@ impl Guidance {
     }
 }
 
+/// A durable job stores stable reasons without their original protocol class.
+/// Only translate cases the originating cleanup route can actually report.
+pub(crate) fn cleanup_hold(reason: &str, source: OperationId) -> Option<Guidance> {
+    use ErrorCode::{StorageBlocked, StorageConflict};
+    use OperationId as Op;
+    let checkout = matches!(
+        source,
+        Op::ProjectCheckoutRemovePlan | Op::ProjectCheckoutRemoveStart
+    );
+    let code = match reason {
+        "project_changed" | "checkout_plan_changed" | "checkout_binding_changed" if checkout => {
+            StorageConflict
+        }
+        "approval_receipt_expired" | "approval_receipt_target_changed"
+            if source == Op::ProjectCheckoutRemoveStart =>
+        {
+            StorageConflict
+        }
+        "artifact_changed" | "plan_expired" => StorageConflict,
+        "policy_changed" if !checkout => StorageConflict,
+        "next_build_inputs_changed" if checkout => return None,
+        "worktree_index_review_required" if !checkout => return None,
+        "plan_has_blockers" => return None,
+        _ => StorageBlocked,
+    };
+    next_operation(code, reason, Some(source))
+}
+
 /// Give the caller a *new* operation for a stale request. Only known reason
 /// codes are actionable. Never copy raw request parameters, error details,
 /// loss approvals or idempotency keys into a recovery example.
@@ -111,8 +139,8 @@ pub(crate) fn next_operation(
     );
     let checkout_plan = (
         Op::ProjectCheckoutRemovePlan,
-        "Review the original checkout selection against current project and checkout revisions. Keep the prior plan and receipts.",
-        "Use project.status and project.checkout.get for the same IDs. Preserve grouping and review changed effects. Any loss requires current consent for the exact contents.",
+        "Request a new review with a new idempotency key. Keep the prior plan, deadlines and receipts.",
+        "Use project.status and project.checkout.get to compare the original IDs, ownership and current revisions. Keep the original grouping. Review only unresolved targets. Never replay a start or transfer approval. Any loss requires current consent for the exact contents.",
     );
     let inspect_checkout = (
         Op::ProjectCheckoutGet,
@@ -120,6 +148,51 @@ pub(crate) fn next_operation(
         "Keep the original selection. Continue only if the intended change still applies to that checkout.",
     );
     let (next, effect, prerequisite) = match (code, reason) {
+        (StorageBlocked, "checkout_git_membership_changed" | "checkout_membership_changed")
+            if checkout =>
+        {
+            (
+                Op::ProjectRefresh,
+                "Refresh the same project with a new idempotency key. Follow project.job.status until the checkout inventory is current.",
+                "Compare the original checkout IDs, owners and revisions with project.status and project.checkout.get. If the selection still matches, request a new project.checkout.remove.plan with a new key and the same grouping. Preserve unverified work and never reuse a loss approval.",
+            )
+        }
+        (
+            StorageBlocked,
+            "checkout_git_changed"
+            | "checkout_git_head_changed"
+            | "checkout_git_index_changed"
+            | "checkout_git_status_changed"
+            | "checkout_git_history_changed"
+            | "checkout_git_preservation_changed"
+            | "checkout_contents_changed"
+            | "checkout_external_outputs_changed",
+        ) if checkout => (
+            Op::ProjectCheckoutGet,
+            "Inspect the same checkout and preserve local changes, history and external outputs.",
+            "Compare the current project and checkout revisions with the original selection. Request a new project.checkout.remove.plan with a new key only after confirming the intended targets and grouping. Never transfer an approval to changed contents.",
+        ),
+        (
+            StorageBlocked,
+            "active_process" | "active_worktree" | "active_lease" | "artifact_cleanup_in_progress",
+        ) if checkout || source == Some(Op::StorageCleanupStart) => (
+            if checkout {
+                Op::ProjectCheckoutGet
+            } else {
+                Op::StorageArtifactGet
+            },
+            "Inspect current use of the blocked target. Keep the active process, lease or competing operation intact.",
+            "Wait for its owner to finish. Verify the same target and its current revision before requesting a new review. Do not replay the failed job or bypass any hold.",
+        ),
+        (StorageBlocked, "activity_changed" | "checks_expired" | "git_baseline_changed")
+            if source == Some(Op::StorageCleanupStart) =>
+        {
+            (
+                Op::StorageArtifactGet,
+                "Inspect the same artifact, its current revision and the reason it is held. Preserve changed contents.",
+                "Use storage.revalidate with a new key where supported. Inspect its result and compare the original ownership, selection and dependencies before requesting a new storage.cleanup.plan.",
+            )
+        }
         (StorageConflict | StorageBlocked, "plan_expired" | "plan_has_blockers") if checkout => {
             checkout_plan
         }
@@ -130,8 +203,8 @@ pub(crate) fn next_operation(
         ),
         (StorageConflict | StorageBlocked, "plan_expired" | "plan_has_blockers") => (
             Op::StorageCleanupPlan,
-            "Prepare a new plan for the original artifact IDs and options. Preserve the refused plan and its deadline.",
-            "Refresh eligible records with storage.revalidate and review dependencies and effects. Never reuse expired consent.",
+            "Prepare a new plan for the original unresolved artifact IDs and options. Preserve the refused plan, receipts and deadline.",
+            "Compare current revisions and protections using storage.artifact.get. Revalidate eligible records with storage.revalidate and review dependencies and effects. Never replay a start or reuse expired consent.",
         ),
         (
             StorageConflict,
@@ -141,7 +214,11 @@ pub(crate) fn next_operation(
             | "approval_receipt_expired"
             | "approval_receipt_target_changed",
         ) => checkout_plan,
-        (StorageConflict, "artifact_changed") if checkout => inspect_checkout,
+        (StorageConflict, "artifact_changed") if checkout => (
+            Op::ProjectCheckoutGet,
+            "Compare the original checkout identity, owner and current revision.",
+            "Preserve changed files. Confirm the original selection and grouping using project.status, then request a new project.checkout.remove.plan with a new key. Obtain fresh consent for any loss.",
+        ),
         (StorageBlocked, "next_build_inputs_changed") => (
             Op::StorageArtifactGet,
             "Inspect the same output, its source and build settings. Preserve local changes. Run storage.scan for that repository with a new key and retrieve the artifact again.",
