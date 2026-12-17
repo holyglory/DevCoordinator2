@@ -22,6 +22,14 @@ reported access, registration or inventory problem and retry
 before its commit history is refreshed, update the project inventory first
 and then request the history again.
 
+Independent projects take turns on the existing refresh worker. A long
+history scan yields after each bounded step so another project's inventory
+can appear before the scan finishes. The worker remembers where to resume
+after a restart. Requests for the same project stay in order, even while
+its current request is locked. Branch retirement and an explicit request
+to see commits still take priority. You can keep using the original job ID
+to follow progress.
+
 ## Using the Console
 
 Choose **Projects**, then a project. **Copies** connects each branch to its local

@@ -357,6 +357,177 @@ fn all_branches(service: &ProjectService, project: &str) -> Vec<api::Branch> {
 }
 
 #[test]
+fn independent_refreshes_take_turns_across_restarts_without_splitting_a_project() {
+    use crate::{
+        automation_test_support::FixtureClock,
+        control_plane::ControlPlane,
+        maintenance::{JobStatus, Scheduler, jobs},
+    };
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let project = |name: &str, copies: usize| {
+        let path = fixture._temporary.path().join(name);
+        initialize(&path);
+        seed(&fixture, name, &path, &format!("{name}-main"));
+        for i in 0..copies {
+            let copy = fixture._temporary.path().join(format!("{name}-{i}"));
+            git(
+                &path,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("topic-{i}"),
+                    copy.to_str().unwrap(),
+                ],
+            );
+        }
+        configure(&service, &fixture, name, vec![source(name, &[name])])
+            .project
+            .project_id
+    };
+    let large = project("large", 5);
+    let quick = project("quick", 0);
+    let start = |id: &str, key: &str, include_remote| {
+        service
+            .refresh(
+                api::Refresh {
+                    project_id: id.into(),
+                    idempotency_key: key.into(),
+                    include_remote,
+                },
+                &caller(),
+            )
+            .unwrap()
+    };
+    let status = |job: &api::Job| {
+        service
+            .job(
+                api::JobReference {
+                    project_id: job.project_id.clone(),
+                    job_id: job.job_id.clone(),
+                },
+                &caller(),
+            )
+            .unwrap()
+    };
+    // Recreate both the service and the actual worker. Only PostgreSQL can
+    // carry the selection order or the individual scans between visits.
+    let step = || {
+        let plane = ControlPlane::with_adapters(
+            fixture.config.clone(),
+            fixture.database.clone(),
+            Arc::new(|_: &crate::access::RouteAccessSection| Ok(())),
+            Arc::new(FixtureClock),
+        )
+        .unwrap();
+        let job = jobs::periodic(&plane)
+            .into_iter()
+            .find(|spec| spec.job.key() == "project-refresh")
+            .unwrap();
+        let scheduler = Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
+        let result = scheduler.visit_periodic(&job);
+        scheduler.shutdown_and_join();
+        assert_eq!(result.status, JobStatus::Complete);
+        assert_eq!(result.rows, 1);
+    };
+    let first = start(&large, "local", false);
+    step();
+    let active = start(&large, "alias", false);
+    assert_eq!(active.job_id, first.job_id);
+    assert!(active.started_at.is_some());
+    let sibling = start(&large, "remote", true);
+    let later = start(&quick, "local", false);
+    step();
+    assert_eq!(
+        status(&later).state,
+        "running",
+        "publish the other inventory before scanning every copy"
+    );
+    let visible = service.status(reference(&quick), &caller()).unwrap();
+    assert_eq!(visible.checkouts.len(), 1);
+    assert_eq!(visible.branches.len(), 1);
+    assert_eq!(status(&first).revision, active.revision);
+    assert_eq!(status(&sibling).state, "queued");
+
+    let commits = service
+        .refresh_commits_page(
+            api::CommitRefresh {
+                project_id: quick.clone(),
+                branch_id: visible.branches[0].branch_id.clone(),
+                cursor: None,
+                idempotency_key: "visible-history".into(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    step();
+    assert_eq!(status(&commits).state, "succeeded");
+    assert_eq!(status(&first).revision, active.revision);
+    // A concurrent alias attachment can lock a head. Its later sibling must
+    // not start a second observation while the first one remains active.
+    fixture
+        .database
+        .transaction(|c| {
+            c.query_row(
+                "SELECT job_id FROM project_jobs WHERE job_id=$1 FOR UPDATE",
+                [&first.job_id],
+                |_| Ok(()),
+            )?;
+            step();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(status(&sibling).state, "queued");
+    let progress = status(&later);
+    step();
+    let resumed = status(&first);
+    assert!(resumed.revision > active.revision);
+    assert_eq!(status(&later).revision, progress.revision);
+    // Both other projects get a visit before the large one repeats. A
+    // vanished source must still report its failure and retain its receipt.
+    let offline = project("offline", 0);
+    let lost = start(&offline, "lost", false);
+    let root = fixture._temporary.path();
+    fs::rename(root.join("offline"), root.join("moved")).unwrap();
+    step();
+    step();
+    assert_eq!(status(&lost).state, "partial");
+    assert!(status(&lost).error.is_some());
+    assert_eq!(status(&later).state, "succeeded");
+    assert_eq!(status(&first).state, "running");
+    assert_eq!(status(&first).revision, resumed.revision);
+    assert_eq!(status(&sibling).state, "queued");
+    let finished = drain_refresh(&service, &large, "alias");
+    assert_eq!(finished.state, "succeeded");
+    assert_eq!(finished.job_id, first.job_id);
+    assert_eq!(finished.queued_at, first.queued_at);
+    assert_eq!(finished.started_at, active.started_at);
+    let copies = service
+        .status(reference(&large), &caller())
+        .unwrap()
+        .checkouts;
+    assert_eq!(copies.len(), 6);
+    assert!(
+        copies
+            .iter()
+            .all(|copy| copy.registration_state == "registered" && copy.dirty == Some(false))
+    );
+    let last = drain_refresh_kind(&service, &large, "remote", true);
+    assert_eq!(last.job_id, sibling.job_id);
+    assert_eq!(last.state, "succeeded");
+    assert_eq!(start(&offline, "lost", false).state, "partial");
+    assert_eq!(
+        start(&large, "local", false).finished_at,
+        finished.finished_at
+    );
+}
+
+#[test]
 fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_intent() {
     let fixture = Fixture::new();
     initialize(&fixture.repository);
