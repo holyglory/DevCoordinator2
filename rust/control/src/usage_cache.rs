@@ -481,16 +481,9 @@ impl UsageCache {
         // Measure the returned projection before locking. A large detail
         // report must not prevent unrelated readers from seeing their rows.
         let bytes = result.as_ref().ok().and_then(|(r, _)| report_bytes(key, r));
-        let pending = result.as_ref().is_ok_and(|(report, _)| {
-            // Successful stale reads retain measurements and report their
-            // pending source refresh as an event instead of a failure.
-            let coverage = report.coverage();
-            coverage
-                .unavailable_reasons
-                .keys()
-                .chain(coverage.events.keys())
-                .any(|reason| super::collector_api::is_pending(reason))
-        });
+        let pending = result
+            .as_ref()
+            .is_ok_and(|(report, _)| super::source_read_pending(report.coverage()));
         let (state, changed) = &*self.0;
         let mut state = state
             .lock()
@@ -581,11 +574,7 @@ impl UsageCache {
                 && snapshot.progress_stage.as_deref() == Some("source_read")
             {
                 snapshot.progress_stage = None;
-                snapshot.refreshing = coverage.sources.iter().any(|source| {
-                    source.freshness == "refreshing"
-                        || source.pending_entries > 0
-                        || source.pending_corrections > 0
-                });
+                snapshot.refreshing = coverage.sources.iter().any(super::source_publishing);
             }
         }
         entry.refreshing = false;

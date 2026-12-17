@@ -2,6 +2,51 @@ use super::*;
 use crate::usage_api_fixture::{KEY, MovingClock, capability, response};
 
 impl crate::automation_test_support::Fixture {
+    // Read the candidate's compact projection directly. The rich summary
+    // can include journal entries beyond this published frontier.
+    pub(crate) fn direct_token_headline(
+        &self,
+        path: &Path,
+        start: u64,
+        end: u64,
+        expected_snapshot: Option<&str>,
+        deadline: Instant,
+    ) -> (UsageSourceSnapshot, u64) {
+        let source = &self.config.codex_usage_sources[0];
+        let key = repository_identity(source, path, deadline).unwrap();
+        let (summary, _) = fetch(
+            source,
+            SummaryQuery {
+                repository: Some(&key),
+                worktree_keys: None,
+                include_unassigned: true,
+                workstream: None,
+                bindings: &[],
+                start,
+                end,
+                projection: QueryProjection::Headline,
+                require_headline: true,
+                expected_snapshot,
+            },
+            |_| false,
+            deadline,
+        )
+        .unwrap();
+        let mut totals = summary
+            .report
+            .provider_tokens
+            .iter()
+            .filter(|row| row.category == "total_tokens");
+        let total = totals.next().unwrap();
+        assert!(totals.next().is_none());
+        assert_eq!(total.exact_tokens, Some(total.measured_tokens));
+        let snapshot = summary
+            .source_report(Some(&key), TokenBuckets::Aggregate, None, true)
+            .source_snapshot
+            .unwrap();
+        (snapshot, u64::try_from(total.measured_tokens).unwrap())
+    }
+
     // Read the producer before any Coordinator aggregation. Use the same
     // authenticated transport, explicit bindings and immutable snapshot as
     // the real review, bypassing the consumer's cache and projection.
@@ -2126,6 +2171,8 @@ fn performance_loading_keeps_unknown_sources_unknown_and_clears_after_publicatio
         release.release();
     }
     assert!(usage.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
+    let active = crate::usage::progress_snapshot(&pending.coverage).unwrap();
+    assert_eq!(active.progress_stage.as_deref(), Some("source_read"));
     let loading = pending.coverage.loading.unwrap();
     assert_eq!(
         loading.estimated_remaining_ms, None,
@@ -2142,11 +2189,76 @@ fn performance_loading_keeps_unknown_sources_unknown_and_clears_after_publicatio
     assert!(missing.estimate_basis.is_none());
     let complete = read();
     assert_eq!(complete.totals.total_tokens, Some(270));
-    assert!(
-        complete.coverage.snapshot.unwrap().refreshing,
-        "publication backlog stays separate from query work"
+    let mut coverage = complete.coverage;
+    let saved = coverage.snapshot.as_ref().unwrap();
+    assert!(saved.refreshing);
+    assert_eq!(
+        saved.progress_stage, None,
+        "Performance keeps source metadata"
     );
-    assert_eq!(complete.coverage.loading, None);
+    assert_eq!(coverage.loading, None);
+    let publication = |coverage: &UsageCoverage| {
+        let projected = crate::usage::progress_snapshot(coverage).unwrap();
+        assert_eq!(
+            projected.progress_stage.as_deref(),
+            Some("producer_publication")
+        );
+        assert!(projected.refreshing && !projected.refresh_failed);
+    };
+    publication(&coverage);
+
+    // A real source can be behind during another read. Neither the old
+    // measurement nor the source type alone proves that our work is done.
+    for case in [
+        "cache_refresh",
+        "source_read",
+        "indexing",
+        "progress",
+        "loading",
+        "failed",
+        "failure_pending",
+        "event_pending",
+        "legacy",
+        "unknown",
+        "not_refreshing",
+    ] {
+        let mut current = coverage.clone();
+        let status = current.snapshot.as_mut().unwrap();
+        match case {
+            "progress" => status.progress_total = Some(40),
+            "loading" => current.loading = Some(loading.clone()),
+            "failed" => status.refresh_failed = true,
+            "failure_pending" => {
+                current
+                    .unavailable_reasons
+                    .insert("api_source_busy".into(), 1);
+            }
+            "event_pending" => {
+                current.events.insert("api_refresh_pending".into(), 1);
+            }
+            "legacy" => current.sources.clear(),
+            "unknown" => current.sources[0].format_version = 2,
+            "not_refreshing" => status.refreshing = false,
+            stage => status.progress_stage = Some(stage.into()),
+        }
+        assert_eq!(
+            crate::usage::progress_snapshot(&current),
+            current.snapshot,
+            "{case}"
+        );
+    }
+    for source in &mut coverage.sources {
+        source.pending_entries = 0;
+    }
+    assert_eq!(
+        crate::usage::progress_snapshot(&coverage),
+        coverage.snapshot
+    );
+    coverage.sources[0].pending_corrections = 1;
+    publication(&coverage);
+    coverage.sources[0].pending_corrections = 0;
+    coverage.sources[0].freshness = "refreshing".into();
+    publication(&coverage);
 }
 
 #[test]

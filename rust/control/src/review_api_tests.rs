@@ -1534,6 +1534,106 @@ fn usage_repository_keeps_clear_distinct_from_unassigned_assigned_subset_and_all
 }
 
 #[test]
+fn progress_distinguishes_a_completed_chart_from_an_active_read() {
+    use crate::usage_api_fixture::{ResponseGate, headline_response};
+    use std::time::{Duration, Instant};
+    const DAY: u64 = 86_400_000;
+    const NOW: u64 = 4 * WEEK + START;
+    const WATERMARK: u64 = NOW - 60_000;
+    let mut fixture = Fixture::new();
+    let root = fixture._temporary.path();
+    let gate = ResponseGate::default();
+    let held = gate.clone();
+    let mut cap = capability();
+    cap["supportsTokenHeadlines"] = json!(true);
+    let peer = Peer::with_capability(root, &root.join("usage-home"), Some(cap), move |params| {
+        assert_eq!(params["includeReview"], false);
+        held.wait();
+        let mut reply = headline_response(params, NOW);
+        reply["snapshot"]["watermarkAtMs"] = json!(WATERMARK);
+        reply["snapshot"]["pendingEntries"] = json!(97);
+        reply["snapshot"]["freshness"] = json!("stale");
+        reply["report"]["providerTokens"][0]["observationCount"] = json!(4);
+        reply["report"]["providerTokenHours"] = json!([22, 24, 26, 28].map(|day| {
+            json!({"startMs":day * DAY,"measuredTokens":30,"observationCount":1,"unknownObservations":0})
+        }));
+        reply
+    });
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(crate::platform::FixedClock(
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(NOW) * 1_000_000).unwrap(),
+        )),
+    )
+    .unwrap();
+    let _drain = DrainUsage(plane.usage());
+    let release = gate.release_on_drop();
+    let read = |wait| {
+        plane
+            .execute(
+                "progress.repository",
+                json!({"repository_id":"project-alpha","period":"day","wait_for_refresh":wait}),
+                &Caller {
+                    work: None,
+                    ..caller()
+                },
+            )
+            .unwrap()
+    };
+    let cold = read(false);
+    assert_eq!(
+        cold["coverage"]["tokens"]["snapshot"]["progress_stage"],
+        "cache_refresh"
+    );
+    release.release();
+    assert!(
+        plane
+            .usage()
+            .wait_for_display_refresh(Instant::now() + Duration::from_secs(3))
+    );
+    let completed = read(true);
+    let coverage = &completed["coverage"]["tokens"];
+    let snapshot = &coverage["snapshot"];
+    let measured = completed["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|bucket| bucket["total_tokens"].is_number())
+        .count();
+    eprintln!(
+        "Progress measured={measured} state={} refreshing={} failed={} stage={}",
+        coverage["state"],
+        snapshot["refreshing"],
+        snapshot["refresh_failed"],
+        snapshot["progress_stage"]
+    );
+    assert_eq!(measured, 4);
+    assert_eq!(completed["comparison"]["current"]["total_tokens"], 120);
+    assert_eq!(coverage["state"], "complete");
+    assert_eq!(coverage["unavailable_reasons"], json!({}));
+    assert_eq!(coverage["freshest_at_ms"], WATERMARK);
+    assert!(coverage.get("sources").is_none());
+    assert_eq!(snapshot["updated_at_ms"], NOW);
+    assert_eq!(snapshot["refreshing"], true);
+    assert_eq!(snapshot["refresh_failed"], false);
+    assert!(snapshot["progress_total"].is_null() && snapshot["progress_completed"].is_null());
+    assert_eq!(snapshot["progress_stage"], "producer_publication");
+    assert_eq!(read(false)["coverage"]["tokens"], *coverage);
+    assert_eq!(
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "localUsage/summary")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readable() {
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
@@ -3132,7 +3232,22 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
             .unwrap(),
         saved
     );
+    check_candidate_progress(&fixture, Path::new(&repository), end, fixture_tokens);
     check_candidate_repository_ranges(&fixture, end, fixture_tokens);
+}
+
+fn candidate_usage_plane(fixture: &Fixture, end: u64) -> ControlPlane {
+    let mut config = fixture.config.clone();
+    config.codex_usage_sources.truncate(1);
+    ControlPlane::with_adapters(
+        config,
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(crate::platform::FixedClock(
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(end) * 1_000_000).unwrap(),
+        )),
+    )
+    .unwrap()
 }
 
 fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
@@ -3155,17 +3270,7 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
             std::fs::create_dir(path).unwrap();
         }
     });
-    let mut config = fixture.config.clone();
-    config.codex_usage_sources.truncate(1);
-    let plane = ControlPlane::with_adapters(
-        config,
-        fixture.database.clone(),
-        Arc::new(|_: &RouteAccessSection| Ok(())),
-        Arc::new(crate::platform::FixedClock(
-            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(end) * 1_000_000).unwrap(),
-        )),
-    )
-    .unwrap();
+    let plane = candidate_usage_plane(fixture, end);
     let _drain = DrainUsage(plane.usage());
     let user = Caller {
         work: None,
@@ -3261,6 +3366,110 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
     assert_eq!(all["totals"]["total_tokens"], tokens);
     assert_eq!(all["worktree_scope"]["attribution_available"], false);
     check_cleared_worktrees(&plane, &user, "24h", 24);
+}
+
+fn check_candidate_progress(fixture: &Fixture, root: &std::path::Path, end: u64, tokens: u64) {
+    use std::time::{Duration, Instant};
+    let plane = candidate_usage_plane(fixture, end);
+    let _drain = DrainUsage(plane.usage());
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    // Compare the public projection with the exact chart's cached source
+    // snapshot. A rich summary or a different window can have another cutoff.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let progress = loop {
+        let report = plane
+            .execute(
+                "progress.repository",
+                json!({"repository_id":"project-alpha","period":"day","wait_for_refresh":true}),
+                &user,
+            )
+            .unwrap();
+        let stage = &report["coverage"]["tokens"]["snapshot"]["progress_stage"];
+        if !matches!(stage.as_str(), Some("cache_refresh" | "source_read")) {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "candidate progress read did not finish"
+        );
+    };
+    const DAY: u64 = 86_400_000;
+    let chart = plane
+        .usage()
+        .usage()
+        .repository_buckets(
+            &crate::usage::RepositoryRecord {
+                repository_id: "project-alpha".into(),
+                display_name: "Project Alpha".into(),
+                root_path: root.to_owned(),
+            },
+            devcoordinator2_api::params::UsageRange::Days7,
+            DAY,
+            14,
+            end,
+            end.div_ceil(DAY) * DAY,
+            true,
+        )
+        .unwrap();
+    assert_eq!(chart.coverage.sources.len(), 1);
+    let source = &chart.coverage.sources[0];
+    let start = chart.series[0].bucket_start_ms;
+    let (pinned, measured) =
+        fixture.direct_token_headline(root, start, end, Some(&source.source_watermark), deadline);
+    assert_eq!(
+        source, &pinned,
+        "candidate changed an immutable publication"
+    );
+    assert_eq!(chart.totals.total_tokens, Some(measured));
+    let publishing = source.freshness == "refreshing"
+        || source.pending_entries > 0
+        || source.pending_corrections > 0;
+    let coverage = &progress["coverage"]["tokens"];
+    let snapshot = &coverage["snapshot"];
+    eprintln!(
+        "candidate Progress measured={measured} publishing={publishing} stage={} refreshing={}",
+        snapshot["progress_stage"], snapshot["refreshing"]
+    );
+    assert_eq!(progress["comparison"]["current"]["total_tokens"], measured);
+    assert_eq!(coverage["freshest_at_ms"], source.watermark_at_ms);
+    assert!(coverage.get("sources").is_none());
+    assert_eq!(snapshot["refresh_failed"], false);
+    assert_eq!(snapshot["refreshing"], publishing);
+    assert_eq!(
+        snapshot["progress_stage"].as_str(),
+        publishing.then_some("producer_publication")
+    );
+
+    // The exported fixture has a late observation. Keep the 105-root
+    // workload cold and its original deadline intact by waiting on the
+    // candidate source alone for the complete compact publication.
+    let mut current = pinned;
+    let mut total = measured;
+    while total != tokens {
+        assert!(
+            total < tokens
+                && (current.pending_entries > 0
+                    || current.pending_corrections > 0
+                    || current.freshness == "refreshing"),
+            "compact total disagrees with the settled fixture"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "candidate publication did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let (next, count) = fixture.direct_token_headline(root, start, end, None, deadline);
+        if next.source_watermark == current.source_watermark {
+            assert_eq!(count, total, "same publication changed total");
+        }
+        assert!(next.watermark >= current.watermark && next.generation >= current.generation);
+        current = next;
+        total = count;
+    }
+    eprintln!("candidate compact publication settled at {total}");
 }
 
 #[test]

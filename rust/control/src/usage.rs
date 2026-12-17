@@ -19,8 +19,8 @@ use devcoordinator2_api::params::{
 use devcoordinator2_api::results::{
     CoverageState, MeasuredTime, PhaseTime, ToolFamily, ToolOutcome, UsageActivity, UsageCost,
     UsageCoverage, UsageLoading, UsageModelCost, UsageOutcome, UsageRepositories, UsageRepository,
-    UsageSemantics, UsageSeriesPoint, UsageSnapshot, UsageTime, UsageTools, UsageTotals,
-    UsageWorktree, UsageWorktreeScope,
+    UsageSemantics, UsageSeriesPoint, UsageSnapshot, UsageSourceSnapshot, UsageTime, UsageTools,
+    UsageTotals, UsageWorktree, UsageWorktreeScope,
 };
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 #[cfg(test)]
@@ -1328,6 +1328,45 @@ impl CodexUsage {
 
 fn source_progress(_: &CodexUsageSource) -> Option<UsageSnapshot> {
     None
+}
+
+// A retained measurement can report a pending source read as an event
+// while a cold read reports the same reason under unavailable collectors.
+fn source_read_pending(coverage: &UsageCoverage) -> bool {
+    coverage
+        .unavailable_reasons
+        .keys()
+        .chain(coverage.events.keys())
+        .any(|reason| collector_api::is_pending(reason))
+}
+
+fn source_publishing(source: &UsageSourceSnapshot) -> bool {
+    source.freshness == "refreshing" || source.pending_entries > 0 || source.pending_corrections > 0
+}
+
+/// Progress omits source snapshots. Preserve the reason for a refreshing
+/// publication without exposing any source identifiers or changing freshness.
+pub(crate) fn progress_snapshot(coverage: &UsageCoverage) -> Option<UsageSnapshot> {
+    let mut snapshot = coverage.snapshot.clone()?;
+    if snapshot.refreshing
+        && !snapshot.refresh_failed
+        && snapshot.progress_stage.is_none()
+        && snapshot.progress_completed.is_none()
+        && snapshot.progress_total.is_none()
+        && coverage.loading.is_none()
+        && !source_read_pending(coverage)
+        && coverage.sources.len() == coverage.available_collectors as usize
+        && coverage.sources.iter().all(|source| {
+            source.source == "usage-v2"
+                && source.contract_version == 1
+                && source.format_version == 3
+                && source.source_watermark.starts_with("usage-v2:")
+        })
+        && coverage.sources.iter().any(source_publishing)
+    {
+        snapshot.progress_stage = Some("producer_publication".into());
+    }
+    Some(snapshot)
 }
 
 #[cfg(test)]
