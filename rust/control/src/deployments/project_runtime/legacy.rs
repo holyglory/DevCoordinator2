@@ -1,5 +1,6 @@
 //! Operator-reviewed preservation for a failed first Compose apply (v1) and
-//! an explicitly superseded, detached private process (v2).
+//! an explicitly superseded, detached private process (v2 stateless, v3
+//! with an exact reviewed data file that remains in its source checkout).
 //! Disk contracts (also used by root_acceptance):
 //! <state_dir>/deployments/.legacy-removal/<deployment_id>.json (root:root 0600)
 //! <state_dir>/deployments/.legacy-removal/<deployment_id>.sha256 (same; 64 lower
@@ -9,6 +10,11 @@
 //! absolute lexical paths. `target` is null except for the exact shortcut link.
 use serde::Deserialize;
 use std::path::PathBuf;
+
+#[path = "legacy/persistent.rs"]
+mod persistent;
+use crate::deployment_state::retained::RetainedFile;
+use persistent::PersistentFile;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,8 +29,10 @@ struct Request {
     source_revision: String,
     deployment_spec_sha256: String,
     evidence: Evidence,
-    #[serde(default, deserialize_with = "present_handover")]
+    #[serde(default, deserialize_with = "present")]
     handover: Option<Handover>,
+    #[serde(default, deserialize_with = "present")]
+    persistent_file: Option<PersistentFile>,
     parents: Vec<Pin>,
     native: Pin,
     backing: Pin,
@@ -45,10 +53,32 @@ struct Successor {
     generation: u32,
     commit: String,
     transition_sha256: String,
+    #[serde(default, deserialize_with = "present")]
+    deployment_spec_sha256: Option<String>,
 }
 
-fn present_handover<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Handover>, D::Error> {
-    Handover::deserialize(d).map(Some)
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl Request {
+    fn supported_version(&self) -> bool {
+        match (self.version, &self.handover, &self.persistent_file) {
+            (1, None, None) => true,
+            (2, Some(h), None) => h
+                .successors
+                .iter()
+                .all(|hop| hop.deployment_spec_sha256.is_none()),
+            (3, Some(h), Some(_)) => h.successors.iter().all(|hop| {
+                hop.deployment_spec_sha256
+                    .as_deref()
+                    .is_some_and(|s| hex(s, 64))
+            }),
+            _ => false,
+        }
+    }
 }
 
 impl Handover {
@@ -144,20 +174,25 @@ fn absolute(path: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+fn birth_time(file: &File) -> io::Result<(i64, u32)> {
+    let sx = unix::statx(
+        file,
+        "",
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+    )?;
+    if sx.stx_mask & StatxFlags::BTIME.bits() == 0 || sx.stx_btime.tv_nsec >= 1_000_000_000 {
+        return Err(conflict(
+            "legacy preservation requires filesystem birth times",
+        ));
+    }
+    Ok((sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec))
+}
+
 impl Pin {
     fn observe(&self, file: &File) -> io::Result<Self> {
         let st = file.metadata()?;
-        let sx = unix::statx(
-            file,
-            "",
-            AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-            StatxFlags::BASIC_STATS | StatxFlags::BTIME,
-        )?;
-        if sx.stx_mask & StatxFlags::BTIME.bits() == 0 || sx.stx_btime.tv_nsec >= 1_000_000_000 {
-            return Err(conflict(
-                "legacy preservation requires filesystem birth times",
-            ));
-        }
+        let (birth_seconds, birth_nanoseconds) = birth_time(file)?;
         let target = if st.file_type().is_symlink() {
             Some(PathBuf::from(std::ffi::OsString::from_vec(
                 unix::readlinkat(file, "", Vec::new())?.into_bytes(),
@@ -172,8 +207,8 @@ impl Pin {
             mode: st.mode(),
             device: st.dev(),
             inode: st.ino(),
-            birth_seconds: sx.stx_btime.tv_sec,
-            birth_nanoseconds: sx.stx_btime.tv_nsec,
+            birth_seconds,
+            birth_nanoseconds,
             target,
         })
     }
@@ -283,10 +318,8 @@ impl Review {
         }
         let request: Request = serde_json::from_slice(&bytes)
             .map_err(|_| conflict("invalid legacy preservation request"))?;
-        if !matches!(
-            (request.version, &request.handover),
-            (1, None) | (2, Some(_))
-        ) || request.deployment_id != id
+        if !request.supported_version()
+            || request.deployment_id != id
             || !hex(&request.source_revision, 40)
             || request.source_revision != crate::SOURCE_COMMIT
             || !hex(&request.deployment_spec_sha256, 64)
@@ -300,6 +333,10 @@ impl Review {
             return Err(conflict(
                 "legacy review identity, source stamp or evidence pin is invalid",
             ));
+        }
+        if let Some(file) = &request.persistent_file {
+            let sealed = birth_time(&json)?.0.min(birth_time(&sidecar)?.0);
+            file.check_observation(sealed.min(time::OffsetDateTime::now_utc().unix_timestamp()))?;
         }
         // The unchanged review is the durable proof across process interruption.
         json.sync_all()?;
@@ -337,6 +374,8 @@ pub(in crate::deployments) struct Proof {
     _intermediate_guards: Vec<crate::deployments::BusyGuard>,
     project: PathBuf,
     parents: BTreeMap<PathBuf, File>,
+    pub(in crate::deployments) retained: Option<RetainedFile>,
+    data_file: Option<File>,
     pub(in crate::deployments) native: Option<File>,
     backing: File,
     shortcut: File,
@@ -397,6 +436,9 @@ impl Proof {
             expected.extend(path.ancestors().skip(1).map(Path::to_path_buf));
         }
         expected.extend(worktree.ancestors().map(Path::to_path_buf));
+        if let Some(data) = &r.persistent_file {
+            expected.extend(data.pin.path.ancestors().skip(1).map(Path::to_path_buf));
+        }
         if r.parents.len() > 128
             || r.parents.iter().map(|p| &p.path).collect::<Vec<_>>()
                 != expected.iter().collect::<Vec<_>>()
@@ -423,11 +465,19 @@ impl Proof {
         let (backing, _) = location(&r.backing, &saved_backing, &parents)?;
         let (shortcut, _) = location(&r.shortcut, &saved_shortcut, &parents)?;
         let native = directory(native)?;
+        let retained = review.retained(worktree)?;
+        let data_file = r
+            .persistent_file
+            .as_ref()
+            .map(|data| data.open(&parents))
+            .transpose()?;
         let proof = Self {
             review,
             _intermediate_guards: vec![],
             project: project.into(),
             parents,
+            retained,
+            data_file,
             native,
             backing,
             shortcut,
@@ -479,19 +529,24 @@ impl Proof {
             (None, None) if back_done && link_done => {}
             _ => return Err(conflict("legacy native identity changed")),
         }
+        self.check_retained_file()?;
         self.no_consumers()?;
         Ok((back_done, link_done))
     }
 
     fn no_consumers(&self) -> io::Result<()> {
         let r = &self.review.request;
-        let paths = vec![
+        let mut paths = vec![
             r.native.path.clone(),
             r.backing.path.clone(),
             r.shortcut.path.clone(),
             self.saved_backing.clone(),
             self.saved_shortcut.clone(),
         ];
+        let data = self.data_file.as_ref().zip(r.persistent_file.as_ref());
+        if let Some((_, file)) = data {
+            paths.push(file.pin.path.clone());
+        }
         let table = std::fs::read_to_string("/proc/self/mountinfo")?;
         let rows: Vec<_> = table
             .lines()
@@ -514,7 +569,10 @@ impl Proof {
         for (file, logical) in [
             (&self.backing, logical_back),
             (native_mount, &r.native.path),
-        ] {
+        ]
+        .into_iter()
+        .chain(data.map(|(file, reviewed)| (file, &reviewed.pin.path)))
+        {
             let id = unit::mount_id(file)?;
             let row = rows
                 .iter()
@@ -539,13 +597,16 @@ impl Proof {
         }) {
             return Err(conflict("legacy storage contains a mount"));
         }
-        let identities = [
+        let mut identities: BTreeSet<_> = [
             (r.backing.device, r.backing.inode),
             (r.shortcut.device, r.shortcut.inode),
             (r.native.device, r.native.inode),
         ]
         .into_iter()
         .collect();
+        if let Some((_, file)) = data {
+            identities.insert((file.pin.device, file.pin.inode));
+        }
         if crate::storage::native::processes_reference_observing_cwd(
             &paths,
             &identities,
@@ -706,10 +767,38 @@ impl Deployments {
         // exact live successor while all those identities are held.
         if let Some(handover) = &r.handover {
             let guard = handover.guard(&row.deployment_id).map_err(protocol)?;
-            self.check_supersession(target, &guard)?;
+            let retained = review.retained(&target.worktree).map_err(protocol)?;
+            self.check_supersession(
+                target,
+                &guard,
+                retained.as_ref().map(|file| file.relative.as_path()),
+            )?;
+            let mut owners = BTreeSet::new();
+            if let Some(file) = &retained {
+                let identity =
+                    self.check_owner_file(&target.worktree, &file.relative, row.created_by_uid)?;
+                owners.insert(identity);
+                let key = file.key(&row.deployment_id);
+                if self
+                    .database
+                    .read(|c| {
+                        c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM meta WHERE key=$1)",
+                            [&key],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .map_err(Into::into)
+                    })
+                    .map_err(database_error)?
+                {
+                    return Err(protocol(conflict(
+                        "the reviewed data receipt is already occupied. Verify the current owner before retirement",
+                    )));
+                }
+            }
             for hop in &handover.successors {
                 let next = self.store.get(&hop.deployment_id)?.ok_or_else(fail)?;
-                let retained = self
+                let generation = self
                     .store
                     .generation(&hop.deployment_id, hop.generation)?
                     .ok_or_else(fail)?;
@@ -717,11 +806,26 @@ impl Deployments {
                     || next.source != "worktree"
                     || next.created_by_uid != row.created_by_uid
                     || next.current_generation != Some(hop.generation)
-                    || retained.state != "current"
-                    || retained.dirty
-                    || retained.commit_hash.as_deref() != Some(hop.commit.as_str())
+                    || generation.state != "current"
+                    || generation.dirty
+                    || generation.commit_hash.as_deref() != Some(hop.commit.as_str())
                 {
                     return Err(fail());
+                }
+                if let Some(file) = &retained {
+                    let identity = self.check_file_successor(
+                        &next,
+                        hop,
+                        &generation.path,
+                        file,
+                        &r.component,
+                        hop.deployment_id == guard.successor_deployment_id,
+                    )?;
+                    if !owners.insert(identity) {
+                        return Err(protocol(conflict(
+                            "reviewed process data aliases another owner",
+                        )));
+                    }
                 }
             }
         }
@@ -785,7 +889,7 @@ impl Deployments {
             || spec.shared_from.is_some()
             || spec.database.is_some()
             || !spec.volumes.is_empty()
-            || !spec.persistent_paths.is_empty()
+            || (r.persistent_file.is_none() && !spec.persistent_paths.is_empty())
             || !spec.depends_on.is_empty()
             || component.state != "stopped"
             || component.desired_state != "stopped"
@@ -941,7 +1045,67 @@ mod tests {
                 "mount_unit":"fixture.mount",
                 "mount_unit_sha256":"4".repeat(64),"removed_unit_lifecycle_sha256":"5".repeat(64),
                 "exdev_sha256":"6".repeat(64)},"parents":[],"native":pin,"backing":pin,"shortcut":pin});
-        serde_json::from_value::<Request>(valid.clone()).unwrap();
+        let supported =
+            |v| serde_json::from_value::<Request>(v).is_ok_and(|r| r.supported_version());
+        assert!(supported(valid.clone()));
+        let mut reviewed = valid.clone();
+        reviewed["version"] = json!(2);
+        reviewed["handover"] = json!({"predecessor_generation":1,"successors":[{
+            "deployment_id":"d2222222222222222", "generation":1, "commit":"c".repeat(40),
+            "transition_sha256":"a".repeat(64)
+        }]});
+        assert!(supported(reviewed.clone()));
+        reviewed["persistent_file"] = json!(null);
+        assert!(!supported(reviewed.clone()));
+        reviewed["persistent_file"] = json!({"pin":pin,"size":1,"observed_after_seconds":3,
+            "mtime_seconds":1,"mtime_nanoseconds":0,"ctime_seconds":1,"ctime_nanoseconds":0});
+        assert!(!supported(reviewed.clone()));
+        reviewed["version"] = json!(3);
+        assert!(!supported(reviewed.clone()));
+        for invalid in [json!(null), json!("a"), json!("G".repeat(64))] {
+            reviewed["handover"]["successors"][0]["deployment_spec_sha256"] = invalid;
+            assert!(!supported(reviewed.clone()));
+        }
+        reviewed["handover"]["successors"][0]["deployment_spec_sha256"] = json!("d".repeat(64));
+        assert!(supported(reviewed.clone()));
+        for invalid in [json!(null), json!("3"), json!(3.5)] {
+            let mut wrong = reviewed.clone();
+            wrong["persistent_file"]["observed_after_seconds"] = invalid;
+            assert!(!supported(wrong));
+        }
+        let mut missing = reviewed.clone();
+        missing["persistent_file"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_after_seconds");
+        assert!(!supported(missing));
+        // Model the exact same-tick ambiguity even on a filesystem that
+        // happens to update ctime for every write during this test run.
+        for (ctime, after, sealed, ok) in [
+            (1, 1, 3, false),
+            (1, 2, 3, false),
+            (1, 3, 2, false),
+            (1, 3, 3, true),
+            (i64::MAX, i64::MAX, i64::MAX, false),
+            (i64::MIN, 3, 3, false),
+        ] {
+            let mut data = reviewed["persistent_file"].clone();
+            data["ctime_seconds"] = json!(ctime);
+            data["observed_after_seconds"] = json!(after);
+            let file = serde_json::from_value::<PersistentFile>(data).unwrap();
+            assert_eq!(file.check_observation(sealed).is_ok(), ok);
+        }
+        for version in [1, 2, 4] {
+            reviewed["version"] = json!(version);
+            assert!(!supported(reviewed.clone()));
+        }
+        reviewed["version"] = json!(3);
+        reviewed["persistent_file"]["unknown"] = json!(1);
+        assert!(!supported(reviewed.clone()));
+        reviewed.as_object_mut().unwrap().remove("persistent_file");
+        assert!(!supported(reviewed.clone()));
+        reviewed["version"] = json!(2);
+        assert!(!supported(reviewed));
         for path in ["", "/evidence", "/native", "/backing", "/shortcut"] {
             let mut changed = valid.clone();
             changed
@@ -1006,5 +1170,49 @@ mod tests {
         fs::rename(&saved, root.path().join("retained")).unwrap();
         assert!(location(&pin, &saved, &parents).is_err());
         pin.check(&held).unwrap();
+        // The native journey uses a setgid checkout and inherited ACLs.
+        // Here check ordinary directories, path parsing and parent replacement
+        // while a descriptor still refers to the original, safe file.
+        use std::os::unix::fs::PermissionsExt;
+        let uid = rustix::process::getuid().as_raw();
+        let data = root.path().join("var");
+        fs::create_dir(&data).unwrap();
+        let path = data.join("private.db");
+        fs::write(&path, "fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o775)).unwrap();
+        let open = |relative: &str| persistent::owner_file(root.path(), Path::new(relative), uid);
+        let retained = open("var/private.db").unwrap();
+        for unsafe_path in [
+            "",
+            "/",
+            "../private.db",
+            "var//private.db",
+            "var/./private.db",
+            "var/private.db/",
+            ".git/config",
+            ".devcoordinator/test/logs",
+            "var/*",
+            ":var/private.db",
+        ] {
+            assert!(!crate::deployment_state::retained::valid_relative(
+                Path::new(unsafe_path)
+            ));
+        }
+        assert!(persistent::owner_file(root.path(), Path::new("var/private.db"), 0).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(open("var/private.db").is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open("var/private.db").is_err());
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::rename(&data, root.path().join("replaced")).unwrap();
+        symlink(root.path().join("replaced"), &data).unwrap();
+        assert!(open("var/private.db").is_err());
+        assert_eq!(
+            retained.metadata().unwrap().ino(),
+            fs::metadata(path).unwrap().ino()
+        );
     }
 }

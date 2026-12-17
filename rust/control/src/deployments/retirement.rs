@@ -63,6 +63,7 @@ impl Deployments {
         &self,
         target: &DeploymentTarget,
         guard: &SupersededDeployment,
+        retained: Option<&Path>,
     ) -> Result<(), ProtocolError> {
         let row = self.store.get(&target.deployment_id)?.ok_or_else(refuse)?;
         let successor = self
@@ -83,8 +84,8 @@ impl Deployments {
         {
             return Err(refuse());
         }
-        let old = self.checked_process(&row, guard.expected_generation)?;
-        let new = self.checked_process(&successor, guard.successor_generation)?;
+        let old = self.checked_process(&row, guard.expected_generation, retained)?;
+        let new = self.checked_process(&successor, guard.successor_generation, retained)?;
         if old.name != new.name
             || old.state != "stopped"
             || old.desired_state != "stopped"
@@ -140,10 +141,11 @@ impl Deployments {
         Ok(())
     }
 
-    fn checked_process(
+    pub(super) fn checked_process(
         &self,
         row: &DeploymentRow,
         number: u32,
+        retained: Option<&Path>,
     ) -> Result<ComponentRow, ProtocolError> {
         if row.source != "worktree"
             || row.current_generation != Some(number)
@@ -165,6 +167,20 @@ impl Deployments {
         let [spec] = specification.components.as_slice() else {
             return Err(refuse());
         };
+        match (retained, spec.persistent_paths.as_slice()) {
+            (None, []) => {}
+            (Some(expected), [path])
+                if expected.as_os_str() == Path::new(path).as_os_str()
+                    && crate::deployment_state::retained::valid_relative(expected)
+                    && !specification.public
+                    && specification.domains.is_empty() => {}
+            _ => {
+                return Err(ProtocolError::new(
+                    ErrorCode::ConfigurationConflict,
+                    "A detached process with persistent_paths requires a fresh version 3 review of the same single private file declaration on every owner. Keep its checkout and data in place.",
+                ));
+            }
+        }
         let mut components = self.store.components(&row.deployment_id)?;
         if components.len() != 1
             || spec.kind != ComponentKind::Process
@@ -173,7 +189,6 @@ impl Deployments {
             || spec.database.is_some()
             || spec.shared_from.is_some()
             || !spec.volumes.is_empty()
-            || !spec.persistent_paths.is_empty()
             || !spec.depends_on.is_empty()
         {
             return Err(refuse());

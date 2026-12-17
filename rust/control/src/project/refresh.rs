@@ -389,6 +389,7 @@ impl ProjectService {
         // Publish the full Git inventory before inspecting any individual
         // checkout. Each status step verifies and adopts at most one copy.
         self.database.transaction(|c|{
+            let retained_data = crate::deployment_state::retained::paths(c)?;
             let mut branch_ids=BTreeMap::new();
             // A complete successful snapshot marks absent refs only for this physical clone.
             c.execute("UPDATE project_branch_observations SET local_present=false,observed_at=$3 WHERE project_id=$1 AND physical_repository_id=$2",params![p.project,physical.id,now])?;
@@ -414,7 +415,7 @@ impl ProjectService {
                 row.protection_reasons.clear();
                 if worktree.locked{row.protection_reasons.push("Git worktree is locked".into());}
                 if worktree.prunable{row.protection_reasons.push("Git reports a missing or prunable checkout".into());}
-                decorate_deployment_checkout(c,physical,&mut row)?;
+                decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
                 if row.role=="primary"{row.protection_reasons.push("primary checkout".into());}
                 row.can_remove=false;
                 persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
@@ -434,14 +435,14 @@ impl ProjectService {
                 let (relative,kind)=display_path(&roots,&path);
                 let mut row=load_checkout(c,&p.project,&wid)?.unwrap_or_else(||empty_checkout(&wid,&physical.source,&path,relative.clone(),kind.clone(),"deployment"));
                 row.relative_path=relative;row.root_kind=kind;row.head=Some(head);row.revision+=1;
-                decorate_deployment_checkout(c,physical,&mut row)?;
+                decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
                 row.can_remove=false;
                 persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
                 seen.insert(wid);
             }
             // Preserve registered and metadata-only checkouts missing from Git's list.
             let existing=c.prepare("SELECT worktree_id,record_json::text FROM project_checkouts WHERE project_id=$1 AND physical_repository_id=$2 LIMIT 4097")?.query_map(params![p.project,physical.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
-            for (wid,raw) in existing {if !seen.contains(&wid){let mut row:api::Checkout=from_json(&raw)?;decorate_deployment_checkout(c,physical,&mut row)?;row.protection_reasons.retain(|r|r!="checkout is absent from Git inventory");row.protection_reasons.push("checkout is absent from Git inventory".into());row.can_remove=false;row.revision+=1;persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;}}
+            for (wid,raw) in existing {if !seen.contains(&wid){let mut row:api::Checkout=from_json(&raw)?;decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;row.protection_reasons.retain(|r|r!="checkout is absent from Git inventory");row.protection_reasons.push("checkout is absent from Git inventory".into());row.can_remove=false;row.revision+=1;persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;}}
             c.execute("UPDATE project_sources SET refresh_state='local' WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source])?;
             observed(c,&p.project,&p.actor,&now)?;Ok(())
         }).map_err(database_error)?;
@@ -1576,6 +1577,7 @@ fn decorate_deployment_checkout(
     c: &Connection,
     physical: &Physical,
     row: &mut api::Checkout,
+    retained_data: &BTreeSet<PathBuf>,
 ) -> Result<(), DatabaseError> {
     let path = row
         .absolute_path
@@ -1591,11 +1593,16 @@ fn decorate_deployment_checkout(
         !matches!(
             r.as_str(),
             "checkout is a deployment source"
+                | "checkout contains retained process data"
                 | "current deployment generation"
                 | "rollback deployment generation"
                 | "retire through owning deployment lifecycle"
         )
     });
+    if crate::deployment_state::retained::overlaps(retained_data, Path::new(path)) {
+        row.protection_reasons
+            .push("checkout contains retained process data".into());
+    }
     if row.role != "primary" {
         if !refs.is_empty() {
             row.role = "deployment".into();

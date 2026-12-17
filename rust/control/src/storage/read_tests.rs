@@ -276,6 +276,101 @@ fn selected_candidate_origins_block_worktree_cleanup_without_pinning_history_for
     assert!(!retired.current_paths.contains(&origins[2]));
     assert!(main.is_dir() && origins[2].is_dir());
     released(&origins[2], &retired);
+
+    // A data-bearing process also left a permanent receipt for the file.
+    // A later apply can reuse the deployment ID and its replay slot. Neither
+    // that replacement nor a temporarily absent file releases the old hold.
+    let checkout = &origins[2];
+    let relative = "var/private/retained.db";
+    let persistent = checkout.join(relative);
+    // Keep an old, previously authorized storage plan. A durable retirement
+    // must stop admission even while a refresh of the artifact is pending.
+    let caller = worker::system_caller();
+    let mut worktree = candidate(checkout);
+    worktree.artifact.ownership = "cleanup_owned".into();
+    worktree.discovered_effect = api::Effect::SourceWorktree;
+    worktree.disposal_approved = true;
+    save(&service, &worktree);
+    let artifact = &worktree.artifact.artifact_id;
+    let review = || {
+        service
+            .plan(
+                api::PlanRequest {
+                    atomic: None,
+                    artifact_ids: vec![artifact.clone()],
+                    automatic: false,
+                    include_persistent_data: true,
+                },
+                &caller,
+            )
+            .unwrap()
+    };
+    let earlier = review();
+    assert!(earlier.ready, "{earlier:?}");
+    std::fs::create_dir_all(persistent.parent().unwrap()).unwrap();
+    std::fs::write(&persistent, b"private fixture").unwrap();
+    let worktree_id = crate::ids::worktree_id(checkout).unwrap();
+    let digest = "a".repeat(64);
+    let receipt = json!({
+        "repository_id":"project-alpha","worktree_id":worktree_id,
+        "retained_file":{"checkout":checkout,"relative":relative,"review_sha256":digest}
+    });
+    fixture.database.transaction(|db| {
+        db.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES($1,'project-alpha',$2,'t','t')",crate::database::params![worktree_id,checkout.to_string_lossy().into_owned()])?;
+        db.execute("INSERT INTO meta(key,value) VALUES($1,$2)",crate::database::params![format!("retired_process_data:d1111111111111111:{digest}"),receipt.to_string()])?;
+        db.execute("INSERT INTO meta(key,value) VALUES('retired_process:d1111111111111111','{}')",[])?;
+        Ok(())
+    }).unwrap();
+    let refused = service
+        .start(
+            api::Start {
+                plan_id: earlier.plan_id,
+                idempotency_key: "after-retained-owner".into(),
+            },
+            &caller,
+        )
+        .unwrap_err();
+    assert_eq!(refused.message, "retained_process_data");
+    let late = service
+        .register(
+            api::Register {
+                artifact_id: artifact.clone(),
+                expected_revision: 1,
+                repository_id: worktree.artifact.repository_id.clone(),
+                effect: api::Effect::SourceWorktree,
+                reviewed_ignored_files: None,
+                reason: "independent disposal request".into(),
+            },
+            &caller,
+        )
+        .unwrap_err();
+    assert_eq!(late.message, "retained_process_data");
+    let protected = || {
+        let fresh = review();
+        assert!(!fresh.ready);
+        assert_eq!(fresh.items[0].blockers, ["retained_process_data"]);
+        let context = service.context().unwrap();
+        assert!(context.current_paths.contains(&persistent));
+        assert!(!context.current_paths.contains(checkout));
+        for path in [checkout.as_path(), persistent.parent().unwrap()] {
+            assert!(
+                native::Backend::validate(&backend, &candidate(path), &context, &[])
+                    .unwrap_err()
+                    .message
+                    .contains("retained_process_data")
+            );
+        }
+        released(&origins[0], &context);
+    };
+    protected();
+    std::fs::remove_file(&persistent).unwrap();
+    protected();
+    let mut observed = worktree.clone();
+    observed.blockers.push("retained_process_data".into());
+    save(&service, &observed);
+    let published = service.artifact(artifact).unwrap();
+    assert_eq!(published.safety, api::Safety::Protected);
+    assert!(!published.deletable && !published.automatic_eligible);
 }
 
 #[test]

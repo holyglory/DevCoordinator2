@@ -214,7 +214,7 @@ WITH RECURSIVE base AS NOT MATERIALIZED (
  OFFSET 0) reasons
  CROSS JOIN LATERAL (
   SELECT CASE
-   WHEN a.projection_protected OR flags.shared_protection OR reasons.items && ARRAY['required_recovery','required_evidence'] THEN 'protected'
+   WHEN a.projection_protected OR flags.shared_protection OR reasons.items && ARRAY['required_recovery','required_evidence','retained_process_data'] THEN 'protected'
    WHEN reasons.items && ARRAY['current_deployment','active_consumer','active_process','active_lease','required_recovery','active_worktree','active_evidence'] THEN 'in_use'
    WHEN cardinality(reasons.items)>0 AND reasons.items <@ ARRAY['evidence_retention_pending'] THEN 'observing'
    WHEN cardinality(reasons.items)>0 THEN 'needs_review'
@@ -805,6 +805,15 @@ impl StorageService {
             return Err(blocked("ignored_review_requires_recognized_worktree"));
         }
         if bounded_worktree {
+            // This fast path can approve ignored files without a native scan.
+            if r.contains_retained_data(
+                &self
+                    .database
+                    .read(|c| crate::deployment_state::retained::paths(c))
+                    .map_err(db_error)?,
+            ) {
+                return Err(blocked("retained_process_data"));
+            }
             let repository_id = p
                 .repository_id
                 .as_deref()
@@ -930,6 +939,10 @@ impl StorageService {
         }
         let records = self.plan_records(&p.artifact_ids)?;
         let (projected, projection_policies) = self.base_artifacts(&records)?;
+        let held = self
+            .database
+            .read(|c| crate::deployment_state::retained::paths(c))
+            .map_err(db_error)?;
         let atomic = p.atomic.unwrap_or_else(|| caller.is_console());
         let local_uid = (!caller.is_console() && !p.automatic).then_some(caller.uid);
         let mut visited = BTreeSet::new();
@@ -1003,6 +1016,11 @@ impl StorageService {
             } else {
                 row.reasons.clone()
             };
+            if r.contains_retained_data(&held)
+                && !blockers.iter().any(|code| code == "retained_process_data")
+            {
+                blockers.push("retained_process_data".into());
+            }
             if !p.include_persistent_data && model::persistent(row.effect) {
                 blockers.push("persistent_data_not_selected".into());
             }
@@ -1350,7 +1368,18 @@ impl StorageService {
                     if plan.checkout_removal.is_some() {
                         // Association edits use this same lock. Always lock the
                         // project before its ordered repository set.
-                        Self::checkout_start_revision(c, &plan, refresh)?;
+                        Self::checkout_start_revision(c, &plan, refresh, !request["approval_receipt_id"].is_null())?;
+                    } else {
+                        // Do not admit an obsolete disposal decision over a newly
+                        // retained file. Independent groups still progress.
+                        let held = crate::deployment_state::retained::paths(c)?;
+                        if !held.is_empty() && plan.records.iter().any(|r| r.contains_retained_data(&held))
+                            && !plan.groups(plan.public.atomic).iter().any(|group|
+                                group.iter().all(|i| plan.public.items[*i].blockers.is_empty()
+                                    && !plan.records[*i].contains_retained_data(&held)))
+                        {
+                            return Err(DatabaseError::Domain(blocked("retained_process_data")));
+                        }
                     }
                     c.prepare("SELECT repository_id FROM repositories WHERE repository_id IN(SELECT target->'binding'->>'physical_repository_id' FROM storage_plans p CROSS JOIN LATERAL jsonb_array_elements(p.plan_json#>'{checkout_removal,targets}') target WHERE p.plan_id=$1 UNION ALL SELECT record->'artifact'->>'repository_id' FROM storage_plans p CROSS JOIN LATERAL jsonb_array_elements(p.plan_json->'records') record WHERE p.plan_id=$1) ORDER BY repository_id FOR UPDATE")?.query_map([plan_id],|row|row.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
                     if !refresh && self.now_ms() > plan.public.expires_at_ms {
@@ -1692,10 +1721,12 @@ impl StorageService {
         reasons.dedup();
         a.safety = if a.protected
             || shared_protection
-            || reasons
-                .iter()
-                .any(|s| matches!(s.as_str(), "required_recovery" | "required_evidence"))
-        {
+            || reasons.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "required_recovery" | "required_evidence" | "retained_process_data"
+                )
+            }) {
             api::Safety::Protected
         } else if reasons.iter().any(|s| {
             matches!(

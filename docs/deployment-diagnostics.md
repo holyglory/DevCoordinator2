@@ -254,13 +254,15 @@ If an older keep-data removal already detached the mount and failed with
 `EXDEV`, the trusted local operator must also install the private JSON and
 digest described in [legacy preservation](#preserve-a-legacy-detached-first-apply).
 Use the same file protections, parent and entry pins, source revision,
-deployment specification digest and historical evidence, with `version` set
-to 2. In this version `evidence.failed_generation_commit` and
+deployment specification digest and historical evidence. Use version 2
+for a process without declared persistent paths. For one retained private
+file, follow the version 3 procedure below. In both process versions,
+`evidence.failed_generation_commit` and
 `evidence.failed_generation_fingerprint` identify the successful generation
 whose **removal** failed. Its registered checkout must remain clean at that
 commit. Version 1 remains limited to the failed first Compose apply.
 
-Version 2 also requires a top-level `handover` object. Its
+Both process versions require a top-level `handover` object. Its
 `predecessor_generation` must match `expected_generation`. Its `successors`
 array contains one to sixteen distinct owners in handover order. Each entry
 has the exact `deployment_id`, current `generation`, 40-character lowercase
@@ -278,3 +280,65 @@ a receipt and requests storage rediscovery. Repeating the exact completed
 request returns `removed=false`. A new deployment reusing the old ID blocks
 replay. Recheck the serving successor and refreshed storage inventory before
 planning any separate cache cleanup.
+
+### Preserve a declared private file during handover
+
+Use version 3 only for a detached process with one private file in its
+registered checkout. The former deployment and every successor must
+declare the same repository-relative path in `persistent_paths`, with a
+distinct file in each checkout. Verify that every intermediate owner has
+stopped. The final successor must still be serving under its recorded
+account. Check that the predecessor's file has no consumer. A previous
+successful deployment or an old status report cannot prove this.
+
+Each file must be ignored and untracked in Git, a regular file with one
+link, mode `0600`, and the checkout owner's user and group IDs. The owner
+must belong to the checkout group. Use the existing owner and group for
+the checkout and each directory along the path. Each must grant the
+owner read, write and search access. A world-writable directory, sticky
+or setuid bit, link, nested mount or changed identity stops recovery.
+An inherited setgid directory is supported. Exclude paths containing
+`.git` or `.devcoordinator`. Review the access lists privately for any
+unexpected writers. Leave modes and access lists intact.
+
+Keep the process handover fields above. Set `version` to `3` and include
+`deployment_spec_sha256` for every entry in `handover.successors`, computed
+from the exact saved specification text for that generation. Include the
+predecessor file's ancestors in the same sorted, deduplicated `parents`
+list. Add one top-level object with the following fields.
+
+```text
+persistent_file: {
+    pin: Pin,
+    observed_after_seconds,
+    size: bytes,
+    mtime_seconds, mtime_nanoseconds,
+    ctime_seconds, ctime_nanoseconds
+}
+```
+
+Use the predecessor's absolute file identity for the pin, including the
+full mode and `target: null`. Use the integer modification and change time
+components from the same observation. No file contents or digest of the
+file's contents belongs in the review.
+
+Immediately before inspecting the file, record the current whole Unix
+second minus one as `observed_after_seconds`. Check that it is positive
+and at least two seconds greater than `ctime_seconds`. If the file changed
+too recently, wait until this condition holds and repeat the inspection
+with a new timestamp. Never adjust a timestamp in an existing review.
+Both sealed files must be created at or after the recorded second.
+This keeps a write in the same filesystem clock tick as the observation
+from being mistaken for unchanged data.
+
+A changed file, deployment, handover or daemon revision requires a
+fresh inspection. Preserve any
+earlier proof and its digest separately. Never edit a sealed review or
+reuse it for a different source revision.
+
+Retirement records the preserved file in the same transaction that
+removes the old deployment records. Its protection survives a replay,
+a later deployment with the same ID and a temporarily missing file.
+Verify that the original file and its parents remain protected, that the
+successor is still healthy and that the release receipts still match.
+Independent caches outside that path remain subject to the normal checks.

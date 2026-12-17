@@ -1838,9 +1838,6 @@ impl Deployments {
         let _successor = retiring
             .map(|guard| self.acquire_busy(&guard.successor_deployment_id))
             .transpose()?;
-        if let Some(guard) = retiring {
-            self.check_supersession(&target, guard)?;
-        }
         let runtime = self.verify_runtime_removal(&target, allow_legacy, retiring)?;
         let mut generations = self.store.generations(&target.deployment_id)?;
         // Rollback can give one path several generation numbers. Keep the
@@ -1925,7 +1922,11 @@ impl Deployments {
             self.remove_recorded_generation_path(&target, &generation.path)?;
         }
         if let Some(guard) = retiring {
-            self.check_supersession(&target, guard)?;
+            self.check_supersession(
+                &target,
+                guard,
+                runtime.retained().map(|file| file.relative.as_path()),
+            )?;
         }
         self.cleanup_project_runtime(&target, &runtime)?;
         if delete_data {
@@ -1934,7 +1935,10 @@ impl Deployments {
                 .map_err(file_action_error)?;
         }
         if let Some(guard) = retiring {
-            self.store.delete_superseded(&row, guard, caller.uid)?;
+            self.store
+                .delete_superseded(&row, guard, caller.uid, runtime.retained(), |c| {
+                    runtime.confirm_retention(c, &self.config.state_dir)
+                })?;
         } else {
             self.store.delete_rows(&target.deployment_id)?;
         }

@@ -369,7 +369,11 @@ pub(super) fn legacy_first_apply_preservation(world: &mut World) -> Result<(), S
 }
 
 pub(super) fn legacy_process_retirement(world: &mut World) -> Result<(), String> {
-    legacy::process_retirement(world)
+    legacy::process_retirement(world, true)
+}
+
+pub(super) fn legacy_stateless_process_retirement(world: &mut World) -> Result<(), String> {
+    legacy::process_retirement(world, false)
 }
 
 pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {

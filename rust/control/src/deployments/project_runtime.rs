@@ -17,6 +17,29 @@ pub(super) struct ProjectRuntime {
     legacy: Option<binding::legacy::Proof>,
 }
 
+impl ProjectRuntime {
+    pub(super) fn retained(&self) -> Option<&crate::deployment_state::retained::RetainedFile> {
+        #[cfg(target_os = "linux")]
+        if let Some(proof) = &self.legacy {
+            return proof.retained.as_ref();
+        }
+        None
+    }
+
+    pub(super) fn confirm_retention(
+        &self,
+        connection: &crate::database::Connection,
+        state: &Path,
+    ) -> Result<(), crate::database::DatabaseError> {
+        #[cfg(target_os = "linux")]
+        if let Some(proof) = &self.legacy {
+            return proof.confirm_retention(connection, state);
+        }
+        let _ = (connection, state);
+        Ok(())
+    }
+}
+
 impl Deployments {
     fn project_runtime(&self, target: &DeploymentTarget) -> Result<ProjectRuntime, ProtocolError> {
         // An isolated daemon must never place a fixture in the host project tree.
@@ -107,13 +130,22 @@ impl Deployments {
         retiring: Option<&devcoordinator2_api::params::SupersededDeployment>,
     ) -> Result<ProjectRuntime, ProtocolError> {
         #[cfg(not(target_os = "linux"))]
-        let _ = (allow_legacy, retiring);
+        let _ = allow_legacy;
         #[cfg(target_os = "linux")]
         let legacy = self.preserve_legacy_runtime(target, allow_legacy, retiring)?;
         let mut runtime = self.project_runtime(target)?;
         #[cfg(target_os = "linux")]
         {
             runtime.legacy = legacy;
+        }
+        // A legacy review has already checked the complete handover before
+        // either rename. A normal guarded removal has no private-file proof.
+        if let Some(guard) = retiring {
+            self.check_supersession(
+                target,
+                guard,
+                runtime.retained().map(|file| file.relative.as_path()),
+            )?;
         }
         match &runtime.project {
             Some(project) => {

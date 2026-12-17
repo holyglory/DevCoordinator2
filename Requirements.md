@@ -281,6 +281,15 @@ not contradict them.
   cleanup request. Report item receipts and specific reasons for every hold.
   Keep dependent groups and explicitly atomic reviews together. Ordinary
   authorized edits and file removal remain direct source operations.
+- **REQ-CLEANUP-03** (2026-12-17) A trusted local operator can finish a
+  previously interrupted keep-data retirement of a stopped private process
+  after verifying its handover. For a detached runtime with a single
+  declared private file, check the exact file and all checkout identities,
+  owners, generations, process activity and saved declarations. Leave the
+  file in place, keep its checkout protected after retirement and retain
+  independent protection records across retries, rescans and deployment ID
+  reuse. Preserve active successors, release evidence and rollback data.
+  No recovery authorizes deletion of persistent data or unrelated files.
 
 ## Event notifications (REQ-EVENT)
 
