@@ -94,7 +94,18 @@ pub(super) fn governed_retirement(world: &mut World, registered: &Value) -> Resu
         &format!("{folder}/standalone/package.json"),
         r#"{"dependencies":{"next":"16.0.4"}}"#,
     )?;
+    // The configuration is clean again, but its stat data no longer matches
+    // the index. A Git refresh here invalidates our own checkout observation.
+    File::open(world.repo.join("frontend").join(CONFIG))
+        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100)))
+        .map_err(|e| e.to_string())?;
+    let index = world.repo.join(".git/index");
+    let before = retained_state(&index)?;
     scan(world, repo, "next-prior-nested-inventory")?;
+    ensure!(
+        retained_state(&index)? == before,
+        "scanning restored Next.js inputs changed the checkout index"
+    );
     let scanned = data(&world.call(
         "storage.artifact.get",
         json!({"artifact_id":previously_consented["artifact_id"]}),
@@ -508,6 +519,34 @@ pub(super) fn standard_retirement(world: &mut World, registered: &Value) -> Resu
         "mismatched registered source root was accepted: {}",
         bounded_json(&wrong)
     );
+    // The working copy alone can look clean despite a staged edit, or
+    // Git can be configured to hide edits to one of the producer inputs.
+    let assert_held = |key: &str| -> Result<(), String> {
+        let (blocked, held) = super::super::storage_cases::refreshed_target(
+            world,
+            &fresh,
+            &format!("standard-next-{key}"),
+        )?;
+        ensure!(
+            blocked["state"] == "failed"
+                && blocked["error_code"] == "next_build_inputs_unverified"
+                && held["deletable"] == false
+                && world.repo.join(folder).is_dir(),
+            "unverified {key} Next input was accepted: {}",
+            bounded_json(&blocked)
+        );
+        Ok(())
+    };
+    world.write_owned(config_file, format!("{clean_config}// staged edit\n"))?;
+    world.git(&["add", "--", config_file])?;
+    world.write_owned(config_file, &clean_config)?;
+    assert_held("staged")?;
+    world.git(&["add", "--", config_file])?;
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        world.git(&["update-index", &format!("--{flag}"), "--", config_file])?;
+        assert_held(flag)?;
+        world.git(&["update-index", &format!("--no-{flag}"), "--", config_file])?;
+    }
     let (restored, _) = super::super::storage_cases::refreshed_target(
         world,
         &fresh,

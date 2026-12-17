@@ -158,6 +158,7 @@ pub(super) fn baseline(
         &[
             "--literal-pathspecs",
             "ls-files",
+            "-v",
             "-z",
             "--",
             &config_relative,
@@ -169,7 +170,9 @@ pub(super) fn baseline(
     let mut names = tracked
         .split(|b| *b == 0)
         .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>();
+        // Status can miss edits to assume-unchanged or skip-worktree entries.
+        .map(|v| v.strip_prefix(b"H ").ok_or_else(invalid))
+        .collect::<Result<Vec<_>, _>>()?;
     names.sort_unstable();
     let mut expected = [config_relative.as_bytes(), package_relative.as_bytes()];
     expected.sort_unstable();
@@ -182,15 +185,19 @@ pub(super) fn baseline(
         context,
     )
     .map_err(|_| invalid())?;
-    git_bytes(
+    // Even with optional locks disabled, diff HEAD can refresh stale stat
+    // data on disk and invalidate the scan's index witness. Status refreshes
+    // in memory and reports staged and unstaged changes independently.
+    let changes = git_bytes(
         root,
         &[
             "--literal-pathspecs",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--quiet",
-            "HEAD",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+            "--ignore-submodules=none",
             "--",
             &config_relative,
             &package_relative,
@@ -198,6 +205,9 @@ pub(super) fn baseline(
         context,
     )
     .map_err(|_| invalid())?;
+    if !changes.is_empty() {
+        return Err(invalid());
+    }
     Ok(hash(
         json(&(
             output_relative,
