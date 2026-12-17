@@ -428,20 +428,26 @@ not contradict them.
   as zero. The Console never exposes internal collector terminology. Administrators see every repository and operators
   see only repositories where they hold operator-or-higher deployment access;
   viewers and individual collector identities remain excluded.
-- **REQ-HEALTH-08** (2026-09-01): `usage.repositories` reads each configured
-  Codex environment once for all visible repositories, uses indexed compact
-  facts rather than repeating detail-only scans per row, and settles the live
-  repository table in under one second without copying usage records or
-  persisting aggregates. Not-connected setup states are neutral; partial
-  measured data is amber, complete data green, no measurements neutral, and
-  red is reserved for an actual source/read failure.
+- **REQ-HEALTH-08** (revised 2026-12-17): `usage.repositories` shows every
+  authorized row in under one second. A cold read continues to actual
+  measurements or a specific gap for every row. Each collection uses one
+  published view per capable source and indexed compact facts. Do not copy
+  usage records or persist aggregates. Missing identities and unmeasured
+  rows are neutral, partial measurements are amber, complete measurements
+  are green and real read failures are red. A malformed identity is a read
+  failure. Verify cold, overlapping, warm and repeated requests through
+  settlement, including lists larger than the source cache.
 
 - **REQ-HEALTH-09** (2026-09-04): Collector-backed usage collection, detail,
   and Progress token displays use disposable daemon-memory snapshots. Cold
   and stale reads return immediately and initiate one background refresh per
   exact repository/window. Save only display-ready projections, never source
   database copies; bound the cache to 128 entries and reuse snapshots for 30
-  seconds after a refresh completes. A failed refresh retains prior measured
+  seconds after a refresh completes. For a list this period starts when the
+  last requested row finishes. Preserve the cutoff while a collection is in
+  progress. If a pinned read reports invalid parameters, allow one new view
+  for that collection and recheck all its rows. Never mix publication
+  generations in a completed list. A failed refresh retains prior measured
   values with explicit saved-time/failure status, while an empty cache shows
   loading or unavailable rather than zero. Bounded completion waits update
   active pages without polling or overwriting a different route/range.
@@ -457,9 +463,11 @@ not contradict them.
   without writing to its database. Verify real provider totals on both the
   reported repository Usage page and Progress, across supported time ranges;
   a responsive loading or error state alone does not satisfy this requirement.
-  Background source reads have a 15-second ceiling, independent of the immediate
-  cached response and five-second completion wait. The former two-second
-  foreground budget must not discard valid large-repository snapshots.
+  An owned source read may continue for up to five minutes. Foreground
+  source waits remain bounded at 650 milliseconds. A page may continue
+  the same read without restarting its deadline. A publication backlog
+  alone must not hold an otherwise complete display request open. Verify
+  that an unrelated list cannot starve repository details, or vice versa.
 
 ## Repository progress and forecasting (REQ-PROGRESS)
 

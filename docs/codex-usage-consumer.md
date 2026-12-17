@@ -106,6 +106,8 @@ confirmed repository keys. The consumer verifies the returned snapshot for
 each row. An unavailable mapping or unmeasured total stays blank. Requests,
 tools, timing and pricing remain unavailable on a token-only response.
 Sources without the compact capability still use the validated rich response.
+An omitted or null identity indicates a missing mapping. A malformed
+non-null identity reports `api_contract_unsupported`.
 
 If the first source query is still running after a bounded wait, the next row
 checks that same query for its published view. Only the opening repository
@@ -123,10 +125,20 @@ reports. One worker yields to other waiting requests after each row.
 Each row keeps its own repository and checkout identity, original cutoff,
 refresh status and last measurement. Changing list order or switching between
 24 hours, seven days and 30 days cannot substitute another row or time range.
-Completed rows stay fresh for 30 seconds. A bounded continuation reuses
+The 30-second display interval starts after the last requested row finishes.
+An early row therefore cannot start a second sweep while a later row is
+waiting. A bounded continuation reuses
 unfinished reads and retries admission when the queue is full. Waiting for
 capacity does not signal a source failure. The request thread never runs a
 separate scan of rich summaries before this refresh.
+
+The source can stop accepting an old snapshot while a list is loading.
+If a request with `expectedSnapshot` receives `-32602`, the consumer can
+open a new view once for that collection. It retains the original cutoff
+and rechecks the entire list. A second rejection, an error on the opening
+request or a mismatched reply remains visible. Completed pinned results
+remain reusable for the identical snapshot while the cache retains them.
+Other ranges keep their own progress and place in the queue.
 
 ## Chart intervals
 
@@ -290,7 +302,16 @@ borrowed across time windows, repositories, workstreams, or binding revisions.
 This uses only bounded admission hints inside the existing cache, not queued
 query payloads or additional workers. Hints expire after fifteen seconds
 without a retry and share the existing admission-memory budget. Other sources
-remain independent.
+remain independent. Once the source confirms support for token headlines,
+compact requests and detailed reads can proceed independently. A waiting
+request has priority only over a refresh that needs the same capacity.
+Older sources keep the shared limit.
+
+Within the source cache's 96 entries and 16 MiB, eviction favors keeping a
+new result for its first reader for up to fifteen seconds. All entries remain
+evictable. A repository request waits for its own detail, even when a list
+includes the same repository. A list waits only for list work. A completed
+read with pending source publication returns immediately.
 
 A cold foreground request may wait on the existing source-completion condition
 for an occupied source within its supplied budget, capped at 650 milliseconds.
