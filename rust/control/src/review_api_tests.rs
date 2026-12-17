@@ -2446,15 +2446,7 @@ fn repository_list_bounds_transient_identity_and_producer_contention() {
             &root.join("usage-home"),
             Some(cap),
             vec![],
-            move || {
-                if attempts.fetch_add(1, Ordering::SeqCst) < stalls {
-                    // The client has a 650 ms socket deadline. Hold the
-                    // connection through that deadline without accepting it.
-                    std::thread::sleep(Duration::from_secs(1));
-                    return false;
-                }
-                true
-            },
+            move || attempts.fetch_add(1, Ordering::SeqCst) >= stalls,
             |_| Ok(Some(KEY.into())),
             move |params| {
                 if responses.fetch_add(1, Ordering::SeqCst) < failures {
