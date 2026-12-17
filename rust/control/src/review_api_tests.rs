@@ -1659,6 +1659,47 @@ fn check_cleared_worktrees(plane: &ControlPlane, user: &Caller, range: &str, buc
     }
 }
 
+// wait_for_refresh covers one foreground interval. A real producer can still
+// own the query after that interval. Keep verifying the selection on every
+// reply and only continue a pending read, never a failed or completed one.
+fn settled_repository_detail(
+    plane: &ControlPlane,
+    user: &Caller,
+    mut params: Value,
+    check: impl Fn(&Value),
+) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    params["wait_for_refresh"] = json!(false);
+    check(
+        &plane
+            .execute("usage.repository", params.clone(), user)
+            .unwrap(),
+    );
+    params["wait_for_refresh"] = json!(true);
+    loop {
+        let detail = plane
+            .execute("usage.repository", params.clone(), user)
+            .unwrap();
+        check(&detail);
+        let coverage = &detail["coverage"];
+        if coverage["unavailable_reasons"] != json!({"api_refresh_pending":1})
+            && !matches!(
+                coverage["snapshot"]["progress_stage"].as_str(),
+                Some("cache_refresh" | "source_read")
+            )
+        {
+            return detail;
+        }
+        assert_ne!(coverage["snapshot"]["refresh_failed"], true);
+        assert!(
+            std::time::Instant::now() < deadline
+                && plane.usage().wait_for_display_refresh(deadline)
+                && plane.usage().wait_for_collector_refresh(deadline),
+            "repository detail did not settle"
+        );
+    }
+}
+
 fn check_worktree_gap(
     plane: &ControlPlane,
     user: &Caller,
@@ -1667,32 +1708,28 @@ fn check_worktree_gap(
     range: &str,
     reason: &str,
 ) {
-    for wait in [false, true] {
-        let detail = plane
-            .execute(
-                "usage.repository",
-                json!({"repository_id":"project-alpha","range":range,"wait_for_refresh":wait,
-                "worktree_ids":ids,"include_unassigned":include_unassigned}),
-                user,
-            )
-            .unwrap();
-        let scope = &detail["worktree_scope"];
-        assert_eq!(scope["selected_worktree_ids"], ids);
-        assert_eq!(scope["include_unassigned"], include_unassigned);
-        assert_eq!(scope["attribution_available"], false);
-        assert!(detail["totals"]["total_tokens"].is_null());
-        if wait {
-            assert_eq!(
-                detail["coverage"]["unavailable_reasons"],
-                json!({(reason):1})
-            );
-            assert_eq!(
-                detail["coverage"]["snapshot"]["refresh_failed"],
-                reason == "api_params_invalid"
-            );
+    let detail = settled_repository_detail(
+        plane,
+        user,
+        json!({"repository_id":"project-alpha","range":range,
+            "worktree_ids":ids,"include_unassigned":include_unassigned}),
+        |detail| {
+            let scope = &detail["worktree_scope"];
+            assert_eq!(scope["selected_worktree_ids"], ids);
+            assert_eq!(scope["include_unassigned"], include_unassigned);
+            assert_eq!(scope["attribution_available"], false);
+            assert!(detail["totals"]["total_tokens"].is_null());
             assert!(!detail.to_string().contains("fixture-private"));
-        }
-    }
+        },
+    );
+    assert_eq!(
+        detail["coverage"]["unavailable_reasons"],
+        json!({(reason):1})
+    );
+    assert_eq!(
+        detail["coverage"]["snapshot"]["refresh_failed"],
+        reason == "api_params_invalid"
+    );
 }
 
 fn check_unavailable_worktrees(plane: &ControlPlane, user: &Caller) {
@@ -4098,15 +4135,13 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
         );
     }
     check_unavailable_worktrees(&plane, &user);
-    let all = plane
-        .execute(
-            "usage.repository",
-            json!({"repository_id":"project-alpha","wait_for_refresh":true}),
-            &user,
-        )
-        .unwrap();
+    let all = settled_repository_detail(
+        &plane,
+        &user,
+        json!({"repository_id":"project-alpha"}),
+        |detail| assert_eq!(detail["worktree_scope"]["attribution_available"], false),
+    );
     assert_eq!(all["totals"]["total_tokens"], tokens);
-    assert_eq!(all["worktree_scope"]["attribution_available"], false);
     check_cleared_worktrees(&plane, &user, "24h", 24);
 }
 
