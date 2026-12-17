@@ -299,6 +299,13 @@ not contradict them.
   job before reclaiming its private checkpoints. Resuming inventory grants
   no authority to remove data and never extends a plan or consent.
   No recovery authorizes deletion of persistent data or unrelated files.
+- **REQ-CLEANUP-05** (2026-12-17) Explain a known hold when reading a
+  terminal checkout review or cleanup job. Use the original request, plan
+  and item receipts to distinguish checkout removal from storage cleanup.
+  Leave the result readable without inferred instructions when the evidence
+  is incomplete or contradictory. Offer only an inspection or new review
+  for the unresolved work. Preserve every prior result and deadline.
+  A new review never renews approval for loss.
 
 ## Event notifications (REQ-EVENT)
 

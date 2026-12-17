@@ -3333,7 +3333,7 @@
                 "type": "null"
               }
             ],
-            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+            "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -3821,7 +3821,7 @@
                 "type": "null"
               }
             ],
-            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+            "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -4685,7 +4685,7 @@
                 "type": "null"
               }
             ],
-            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+            "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -6259,7 +6259,7 @@
                 "type": "null"
               }
             ],
-            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+            "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -6727,7 +6727,7 @@
                 "type": "null"
               }
             ],
-            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+            "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -7195,7 +7195,7 @@
                 "type": "null"
               }
             ],
-            "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+            "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
           },
           "refreshed_plan_ids": {
             "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -7561,7 +7561,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -17852,7 +17852,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -18665,7 +18665,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -19478,7 +19478,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -20327,7 +20327,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -20860,7 +20860,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",
@@ -21393,7 +21393,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "Recovery steps when a targeted revalidation fails. The original stored job stays unchanged."
+                "description": "Status-only next steps for recognized holds. The original stored job stays unchanged."
               },
               "refreshed_plan_ids": {
                 "description": "Fresh plans recorded after comparing unchanged, disposable targets.\nThe original plan and approval deadlines remain bound to plan_id.",

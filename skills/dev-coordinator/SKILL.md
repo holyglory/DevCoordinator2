@@ -183,6 +183,15 @@ pass review together. Preserve requested grouping on every follow-up.
 When a temporary resource lock delays cleanup, follow the original job. Let
 it retain completed receipts and resume after rechecking the remaining items.
 
+For terminal holds, read every receipt and any `recovery` on the job.
+Check `project.checkout.remove.plan.status` or `project.checkout.remove.job`
+for checkout work. If Git registrations changed, run `project.refresh`,
+follow `project.job.status` and compare the same project and checkout IDs
+with their current records. Inspect any busy artifact before proceeding.
+When the same authorized work can safely continue, request a new review
+with a new key for the unresolved targets. Keep the original grouping and
+options. Never replay a refusal or include completed items again.
+
 After a delay or an unrelated edit, use the service's new plan only after it
 rechecks the same target, contents, ownership, activity, recoverability,
 dependencies and protections. Preserve earlier plans, receipts and deadlines.
