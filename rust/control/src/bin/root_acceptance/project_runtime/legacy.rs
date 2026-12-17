@@ -381,6 +381,7 @@ fn check_live_canary(unit: &str, expected_pid: u32, checkpoint: &str) -> Result<
 /// Exercise the historical failure after a successful private process has
 /// served a real generation. Both deployments and the mounts are fixture-owned.
 pub(super) fn process_retirement(world: &mut World) -> Result<(), String> {
+    const DATA: &str = "var/private/retained.db";
     start_cross_mount(world)?;
     let projects = world.state.join("projects");
     let project = projects.join(SLUG);
@@ -389,6 +390,7 @@ pub(super) fn process_retirement(world: &mut World) -> Result<(), String> {
     chown_path(&project, world.harness.caller_uid, world.harness.caller_gid)?;
     let mounts = check_storage_mounts(world)?;
     let command = command_json(&fixture_command(world, &["sleep", "3600"]))?;
+    world.write_owned(".gitignore", format!("/{DATA}\n"))?;
     world.write_config(&format!(
         r#"schema=2
 [deployment.web]
@@ -397,12 +399,14 @@ components=["owner"]
 [deployment.web.component.owner]
 type="process"
 command={command}
+persistent_paths=["{DATA}"]
 [deployment.next]
 source="worktree"
 components=["owner"]
 [deployment.next.component.owner]
 type="process"
 command={command}
+persistent_paths=["{DATA}"]
 "#
     ))?;
     world.git(&["add", "."])?;
@@ -418,6 +422,27 @@ command={command}
         next.to_str().ok_or("invalid worktree")?,
         "HEAD",
     ])?;
+    let retained = [
+        (&world.repo, "predecessor state"),
+        (&next, "successor state"),
+    ]
+    .into_iter()
+    .map(|(root, contents)| {
+        run_as(
+            world.harness.caller_uid,
+            world.harness.caller_gid,
+            root,
+            "/usr/bin/mkdir",
+            &["-p", "--", "var/private"],
+            &world.base,
+        )?;
+        let path = root.join(DATA);
+        fs::write(&path, contents).map_err(|e| e.to_string())?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        chown_path(&path, world.harness.caller_uid, world.harness.caller_gid)?;
+        Ok((pin(&path)?, path, contents))
+    })
+    .collect::<Result<Vec<_>, String>>()?;
     let old = data(&world.call("repository.register", json!({"path":world.repo}))?)?.clone();
     let new = data(&world.call("repository.register", json!({"path":next}))?)?.clone();
     let configured = data(&world.call("project.configure", json!({"expected_revision":0,
@@ -565,6 +590,13 @@ command={command}
         "retirement replay was not idempotent"
     );
     check_live_canary(&next_unit, next_pid, "after process retirement and replay")?;
+    for (expected, path, contents) in &retained {
+        check_pin(expected, path)?;
+        ensure!(
+            fs::read(path).is_ok_and(|bytes| bytes == contents.as_bytes()),
+            "retirement changed declared checkout data"
+        );
+    }
     ensure!(
         next_rt.check_mount()? == next_identity && check_storage_mounts(world)? == mounts,
         "retirement changed the serving runtime or unrelated mounts"
