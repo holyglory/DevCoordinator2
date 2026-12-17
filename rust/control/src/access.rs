@@ -2311,6 +2311,11 @@ mod tests {
             &serde_json::json!({"repository_id":"r2"}),
             &viewer,
         ));
+        assert_permission_denied(world.access.authorize(
+            "usage.repository",
+            &serde_json::json!({"repository_id":"r2","worktree_ids":[],"include_unassigned":false}),
+            &viewer,
+        ));
         let progress = world
             .access
             .authorize("progress.repositories", &serde_json::json!({}), &viewer)

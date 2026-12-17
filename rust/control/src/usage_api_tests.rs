@@ -2475,6 +2475,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         "duplicate",
         "unsupported",
         "filtered",
+        "invalid_filtered_contract",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -2490,6 +2491,9 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             move |params| {
                 if params["includeReview"] == true {
                     source_clock.store(START + WEEK + 10_000, Ordering::SeqCst);
+                    if mode == "invalid_filtered_contract" {
+                        return json!({"id":2,"result":{"private":"private-source-detail"}});
+                    }
                     return json!({"id":2,"error":{"code":-32603,"message":"private-source-message","data":"private-source-detail"}});
                 }
                 let mut value = headline_response(params, START + WEEK);
@@ -2531,7 +2535,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
                     repository_id: "project-alpha".into(),
                     range: UsageRange::Hours24,
                     worktree_ids: None,
-                    include_unassigned: mode != "filtered",
+                    include_unassigned: !matches!(mode, "filtered" | "invalid_filtered_contract"),
                     wait_for_refresh,
                 })
                 .unwrap()
@@ -2546,8 +2550,21 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         );
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
         let coverage = &report.coverage;
+        assert!(
+            !report
+                .worktree_scope
+                .as_ref()
+                .unwrap()
+                .attribution_available,
+            "{mode}"
+        );
+        let expected = if mode == "invalid_filtered_contract" {
+            "api_contract_unsupported"
+        } else {
+            "api_source_unavailable"
+        };
         assert_eq!(
-            coverage.unavailable_reasons.get("api_source_unavailable"),
+            coverage.unavailable_reasons.get(expected),
             Some(&1),
             "{mode}"
         );
@@ -2609,7 +2626,10 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             .collect::<Vec<_>>();
         assert_eq!(
             summaries.len(),
-            if matches!(mode, "unsupported" | "filtered") {
+            if matches!(
+                mode,
+                "unsupported" | "filtered" | "invalid_filtered_contract"
+            ) {
                 1
             } else {
                 2

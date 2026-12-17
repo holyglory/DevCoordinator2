@@ -514,12 +514,18 @@ impl UsageCache {
                 && coverage
                     .unavailable_reasons
                     .contains_key("detail_unavailable");
+            // Confirmed mapping or attribution gaps supersede a previous
+            // measurement. A real error from any source still fails refresh.
             let unmapped = coverage.available_collectors == 0
                 && !coverage.unavailable_reasons.is_empty()
-                && coverage
-                    .unavailable_reasons
-                    .keys()
-                    .all(|r| r == "mapping_unavailable");
+                && coverage.unavailable_reasons.keys().all(|r| {
+                    matches!(
+                        r.as_str(),
+                        "mapping_unavailable"
+                            | "worktree_mapping_unavailable"
+                            | "worktree_attribution_unavailable"
+                    )
+                });
             unmapped
                 || (!loses_detail
                     && !coverage
@@ -1053,35 +1059,45 @@ mod tests {
 
     #[test]
     fn missing_repository_history_is_not_a_refresh_failure() {
-        let cache = UsageCache::default();
-        cache.get("key".into(), report(None), || {
-            let mut observed = report(Some(100));
-            observed.coverage.configured_collectors = 1;
-            observed.coverage.available_collectors = 1;
-            Ok(observed)
-        });
-        finish_refreshes(&cache);
-        expire(&cache, "key");
-        cache.get("key".into(), report(None), || {
-            let mut missing = report(None);
-            missing.coverage.configured_collectors = 1;
-            missing.coverage.available_collectors = 0;
-            missing
-                .coverage
-                .unavailable_reasons
-                .insert("mapping_unavailable".into(), 1);
-            Ok(missing)
-        });
-        finish_refreshes(&cache);
-        let missing = cache.get("key".into(), report(None), || panic!("fresh loader"));
-        assert_eq!(missing.totals.total_tokens, None);
-        assert_eq!(
-            missing.coverage.unavailable_reasons["mapping_unavailable"],
-            1
-        );
-        let snapshot = missing.coverage.snapshot.unwrap();
-        assert_eq!(snapshot.updated_at_ms, Some(100));
-        assert!(!snapshot.refresh_failed);
+        for reason in [
+            "mapping_unavailable",
+            "worktree_mapping_unavailable",
+            "worktree_attribution_unavailable",
+        ] {
+            let cache = UsageCache::default();
+            cache.get("key".into(), report(None), || {
+                let mut observed = report(Some(100));
+                observed.coverage.configured_collectors = 1;
+                observed.coverage.available_collectors = 1;
+                observed.worktree_scope = Some(devcoordinator2_api::results::UsageWorktreeScope {
+                    worktrees: Vec::new(),
+                    selected_worktree_ids: None,
+                    include_unassigned: false,
+                    attribution_available: true,
+                });
+                Ok(observed)
+            });
+            finish_refreshes(&cache);
+            expire(&cache, "key");
+            cache.get("key".into(), report(None), move || {
+                let mut missing = report(None);
+                missing.coverage.configured_collectors = 1;
+                missing.coverage.available_collectors = 0;
+                missing
+                    .coverage
+                    .unavailable_reasons
+                    .insert(reason.into(), 1);
+                Ok(missing)
+            });
+            finish_refreshes(&cache);
+            let missing = cache.get("key".into(), report(None), || panic!("fresh loader"));
+            assert_eq!(missing.totals.total_tokens, None);
+            assert!(missing.worktree_scope.is_none());
+            assert_eq!(missing.coverage.unavailable_reasons[reason], 1);
+            let snapshot = missing.coverage.snapshot.unwrap();
+            assert_eq!(snapshot.updated_at_ms, Some(100));
+            assert!(!snapshot.refresh_failed);
+        }
     }
 
     #[test]

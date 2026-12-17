@@ -685,8 +685,13 @@ pub(super) struct Report {
     #[allow(dead_code)]
     pub worktrees: Vec<WorktreeSummary>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub worktree_coverage: Option<WorktreeCoverage>,
+}
+
+impl Report {
+    pub(super) fn has_worktree_attribution(&self) -> bool {
+        self.worktree_coverage.is_some() && self.coverage.state != "unavailable"
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -2222,6 +2227,7 @@ impl Summary {
         let partial =
             r.coverage.has_gaps || r.coverage.state != "complete" || (!headline && source_partial);
         let mut result = SourceReport {
+            worktree_attribution: r.has_worktree_attribution(),
             supplied_execution_wall: self
                 .review
                 .as_ref()
