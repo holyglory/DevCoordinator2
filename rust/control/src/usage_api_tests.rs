@@ -2464,7 +2464,7 @@ fn cold_waiter_hints_are_bounded_expire_and_preserve_source_isolation() {
 fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
     use crate::automation_test_support::{Fixture, START, WEEK};
     use crate::usage_api_fixture::{Peer, headline_response};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let mut fixture = Fixture::new();
     for mode in [
@@ -2475,9 +2475,17 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         "duplicate",
         "unsupported",
         "filtered",
+        "filtered_invalid_contract",
+        "filtered_coverageState",
+        "filtered_coverage_state",
+        "filtered_unavailable_report",
+        "filtered_stale_bad_params",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
+        let filtered = mode.starts_with("filtered");
+        let stale = mode == "filtered_stale_bad_params";
+        let prime = AtomicBool::new(stale);
         let mut cap = capability();
         cap["supportsTokenHeadlines"] = json!(mode != "unsupported");
         let clock = Arc::new(AtomicU64::new(START + WEEK));
@@ -2489,7 +2497,31 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             true,
             move |params| {
                 if params["includeReview"] == true {
+                    if prime.swap(false, Ordering::SeqCst) {
+                        return json!({"id":2,"result":response(params, START + WEEK, 135)});
+                    }
+                    if stale {
+                        return json!({"id":2,"error":{"code":-32602,"message":"private-source-detail"}});
+                    }
                     source_clock.store(START + WEEK + 10_000, Ordering::SeqCst);
+                    if mode == "filtered_invalid_contract" {
+                        return json!({"id":2,"result":{"private":"private-source-detail"}});
+                    }
+                    if let Some(field) = mode.strip_prefix("filtered_") {
+                        let mut value = response(params, START + WEEK, 135);
+                        value["report"]["worktreeCoverage"] = json!({
+                            "assignedOperationCount":2,"unassignedOperationCount":0,
+                            "assignedTokenObservationCount":2,"unassignedTokenObservationCount":0
+                        });
+                        if field == "unavailable_report" {
+                            value["report"]["coverage"]["state"] = json!("unavailable");
+                        } else {
+                            // The negotiated source is a string. Neither
+                            // object spelling can authorize a measurement.
+                            value["source"] = json!({ (field): "unavailable" });
+                        }
+                        return json!({"id":2,"result":value});
+                    }
                     return json!({"id":2,"error":{"code":-32603,"message":"private-source-message","data":"private-source-detail"}});
                 }
                 let mut value = headline_response(params, START + WEEK);
@@ -2531,11 +2563,35 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
                     repository_id: "project-alpha".into(),
                     range: UsageRange::Hours24,
                     worktree_ids: None,
-                    include_unassigned: mode != "filtered",
+                    include_unassigned: !filtered,
                     wait_for_refresh,
                 })
                 .unwrap()
         };
+        if stale {
+            // A saved reply without attribution cannot hide a new RPC
+            // failure when the same assigned-only query is revalidated.
+            let (start, end, _, _) = usage_window(&UsageRange::Hours24, START + WEEK);
+            let summary = || {
+                service
+                    .usage
+                    .api
+                    .summary(
+                        &peer.source,
+                        Some(KEY),
+                        None,
+                        false,
+                        start,
+                        end,
+                        Instant::now() + API_BUDGET,
+                    )
+                    .unwrap()
+            };
+            assert!(summary().report.worktree_coverage.is_none());
+            service.expire_collector_cache();
+            let _ = summary();
+            assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
+        }
         read(false);
         let report = read(true);
         assert!(
@@ -2546,13 +2602,33 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         );
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
         let coverage = &report.coverage;
-        assert_eq!(
-            coverage.unavailable_reasons.get("api_source_unavailable"),
-            Some(&1),
+        assert!(
+            !report
+                .worktree_scope
+                .as_ref()
+                .unwrap()
+                .attribution_available,
             "{mode}"
         );
+        let expected = match mode {
+            "filtered_invalid_contract" | "filtered_coverageState" | "filtered_coverage_state" => {
+                "api_contract_unsupported"
+            }
+            "filtered_unavailable_report" => "worktree_attribution_unavailable",
+            "filtered_stale_bad_params" => "api_params_invalid",
+            _ => "api_source_unavailable",
+        };
+        assert_eq!(
+            coverage.unavailable_reasons.get(expected),
+            Some(&1),
+            "{mode} {expected} in {:?}",
+            coverage.unavailable_reasons
+        );
         assert!(coverage.loading.is_none());
-        assert!(coverage.snapshot.as_ref().unwrap().refresh_failed);
+        assert_eq!(
+            coverage.snapshot.as_ref().unwrap().refresh_failed,
+            mode != "filtered_unavailable_report"
+        );
         let wire = serde_json::to_value(&report).unwrap();
         assert!(!wire.to_string().contains("private-source"));
         if mode == "measured" {
@@ -2609,7 +2685,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             .collect::<Vec<_>>();
         assert_eq!(
             summaries.len(),
-            if matches!(mode, "unsupported" | "filtered") {
+            if mode == "unsupported" || (filtered && !stale) {
                 1
             } else {
                 2
@@ -2617,7 +2693,8 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             "{mode}"
         );
         for (index, request) in summaries.iter().enumerate() {
-            assert_eq!(request["includeReview"], index == 0);
+            assert_eq!(request["includeReview"], stale || index == 0);
+            assert_eq!(request["includeUnassigned"], !filtered);
             assert_eq!(request["repositoryKey"], KEY);
             assert_eq!(
                 request["fromAt"],

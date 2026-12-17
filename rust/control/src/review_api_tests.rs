@@ -1286,6 +1286,253 @@ fn usage_identity_empty_window_is_unobserved_without_fabricated_tokens_or_prices
     assert!(series.iter().all(|point| point["total_tokens"].is_null()));
 }
 
+fn check_cleared_worktrees(plane: &ControlPlane, user: &Caller, range: &str, buckets: usize) {
+    let read = |wait| {
+        plane
+            .execute(
+                "usage.repository",
+                json!({"repository_id":"project-alpha","range":range,"wait_for_refresh":wait,
+                    "worktree_ids":[],"include_unassigned":false}),
+                user,
+            )
+            .unwrap()
+    };
+    let started = std::time::Instant::now();
+    let cold = read(false);
+    let settled = read(true);
+    eprintln!(
+        "cleared {range} in {:?} for both reads, first attribution={}, refreshing={}, settled reasons={}",
+        started.elapsed(),
+        cold["worktree_scope"]["attribution_available"],
+        cold["coverage"]["snapshot"]["refreshing"],
+        settled["coverage"]["unavailable_reasons"]
+    );
+    for detail in [cold, settled] {
+        let scope = &detail["worktree_scope"];
+        assert_eq!(scope["selected_worktree_ids"], json!([]));
+        assert_eq!(scope["include_unassigned"], false);
+        assert_eq!(scope["attribution_available"], false);
+        assert_eq!(scope["worktrees"][0]["worktree_id"], "w1111111111111111");
+        let coverage = &detail["coverage"];
+        assert_eq!(coverage["state"], "unobserved");
+        assert_eq!(coverage["configured_collectors"], 1);
+        assert_eq!(coverage["available_collectors"], 0);
+        assert_eq!(coverage["contributing_collectors"], 0);
+        assert_eq!(coverage["unavailable_reasons"], json!({}));
+        assert!(coverage["snapshot"].is_null() && coverage["loading"].is_null());
+        assert!(coverage["freshest_at_ms"].is_null());
+        assert_eq!(detail["range"], range);
+        for field in [
+            "total_tokens",
+            "input_tokens",
+            "model_requests",
+            "operations",
+            "tool_calls",
+        ] {
+            assert!(detail["totals"][field].is_null(), "{field}");
+        }
+        assert_eq!(detail["totals"]["cost"]["status"], "unavailable");
+        assert_eq!(detail["totals"]["cost"]["processing_tier"], "unknown");
+        assert!(detail["totals"]["cost"]["estimated_usd_micros"].is_null());
+        let series = detail["series"].as_array().unwrap();
+        assert_eq!(series.len(), buckets);
+        assert!(
+            series
+                .iter()
+                .all(|point| point["total_tokens"].is_null() && point["coverage"] == "unobserved")
+        );
+    }
+}
+
+fn check_worktree_gap(
+    plane: &ControlPlane,
+    user: &Caller,
+    ids: Value,
+    include_unassigned: bool,
+    range: &str,
+    reason: &str,
+) {
+    for wait in [false, true] {
+        let detail = plane
+            .execute(
+                "usage.repository",
+                json!({"repository_id":"project-alpha","range":range,"wait_for_refresh":wait,
+                "worktree_ids":ids,"include_unassigned":include_unassigned}),
+                user,
+            )
+            .unwrap();
+        let scope = &detail["worktree_scope"];
+        assert_eq!(scope["selected_worktree_ids"], ids);
+        assert_eq!(scope["include_unassigned"], include_unassigned);
+        assert_eq!(scope["attribution_available"], false);
+        assert!(detail["totals"]["total_tokens"].is_null());
+        if wait {
+            assert_eq!(
+                detail["coverage"]["unavailable_reasons"],
+                json!({(reason):1})
+            );
+            assert_eq!(
+                detail["coverage"]["snapshot"]["refresh_failed"],
+                reason == "api_params_invalid"
+            );
+            assert!(!detail.to_string().contains("fixture-private"));
+        }
+    }
+}
+
+fn check_unavailable_worktrees(plane: &ControlPlane, user: &Caller) {
+    let gap = |ids, include, reason| check_worktree_gap(plane, user, ids, include, "24h", reason);
+    gap(
+        json!(["w1111111111111111"]),
+        false,
+        "worktree_mapping_unavailable",
+    );
+    gap(json!([]), true, "worktree_attribution_unavailable");
+    gap(Value::Null, false, "worktree_attribution_unavailable");
+}
+
+#[test]
+fn usage_repository_keeps_clear_distinct_from_unassigned_assigned_subset_and_all() {
+    let mut fixture = Fixture::new();
+    let root = fixture._temporary.path();
+    let linked = root.join("linked").to_string_lossy().into_owned();
+    fixture.database.transaction(|tx| {
+        tx.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES('w2222222222222222','project-alpha',$1,'1970-01-01T00:16:40Z','1970-01-01T00:16:40Z')", [&linked])?;
+        Ok(())
+    }).unwrap();
+    let peer = Peer::with_interleaved_messages(
+        root,
+        &root.join("usage-home"),
+        Some(capability()),
+        Vec::new(),
+        |params| {
+            // Usage-v2 rejects even [] as an explicit worktree key filter.
+            if !params["worktreeKeys"].is_null()
+                || (params["includeUnassigned"] == false && params["fromAt"] == 0)
+            {
+                return Err(json!({"code":-32602,"message":"fixture-private"}));
+            }
+            if params["includeUnassigned"] == false && params["fromAt"] == 6 * 3_600_000 {
+                // Only this synthetic assigned-only reply supplies proof.
+                let mut report = response(params, START + WEEK, 85);
+                report["report"]["worktreeCoverage"] = json!({
+                    "assignedOperationCount":2,"unassignedOperationCount":0,
+                    "assignedTokenObservationCount":2,"unassignedTokenObservationCount":0
+                });
+                return Ok(report);
+            }
+            Ok(response(params, START + WEEK, 135))
+        },
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let _drain = DrainUsage(plane.usage());
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    for (range, buckets) in [("24h", 24), ("7d", 28), ("30d", 30)] {
+        check_cleared_worktrees(&plane, &user, range, buckets);
+    }
+    let read = |params| plane.execute("usage.repository", params, &user);
+    for (params, error) in [
+        (
+            json!({"repository_id":"missing","worktree_ids":[],"include_unassigned":false}),
+            ErrorCode::RepositoryNotFound,
+        ),
+        (
+            json!({"repository_id":"project-alpha","worktree_ids":["w1111111111111111","unknown"],"include_unassigned":false}),
+            ErrorCode::ParamsInvalid,
+        ),
+        (
+            json!({"repository_id":"project-alpha","worktree_ids":[],"include_unassigned":false,"range":"bad"}),
+            ErrorCode::ParamsInvalid,
+        ),
+    ] {
+        assert_eq!(read(params).unwrap_err().code, error);
+    }
+    assert!(peer.requests.lock().unwrap().is_empty());
+    // A shared chart can be populated without worktree metadata. Reuse
+    // its measurement, but keep the worktree choices.
+    let repository = crate::usage::RepositoryRecord {
+        repository_id: "project-alpha".into(),
+        display_name: "Project Alpha".into(),
+        root_path: fixture.repository.clone(),
+    };
+    plane
+        .usage()
+        .usage()
+        .repository_tokens(
+            &repository,
+            devcoordinator2_api::params::UsageRange::Hours24,
+        )
+        .unwrap();
+    let all = || read(json!({"repository_id":"project-alpha","wait_for_refresh":true})).unwrap();
+    let consolidated = all();
+    assert_eq!(consolidated["totals"]["total_tokens"], 135);
+    assert_eq!(
+        consolidated["worktree_scope"]["worktrees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        consolidated["worktree_scope"]["attribution_available"],
+        false
+    );
+    let before = peer.requests.lock().unwrap().len();
+    check_cleared_worktrees(&plane, &user, "24h", 24);
+    assert_eq!(peer.requests.lock().unwrap().len(), before);
+    check_unavailable_worktrees(&plane, &user);
+    check_worktree_gap(
+        &plane,
+        &user,
+        json!(["w1111111111111111", "w2222222222222222"]),
+        false,
+        "24h",
+        "worktree_mapping_unavailable",
+    );
+    check_worktree_gap(
+        &plane,
+        &user,
+        Value::Null,
+        false,
+        "30d",
+        "api_params_invalid",
+    );
+    assert_eq!(all()["totals"]["total_tokens"], 135);
+    let assigned = |wait| {
+        read(json!({"repository_id":"project-alpha","range":"7d",
+        "wait_for_refresh":wait,"include_unassigned":false}))
+        .unwrap()
+    };
+    assert_eq!(
+        assigned(false)["worktree_scope"]["attribution_available"],
+        false
+    );
+    let proved = assigned(true);
+    assert_eq!(proved["worktree_scope"]["attribution_available"], true);
+    assert_eq!(proved["totals"]["total_tokens"], 85);
+    let calls = peer.requests.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["params"]["worktreeKeys"].is_null())
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["params"]["includeUnassigned"] == false)
+    );
+}
+
 #[test]
 fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readable() {
     let mut fixture = Fixture::new();
@@ -2924,6 +3171,7 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
         work: None,
         ..caller()
     };
+    check_cleared_worktrees(&plane, &user, "24h", 24);
     let read = |range: &str, wait| {
         let before = Instant::now();
         let report = plane
@@ -3002,6 +3250,17 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
             started.elapsed()
         );
     }
+    check_unavailable_worktrees(&plane, &user);
+    let all = plane
+        .execute(
+            "usage.repository",
+            json!({"repository_id":"project-alpha","wait_for_refresh":true}),
+            &user,
+        )
+        .unwrap();
+    assert_eq!(all["totals"]["total_tokens"], tokens);
+    assert_eq!(all["worktree_scope"]["attribution_available"], false);
+    check_cleared_worktrees(&plane, &user, "24h", 24);
 }
 
 #[test]

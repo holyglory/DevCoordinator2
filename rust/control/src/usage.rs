@@ -164,6 +164,7 @@ enum TokenField {
 #[derive(Default)]
 struct SourceReport {
     counts_deferred: bool,
+    worktree_attribution: bool,
     // A compact fallback belongs to the same source as its pending detail.
     pending_detail: bool,
     loading: Option<UsageLoading>,
@@ -316,13 +317,36 @@ impl UsageService {
             .ok_or_else(|| {
                 ProtocolError::new(ErrorCode::RepositoryNotFound, "no registered repository")
             })?;
+        let now_ms = self.usage.now_ms()?;
         let selection = self.usage.resolve_worktree_selection(
             &repository,
             params.worktree_ids.as_deref(),
             params.include_unassigned,
-            self.usage.now_ms()?,
+            now_ms,
             None,
         )?;
+        // Clear excludes both registered worktrees and unassigned history.
+        // Preserve the validated scope and chart window, without scheduling
+        // a source read or waiting on an unrelated refresh for this repository.
+        if matches!(params.worktree_ids.as_deref(), Some([])) && !params.include_unassigned {
+            let (start, _, bucket, count) = usage_window(&params.range, now_ms);
+            let mut empty = combine(
+                &repository,
+                params.range,
+                now_ms,
+                start,
+                bucket,
+                count,
+                &[],
+                BTreeMap::new(),
+                None,
+                self.usage.config.codex_usage_sources.len(),
+            );
+            empty.coverage.state = CoverageState::Unobserved;
+            empty.totals.cost.processing_tier = "unknown".into();
+            empty.worktree_scope = Some(selection.scope);
+            return Ok(empty);
+        }
         // Usage-v2 supplies the full report on the chart's token read. Keep
         // the initial read and its continuation on the same display entry so
         // a moving clock cannot start a second rich query at a later cutoff.
@@ -352,6 +376,13 @@ impl UsageService {
             self.usage.wait_for_refresh(Some(&repository.repository_id));
             report = read()?;
         }
+        // A cached chart can predate registration changes or lack a selector.
+        // Keep the current choices and use only the report's attribution proof.
+        let mut scope = selection.scope;
+        scope.attribution_available = report
+            .worktree_scope
+            .is_some_and(|s| s.attribution_available);
+        report.worktree_scope = Some(scope);
         self.attach_outcome_titles(&mut report)?;
         Ok(report)
     }
@@ -925,7 +956,7 @@ impl CodexUsage {
         if let Some(mut selection) = selection {
             selection.scope.attribution_available = reports
                 .iter()
-                .any(|(_, source)| source.database_schema >= 9);
+                .any(|(_, source)| source.worktree_attribution);
             report.worktree_scope = Some(selection.scope);
         }
         if !progress.is_empty() {
@@ -1172,12 +1203,7 @@ impl CodexUsage {
                 worktrees: scope_rows,
                 selected_worktree_ids: requested.map(|ids| ids.to_vec()),
                 include_unassigned,
-                attribution_available: requested.is_none()
-                    || self
-                        .config
-                        .codex_usage_sources
-                        .iter()
-                        .any(|source| !unavailable_sources.contains(&source.uid)),
+                attribution_available: false,
             },
             include_unassigned,
             source_keys,
@@ -1192,8 +1218,8 @@ impl CodexUsage {
         now_ms: u64,
         deadline: Option<Instant>,
     ) -> Result<Option<String>, ProtocolError> {
-        // The v1 API does not resolve worktree paths. Only explicit producer
-        // worktree keys are accepted; the retired CLI is never executed.
+        // Usage-v2 does not capture worktree identities. A registered
+        // path cannot stand in for one, and the retired CLI stays unused.
         let _ = (source, path, now_ms, deadline);
         Ok(None)
     }
@@ -1222,6 +1248,11 @@ impl CodexUsage {
             return Err("query_budget_exhausted".into());
         }
         if has_usage_v2_manifest(source) {
+            // Version 1 rejects any explicit worktreeKeys, including [] for
+            // unassigned-only. Omitting that filter would select all history.
+            if selected_keys.is_some() {
+                return Err("worktree_attribution_unavailable".into());
+            }
             let summary = if let Projection::Collection(views) = projection {
                 self.api.collection_headline(
                     source,
@@ -1245,33 +1276,17 @@ impl CodexUsage {
                 self.api.summary(
                     source,
                     Some(repository_key),
-                    worktree_keys.and_then(Option::as_deref),
+                    selected_keys,
                     include_unassigned,
                     start_ms,
                     end_ms,
                     deadline.min(Instant::now() + collector_api::API_BUDGET),
                 )
-            }
-            .map_err(|reason| {
-                // A fresh store is available only through a successful,
-                // versioned handshake. Never fall back to legacy SQLite.
-                if filtered && reason == "api_contract_unsupported" {
-                    "worktree_attribution_unavailable".to_owned()
-                } else {
-                    reason
-                }
-            })?;
-            if filtered
-                && (summary.report.worktree_coverage.is_none()
-                    || summary.source.as_ref().is_some_and(|source| {
-                        source
-                            .get("coverageState")
-                            .or_else(|| source.get("coverage_state"))
-                            .and_then(serde_json::Value::as_str)
-                            == Some("unavailable")
-                    }))
-            {
-                return Err("worktree_attribution_unavailable".into());
+            }?;
+            // Only a valid reply can establish missing attribution. Keep
+            // contract, parameter and transport failures distinguishable.
+            if filtered {
+                summary.require_worktree_attribution()?;
             }
             let layout = TokenBuckets::Series {
                 width_ms: bucket_ms,
