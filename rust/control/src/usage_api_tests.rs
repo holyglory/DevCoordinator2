@@ -142,6 +142,36 @@ fn cold_occupied_source_wakes_and_consumes_requested_exact_query() {
     assert_eq!(summaries[1]["params"]["toAt"], 20);
 }
 
+fn check_negotiated_revalidation(
+    api: &CollectorApi,
+    source: &CodexUsageSource,
+    occupied: QueryProjection,
+    saved_key: &str,
+) {
+    let read = |projection, key: &str, from| {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        match projection {
+            QueryProjection::Rich => api.summary(source, Some(key), None, true, from, 20, deadline),
+            QueryProjection::Headline => {
+                api.summary_headline(source, Some(key), None, true, from, 20, deadline)
+            }
+        }
+    };
+    // A cold query waits behind the held read. It must not also block
+    // revalidation of a different query on the free, negotiated lane.
+    assert_eq!(
+        read(occupied, KEY, 0).err().as_deref(),
+        Some("api_source_busy")
+    );
+    expire_completed_summaries(api);
+    let free = match occupied {
+        QueryProjection::Rich => QueryProjection::Headline,
+        QueryProjection::Headline => QueryProjection::Rich,
+    };
+    let saved = read(free, saved_key, 10).unwrap();
+    assert_ne!(saved.refresh_reason.as_deref(), Some("api_source_busy"));
+}
+
 #[test]
 fn negotiated_headline_can_cross_repository_while_rich_read_is_occupied() {
     use crate::usage_api_fixture::{Peer, ResponseGate, headline_response};
@@ -224,6 +254,7 @@ fn negotiated_headline_can_cross_repository_while_rich_read_is_occupied() {
             .map(|token| token.measured_tokens),
         Some(120)
     );
+    check_negotiated_revalidation(&api, &peer.source, QueryProjection::Rich, &headline_key);
     release.release();
     assert!(api.wait_until_idle(Instant::now() + Duration::from_secs(2)));
     let summaries = peer
@@ -234,10 +265,15 @@ fn negotiated_headline_can_cross_repository_while_rich_read_is_occupied() {
         .filter(|request| request["method"] == "localUsage/summary")
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(summaries.len(), 2, "one rich and one compact read only");
+    assert_eq!(
+        summaries.len(),
+        3,
+        "one rich read, one compact read and its refresh"
+    );
     assert_eq!(summaries[0]["params"]["includeReview"], true);
     assert_eq!(summaries[1]["params"]["includeReview"], false);
     assert_eq!(summaries[1]["params"]["repositoryKey"], headline_key);
+    assert_eq!(summaries[2]["params"], summaries[1]["params"]);
 }
 
 #[test]
@@ -299,6 +335,12 @@ fn negotiated_rich_read_can_follow_an_occupied_headline_lane() {
         rich.is_ok(),
         "a negotiated rich read can use the second bounded lane"
     );
+    check_negotiated_revalidation(
+        &api,
+        &peer.source,
+        QueryProjection::Headline,
+        "repo_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    );
     release.release();
     assert!(api.wait_until_idle(Instant::now() + Duration::from_secs(2)));
     let summaries = peer
@@ -309,9 +351,10 @@ fn negotiated_rich_read_can_follow_an_occupied_headline_lane() {
         .filter(|request| request["method"] == "localUsage/summary")
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries.len(), 3);
     assert_eq!(summaries[0]["params"]["includeReview"], false);
     assert_eq!(summaries[1]["params"]["includeReview"], true);
+    assert_eq!(summaries[2]["params"], summaries[1]["params"]);
 }
 
 #[test]
@@ -373,6 +416,23 @@ fn unnegotiated_headline_stays_on_the_single_heavy_lane() {
     );
     release.release();
     assert!(api.wait_until_idle(Instant::now() + Duration::from_secs(2)));
+    expire_completed_summaries(&api);
+    let stale = api
+        .summary(
+            &peer.source,
+            Some(KEY),
+            None,
+            true,
+            10,
+            20,
+            Instant::now() + API_BUDGET,
+        )
+        .unwrap();
+    assert_eq!(
+        stale.refresh_reason.as_deref(),
+        Some("api_source_busy"),
+        "single-lane producers must still prioritize a waiting cold fallback"
+    );
     let fallback = api
         .summary_headline(
             &peer.source,
@@ -1333,7 +1393,9 @@ fn headline_parser_rejects_rich_deferred_and_wrong_scope_or_provenance_confusion
         Some(cap),
         |params| {
             let mut answer = headline_response(params, 20);
-            if params["expectedSnapshot"].is_string() {
+            if params["expectedSnapshot"].is_string()
+                && params["repositoryKey"] == KEY.replace('b', "c")
+            {
                 answer["snapshot"]["generation"] = json!(8);
             }
             answer
@@ -1378,6 +1440,16 @@ fn headline_parser_rejects_rich_deferred_and_wrong_scope_or_provenance_confusion
         Some("api_snapshot_inconsistent"),
         "echoing the requested watermark cannot disguise a different generation"
     );
+    let delayed = KEY.replace('b', "d");
+    read(&delayed, 20).unwrap();
+    expire_completed_summaries(&api);
+    let before = peer.requests.lock().unwrap().len();
+    assert_eq!(
+        read(&delayed, 20).unwrap().refresh_reason,
+        None,
+        "a successful immutable pinned read does not need another producer lease"
+    );
+    assert_eq!(peer.requests.lock().unwrap().len(), before);
     let socket = peer.source.api_socket.as_ref().unwrap();
     std::fs::rename(socket, directory.path().join("original.sock")).unwrap();
     let _replacement = std::os::unix::net::UnixListener::bind(socket).unwrap();
@@ -2666,6 +2738,30 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
         }
         release_first.release();
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
+        if supports_headlines {
+            // A completed detail read can be waiting for its first display
+            // continuation while a large list passes through the same bounded
+            // source cache. The user must not have to run that rich read twice.
+            let views = intervals::CollectionViews::default();
+            let (start, end, _, _) = usage_window(&range, START + WEEK);
+            for index in 0..=MAX_CACHED {
+                let key = format!("repo_{index:040x}");
+                let row = service
+                    .usage
+                    .api
+                    .collection_headline(
+                        &peer.source,
+                        &views,
+                        &key,
+                        start,
+                        end,
+                        Instant::now() + API_BUDGET,
+                    )
+                    .unwrap();
+                assert!(matches!(row.report.counts, Counts::Deferred));
+            }
+            assert!(service.usage.api.0.0.lock().unwrap().entries.len() <= MAX_CACHED);
+        }
         clock.store(START + WEEK + 10_000, Ordering::SeqCst);
 
         let refreshed = service.repository(params(true)).unwrap();
@@ -2789,13 +2885,29 @@ fn usage_repository_retry_consumes_completed_query_after_clock_advances() {
             .iter()
             .filter(|request| request["method"] == "localUsage/summary")
             .collect::<Vec<_>>();
-        assert_eq!(summaries.len(), if supports_headlines { 2 } else { 1 });
-        for (index, request) in summaries.iter().enumerate() {
+        let (detail, list) = summaries.split_at(if supports_headlines { 2 } else { 1 });
+        for (index, request) in detail.iter().enumerate() {
             assert_eq!(request["params"]["repositoryKey"], KEY);
             assert_eq!(request["params"]["fromAt"], start);
             assert_eq!(request["params"]["toAt"], START + WEEK);
             assert_eq!(request["params"]["includeReview"], index == 0);
             assert_eq!(request["params"]["includeUnassigned"], true);
+        }
+        assert_eq!(
+            list.len(),
+            if supports_headlines {
+                MAX_CACHED + 1
+            } else {
+                0
+            }
+        );
+        for (index, request) in list.iter().enumerate() {
+            assert_eq!(
+                request["params"]["repositoryKey"],
+                format!("repo_{index:040x}")
+            );
+            assert_eq!(request["params"]["includeReview"], false);
+            assert_eq!(request["params"]["expectedSnapshot"].is_string(), index > 0);
         }
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
     }

@@ -135,6 +135,7 @@ struct Flight {
 
 struct ColdWaiter {
     source: PathBuf,
+    projection: QueryProjection,
     touched: Instant,
     bytes: usize,
     first_seen: Instant,
@@ -146,6 +147,22 @@ struct ProfileHistory {
 }
 
 impl State {
+    fn completed(&mut self, key: &str, pinned: bool) -> Option<SummaryRead> {
+        let entry = self.entries.get_mut(key)?;
+        // A pinned key includes the complete source watermark. Its result
+        // cannot become fresher, and re-requesting it after the producer
+        // releases the lease can only turn a valid observation into an error.
+        // The caller still verifies the full snapshot, not just its key.
+        if !pinned && entry.loaded.elapsed() >= FRESH_FOR {
+            return None;
+        }
+        Some(SummaryRead {
+            summary: entry.deliver(),
+            refresh_reason: None,
+            loading: None,
+        })
+    }
+
     fn pending_bytes(&self) -> usize {
         self.inflight
             .values()
@@ -154,12 +171,15 @@ impl State {
             .sum()
     }
 
-    fn remember_cold_waiter(&mut self, key: &str, source: &Path) {
+    fn remember_cold_waiter(&mut self, key: &str, source: &Path, projection: QueryProjection) {
         if let Some(waiter) = self.cold_waiters.get_mut(key) {
             waiter.touched = Instant::now();
             return;
         }
-        let bytes = key.len().saturating_add(source.as_os_str().len());
+        let bytes = key
+            .len()
+            .saturating_add(source.as_os_str().len())
+            .saturating_add(std::mem::size_of::<ColdWaiter>());
         if self.cold_waiters.len() < MAX_CACHED
             && bytes <= MAX_INFLIGHT_BYTES.saturating_sub(self.pending_bytes())
         {
@@ -167,6 +187,7 @@ impl State {
                 key.to_owned(),
                 ColdWaiter {
                     source: source.to_owned(),
+                    projection,
                     touched: Instant::now(),
                     bytes,
                     first_seen: Instant::now(),
@@ -244,6 +265,14 @@ struct Entry {
     report: Arc<Summary>,
     loaded: Instant,
     bytes: usize,
+    delivered: bool,
+}
+
+impl Entry {
+    fn deliver(&mut self) -> Arc<Summary> {
+        self.delivered = true;
+        self.report.clone()
+    }
 }
 
 pub(super) struct SummaryRead {
@@ -1154,18 +1183,10 @@ impl CollectorApi {
             state
                 .cold_waiters
                 .retain(|_, waiter| waiter.touched.elapsed() < COLD_WAITER_FOR);
-            if let Some(entry) = state
-                .entries
-                .get(&key)
-                .filter(|entry| entry.loaded.elapsed() < FRESH_FOR)
-            {
-                return Ok(SummaryRead {
-                    summary: entry.report.clone(),
-                    refresh_reason: None,
-                    loading: None,
-                });
+            if let Some(read) = state.completed(&key, expected_snapshot.is_some()) {
+                return Ok(read);
             }
-            let saved = state.entries.get(&key).map(|entry| entry.report.clone());
+            let saved = state.entries.get_mut(&key).map(Entry::deliver);
             if let Some((_, reason)) = state.failed_until.get(&key) {
                 return SummaryRead::cached_or_error(saved, reason);
             }
@@ -1176,12 +1197,16 @@ impl CollectorApi {
                     .values()
                     .filter(|flight| &flight.source == path)
                     .collect::<Vec<_>>();
-                let can_share_compact = known_headlines == Some(true)
-                    && same_source.len() == 1
-                    && ((projection == QueryProjection::Headline
-                        && same_source[0].projection == QueryProjection::Rich)
-                        || (projection == QueryProjection::Rich
-                            && same_source[0].projection == QueryProjection::Headline));
+                let independent = |other| {
+                    known_headlines == Some(true)
+                        && matches!(
+                            (projection, other),
+                            (QueryProjection::Headline, QueryProjection::Rich)
+                                | (QueryProjection::Rich, QueryProjection::Headline)
+                        )
+                };
+                let can_share_compact =
+                    same_source.len() == 1 && independent(same_source[0].projection);
                 if !same_source.is_empty() && !can_share_compact {
                     if let Some(saved) = saved {
                         return SummaryRead::cached_or_error(Some(saved), "api_source_busy");
@@ -1191,7 +1216,7 @@ impl CollectorApi {
                     // may claim the existing slot after this read completes.
                     #[cfg(test)]
                     let observer_notification = !state.cold_waiters.contains_key(&key);
-                    state.remember_cold_waiter(&key, path);
+                    state.remember_cold_waiter(&key, path, projection);
                     #[cfg(test)]
                     if observer_notification {
                         changed.notify_all();
@@ -1212,14 +1237,15 @@ impl CollectorApi {
                     return SummaryRead::cached_or_error(saved, "api_source_busy");
                 }
                 if saved.is_some()
-                    && state
-                        .cold_waiters
-                        .iter()
-                        .any(|(waiting_key, waiter)| waiting_key != &key && &waiter.source == path)
+                    && state.cold_waiters.iter().any(|(waiting_key, waiter)| {
+                        waiting_key != &key
+                            && &waiter.source == path
+                            && !independent(waiter.projection)
+                    })
                 {
-                    // A repeated stale read already has useful measurements.
-                    // Give a still-polling cold query a turn before revalidating
-                    // those measurements again, without borrowing its scope.
+                    // Yield to a cold query that actually needs this slot.
+                    // A waiting compact read cannot block a negotiated rich
+                    // refresh, or vice versa. Older peers share one slot.
                     return SummaryRead::cached_or_error(saved, "api_source_busy");
                 }
                 state.cold_waiters.remove(&key);
@@ -1290,16 +1316,8 @@ impl CollectorApi {
                 }
                 state = guard.lock().map_err(|_| "api_busy")?;
             }
-            if let Some(entry) = state
-                .entries
-                .get(&key)
-                .filter(|entry| entry.loaded.elapsed() < FRESH_FOR)
-            {
-                return Ok(SummaryRead {
-                    summary: entry.report.clone(),
-                    refresh_reason: None,
-                    loading: None,
-                });
+            if let Some(read) = state.completed(&key, expected_snapshot.is_some()) {
+                return Ok(read);
             }
             if let Some((_, reason)) = state.failed_until.get(&key) {
                 return SummaryRead::cached_or_error(saved, reason);
@@ -1474,6 +1492,9 @@ impl CollectorApi {
         match result {
             Ok((report, bytes)) if bytes <= MAX_CACHED_BYTES => {
                 state.failed_until.remove(&key);
+                // Replacement releases the previous result's budget first.
+                state.entries.remove(&key);
+                let now = Instant::now();
                 while state.entries.len() >= MAX_CACHED
                     || state
                         .entries
@@ -1486,7 +1507,15 @@ impl CollectorApi {
                     let oldest = state
                         .entries
                         .iter()
-                        .min_by_key(|(_, entry)| entry.loaded)
+                        .min_by_key(|(_, entry)| {
+                            // A list can sweep through more than a cacheful
+                            // between a slow detail read and its continuation.
+                            // Prefer evicting delivered or abandoned results.
+                            // Every result is still evictable under pressure.
+                            let awaiting = !entry.delivered
+                                && now.duration_since(entry.loaded) < COLD_WAITER_FOR;
+                            (awaiting, entry.loaded)
+                        })
                         .map(|(key, _)| key.clone());
                     if let Some(oldest) = oldest {
                         state.entries.remove(&oldest);
@@ -1500,6 +1529,7 @@ impl CollectorApi {
                         report: Arc::new(report),
                         loaded: Instant::now(),
                         bytes,
+                        delivered: false,
                     },
                 );
             }
@@ -1777,12 +1807,14 @@ pub(super) fn repository_identity(
     {
         return Err("api_contract_unsupported".into());
     }
-    value
-        .get("repositoryId")
-        .and_then(Value::as_str)
-        .filter(|key| super::valid_repository_key(key))
-        .map(str::to_owned)
-        .ok_or_else(|| "mapping_unavailable".into())
+    // The producer represents an unrecognized checkout with an optional
+    // identity. A malformed supplied value is a failed contract check and
+    // must not masquerade as a neutral gap or be echoed in a public reason.
+    match value.get("repositoryId") {
+        None | Some(Value::Null) => Err("mapping_unavailable".into()),
+        Some(Value::String(key)) if super::valid_repository_key(key) => Ok(key.clone()),
+        Some(_) => Err("api_contract_unsupported".into()),
+    }
 }
 
 #[cfg(target_os = "linux")]

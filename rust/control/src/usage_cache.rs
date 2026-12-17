@@ -1,4 +1,5 @@
 use super::Projection;
+use super::collector_api::intervals::CollectionViews;
 use devcoordinator2_api::results::{
     UsageCoverage, UsageLoading, UsageRepository, UsageRepositoryRow, UsageSnapshot,
 };
@@ -63,6 +64,28 @@ impl State {
         self.entries.iter().find_map(|(&id, page)| {
             (page.scope.as_deref() == scope && page.rows.contains_key(key)).then_some(id)
         })
+    }
+
+    fn restart_collection(
+        &mut self,
+        previous: &Arc<CollectionViews>,
+        retry: &Arc<CollectionViews>,
+    ) {
+        let matches = |entry: &Entry| matches!(&entry.projection, Some(Projection::Collection(views)) if Arc::ptr_eq(views, previous));
+        // There is just one worker. Remove its remaining loaders for this
+        // exact lease before making the rows eligible for another admission.
+        // Other ranges, scopes and detail reads keep their place in the queue.
+        self.pending.retain_mut(|batch| {
+            batch.retain(|(id, key, _)| !matches(&self.entries[id].rows[key]));
+            !batch.is_empty()
+        });
+        for page in self.entries.values_mut() {
+            for entry in page.rows.values_mut().filter(|entry| matches(entry)) {
+                entry.projection = Some(Projection::Collection(retry.clone()));
+                entry.completed = None;
+                entry.refreshing = false;
+            }
+        }
     }
 
     fn reserve(&mut self, page: Option<usize>, growth: usize) -> bool {
@@ -171,11 +194,12 @@ impl Display {
 struct Entry {
     repository_id: String,
     report: Display,
-    pending_projection: Option<Projection>,
+    projection: Option<Projection>,
     cutoff_ms: u64,
     completed: Option<Instant>,
     refreshing: bool,
     refresh_failed: bool,
+    failure_events: Box<[(String, u64)]>,
     updated_at_ms: Option<u64>,
     bytes: usize,
 }
@@ -207,7 +231,13 @@ impl UsageCache {
         })
     }
 
-    fn admit(state: &mut State, batch: &mut Batch, scope: Option<&str>, window: Window) -> Display {
+    fn admit(
+        state: &mut State,
+        batch: &mut Batch,
+        scope: Option<&str>,
+        window: Window,
+        revalidate: bool,
+    ) -> Display {
         let Window {
             key,
             cutoff_ms,
@@ -245,11 +275,12 @@ impl UsageCache {
                 Entry {
                     repository_id,
                     report,
-                    pending_projection: None,
+                    projection: None,
                     cutoff_ms,
                     completed: None,
                     refreshing: false,
                     refresh_failed: false,
+                    failure_events: Box::default(),
                     updated_at_ms: None,
                     bytes,
                 },
@@ -259,17 +290,21 @@ impl UsageCache {
         let page = state.entries.get_mut(&id).unwrap();
         page.touched = Instant::now();
         let entry = page.rows.get_mut(&key).unwrap();
-        let start = !entry.refreshing && entry.completed.is_none_or(|at| at.elapsed() >= FRESH_FOR);
+        let start = !entry.refreshing
+            && entry
+                .completed
+                .is_none_or(|at| revalidate && at.elapsed() >= FRESH_FOR);
         if start && (room || compact) {
             // Pending source reads keep both the original cutoff and the
             // batch's published view. A replacement loader built by a later
             // continuation must not create another lease for the same row.
             if entry.completed.take().is_some() {
                 entry.cutoff_ms = cutoff_ms;
+                entry.projection = None;
             }
             entry.refreshing = room;
             entry.refresh_failed = false;
-            let projection = entry.pending_projection.get_or_insert(projection);
+            let projection = entry.projection.get_or_insert(projection);
             if room {
                 let cutoff_ms = entry.cutoff_ms;
                 let projection = projection.clone();
@@ -285,6 +320,11 @@ impl UsageCache {
             }
         }
         let mut report = entry.report.clone();
+        if entry.refresh_failed && !entry.failure_events.is_empty() {
+            let events = &mut report.coverage_mut().events;
+            events.insert("api_snapshot_stale".into(), 1);
+            events.extend(entry.failure_events.iter().cloned());
+        }
         let source = report.coverage_mut().snapshot.take();
         let refreshing = entry.refreshing || (compact && start && !room);
         report.coverage_mut().snapshot = Some(UsageSnapshot {
@@ -336,14 +376,27 @@ impl UsageCache {
         scope: Option<&str>,
         windows: impl IntoIterator<Item = Window>,
     ) -> Vec<Display> {
+        let windows = windows.into_iter().collect::<Vec<_>>();
         let (state, changed) = &*self.0;
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A collection can take longer than the display freshness interval.
+        // Start that interval at completion of the last requested row. A
+        // removed repository cannot hold back the remaining rows, and new
+        // roots or unfinished rows are always eligible for cold admission.
+        let revalidate = scope.is_none()
+            || windows.iter().all(|window| {
+                state.find(scope, &window.key).is_none_or(|id| {
+                    state.entries[&id].rows[&window.key]
+                        .completed
+                        .is_some_and(|at| at.elapsed() >= FRESH_FOR)
+                })
+            });
         let mut batch = Batch::new();
         let mut reports = windows
             .into_iter()
-            .map(|window| Self::admit(&mut state, &mut batch, scope, window))
+            .map(|window| Self::admit(&mut state, &mut batch, scope, window, revalidate))
             .collect::<Vec<_>>();
         if !batch.is_empty() {
             state.pending.push_back(batch);
@@ -444,6 +497,14 @@ impl UsageCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Refreshing rows pin the page until their loader returns.
         let entry = &state.entries[&id].rows[key];
+        if let Some(Projection::Collection(views)) = &entry.projection
+            && let Some(retry) = views.restart()
+        {
+            let previous = views.clone();
+            state.restart_collection(&previous, &retry);
+            changed.notify_all();
+            return;
+        }
         let old_bytes = entry.bytes;
         let usable = result.as_ref().is_ok_and(|(report, _)| {
             // A partial token headline helps on a cold read. It must
@@ -453,23 +514,26 @@ impl UsageCache {
                 && coverage
                     .unavailable_reasons
                     .contains_key("detail_unavailable");
-            !loses_detail
-                && !coverage
+            let unmapped = coverage.available_collectors == 0
+                && !coverage.unavailable_reasons.is_empty()
+                && coverage
                     .unavailable_reasons
-                    .contains_key("source_unavailable")
-                && coverage.available_collectors >= entry.report.coverage().available_collectors
-                && (coverage.available_collectors > 0
-                    || coverage.configured_collectors == 0
-                    || (!coverage.unavailable_reasons.is_empty()
-                        && coverage
-                            .unavailable_reasons
-                            .keys()
-                            .all(|r| r == "mapping_unavailable")))
+                    .keys()
+                    .all(|r| r == "mapping_unavailable");
+            unmapped
+                || (!loses_detail
+                    && !coverage
+                        .unavailable_reasons
+                        .contains_key("source_unavailable")
+                    && coverage.available_collectors
+                        >= entry.report.coverage().available_collectors
+                    && (coverage.available_collectors > 0 || coverage.configured_collectors == 0))
         });
         let replace = (usable || entry.updated_at_ms.is_none())
             && bytes.is_some_and(|bytes| state.reserve(Some(id), bytes.saturating_sub(old_bytes)));
         let page = state.entries.get_mut(&id).unwrap();
         let entry = page.rows.get_mut(key).unwrap();
+        entry.failure_events = Box::default();
         if let Ok((mut report, generated_at_ms)) = result {
             if replace {
                 if usable {
@@ -488,6 +552,12 @@ impl UsageCache {
                 // transient loading state with this attempt's metadata.
                 entry.report.coverage_mut().loading =
                     report.coverage_mut().loading.take().filter(loading_fits);
+                if !pending && entry.updated_at_ms.is_some() {
+                    // Report failed attempts as events on the retained data.
+                    // Only the already-public categories may cross this
+                    // boundary, never the underlying protocol error or detail.
+                    entry.failure_events = failure_events(report.coverage());
+                }
             }
         }
         let usable = usable && replace;
@@ -513,8 +583,8 @@ impl UsageCache {
             }
         }
         entry.refreshing = false;
-        if !pending {
-            entry.pending_projection = None;
+        if !pending && page.scope.is_none() {
+            entry.projection = None;
         }
         // A foreground pending response is not a completed display
         // snapshot. The next read must consult the source query cache
@@ -535,6 +605,9 @@ impl UsageCache {
                 state
                     .entries
                     .values()
+                    // A repository detail or chart continuation has no
+                    // dependency on compact list rows for that repository.
+                    .filter(|page| repository_id.is_none() || page.scope.is_none())
                     .flat_map(|page| page.rows.values())
                     .any(|e| e.refreshing && repository_id.is_none_or(|id| e.repository_id == id))
             })
@@ -558,6 +631,26 @@ impl UsageCache {
         true
     }
 }
+
+// On terminal failure there is no query loading state. Its reservation
+// bounds the compact list of diagnostic categories for the failed attempt.
+fn failure_events(coverage: &UsageCoverage) -> Box<[(String, u64)]> {
+    let mut remaining = LOADING_BYTES;
+    coverage
+        .unavailable_reasons
+        .iter()
+        .take_while(|(reason, _)| {
+            let bytes = std::mem::size_of::<(String, u64)>().saturating_add(reason.len());
+            let Some(left) = remaining.checked_sub(bytes) else {
+                return false;
+            };
+            remaining = left;
+            true
+        })
+        .map(|(reason, count)| (reason.clone(), *count))
+        .collect()
+}
+
 fn loading_fits(loading: &UsageLoading) -> bool {
     std::mem::size_of::<UsageLoading>()
         .saturating_add(loading.state.capacity())
@@ -770,11 +863,14 @@ mod tests {
         let failed = cache.get("key".into(), report(None), || panic!("failure cooldown"));
         assert_eq!(failed.totals.total_tokens, Some(100));
         assert!(failed.coverage.snapshot.unwrap().refresh_failed);
+        assert_eq!(failed.coverage.events["api_snapshot_stale"], 1);
+        assert_eq!(failed.coverage.events["source_unavailable"], 1);
         expire(&cache, "key");
         cache.get("key".into(), report(None), || Ok(report(Some(0))));
         finish_refreshes(&cache);
         let zero = cache.get("key".into(), report(None), || panic!("fresh loader"));
         assert_eq!(zero.totals.total_tokens, Some(0));
+        assert!(zero.coverage.events.is_empty());
         assert!(!zero.coverage.snapshot.unwrap().refresh_failed);
         expire(&cache, "key");
         cache.get("key".into(), report(None), || Ok(report(None)));
@@ -959,6 +1055,14 @@ mod tests {
     fn missing_repository_history_is_not_a_refresh_failure() {
         let cache = UsageCache::default();
         cache.get("key".into(), report(None), || {
+            let mut observed = report(Some(100));
+            observed.coverage.configured_collectors = 1;
+            observed.coverage.available_collectors = 1;
+            Ok(observed)
+        });
+        finish_refreshes(&cache);
+        expire(&cache, "key");
+        cache.get("key".into(), report(None), || {
             let mut missing = report(None);
             missing.coverage.configured_collectors = 1;
             missing.coverage.available_collectors = 0;
@@ -971,6 +1075,10 @@ mod tests {
         finish_refreshes(&cache);
         let missing = cache.get("key".into(), report(None), || panic!("fresh loader"));
         assert_eq!(missing.totals.total_tokens, None);
+        assert_eq!(
+            missing.coverage.unavailable_reasons["mapping_unavailable"],
+            1
+        );
         let snapshot = missing.coverage.snapshot.unwrap();
         assert_eq!(snapshot.updated_at_ms, Some(100));
         assert!(!snapshot.refresh_failed);
@@ -1216,6 +1324,22 @@ mod tests {
         let completed = cache.collection("range", [list_window(0, 300), list_window(1, 300)]);
         assert_eq!(completed[0].total_tokens, Some(100));
         assert_eq!(completed[1].total_tokens, Some(101));
+        // A slow collection can outlast the display freshness interval.
+        // The first row must not start another cycle while the tail is fresh.
+        expire(&cache, "list-0");
+        let warm = cache.collection("range", [list_window(0, 400), list_window(1, 400)]);
+        assert_eq!(warm, completed);
+        expire(&cache, "list-1");
+        let stale = cache.collection("range", [list_window(0, 500), list_window(1, 500)]);
+        assert!(
+            stale
+                .iter()
+                .all(|row| row.coverage.snapshot.as_ref().unwrap().refreshing)
+        );
+        finish_refreshes(&cache);
+        let next = cache.collection("range", [list_window(0, 600), list_window(1, 600)]);
+        assert_eq!(next[0].total_tokens, Some(500));
+        assert_eq!(next[1].total_tokens, Some(501));
         for i in 0..MAX_PENDING {
             assert_eq!(
                 cache
