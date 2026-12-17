@@ -123,6 +123,20 @@ the worker checks the full Git inventory. It accounts for an earlier removal
 only when the same job recorded success and both the directory and its Git
 registration are gone. Any other change to the inventory stops that removal.
 
+The job keeps its original receipts. On each status read, `fully_removed`
+and `receipt_id` also depend on current evidence for that target. The
+service checks the selected checkout, its owner, artifact and path, and
+reads the complete Git worktree list once per affected store for linked
+copies. It does not scan unrelated repositories. A recovered folder or
+a recreated Git registration prevents confirmation for that copy even
+when the other removals remain confirmed.
+
+A refresh can see a missing folder before the job records its removal.
+Once the job ends, concurrent status reads record that retirement once
+and reconcile only the matching build associations inside the checkout.
+An earlier scan's removal time stays intact. External builds keep their
+ownership records. A changed binding blocks confirmation.
+
 Recorded build outputs outside the selected checkout remain in place. The
 review lists their retained count and measured size; removing a source copy
 does not silently remove its external outputs. Shared outputs inside a removal
@@ -223,7 +237,9 @@ integration branch and resulting merge commit as evidence: the original feature
 commit need not be an ancestor after a squash merge.
 
 After integration, remove disposable local copies and their local feature refs,
-then retire the GitHub feature ref. Remote deletion compares the observed head
+then retire the GitHub feature ref. Branch retirement rechecks the local
+removal evidence, including Git registrations for linked copies. A previously
+verified job alone is insufficient. Remote deletion compares the observed head
 atomically, so it cannot discard commits pushed after the review. Current
 deployments, primary copies and active consumers remain protected. Deleting a
 checkout does not complete its unfinished development outcome. Lifecycle history
