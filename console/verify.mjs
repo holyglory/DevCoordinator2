@@ -1148,6 +1148,9 @@ async function startFakeDaemon(dir) {
           Object.assign(result.series[1], {total_tokens:null, coverage:'unobserved', phases:{}});
           Object.assign(result.series[2], {total_tokens:0, phases:{}});
           result.totals.total_tokens = result.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0);
+          // A real provider can return an outcome outside the translated set.
+          result.tools.outcomes.find(row => row.outcome === 'unknown').count -= 2;
+          result.tools.outcomes.push({outcome:'blocked', count:2});
         }
         return reply({ ok: true, data: result });
       }
