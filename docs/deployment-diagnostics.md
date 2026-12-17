@@ -294,10 +294,12 @@ successful deployment or an old status report cannot prove this.
 Each file must be ignored and untracked in Git, a regular file with one
 link, mode `0600`, and the checkout owner's user and group IDs. The owner
 must belong to the checkout group. Use the existing owner and group for
-the checkout and each directory below it. An inherited setgid directory
-is supported. A link, nested mount, writable path for other users outside
-the group or changed identity stops recovery. Leave modes and access
-lists intact.
+the checkout and each directory along the path. Each must grant the
+owner read, write and search access. A world-writable directory, sticky
+or setuid bit, link, nested mount or changed identity stops recovery.
+An inherited setgid directory is supported. Exclude paths containing
+`.git` or `.devcoordinator`. Review the access lists privately for any
+unexpected writers. Leave modes and access lists intact.
 
 Keep the process handover fields above. Set `version` to `3` and include
 `deployment_spec_sha256` for every entry in `handover.successors`, computed
@@ -308,6 +310,7 @@ list. Add one top-level object with the following fields.
 ```text
 persistent_file: {
     pin: Pin,
+    observed_after_seconds,
     size: bytes,
     mtime_seconds, mtime_nanoseconds,
     ctime_seconds, ctime_nanoseconds
@@ -317,8 +320,19 @@ persistent_file: {
 Use the predecessor's absolute file identity for the pin, including the
 full mode and `target: null`. Use the integer modification and change time
 components from the same observation. No file contents or digest of the
-file's contents belongs in the review. A changed file, deployment,
-handover or daemon revision requires a fresh inspection. Preserve any
+file's contents belongs in the review.
+
+Immediately before inspecting the file, record the current whole Unix
+second minus one as `observed_after_seconds`. Check that it is positive
+and at least two seconds greater than `ctime_seconds`. If the file changed
+too recently, wait until this condition holds and repeat the inspection
+with a new timestamp. Never adjust a timestamp in an existing review.
+Both sealed files must be created at or after the recorded second.
+This keeps a write in the same filesystem clock tick as the observation
+from being mistaken for unchanged data.
+
+A changed file, deployment, handover or daemon revision requires a
+fresh inspection. Preserve any
 earlier proof and its digest separately. Never edit a sealed review or
 reuse it for a different source revision.
 

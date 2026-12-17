@@ -48,12 +48,24 @@ pub(super) fn seed(
 }
 
 fn file_pin(path: &Path) -> Result<Value, String> {
-    let st = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "pin":pin(path)?, "size":st.len(),
-        "mtime_seconds":st.mtime(), "mtime_nanoseconds":st.mtime_nsec(),
-        "ctime_seconds":st.ctime(), "ctime_nanoseconds":st.ctime_nsec()
-    }))
+    wait_for_value(
+        "stable retained file metadata",
+        Duration::from_secs(8),
+        || {
+            // Take a conservative whole-second lower bound *before* observation.
+            // A write in the same filesystem tick can otherwise share this ctime.
+            let after = time::OffsetDateTime::now_utc().unix_timestamp() - 1;
+            let st = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            if st.ctime() > after - 2 {
+                return Ok(None);
+            }
+            Ok(Some(json!({
+                "pin":pin(path)?, "size":st.len(), "observed_after_seconds":after,
+                "mtime_seconds":st.mtime(), "mtime_nanoseconds":st.mtime_nsec(),
+                "ctime_seconds":st.ctime(), "ctime_nanoseconds":st.ctime_nsec()
+            })))
+        },
+    )
 }
 
 pub(super) fn review(
@@ -87,6 +99,15 @@ pub(super) fn review(
 
     reviewed["version"] = json!(3);
     reviewed["persistent_file"] = file_pin(path)?;
+    let mut ambiguous = reviewed.clone();
+    ambiguous["persistent_file"]["observed_after_seconds"] =
+        reviewed["persistent_file"]["ctime_seconds"].clone();
+    reject(
+        &ambiguous,
+        "review within the same filesystem timestamp tick",
+    )?;
+    ambiguous["persistent_file"]["observed_after_seconds"] = json!(i64::MAX);
+    reject(&ambiguous, "review observation after sealing")?;
     for (field, label) in [
         ("/source_revision", "stale daemon source"),
         ("/deployment_spec_sha256", "changed saved declaration"),
@@ -122,16 +143,36 @@ pub(super) fn review(
     reject(reviewed, "hard-linked data")?;
     fs::remove_file(&held).map_err(|e| e.to_string())?;
     reviewed["persistent_file"] = file_pin(path)?;
-    // Even an in-place, same-size rewrite with restored mtime invalidates the
-    // private evidence. Re-review only after restoring the synthetic payload.
-    let modified = fs::metadata(path)
-        .and_then(|s| s.modified())
-        .map_err(|e| e.to_string())?;
-    fs::write(path, b"different content").map_err(|e| e.to_string())?;
-    File::open(path)
-        .and_then(|f| f.set_modified(modified))
-        .map_err(|e| e.to_string())?;
-    reject(reviewed, "concurrently rewritten data")?;
+    // Seal the review first. Verify that only ctime changed in the measured
+    // identity before exercising the real refusal with the stale evidence.
+    write_review(dir, id, reviewed)?;
+    let before = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let modified = before.modified().map_err(|e| e.to_string())?;
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(b"different content")
+            .and_then(|()| f.set_modified(modified))
+            .and_then(|()| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    let after = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    ensure!(
+        pin(path)? == reviewed["persistent_file"]["pin"]
+            && before.len() == after.len()
+            && after.modified().is_ok_and(|at| at == modified)
+            && (before.ctime(), before.ctime_nsec()) < (after.ctime(), after.ctime_nsec()),
+        "same-size synthetic rewrite did not isolate a change in ctime"
+    );
+    refuse(
+        world,
+        rt,
+        reviewed,
+        request.clone(),
+        "concurrently rewritten data",
+    )?;
     fs::write(path, b"predecessor state").map_err(|e| e.to_string())?;
     reviewed["persistent_file"] = file_pin(path)?;
     let digest = write_review(dir, id, reviewed)?;

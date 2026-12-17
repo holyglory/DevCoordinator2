@@ -9,6 +9,7 @@ use crate::systemd::{primary_gid, supplementary_groups};
 #[serde(deny_unknown_fields)]
 pub(super) struct PersistentFile {
     pub(super) pin: Pin,
+    observed_after_seconds: i64,
     size: u64,
     mtime_seconds: i64,
     mtime_nanoseconds: u32,
@@ -23,6 +24,25 @@ fn changed() -> io::Error {
 }
 
 impl PersistentFile {
+    /// Two writes can share the same kernel timestamp. The trusted operator
+    /// records a whole-second lower bound before inspecting the file. Require
+    /// a complete intervening second, even for ctime ending in .999999999.
+    /// Waiting after sealing an ambiguous review cannot make it eligible.
+    pub(super) fn check_observation(&self, sealed: i64) -> io::Result<()> {
+        if self.ctime_seconds <= 0
+            || self
+                .ctime_seconds
+                .checked_add(2)
+                .is_none_or(|earliest| earliest > self.observed_after_seconds)
+            || self.observed_after_seconds > sealed
+        {
+            return Err(conflict(
+                "The version 3 review cannot distinguish a recent file change. Leave the file untouched and take a fresh observation before sealing a new review",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn open(&self, parents: &BTreeMap<PathBuf, File>) -> io::Result<File> {
         let path = &self.pin.path;
         let parent = parents

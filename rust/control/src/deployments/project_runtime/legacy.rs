@@ -174,20 +174,25 @@ fn absolute(path: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+fn birth_time(file: &File) -> io::Result<(i64, u32)> {
+    let sx = unix::statx(
+        file,
+        "",
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+    )?;
+    if sx.stx_mask & StatxFlags::BTIME.bits() == 0 || sx.stx_btime.tv_nsec >= 1_000_000_000 {
+        return Err(conflict(
+            "legacy preservation requires filesystem birth times",
+        ));
+    }
+    Ok((sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec))
+}
+
 impl Pin {
     fn observe(&self, file: &File) -> io::Result<Self> {
         let st = file.metadata()?;
-        let sx = unix::statx(
-            file,
-            "",
-            AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-            StatxFlags::BASIC_STATS | StatxFlags::BTIME,
-        )?;
-        if sx.stx_mask & StatxFlags::BTIME.bits() == 0 || sx.stx_btime.tv_nsec >= 1_000_000_000 {
-            return Err(conflict(
-                "legacy preservation requires filesystem birth times",
-            ));
-        }
+        let (birth_seconds, birth_nanoseconds) = birth_time(file)?;
         let target = if st.file_type().is_symlink() {
             Some(PathBuf::from(std::ffi::OsString::from_vec(
                 unix::readlinkat(file, "", Vec::new())?.into_bytes(),
@@ -202,8 +207,8 @@ impl Pin {
             mode: st.mode(),
             device: st.dev(),
             inode: st.ino(),
-            birth_seconds: sx.stx_btime.tv_sec,
-            birth_nanoseconds: sx.stx_btime.tv_nsec,
+            birth_seconds,
+            birth_nanoseconds,
             target,
         })
     }
@@ -328,6 +333,10 @@ impl Review {
             return Err(conflict(
                 "legacy review identity, source stamp or evidence pin is invalid",
             ));
+        }
+        if let Some(file) = &request.persistent_file {
+            let sealed = birth_time(&json)?.0.min(birth_time(&sidecar)?.0);
+            file.check_observation(sealed.min(time::OffsetDateTime::now_utc().unix_timestamp()))?;
         }
         // The unchanged review is the durable proof across process interruption.
         json.sync_all()?;
@@ -1048,7 +1057,7 @@ mod tests {
         assert!(supported(reviewed.clone()));
         reviewed["persistent_file"] = json!(null);
         assert!(!supported(reviewed.clone()));
-        reviewed["persistent_file"] = json!({"pin":pin,"size":1,
+        reviewed["persistent_file"] = json!({"pin":pin,"size":1,"observed_after_seconds":3,
             "mtime_seconds":1,"mtime_nanoseconds":0,"ctime_seconds":1,"ctime_nanoseconds":0});
         assert!(!supported(reviewed.clone()));
         reviewed["version"] = json!(3);
@@ -1059,6 +1068,33 @@ mod tests {
         }
         reviewed["handover"]["successors"][0]["deployment_spec_sha256"] = json!("d".repeat(64));
         assert!(supported(reviewed.clone()));
+        for invalid in [json!(null), json!("3"), json!(3.5)] {
+            let mut wrong = reviewed.clone();
+            wrong["persistent_file"]["observed_after_seconds"] = invalid;
+            assert!(!supported(wrong));
+        }
+        let mut missing = reviewed.clone();
+        missing["persistent_file"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_after_seconds");
+        assert!(!supported(missing));
+        // Model the exact same-tick ambiguity even on a filesystem that
+        // happens to update ctime for every write during this test run.
+        for (ctime, after, sealed, ok) in [
+            (1, 1, 3, false),
+            (1, 2, 3, false),
+            (1, 3, 2, false),
+            (1, 3, 3, true),
+            (i64::MAX, i64::MAX, i64::MAX, false),
+            (i64::MIN, 3, 3, false),
+        ] {
+            let mut data = reviewed["persistent_file"].clone();
+            data["ctime_seconds"] = json!(ctime);
+            data["observed_after_seconds"] = json!(after);
+            let file = serde_json::from_value::<PersistentFile>(data).unwrap();
+            assert_eq!(file.check_observation(sealed).is_ok(), ok);
+        }
         for version in [1, 2, 4] {
             reviewed["version"] = json!(version);
             assert!(!supported(reviewed.clone()));
