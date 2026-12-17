@@ -2355,7 +2355,7 @@ fn validate_projection(
             || !valid_tier
             || !matches!(cost.status.as_str(), "complete" | "partial" | "unavailable")
             || (cost.status == "complete"
-                && (cost.usage_cost().comparable_api_cost().is_none()
+                && (!cost.usage_cost().valid_reported_price()
                     || !cost_wire::matches_provider(cost, &summary.report.provider_tokens)))
             || cost
                 .rate_card_refs

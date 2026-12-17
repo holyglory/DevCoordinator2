@@ -2621,9 +2621,8 @@ impl UsageCost {
         i64::try_from(gross - reads - writes).ok()
     }
 
-    /// Use the producer's valuation. An incomplete subtotal can still be
-    /// displayed, but must never win a price comparison.
-    pub fn comparable_api_cost(&self) -> Option<u64> {
+    /// Validate the complete source fields before interpreting rounding.
+    fn price_and_components(&self) -> Option<(u64, u64)> {
         if self.status != "complete"
             || self.basis != "api_equivalent"
             || self.currency != "USD"
@@ -2647,8 +2646,22 @@ impl UsageCost {
             .checked_add(self.cached_input_usd_micros?)?
             .checked_add(self.cache_write_usd_micros?)?
             .checked_add(self.output_usd_micros?)?;
-        // The source rounds its four disjoint prices independently.
-        (total.checked_sub(components)? <= 3).then_some(total)
+        Some((total, components))
+    }
+
+    /// Historical producers could round an aggregate above four truncated
+    /// components by up to three microdollars. Keep those reports readable.
+    pub fn valid_reported_price(&self) -> bool {
+        self.price_and_components()
+            .and_then(|(total, parts)| total.checked_sub(parts))
+            .is_some_and(|delta| delta <= 3)
+    }
+
+    /// The official valuation sums four individually rounded charges.
+    /// A partial or inconsistent price cannot win an efficiency comparison.
+    pub fn comparable_api_cost(&self) -> Option<u64> {
+        let (total, components) = self.price_and_components()?;
+        (total == components).then_some(total)
     }
 
     pub fn is_empty(&self) -> bool {

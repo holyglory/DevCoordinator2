@@ -928,6 +928,15 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     let complete: Summary = serde_json::from_value(priced.clone()).unwrap();
     validate(&complete, Some(KEY), 10, 20).unwrap();
     let standard = complete.report.cost.as_ref().unwrap().usage_cost();
+    // Older reports could have a small rounding difference. Preserve the
+    // report but do not claim a saving using that difference.
+    let mut legacy = priced.clone();
+    legacy["report"]["cost"]["estimatedUsdMicros"] = json!(3);
+    let legacy: Summary = serde_json::from_value(legacy).unwrap();
+    validate(&legacy, Some(KEY), 10, 20).unwrap();
+    let legacy_price = legacy.report.cost.unwrap().usage_cost();
+    assert_eq!(legacy_price.estimated_usd_micros, Some(3));
+    assert_eq!(legacy_price.comparable_api_cost(), None);
     for tier in ["fast", "flex", "batch", "ultrafast"] {
         let mut alternate = priced.clone();
         alternate["report"]["cost"]["processingTier"] = json!(tier);

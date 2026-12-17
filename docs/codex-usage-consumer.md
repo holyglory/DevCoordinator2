@@ -248,7 +248,9 @@ component, including signed adjustments. Keep the processing tier supplied
 by the producer and use `mixed` across unlike tiers. Preserve unpriced token
 counts. When `cacheWriteUnknownObservations` is positive, neither the
 write count nor the derived uncached count is exact. Keep both unavailable
-and show any measured subtotal as partial.
+and show any measured subtotal as partial. Compare prices only when the
+four individually rounded charges add up to the exact reported total.
+An older report with a rounding difference can still be displayed.
 
 Cost availability reasons retain their bounded content-free labels and counts.
 A producer can return an unknown processing tier for an empty period. This is
