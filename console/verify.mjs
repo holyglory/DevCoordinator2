@@ -2988,8 +2988,8 @@ async function main() {
   await page.reload();
   await page.waitForSelector('.progress-missing-note');
   check('progress: partial evidence is visible and never described as zero',
-    /gaps stay blank/i.test(await page.innerText('.progress-pulse'))
-    && /never counted as zero/.test(await page.innerText('.progress-missing-note')));
+    /Missing information stays blank and is never counted as zero/.test(await page.innerText('.progress-pulse .progress-missing-note'))
+    && await page.locator('.progress-evidence-lane small').filter({ hasText: 'Missing information stays blank' }).count() > 0);
   daemon.setScenario(SCENARIOS.progressTokenPartial);
   await page.reload();
   await page.waitForSelector('[data-progress-evidence="tokens"] .progress-evidence-chart');
@@ -2997,8 +2997,8 @@ async function main() {
   const tokenCells = await page.locator('.progress-exact tbody tr td:nth-child(8)').allTextContents();
   check('progress: Token use shows the measured period total rather than the final bucket',
     /500K/.test(await tokenLane.innerText())
-    && /Measured total; missing buckets stay blank/.test(await tokenLane.innerText())
-    && await tokenLane.locator(':scope > strong[aria-label="Token use measured in this period: 500K"]').count() === 1,
+    && /Missing information stays blank and is never counted as zero/.test(await tokenLane.innerText())
+    && await tokenLane.locator(':scope > strong[aria-label="Token use: 500K"]').count() === 1,
   await tokenLane.innerText());
   check('progress: token gaps stay blank while a real observed zero remains measurable',
     JSON.stringify(tokenCells.map((value) => value.trim())) === JSON.stringify([

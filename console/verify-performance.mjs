@@ -40,9 +40,17 @@ export function performanceFixture(operation, params, scenario = {}) {
       totals: { total_tokens: scenario.usageUnavailable ? null : total, cost: cost(total) }, activities: scenario.empty || scenario.usageUnavailable ? [] : activityRows, time: {}, tools: {}, semantics: {},
       outcomes: { schemaVersion: 1, coverage: scenario.usageUnavailable ? 'unavailable' : 'complete', totals: scenario.usageUnavailable ? { ...effort(0), providerTotalTokens: { measured: 0, exact: null, unknown: 1 } } : totals, attributed: effort(6240000 * base), unattributed: effort(160000 * base), unattributedReasons: { outcome_not_declared: 1 }, rows: scenario.empty || scenario.usageUnavailable ? [] : next ? rows.slice(2) : rows.slice(0, 2), totalRows: scenario.empty || scenario.usageUnavailable ? 0 : 4, nextCursor: next || scenario.empty || scenario.usageUnavailable ? null : 'fixture:2', kinds: { improvement: metric(4000000 * base), user_feedback: metric(1600000 * base), goal: metric(640000 * base), unattributed: metric(160000 * base) }, basis: 'Provider total observations are counted once. Missing attribution remains explicit.' } };
   };
+  function sliceActivities(u) {
+    if (!scenario.performanceDense || params.totals_only || scenario.usageUnavailable) return;
+    const offset = params.outcome_cursor === 'activities-23' ? 23 : 0;
+    u.activity_page = { offset, total_rows: u.activities.length };
+    u.activities = offset ? u.activities.slice(offset) : u.activities.slice(0, 23);
+    u.outcomes.nextCursor = offset ? null : 'activities-23';
+  }
   if (operation === 'performance.overview') {
     const total = params.window_start_ms === 0 ? 32000000 : 6400000;
     const u = usage(total, !!params.outcome_cursor);
+    sliceActivities(u);
     if (scenario.performanceHeadlinePending && params.totals_only && params.window_start_ms !== 0) {
       u.coverage = { ...u.coverage, state: 'partial', loading: { state: 'reading', elapsed_ms: 0 }, snapshot: { refreshing: true, updated_at_ms: end, progress_stage: 'source_read' } };
     }
@@ -56,6 +64,7 @@ export function performanceFixture(operation, params, scenario = {}) {
   if (operation === 'performance.reviews') return { total_reviews: scenario.empty ? 12 * 0 : 12, next_before: params.before || scenario.empty ? null : 20, records: scenario.empty ? [] : params.record_id ? [{ review: makeReview(params.record_id, params.before ? 1 : 2), revision_count: 2 }] : params.before ? [{ review: makeReview('review-older', 1, 'inconclusive'), revision_count: 1 }] : [{ review: makeReview('review-new', 2), revision_count: 2 }, { review: makeReview('review-unchanged', 1, 'unchanged'), revision_count: 1 }] };
   const [id, revision] = params.reference.split('@'); const r = makeReview(id, Number(revision), id.includes('older') ? 'inconclusive' : 'retained');
   const reviewUsage = usage(1000000, !!params.outcome_cursor);
+  sliceActivities(reviewUsage);
   if (scenario.performanceWorkstream) {
     const repositoryUsage = usage(6400000, !!params.outcome_cursor);
     reviewUsage.totals = repositoryUsage.totals;
@@ -281,6 +290,7 @@ export async function verifyPerformance({ page, daemon, check, scenario, baseUrl
   daemon.setScenario({ ...scenario, performanceDense: true });
   await page.locator('[data-performance-refresh]').click();
   await page.locator('.performance-cost-matrix tbody tr').nth(39).waitFor();
+  verify('activity continuation is automatic even with no outcome rows', daemon.calls.some(call => call.operation === 'performance.overview' && call.params.outcome_cursor === 'activities-23'));
   verify('large activity matrix keeps every measured row and explains missing prices', await page.locator('.performance-cost-matrix tbody tr').count() === 40 && (await page.locator('[data-performance-period-cost]').innerText()) === 'No matching rates');
   verify('missing activity counts stay visibly unknown', (await page.locator('.performance-cost-matrix tbody tr td:nth-child(4)').allTextContents()).every(text => text === 'Not recorded'));
   verify('activity cost status is labelled as cost data with an explicit reason', (await page.locator('.performance-cost-matrix th').allTextContents()).at(-1) === 'Cost data' && (await page.locator('.performance-cost-matrix tbody tr td:nth-child(5)').allTextContents()).every(text => text === 'No cost breakdown') && (await page.locator('[data-performance-cost-note]').textContent()) === 'Token counts are recorded; matching model prices are missing.');

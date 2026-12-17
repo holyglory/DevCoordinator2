@@ -212,7 +212,29 @@ async function api(operation, params = {}, abortable = true) {
     if (seen.has(cursor)) throw new ApiError('bad_response', 'Pagination did not advance');
     seen.add(cursor);
   };
-  if (operation === 'test.list') {
+  if ((operation === 'performance.overview' || operation === 'performance.review') && result.usage?.activity_page) {
+    // A dense breakdown can span several responses even before the first
+    // outcome fits. Finish that table now and leave ordinary outcome paging
+    // to the existing control. Preserve the first page's totals and decision.
+    const usage = result.usage;
+    const total = usage.activity_page.total_rows;
+    if (!params.outcome_cursor && usage.activity_page.offset !== 0) throw new ApiError('bad_response', 'Missing first activity slice');
+    let offset = usage.activity_page.offset + usage.activities.length;
+    while (offset < total) {
+      const cursor = usage.outcomes.nextCursor;
+      if (!cursor) throw new ApiError('bad_response', 'Incomplete activity breakdown');
+      advance(cursor);
+      const next = (await apiPage(operation, { ...params, outcome_cursor: cursor }, abortable)).usage;
+      if (next?.activity_page?.offset !== offset || next.activity_page.total_rows !== total || !next.activities.length) {
+        throw new ApiError('bad_response', 'Inconsistent activity slice');
+      }
+      usage.activities.push(...next.activities);
+      usage.outcomes.rows.push(...next.outcomes.rows);
+      usage.outcomes.nextCursor = next.outcomes.nextCursor;
+      offset += next.activities.length;
+    }
+    if (offset !== total) throw new ApiError('bad_response', 'Invalid activity count');
+  } else if (operation === 'test.list') {
     while (result.next_worktree_id) {
       const cursor = result.next_worktree_id; advance(cursor);
       const page = await apiPage(operation, { ...params, after_worktree_id: cursor }, abortable);

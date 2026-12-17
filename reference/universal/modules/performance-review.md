@@ -1,22 +1,16 @@
 ## 13. Review outcomes and resource use every 24 hours
 
-The subject is **agent efficiency**. Ask how the agent can deliver the same
-verified outcome sooner and at lower cost next time. Product latency, a faster
-application feature or a passing test alone cannot answer that question.
-Use product results to establish useful progress and preserved quality.
+Review **agent efficiency**. Ask how the agent can deliver the same verified
+outcome sooner and at lower cost. Product latency alone cannot answer this.
 
 - Every continuing persistent task, including specifications and research,
-  must have an active DevCoordinator2 review policy for its repository and
-  workstream. Use `review.policy.status` and `review.policy.set`; default review
-  interval is 24 elapsed hours, with one escalation after one further hour.
-  Preserve existing review windows when resuming or changing agents. Repositories
-  without a policy receive no reminders; register one when beginning continuing
-  work. Deactivate only when the work is inactive or complete.
-- Coordinator owns the clock, due state, escalation, evidence and `review.record`
-  completion. CodexMulti only supplies generic durable alarms. A live native alarm
-  registration selects that delivery route; missing, expired or unavailable
-  registration uses Coordinator's existing agent-message channel. Client names
-  alone never select the native route. Do not add another watcher or review worker.
+  needs an active Coordinator policy for its repository and workstream. Use
+  `review.policy.status` and `review.policy.set`. The default interval is 24
+  elapsed hours, with one escalation an hour later. Preserve windows on resume
+  or handoff. Deactivate only when work is inactive or complete.
+- Coordinator owns the clock, escalation, evidence and completion. A live
+  registration selects native durable alarms. Otherwise use Coordinator agent
+  messages. Never select by client name or add another watcher or review worker.
 - Act on each review reminder before unrelated work. Check the current policy
   and latest receipt first; acknowledge inactive, transferred or already-covered windows
   without repeating a completed review. Read `review.prepare` for the exact
@@ -84,11 +78,8 @@ Use product results to establish useful progress and preserved quality.
   omit the review. Measurement gaps alone do not block further development;
   explain their effect on the assessment and improve accounting through
   supported, authorized means.
-- Assess whether the resources produced useful progress toward the agreed
-  outcome. Examine repeated discovery or context loading, duplicated work,
-  excessive broad validation, avoidable rebuilds, serial waits, handoff costs,
-  and rework caused by misunderstood requirements. Identify evidenced causes,
-  not generic optimization suggestions or unsupported claims of optimality.
+- Trace repeated discovery, duplicated work, excessive validation, avoidable
+  rebuilds, serial waits, handoffs and misunderstood requirements to evidence.
   User waiting, inactive periods, and intentional required release revalidation
   are not waste by themselves. Distinguish necessary repeated validation of a
   changed frozen candidate from avoidable reruns of an unchanged one.
@@ -98,21 +89,16 @@ Use product results to establish useful progress and preserved quality.
   Daily window length, summed active time and execution duration cannot
   substitute for this interval. At equal design time prefer lower complete
   official API cost. Show both effects and any trade-off. Never trade away
-  agreed scope, correctness, or required verification. Trigger
-  an additional review on an evidenced bottleneck, deduplicated by scope, cause,
-  and relevant evidence revision. Do not rerun an unchanged review on each wake
-  or duplicate a daily review covering the same cause and evidence.
+  agreed scope, correctness, or required verification. Review an evidenced
+  bottleneck once, deduplicated by scope, cause, and relevant evidence revision.
+  Skip repeats already covered by a daily review or earlier wake.
 - Choose concrete process improvements that reduce design time or API cost
   without shrinking the agreed result or weakening required verification.
   Automatically implement only within the reviewed repository and current
-  authorized scope; continue useful work and compare the observed effects in
-  the next review. Specification-only work authorizes improvements to that
-  work, not product implementation. This automatic review loop never expands
-  repository scope. The separate dependency-repair workflow below requires
-  its own applicable authority and repository review; it is not an automatic
-  cross-repository optimization.
-  When the current process is appropriate, explain the evidence instead of
-  inventing changes merely to fill the report.
+  authorized scope. Specification-only work authorizes improvements to that
+  work, not product implementation. Cross-repository dependency repair needs
+  its own authority and repository review. Explain sound current practice
+  when the evidence warrants keeping it.
 - If a necessary, evidence-backed improvement requires changing DevCoordinator,
   apply the owner's recorded standing authority as well as task-specific
   authorization. Trusted local agents covered by standing development and
