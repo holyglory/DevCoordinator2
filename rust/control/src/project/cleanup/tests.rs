@@ -1633,6 +1633,49 @@ fn cancelled_cleanup_and_recreated_directory_never_issue_verified_removal() {
     let completed = CheckoutFixture::new();
     let plan = completed.plan();
     let result = completed.execute(completed.start(&plan, None));
+    // A detached registration still owns this exact path. A check for branch
+    // users alone cannot establish that the reviewed checkout is absent.
+    let path = completed.checkout.to_str().unwrap();
+    let root = &completed.fixture.repository;
+    // Keep the new registration beyond the generic process output limit.
+    // Run each Git command as the registered non-root fixture owner.
+    let staging = completed.fixture._temporary.path().join("alpha");
+    let long = (0..19).fold(staging, |dir, _| dir.join("w".repeat(180)));
+    fs::create_dir_all(&long).unwrap();
+    for index in 0..20 {
+        let sibling = long.join(format!("checkout-{index}"));
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                "--no-checkout",
+                sibling.to_str().unwrap(),
+            ],
+        );
+    }
+    git(root, &["worktree", "add", "-q", "--detach", path]);
+    fs::remove_dir_all(&completed.checkout).unwrap();
+    let roster = git(root, &["worktree", "list", "--porcelain", "-z"]);
+    assert!(
+        roster.find(&format!("worktree {path}\0")).unwrap() > crate::repository::PROCESS_OUTPUT_CAP
+    );
+    assert!(
+        completed
+            .service
+            .verified_checkout_removal("product", &result.job.job_id, "feature-checkout")
+            .is_err(),
+        "a recreated Git registration must withhold branch retirement proof"
+    );
+    git(root, &["worktree", "remove", "--", path]);
+    assert!(
+        completed
+            .service
+            .verified_checkout_removal("product", &result.job.job_id, "feature-checkout")
+            .is_ok()
+    );
     fs::create_dir(&completed.checkout).unwrap();
     fs::write(completed.checkout.join("replacement"), "new work").unwrap();
     assert!(
@@ -2045,28 +2088,33 @@ fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
-    for triple in [false, true] {
+    for count in [2, 3, 7] {
         let fixture = CheckoutFixture::new();
         let second = add_second_checkout(&fixture);
         let mut paths = vec![fixture.checkout.clone(), second];
-        let plan = if triple {
-            // Git lists alpha-third first among the linked worktrees and
-            // second-feature last. Remove last, first, then the middle one.
+        let plan = if count > 2 {
+            // In the three-copy case, remove the last Git entry, then the
+            // first and middle. Repeat that prefix in a larger batch.
             paths.push(add_sibling(
                 &fixture,
                 "alpha-third",
                 "feature-three",
                 "third-checkout",
             ));
-            review_group(
-                &fixture,
-                &["second-checkout", "third-checkout", "feature-checkout"],
-            )
+            let mut ids = vec!["second-checkout", "third-checkout", "feature-checkout"];
+            for id in ["fourth", "fifth", "sixth", "seventh"]
+                .into_iter()
+                .take(count - 3)
+            {
+                paths.push(add_sibling(&fixture, id, id, id));
+                ids.push(id);
+            }
+            review_group(&fixture, &ids)
         } else {
             review_siblings(&fixture)
         };
         assert!(plan.ready, "{:?}", plan);
-        if !triple {
+        if count == 2 {
             validate_legacy_first_target(&fixture, &plan).unwrap();
         }
         let result = fixture.execute(fixture.start(&plan, None));
@@ -2084,7 +2132,166 @@ fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
         );
         assert_eq!(retained.matches("worktree ").count(), 1);
         assert!(fixture.fixture.repository.exists());
+        if count == 7 {
+            assert_bounded_live_status(&fixture, &result);
+        }
     }
+}
+
+fn assert_bounded_live_status(fixture: &CheckoutFixture, result: &removal::RemovalJob) {
+    use crate::storage::native::WORKTREE_READS;
+    let root = &fixture.fixture.repository;
+    let other = fixture.fixture._temporary.path().join("unrelated");
+    git(root, &["init", "-q", other.to_str().unwrap()]);
+    fixture.fixture.database.transaction(|connection| {
+        connection.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at) VALUES('unrelated',$1,'Other','t',$2,'t')", params![other.to_string_lossy().into_owned(), caller().uid])?;
+        connection.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) SELECT 'other-'||n,'unrelated',$1||'/'||n,'t','t' FROM generate_series(1,4096) n", [other.to_string_lossy().into_owned()])?;
+        connection.execute("INSERT INTO users(user_id,email,administrator,created_at,created_by) VALUES('outsider','outsider@example.invalid',0,'t','fixture')", [])?;
+        Ok(())
+    }).unwrap();
+    let request = removal::JobReference {
+        project_id: "product".into(),
+        job_id: result.job.job_id.clone(),
+    };
+    let outsider = Caller {
+        identity: Some("outsider@example.invalid".into()),
+        ..administrator()
+    };
+    WORKTREE_READS.set(Some(Vec::new()));
+    assert_eq!(
+        fixture
+            .service
+            .checkout_remove_job(request.clone(), &outsider)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let other_project = removal::JobReference {
+        project_id: "other".into(),
+        ..request.clone()
+    };
+    assert!(
+        fixture
+            .service
+            .checkout_remove_job(other_project, &caller())
+            .is_err()
+    );
+    assert!(WORKTREE_READS.take().unwrap().is_empty());
+
+    let poll = || {
+        WORKTREE_READS.set(Some(Vec::new()));
+        let started = std::time::Instant::now();
+        let status = fixture
+            .service
+            .checkout_remove_job(request.clone(), &caller())
+            .unwrap();
+        let reads = WORKTREE_READS.take().unwrap();
+        eprintln!(
+            "Seven checkout results in {:?} with {} Git list(s)",
+            started.elapsed(),
+            reads.len()
+        );
+        assert_eq!(reads.len(), 1, "one fresh Git list per affected repository");
+        assert_eq!(&reads[0], root);
+        assert_eq!(status.targets.len(), 7);
+        status
+    };
+    assert!(poll().targets.iter().all(|target| target.fully_removed));
+
+    // Re-register the same path without a branch, then remove the files alone.
+    // A cached result or a disk-only check would turn this into a false receipt.
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            fixture.checkout.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(&fixture.checkout).unwrap();
+    for target in poll().targets {
+        let removed = target.worktree_id != "feature-checkout";
+        assert_eq!(target.fully_removed, removed);
+        assert_eq!(target.receipt_id.is_some(), removed);
+    }
+    git(
+        root,
+        &[
+            "worktree",
+            "remove",
+            "--",
+            fixture.checkout.to_str().unwrap(),
+        ],
+    );
+    assert!(poll().targets.iter().all(|target| target.fully_removed));
+    fs::create_dir(&fixture.checkout).unwrap();
+    for target in poll().targets {
+        assert_eq!(
+            target.fully_removed,
+            target.worktree_id != "feature-checkout"
+        );
+    }
+
+    // Historical receipts survive a registry edit. No edited checkout can
+    // gain a new receipt or be retired by the old status request.
+    fixture.fixture.database.transaction(|connection| {
+        connection.execute_batch(
+            "UPDATE project_checkouts SET exists_on_disk=true,protected_role='deployment' WHERE worktree_id='fourth';
+             UPDATE project_checkouts SET physical_repository_id='unrelated',exists_on_disk=true WHERE worktree_id='fifth';
+             DELETE FROM project_checkouts WHERE worktree_id='sixth';
+             UPDATE project_checkouts SET absolute_path=absolute_path||'-moved',exists_on_disk=true WHERE worktree_id='seventh';"
+        )?;
+        Ok(())
+    }).unwrap();
+    let status = poll();
+    assert_eq!(status.job.receipts.len(), result.job.receipts.len());
+    for target in status.targets {
+        let removed = matches!(
+            target.worktree_id.as_str(),
+            "second-checkout" | "third-checkout"
+        );
+        assert_eq!(target.fully_removed, removed);
+        assert_eq!(target.receipt_id.is_some(), removed);
+    }
+    fixture.fixture.database.transaction(|connection| {
+        assert_eq!(connection.query_row("SELECT count(*) FROM project_events WHERE kind='checkout_removed'", [], |row| row.get::<_,i64>(0))?, 7);
+        assert_eq!(connection.query_row("SELECT count(*) FROM project_checkouts WHERE worktree_id IN ('fourth','fifth','seventh') AND exists_on_disk", [], |row| row.get::<_,i64>(0))?, 3);
+        connection.execute("UPDATE repositories SET registered_by_uid=0 WHERE repository_id='project-alpha'", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .checkout_remove_job(request.clone(), &caller())
+            .unwrap_err()
+            .message,
+        "git_execution_owner_unverified"
+    );
+    fixture
+        .fixture
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE repositories SET registered_by_uid=$1 WHERE repository_id='project-alpha'",
+                [caller().uid],
+            )?;
+            connection.execute(
+                "DELETE FROM storage_artifacts WHERE artifact_id=$1",
+                [&result.targets[0].artifact_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .checkout_remove_job(request, &caller())
+            .unwrap_err()
+            .message,
+        "artifact_not_found"
+    );
 }
 
 // A pre-upgrade batch used separate single-checkout observations. Recreate
@@ -3605,9 +3812,7 @@ fn bind_checkout_build(
     }).unwrap();
 }
 
-#[test]
-#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
-fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_removed_bytes() {
+fn check_cleanup_projection(reconciled: bool) {
     let fixture = CheckoutFixture::new();
     let first = fixture.plan();
     let template = fixture.storage.stored_plan(&first.plan_id).unwrap().records[0].clone();
@@ -3617,9 +3822,33 @@ fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_remo
     let inside = checkout_build_record(&fixture, &template, &inside_path, "inside-build");
     bind_checkout_build(&fixture, &external, "feature-checkout", "exclusive");
     bind_checkout_build(&fixture, &inside, "feature-checkout", "exclusive");
+    let mut row = empty_checkout(
+        "feature-checkout",
+        "project-alpha",
+        fixture.checkout.to_str().unwrap(),
+        "linked-feature".into(),
+        "source".into(),
+        "worktree",
+    );
+    row.lifecycle = "paused".into();
+    row.exists = Some(true);
+    row.branch_name = Some("feature".into());
+    row.task_id = Some("spec".into());
+    row.source_bytes = Some(999);
+    row.build_bytes = Some(999);
+    row.local_bytes = Some(1998);
+    row.locations = ["external-build", "inside-build"]
+        .map(|id| api::Location {
+            kind: "artifact".into(),
+            relative_path: id.into(),
+            root_kind: "build".into(),
+            allocated_bytes: None,
+            artifact_id: Some(id.into()),
+        })
+        .into();
     fixture.fixture.database.call(|connection| {
         connection.execute("INSERT INTO project_storage(project_id,repository_id,physical_repository_id,accounting_id,artifact_id,worktree_id,kind,allocated_bytes,measured_at) VALUES('product','project-alpha','project-alpha','fixture-source','','feature-checkout','source',999,'t')",[])?;
-        connection.execute("UPDATE project_checkouts SET record_json=record_json||jsonb_build_object('source_bytes',999,'build_bytes',999,'local_bytes',1998,'locations',jsonb_build_array(jsonb_build_object('kind','artifact','artifact_id','external-build'),jsonb_build_object('kind','artifact','artifact_id','inside-build'))) WHERE worktree_id='feature-checkout'",[])?;
+        connection.execute("UPDATE project_checkouts SET record_json=$1 WHERE worktree_id='feature-checkout'", [json(&row)?])?;
         Ok(())
     }).unwrap();
     let plan = fixture.plan();
@@ -3672,8 +3901,100 @@ fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_remo
         fixture.storage.job(&queued.job.job_id).unwrap().state,
         storage_api::JobState::Queued
     ));
-    let result = fixture.execute(start);
+    fixture
+        .storage
+        .execute_queued_job_for_fixture(&queued.job.job_id)
+        .unwrap();
+    // A refresh observes absence before the first status poll. Its existence
+    // flag cannot stand in for retirement and clearing nested ownership.
+    row.exists = Some(fixture.checkout.try_exists().unwrap());
+    assert_eq!(row.exists, Some(false));
+    fixture
+        .fixture
+        .database
+        .transaction(|connection| {
+            // A scan can reconcile the missing build before the status poll.
+            if reconciled {
+                connection.execute(
+                    "UPDATE storage_artifacts SET removed_at_ms=1,revision=revision+1,
+                    record_json=jsonb_set(jsonb_set(record_json,'{artifact,removed_at_ms}','1'),'{artifact,revision}',to_jsonb(revision+1))
+                    WHERE artifact_id='inside-build'", [])?;
+            }
+            crate::project::refresh::persist_checkout(
+                connection,
+                "product",
+                "project-alpha",
+                &row,
+                "t",
+                "refresh",
+            )
+        })
+        .unwrap();
+    let proof = || {
+        fixture
+            .service
+            .verified_checkout_removal("product", &queued.job.job_id, "feature-checkout")
+    };
+    assert!(
+        proof().is_err(),
+        "a refresh alone cannot authorize branch retirement"
+    );
+    let request = removal::JobReference {
+        project_id: "product".into(),
+        job_id: queued.job.job_id.clone(),
+    };
+    if reconciled {
+        // A replaced ownership binding must not be settled by old evidence.
+        let change = |statement: &str| {
+            fixture
+                .fixture
+                .database
+                .transaction(|connection| {
+                    connection.execute_batch(statement)?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        change(
+            "UPDATE project_checkout_artifacts SET bound_inode='0' WHERE artifact_id='inside-build'",
+        );
+        assert!(
+            fixture
+                .service
+                .checkout_remove_job(request.clone(), &caller())
+                .is_err()
+        );
+        assert!(proof().is_err());
+        change(
+            "UPDATE project_checkout_artifacts p SET bound_inode=s.record_json#>>'{locator,inode}' FROM storage_artifacts s WHERE p.artifact_id=s.artifact_id AND p.artifact_id='inside-build'",
+        );
+    }
+    let poll = || {
+        fixture
+            .service
+            .checkout_remove_job(request.clone(), &caller())
+            .unwrap()
+    };
+    let result = std::thread::scope(|scope| {
+        let other = scope.spawn(poll);
+        let result = poll();
+        assert!(other.join().unwrap().targets[0].fully_removed);
+        result
+    });
     assert!(result.targets[0].fully_removed, "{:?}", result.job);
+    assert!(proof().is_ok());
+    let events = fixture
+        .fixture
+        .database
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM project_events WHERE kind='checkout_removed'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(events, 1);
     assert!(external_path.join("check-report.json").is_file());
     assert!(!inside_path.exists());
     let (active_external,active_inside,bytes,projection)=fixture.fixture.database.read(|connection|Ok((
@@ -3691,14 +4012,19 @@ fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_remo
     assert_eq!(projection["local_bytes"], bytes);
     assert_eq!(projection["locations"].as_array().unwrap().len(), 1);
     assert_eq!(projection["locations"][0]["artifact_id"], "external-build");
-    assert!(
-        fixture
-            .storage
-            .record("inside-build")
-            .unwrap()
-            .artifact
-            .removed_at_ms
-            .is_some()
+    let removed_at = fixture
+        .storage
+        .record("inside-build")
+        .unwrap()
+        .artifact
+        .removed_at_ms;
+    assert_eq!(
+        removed_at,
+        Some(if reconciled {
+            1
+        } else {
+            fixture.storage.now_ms()
+        })
     );
     assert!(
         fixture
@@ -3709,7 +4035,31 @@ fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_remo
             .removed_at_ms
             .is_none()
     );
+    // A previous event cannot override a changed lifecycle or an active
+    // ownership link inside the removed copy. External links remain valid.
+    for edit in [
+        "UPDATE project_checkout_artifacts SET active=true WHERE artifact_id='inside-build'",
+        "UPDATE project_checkout_artifacts SET active=false WHERE artifact_id='inside-build';
+         UPDATE project_checkouts SET lifecycle='paused' WHERE worktree_id='feature-checkout'",
+    ] {
+        fixture
+            .fixture
+            .database
+            .transaction(|connection| {
+                connection.execute_batch(edit)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(proof().is_err());
+        assert!(!poll().targets[0].fully_removed);
+    }
+}
 
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn exact_cleanup_retains_external_outputs_freezes_ownership_and_clears_only_removed_bytes() {
+    check_cleanup_projection(true);
+    check_cleanup_projection(false);
     let shared = CheckoutFixture::new();
     let base = shared.plan();
     let template = shared.storage.stored_plan(&base.plan_id).unwrap().records[0].clone();

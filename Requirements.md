@@ -281,6 +281,12 @@ not contradict them.
   cleanup request. Report item receipts and specific reasons for every hold.
   Keep dependent groups and explicitly atomic reviews together. Ordinary
   authorized edits and file removal remain direct source operations.
+  Return removal results within the normal status request budget. Read
+  the complete current Git worktree list once for each affected store per
+  status request. Keep separate checks of each target's identity, removal
+  receipt and path. Recheck the relevant Git registration and path before
+  accepting a removal as proof for branch retirement. A recreated directory
+  or registration invalidates that target's proof.
 - **REQ-CLEANUP-03** (2026-12-17) A trusted local operator can finish a
   previously interrupted keep-data retirement of a stopped private process
   after verifying its handover. For a detached runtime with a single

@@ -82,6 +82,11 @@ pub(crate) struct CheckoutPlanData {
     pub witnesses: BTreeMap<String, String>,
 }
 
+pub(crate) struct CheckoutAbsence {
+    pub recorded: bool,
+    pub repository: model::Repository,
+}
+
 // Retirement is a storage protection even before inventory publication. Its
 // receipt need not advance the project revision or alter the checkout bytes.
 fn retained_targets(
@@ -1210,17 +1215,161 @@ impl StorageService {
         Ok(())
     }
 
-    pub(crate) fn checkout_target_absent(
+    /// Resolve only the owners of the selected removals. Independent clones
+    /// need no Git command after removal, so no archived-owner delegation is
+    /// granted here. No host inventory or prior request supplies this proof.
+    pub(crate) fn checkout_absences(
         &self,
+        project_id: &str,
+        job: &api::Job,
+        targets: &[BoundCheckout],
+    ) -> Result<BTreeMap<String, CheckoutAbsence>, ProtocolError> {
+        let mut candidates = self.checkout_candidates(project_id, job, targets)?;
+        if candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let mut repositories = BTreeMap::new();
+        let mut eligible = Vec::new();
+        for target in targets {
+            if let Some(item) = candidates.get(&target.artifact_id) {
+                repositories
+                    .entry(&item.repository.id)
+                    .or_insert_with(|| item.repository.clone());
+                eligible.push(target);
+            }
+        }
+        let context = Context {
+            repositories: repositories.into_values().collect(),
+            ..Context::default()
+        };
+        let absent = self.backend.absent_checkouts(&eligible, &context)?;
+        candidates.retain(|id, _| absent.contains(id));
+        Ok(candidates)
+    }
+
+    /// A concurrent writer may already have finalized a live absence from
+    /// the current request. Recheck the exact same durable evidence.
+    pub(crate) fn checkout_recorded(
+        &self,
+        job: &api::Job,
         target: &BoundCheckout,
+        execution_uid: u32,
     ) -> Result<bool, ProtocolError> {
-        let record = self.record(&target.artifact_id)?;
-        let mut context = self.context()?;
-        self.bind_archived_clone_owner(&mut context, &target.binding)?;
-        context
-            .checkout_removals
-            .insert(target.artifact_id.clone(), target.clone());
-        self.backend.absent(&record, &context)
+        Ok(self
+            .checkout_candidates(
+                &target.binding.project_id,
+                job,
+                std::slice::from_ref(target),
+            )?
+            .get(&target.artifact_id)
+            .is_some_and(|item| item.recorded && item.repository.execution_uid == execution_uid))
+    }
+
+    /// Refresh can observe a missing directory without retiring the checkout
+    /// or settling its nested artifacts. Only this job's transaction records
+    /// the matching event. Changed bindings never inherit that event.
+    fn checkout_candidates(
+        &self,
+        project_id: &str,
+        job: &api::Job,
+        targets: &[BoundCheckout],
+    ) -> Result<BTreeMap<String, CheckoutAbsence>, ProtocolError> {
+        let receipts = job
+            .receipts
+            .iter()
+            .filter(|item| {
+                item.status == "removed" && item.code.is_none() && item.removed_at_ms.is_some()
+            })
+            .map(|item| (item.artifact_id.as_str(), item.removed_at_ms))
+            .collect::<BTreeMap<_, _>>();
+        let mut selected = BTreeMap::new();
+        for target in targets {
+            let id = target.artifact_id.as_str();
+            if receipts.contains_key(id) && selected.insert(id, target).is_some() {
+                return Err(conflict("checkout_plan_changed"));
+            }
+        }
+        if selected.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let bindings = selected
+            .iter()
+            .map(|(id, t)| (*id, &t.binding))
+            .collect::<BTreeMap<_, _>>();
+        let input = json(&bindings)?;
+        let rows = self.database.read(|connection| {
+            let mut query = connection.prepare(
+                "WITH completed AS MATERIALIZED (
+                    SELECT DISTINCT repository_id, physical_repository_id, target_id FROM project_events
+                    WHERE project_id=$2 AND kind='checkout_removed' AND actor=$3
+                 )
+                 SELECT t.id, a.record_json, r.registered_by_uid, r.display_name,
+                        done.target_id IS NOT NULL
+                 FROM jsonb_each($1::jsonb) t(id, binding)
+                 LEFT JOIN storage_artifacts a ON a.artifact_id=t.id
+                 LEFT JOIN project_checkouts c ON c.project_id=$2 AND c.project_id=t.binding->>'project_id'
+                   AND c.worktree_id=t.binding->>'worktree_id'
+                   AND c.repository_id=t.binding->>'repository_id'
+                   AND c.physical_repository_id=t.binding->>'physical_repository_id'
+                   AND c.absolute_path=t.binding->>'path' AND c.protected_role IS NULL
+                 LEFT JOIN project_repository_memberships m
+                   ON m.project_id=c.project_id AND m.repository_id=c.repository_id
+                   AND m.physical_repository_id=c.physical_repository_id
+                 LEFT JOIN completed done ON done.repository_id=c.repository_id
+                   AND done.physical_repository_id=c.physical_repository_id AND done.target_id=c.worktree_id
+                 LEFT JOIN repositories r ON r.repository_id=m.physical_repository_id
+                   AND r.root_path=t.binding->>'canonical_path'
+                   AND ((done.target_id IS NULL AND c.revision=(t.binding->>'revision')::bigint)
+                     OR (done.target_id IS NOT NULL AND c.exists_on_disk IS FALSE AND c.lifecycle='retired'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM project_checkout_artifacts p JOIN storage_artifacts n USING(artifact_id)
+                             WHERE p.project_id=c.project_id AND p.worktree_id=c.worktree_id AND p.active
+                               AND EXISTS (SELECT 1 FROM (VALUES(n.record_json#>>'{locator,path}'),(n.record_json#>>'{locator,target}')) location(path)
+                                           WHERE path=c.absolute_path OR starts_with(path,c.absolute_path||'/')))))
+                   AND NOT EXISTS (SELECT 1 FROM project_sources s WHERE s.project_id=c.project_id
+                                   AND s.repository_id=c.repository_id AND s.primary_checkout_id=c.worktree_id)
+                   AND NOT EXISTS (SELECT 1 FROM worktrees w WHERE w.worktree_path=r.root_path
+                                   AND w.repository_id<>r.repository_id)",
+            )?;
+            Ok(query.query_map(crate::database::params![input,project_id,format!("storage:{}",job.job_id)], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<u32>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+            )))?.collect::<Result<Vec<_>, _>>()?)
+        }).map_err(db_error)?;
+        let mut result = BTreeMap::new();
+        for (id, value, uid, name, recorded) in rows {
+            let record: Record = parse(&value.ok_or_else(|| not_found("artifact_not_found"))?)?;
+            let (Some(execution_uid), Some(name)) = (uid, name) else {
+                continue;
+            };
+            let target = selected[id.as_str()];
+            let binding = &target.binding;
+            if record.artifact.artifact_id != id
+                || record.artifact.repository_id.as_ref() != Some(&binding.physical_repository_id)
+                || record.artifact.removed_at_ms != receipts[id.as_str()]
+                || !matches!(&record.locator, Locator::Directory {path, device, inode, ..}
+                    if path == &binding.path && (*device, *inode) == (target.device, target.inode))
+            {
+                continue;
+            }
+            let repository = model::Repository {
+                id: binding.physical_repository_id.clone(),
+                root: binding.canonical_path.clone(),
+                name,
+                execution_uid,
+            };
+            result.insert(
+                id,
+                CheckoutAbsence {
+                    recorded,
+                    repository,
+                },
+            );
+        }
+        Ok(result)
     }
 
     pub(super) fn checkout_job_context(
