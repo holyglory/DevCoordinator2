@@ -208,6 +208,9 @@ and timestamps to continue until null, even on a page with no outcome rows.
 When `usage.activity_page` is present, append `usage.activities` at its
 `offset` and check against `total_rows`. Otherwise the complete table repeats.
 Count shared totals once. Transport pagination preserves all categories.
+The activity rows retain operations, measured active and elapsed time, waits,
+retries, rework, token components, prices and their coverage when supplied.
+An activity can have measured work even if it has no token observations.
 The same outcome limits apply to detailed
 `performance.overview` and `performance.review` responses.
 The window is half-open, nonempty, within nonnegative signed-64-bit Unix

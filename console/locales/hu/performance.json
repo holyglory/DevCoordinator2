@@ -146,6 +146,7 @@
   "reviewRevision": "{number}. verzió",
   "verifiedDelivery": "Ellenőrzött átadás",
   "verificationPending": "Ellenőrzésre vár",
+  "timeToOutcome": "Az ellenőrzött eredményig eltelt idő",
   "label_active_agent_time": "Az ügynök aktív ideje",
   "label_elapsed_execution_time": "Eltelt végrehajtási idő",
   "label_recorded_waiting_time": "Rögzített várakozási idő",

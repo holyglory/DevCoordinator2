@@ -155,6 +155,7 @@
   "reviewRevision": "Verżjoni {number}",
   "verifiedDelivery": "Kunsinna vverifikata",
   "verificationPending": "Qed tistenna l-verifika",
+  "timeToOutcome": "Żmien sa riżultat ivverifikat",
   "label_active_agent_time": "Ħin attiv tal-aġent",
   "label_elapsed_execution_time": "Ħin li għadda waqt l-eżekuzzjoni",
   "label_recorded_waiting_time": "Ħin ta’ stennija rreġistrat",

@@ -234,6 +234,22 @@ separate from wall time. Repository active measurements are not allocated into
 phases or outcomes. Diagnostic operation-interval sums remain separate snapshot
 metadata and are never substituted for any union.
 
+For a rich report, join `timingByActivity` and `operationsByActivity` to
+the token and cost rows by phase and activity. Sum operation counts across
+provenance groups once. Retain activities observed only in time or operations.
+The optional `usage.activities[].timing` object gives `active_agent_ms`,
+`elapsed_execution_ms` and `recorded_wait_ms` with measured, exact and
+unknown values. The same row can include `retry_operations` and
+`rework_operations`. Missing counters stay absent. Do not sum durations
+across overlapping categories to compute time to a verified outcome.
+
+Validate a complete price against the provider quantities for each available
+component, including signed adjustments. Keep the processing tier supplied
+by the producer and use `mixed` across unlike tiers. Preserve unpriced token
+counts. When `cacheWriteUnknownObservations` is positive, neither the
+write count nor the derived uncached count is exact. Keep both unavailable
+and show any measured subtotal as partial.
+
 Cost availability reasons retain their bounded content-free labels and counts.
 A producer can return an unknown processing tier for an empty period. This is
 valid only when pricing is unavailable and there are no prices, priced

@@ -12,15 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use devcoordinator2_api::outcomes::OutcomeMeasurement;
 use devcoordinator2_api::params::{
     UsageRange, UsageRepositories as UsageRepositoriesParams,
     UsageRepository as UsageRepositoryParams,
 };
 use devcoordinator2_api::results::{
-    CoverageState, MeasuredTime, PhaseTime, ToolFamily, ToolOutcome, UsageActivity, UsageCost,
-    UsageCoverage, UsageLoading, UsageModelCost, UsageOutcome, UsageRepositories, UsageRepository,
-    UsageSemantics, UsageSeriesPoint, UsageSnapshot, UsageSourceSnapshot, UsageTime, UsageTools,
-    UsageTotals, UsageWorktree, UsageWorktreeScope,
+    CoverageState, MeasuredTime, PhaseTime, ToolFamily, ToolOutcome, UsageActivity,
+    UsageActivityTiming, UsageCost, UsageCoverage, UsageLoading, UsageModelCost, UsageOutcome,
+    UsageRepositories, UsageRepository, UsageSemantics, UsageSeriesPoint, UsageSnapshot,
+    UsageSourceSnapshot, UsageTime, UsageTools, UsageTotals, UsageWorktree, UsageWorktreeScope,
 };
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 #[cfg(test)]
@@ -171,6 +172,9 @@ struct SourceReport {
     source_snapshot: Option<devcoordinator2_api::results::UsageSourceSnapshot>,
     supplied_cost: Option<UsageCost>,
     supplied_activity_costs: BTreeMap<(String, String), UsageCost>,
+    activity_timing: BTreeMap<(String, String), UsageActivityTiming>,
+    activity_retries: BTreeMap<(String, String), Option<u64>>,
+    activity_rework: BTreeMap<(String, String), Option<u64>>,
     snapshot: Option<devcoordinator2_api::results::UsageSnapshot>,
     supplied_request_ms: Option<u64>,
     supplied_phase_ms: BTreeMap<String, u64>,
@@ -207,6 +211,34 @@ struct SourceReport {
     phase_unknown: BTreeMap<String, u64>,
     activity_costs: BTreeMap<(String, String), CostBuckets>,
     outcome_costs: BTreeMap<String, CostBuckets>,
+}
+
+// Active agent time is additive across collectors. Two positive elapsed
+// or wait unions can overlap, so their larger value is only a lower bound.
+fn merge_activity_timing(total: &mut UsageActivityTiming, other: &UsageActivityTiming) {
+    let merge = |left: &mut OutcomeMeasurement, right: &OutcomeMeasurement, additive: bool| {
+        let overlap = !additive && left.measured > 0 && right.measured > 0;
+        let value = if additive {
+            left.measured.checked_add(right.measured)
+        } else {
+            Some(left.measured.max(right.measured))
+        };
+        left.unknown = left
+            .unknown
+            .saturating_add(right.unknown)
+            .max(u64::from(overlap || value.is_none()));
+        left.exact =
+            value.filter(|_| left.exact.is_some() && right.exact.is_some() && left.unknown == 0);
+        left.measured = value.unwrap_or(u64::MAX);
+    };
+    merge(&mut total.active_agent_ms, &other.active_agent_ms, true);
+    merge(
+        &mut total.elapsed_execution_ms,
+        &other.elapsed_execution_ms,
+        false,
+    );
+    merge(&mut total.recorded_wait_ms, &other.recorded_wait_ms, false);
+    merge_counts(&mut total.unknown_reasons, &other.unknown_reasons);
 }
 
 #[derive(Default)]
@@ -1977,6 +2009,10 @@ fn combine(
             let mut prices = Vec::new();
             let mut missing_price = !failures.is_empty();
             let mut missing_operations = false;
+            let mut timing = None;
+            let mut missing_timing = !failures.is_empty();
+            let mut retry_operations = Some(0_u64);
+            let mut rework_operations = Some(0_u64);
             for (_, report) in reports {
                 if report.activities.contains_key(&key) {
                     if let Some(price) = report.supplied_activity_costs.get(&key) {
@@ -1985,7 +2021,27 @@ fn combine(
                         missing_price = true;
                     }
                     missing_operations |= !report.activity_operations.contains_key(&key);
+                    if let Some(value) = report.activity_timing.get(&key) {
+                        if let Some(total) = &mut timing {
+                            merge_activity_timing(total, value);
+                        } else {
+                            timing = Some(value.clone());
+                        }
+                    } else {
+                        missing_timing = true;
+                    }
+                    retry_operations = retry_operations.and_then(|total| {
+                        total.checked_add((*report.activity_retries.get(&key)?)?)
+                    });
+                    rework_operations = rework_operations
+                        .and_then(|total| total.checked_add((*report.activity_rework.get(&key)?)?));
                 }
+            }
+            if missing_timing && let Some(measured) = &mut timing {
+                measured.active_agent_ms.exact = None;
+                measured.elapsed_execution_ms.exact = None;
+                measured.recorded_wait_ms.exact = None;
+                increment(&mut measured.unknown_reasons, "source_timing_unavailable");
             }
             let price = match prices.as_slice() {
                 [] => activity_costs.get(&key).map(cost_from_buckets),
@@ -2003,6 +2059,11 @@ fn combine(
                     .get(&key)
                     .copied()
                     .filter(|_| !missing_operations),
+                retry_operations: retry_operations
+                    .filter(|_| !missing_operations && failures.is_empty()),
+                rework_operations: rework_operations
+                    .filter(|_| !missing_operations && failures.is_empty()),
+                timing,
                 provenance: activity_provenance
                     .iter()
                     .filter(|((p, a, _), _)| p == &phase && a == &activity)

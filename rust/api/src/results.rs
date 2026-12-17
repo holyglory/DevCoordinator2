@@ -2605,6 +2605,13 @@ pub struct UsageCost {
 }
 
 impl UsageCost {
+    pub fn priced_tier(tier: &str) -> bool {
+        matches!(
+            tier,
+            "standard" | "fast" | "flex" | "batch" | "ultrafast" | "mixed"
+        )
+    }
+
     /// Gross input includes reads and writes. Keep signed corrections, and
     /// only narrow after the complete subtraction so intermediates cannot wrap.
     pub fn uncached_input(&self) -> Option<i64> {
@@ -2620,7 +2627,7 @@ impl UsageCost {
         if self.status != "complete"
             || self.basis != "api_equivalent"
             || self.currency != "USD"
-            || !matches!(self.processing_tier.as_str(), "standard" | "mixed")
+            || !Self::priced_tier(&self.processing_tier)
             || self.unknown_tokens != 0
             || self.unknown_requests.unwrap_or(0) != 0
             || self.unknown_observations.unwrap_or(0) != 0
@@ -2688,9 +2695,32 @@ pub struct UsageActivity {
     pub total_tokens: u64,
     pub share: Option<f64>,
     pub operations: Option<u64>,
+    /// Observed operation links. Absence means the producer did not supply
+    /// that breakdown, and a recorded zero does not rule out unlinked work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_operations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_operations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<UsageActivityTiming>,
     pub provenance: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "UsageCost::is_empty")]
     pub cost: UsageCost,
+}
+
+/// Time measured for this repository category only. Different categories
+/// may overlap. Their durations cannot be added to recover time to outcome.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageActivityTiming {
+    /// Sum of independently measured agent activity.
+    pub active_agent_ms: crate::outcomes::OutcomeMeasurement,
+    /// Union of execution intervals. Overlapping source unions have no exact total.
+    pub elapsed_execution_ms: crate::outcomes::OutcomeMeasurement,
+    /// Union of observed waits. Unobserved waits have no exact duration.
+    pub recorded_wait_ms: crate::outcomes::OutcomeMeasurement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_reasons: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

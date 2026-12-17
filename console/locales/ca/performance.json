@@ -149,6 +149,7 @@
   "reviewRevision": "Revisió {number}",
   "verifiedDelivery": "Lliurament verificat",
   "verificationPending": "Verificació pendent",
+  "timeToOutcome": "Temps fins al resultat verificat",
   "label_active_agent_time": "Temps d’activitat de l’agent",
   "label_elapsed_execution_time": "Temps d’execució transcorregut",
   "label_recorded_waiting_time": "Temps d’espera registrat",

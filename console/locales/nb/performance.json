@@ -146,6 +146,7 @@
   "reviewRevision": "Versjon {number}",
   "verifiedDelivery": "Leveranse bekreftet",
   "verificationPending": "Venter på bekreftelse",
+  "timeToOutcome": "Tid til verifisert resultat",
   "label_active_agent_time": "Agentens aktive tid",
   "label_elapsed_execution_time": "Medgått kjøretid",
   "label_recorded_waiting_time": "Registrert ventetid",

@@ -149,6 +149,7 @@
   "reviewRevision": "Տարբերակ {number}",
   "verifiedDelivery": "Առաքումը ստուգված է",
   "verificationPending": "Սպասում է ստուգման",
+  "timeToOutcome": "Մինչև ստուգված արդյունքը տևած ժամանակը",
   "label_active_agent_time": "Գործակալի ակտիվ աշխատանքի ժամանակը",
   "label_elapsed_execution_time": "Կատարման տևողություն",
   "label_recorded_waiting_time": "Գրանցված սպասման ժամանակ",

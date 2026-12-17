@@ -149,6 +149,7 @@
   "reviewRevision": "Versiya {number}",
   "verifiedDelivery": "Çatdırılma təsdiqləndi",
   "verificationPending": "Yoxlama gözlənilir",
+  "timeToOutcome": "Təsdiqlənmiş nəticəyədək vaxt",
   "label_active_agent_time": "Agentin aktiv iş vaxtı",
   "label_elapsed_execution_time": "İcra müddəti",
   "label_recorded_waiting_time": "Qeydə alınmış gözləmə müddəti",

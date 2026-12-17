@@ -59245,11 +59245,38 @@
                 },
                 "type": "object"
               },
+              "retry_operations": {
+                "description": "Observed operation links. Absence means the producer did not supply\nthat breakdown, and a recorded zero does not rule out unlinked work.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "rework_operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "share": {
                 "format": "double",
                 "type": [
                   "number",
                   "null"
+                ]
+              },
+              "timing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageActivityTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "total_tokens": {
@@ -59263,6 +59290,38 @@
               "activity",
               "total_tokens",
               "provenance"
+            ],
+            "type": "object"
+          },
+          "UsageActivityTiming": {
+            "additionalProperties": false,
+            "description": "Time measured for this repository category only. Different categories\nmay overlap. Their durations cannot be added to recover time to outcome.",
+            "properties": {
+              "active_agent_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Sum of independently measured agent activity."
+              },
+              "elapsed_execution_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of execution intervals. Overlapping source unions have no exact total."
+              },
+              "recorded_wait_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of observed waits. Unobserved waits have no exact duration."
+              },
+              "unknown_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "active_agent_ms",
+              "elapsed_execution_ms",
+              "recorded_wait_ms"
             ],
             "type": "object"
           },
@@ -61559,11 +61618,38 @@
                 },
                 "type": "object"
               },
+              "retry_operations": {
+                "description": "Observed operation links. Absence means the producer did not supply\nthat breakdown, and a recorded zero does not rule out unlinked work.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "rework_operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "share": {
                 "format": "double",
                 "type": [
                   "number",
                   "null"
+                ]
+              },
+              "timing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageActivityTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "total_tokens": {
@@ -61577,6 +61663,38 @@
               "activity",
               "total_tokens",
               "provenance"
+            ],
+            "type": "object"
+          },
+          "UsageActivityTiming": {
+            "additionalProperties": false,
+            "description": "Time measured for this repository category only. Different categories\nmay overlap. Their durations cannot be added to recover time to outcome.",
+            "properties": {
+              "active_agent_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Sum of independently measured agent activity."
+              },
+              "elapsed_execution_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of execution intervals. Overlapping source unions have no exact total."
+              },
+              "recorded_wait_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of observed waits. Unobserved waits have no exact duration."
+              },
+              "unknown_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "active_agent_ms",
+              "elapsed_execution_ms",
+              "recorded_wait_ms"
             ],
             "type": "object"
           },
@@ -64244,11 +64362,38 @@
                 },
                 "type": "object"
               },
+              "retry_operations": {
+                "description": "Observed operation links. Absence means the producer did not supply\nthat breakdown, and a recorded zero does not rule out unlinked work.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "rework_operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "share": {
                 "format": "double",
                 "type": [
                   "number",
                   "null"
+                ]
+              },
+              "timing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageActivityTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "total_tokens": {
@@ -64262,6 +64407,38 @@
               "activity",
               "total_tokens",
               "provenance"
+            ],
+            "type": "object"
+          },
+          "UsageActivityTiming": {
+            "additionalProperties": false,
+            "description": "Time measured for this repository category only. Different categories\nmay overlap. Their durations cannot be added to recover time to outcome.",
+            "properties": {
+              "active_agent_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Sum of independently measured agent activity."
+              },
+              "elapsed_execution_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of execution intervals. Overlapping source unions have no exact total."
+              },
+              "recorded_wait_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of observed waits. Unobserved waits have no exact duration."
+              },
+              "unknown_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "active_agent_ms",
+              "elapsed_execution_ms",
+              "recorded_wait_ms"
             ],
             "type": "object"
           },
@@ -69738,6 +69915,34 @@
             ],
             "type": "object"
           },
+          "OutcomeMeasurement": {
+            "description": "A measured token or millisecond quantity. `unknown` counts missing/incomplete\nobservations or intervals, not an estimate of the missing quantity.",
+            "properties": {
+              "exact": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "measured": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unknown": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "measured",
+              "unknown"
+            ],
+            "type": "object"
+          },
           "PhaseTime": {
             "additionalProperties": false,
             "properties": {
@@ -69907,11 +70112,38 @@
                 },
                 "type": "object"
               },
+              "retry_operations": {
+                "description": "Observed operation links. Absence means the producer did not supply\nthat breakdown, and a recorded zero does not rule out unlinked work.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "rework_operations": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "share": {
                 "format": "double",
                 "type": [
                   "number",
                   "null"
+                ]
+              },
+              "timing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/UsageActivityTiming"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "total_tokens": {
@@ -69925,6 +70157,38 @@
               "activity",
               "total_tokens",
               "provenance"
+            ],
+            "type": "object"
+          },
+          "UsageActivityTiming": {
+            "additionalProperties": false,
+            "description": "Time measured for this repository category only. Different categories\nmay overlap. Their durations cannot be added to recover time to outcome.",
+            "properties": {
+              "active_agent_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Sum of independently measured agent activity."
+              },
+              "elapsed_execution_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of execution intervals. Overlapping source unions have no exact total."
+              },
+              "recorded_wait_ms": {
+                "$ref": "#/$defs/OutcomeMeasurement",
+                "description": "Union of observed waits. Unobserved waits have no exact duration."
+              },
+              "unknown_reasons": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "active_agent_ms",
+              "elapsed_execution_ms",
+              "recorded_wait_ms"
             ],
             "type": "object"
           },

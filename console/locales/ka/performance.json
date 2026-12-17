@@ -146,6 +146,7 @@
   "reviewRevision": "ვერსია {number}",
   "verifiedDelivery": "მიწოდება დადასტურებულია",
   "verificationPending": "ელოდება შემოწმებას",
+  "timeToOutcome": "დრო შედეგის გადამოწმებამდე",
   "label_active_agent_time": "აგენტის აქტიური მუშაობის დრო",
   "label_elapsed_execution_time": "შესრულების ხანგრძლივობა",
   "label_recorded_waiting_time": "აღრიცხული ლოდინის დრო",

@@ -96,6 +96,10 @@ struct WireSourceCost {
     output_tokens: i64,
     reasoning_tokens: i64,
     provider_total_tokens: u64,
+    #[serde(default)]
+    cache_write_unknown_observations: u64,
+    #[serde(default)]
+    unknown_tokens: u64,
     priced_observations: u64,
     unknown_observations: u64,
     rate_card_refs: Vec<String>,
@@ -105,7 +109,16 @@ struct WireSourceCost {
 
 impl<'de> Deserialize<'de> for SourceCost {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = WireSourceCost::deserialize(deserializer)?;
+        let mut value = WireSourceCost::deserialize(deserializer)?;
+        if value.cache_write_unknown_observations > 0 {
+            value.unavailable_reasons.insert(
+                "cache_write_tokens_unknown".into(),
+                value.cache_write_unknown_observations,
+            );
+            if value.status == "complete" {
+                value.status = "partial".into();
+            }
+        }
         // Check the original shape before decoding inexact zeroes into
         // missing prices or dropping the separate reasoning component.
         let has_component_prices = value.input_usd_micros.is_some()
@@ -146,6 +159,8 @@ impl<'de> Deserialize<'de> for SourceCost {
             output_tokens: value.output_tokens,
             reasoning_tokens: value.reasoning_tokens,
             provider_total_tokens: value.provider_total_tokens,
+            cache_write_unknown_observations: value.cache_write_unknown_observations,
+            unknown_tokens: value.unknown_tokens,
             priced_observations: value.priced_observations,
             unknown_observations: value.unknown_observations,
             rate_card_refs: value.rate_card_refs,

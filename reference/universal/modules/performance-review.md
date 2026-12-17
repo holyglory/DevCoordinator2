@@ -68,8 +68,8 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
   Never charge gross input alongside its subsets or add reasoning twice.
 - Use the producer's official API-equivalent USD estimate for each model,
   processing tier, context tier and effective date. Multiply each disjoint
-  component by its own official rate per million tokens, divide by a million
-  and sum before rounding. Report the rate references and priced and unpriced
+  component by its rate per million tokens, divide by a million and use
+  the producer's rounding. Report rate references and priced and unpriced
   coverage. Preserve measured zeroes and partial subtotals. Leave unknown
   amounts unpriced. Subscription spend, raw token counts and guessed rates
   cannot substitute for official API cost.

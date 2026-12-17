@@ -638,6 +638,8 @@ impl HeadlineSummary {
                 provider_tokens: tokens,
                 provider_token_hours: r.provider_token_hours,
                 provider_tokens_by_activity: Vec::new(),
+                timing_by_activity: None,
+                operations_by_activity: None,
                 measured_execution_interval_sum_ms: None,
                 cost: None,
                 worktrees: Vec::new(),
@@ -689,6 +691,8 @@ pub(super) struct Report {
     pub provider_tokens: Vec<Token>,
     provider_token_hours: Option<Vec<ProviderTokenHour>>,
     pub provider_tokens_by_activity: Vec<Activity>,
+    timing_by_activity: Option<Vec<TimedActivity>>,
+    operations_by_activity: Option<Vec<OperationActivity>>,
     #[serde(default)]
     pub measured_execution_interval_sum_ms: Option<u64>,
     #[serde(default)]
@@ -759,6 +763,8 @@ pub(super) struct SourceCost {
     pub output_tokens: i64,
     pub reasoning_tokens: i64,
     pub provider_total_tokens: u64,
+    pub cache_write_unknown_observations: u64,
+    pub unknown_tokens: u64,
     pub priced_observations: u64,
     pub unknown_observations: u64,
     pub rate_card_refs: Vec<String>,
@@ -767,6 +773,7 @@ pub(super) struct SourceCost {
 
 impl SourceCost {
     fn usage_cost(&self) -> UsageCost {
+        let writes_known = self.cache_write_unknown_observations == 0;
         UsageCost {
             status: self.status.clone(),
             basis: self.basis.clone(),
@@ -782,12 +789,12 @@ impl SourceCost {
             output_usd_micros: self.output_usd_micros,
             input_tokens: Some(self.input_tokens),
             cached_input_tokens: Some(self.cached_input_tokens),
-            cache_write_tokens: Some(self.cache_write_tokens),
-            uncached_input_tokens: Some(self.uncached_input_tokens),
+            cache_write_tokens: writes_known.then_some(self.cache_write_tokens),
+            uncached_input_tokens: writes_known.then_some(self.uncached_input_tokens),
             output_tokens: Some(self.output_tokens),
             reasoning_tokens: Some(self.reasoning_tokens),
             unknown_requests: None,
-            unknown_tokens: 0,
+            unknown_tokens: self.unknown_tokens,
             unknown_observations: Some(self.unknown_observations),
             rate_card_ref: self.rate_card_refs.first().cloned(),
             rate_card_refs: self.rate_card_refs.clone(),
@@ -923,6 +930,110 @@ pub(super) struct Activity {
     pub measured_tokens: u64,
     pub exact_tokens: Option<u64>,
     pub unknown_observations: u64,
+}
+
+#[derive(Clone, Deserialize)]
+struct TimedActivity {
+    phase: Option<String>,
+    activity: Option<String>,
+    timing: ActivityTimes,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityTimes {
+    active_ms: OutcomeMeasurement,
+    elapsed_ms: OutcomeMeasurement,
+    wait_ms: OutcomeMeasurement,
+    #[serde(default)]
+    unknown_reasons: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationActivity {
+    phase: Option<String>,
+    activity: Option<String>,
+    count: u64,
+    retry_operations: Option<u64>,
+    rework_operations: Option<u64>,
+}
+
+impl Report {
+    fn activity_effort(&self, result: &mut SourceReport) {
+        let category = |phase: &Option<String>, activity: &Option<String>| {
+            (
+                safe_phase(phase.as_deref().unwrap_or_default()),
+                safe_label(activity.as_deref().unwrap_or_default()),
+            )
+        };
+        for row in self.timing_by_activity.as_deref().unwrap_or_default() {
+            let key = category(&row.phase, &row.activity);
+            result.evidence = true;
+            result.activities.entry(key.clone()).or_default();
+            let mut timing = UsageActivityTiming {
+                active_agent_ms: row.timing.active_ms.clone(),
+                elapsed_execution_ms: row.timing.elapsed_ms.clone(),
+                recorded_wait_ms: row.timing.wait_ms.clone(),
+                unknown_reasons: BTreeMap::new(),
+            };
+            for value in [
+                &mut timing.active_agent_ms,
+                &mut timing.elapsed_execution_ms,
+                &mut timing.recorded_wait_ms,
+            ] {
+                value.exact = value
+                    .exact
+                    .filter(|&exact| exact == value.measured && value.unknown == 0);
+            }
+            for (reason, count) in &row.timing.unknown_reasons {
+                // Producer keys are "operation_kind:reason". Keep only
+                // content-free labels, never arbitrary collector text.
+                let reason = reason.split_once(':').map_or_else(
+                    || safe_label(reason),
+                    |(kind, name)| format!("{}:{}", safe_label(kind), safe_label(name)),
+                );
+                let value = timing.unknown_reasons.entry(reason).or_default();
+                *value = value.saturating_add(*count);
+            }
+            result
+                .activity_timing
+                .entry(key)
+                .and_modify(|previous| merge_activity_timing(previous, &timing))
+                .or_insert(timing);
+        }
+
+        // The operation projection is partitioned by provenance. Its counts
+        // describe the same operations as the review rows, never extra work.
+        let mut operations = BTreeMap::new();
+        for row in self.operations_by_activity.as_deref().unwrap_or_default() {
+            let key = category(&row.phase, &row.activity);
+            result.evidence |= row.count > 0;
+            result.activities.entry(key.clone()).or_default();
+            let count = operations.entry(key.clone()).or_insert(0_u64);
+            *count = count.saturating_add(row.count);
+            for (map, value) in [
+                (&mut result.activity_retries, row.retry_operations),
+                (&mut result.activity_rework, row.rework_operations),
+            ] {
+                let total = map.entry(key.clone()).or_insert(Some(0));
+                *total = total.and_then(|total| total.checked_add(value?));
+            }
+        }
+        for (key, count) in operations {
+            if result
+                .activity_operations
+                .get(&key)
+                .is_some_and(|existing| *existing != count)
+            {
+                result.activity_retries.remove(&key);
+                result.activity_rework.remove(&key);
+                increment(&mut result.coverage_events, "activity_operation_mismatch");
+            } else {
+                result.activity_operations.insert(key, count);
+            }
+        }
+    }
 }
 
 impl CollectorApi {
@@ -2229,7 +2340,7 @@ fn validate_projection(
     }
     if let Some(cost) = &summary.report.cost {
         let valid_tier = match cost.processing_tier.as_str() {
-            "standard" | "mixed" => true,
+            tier if UsageCost::priced_tier(tier) => true,
             "unknown" => {
                 cost.status == "unavailable"
                     && cost.estimated_usd_micros.is_none()
@@ -2492,6 +2603,7 @@ impl Summary {
                 *count = count.saturating_add(family.count);
             }
         }
+        r.activity_effort(&mut result);
         // The caller checks coverage before accepting filtered results.
         // A repository total alone cannot stand in for a worktree subset.
         let _ = (worktree_keys, include_unassigned);
@@ -2566,18 +2678,16 @@ impl Summary {
 /// Never add a producer estimate and a local estimate of the same source.
 /// Missing components remain unknown and make the combined valuation partial.
 pub(super) fn merge_costs(costs: &[UsageCost], source_gaps: bool) -> UsageCost {
+    let tier = costs
+        .first()
+        .map_or("unknown", |cost| cost.processing_tier.as_str());
     let mut result = UsageCost {
         basis: "api_equivalent".into(),
         currency: "USD".into(),
-        processing_tier: if costs.iter().any(|cost| cost.processing_tier == "mixed")
-            || (costs.iter().any(|cost| cost.processing_tier == "standard")
-                && costs.iter().any(|cost| cost.processing_tier == "unknown"))
-        {
+        processing_tier: if costs.iter().any(|cost| cost.processing_tier != tier) {
             "mixed".into()
-        } else if !costs.is_empty() && costs.iter().all(|cost| cost.processing_tier == "unknown") {
-            "unknown".into()
         } else {
-            "standard".into()
+            tier.into()
         },
         ..Default::default()
     };

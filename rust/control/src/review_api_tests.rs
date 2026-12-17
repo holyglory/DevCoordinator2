@@ -720,6 +720,27 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
                 value["review"]["outcomes"]["unattributed"]["elapsedExecutionMs"] =
                     json!({"measured":elapsed,"exact":exact,"unknown":unknown_elapsed});
                 value["report"]["measuredExecutionIntervalSumMs"] = json!(9_000);
+                value["report"]["timingByActivity"] = json!([
+                    {"phase":"implementation","activity":"coding","timing":{
+                        "activeMs":{"measured":wall*2,"exact":(unknown_wall == 0).then_some(wall*2),"unknown":unknown_wall},
+                        "elapsedMs":{"measured":elapsed,"exact":exact,"unknown":unknown_elapsed},
+                        "waitMs":{"measured":elapsed/10,"exact":exact.map(|ms| ms/10),"unknown":unknown_elapsed},
+                        "unknownReasons":{}
+                    }},
+                    {"phase":"testing","activity":"integration_testing","timing":{
+                        "activeMs":{"measured":0,"exact":null,"unknown":0},
+                        "elapsedMs":{"measured":0,"exact":null,"unknown":0},
+                        "waitMs":{"measured":21,"exact":null,"unknown":1},
+                        "unknownReasons":{"wait:missing_end":1}
+                    }}
+                ]);
+                value["report"]["operationsByActivity"] = json!([
+                    {"phase":"implementation","activity":"coding","provenance":"declared",
+                        "count":1,"retryOperations":1,"reworkOperations":0,"measuredIntervalSumMs":9_000},
+                    {"phase":"implementation","activity":"coding","provenance":"inferred",
+                        "count":1,"retryOperations":0,"reworkOperations":1,"measuredIntervalSumMs":9_000}
+                ]);
+                value["review"]["activities"][0]["operations"] = json!(2);
                 value
             }));
         }
@@ -787,6 +808,45 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
         assert_eq!(measured.measured, expected_elapsed);
         assert_eq!(measured.exact, expected_exact);
         assert_eq!(measured.unknown, expected_unknown);
+        assert_eq!(prepared.usage.activities.len(), 2);
+        let coding = &prepared.usage.activities[0];
+        let collectors = sources.len() as u64;
+        assert_eq!(coding.activity, "coding");
+        assert_eq!(coding.operations, Some(2 * collectors));
+        assert_eq!(coding.retry_operations, Some(collectors));
+        assert_eq!(coding.rework_operations, Some(collectors));
+        let timing = coding.timing.as_ref().unwrap();
+        assert_eq!(timing.elapsed_execution_ms, *measured);
+        assert_eq!(
+            timing.active_agent_ms.measured,
+            sources.iter().map(|s| s.0 * 2).sum::<u64>()
+        );
+        assert_eq!(
+            timing.active_agent_ms.exact,
+            sources
+                .iter()
+                .all(|s| s.1 == 0)
+                .then_some(timing.active_agent_ms.measured)
+        );
+        assert_eq!(timing.recorded_wait_ms.measured, expected_elapsed / 10);
+        assert_eq!(
+            timing.recorded_wait_ms.exact,
+            expected_exact.map(|ms| ms / 10)
+        );
+        assert_eq!(timing.recorded_wait_ms.unknown, expected_unknown);
+        let wait_only = &prepared.usage.activities[1];
+        assert_eq!(wait_only.total_tokens, 0);
+        assert_eq!(wait_only.activity, "integration_testing");
+        assert_eq!(wait_only.operations, None);
+        assert_eq!(wait_only.retry_operations, None);
+        assert_eq!(wait_only.rework_operations, None);
+        let timing = wait_only.timing.as_ref().unwrap();
+        assert_eq!(timing.active_agent_ms.exact, None);
+        assert_eq!(timing.elapsed_execution_ms.exact, None);
+        assert_eq!(timing.recorded_wait_ms.measured, 21);
+        assert_eq!(timing.recorded_wait_ms.unknown, collectors);
+        assert_eq!(timing.recorded_wait_ms.exact, None);
+        assert_eq!(timing.unknown_reasons["wait:missing_end"], collectors);
         assert!(
             prepared
                 .usage
@@ -799,6 +859,10 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
         let performance = plane.execute("performance.overview", json!({
             "repository_id":"project-alpha","window_start_ms":START,"window_end_ms":START + WEEK
         }), &Caller { work: None, ..caller() }).unwrap();
+        assert_eq!(
+            performance["usage"]["activities"],
+            serde_json::to_value(&prepared.usage.activities).unwrap()
+        );
         assert_eq!(
             performance["usage"]["time"]["execution_wall"]["measured_ms"],
             expected_wall
@@ -1060,6 +1124,9 @@ fn activity_response(params: &Value, count: usize) -> Value {
             total_tokens: 20,
             share: None,
             operations: None,
+            retry_operations: None,
+            rework_operations: None,
+            timing: None,
             provenance: [("declared".into(), 20)].into(),
             cost: UsageCost::default(),
         })
@@ -1209,6 +1276,9 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
                 && activity.cost.estimated_usd_micros.is_none())
     );
     for activity in &usage.activities {
+        assert!(activity.timing.is_none());
+        assert_eq!(activity.retry_operations, None);
+        assert_eq!(activity.rework_operations, None);
         if activity.phase == "planning" && activity.activity == "coding" {
             assert_eq!(activity.operations, Some(2));
             assert_eq!(activity.cost.input_tokens, Some(17));

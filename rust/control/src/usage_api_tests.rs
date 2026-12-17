@@ -927,6 +927,35 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     priced["report"]["cost"]["unknownObservations"] = json!(0);
     let complete: Summary = serde_json::from_value(priced.clone()).unwrap();
     validate(&complete, Some(KEY), 10, 20).unwrap();
+    let standard = complete.report.cost.as_ref().unwrap().usage_cost();
+    for tier in ["fast", "flex", "batch", "ultrafast"] {
+        let mut alternate = priced.clone();
+        alternate["report"]["cost"]["processingTier"] = json!(tier);
+        let alternate: Summary = serde_json::from_value(alternate).unwrap();
+        validate(&alternate, Some(KEY), 10, 20).unwrap();
+        let price = alternate.report.cost.unwrap().usage_cost();
+        assert_eq!(price.comparable_api_cost(), Some(2));
+        assert_eq!(
+            merge_costs(std::slice::from_ref(&price), false).processing_tier,
+            tier
+        );
+        assert_eq!(
+            merge_costs(&[price, standard.clone()], false).processing_tier,
+            "mixed"
+        );
+    }
+    let mut missing = priced.clone();
+    missing["report"]["cost"]["cacheWriteUnknownObservations"] = json!(1);
+    missing["report"]["cost"]["unknownTokens"] = json!(25);
+    let missing: Summary = serde_json::from_value(missing).unwrap();
+    validate(&missing, Some(KEY), 10, 20).unwrap();
+    let subtotal = missing.report.cost.unwrap().usage_cost();
+    assert_eq!(subtotal.unknown_tokens, 25);
+    assert_eq!(subtotal.estimated_usd_micros, Some(2));
+    assert_eq!(subtotal.status, "partial");
+    assert_eq!(subtotal.cache_write_tokens, None);
+    assert_eq!(subtotal.uncached_input_tokens, None);
+    assert_eq!(subtotal.comparable_api_cost(), None);
     for (field, bad) in [
         ("inputTokens", 134),
         ("cachedInputTokens", 4),
