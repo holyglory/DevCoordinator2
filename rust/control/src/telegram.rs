@@ -10,7 +10,7 @@ use std::ffi::CString;
 use std::future::Future;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -930,12 +930,14 @@ impl TelegramService {
             let mut output = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&path)
                 .or_else(|error| {
                     if error.kind() == std::io::ErrorKind::AlreadyExists {
                         std::fs::OpenOptions::new()
                             .write(true)
                             .truncate(true)
+                            .custom_flags(libc::O_NOFOLLOW)
                             .open(&path)
                     } else {
                         Err(error)
