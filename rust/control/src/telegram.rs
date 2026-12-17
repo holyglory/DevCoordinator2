@@ -6,8 +6,10 @@
 //! lifecycle status are deliberately content-free.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
 use std::future::Future;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -870,6 +872,7 @@ impl TelegramService {
     pub async fn download_agent_media(
         &self,
         message: &TelegramAgentMessage,
+        owner_uid: u32,
     ) -> Result<Vec<TelegramAgentMediaFile>, ProtocolError> {
         let Some(http) = self.inner.http.as_ref() else {
             return Ok(Vec::new());
@@ -886,6 +889,7 @@ impl TelegramService {
                 "Telegram media storage is unavailable.",
             ));
         }
+        ensure_private_owner(media_dir, owner_uid)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -947,6 +951,7 @@ impl TelegramService {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             }
+            ensure_private_owner(&path, owner_uid)?;
             files.push(TelegramAgentMediaFile {
                 kind: media.kind.clone(),
                 content_type: media.content_type.clone(),
@@ -1664,6 +1669,25 @@ fn read_private_token(path: &Path) -> Option<String> {
         return None;
     }
     Some(token.into())
+}
+
+fn ensure_private_owner(path: &Path, owner_uid: u32) -> Result<(), ProtocolError> {
+    if owner_uid == 0 || !path.is_absolute() {
+        return Err(telegram_unavailable(
+            "Telegram media storage is unavailable.",
+        ));
+    }
+    let path_bytes = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
+    // SAFETY: path_bytes is a NUL-terminated path owned for this call and the
+    // uid is validated as a non-root configured provider account.
+    let status = unsafe { libc::chown(path_bytes.as_ptr(), owner_uid, u32::MAX) };
+    if status != 0 {
+        return Err(telegram_unavailable(
+            "Telegram media storage is unavailable.",
+        ));
+    }
+    Ok(())
 }
 
 fn telegram_chat_row(row: &crate::database::Row<'_>) -> crate::database::Result<TelegramChat> {

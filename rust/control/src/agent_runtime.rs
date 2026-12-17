@@ -175,7 +175,10 @@ impl AgentRuntime {
                 Some(&format!("telegram:{}", message.update_id)),
             )?;
         }
-        let files = self.telegram.download_agent_media(&message).await?;
+        let files = self
+            .telegram
+            .download_agent_media(&message, settings.execution_uid)
+            .await?;
         let prompt = telegram_prompt(&message, &files);
         match self.run_turn(settings, session, prompt).await {
             Ok(turn) => {
