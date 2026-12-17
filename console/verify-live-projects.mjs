@@ -88,8 +88,11 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
             outcomes.textContent.includes(t('usage.tool_calls_da5122')) && outcomes.textContent.includes(number(input.calls)));
       }
       const values = [...outcomes.querySelectorAll('.usage-outcomes > div:not(.usage-outcome-total)')];
+      // The Console keeps new producer outcome names visible until they have
+      // a translation. Verify their exact text and count alongside known labels.
+      const localized = new Set(['completed', 'failed', 'interrupted', 'rejected', 'unknown']);
       return values.length === input.outcomes.length && input.outcomes.every(({outcome, count}) =>
-        values.some(row => row.firstElementChild.textContent === t('usage.tool_' + outcome)
+        values.some(row => row.firstElementChild.textContent === (localized.has(outcome) ? t('usage.tool_' + outcome) : outcome)
           && row.querySelector('strong').textContent === number(count)));
     }, {durations:[data.time.request_to_delivery, data.time.execution_wall, data.time.summed_agent_active],
       calls:data.totals.tool_calls, outcomes:data.tools.outcomes});
