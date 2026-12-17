@@ -104,6 +104,22 @@ struct LocalBranch {
     upstream: Option<String>,
 }
 impl ProjectService {
+    // The existing maintenance lease persists only the rotation position.
+    // Each job owns its independent observation cursor and request aliases.
+    pub(crate) fn refresh_checkpoint(&self) -> Option<String> {
+        self.last_refresh_project
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_refresh_checkpoint(&self, project: Option<String>) {
+        *self
+            .last_refresh_project
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = project;
+    }
+
     pub fn refresh_step(&self, budget: &mut Budget) -> JobResult {
         let result = self.refresh_one(budget);
         match result {
@@ -131,11 +147,49 @@ impl ProjectService {
         if self.run_commit_job(budget)? {
             return Ok(1);
         }
-        let pending=self.database.transaction(|c|{
-            let row=c.query_row("SELECT job_id,project_id,authorized_repositories::text,include_remote,actor,cursor FROM project_jobs WHERE kind='refresh' AND state IN('queued','running') ORDER BY queued_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?))).optional()?;
-            let Some((id,project,physical,remote,actor,cursor))=row else{return Ok(None);};
-            c.execute("UPDATE project_jobs SET state='running',started_at=coalesce(started_at,$2),revision=revision+1 WHERE job_id=$1",params![id,timestamp()])?;
-            Ok(Some(Pending{id,project,physical:from_json(&physical)?,remote,actor,cursor:cursor.as_deref().map(from_json).transpose()?.unwrap_or_default()}))
+        // Choose one head per project before skipping locked rows, so a lock
+        // can never start a second refresh of the same observations. Start
+        // FIFO, then visit the next project in ID order, wrapping at the end.
+        const NEXT_REFRESH: &str = "
+            WITH heads AS (
+                SELECT DISTINCT ON (project_id) job_id
+                FROM project_jobs WHERE kind='refresh' AND state IN ('queued','running')
+                ORDER BY project_id, (state='running') DESC, queued_at, job_id
+            )
+            SELECT j.job_id, j.project_id, j.authorized_repositories::text, j.include_remote, j.actor, j.cursor
+            FROM heads JOIN project_jobs j USING (job_id)
+            WHERE j.kind='refresh' AND j.state IN ('queued','running')
+            ORDER BY j.project_id <= $1, CASE WHEN $1 IS NOT NULL THEN j.project_id END,
+                     j.queued_at, j.job_id
+            LIMIT 1 FOR UPDATE OF j SKIP LOCKED";
+        let pending = self.database.transaction(|c| {
+            let row = c.query_row(NEXT_REFRESH, params![self.refresh_checkpoint()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            }).optional()?;
+            // Yield even on retry, without advancing the failing job's scan.
+            self.set_refresh_checkpoint(row.as_ref().map(|(_, project, ..)| project.clone()));
+            let Some((id, project, physical, remote, actor, cursor)) = row else {
+                return Ok(None);
+            };
+            c.execute(
+                "UPDATE project_jobs SET state='running',started_at=coalesce(started_at,$2),revision=revision+1 WHERE job_id=$1",
+                params![id, timestamp()],
+            )?;
+            Ok(Some(Pending {
+                id,
+                project,
+                physical: from_json(&physical)?,
+                remote,
+                actor,
+                cursor: cursor.as_deref().map(from_json).transpose()?.unwrap_or_default(),
+            }))
         }).map_err(database_error)?;
         let Some(mut p) = pending else {
             return Ok(0);

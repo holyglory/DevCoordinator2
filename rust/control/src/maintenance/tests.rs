@@ -7,6 +7,24 @@ use crate::{
 use devcoordinator2_api::{ClientContext, ResponseEnvelope};
 use std::sync::mpsc;
 
+impl Scheduler {
+    // Trigger one real periodic visit without a wall-clock race. Explicit
+    // submissions discard the checkpoint on completion, unlike periodic jobs.
+    pub(crate) fn visit_periodic(&self, spec: &PeriodicJob) -> JobResult {
+        self.enqueue(
+            spec.job.clone(),
+            Budget::new(spec.budget, spec.max_rows, spec.max_bytes),
+            None,
+            Some(spec.interval),
+            true,
+        )
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+    }
+}
+
 // This extends the existing real PostgreSQL/service fixture through the actual
 // Unix transport: saturating maintenance must not delay a planning mutation or
 // its read-back. No fake persistence or daemon executor is substituted.

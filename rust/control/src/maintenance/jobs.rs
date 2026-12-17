@@ -58,6 +58,7 @@ impl Job for ServiceJob {
         match self.kind {
             Kind::TelegramPoll => Some(self.plane.telegram().update_cursor()),
             Kind::StorageHealth => Some(self.plane.health().sampler().storage_cursor()),
+            Kind::Projects => self.plane.project().refresh_checkpoint(),
             _ => None,
         }
     }
@@ -149,7 +150,11 @@ impl Job for ServiceJob {
                     ));
                 }
                 Kind::Reviews => self.plane.deliver_review_reminders()?,
-                Kind::Projects => return Ok(self.plane.project().refresh_step(budget)),
+                Kind::Projects => {
+                    let project = self.plane.project();
+                    project.set_refresh_checkpoint(cursor);
+                    return Ok(project.refresh_step(budget));
+                }
                 Kind::Capabilities => self.plane.refresh_agent_capabilities()?,
                 Kind::TelegramPoll | Kind::TelegramDeliver => {
                     let poll = matches!(self.kind, Kind::TelegramPoll);

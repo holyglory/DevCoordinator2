@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 pub(crate) mod artifacts;
 pub mod cleanup;
@@ -30,6 +30,7 @@ pub struct ProjectService {
     github: Option<github::GithubClient>,
     events: Option<crate::events::EventService>,
     wake: Arc<tokio::sync::Notify>,
+    last_refresh_project: Arc<Mutex<Option<String>>>,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Scope {
@@ -73,6 +74,7 @@ impl ProjectService {
             github: None,
             events: None,
             wake: Arc::new(tokio::sync::Notify::new()),
+            last_refresh_project: Arc::default(),
         }
     }
     pub fn with_storage(mut self, storage: StorageService) -> Self {
