@@ -556,11 +556,14 @@ type SharedFixtureProcess = Arc<(Mutex<FixtureProcessState>, Condvar)>;
 
 struct FixtureProcess {
     state: SharedFixtureProcess,
+    exit_after_poll: bool,
     stdout: Option<Box<dyn Read + Send>>,
     stderr: Option<Box<dyn Read + Send>>,
 }
 
-struct ErrorReader;
+struct ErrorReader {
+    _lifetime: Option<std::sync::mpsc::Sender<()>>,
+}
 
 impl Read for ErrorReader {
     fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
@@ -582,7 +585,13 @@ impl UnitProcess for FixtureProcess {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let state = self.state.0.lock().unwrap();
+        let mut state = self.state.0.lock().unwrap();
+        if std::mem::take(&mut self.exit_after_poll) {
+            // The very same launcher finishes just after our stale sample.
+            state.done = true;
+            self.state.1.notify_all();
+            return Ok(None);
+        }
         Ok(state.done.then(|| ExitStatus::from_raw(state.exit << 8)))
     }
 
@@ -601,6 +610,7 @@ struct FixtureSystemd {
     fail_spawn: AtomicBool,
     fail_capture: AtomicBool,
     mismatch_uid: AtomicBool,
+    probe: launch_observation::Probe,
     memory: Mutex<HashMap<String, String>>,
     fail_stop: AtomicBool,
     timed_out: AtomicBool,
@@ -619,6 +629,7 @@ impl FixtureSystemd {
             fail_spawn: AtomicBool::new(false),
             fail_capture: AtomicBool::new(false),
             mismatch_uid: AtomicBool::new(false),
+            probe: Default::default(),
             memory: Mutex::new(HashMap::new()),
             fail_stop: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
@@ -774,15 +785,18 @@ impl SystemdControl for FixtureSystemd {
             .unwrap()
             .insert(specification.unit.clone(), Arc::clone(&state));
         self.starts.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FixtureProcess {
+        let mut process = FixtureProcess {
             state,
+            exit_after_poll: false,
             stdout: Some(if self.fail_capture.load(Ordering::SeqCst) {
-                Box::new(ErrorReader) as Box<dyn Read + Send>
+                Box::new(ErrorReader { _lifetime: None }) as Box<dyn Read + Send>
             } else {
                 Box::new(Cursor::new(b"wrapper out\n".to_vec())) as Box<dyn Read + Send>
             }),
             stderr: Some(Box::new(Cursor::new(b"wrapper err\n".to_vec()))),
-        }))
+        };
+        self.probe.configure(&mut process, specification);
+        Ok(Box::new(process))
     }
 
     fn start_persistent(&self, _specification: &PersistentUnitSpec) -> Result<(), SystemdError> {
@@ -823,6 +837,9 @@ impl SystemdControl for FixtureSystemd {
             let state = state.0.lock().unwrap();
             (!state.done, state.exit)
         });
+        if let Some(snapshot) = self.delayed_observation(unit, properties, running)? {
+            return Ok(snapshot);
+        }
         let running = running && !self.report_inactive.load(Ordering::SeqCst);
         Ok(properties
             .iter()
@@ -835,6 +852,7 @@ impl SystemdControl for FixtureSystemd {
                     "ExecMainStatus" => exit.to_string(),
                     "Result" if running => String::new(),
                     "Result" if self.timed_out.load(Ordering::SeqCst) => "timeout".into(),
+                    "Result" if exit != 0 => "exit-code".into(),
                     "Result" => "success".into(),
                     "MemoryCurrent" => self
                         .memory
@@ -888,8 +906,14 @@ impl SystemdControl for FixtureSystemd {
             return Err(SystemdError::Operation("fixture stop unavailable".into()));
         }
         self.stops.fetch_add(1, Ordering::SeqCst);
+        self.probe.stopped();
         if let Some(state) = self.runs.lock().unwrap().get(unit).cloned() {
             let mut current = state.0.lock().unwrap();
+            // Stopping a collected unit cannot change its launcher's
+            // already observed exit status.
+            if current.done {
+                return Ok(());
+            }
             current.done = true;
             current.exit = 1;
             drop(current);
@@ -920,6 +944,9 @@ impl SystemdControl for FixtureSystemd {
     }
 
     fn process_uids(&self, pid: u32) -> Option<[u32; 4]> {
+        if self.probe.unreadable_owner() {
+            return None;
+        }
         self.runs.lock().unwrap().values().find_map(|state| {
             let state = state.0.lock().unwrap();
             (!state.done && pid == 500).then_some(
@@ -5802,6 +5829,8 @@ fn reconciler_interrupts_unsupervised_state_once_and_preserves_history() {
 include!("test_lifecycle/producer_scratch_retention.rs");
 #[path = "test_lifecycle/focused_validation.rs"]
 mod focused_validation;
+#[path = "test_lifecycle/launch_observation.rs"]
+mod launch_observation;
 #[path = "test_lifecycle/run_selection.rs"]
 mod run_selection;
 #[path = "test_lifecycle/start_continuation.rs"]

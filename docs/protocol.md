@@ -177,9 +177,10 @@ contention, invalid requests, conflicts and terminal refusals.
 - Results are typed operation data. Private host paths and unrequested raw
   evidence are omitted; bounded log, screenshot, and artifact chunks require
   their dedicated exact-reference operations.
-- Mutation success means the requested observable state was reached (e.g.
-  `test.start` returns only after the unit's process exists), not merely
-  that a handler ran or a row was saved.
+- Mutation success means the requested observable state was reached.
+  For instance, `test.start` confirms execution even when the process has
+  already finished. On an unconfirmed start with a run ID, inspect the
+  recorded result through `test.status` before submitting another request.
 - Timestamps are UTC ISO-8601 with seconds. Sizes are byte integers.
 - IDs are opaque strings with stable one-letter prefixes
   (`r` repository, `w` worktree, `t` test run, `d` deployment,

@@ -118,9 +118,10 @@ pub(super) fn check_deadline(deadline: Option<tokio::time::Instant>) -> Result<(
 
 pub(super) fn changed_owner(owner: Option<&RunHandle>) -> ProtocolError {
     let reason = "The identified run is no longer active. No replacement was made.";
-    identity_conflict(
+    inspect_run_error(
         owner,
         ErrorCode::WorktreeBusy,
+        recovery::Class::Conflict,
         "replacement_changed",
         reason,
         "test.status",
@@ -129,9 +130,10 @@ pub(super) fn changed_owner(owner: Option<&RunHandle>) -> ProtocolError {
 }
 
 pub(crate) fn changed_worktree() -> ProtocolError {
-    identity_conflict(
+    inspect_run_error(
         None,
         ErrorCode::ConfigurationConflict,
+        recovery::Class::Conflict,
         "worktree_changed",
         "This path no longer identifies the requested worktree. No run was started.",
         "repository.status",
@@ -139,16 +141,30 @@ pub(crate) fn changed_worktree() -> ProtocolError {
     )
 }
 
-fn identity_conflict(
+/// A launcher was already spawned. Never invite an automatic resubmission.
+pub(super) fn unconfirmed(handle: &RunHandle, state: &str, reason: &str) -> ProtocolError {
+    inspect_run_error(
+        Some(handle),
+        ErrorCode::TestStartFailed,
+        recovery::Class::Terminal,
+        state,
+        reason,
+        "test.status",
+        "Inspect this run's final status and evidence before deciding whether to start another test.",
+    )
+}
+
+fn inspect_run_error(
     owner: Option<&RunHandle>,
     code: ErrorCode,
+    class: recovery::Class,
     state: &str,
     reason: &str,
     operation: &str,
     effect: &str,
 ) -> ProtocolError {
     ProtocolError::new(code, reason).with_recovery(recovery::Guidance {
-        class: recovery::Class::Conflict,
+        class,
         retryable: false,
         waitable: false,
         safe_to_continue: true,
