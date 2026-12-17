@@ -289,6 +289,15 @@ not contradict them.
   file in place, keep its checkout protected after retirement and retain
   independent protection records across retries, rescans and deployment ID
   reuse. Preserve active successors, release evidence and rollback data.
+- **REQ-CLEANUP-04** (2026-12-17) Resume an interrupted inventory in the
+  original job. Visit unobserved repositories and linked working copies
+  before revisiting completed ones, then prefer older observations. Reuse
+  only complete observations after bounded checks of ownership, Git and
+  directory identities, tracked paths, generated data and relevant use.
+  Keep the original timestamps. Recheck changed, expired or uncertain
+  sources and report gaps when coverage cannot be confirmed. Finish the
+  job before reclaiming its private checkpoints. Resuming inventory grants
+  no authority to remove data and never extends a plan or consent.
   No recovery authorizes deletion of persistent data or unrelated files.
 
 ## Event notifications (REQ-EVENT)
