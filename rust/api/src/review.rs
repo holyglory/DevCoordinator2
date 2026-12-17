@@ -62,6 +62,7 @@ pub struct Reference {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewRecord {
+    /// Use version 2 for new writes. Version 1 receipts remain readable.
     pub version: u8,
     pub repository_id: String,
     pub project_id: String,
@@ -69,7 +70,40 @@ pub struct ReviewRecord {
     pub window_start_ms: u64,
     pub window_end_ms: u64,
     pub outcome_id: Option<String>,
+    /// Required for version 2. Absent on historical version 1 receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<AgentEfficiency>,
     pub experiment: OptimizationExperiment,
+}
+
+/// Optimize the agent's wall time to a verified result first, then the
+/// official API-equivalent token cost of comparable work.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentEfficiency {
+    /// Agent activity in the usage breakdown, or unclassified when unknown.
+    pub activity: String,
+    /// Change to the agent's method, or why the method is staying the same.
+    pub workflow_change: String,
+    /// Repeatable unit of work with the same acceptance criteria.
+    pub comparable_work: String,
+    pub owner: String,
+    /// When and how the next comparable outcome will be measured.
+    pub next_measurement: String,
+    /// The exact pending applied revision, including its @revision suffix.
+    pub follow_up_of: Option<String>,
+    pub baseline: Option<OutcomeTiming>,
+    pub result: Option<OutcomeTiming>,
+}
+
+/// One outcome from task start to verification, including elapsed waits.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutcomeTiming {
+    pub outcome_id: String,
+    pub started_at_ms: u64,
+    pub verified_at_ms: u64,
+    pub quality: EvidenceRef,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -106,8 +140,8 @@ pub struct Baseline {
     pub missing_measurements: Vec<String>,
 }
 
-/// Proposed and applied reviews are drafts. Retained and reverted reviews
-/// require post-baseline canonical measurements and verified quality evidence.
+/// A proposal is a draft. In version 2 an applied action completes the daily
+/// review but remains pending until that record gets a measured revision.
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
@@ -193,6 +227,10 @@ pub struct Prepared {
     pub window_start_ms: u64,
     pub window_end_ms: u64,
     pub generated_at_ms: u64,
+    /// Apply the measured result to this exact record. A separate review
+    /// citing it can defer the measurement without closing the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_follow_up: Option<Revision>,
     pub source_refs: Vec<EvidenceRef>,
     pub coverage_gaps: Vec<String>,
     pub usage: ReviewUsage,
@@ -208,9 +246,21 @@ pub struct Prepared {
 pub struct ReviewUsage {
     pub coverage: UsageCoverage,
     pub totals: UsageTotals,
+    /// With no activity_page these are all repository activities, repeated
+    /// on each outcome page. For a slice, append by offset and follow
+    /// outcomes.nextCursor until it is null, including pages without outcomes.
     pub activities: Vec<UsageActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_page: Option<ActivityPage>,
     pub time: UsageTime,
     pub tools: UsageTools,
     pub semantics: UsageSemantics,
     pub outcomes: crate::outcomes::OutcomeReport,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityPage {
+    pub offset: usize,
+    pub total_rows: usize,
 }

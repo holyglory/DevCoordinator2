@@ -146,6 +146,7 @@
   "reviewRevision": "Versioni {number}",
   "verifiedDelivery": "Dorëzimi u verifikua",
   "verificationPending": "Në pritje të verifikimit",
+  "timeToOutcome": "Koha deri te rezultati i verifikuar",
   "label_active_agent_time": "Koha aktive e agjentit",
   "label_elapsed_execution_time": "Koha e kaluar gjatë ekzekutimit",
   "label_recorded_waiting_time": "Koha e regjistruar e pritjes",

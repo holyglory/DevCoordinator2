@@ -49,12 +49,76 @@ pub(crate) fn text(value: &str, minimum: usize, maximum: usize) -> Result<(), Pr
     Ok(())
 }
 
+fn efficiency(record: &ReviewRecord) -> Result<(), ProtocolError> {
+    let review = record
+        .efficiency
+        .as_ref()
+        .ok_or_else(|| invalid("Review version 2 requires an agent efficiency assessment"))?;
+    text(&review.activity, 1, 100)?;
+    text(&review.owner, 1, 100)?;
+    text(&review.workflow_change, 16, 400)?;
+    text(&review.comparable_work, 16, 400)?;
+    text(&review.next_measurement, 16, 400)?;
+    if let Some(reference) = &review.follow_up_of {
+        text(reference, 3, 120)?;
+    }
+
+    let experiment = &record.experiment;
+    let concluded = matches!(
+        experiment.disposition,
+        Disposition::Retained | Disposition::Reverted
+    );
+    if (concluded || experiment.disposition == Disposition::Applied)
+        && review
+            .baseline
+            .as_ref()
+            .is_none_or(|baseline| record.outcome_id.as_ref() != Some(&baseline.outcome_id))
+    {
+        return Err(invalid(
+            "An applied agent change needs a verified baseline matching the review outcomeId",
+        ));
+    }
+    if concluded != review.result.is_some()
+        || (concluded && review.follow_up_of.is_none())
+        || (!concluded
+            && (experiment.comparison.is_some() || !experiment.result_evidence_refs.is_empty()))
+    {
+        return Err(invalid(
+            "Only retained or reverted actions report a result and must cite the applied revision in efficiency.followUpOf",
+        ));
+    }
+    for (sample, references) in [
+        (&review.baseline, &experiment.baseline.evidence_refs),
+        (&review.result, &experiment.result_evidence_refs),
+    ] {
+        if let Some(sample) = sample {
+            text(&sample.outcome_id, 1, 100)?;
+            window(sample.started_at_ms, sample.verified_at_ms)?;
+            if !matches!(
+                sample.quality.kind,
+                EvidenceKind::Outcome | EvidenceKind::Run | EvidenceKind::Release
+            ) || !references.contains(&sample.quality)
+            {
+                return Err(invalid(
+                    "Cite each timed outcome's quality evidence in its matching baseline or result evidence list",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Also validates historical receipts for read-only comparisons. New
+/// submissions are restricted to version 2 at the write boundary.
 pub(crate) fn record(record: &ReviewRecord) -> Result<(), ProtocolError> {
     window(record.window_start_ms, record.window_end_ms)?;
-    if record.version != 1 || record.repository_id != record.project_id {
-        return Err(invalid(
-            "Review version must be 1 and projectId must equal repositoryId",
-        ));
+    match record.version {
+        1 if record.efficiency.is_none() => {}
+        2 => efficiency(record)?,
+        _ => return Err(invalid("Invalid review version or incompatible fields")),
+    }
+    if record.repository_id != record.project_id {
+        return Err(invalid("Review projectId must equal repositoryId"));
     }
     text(&record.repository_id, 1, 100)?;
     if let Some(workstream) = &record.workstream_id {
@@ -174,16 +238,18 @@ pub(crate) fn record(record: &ReviewRecord) -> Result<(), ProtocolError> {
                 .result_evidence_refs
                 .iter()
                 .any(|evidence| evidence.kind == EvidenceKind::Usage)
-            || !experiment
-                .result_evidence_refs
-                .iter()
-                .any(|evidence| matches!(evidence.kind, EvidenceKind::Run | EvidenceKind::Release)))
+            || !experiment.result_evidence_refs.iter().any(|evidence| {
+                matches!(evidence.kind, EvidenceKind::Run | EvidenceKind::Release)
+                    || (record.version == 2 && evidence.kind == EvidenceKind::Outcome)
+            }))
         {
             return Err(invalid(
                 "Retained or reverted actions require a comparison narrative, post-baseline canonical measurements and quality evidence; otherwise use inconclusive",
             ));
         }
-        if experiment.disposition == Disposition::Unchanged {
+        if experiment.disposition == Disposition::Unchanged
+            || (record.version == 2 && experiment.disposition == Disposition::Inconclusive)
+        {
             text(&experiment.reason, 40, 800)?;
         }
     }

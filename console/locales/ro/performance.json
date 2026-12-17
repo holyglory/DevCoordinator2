@@ -149,6 +149,7 @@
   "reviewRevision": "Revizia {number}",
   "verifiedDelivery": "Livrare verificată",
   "verificationPending": "În așteptarea verificării",
+  "timeToOutcome": "Timp până la verificarea rezultatului",
   "label_active_agent_time": "Timpul activ al agentului",
   "label_elapsed_execution_time": "Durata execuției",
   "label_recorded_waiting_time": "Timp de așteptare înregistrat",

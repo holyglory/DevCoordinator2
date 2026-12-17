@@ -204,7 +204,14 @@ The same numeric bounds apply to `review.show` and `release.evidence_show`.
 
 Outcome rows have a separate page size of 1 through 50, defaulting to 8.
 Pass `usage.outcomes.nextCursor` as `outcome_cursor` with the original scope
-and timestamps to continue. The same outcome limits apply to detailed
+and timestamps to continue until null, even on a page with no outcome rows.
+When `usage.activity_page` is present, append `usage.activities` at its
+`offset` and check against `total_rows`. Otherwise the complete table repeats.
+Count shared totals once. Transport pagination preserves all categories.
+The activity rows retain operations, measured active and elapsed time, waits,
+retries, rework, token components, prices and their coverage when supplied.
+An activity can have measured work even if it has no token observations.
+The same outcome limits apply to detailed
 `performance.overview` and `performance.review` responses.
 The window is half-open, nonempty, within nonnegative signed-64-bit Unix
 milliseconds, and never in the future. There is no calendar-duration cap:
@@ -252,13 +259,45 @@ Use `expected_revision:0` for creation, or `record_id` and the current
 retain prior revisions. A stale revision fails atomically. Repository,
 workstream and window identity cannot change across revisions.
 
-`ReviewRecord` uses camelCase: `version` (1), `repositoryId`, `projectId` (same
-Coordinator repository), optional `workstreamId`, `windowStartMs`, `windowEndMs`,
-optional `outcomeId`, and `experiment` (`OptimizationExperiment`). The experiment
+New `ReviewRecord` writes use camelCase and `version: 2`. Version 1 receipts
+remain readable with their original completion rules. Supply `repositoryId`,
+`projectId` (same Coordinator repository), optional `workstreamId`,
+`windowStartMs`, `windowEndMs`, `outcomeId` (required when applying or measuring
+a change), `efficiency` and `experiment` (`OptimizationExperiment`). The experiment
 contains `hypothesis`, `evidenceRefs`, `alternatives` (2–5 distinct choices),
 `chosenAction`, `baseline`, `successCriteria`, `rollbackCondition`, `disposition`,
 `resultEvidenceRefs`, `scopeRepoId`, `preservesQuality`, `reason`, `observations`,
 and optional `comparison: {narrative, inputChangeReason?}`.
+
+The subject is the agent's workflow. Choose the most consequential observed
+activity, compare alternative ways to do that work and identify who will
+measure the next comparable task. Here is an applied review's `efficiency`
+object with illustrative task and run references.
+
+```json
+{
+  "activity": "coding",
+  "workflowChange": "Reuse the previously verified configuration during discovery.",
+  "comparableWork": "A configuration update passing the same acceptance checks.",
+  "owner": "implementation agent",
+  "nextMeasurement": "At the next verified configuration update compare task wall time, then API cost.",
+  "baseline": {
+    "outcomeId": "task-a",
+    "startedAtMs": 1100000,
+    "verifiedAtMs": 1700000,
+    "quality": {"kind":"run", "reference":"WORKTREE_ID/RUN_ID"}
+  }
+}
+```
+
+Use the first recorded entry into `in_progress`, falling back to task creation
+when no such event exists. Include elapsed waits, concurrent work once, retries
+and required checks through actual verification. The reporting window can
+start later than the baseline task. The verification must fall inside the
+window. Use the actual passing task-bound run finish, a qualified delivery
+linked to the task, or a completed task with verification and its recorded
+`done` timestamp. Cite the same quality reference in the corresponding
+evidence list. A research or specification outcome needs no deployment.
 
 `baseline` contains `evidenceRefs`, `interpretation` and `missingMeasurements`.
 It references canonical measurements instead of persisting their numeric totals.
@@ -274,29 +313,36 @@ General observations may cite either the baseline or declared result usage refs.
 Decision
 references accept either permanent decision IDs or their stable refs.
 
-Retained/reverted interpretations require actual measured before/after sources,
-a substantive `comparison.narrative`, and a passing result run or qualified
-delivery. Missing measurements require `inconclusive`, not an improvement claim.
-Result run finish times and delivery verification times must fall between
-`windowEndMs` and record time, inclusively. Baseline quality references cannot
-postdate the baseline window. These are actual stored timestamps, not run-ID
-dates. Result coverage gaps use `result_usage_partial_or_unavailable`,
+For `retained` or `reverted`, append to the exact `pending_follow_up` returned
+by `review.prepare` for that repository and workstream. Copy its `record_id`
+and `revision` to `record_id` and `expected_revision` and its `reference` to
+`efficiency.followUpOf`. Keep the original window, action, baseline task and
+references, acceptance and rollback criteria, owner, workflow and measurement
+plan. Supply `efficiency.result` in the same shape as `efficiency.baseline`,
+using the comparable task's own identity and events. It must start after or
+at application. Supply exactly one canonical result usage window covering
+that task through verification and a substantive `comparison.narrative`.
+Both usage sources must have contributed measurements. The Coordinator
+checks the timed quality pair, even when other evidence references exist.
+Result coverage gaps use `result_usage_partial_or_unavailable`,
 `result_total_tokens_unavailable`, `result_usage_query_budget_exhausted` and
 `result_active_time_partial` where applicable; acknowledge them in
 `baseline.missingMeasurements`.
 
-When retained input identities exist for both sides, their test/workload or
-delivery target must correspond. Source/configuration changes require
-`comparison.inputChangeReason`; different candidates are not automatically
-invalid. Missing input bindings require the explicit
-`comparison_input_identity_unavailable` gap. The narrative must explain the
-comparison, missing coverage and comparable work; the service verifies evidence
-and boundaries, not machine-proved causality or arbitrary narrative assertions.
-Intentional repeated validation of identical frozen inputs remains valid;
-there is no comparison with mutable checkout HEAD and no mandatory applied
-revision before one evidence-backed retained/reverted record. Legacy records
-without the new comparison basis are not completed retained/reverted receipts;
-append a properly validated revision rather than rewriting their history.
+Use matching tests, delivery targets or verified task kinds. Explain changed
+source or configuration with `comparison.inputChangeReason`. The narrative
+must establish comparable workload and preserved quality. Evidence validation
+alone cannot prove causality. Repeating required verification on a frozen
+candidate remains valid.
+
+Design time is wall time from task start to verification. Retaining a change
+requires shorter design time, or equal design time and a lower complete
+official API-equivalent cost for the two tasks. Unknown pricing leaves the
+cost comparison unavailable. Raw tokens, summed agent time, execution time
+and product latency cannot justify retention. A measured regression can be
+recorded as `reverted`. The `performance.review` comparison's `efficiency`
+contains `design_time_ms`, `api_cost_usd_micros`, `before_cost` and
+`after_cost`. Its component fields keep pricing coverage visible.
 
 Each observation is `{kind, interpretation, evidenceRefs}`. Kinds are
 `user_wait | intentional_validation | avoidable_work | other`. A completed
@@ -310,12 +356,18 @@ review contract, not an execution engine or proof that arbitrary proposed code
 preserves quality; actual result verification remains necessary.
 
 Dispositions: `proposed | applied | retained | reverted | inconclusive | unchanged`.
-`proposed` and `applied` have `completed:false`; the other dispositions have
-`completed:true` after validation. Retained/reverted actions require result
-run/release evidence. Unchanged requires a specific reason and observations;
-"no change needed" alone fails. Review completion never marks an outcome or
+`proposed` is a draft. Other validated dispositions complete the daily review.
+`applied` also opens a measurement obligation, one per repository/workstream.
+While it is pending, a later window can acknowledge the exact
+`efficiency.followUpOf` on a separate `inconclusive` or `unchanged` record
+explaining the deferral. Keep the original `owner` and `nextMeasurement`.
+It cannot replace or retire the applied action.
+Measuring the original action leaves the later review clock intact. Unchanged
+requires a specific reason and observations. Review completion never marks an outcome or
 release delivered. Text/reference counts are bounded; each record is at most
-8 KiB. `review.show` takes
+8 KiB. Keep the applied decision concise to leave room for the later result.
+This database bound covers only the decision. Activity breakdowns are served
+from the canonical report independently. `review.show` takes
 `{repository_id, record_id?, offset:0, limit:10}`; CLI
 `call review.show --params-file FILE`. Pages are at most ten
 revisions and 24 KiB of record bodies, ordered append-first, with `next_offset`.
@@ -395,14 +447,17 @@ cross-account identity disclosure or external verification authority is added.
 
 Usage responses expose `cost` on repository totals, activities and outcome
 rows. `cost.basis` is `api_equivalent`: a deterministic estimate from
-provider-reported token observations and the Coordinator's versioned standard
-API rate card. It is not subscription, credit, invoice or actual provider
-spend. Input, cached-input, cache-write and output components are mutually
-exclusive for calculation; reasoning remains an output subset. Missing model,
+provider-reported token observations and the producer's versioned official
+API rates for the actual model, tier and date. It estimates the equivalent
+API price independently of credits, subscription or invoice spend. Keep
+gross input and provider total separately. For valuation use uncached input,
+cached input, cache writes and output at their own rates per million tokens.
+Reasoning remains an output subset. Missing model,
 token component or rate-card coverage yields `partial` or `unavailable` and
 never a synthetic zero. Unknown request and token counts remain explicit. The
 source collector remains read-only and its provider `total_tokens` value
-remains the canonical usage metric. Administrators can inspect and append
+remains the canonical usage metric. The consumer never substitutes its own
+rates for missing producer prices. Administrators can inspect and append
 immutable revisions through `usage.rate_card.list` and `usage.rate_card.set`;
 each card records model pattern, processing/context tiers, effective dates and
 the published source reference.

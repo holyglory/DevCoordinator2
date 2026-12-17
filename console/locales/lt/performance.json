@@ -152,6 +152,7 @@
   "reviewRevision": "Versija {number}",
   "verifiedDelivery": "Pristatymas patikrintas",
   "verificationPending": "Laukiama patikros",
+  "timeToOutcome": "Laikas iki patikrinto rezultato",
   "label_active_agent_time": "Agento aktyvumo trukmė",
   "label_elapsed_execution_time": "Vykdymo trukmė",
   "label_recorded_waiting_time": "Užfiksuota laukimo trukmė",

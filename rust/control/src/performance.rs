@@ -5,22 +5,6 @@ use devcoordinator2_api::{
 };
 use std::collections::BTreeSet;
 
-// Each rich usage page is at most 64 KiB. Bound the complete result too,
-// leaving half the 256 KiB transport cap for its envelope and notifications.
-const MAX_PERFORMANCE_RESULT_BYTES: usize = 128 * 1024;
-
-fn bounded_result<T: serde::Serialize>(result: T) -> Result<T, ProtocolError> {
-    let bytes = serde_json::to_vec(&result)
-        .map_err(|_| invalid("Cannot encode Performance response"))?
-        .len();
-    if bytes > MAX_PERFORMANCE_RESULT_BYTES {
-        return Err(invalid(&format!(
-            "Performance response exceeds the supported size ({bytes} bytes); narrow the window"
-        )));
-    }
-    Ok(result)
-}
-
 impl ReviewService {
     pub(crate) fn performance_overview(
         &self,
@@ -34,7 +18,7 @@ impl ReviewService {
             ));
         }
         let repository = self.repository(&p.repository_id)?;
-        let (total_tokens, totals, cost, coverage, usage) = {
+        let (total_tokens, totals, cost, coverage, usage, window) = {
             if p.totals_only {
                 if p.outcome_cursor.is_some() {
                     return Err(invalid("Totals do not accept an outcome cursor"));
@@ -53,13 +37,13 @@ impl ReviewService {
                 };
                 let totals = report.totals;
                 let cost = totals.cost.clone();
-                (measurement, Some(totals), cost, report.coverage, None)
+                (measurement, Some(totals), cost, report.coverage, None, None)
             } else {
                 // One exact-query source cache serves every overview period.
                 // Age-based routing would abandon an in-flight read once the
                 // selected period became two minutes old, and the repository
                 // display projection omits its declared outcome attribution.
-                let usage = self.performance_usage(
+                let (usage, window) = self.performance_usage(
                     &repository,
                     &Prepare {
                         repository_id: p.repository_id.clone(),
@@ -81,10 +65,11 @@ impl ReviewService {
                     cost,
                     usage.coverage.clone(),
                     Some(usage),
+                    Some(window),
                 )
             }
         };
-        bounded_result(api::OverviewResult {
+        let result = api::OverviewResult {
             repository_id: p.repository_id,
             window_start_ms: p.window_start_ms,
             window_end_ms: p.window_end_ms,
@@ -94,7 +79,12 @@ impl ReviewService {
             cost,
             coverage,
             usage,
-        })
+        };
+        if let Some(window) = window {
+            self.usage_page(result, window, |p| p.usage.as_mut().expect("rich overview"))
+        } else {
+            pages::bounded_result(result)
+        }
     }
 
     pub(crate) fn performance_reviews(
@@ -154,7 +144,7 @@ impl ReviewService {
             outcome_cursor: p.outcome_cursor.clone(),
             outcome_limit: p.outcome_limit,
         };
-        let usage = self.performance_usage(&repository, &params, deadline)?;
+        let (usage, window) = self.performance_usage(&repository, &params, deadline)?;
         // Continuation pages only need the frozen outcome projection.
         let (evidence, comparisons) = if p.outcome_cursor.is_some() {
             (vec![], vec![])
@@ -164,12 +154,13 @@ impl ReviewService {
                 self.performance_comparisons(&review, &usage, now, deadline)?,
             )
         };
-        bounded_result(api::ReviewResult {
+        let result = api::ReviewResult {
             review,
             usage,
             evidence,
             comparisons,
-        })
+        };
+        self.usage_page(result, window, |p| &mut p.usage)
     }
 
     fn performance_evidence(
@@ -259,6 +250,7 @@ impl ReviewService {
             window_start_ms: record.window_start_ms,
             window_end_ms: record.window_end_ms,
             generated_at_ms: now,
+            pending_follow_up: None,
             source_refs: vec![usage_ref(
                 &record.repository_id,
                 record.window_start_ms,
@@ -273,16 +265,20 @@ impl ReviewService {
             interpretation_rules: vec![],
         };
         // Apply the same quality, timestamp and workload checks as review recording.
-        let validated = matches!(e.disposition, Disposition::Retained | Disposition::Reverted)
+        let valid_record = matches!(e.disposition, Disposition::Retained | Disposition::Reverted)
             && crate::review_validation::record(record).is_ok()
             && !e
                 .baseline
                 .missing_measurements
                 .iter()
-                .any(|gap| gap == "comparison_input_identity_unavailable")
-            && self
-                .validate_review_evidence(record, &prepared, revision.recorded_at_ms, deadline)
-                .is_ok();
+                .any(|gap| gap == "comparison_input_identity_unavailable");
+        let efficiency = valid_record
+            .then(|| {
+                self.validate_review_evidence(record, &prepared, revision.recorded_at_ms, deadline)
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
         let mut seen = BTreeSet::new();
         let mut comparisons = Vec::new();
         for source in &e.result_evidence_refs {
@@ -302,18 +298,72 @@ impl ReviewService {
                 deadline,
             )?;
             let metrics = metric_changes(&before.outcomes.totals, &after.outcomes.totals);
-            let verified_improvement = validated
+            let verified_improvement = efficiency.as_ref().is_some_and(improved)
                 && matches!(e.disposition, Disposition::Retained)
-                && !before.coverage.has_gaps
-                && !after.coverage.has_gaps
-                && metrics.iter().any(|m| {
-                    m.metric != "recorded_wait_ms" && m.reduction.is_some_and(|value| value > 0.0)
-                });
+                && after.coverage.loading.is_none();
             comparisons.push(api::Comparison { source: source.clone(), window_start_ms: start, window_end_ms: end, verified_improvement,
-                explanation: if verified_improvement { "Comparable workload and passing quality evidence; measured changes are shown separately." }
+                efficiency: efficiency.clone(),
+                explanation: if verified_improvement { "The comparable outcome passed verification sooner, or at equal wall time used a lower complete API-equivalent cost." }
                     else { "An improvement is not verified for this comparison. Check measurement coverage, workload evidence and the recorded disposition." }.into(), metrics });
         }
         Ok(comparisons)
+    }
+}
+
+pub(super) fn improved(comparison: &api::EfficiencyComparison) -> bool {
+    let less = |metric: &api::MetricChange| {
+        metric
+            .before
+            .exact
+            .zip(metric.after.exact)
+            .map(|(before, after)| after.cmp(&before))
+    };
+    match less(&comparison.design_time_ms) {
+        Some(std::cmp::Ordering::Less) => true,
+        Some(std::cmp::Ordering::Equal) => {
+            less(&comparison.api_cost_usd_micros) == Some(std::cmp::Ordering::Less)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn efficiency_comparison(
+    before: &OutcomeTiming,
+    after: &OutcomeTiming,
+    first: Option<&OutcomeEffort>,
+    second: Option<&OutcomeEffort>,
+    complete_scope: bool,
+) -> api::EfficiencyComparison {
+    let duration = |sample: &OutcomeTiming| {
+        measured_value(sample.verified_at_ms.checked_sub(sample.started_at_ms))
+    };
+    let cost = |effort: Option<&OutcomeEffort>| {
+        let mut cost = effort.map(|effort| effort.cost.clone()).unwrap_or_default();
+        cost.matched_rate_cards.clear();
+        cost
+    };
+    let before_cost = cost(first);
+    let after_cost = cost(second);
+    let price = |cost: &devcoordinator2_api::results::UsageCost| {
+        measured_value(cost.comparable_api_cost().filter(|_| complete_scope))
+    };
+    api::EfficiencyComparison {
+        design_time_ms: metric_change("design_time_ms", &duration(before), &duration(after)),
+        api_cost_usd_micros: metric_change(
+            "api_cost_usd_micros",
+            &price(&before_cost),
+            &price(&after_cost),
+        ),
+        before_cost,
+        after_cost,
+    }
+}
+
+fn measured_value(value: Option<u64>) -> OutcomeMeasurement {
+    OutcomeMeasurement {
+        measured: value.unwrap_or_default(),
+        exact: value,
+        unknown: u64::from(value.is_none()),
     }
 }
 
@@ -344,24 +394,30 @@ pub(super) fn metric_changes(
         ),
     ]
     .into_iter()
-    .map(|(metric, before, after)| {
-        let reduction = before
-            .exact
-            .zip(after.exact)
-            .map(|(a, b)| a as f64 - b as f64);
-        let reduction_percent = reduction.and_then(|difference| {
-            before
-                .exact
-                .filter(|value| *value > 0)
-                .map(|baseline| difference / baseline as f64 * 100.0)
-        });
-        api::MetricChange {
-            metric: metric.into(),
-            before: before.clone(),
-            after: after.clone(),
-            reduction,
-            reduction_percent,
-        }
-    })
+    .map(|(metric, before, after)| metric_change(metric, before, after))
     .collect()
+}
+
+fn metric_change(
+    metric: &str,
+    before: &OutcomeMeasurement,
+    after: &OutcomeMeasurement,
+) -> api::MetricChange {
+    let reduction = before
+        .exact
+        .zip(after.exact)
+        .map(|(a, b)| (i128::from(a) - i128::from(b)) as f64);
+    let reduction_percent = reduction.and_then(|difference| {
+        before
+            .exact
+            .filter(|value| *value > 0)
+            .map(|baseline| difference / baseline as f64 * 100.0)
+    });
+    api::MetricChange {
+        metric: metric.into(),
+        before: before.clone(),
+        after: after.clone(),
+        reduction,
+        reduction_percent,
+    }
 }

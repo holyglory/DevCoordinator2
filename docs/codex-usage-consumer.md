@@ -234,6 +234,24 @@ separate from wall time. Repository active measurements are not allocated into
 phases or outcomes. Diagnostic operation-interval sums remain separate snapshot
 metadata and are never substituted for any union.
 
+For a rich report, join `timingByActivity` and `operationsByActivity` to
+the token and cost rows by phase and activity. Sum operation counts across
+provenance groups once. Retain activities observed only in time or operations.
+The optional `usage.activities[].timing` object gives `active_agent_ms`,
+`elapsed_execution_ms` and `recorded_wait_ms` with measured, exact and
+unknown values. The same row can include `retry_operations` and
+`rework_operations`. Missing counters stay absent. Do not sum durations
+across overlapping categories to compute time to a verified outcome.
+
+Validate a complete price against the provider quantities for each available
+component, including signed adjustments. Keep the processing tier supplied
+by the producer and use `mixed` across unlike tiers. Preserve unpriced token
+counts. When `cacheWriteUnknownObservations` is positive, neither the
+write count nor the derived uncached count is exact. Keep both unavailable
+and show any measured subtotal as partial. Compare prices only when the
+four individually rounded charges add up to the exact reported total.
+An older report with a rounding difference can still be displayed.
+
 Cost availability reasons retain their bounded content-free labels and counts.
 A producer can return an unknown processing tier for an empty period. This is
 valid only when pricing is unavailable and there are no prices, priced
@@ -304,11 +322,14 @@ custom period boundaries remain unchanged. Pending overview and review
 measurements use loading text until their bounded source read completes, rather
 than claiming that data is unavailable or that the period has no outcomes.
 
-Compact review usage pages retain their 16 KiB evidence-packet budget. Dedicated
-Performance usage pages retain measured activity, outcome, kind, and coverage
-breakdowns within a 64 KiB page budget; a page that cannot fit fails explicitly.
-Complete Performance results are bounded to 128 KiB, leaving room for the
-transport envelope. A repository-wide Performance chart may aggregate canonical
+Review and Performance reads retain the full activity, outcome, kind, cost,
+time and coverage breakdowns. There is no review-specific byte cap. Follow
+`usage.outcomes.nextCursor` to the end of the frozen result, including pages
+without outcome rows. When the transport requires activity slices,
+`usage.activity_page` supplies the offset and total row count. Append those
+rows in order. Without that field the activity table is complete and can
+repeat across pages. Count repeated aggregates only once.
+A repository-wide Performance chart may aggregate canonical
 repository activity rows when the producer omits that aggregate map. Explicit
 producer maps remain intact, and repository rows never allocate activity to a
 named workstream or outcome.

@@ -989,8 +989,8 @@ operation_catalog! {
     ReviewPolicySet, "review.policy.set", "Set a continuing repository/workstream review schedule.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_policy_set"], review_policy::Set, review_policy::Policy;
     ReviewPolicyStatus, "review.policy.status", "Read review obligation and delivery route.", READ_REPOSITORY_ADMIN, Protocol, ["review_policy_status"], review_policy::Scope, Option<review_policy::Policy>;
     ReviewDeliveryRegister, "review.delivery.register", "Register a leased native alarm delivery capability.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_delivery_register"], review_policy::Register, review_policy::Policy;
-    ReviewPrepare, "review.prepare", "Prepare bounded canonical usage and outcome evidence without scheduling work.", READ_REPOSITORY_ADMIN, Protocol, ["review_prepare"], review::Prepare, review::Prepared, Extended;
-    ReviewRecord, "review.record", "Append an evidence-backed review revision with optimistic concurrency.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_record"], review::Record, review::Revision, Extended;
+    ReviewPrepare, "review.prepare", "Read canonical activity, outcome, cost and timing evidence and any pending agent workflow measurement.", READ_REPOSITORY_ADMIN, Protocol, ["review_prepare"], review::Prepare, review::Prepared, Extended;
+    ReviewRecord, "review.record", "Record a version 2 agent workflow review. Measure applied changes on comparable verified outcomes by wall time first, then official API cost.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_record"], review::Record, review::Revision, Extended;
     ReviewShow, "review.show", "Read bounded immutable review revisions.", READ_REPOSITORY_ADMIN, Protocol, ["review_show"], review::Show, review::Page;
     ReviewReceipt, "review.receipt", "Read one exact immutable structured review revision.", READ_REPOSITORY_ADMIN, Protocol, ["review_receipt"], review::Reference, review::Revision;
     ReleaseEvidence, "release.evidence", "Read an exact delivery receipt; qualification and verification time are server-derived.", READ_REPOSITORY_ADMIN, Protocol, ["release_evidence"], review::Reference, delivery::Receipt;

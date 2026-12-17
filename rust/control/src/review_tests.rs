@@ -18,8 +18,18 @@ fn prepare() -> Prepare {
 pub(super) fn record(fixture: &Fixture) -> Record {
     let packet = fixture.service.prepare(prepare(), START + WEEK).unwrap();
     Record { record_id: None, expected_revision: 0, record: ReviewRecord {
-        version: 1, repository_id: "project-alpha".into(), project_id: "project-alpha".into(), workstream_id: Some("spec".into()),
+        version: 2, repository_id: "project-alpha".into(), project_id: "project-alpha".into(), workstream_id: Some("spec".into()),
         window_start_ms: START, window_end_ms: START + WEEK, outcome_id: Some("spec".into()),
+        efficiency: Some(AgentEfficiency {
+            activity: "requirements".into(),
+            workflow_change: "Keep the review process until comparable work is available.".into(),
+            comparable_work: "A specification ready for acceptance review.".into(),
+            owner: "specification agent".into(),
+            next_measurement: "At the next verified specification, compare elapsed time then API cost.".into(),
+            follow_up_of: None,
+            baseline: None,
+            result: None,
+        }),
         experiment: OptimizationExperiment {
             comparison: None,
             hypothesis: "Keeping required verification avoids unsound release claims".into(),
@@ -90,7 +100,7 @@ fn review_performance_only_week_has_no_delivery_side_effects() {
 fn review_requires_interpretation_and_honest_missing_measurements() {
     let fixture = Fixture::new();
     let original = record(&fixture);
-    for mode in 0..5 {
+    for mode in 0..11 {
         let mut invalid_record = original.clone();
         match mode {
             0 => invalid_record.record.experiment.observations.clear(),
@@ -103,6 +113,39 @@ fn review_requires_interpretation_and_honest_missing_measurements() {
             2 => invalid_record.record.experiment.scope_repo_id = "another-project".into(),
             3 => invalid_record.record.experiment.preserves_quality = false,
             4 => invalid_record.record.experiment.reason = "No change needed".into(),
+            5 => invalid_record.record.efficiency = None,
+            6 => {
+                invalid_record.record.version = 1;
+                invalid_record.record.efficiency = None;
+            }
+            7 => invalid_record
+                .record
+                .efficiency
+                .as_mut()
+                .unwrap()
+                .activity
+                .clear(),
+            8 => invalid_record
+                .record
+                .efficiency
+                .as_mut()
+                .unwrap()
+                .next_measurement
+                .clear(),
+            9 => {
+                invalid_record.record.experiment.comparison = Some(Comparison {
+                    narrative: "An unchanged review cannot claim a measured improvement.".into(),
+                    input_change_reason: None,
+                })
+            }
+            10 => invalid_record
+                .record
+                .experiment
+                .result_evidence_refs
+                .push(EvidenceRef {
+                    kind: EvidenceKind::Outcome,
+                    reference: "spec".into(),
+                }),
             _ => unreachable!(),
         }
         assert!(
@@ -586,6 +629,223 @@ fn work_context_review_packet_exposes_native_links_without_allocating_repository
             .coverage_gaps
             .contains(&"run_work_context_unavailable".into())
     );
+}
+
+#[test]
+fn review_applied_advances_cadence_but_survives_deferral_until_measured() {
+    use crate::storage::evidence::{protected_runs, run_is_protected};
+    use devcoordinator2_api::review_policy::{Scope, Set};
+
+    let (fixture, result, now) = super::result_tests::measured_fixture();
+    let service = &fixture.service;
+    let record = &result.record;
+    let applied_ref = record
+        .efficiency
+        .as_ref()
+        .unwrap()
+        .follow_up_of
+        .clone()
+        .unwrap();
+    let applied = service
+        .receipt(Reference {
+            reference: applied_ref.clone(),
+        })
+        .unwrap();
+    assert!(applied.completed);
+    let scope = Scope {
+        repository_id: record.repository_id.clone(),
+        workstream_id: record.workstream_id.clone(),
+    };
+    // A resumed schedule starts after the daily receipt, even while the
+    // applied workflow is awaiting its first comparable verification.
+    let clock = service
+        .policy_set(
+            Set {
+                repository_id: scope.repository_id.clone(),
+                workstream_id: scope.workstream_id.clone(),
+                review_interval_ms: Some(10_000),
+                escalation_interval_ms: None,
+                active: true,
+                window_start_ms: None,
+                clock_action: None,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(clock.window_start_ms, record.window_end_ms);
+    assert_eq!(clock.last_completed_receipt.as_ref(), Some(&applied_ref));
+    let next = Prepare {
+        window_start_ms: clock.window_start_ms,
+        window_end_ms: clock.window_end_ms,
+        ..prepare()
+    };
+    let packet = service.prepare(next.clone(), now).unwrap();
+    assert_eq!(packet.pending_follow_up, Some(applied.clone()));
+    assert!(
+        service
+            .prepare(
+                Prepare {
+                    workstream_id: None,
+                    ..next.clone()
+                },
+                now
+            )
+            .unwrap()
+            .pending_follow_up
+            .is_none()
+    );
+
+    let mut deferred = Record {
+        record_id: None,
+        expected_revision: 0,
+        record: applied.record.clone(),
+    };
+    deferred.record.window_start_ms = next.window_start_ms;
+    deferred.record.window_end_ms = next.window_end_ms;
+    deferred.record.experiment.disposition = Disposition::Inconclusive;
+    deferred.record.experiment.reason = "No comparable work has been verified in this window. Measure the next configuration change.".into();
+    deferred.record.experiment.baseline.evidence_refs = packet.source_refs;
+    deferred.record.experiment.baseline.missing_measurements = packet.coverage_gaps;
+    deferred.record.efficiency.as_mut().unwrap().baseline = None;
+    for link in [None, Some("different@1".to_owned())] {
+        deferred.record.efficiency.as_mut().unwrap().follow_up_of = link;
+        let error = service
+            .record(deferred.clone(), "fixture", now)
+            .unwrap_err();
+        assert!(error.message.contains("followUpOf"), "{error:?}");
+    }
+    deferred.record.efficiency.as_mut().unwrap().follow_up_of = Some(applied_ref.clone());
+    let mut abandoned = deferred.clone();
+    abandoned.record.efficiency.as_mut().unwrap().owner = "unknown".into();
+    assert!(service.record(abandoned, "fixture", now).is_err());
+    let deferred_receipt = service.record(deferred.clone(), "fixture", now).unwrap();
+    assert!(deferred_receipt.completed);
+    assert_eq!(
+        service
+            .prepare(next.clone(), now)
+            .unwrap()
+            .pending_follow_up,
+        Some(applied)
+    );
+    let run = record
+        .efficiency
+        .as_ref()
+        .unwrap()
+        .baseline
+        .as_ref()
+        .unwrap()
+        .quality
+        .reference
+        .split_once('/')
+        .unwrap()
+        .1
+        .to_owned();
+    let protected = || {
+        let catalog = protected_runs(&fixture.database, &fixture.repository).unwrap();
+        let indexed = run_is_protected(&fixture.database, &fixture.repository, &run).unwrap();
+        assert_eq!(catalog.contains(&run), indexed);
+        indexed
+    };
+    assert!(protected());
+    let status = || service.policy_status(scope.clone(), now).unwrap().unwrap();
+    let due = status();
+    assert_eq!(due.last_completed_receipt, Some(deferred_receipt.reference));
+    assert!(due.due);
+    let measured = service.record(result, "fixture", now).unwrap();
+    assert!(measured.completed);
+    assert_eq!(
+        status(),
+        due,
+        "measuring an earlier action must leave the new review due"
+    );
+    assert!(
+        service
+            .prepare(next, now)
+            .unwrap()
+            .pending_follow_up
+            .is_none()
+    );
+    assert!(!protected());
+    assert!(
+        service.record(deferred, "fixture", now).is_err(),
+        "stale acknowledgement"
+    );
+}
+
+#[test]
+fn review_follow_up_requires_the_exact_applied_record_and_measurement_plan() {
+    let (fixture, result, now) = super::result_tests::measured_fixture();
+    for mode in 0..7 {
+        let mut invalid = result.clone();
+        let efficiency = invalid.record.efficiency.as_mut().unwrap();
+        match mode {
+            0 => {
+                invalid.expected_revision = 0;
+                invalid.record_id = None;
+            }
+            1 => efficiency.follow_up_of = Some("old@1".into()),
+            2 => efficiency.owner = "another agent".into(),
+            3 => {
+                invalid.record.experiment.success_criteria =
+                    "Change the goal after seeing the results.".into()
+            }
+            4 => {
+                invalid.record.experiment.disposition = Disposition::Inconclusive;
+                invalid.record.experiment.result_evidence_refs.clear();
+                invalid.record.experiment.comparison = None;
+                efficiency.result = None;
+            }
+            5 => {
+                efficiency.workflow_change = "Change to a different workflow mid-experiment.".into()
+            }
+            6 => invalid.record.outcome_id = Some("next".into()),
+            _ => unreachable!(),
+        }
+        assert!(
+            fixture.service.record(invalid, "fixture", now).is_err(),
+            "mode {mode}"
+        );
+    }
+    let measured = fixture
+        .service
+        .record(result.clone(), "fixture", now)
+        .unwrap();
+    assert!(measured.completed);
+    assert!(fixture.service.record(result, "fixture", now).is_err());
+    // Even a fresh expected revision cannot turn a measured record back
+    // into a no-change receipt.
+    let mut reopen = Record {
+        record_id: Some(measured.record_id),
+        expected_revision: measured.revision,
+        record: measured.record,
+    };
+    let efficiency = reopen.record.efficiency.as_mut().unwrap();
+    efficiency.follow_up_of = None;
+    efficiency.result = None;
+    reopen.record.experiment.disposition = Disposition::Unchanged;
+    reopen.record.experiment.result_evidence_refs.clear();
+    reopen.record.experiment.comparison = None;
+    assert!(
+        fixture
+            .service
+            .record(reopen, "fixture", now)
+            .unwrap_err()
+            .message
+            .contains("reopened")
+    );
+}
+
+#[test]
+fn review_applied_requires_a_baseline_and_excludes_concurrent_replacement() {
+    let (fixture, request, now) = super::result_tests::applied_fixture();
+    let mut missing = request.clone();
+    missing.record.efficiency.as_mut().unwrap().baseline = None;
+    assert!(fixture.service.record(missing, "fixture", now).is_err());
+    let service = fixture.service.clone();
+    let concurrent = request.clone();
+    let other = std::thread::spawn(move || service.record(concurrent, "fixture", now));
+    let first = fixture.service.record(request, "fixture", now);
+    assert_ne!(first.is_ok(), other.join().unwrap().is_ok());
 }
 
 #[test]

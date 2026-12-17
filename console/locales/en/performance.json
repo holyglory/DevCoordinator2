@@ -146,6 +146,7 @@
   "reviewRevision": "Revision {number}",
   "verifiedDelivery": "Verified delivery",
   "verificationPending": "Verification pending",
+  "timeToOutcome": "Time to verified outcome",
   "label_active_agent_time": "Active agent time",
   "label_elapsed_execution_time": "Elapsed execution time",
   "label_recorded_waiting_time": "Recorded waiting time",

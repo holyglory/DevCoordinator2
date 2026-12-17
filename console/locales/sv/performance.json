@@ -146,6 +146,7 @@
   "reviewRevision": "Version {number}",
   "verifiedDelivery": "Leverans verifierad",
   "verificationPending": "Väntar på verifiering",
+  "timeToOutcome": "Tid till verifierat resultat",
   "label_active_agent_time": "Agentens aktiva tid",
   "label_elapsed_execution_time": "Förfluten körningstid",
   "label_recorded_waiting_time": "Registrerad väntetid",
