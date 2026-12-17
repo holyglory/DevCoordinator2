@@ -2228,24 +2228,6 @@ fn validate_projection(
         cost_wire::validate_review_costs(review)?;
     }
     if let Some(cost) = &summary.report.cost {
-        let provider_total = summary
-            .report
-            .provider_tokens
-            .iter()
-            .filter(|token| token.category == "total_tokens")
-            .try_fold(0u64, |total, token| {
-                total.checked_add(u64::try_from(token.measured_tokens).ok()?)
-            });
-        let components = [
-            cost.input_usd_micros,
-            cost.cached_input_usd_micros,
-            cost.cache_write_usd_micros,
-            cost.output_usd_micros,
-        ];
-        let total = components
-            .iter()
-            .flatten()
-            .try_fold(0u64, |sum, v| sum.checked_add(*v));
         let valid_tier = match cost.processing_tier.as_str() {
             "standard" | "mixed" => true,
             "unknown" => {
@@ -2262,13 +2244,8 @@ fn validate_projection(
             || !valid_tier
             || !matches!(cost.status.as_str(), "complete" | "partial" | "unavailable")
             || (cost.status == "complete"
-                && (components.iter().any(Option::is_none)
-                    || cost.usage_cost().comparable_api_cost().is_none()
-                    || total
-                        .zip(cost.estimated_usd_micros)
-                        .is_none_or(|(parts, total)| total < parts || total - parts > 3)
-                    || Some(cost.provider_total_tokens) != provider_total
-                    || cost.rate_card_refs.is_empty()))
+                && (cost.usage_cost().comparable_api_cost().is_none()
+                    || !cost_wire::matches_provider(cost, &summary.report.provider_tokens)))
             || cost
                 .rate_card_refs
                 .iter()

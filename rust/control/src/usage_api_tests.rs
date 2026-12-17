@@ -921,6 +921,33 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     mixed["report"]["cost"] = mixed_source_cost;
     let mixed_summary: Summary = serde_json::from_value(mixed).unwrap();
     validate(&mixed_summary, Some(KEY), 10, 20).unwrap();
+    let mut priced = value.clone();
+    priced["report"]["cost"] = source_cost.clone();
+    priced["report"]["cost"]["status"] = json!("complete");
+    priced["report"]["cost"]["unknownObservations"] = json!(0);
+    let complete: Summary = serde_json::from_value(priced.clone()).unwrap();
+    validate(&complete, Some(KEY), 10, 20).unwrap();
+    for (field, bad) in [
+        ("inputTokens", 134),
+        ("cachedInputTokens", 4),
+        ("cacheWriteTokens", 4),
+        ("outputTokens", 1),
+        ("reasoningTokens", 1),
+    ] {
+        let mut mismatch = priced.clone();
+        mismatch["report"]["cost"][field] = json!(bad);
+        // A self-consistent price with the same provider total still has to
+        // agree with the reported read, write and output quantities.
+        if matches!(field, "cachedInputTokens" | "cacheWriteTokens") {
+            mismatch["report"]["cost"]["uncachedInputTokens"] = json!(131);
+        }
+        let mismatch: Summary = serde_json::from_value(mismatch).unwrap();
+        assert_eq!(
+            validate(&mismatch, Some(KEY), 10, 20).unwrap_err(),
+            "api_contract_unsupported",
+            "{field}"
+        );
+    }
     let empty = crate::usage_api_fixture::empty_response(
         &json!({"repositoryKey":KEY,"fromAt":0,"toAt":20}),
         20,

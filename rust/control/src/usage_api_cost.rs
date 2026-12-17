@@ -5,6 +5,31 @@ use devcoordinator2_api::cost_component::{CostComponent, decode_cost_components}
 use serde::{Deserialize, Deserializer, de::Error};
 use std::collections::BTreeMap;
 
+/// Reject a complete price for a different mix, even if its provider total
+/// matches. Signed adjustments may cancel across buckets. Older sources omit
+/// some detail rows, so compare those components only when supplied.
+pub(super) fn matches_provider(cost: &SourceCost, tokens: &[super::Token]) -> bool {
+    super::TOKEN_CATEGORIES.iter().all(|(category, field)| {
+        use super::TokenField;
+        let expected = match field {
+            TokenField::Input => i128::from(cost.input_tokens),
+            TokenField::CachedInput => i128::from(cost.cached_input_tokens),
+            TokenField::CacheWrite => i128::from(cost.cache_write_tokens),
+            TokenField::Output => i128::from(cost.output_tokens),
+            TokenField::Reasoning => i128::from(cost.reasoning_tokens),
+            TokenField::Total => i128::from(cost.provider_total_tokens),
+        };
+        let mut rows = tokens
+            .iter()
+            .filter(|row| row.category == *category)
+            .peekable();
+        if rows.peek().is_none() && !matches!(field, TokenField::Total) {
+            return true;
+        }
+        rows.try_fold(0i128, |sum, row| sum.checked_add(row.measured_tokens)) == Some(expected)
+    })
+}
+
 pub(super) fn validate_review_costs(review: &super::ReviewUsage) -> Result<(), String> {
     let outcomes = &review.outcomes;
     let costs = [
