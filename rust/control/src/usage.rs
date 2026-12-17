@@ -1285,8 +1285,8 @@ impl CodexUsage {
             }?;
             // Only a valid reply can establish missing attribution. Keep
             // contract, parameter and transport failures distinguishable.
-            if filtered && !summary.report.has_worktree_attribution() {
-                return Err("worktree_attribution_unavailable".into());
+            if filtered {
+                summary.require_worktree_attribution()?;
             }
             let layout = TokenBuckets::Series {
                 width_ms: bucket_ms,

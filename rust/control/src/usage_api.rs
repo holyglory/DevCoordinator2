@@ -290,6 +290,18 @@ impl std::ops::Deref for SummaryRead {
 }
 
 impl SummaryRead {
+    pub(super) fn require_worktree_attribution(&self) -> Result<(), String> {
+        if self.report.has_worktree_attribution() {
+            return Ok(());
+        }
+        // An older reply without proof cannot supply the requested subset
+        // or replace the status of the source read that tried to refresh it.
+        Err(self
+            .refresh_reason
+            .clone()
+            .unwrap_or_else(|| "worktree_attribution_unavailable".into()))
+    }
+
     fn cached_or_error(report: Option<Arc<Summary>>, reason: &str) -> Result<Self, String> {
         match report {
             Some(summary) => Ok(Self {
@@ -689,7 +701,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn has_worktree_attribution(&self) -> bool {
+    fn has_worktree_attribution(&self) -> bool {
         self.worktree_coverage.is_some() && self.coverage.state != "unavailable"
     }
 }
@@ -2364,9 +2376,8 @@ impl Summary {
                 }
             }
         }
-        // The producer has already applied the worktree selection to every
-        // vector in this summary. Keep the extra arguments in the consumer
-        // contract so cache keys cannot accidentally mix scopes.
+        // The caller checks coverage before accepting filtered results.
+        // A repository total alone cannot stand in for a worktree subset.
         let _ = (worktree_keys, include_unassigned);
         if buckets == 1 {
             for ((phase, _), value) in &result.activities {
