@@ -66,5 +66,6 @@
   "refreshAfterApply": "Ändringarna tillämpas; uppdatera status före nästa livscykelåtgärd",
   "applyRunning": "Ändringarna håller redan på att tillämpas",
   "editDomain": "Redigera domän för {name}@{source}",
-  "repositoryLabel": "Kodförråd"
+  "repositoryLabel": "Kodförråd",
+  "recordedState": "Registrerat tillstånd"
 }

@@ -118,7 +118,10 @@ Concurrent requests for one unchanged representation can share compression.
 ## Destinations
 
 1. **Deployments** — the selected repository's deployments appear directly,
-   with state, domain, port, generation, and recency. Cross-aspect summaries and
+   with state, domain, port, generation, and recency. **Recorded state** is
+   the last saved result for a managed deployment. Open its details to check
+   the current process or container. Imported containers retain their
+   **observed** label. Cross-aspect summaries and
    another repository list do not precede them. Deployment facts adapt to the
    remaining workspace width and stack on phones without document overflow. An
    **edit** button beside every administrator-visible domain opens the pop-up
@@ -187,7 +190,8 @@ Concurrent requests for one unchanged representation can share compression.
    priority, dependency, or impact days. Selection is local; **Open selected in
    plan** continues to the exact task. The release forecast is a provisional date range paired with
    confidence and a Forecast quality explanation naming missing estimates and
-   the missing target date. Test and token evidence explain their own gaps so
+   the missing target date. On phones the forecast stacks the date, confidence
+   and remaining work so long translations stay readable. Test and token evidence explain their own gaps so
    token coverage is not misrepresented as a forecast input. The forecast
    becomes unavailable when there is no release or measurable completion pace.
    Missing test/token history stays blank rather than becoming zero. Exact
@@ -197,6 +201,13 @@ Concurrent requests for one unchanged representation can share compression.
    and added work and the completed running total. Arrow keys move between
    buckets; Home/End select the first/last, and Escape dismisses the values.
    Test and token points expose only observed data; missing points stay blank.
+   The test summary counts passes across all recorded runs in the selected
+   period. The token total sums the measured intervals. An active refresh
+   and a delay in publishing new measurements have different status text.
+   For a verified single source, **Usage through** gives the measurement
+   cutoff. Changing language keeps the selected period, open table and
+   keyboard position. A background refresh restores the selected point
+   only when its series and UTC interval are still present.
 4. **Decisions** — the per-repository decision history in plain language:
    "The story so far" (latest rolling summary, expandable in place), a full-text search box over
    every decision ever recorded, an aspect filter (server-side), entries

@@ -1560,3 +1560,77 @@ interaction checks and the earlier rejection. Its SHA-256 is
 The shared Console and delivery checks follow installation.
 
 Isolated Performance comparison and Health behaviour review passed.
+
+## Progress, deployment status and translated reports — 2026-12-17
+
+The Progress report now distinguishes the pass rate for the whole period from
+the rate for a single point. With 21 passes in 23 runs the heading reads 91%
+even when the last bucket contains only passes. A dash means the source has
+no measurement. A recorded zero stays visible. The deployment list marks a
+saved state separately from a recent observation.
+
+### Product Design review `audit-dc2-progress-20261217-a4`
+
+The isolated candidate passed 1,046 browser cases in 194 runs. Manual review
+covered each viewport and full page. The comparison record binds the two
+captures for each case to its check, manual decision and source. The
+identifiers below give the first 12 digits of the viewport SHA-256 values.
+The selected images and renderings share their dimensions, theme and state.
+The project directory uses the newer approved layout across all reports.
+
+1. Open Atlas and search its empty Sketches collection. Compare
+   `sa0f8f5fdf2bdd167` with `feff32e2f9de` in light mode at 1487 × 1058.
+   The 247 px project rail, underlined tab and search controls align with the
+   reference. The editable project description and names reflect the fixture.
+   The Details popup opens inward on phones.
+2. Select the clock-divider branch, show its commits and review removal.
+   Compare `s3ab8fce40b07f39e` with `8529a5d33dcd` and `5c0feef5cd54`
+   in dark mode at 1487 × 1058. One line links the verified copy. Three
+   actual commits expand under the branch. The taller directory moves the
+   details below the initial view. Both panes scroll to the selected rows.
+   The phone editor scrolls to Save. A blocked review shows the reason
+   with no destructive action. A separate privileged fixture exercised
+   removal of a preserved copy and confirmed protection of unsaved changes.
+3. Select only the five legacy volumes. Compare `s7b4de24cfd2223ad` with
+   `f6d4e7e42db3` in dark mode at 1487 × 1058. The inspector explains the
+   focused volume, total and permanent loss above Delete. Active and unknown
+   items stay separate. The actual policy and rounding give 7 and 30 days
+   and 170 GiB. Additional captures show the filters without the input mask.
+   A late lease withdraws eligibility and Escape returns focus.
+4. Read seven days of Performance data without rates. Compare
+   `s5f8db40349080d73` with `bb9b59af716e` and `6625bcfd135c` in dark
+   mode at 1523 × 1033. Four summaries, the coverage message, both charts
+   and six rows fit. Category mix and amounts follow the source. The focus
+   ring remains visible. Escape and both Tab directions close the breakdown.
+5. Read the private Release checks room. Compare `s5524711960c6d28e` with
+   `973a27324ee1` in light mode at 1487 × 1058. The selected room, four
+   members, five messages, partial acknowledgement, PDF and empty composer
+   fit. Sender names, times and remaining counts follow the fixture.
+6. Open Progress directly, navigate all four series, switch interval and
+   language and inspect the table through a refresh. The same UTC point
+   stays selected when present. Week and hour charts name the correct unit.
+   Phone charts pan within the report. The confidence text wraps clear of
+   the task count.
+7. Compare saved and observed deployments. Check empty and partial Usage
+   results, keyboard return from the checkout selector, Health and startup.
+   Status qualifiers and controls remain visible. These states and Progress
+   have no separate selected visual target.
+
+The first inspection found overlapping forecast text in Cyrillic. After the
+fix, both loading and settled checks passed at 17 widths in 47 languages.
+The hour and week checks caught a fixed day heading, now corrected. Slow
+responses and paints invalidated initial runs. Repeat runs covered each
+affected group in full at the original limits, including all 346 Hub cases.
+
+No P0, P1 or P2 finding remains. Two P3 details remain visible. History
+repeats its heading and different legend lengths can place the two Exact
+values links one line apart. The review used synthetic data, masked private
+fields and keyboard checks. It does not certify every translation or all
+assistive technologies. Shared Console and source checks follow installation.
+
+The comparison bundle for `pfdc432072d9d03e4` has SHA-256
+`3167b75421722a0c70014b96d8353f4ae61bc5f51c1039f688f29cdbe8bc2883`.
+The tracked Console file manifest has SHA-256
+`7a176607f26131b3c93f27c08a4de4ea6d7bd2a5afa1973a2d51300e115f971e`.
+
+Isolated Product Design comparison final result: passed

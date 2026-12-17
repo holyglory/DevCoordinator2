@@ -85,6 +85,8 @@ const progressFixture = (scenario, period = 'day') => {
       ? 'unobserved' : ((scenario.partial && index === 2)
         || scenario.progressTokenPartial ? 'partial' : 'complete'),
   }));
+  const testRuns = series.reduce((sum, point) => sum + point.test_runs, 0);
+  const passed = series.reduce((sum, point) => sum + point.tests_passed, 0);
   const currentTotals = {
     tasks_completed: series.reduce((sum, point) => sum + point.tasks_completed, 0),
     tasks_created: series.reduce((sum, point) => sum + point.tasks_created, 0),
@@ -92,9 +94,9 @@ const progressFixture = (scenario, period = 'day') => {
     planned_lines_completed: series.reduce((sum, point) => sum + point.planned_lines_completed, 0),
     planned_lines_added: series.reduce((sum, point) => sum + point.planned_lines_added, 0),
     scope_lines_changed: series.reduce((sum, point) => sum + point.scope_lines_changed, 0),
-    test_runs: series.reduce((sum, point) => sum + point.test_runs, 0),
-    tests_passed: series.reduce((sum, point) => sum + point.tests_passed, 0),
-    test_pass_rate: evidenceMissing ? null : .86,
+    test_runs: testRuns,
+    tests_passed: passed,
+    test_pass_rate: testRuns ? passed / testRuns : null,
     total_tokens: evidenceMissing ? null : series.reduce((sum, point) => sum + (point.total_tokens || 0), 0),
     tokens_per_completed_task: evidenceMissing ? null : 142500,
     tokens_per_planned_line: evidenceMissing ? null : 1220,
@@ -284,7 +286,9 @@ const fixtures = (scenario) => {
     'agent.capabilities.report': { capabilities: { harness: 'codex', models: ['gpt-6-astra'], efforts: ['high'], pairs: [{ model: 'gpt-6-astra', effort: 'high' }], reported_at_ms: Date.now(), expires_at_ms: Date.now() + 86400000, fresh: true } },
     'agent.instruction.current': { repository_id: null, harness: 'codex', current_model: null, current_effort: null, assignments: [], text: 'Follow the configured routing rules.', cache_expires_at_ms: Date.now() + 86400000 },
     'health.incidents': {attention_count:scenario.empty?0:1,dismissed_count:0,total:scenario.empty?0:1,next_before:null,incidents:scenario.empty?[]:[{incident_id:'fixture-web-incident',alert_key:'fixture-web',opened_at:new Date(Date.now()-3600000).toISOString(),last_seen_at:new Date().toISOString(),repository_name:primaryRepositoryName,repository_id:REPO,deployment_id:'d1111111111111111',deployment_name:degraded.name,component:'worker',summary:'Preview is unavailable',what_happened:'The worker exited and the preview is unavailable.',agent_response:'The agent inspected the failed worker.',escalation_reason:'The owner needs to choose which version to restore.',next_step:'Review the deployment and its logs.',status:'escalated',severity:'critical',condition_active:true,revision:1,updated_at:new Date().toISOString()}]},
-    'deployment.list': { deployments: scenario.empty ? [] : [running, degraded, observed], declared: scenario.empty ? [] : [{ name: 'tool', source: 'worktree', deployment_id: 'd2222222222222222' }] },
+    'deployment.list': { deployments: scenario.empty ? [] : [
+      { ...running, state_basis: 'recorded' }, { ...degraded, state_basis: 'recorded' }, { ...observed, state_basis: 'observed' },
+    ], declared: scenario.empty ? [] : [{ name: 'tool', source: 'worktree', deployment_id: 'd2222222222222222' }] },
     'deployment.status': { ...running, previous_generation: 16, route_port: 20002, route_component: 'api', components, log_dir: '/state/logs' },
     'deployment.observed-status': { ...observed, previous_generation: null, components: observedComponents, log_dir: null, native_project: 'existing-compose-stack', observation_source: 'legacy-current-import' },
     'deployment.logs': { component: 'api', tail: 'line 1\nline 2 ' + 'long '.repeat(60) + '\nline 3', truncated_before_tail: true, log_path: '/state/logs/api.log' },
@@ -1718,7 +1722,10 @@ async function main() {
             if (cacheState === 'loading' && route === 'usage/' + REPO) check('cache cold detail shows rebuild progress', await page.locator('.usage-rebuild-progress').count() === 1 && /3,426/.test(await page.locator('.usage-rebuild-progress').innerText()));
             if (cacheState === 'loading' && route === 'progress/' + REPO) check('cache cold Progress leaves token evidence blank', await page.locator('[data-progress-evidence="tokens"] > strong').textContent() === '—');
             const details = route === 'progress/' + REPO ? '.progress-exact' : null;
-            if (cacheState === 'stale' && details) await page.locator(details + ' summary').click();
+            if (cacheState === 'stale' && details) {
+              await page.locator(details + ' summary').click();
+              await page.locator('[data-progress-evidence="tests"] [data-progress-point="2"]').focus();
+            }
             if (waitRequest) {
               const received = await waitRequest;
               if (received.error) throw received.error;
@@ -1733,6 +1740,9 @@ async function main() {
               if (publication) await waitForSettledCall(daemon, page, call => call.operation === renderedOperation && call.params.wait_for_refresh === true);
               else await page.waitForFunction(() => !/Loading (token )?usage|Rebuilding usage cache|Indexing usage cache|Saved usage · updating|Updating saved usage/.test(document.querySelector('main').innerText));
               if (cacheState === 'stale' && details) check('cache ' + route + ': open details survive refresh', await page.locator(details).getAttribute('open') !== null);
+              if (cacheState === 'stale' && details) check('cache ' + route + ': inspecting a test point survives token refresh',
+                await page.locator('[data-progress-evidence="tests"] [data-progress-point="2"]:focus').count() === 1
+                && await page.locator('#progress-point-tooltip:visible dt').count() === 3);
               check('cache ' + route + ': completion uses bounded event wait', daemon.calls.some(call => call.operation === renderedOperation && call.params.wait_for_refresh === true));
             }
             if (publication) {
@@ -1749,8 +1759,19 @@ async function main() {
                 (await page.locator('main').innerText()).includes('Usage through ' + measuredAt));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': publication backlog does not repeat completed reads', continuations() === (cacheState === 'publication_refresh' ? 1 : 0));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': settled publication does not retain page-read status', !/Updating saved usage|Saved usage · updating|Loading token usage/i.test(await page.locator('main').innerText()) && await page.locator('.usage-coverage-indicator.indexing').count() === 0);
-              if (renderedOperation === 'progress.repository') check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads retain measured token evidence', /\d/.test(await page.locator('[data-progress-evidence="tokens"] > strong').innerText()));
-              else check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads clear inline progress', await page.locator('[data-usage-loading]').isHidden());
+              if (renderedOperation === 'progress.repository') {
+                const lane = page.locator('[data-progress-evidence="tokens"]');
+                const prefix = 'cache ' + viewport.width + ' ' + route + ' ' + cacheState;
+                check(prefix + ': completed reads retain measured token evidence', /\d/.test(await lane.locator(':scope > strong').innerText()));
+                check(prefix + ': the live token status announces the source watermark', (await lane.locator('[role="status"][aria-live="polite"]').innerText()).includes('Usage through ' + measuredAt));
+                check(prefix + ': an owned read or unknown source still requires continuation', await page.evaluate(() => {
+                  const pending = window.DevCoordinatorUsageLoading.pending;
+                  const snapshot = { refreshing: true, progress_stage: 'producer_publication' };
+                  return !pending({ snapshot }) && pending({ snapshot, loading: {} })
+                    && pending({ snapshot, unavailable_reasons: { api_refresh_pending: 1 } })
+                    && ['cache_refresh', 'source_read', null].every(progress_stage => pending({ snapshot: { ...snapshot, progress_stage } }));
+                }));
+              } else check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads clear inline progress', await page.locator('[data-usage-loading]').isHidden());
             }
             check('cache ' + viewport.width + ' ' + route + ': no document overflow', await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
             await page.screenshot({ path: path.join(OUT, viewport.width + '-' + route.replaceAll('/', '-') + '-' + cacheState + '-initial.png') });
@@ -1937,6 +1958,9 @@ async function main() {
         }
         if (scenarioName === 'populated' && ['#/deployments', '#/tests'].includes(view)) check(`${label}: long repository names remain selectable`, /going-and-going/.test(await page.locator('[data-project-list]').textContent()));
         if (scenarioName === 'populated' && view === '#/deployments') {
+          check(`${label}: both managed deployments identify the last recorded state`,
+            await page.locator('.deployment-record-status').evaluateAll(rows => rows.length === 2
+              && rows.every(row => row.textContent.includes('Recorded state') && row.scrollWidth <= row.clientWidth + 1)));
           check(`${label}: deployments stay within the selected repository`,
             await page.locator('.deployment-record').count() === 2
             && await page.locator(`[data-deployment-id="${DEP}"]`).count() === 1
@@ -2008,10 +2032,19 @@ async function main() {
               && labels.every((value) => getComputedStyle(value).paintOrder.startsWith('stroke'));
           }));
           check(`${label}: progress value labels paint above the running line with a readability halo`, labelLayering);
-          check(`${label}: progress labels estimated lines truthfully`,
+          const captions = await page.locator('.progress-bar-line-chart').evaluateAll(charts => charts.map(chart => ({
+            lane: chart.dataset.progressSeries,
+            direction: chart.querySelector('.progress-lane-detail')?.textContent,
+            explanation: chart.querySelector('desc')?.textContent,
+          })));
+          check(`${label}: progress labels estimated lines and both bar directions truthfully`,
             /Planned lines completed and added/.test(metrics.text)
-            && /Completed above · added below/.test(metrics.text)
-            && !/Git lines completed/.test(metrics.text));
+            && !/Git lines completed/.test(metrics.text)
+            && captions.length === 2
+            && captions[0].lane === 'tasks' && captions[0].direction === '↑ finished · ↓ created'
+            && captions[1].lane === 'lines' && captions[1].direction === '↑ completed · ↓ added'
+            && captions.every(row => row.explanation?.includes('Solid bars above the baseline show completed work. Outlined bars below show incoming work.')),
+            JSON.stringify(captions));
         }
         if (scenario.delayMs) {
           await page.goto('about:blank');
@@ -2132,7 +2165,8 @@ async function main() {
     await observedRow.locator('[data-cmd="deployment.restart"]').count() === 1);
   check('observed deployment list row offers no apply',
     await observedRow.locator('[data-cmd="deployment.apply"]').count() === 0);
-  check('observed deployment list row is explicitly labelled', /observed/i.test(await observedRow.innerText()));
+  const observedState = await observedRow.locator('.deployment-record-status').innerText();
+  check('observed deployment list row is explicitly labelled', /observed/i.test(observedState) && !observedState.includes('Recorded state'));
   await page.goto(`http://${HOST}:${port}/#/deployments/${OBS}`);
   await page.waitForSelector('text=exact recorded containers');
   check('observed deployment detail offers lifecycle and log controls but no configuration authority',
@@ -2988,8 +3022,8 @@ async function main() {
   await page.reload();
   await page.waitForSelector('.progress-missing-note');
   check('progress: partial evidence is visible and never described as zero',
-    /Missing information stays blank and is never counted as zero/.test(await page.innerText('.progress-pulse .progress-missing-note'))
-    && await page.locator('.progress-evidence-lane small').filter({ hasText: 'Missing information stays blank' }).count() > 0);
+    /gaps stay blank/i.test(await page.innerText('.progress-pulse'))
+    && /never counted as zero/.test(await page.innerText('.progress-missing-note')));
   daemon.setScenario(SCENARIOS.progressTokenPartial);
   await page.reload();
   await page.waitForSelector('[data-progress-evidence="tokens"] .progress-evidence-chart');
@@ -2997,8 +3031,8 @@ async function main() {
   const tokenCells = await page.locator('.progress-exact tbody tr td:nth-child(8)').allTextContents();
   check('progress: Token use shows the measured period total rather than the final bucket',
     /500K/.test(await tokenLane.innerText())
-    && /Missing information stays blank and is never counted as zero/.test(await tokenLane.innerText())
-    && await tokenLane.locator(':scope > strong[aria-label="Token use: 500K"]').count() === 1,
+    && /Measured total\. Missing buckets stay blank\./.test(await tokenLane.innerText())
+    && await tokenLane.locator(':scope > strong[aria-label="Token use measured in this period: 500K"]').count() === 1,
   await tokenLane.innerText());
   check('progress: token gaps stay blank while a real observed zero remains measurable',
     JSON.stringify(tokenCells.map((value) => value.trim())) === JSON.stringify([

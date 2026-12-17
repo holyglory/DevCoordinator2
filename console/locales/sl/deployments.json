@@ -70,5 +70,6 @@
   "refreshAfterApply": "Uveljavljanje poteka. Pred drugim dejanjem osvežite stanje namestitve",
   "applyRunning": "Uveljavljanje že poteka",
   "editDomain": "Uredi domeno za {name}@{source}",
-  "repositoryLabel": "Repozitorij"
+  "repositoryLabel": "Repozitorij",
+  "recordedState": "Zabeleženo stanje"
 }

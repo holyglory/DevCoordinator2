@@ -66,5 +66,6 @@
   "refreshAfterApply": "Toepassing bezig; vernieuw de status vóór een volgende levenscyclusactie",
   "applyRunning": "Toepassing is al bezig",
   "editDomain": "Domein voor {name}@{source} bewerken",
-  "repositoryLabel": "Repository"
+  "repositoryLabel": "Repository",
+  "recordedState": "Vastgelegde status"
 }

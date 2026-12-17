@@ -68,5 +68,6 @@
   "refreshAfterApply": "Uygulama sürüyor; başka bir yaşam döngüsü işleminden önce durumu yenileyin",
   "applyRunning": "Uygulama zaten sürüyor",
   "editDomain": "{name}@{source} için etki alanını düzenle",
-  "repositoryLabel": "Depo"
+  "repositoryLabel": "Depo",
+  "recordedState": "Kayıtlı durum"
 }

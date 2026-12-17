@@ -70,5 +70,6 @@
   "refreshAfterApply": "Prebieha uplatňovanie zmien. Pred ďalšou akciou obnovte stav.",
   "applyRunning": "Zmeny sa už uplatňujú",
   "editDomain": "Upraviť doménu pre {name}@{source}",
-  "repositoryLabel": "Repozitár"
+  "repositoryLabel": "Repozitár",
+  "recordedState": "Zaznamenaný stav"
 }

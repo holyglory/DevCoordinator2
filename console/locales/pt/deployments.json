@@ -68,5 +68,6 @@
   "refreshAfterApply": "A aplicação está em curso; atualize o estado antes de outra ação do ciclo de vida",
   "applyRunning": "A aplicação já está em curso",
   "editDomain": "Editar domínio de {name}@{source}",
-  "repositoryLabel": "Repositório"
+  "repositoryLabel": "Repositório",
+  "recordedState": "Estado registado"
 }

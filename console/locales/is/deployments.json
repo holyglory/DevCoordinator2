@@ -66,5 +66,6 @@
   "refreshAfterApply": "Verið er að virkja breytingar. Endurnýjaðu stöðuna áður en þú ræsir eða stöðvar aftur.",
   "applyRunning": "Virkjun breytinga er þegar í gangi",
   "editDomain": "Breyta léni fyrir {name}@{source}",
-  "repositoryLabel": "Geymsla"
+  "repositoryLabel": "Geymsla",
+  "recordedState": "Skráð staða"
 }

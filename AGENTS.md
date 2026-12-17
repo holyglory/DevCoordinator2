@@ -29,6 +29,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   `install repair-edge-source` to pin it to the installed release first.
   Verify an authenticated test URL and the matching Console assets. Leave
   an existing verified pin in place until the installer switches releases.
+  After a pause, handoff or concurrent installation, repeat the check against
+  the actual running edge before advancing main. Verify both the edge script
+  and Console directory for the installed revision. A previous receipt or
+  a response header alone cannot establish the active source paths.
 - Develop in a separate linked worktree and merge through Git. Never stash,
   reset, clean, rebase, or develop directly in the live checkout.
 - New feature branches have a recorded intent, linked outcome and responsible
