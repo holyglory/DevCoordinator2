@@ -89,7 +89,9 @@ cannot choose that account through request parameters. CLI/local-agent requests
 retain their existing execution identity.
 
 The daemon confirms a running process under the expected execution account
-or a completed launch before returning the start result. A manager read that
+or a completed launch before returning the start result. Transient commands
+use `Type=exec` so the manager finishes setting the account and invokes the
+command before the daemon checks the active process. A manager read that
 outlasts the ten-second observation window can leave the result uncertain.
 The daemon checks the same launcher and unit once more, with a one-second
 limit on that final manager call. It never submits another launch. A short

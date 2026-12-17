@@ -795,7 +795,7 @@ impl SystemdControl for FixtureSystemd {
             }),
             stderr: Some(Box::new(Cursor::new(b"wrapper err\n".to_vec()))),
         };
-        self.probe.configure(&mut process);
+        self.probe.configure(&mut process, specification);
         Ok(Box::new(process))
     }
 

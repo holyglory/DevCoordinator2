@@ -7,6 +7,9 @@ use std::sync::{OnceLock, mpsc};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SlowLaunch {
     Active,
+    ManagerSetup,
+    ManagerSetupThenExit,
+    ManagerSetupWrongUser,
     ManagerRecovers,
     ManagerUnavailable,
     InvalidUnit,
@@ -25,6 +28,7 @@ enum SlowLaunch {
 #[derive(Default)]
 pub(super) struct Probe {
     setup: OnceLock<(SlowLaunch, Arc<FixtureMonotonic>)>,
+    exec_service: OnceLock<(bool, u32)>,
     reads: AtomicU64,
     capture_finished: Mutex<Option<mpsc::Receiver<()>>>,
     held_stderr: Mutex<Option<UnixStream>>,
@@ -32,13 +36,38 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub(super) fn configure(&self, process: &mut FixtureProcess) {
+    pub(super) fn configure(
+        &self,
+        process: &mut FixtureProcess,
+        specification: &TransientUnitSpec,
+    ) {
         let Some((scenario, _)) = self.setup.get() else {
             return;
         };
+        if matches!(
+            scenario,
+            SlowLaunch::ManagerSetup
+                | SlowLaunch::ManagerSetupThenExit
+                | SlowLaunch::ManagerSetupWrongUser
+        ) {
+            // Use the real transient service arguments. A simple service
+            // reports a forked process as active before setting its UID,
+            // while exec remains activating until the executable is started.
+            let argv =
+                devcoordinator2_control::systemd::build_systemd_run_argv(specification).unwrap();
+            let waits_for_exec = argv
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--service-type=exec" || arg == "--property=Type=exec");
+            self.exec_service
+                .set((waits_for_exec, specification.uid))
+                .unwrap();
+            process.state.0.lock().unwrap().uid = 0;
+        }
         process.exit_after_poll = matches!(
             scenario,
             SlowLaunch::Collected
+                | SlowLaunch::ManagerSetupThenExit
                 | SlowLaunch::ExecutorFailed
                 | SlowLaunch::LauncherFailed
                 | SlowLaunch::WrongUidsThenExit
@@ -92,6 +121,24 @@ impl FixtureSystemd {
             clock.advance.fetch_add(12, Ordering::SeqCst);
         }
         match scenario {
+            ManagerSetup | ManagerSetupThenExit | ManagerSetupWrongUser => {
+                let &(waits_for_exec, uid) = self.probe.exec_service.get().unwrap();
+                if first {
+                    let state = if waits_for_exec {
+                        "activating"
+                    } else {
+                        "active"
+                    };
+                    return Ok(Some(vec![
+                        ("ActiveState".into(), state.into()),
+                        ("MainPID".into(), "500".into()),
+                    ]));
+                }
+                if *scenario != ManagerSetupWrongUser {
+                    let process = self.runs.lock().unwrap().get(unit).unwrap().clone();
+                    process.0.lock().unwrap().uid = uid;
+                }
+            }
             InvalidUnit => return Err(SystemdError::Invalid("fixture invalid unit".into())),
             ManagerUnavailable | ManagerRecovers if first || *scenario == ManagerUnavailable => {
                 return Err(SystemdError::Invocation {
@@ -153,7 +200,11 @@ fn delayed_start(scenario: SlowLaunch) -> LifecycleWorld {
 
 #[test]
 fn slow_launch_confirms_a_running_unit_without_replacing_it() {
-    for scenario in [SlowLaunch::Active, SlowLaunch::ManagerRecovers] {
+    for scenario in [
+        SlowLaunch::ManagerSetup,
+        SlowLaunch::Active,
+        SlowLaunch::ManagerRecovers,
+    ] {
         let world = delayed_start(scenario);
         let started = world.start();
         assert_eq!(world.systemd.probe.reads.load(Ordering::SeqCst), 2);
@@ -171,6 +222,7 @@ fn slow_launch_confirms_a_running_unit_without_replacing_it() {
 #[test]
 fn slow_launch_recognizes_the_same_exited_child_and_keeps_its_real_outcome() {
     for (scenario, status) in [
+        (SlowLaunch::ManagerSetupThenExit, TestStatus::Passed),
         (SlowLaunch::Collected, TestStatus::Passed),
         (SlowLaunch::CollectedDuringConfirmation, TestStatus::Passed),
         (SlowLaunch::ExecutorFailed, TestStatus::Failed),
@@ -202,6 +254,7 @@ fn slow_launch_rejects_an_unverified_process_even_with_a_passing_report() {
     // The fixture writes an executor report before the first manager read.
     // It cannot by itself prove a launch or repair a mismatched process.
     for (scenario, reason) in [
+        (SlowLaunch::ManagerSetupWrongUser, "unit_identity_mismatch"),
         (SlowLaunch::WrongUidsThenCorrect, "unit_identity_mismatch"),
         (SlowLaunch::WrongUidsThenExit, "unit_identity_mismatch"),
         (SlowLaunch::MissingUids, "unit_identity_unavailable"),

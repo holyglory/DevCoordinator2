@@ -13,7 +13,9 @@ not contradict them.
   run. Connected clients preserve different requests through bounded waits for
   the slot or admission and continue without holding admission capacity.
   An elapsed deadline, a lost connection or a refusal cannot certify a launch.
-  Report `running` only after a real process exists.
+  Report `running` only after the system manager has invoked the command
+  under the expected execution account. Exclude the setup process that
+  still has the manager's privileges.
   When a slow system manager leaves launch unconfirmed at the observation
   deadline, check the same launcher and unit once more within a bounded
   interval. Never launch another copy. Recognize completed short runs even

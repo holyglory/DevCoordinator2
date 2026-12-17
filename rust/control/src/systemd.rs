@@ -517,6 +517,10 @@ fn build_argv_with_identity(
         OsString::from("systemd-run"),
         OsString::from("--quiet"),
         OsString::from("--pipe"),
+        // A simple service is active immediately after fork, while its
+        // setup process can still be root. Only verify the execution
+        // account once systemd has successfully invoked the command.
+        OsString::from("--service-type=exec"),
         OsString::from(format!("--unit={}", specification.unit)),
         OsString::from(format!("--slice={}", specification.slice_name)),
         OsString::from(format!("--uid={}", specification.uid)),
@@ -949,6 +953,7 @@ mod tests {
             .map(|value| value.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(rendered[0], "systemd-run");
+        assert!(rendered.contains(&"--service-type=exec".into()));
         assert!(rendered.contains(&"--uid=1000".into()));
         assert!(rendered.contains(&"--property=NoNewPrivileges=yes".into()));
         assert!(rendered.contains(&"--property=SupplementaryGroups=video".into()));
