@@ -146,6 +146,26 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "agent_hub_inbox",
         include_str!("../migrations/0028_agent_hub_inbox.sql"),
     ),
+    (
+        29,
+        "persistent_agent_runtime",
+        include_str!("../migrations/0029_persistent_agent_runtime.sql"),
+    ),
+    (
+        30,
+        "telegram_agent_inbox",
+        include_str!("../migrations/0030_telegram_agent_inbox.sql"),
+    ),
+    (
+        31,
+        "telegram_agent_routes",
+        include_str!("../migrations/0031_telegram_agent_routes.sql"),
+    ),
+    (
+        32,
+        "telegram_agent_raw_messages",
+        include_str!("../migrations/0032_telegram_agent_raw_messages.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

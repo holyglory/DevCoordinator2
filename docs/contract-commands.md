@@ -924,6 +924,14 @@ administrator). `telegram.subscribe {chat_id, scope}` with scope `server`
 (administrators), `deployment:<id>` (viewer or better), or
 `repository:<id>` (a viewable deployment in it); `telegram.unsubscribe`;
 `telegram.list` (own chats for public users; all for administrators).
+
+The installation-owned Telegram agent uses `agent.runtime.settings.get` and
+`agent.runtime.settings.save` for its one provider, same-owner execution
+account, chat allowlist, and event filters. `agent.runtime.status.get` reports
+the durable provider session and cursors. `agent.runtime.telegram.send` is the
+local agent path for sending a bounded message to another Telegram chat. The
+global Agent Settings harness selector saves Codex, Claude, or Antigravity as
+the runtime provider, with Codex as the default.
 Events: deployment apply/failure/rollback/start/stop/restart/remove,
 component failure, preview expiry, test failure/timeout/supersession/
 interruption (successful tests are silent), alert open/recover, new

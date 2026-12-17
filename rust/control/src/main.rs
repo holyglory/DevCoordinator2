@@ -11,7 +11,8 @@ use devcoordinator2_control::check_event;
 use devcoordinator2_control::cli::{Cli, Invocation, OfflineBugAction, OutputFormat};
 use devcoordinator2_control::telegram::TelegramEvent;
 use devcoordinator2_control::{
-    client, config::Config, control_plane::ControlPlane, daemon, database::Database, mcp,
+    agent_runtime::AgentRuntime, client, config::Config, control_plane::ControlPlane, daemon,
+    database::Database, mcp,
 };
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -457,9 +458,11 @@ async fn run_daemon(config: &Config) -> ExitCode {
     let periodic = devcoordinator2_control::maintenance::jobs::periodic(&plane);
     let periodic_scheduler = scheduler.clone();
     let recovery_plane = plane.clone();
+    let maintenance_fence = installation_fence.clone();
+    let maintenance_shutdown = shutdown_rx.clone();
     services.spawn(async move {
-        let mut shutdown = shutdown_rx;
-        if !wait_for_activation(&installation_fence, &mut shutdown).await {
+        let mut shutdown = maintenance_shutdown;
+        if !wait_for_activation(&maintenance_fence, &mut shutdown).await {
             return ("maintenance scheduler", Ok(()));
         }
         if recovery_deferred {
@@ -475,6 +478,21 @@ async fn run_daemon(config: &Config) -> ExitCode {
         }
         periodic_scheduler.serve(periodic, shutdown).await;
         ("maintenance scheduler", Ok(()))
+    });
+    let agent_runtime = AgentRuntime::new(
+        plane.persistent_agent().clone(),
+        plane.telegram().clone(),
+        plane.agent_hub().clone(),
+        plane.events().clone(),
+    );
+    let agent_fence = installation_fence.clone();
+    let mut agent_shutdown = shutdown_rx.clone();
+    services.spawn(async move {
+        if !wait_for_activation(&agent_fence, &mut agent_shutdown).await {
+            return ("persistent Telegram agent", Ok(()));
+        }
+        agent_runtime.run(agent_shutdown).await;
+        ("persistent Telegram agent", Ok(()))
     });
     let first = services.join_next().await;
     let _ = shutdown_tx.send(true);

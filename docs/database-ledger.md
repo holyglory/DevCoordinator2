@@ -114,6 +114,9 @@ live in root-only 0600 files under the instance secrets directory.
 | `telegram_links` | code PK, chat_id, label, created_at, expires_at (15 min) | done |
 | `telegram_subscriptions` | (chat_id, scope) PK, created_at | done |
 | `telegram_outbox` | message_id PK, chat_id, text, created_at, attempts, next_attempt_at, last_error — bounded (1000 rows / 10 attempts / 24 h) | done |
+| `agent_runtime_settings` / `agent_runtime_session` | one installation-wide provider configuration and resumable CLI session/cursors | done |
+| `telegram_agent_inbox` | deduplicated inbound Telegram updates with bounded text, captions, media metadata, attempts, and processed time | done |
+| `telegram_agent_routes` | latest per-chat Agent Hub room route used for two-way forwarding after restart | done |
 
 Bugs are **not** in this database: `DEVCOORDINATOR2_BUGS_DIR` holds one
 atomic JSON file per open bug.

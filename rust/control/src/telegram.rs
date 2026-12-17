@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use time::{Duration, OffsetDateTime, format_description::FormatItem, macros::for
 use tokio::sync::Notify;
 
 use crate::config::Config;
-use crate::database::{Database, DatabaseError};
+use crate::database::{Database, DatabaseError, Row};
 use crate::platform::{Clock, HostClock, HostRandom, RandomSource};
 
 pub const OUTBOX_MAX_ROWS: u32 = 1_000;
@@ -37,6 +37,9 @@ pub const OUTBOX_MAX_ATTEMPTS: u32 = 10;
 pub const OUTBOX_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
 pub const LINK_CODE_TTL_SECONDS: i64 = 15 * 60;
 pub const SCOPE_SERVER: &str = "server";
+pub const AGENT_INBOX_MAX_ROWS: u32 = 10_000;
+pub const AGENT_MEDIA_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const AGENT_RAW_MESSAGE_MAX_BYTES: usize = 256 * 1024;
 
 const OUTBOX_BATCH: u32 = 20;
 const MESSAGE_MAX_CHARS: usize = 4_000;
@@ -46,6 +49,7 @@ const TOKEN_MAX_CHARS: usize = 512;
 const HTTP_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 const POLL_TIMEOUT: StdDuration = StdDuration::from_secs(35);
 const SEND_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+const FILE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 const ISO_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
 
@@ -56,6 +60,7 @@ pub type TelegramHttpFuture<'a> =
 pub enum TelegramMethod {
     GetUpdates,
     SendMessage,
+    GetFile,
 }
 
 impl TelegramMethod {
@@ -63,6 +68,7 @@ impl TelegramMethod {
         match self {
             Self::GetUpdates => "getUpdates",
             Self::SendMessage => "sendMessage",
+            Self::GetFile => "getFile",
         }
     }
 }
@@ -97,11 +103,20 @@ pub trait TelegramHttp: Send + Sync + 'static {
         payload: Value,
         timeout: StdDuration,
     ) -> TelegramHttpFuture<'a>;
+
+    fn download<'a>(
+        &'a self,
+        _file_path: &'a str,
+        _timeout: StdDuration,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramHttpError>> + Send + 'a>> {
+        Box::pin(async { Err(TelegramHttpError::Unavailable) })
+    }
 }
 
 struct ReqwestTelegramHttp {
     client: reqwest::Client,
     authenticated_base: String,
+    file_base: String,
 }
 
 impl ReqwestTelegramHttp {
@@ -113,14 +128,18 @@ impl ReqwestTelegramHttp {
         {
             return Err(TelegramHttpError::Unavailable);
         }
-        let authenticated_base = format!("{}/bot{}", api_base.trim_end_matches('/'), token);
+        let api_base = api_base.trim_end_matches('/');
+        let authenticated_base = format!("{api_base}/bot{token}");
+        let file_base = format!("{api_base}/file/bot{token}");
         reqwest::Url::parse(&authenticated_base).map_err(|_| TelegramHttpError::Unavailable)?;
+        reqwest::Url::parse(&file_base).map_err(|_| TelegramHttpError::Unavailable)?;
         let client = reqwest::Client::builder()
             .build()
             .map_err(|_| TelegramHttpError::Unavailable)?;
         Ok(Self {
             client,
             authenticated_base,
+            file_base,
         })
     }
 }
@@ -178,6 +197,48 @@ impl TelegramHttp for ReqwestTelegramHttp {
                 return Err(TelegramHttpError::Rejected);
             }
             Ok(envelope.result)
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        file_path: &'a str,
+        timeout: StdDuration,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramHttpError>> + Send + 'a>> {
+        Box::pin(async move {
+            if file_path.is_empty()
+                || file_path.len() > 1024
+                || file_path.chars().any(|value| value.is_control())
+                || file_path.starts_with('/')
+                || file_path
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(TelegramHttpError::InvalidResponse);
+            }
+            let endpoint = format!("{}/{}", self.file_base, file_path);
+            let mut response = self
+                .client
+                .get(endpoint)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|_| TelegramHttpError::Unavailable)?;
+            if !response.status().is_success() {
+                return Err(TelegramHttpError::Rejected);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| TelegramHttpError::Unavailable)?
+            {
+                if body.len().saturating_add(chunk.len()) > AGENT_MEDIA_MAX_BYTES as usize {
+                    return Err(TelegramHttpError::InvalidResponse);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
         })
     }
 }
@@ -248,6 +309,64 @@ pub struct RoutedTelegramEvent {
     pub text: Option<String>,
 }
 
+/// A Telegram message retained for the installation-owned agent.  The body is
+/// deliberately separate from the existing notification outbox so inbound
+/// messages survive restarts and can be acknowledged only after the selected
+/// CLI has completed its turn.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramAgentMessage {
+    pub inbox_id: i64,
+    pub update_id: i64,
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub sender_id: Option<i64>,
+    pub chat_type: String,
+    pub chat_label: Option<String>,
+    pub sender_label: Option<String>,
+    pub text: Option<String>,
+    pub caption: Option<String>,
+    /// Original Telegram message object for structured updates without text,
+    /// such as locations, contacts, polls, and dice.
+    pub raw: Value,
+    pub media: Vec<TelegramAgentMedia>,
+    pub reply_to_message_id: Option<i64>,
+    pub created_at: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramAgentMedia {
+    pub kind: String,
+    pub file_id: String,
+    pub file_unique_id: Option<String>,
+    pub file_name: Option<String>,
+    pub content_type: Option<String>,
+    pub file_size: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TelegramAgentMediaFile {
+    pub kind: String,
+    pub content_type: Option<String>,
+    pub path: PathBuf,
+    pub byte_size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TelegramAgentRoute {
+    pub chat_id: i64,
+    pub room_id: String,
+    pub source_agent_id: String,
+    pub source_display_name: String,
+    pub source_project: Option<String>,
+}
+
 struct RuntimeStatus {
     last_poll_at: Option<String>,
     last_error: Option<String>,
@@ -261,6 +380,8 @@ struct TelegramInner {
     update_offset: AtomicI64,
     status: Mutex<RuntimeStatus>,
     delivery_wake: Arc<Notify>,
+    agent_wake: Arc<Notify>,
+    media_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -276,7 +397,13 @@ impl TelegramService {
             .and_then(read_private_token)
             .and_then(|token| ReqwestTelegramHttp::new(&config.telegram_api, token).ok())
             .map(|http| Arc::new(http) as Arc<dyn TelegramHttp>);
-        Self::with_dependencies(database, http, Arc::new(HostClock), Arc::new(HostRandom))
+        Self::with_dependencies_and_media_dir(
+            database,
+            http,
+            Arc::new(HostClock),
+            Arc::new(HostRandom),
+            Some(config.state_dir.join("telegram-agent-media")),
+        )
     }
 
     pub fn with_dependencies(
@@ -285,18 +412,44 @@ impl TelegramService {
         clock: Arc<dyn Clock>,
         random: Arc<dyn RandomSource>,
     ) -> Self {
+        Self::with_dependencies_and_media_dir(database, http, clock, random, None)
+    }
+
+    pub fn with_dependencies_and_media_dir(
+        database: Database,
+        http: Option<Arc<dyn TelegramHttp>>,
+        clock: Arc<dyn Clock>,
+        random: Arc<dyn RandomSource>,
+        media_dir: Option<PathBuf>,
+    ) -> Self {
+        let initial_offset = database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT telegram_update_offset FROM agent_runtime_session WHERE singleton=1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .map_err(DatabaseError::from)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         Self {
             inner: Arc::new(TelegramInner {
                 database,
                 http,
                 clock,
                 random,
-                update_offset: AtomicI64::new(0),
+                update_offset: AtomicI64::new(initial_offset.max(0)),
                 status: Mutex::new(RuntimeStatus {
                     last_poll_at: None,
                     last_error: None,
                 }),
                 delivery_wake: Arc::new(Notify::new()),
+                agent_wake: Arc::new(Notify::new()),
+                media_dir,
             }),
         }
     }
@@ -573,6 +726,289 @@ impl TelegramService {
             .map_err(database_error)
     }
 
+    pub fn agent_wake(&self) -> Arc<Notify> {
+        self.inner.agent_wake.clone()
+    }
+
+    pub fn agent_messages(&self, limit: u16) -> Result<Vec<TelegramAgentMessage>, ProtocolError> {
+        let limit = i64::from(limit.clamp(1, 100));
+        self.inner
+            .database
+            .read(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT inbox_id,update_id,chat_id,message_id,sender_id,chat_type,chat_label,
+                            sender_label,text,caption,raw_json,media_json,reply_to_message_id,created_at,
+                            attempts,last_error
+                     FROM telegram_agent_inbox
+                     WHERE processed_at IS NULL
+                     ORDER BY inbox_id
+                     LIMIT $1",
+                )?;
+                let rows = statement.query_map([limit], agent_message_row)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)
+    }
+
+    pub fn agent_chat_ids(&self, allowlist: &[i64]) -> Result<Vec<i64>, ProtocolError> {
+        if !allowlist.is_empty() {
+            return Ok(allowlist.to_vec());
+        }
+        self.inner
+            .database
+            .read(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT chat_id FROM telegram_chats
+                     UNION
+                     SELECT chat_id FROM telegram_agent_inbox
+                     ORDER BY chat_id LIMIT 128",
+                )?;
+                let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)
+    }
+
+    pub fn agent_route(&self, chat_id: i64) -> Result<Option<TelegramAgentRoute>, ProtocolError> {
+        self.inner
+            .database
+            .read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT chat_id,room_id,source_agent_id,source_display_name,source_project
+                         FROM telegram_agent_routes WHERE chat_id=$1",
+                        [chat_id],
+                        |row| {
+                            Ok(TelegramAgentRoute {
+                                chat_id: row.get(0)?,
+                                room_id: row.get(1)?,
+                                source_agent_id: row.get(2)?,
+                                source_display_name: row.get(3)?,
+                                source_project: row.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)
+    }
+
+    pub fn set_agent_route(
+        &self,
+        chat_id: i64,
+        room_id: &str,
+        source_agent_id: &str,
+        source_display_name: &str,
+        source_project: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let now = timestamp(self.inner.clock.now_utc())?;
+        let room_id = room_id.to_owned();
+        let source_agent_id = source_agent_id.to_owned();
+        let source_display_name = source_display_name
+            .chars()
+            .take(LABEL_MAX_CHARS)
+            .collect::<String>();
+        let source_project =
+            source_project.map(|value| value.chars().take(LABEL_MAX_CHARS).collect::<String>());
+        self.inner
+            .database
+            .call(move |connection| {
+                connection.execute(
+                    "INSERT INTO telegram_agent_routes(chat_id,room_id,source_agent_id,source_display_name,source_project,updated_at)
+                     VALUES($1,$2,$3,$4,$5,$6)
+                     ON CONFLICT(chat_id) DO UPDATE SET room_id=excluded.room_id,
+                       source_agent_id=excluded.source_agent_id,
+                       source_display_name=excluded.source_display_name,
+                       source_project=excluded.source_project,
+                       updated_at=excluded.updated_at",
+                    crate::database::params![chat_id, room_id, source_agent_id, source_display_name, source_project, now],
+                )?;
+                Ok(())
+            })
+            .map_err(database_error)
+    }
+
+    pub fn mark_agent_message_attempt(
+        &self,
+        inbox_id: i64,
+        error: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let bounded = error.map(|value| value.chars().take(240).collect::<String>());
+        self.inner
+            .database
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE telegram_agent_inbox
+                     SET attempts=attempts+1,last_error=$1
+                     WHERE inbox_id=$2 AND processed_at IS NULL",
+                    crate::database::params![bounded, inbox_id],
+                )?;
+                Ok(())
+            })
+            .map_err(database_error)
+    }
+
+    pub fn mark_agent_message_processed(&self, inbox_id: i64) -> Result<(), ProtocolError> {
+        let now = timestamp(self.inner.clock.now_utc())?;
+        self.inner
+            .database
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE telegram_agent_inbox
+                     SET processed_at=$1,last_error=NULL
+                     WHERE inbox_id=$2",
+                    crate::database::params![now, inbox_id],
+                )?;
+                Ok(())
+            })
+            .map_err(database_error)
+    }
+
+    pub async fn download_agent_media(
+        &self,
+        message: &TelegramAgentMessage,
+    ) -> Result<Vec<TelegramAgentMediaFile>, ProtocolError> {
+        let Some(http) = self.inner.http.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(media_dir) = self.inner.media_dir.as_deref() else {
+            return Ok(Vec::new());
+        };
+        std::fs::create_dir_all(media_dir)
+            .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
+        let metadata = std::fs::symlink_metadata(media_dir)
+            .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
+        if !metadata.is_dir() {
+            return Err(telegram_unavailable(
+                "Telegram media storage is unavailable.",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(media_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
+        }
+        let mut files = Vec::new();
+        for (index, media) in message.media.iter().enumerate() {
+            let file = http
+                .call(
+                    TelegramMethod::GetFile,
+                    json!({"file_id": media.file_id}),
+                    FILE_TIMEOUT,
+                )
+                .await
+                .map_err(|_| telegram_unavailable("Telegram media metadata is unavailable."))?;
+            let file_path = file
+                .get("file_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| telegram_unavailable("Telegram media metadata is invalid."))?;
+            let bytes = http
+                .download(file_path, FILE_TIMEOUT)
+                .await
+                .map_err(|_| telegram_unavailable("Telegram media download is unavailable."))?;
+            if bytes.len() as u64 > AGENT_MEDIA_MAX_BYTES {
+                return Err(telegram_unavailable(
+                    "Telegram media exceeds the configured bound.",
+                ));
+            }
+            let extension = Path::new(file_path)
+                .extension()
+                .and_then(|value| value.to_str())
+                .filter(|value| {
+                    value.len() <= 16 && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+                .unwrap_or("bin");
+            let path = media_dir.join(format!("{}-{index}.{extension}", message.inbox_id));
+            let mut output = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .or_else(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(&path)
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
+            use std::io::Write;
+            output
+                .write_all(&bytes)
+                .map_err(|_| telegram_unavailable("Telegram media storage is unavailable."))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            files.push(TelegramAgentMediaFile {
+                kind: media.kind.clone(),
+                content_type: media.content_type.clone(),
+                path,
+                byte_size: bytes.len() as u64,
+            });
+        }
+        Ok(files)
+    }
+
+    fn ingest_agent_message(&self, message: &TelegramAgentMessage) -> Result<(), ProtocolError> {
+        let media = serde_json::to_string(&message.media)
+            .map_err(|_| telegram_unavailable("Telegram message is invalid."))?;
+        let raw = serde_json::to_string(&message.raw)
+            .map_err(|_| telegram_unavailable("Telegram message is invalid."))?;
+        if raw.len() > AGENT_RAW_MESSAGE_MAX_BYTES {
+            return Err(telegram_unavailable("Telegram message is too large."));
+        }
+        let created_at = message.created_at.clone();
+        let message = message.clone();
+        self.inner
+            .database
+            .transaction(move |transaction| {
+                transaction.execute(
+                    "INSERT INTO telegram_agent_inbox(
+                       update_id,chat_id,message_id,sender_id,chat_type,chat_label,sender_label,
+                       text,caption,raw_json,media_json,reply_to_message_id,created_at,attempts,last_error)
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,NULL)
+                     ON CONFLICT(update_id) DO NOTHING",
+                    crate::database::params![
+                        message.update_id,
+                        message.chat_id,
+                        message.message_id,
+                        message.sender_id,
+                        message.chat_type,
+                        message.chat_label,
+                        message.sender_label,
+                        message.text,
+                        message.caption,
+                        raw,
+                        media,
+                        message.reply_to_message_id,
+                        created_at,
+                    ],
+                )?;
+                transaction.execute(
+                    "DELETE FROM telegram_agent_inbox
+                     WHERE inbox_id IN (
+                       SELECT inbox_id FROM telegram_agent_inbox
+                       WHERE processed_at IS NOT NULL
+                       ORDER BY inbox_id
+                       LIMIT GREATEST((SELECT count(*) FROM telegram_agent_inbox)-$1,0)
+                     )",
+                    [i64::from(AGENT_INBOX_MAX_ROWS)],
+                )?;
+                Ok(())
+            })
+            .map_err(database_error)?;
+        self.inner.agent_wake.notify_one();
+        Ok(())
+    }
+
     pub async fn poll_once(&self) -> Result<u32, ProtocolError> {
         self.poll_batch(25, POLL_TIMEOUT, false).await
     }
@@ -594,7 +1030,12 @@ impl TelegramService {
                     "timeout": wait_seconds,
                     "limit": 8,
                     "offset": offset,
-                    "allowed_updates": ["message"],
+                    "allowed_updates": [
+                        "message",
+                        "channel_post",
+                        "edited_message",
+                        "edited_channel_post"
+                    ],
                 }),
                 timeout,
             )
@@ -618,23 +1059,77 @@ impl TelegramService {
             else {
                 continue;
             };
-            if let Some(message) = update.get("message").and_then(Value::as_object)
+            if let Some(message) = [
+                "message",
+                "channel_post",
+                "edited_message",
+                "edited_channel_post",
+            ]
+            .iter()
+            .find_map(|key| update.get(*key).and_then(Value::as_object))
                 && let Some(chat) = message.get("chat").and_then(Value::as_object)
             {
                 let chat_id = chat.get("id").and_then(Value::as_i64).unwrap_or_default();
                 let text = message
                     .get("text")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim();
-                if chat_id != 0 && !text.is_empty() {
-                    let label = ["first_name", "username"]
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let caption = message
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                if chat_id != 0 {
+                    let label = ["title", "first_name", "username"]
                         .iter()
                         .filter_map(|key| chat.get(*key).and_then(Value::as_str))
                         .filter(|value| !value.is_empty())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let text = text.to_owned();
+                    let sender = message.get("from").and_then(Value::as_object);
+                    let sender_label = sender
+                        .map(|from| {
+                            ["first_name", "last_name", "username"]
+                                .iter()
+                                .filter_map(|key| from.get(*key).and_then(Value::as_str))
+                                .filter(|value| !value.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .filter(|value| !value.is_empty());
+                    let media = parse_agent_media(message);
+                    let agent_label = label.clone();
+                    let agent_message = TelegramAgentMessage {
+                        inbox_id: 0,
+                        update_id,
+                        chat_id,
+                        message_id: message
+                            .get("message_id")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(update_id),
+                        sender_id: sender.and_then(|from| from.get("id").and_then(Value::as_i64)),
+                        chat_type: chat
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                        chat_label: (!agent_label.is_empty()).then_some(agent_label),
+                        sender_label,
+                        text: text.map(str::to_owned),
+                        caption: caption.map(str::to_owned),
+                        raw: Value::Object(message.clone()),
+                        media,
+                        reply_to_message_id: message
+                            .get("reply_to_message")
+                            .and_then(Value::as_object)
+                            .and_then(|reply| reply.get("message_id").and_then(Value::as_i64)),
+                        created_at: timestamp(self.inner.clock.now_utc())?,
+                        attempts: 0,
+                        last_error: None,
+                    };
+                    self.ingest_agent_message(&agent_message)?;
+                    let text = text.unwrap_or_default().to_owned();
                     self.blocking(direct, move |service| {
                         service.handle_message(chat_id, &text, &label)
                     })
@@ -646,6 +1141,7 @@ impl TelegramService {
             self.inner
                 .update_offset
                 .fetch_max(update_id.saturating_add(1), Ordering::AcqRel);
+            self.persist_update_cursor(update_id.saturating_add(1))?;
         }
         Ok(handled)
     }
@@ -674,10 +1170,11 @@ impl TelegramService {
                 .map_err(database_error)?;
             self.enqueue(chat_id, "DevCoordinator2: unlinked; no more notifications.")
         } else {
-            self.enqueue(
-                chat_id,
-                "DevCoordinator2 notifies only. /start to link, /stop to unlink.",
-            )
+            // Ordinary inbound messages belong to the installation-owned
+            // agent.  The runtime consumes the durable inbox and sends the
+            // selected CLI's reply through the normal outbox.
+            let _ = (chat_id, text, label);
+            Ok(())
         }
     }
 
@@ -838,6 +1335,21 @@ impl TelegramService {
 
     pub fn update_cursor(&self) -> String {
         self.inner.update_offset.load(Ordering::Acquire).to_string()
+    }
+
+    fn persist_update_cursor(&self, offset: i64) -> Result<(), ProtocolError> {
+        self.inner
+            .database
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE agent_runtime_session
+                     SET telegram_update_offset=GREATEST(telegram_update_offset,$1)
+                     WHERE singleton=1",
+                    [offset],
+                )?;
+                Ok(())
+            })
+            .map_err(database_error)
     }
     pub fn resume_updates(&self, cursor: Option<&str>) -> Result<(), ProtocolError> {
         if let Some(cursor) = cursor {
@@ -1164,6 +1676,101 @@ fn telegram_chat_row(row: &crate::database::Row<'_>) -> crate::database::Result<
     })
 }
 
+fn parse_agent_media(message: &serde_json::Map<String, Value>) -> Vec<TelegramAgentMedia> {
+    let mut media = Vec::new();
+    if let Some(photo) = message.get("photo").and_then(Value::as_array) {
+        if let Some(item) = photo.last().and_then(Value::as_object) {
+            if let Some(value) = media_item("photo", item) {
+                media.push(value);
+            }
+        }
+    }
+    for (kind, key) in [
+        ("audio", "audio"),
+        ("video", "video"),
+        ("voice", "voice"),
+        ("document", "document"),
+        ("animation", "animation"),
+        ("sticker", "sticker"),
+        ("video_note", "video_note"),
+    ] {
+        if let Some(item) = message.get(key).and_then(Value::as_object) {
+            if let Some(value) = media_item(kind, item) {
+                media.push(value);
+            }
+        }
+    }
+    media
+}
+
+fn media_item(kind: &str, item: &serde_json::Map<String, Value>) -> Option<TelegramAgentMedia> {
+    let file_id = item.get("file_id").and_then(Value::as_str)?.trim();
+    if file_id.is_empty() || file_id.len() > 512 || file_id.chars().any(char::is_control) {
+        return None;
+    }
+    let u32_value = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    Some(TelegramAgentMedia {
+        kind: kind.to_owned(),
+        file_id: file_id.to_owned(),
+        file_unique_id: item
+            .get("file_unique_id")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+            })
+            .map(str::to_owned),
+        file_name: item
+            .get("file_name")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
+            })
+            .map(str::to_owned),
+        content_type: item
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 160 && !value.chars().any(char::is_control)
+            })
+            .map(str::to_owned),
+        file_size: item.get("file_size").and_then(Value::as_u64),
+        width: u32_value("width"),
+        height: u32_value("height"),
+        duration: u32_value("duration"),
+    })
+}
+
+fn agent_message_row(row: &Row<'_>) -> crate::database::Result<TelegramAgentMessage> {
+    let raw_json: String = row.get(10)?;
+    let raw = serde_json::from_str(&raw_json)
+        .map_err(|error| crate::database::Error::decode(10, error.to_string()))?;
+    let media_json: String = row.get(11)?;
+    let media = serde_json::from_str(&media_json)
+        .map_err(|error| crate::database::Error::decode(11, error.to_string()))?;
+    Ok(TelegramAgentMessage {
+        inbox_id: row.get(0)?,
+        update_id: row.get(1)?,
+        chat_id: row.get(2)?,
+        message_id: row.get(3)?,
+        sender_id: row.get(4)?,
+        chat_type: row.get(5)?,
+        chat_label: row.get(6)?,
+        sender_label: row.get(7)?,
+        text: row.get(8)?,
+        caption: row.get(9)?,
+        raw,
+        media,
+        reply_to_message_id: row.get(12)?,
+        created_at: row.get(13)?,
+        attempts: row.get(14)?,
+        last_error: row.get(15)?,
+    })
+}
+
 fn timestamp(value: OffsetDateTime) -> Result<String, ProtocolError> {
     value.format(ISO_FORMAT).map_err(|_| {
         ProtocolError::new(
@@ -1277,6 +1884,7 @@ mod tests {
                             Ok(json!({"message_id": state.sent.len()}))
                         }
                     }
+                    TelegramMethod::GetFile => Ok(json!({"file_path": "agent/test.bin"})),
                 }
             })
         }
@@ -1495,6 +2103,41 @@ mod tests {
             world.http.state.lock().expect("HTTP state").poll_offsets,
             vec![0, 8]
         );
+    }
+
+    #[test]
+    fn inbound_media_is_retained_once_with_chat_and_sender_labels() {
+        let world = World::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        world.http.push_update(json!({
+            "update_id": 21,
+            "message": {
+                "message_id": 99,
+                "chat": {"id": 4242, "type": "supergroup", "title": "Ops"},
+                "from": {"id": 77, "first_name": "Ada", "username": "ada"},
+                "caption": "inspect this",
+                "photo": [
+                    {"file_id": "small", "file_unique_id": "u1", "width": 32, "height": 32},
+                    {"file_id": "large", "file_unique_id": "u2", "width": 640, "height": 480, "file_size": 1200}
+                ],
+                "audio": {"file_id": "audio", "duration": 3, "mime_type": "audio/ogg", "file_size": 44}
+            }
+        }));
+        assert_eq!(runtime.block_on(world.service.poll_once()).unwrap(), 1);
+        let messages = world.service.agent_messages(10).unwrap();
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.chat_label.as_deref(), Some("Ops"));
+        assert_eq!(message.sender_label.as_deref(), Some("Ada ada"));
+        assert_eq!(message.caption.as_deref(), Some("inspect this"));
+        assert_eq!(message.media.len(), 2);
+        assert_eq!(message.media[0].file_id, "large");
+        assert_eq!(message.media[1].kind, "audio");
+        assert!(message.raw.get("audio").is_some());
+        assert_eq!(world.service.agent_chat_ids(&[]).unwrap(), vec![4242]);
     }
 
     #[test]
