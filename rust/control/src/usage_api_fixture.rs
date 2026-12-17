@@ -244,7 +244,7 @@ impl Peer {
         messages: Vec<Message>,
         respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
     ) -> Self {
-        Self::with_identity(root, home, cap, messages, |_| Ok(KEY.into()), respond)
+        Self::with_identity(root, home, cap, messages, |_| Ok(Some(KEY.into())), respond)
     }
 
     pub(crate) fn with_identity(
@@ -252,7 +252,7 @@ impl Peer {
         home: &Path,
         cap: Option<Value>,
         messages: Vec<Message>,
-        identity: impl Fn(&Path) -> Result<String, Value> + Send + Sync + 'static,
+        identity: impl Fn(&Path) -> Result<Option<String>, Value> + Send + Sync + 'static,
         respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
     ) -> Self {
         let resolver = Arc::new(identity);

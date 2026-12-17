@@ -1296,8 +1296,10 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
         Some(capability()),
         Vec::new(),
         |path| match path.file_name().unwrap().to_str().unwrap() {
-            "repo" => Ok(KEY.to_owned()),
-            "moved" => Ok(KEY.replace('b', "c")),
+            "repo" => Ok(Some(KEY.to_owned())),
+            "moved" => Ok(Some(KEY.replace('b', "c"))),
+            "unmapped" => Ok(None),
+            "invalid" => Ok(Some("fixture-private".into())),
             _ => Err(json!({"code":-32603})),
         },
         |params| {
@@ -1387,16 +1389,17 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
         135
     );
 
-    let list_tokens = || {
+    let list_row = || {
         plane
             .execute(
                 "usage.repositories",
                 json!({"range":"24h","wait_for_refresh":true}),
                 &authorized,
             )
-            .unwrap()["repositories"][0]["total_tokens"]
+            .unwrap()["repositories"][0]
             .clone()
     };
+    let list_tokens = || list_row()["total_tokens"].clone();
     assert_eq!(list_tokens(), 135);
     relocate("moved");
     assert_eq!(
@@ -1432,6 +1435,17 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
         1
     );
     assert_eq!(failed["usage"]["totals"]["total_tokens"], Value::Null);
+    for (name, reason, failed) in [
+        ("unmapped", "mapping_unavailable", false),
+        ("invalid", "api_contract_unsupported", true),
+    ] {
+        relocate(name);
+        let row = list_row();
+        assert_eq!(row["total_tokens"], Value::Null);
+        assert_eq!(row["coverage"]["unavailable_reasons"][reason], 1);
+        assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], failed);
+        assert!(!row.to_string().contains("fixture-private"));
+    }
     assert_eq!(
         link(),
         other_key,
@@ -1453,40 +1467,80 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
         [
             json!(fixture.repository),
             json!(root.join("moved")),
-            json!(root.join("unreachable"))
+            json!(root.join("unreachable")),
+            json!(root.join("unmapped")),
+            json!(root.join("invalid"))
         ]
     );
 }
 
 #[test]
 fn all_repositories_admit_the_cold_tail_and_share_exact_compact_reads() {
-    check_all_repository_ranges(105, false);
+    check_all_repository_ranges(105, ListLease::Ready);
 }
 
 #[test]
 fn all_repositories_exceeding_the_display_entry_count_settle_across_ranges() {
-    check_all_repository_ranges(137, true);
+    check_all_repository_ranges(137, ListLease::Delayed);
 }
 
-fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
+#[test]
+fn all_repositories_restart_a_rejected_lease_once_without_mixing_publications() {
+    check_all_repository_ranges(105, ListLease::Expired);
+}
+
+#[test]
+#[ignore = "runs the full collection beyond the thirty-second display freshness interval"]
+fn all_repositories_slow_mixed_ranges_settle_before_revalidation() {
+    check_all_repository_ranges(105, ListLease::Slow);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListLease {
+    Ready,
+    Delayed,
+    Expired,
+    Slow,
+}
+
+// A failed assertion can leave an admitted loader holding the authority
+// fixture past process exit. Release the producer first, then drain only
+// this fixture's background work, outside every measured request.
+struct DrainUsage<'a>(&'a crate::usage::UsageService);
+impl Drop for DrainUsage<'_> {
+    fn drop(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let idle = self.0.wait_for_display_refresh(deadline)
+            && self.0.wait_for_collector_refresh(deadline);
+        if !std::thread::panicking() {
+            assert!(idle, "fixture usage refresh did not stop");
+        }
+    }
+}
+
+fn register_list_roots(fixture: &Fixture, count: usize, prepare: impl Fn(usize, &std::path::Path)) {
+    let roots = (1..count)
+        .map(|i| {
+            let id = format!("repo-{i:03}");
+            let path = fixture._temporary.path().join(&id);
+            prepare(i, &path);
+            (id, path)
+        })
+        .collect::<Vec<_>>();
+    fixture.database.transaction(|tx| {
+        for (id, path) in &roots {
+            tx.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at)
+                VALUES ($1,$2,$1,'1970-01-01T00:16:40Z',1,'1970-01-01T00:16:40Z')",
+                [id.as_str(), path.to_str().unwrap()])?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+fn check_all_repository_ranges(count: usize, lease: ListLease) {
     use crate::usage_api_fixture::{MovingClock, ResponseGate, headline_response};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
-
-    // A failed assertion can leave an admitted loader holding the authority
-    // fixture past process exit. Release the producer first, then drain only
-    // this fixture's background work, outside every measured request.
-    struct Drain<'a>(&'a crate::usage::UsageService);
-    impl Drop for Drain<'_> {
-        fn drop(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let idle = self.0.wait_for_display_refresh(deadline)
-                && self.0.wait_for_collector_refresh(deadline);
-            if !std::thread::panicking() {
-                assert!(idle, "fixture usage refresh did not stop");
-            }
-        }
-    }
 
     // Keep the first read in flight while the user switches ranges. Advance
     // the clock within one UTC bucket so a retry must reuse the exact cutoff.
@@ -1501,28 +1555,30 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
     let clock = Arc::new(AtomicU64::new(NOW));
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
-    fixture.database.transaction(|tx| {
-        for i in 1..count {
-            let id = format!("repo-{i:03}");
-            let path = root.join(&id);
-            std::fs::create_dir(&path).unwrap();
-            tx.execute("INSERT INTO repositories(repository_id,root_path,display_name,registered_at,registered_by_uid,last_seen_at)
-                VALUES ($1,$2,$1,'1970-01-01T00:16:40Z',1,'1970-01-01T00:16:40Z')",
-                [&id, path.to_str().unwrap()])?;
-        }
-        Ok(())
-    }).unwrap();
+    register_list_roots(&fixture, count, |_, path| {
+        std::fs::create_dir(path).unwrap()
+    });
     let gate = ResponseGate::default();
     let blocked = gate.clone();
     let (arrived, first_request) = std::sync::mpsc::sync_channel(1);
+    let detail = ResponseGate::default();
+    let blocked_detail = detail.clone();
+    let (reading_detail, detail_request) = std::sync::mpsc::sync_channel(1);
     let mut cap = capability();
     cap["supportsTokenHeadlines"] = json!(true);
+    let attempts =
+        std::sync::Mutex::new(std::collections::BTreeMap::<u64, (u64, Option<Instant>)>::new());
+    let slow = lease == ListLease::Slow;
+    let rotating = lease == ListLease::Expired;
+    let full_size = slow || rotating;
+    let missing = move |id: u64| id == 52 || (full_size && (31..52).contains(&id));
+    let watermark = |start, attempt| format!("usage-v2:headline:range-{start}-{attempt}:g7:w42");
     let peer = Peer::with_identity(
         root,
         &root.join("usage-home"),
         Some(cap),
         vec![],
-        |path| {
+        move |path| {
             let i = path
                 .file_name()
                 .unwrap()
@@ -1532,13 +1588,16 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
                 .unwrap_or("0")
                 .parse::<u64>()
                 .unwrap();
-            Ok(if i == 52 {
-                String::new()
-            } else {
-                format!("repo_{i:040x}")
-            })
+            Ok((!missing(i)).then(|| format!("repo_{i:040x}")))
         },
         move |params| {
+            if params["includeReview"] == true {
+                if rotating {
+                    let _ = reading_detail.try_send(());
+                    blocked_detail.wait();
+                }
+                return Ok(response(params, NOW + 30_000, 135));
+            }
             let _ = arrived.try_send(());
             blocked.wait();
             let id = u64::from_str_radix(
@@ -1549,13 +1608,40 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
                 16,
             )
             .unwrap();
-            if params["includeReview"] == true {
-                return Ok(priced_response(params));
-            }
             let start = params["fromAt"].as_u64().unwrap();
             let mut result = headline_response(params, NOW + 30_000);
-            result["snapshot"]["sourceWatermark"] =
-                json!(format!("usage-v2:headline:range-{start}:g7:w42"));
+            let mut attempts = attempts.lock().unwrap();
+            let (attempt, last_response) = attempts.entry(start).or_default();
+            if params["expectedSnapshot"].is_null() {
+                *attempt += 1;
+            } else if (rotating && id == 70 && (*attempt == 1 || start == RANGES[2].1))
+                || params["expectedSnapshot"] != watermark(start, *attempt)
+                || (slow && last_response.is_none_or(|at| at.elapsed() > Duration::from_secs(5)))
+            {
+                // Expiry and a persistent parameter rejection share the same
+                // public JSON-RPC code. Neither private payload is admissible.
+                return Err(
+                    json!({"code":-32602, "message":"fixture-private", "data":"fixture-private"}),
+                );
+            }
+            if slow {
+                std::thread::sleep(Duration::from_millis(140));
+            }
+            *last_response = Some(Instant::now());
+            result["snapshot"]["sourceWatermark"] = json!(watermark(start, *attempt));
+            if full_size {
+                result["snapshot"]["freshness"] = json!("stale");
+                result["snapshot"]["pendingEntries"] = json!(123);
+                if id > 5 {
+                    for token in result["report"]["providerTokens"].as_array_mut().unwrap() {
+                        token["measuredTokens"] = json!(0);
+                        token["exactTokens"] = Value::Null;
+                        token["observationCount"] = json!(0);
+                        token["unknownObservations"] = json!(0);
+                    }
+                    return Ok(result);
+                }
+            }
             let total = json!(120 + id + start);
             result["report"]["providerTokens"][0]["measuredTokens"] = total.clone();
             result["report"]["providerTokens"][0]["exactTokens"] = total;
@@ -1570,7 +1656,7 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
         Arc::new(MovingClock(clock.clone())),
     )
     .unwrap();
-    let _drain = Drain(plane.usage());
+    let _drain = DrainUsage(plane.usage());
     let release = gate.release_on_drop();
     let user = Caller {
         work: None,
@@ -1592,6 +1678,18 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
         );
         (report, elapsed)
     };
+    let read_detail = || {
+        plane
+            .execute(
+                "usage.repository",
+                json!({"repository_id":"project-alpha","range":"24h","wait_for_refresh":true}),
+                &user,
+            )
+            .unwrap()
+    };
+    if lease == ListLease::Delayed {
+        assert_eq!(read_detail()["totals"]["total_tokens"], 135);
+    }
     let cold = RANGES.map(|(range, _, end)| {
         clock.store(end, Ordering::SeqCst);
         let cold = read(range, false);
@@ -1602,7 +1700,14 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
     });
     clock.store(NOW + 30_000, Ordering::SeqCst);
     let duplicate = RANGES.map(|(range, _, _)| read(range, false));
-    if hold_across_wait {
+    if lease == ListLease::Delayed {
+        let before = Instant::now();
+        assert_eq!(read_detail()["totals"]["total_tokens"], 135);
+        assert!(
+            before.elapsed() < Duration::from_millis(500),
+            "completed detail waited {:?} for a list containing the same repository",
+            before.elapsed()
+        );
         let (held, elapsed) = read("24h", true);
         assert!(held["repositories"].as_array().unwrap().iter().all(|row| {
             row["coverage"]["snapshot"]["refreshing"] == true
@@ -1637,7 +1742,8 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
         );
     }
 
-    let until = Instant::now() + Duration::from_secs(10);
+    let began = Instant::now();
+    let until = began + Duration::from_secs(if slow { 90 } else { 10 });
     let mut longest_wait = Duration::ZERO;
     let populated = loop {
         let reports = RANGES.map(|(range, _, _)| {
@@ -1650,7 +1756,13 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|row| row["coverage"]["snapshot"]["refreshing"] != true)
+                .all(|row| {
+                    let coverage = &row["coverage"];
+                    // Pending publication survives a successful source read.
+                    coverage["loading"].is_null()
+                        && coverage["snapshot"]["progress_stage"].is_null()
+                        && (full_size || coverage["snapshot"]["refreshing"] != true)
+                })
         }) || Instant::now() >= until
         {
             break reports;
@@ -1661,7 +1773,13 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
         "a cold read left part of the list unadmitted"
     );
     eprintln!("{count} repositories, longest bounded continuation {longest_wait:?}");
+    if slow {
+        assert!(began.elapsed() > Duration::from_secs(30));
+        eprintln!("Three slow ranges settled in {:?}", began.elapsed());
+    }
+    let expected_attempts = if rotating { 2 } else { 1 };
     for ((range, start, _), populated) in RANGES.into_iter().zip(populated) {
+        assert!(!populated.to_string().contains("fixture-private"));
         let rows = populated["repositories"].as_array().unwrap();
         assert_eq!(rows.len(), count);
         for row in rows {
@@ -1673,23 +1791,42 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
                 .parse::<u64>()
                 .unwrap();
             assert_eq!(row["range"], range);
-            assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
+            if rotating && id == 70 && range == "30d" {
+                assert!(row["total_tokens"].is_null());
+                assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
+                assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], true);
+                assert_eq!(
+                    row["coverage"]["unavailable_reasons"],
+                    json!({"api_params_invalid":1})
+                );
+                continue;
+            }
+            assert_eq!(
+                row["coverage"]["snapshot"]["refreshing"],
+                full_size && !missing(id)
+            );
             assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], false);
-            if id == 52 {
+            if missing(id) {
                 assert!(row["total_tokens"].is_null());
                 assert_eq!(
                     row["coverage"]["unavailable_reasons"]["mapping_unavailable"],
                     1
                 );
             } else {
-                assert_eq!(
-                    row["total_tokens"],
-                    120 + id + start,
-                    "wrong or missing {range} row {id}"
-                );
+                if full_size && id > 5 {
+                    assert!(row["total_tokens"].is_null());
+                    assert_eq!(row["coverage"]["available_collectors"], 1);
+                    assert_eq!(row["coverage"]["state"], "unobserved");
+                } else {
+                    assert_eq!(
+                        row["total_tokens"],
+                        120 + id + start,
+                        "wrong or missing {range} row {id}"
+                    );
+                }
                 assert_eq!(
                     row["coverage"]["sources"][0]["source_watermark"],
-                    format!("usage-v2:headline:range-{start}:g7:w42"),
+                    watermark(start, expected_attempts),
                     "the list must show the exact source publication"
                 );
             }
@@ -1715,31 +1852,67 @@ fn check_all_repository_ranges(count: usize, hold_across_wait: bool) {
     let requests = peer.requests.lock().unwrap();
     let summaries: Vec<_> = requests
         .iter()
-        .filter(|r| r["method"] == "localUsage/summary")
+        .filter(|r| r["method"] == "localUsage/summary" && r["params"]["includeReview"] == false)
         .map(|r| &r["params"])
         .collect();
-    assert_eq!(summaries.len(), RANGES.len() * (count - 1));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "localUsage/summary" && r["params"]["includeReview"] == true)
+            .count(),
+        usize::from(lease == ListLease::Delayed)
+    );
     for (range, start, end) in RANGES {
         let batch: Vec<_> = summaries.iter().filter(|r| r["fromAt"] == start).collect();
-        assert_eq!(batch.len(), count - 1, "wrong {range} scope");
+        let mapped = count - if full_size { 22 } else { 1 };
+        assert!((mapped..=mapped * expected_attempts as usize).contains(&batch.len()));
         assert!(batch[0]["expectedSnapshot"].is_null());
-        let pinned = format!("usage-v2:headline:range-{start}:g7:w42");
-        assert!(
-            batch[1..].iter().all(|r| r["expectedSnapshot"] == pinned),
-            "all {range} reads must share one leased view"
-        );
+        let mut attempt = 0;
+        for request in &batch {
+            if request["expectedSnapshot"].is_null() {
+                attempt += 1;
+            } else {
+                assert_eq!(
+                    request["expectedSnapshot"],
+                    watermark(start, attempt),
+                    "wrong {range} lease"
+                );
+            }
+        }
+        assert_eq!(attempt, expected_attempts, "unbounded {range} lease retry");
         assert!(batch.iter().all(|r| r["includeReview"] == false
             && r["repositoryKey"].is_string()
             && r["toAt"] == end));
     }
-    // Each range must independently confirm the one failed mapping.
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r["method"] == "localUsage/repositoryIdentity")
-            .count(),
-        count - 1 + RANGES.len()
-    );
+    // Each range must independently confirm all absent mappings.
+    let confirmations = requests
+        .iter()
+        .filter(|r| r["method"] == "localUsage/repositoryIdentity")
+        .count();
+    if full_size {
+        assert!(
+            (83 + 22 * RANGES.len()..=83 + 22 * RANGES.len() * expected_attempts as usize)
+                .contains(&confirmations)
+        );
+    } else {
+        assert_eq!(confirmations, count - 1 + RANGES.len());
+    }
+    drop(requests);
+    if rotating {
+        std::thread::scope(|s| {
+            let release = detail.release_on_drop();
+            let response = s.spawn(read_detail);
+            detail_request.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (_, elapsed) = read("7d", true);
+            release.release();
+            let detail = response.join().unwrap();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "completed list with publication backlog waited {elapsed:?} for unrelated detail"
+            );
+            assert_eq!(detail["totals"]["total_tokens"], 135);
+        });
+    }
 }
 
 #[test]
@@ -2712,6 +2885,123 @@ fn review_prepare_against_candidate_usage_v2_app_server() {
             .unwrap(),
         saved
     );
+    check_candidate_repository_ranges(&fixture, end, fixture_tokens);
+}
+
+fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
+    use std::time::{Duration, Instant};
+    // The exported fixture supplies the sole measured checkout. Exercise
+    // successful but unobserved identities, existing non-repositories and
+    // absent roots through the same candidate's real identity resolver.
+    register_list_roots(fixture, 105, |index, path| {
+        if index <= 82 {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "--quiet", "--template="])
+                    .arg(path)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        } else if index <= 90 {
+            std::fs::create_dir(path).unwrap();
+        }
+    });
+    let mut config = fixture.config.clone();
+    config.codex_usage_sources.truncate(1);
+    let plane = ControlPlane::with_adapters(
+        config,
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(crate::platform::FixedClock(
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(end) * 1_000_000).unwrap(),
+        )),
+    )
+    .unwrap();
+    let _drain = DrainUsage(plane.usage());
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |range: &str, wait| {
+        let before = Instant::now();
+        let report = plane
+            .execute(
+                "usage.repositories",
+                json!({"range":range,"wait_for_refresh":wait}),
+                &user,
+            )
+            .unwrap();
+        assert!(before.elapsed() < Duration::from_secs(1));
+        report
+    };
+    let started = Instant::now();
+    let ranges = ["24h", "7d", "30d"];
+    for _ in 0..2 {
+        for range in ranges {
+            assert_eq!(
+                read(range, false)["repositories"].as_array().unwrap().len(),
+                105
+            );
+        }
+    }
+    let reports = loop {
+        let reports = ranges.map(|range| read(range, true));
+        if reports.iter().all(|report| {
+            report["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| {
+                    let coverage = &row["coverage"];
+                    coverage["loading"].is_null()
+                        && coverage["snapshot"]["progress_stage"].is_null()
+                })
+        }) {
+            break reports;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "candidate list did not settle"
+        );
+    };
+    for (range, report) in ranges.into_iter().zip(reports) {
+        let rows = report["repositories"].as_array().unwrap();
+        assert_eq!(rows.len(), 105);
+        let mut observed = (0, 0, 0);
+        let mut publications = std::collections::BTreeSet::new();
+        for row in rows {
+            let coverage = &row["coverage"];
+            assert_eq!(
+                coverage["snapshot"]["refresh_failed"], false,
+                "{range} candidate read failed: {}",
+                coverage["unavailable_reasons"]
+            );
+            if coverage["unavailable_reasons"]["mapping_unavailable"] == 1 {
+                assert!(row["total_tokens"].is_null());
+                observed.0 += 1;
+            } else {
+                assert_eq!(coverage["available_collectors"], 1);
+                publications.insert(coverage["sources"][0]["source_watermark"].as_str().unwrap());
+                if row["repository_id"] == "project-alpha" {
+                    assert_eq!(row["total_tokens"], tokens);
+                    observed.1 += 1;
+                } else {
+                    assert_eq!(coverage["state"], "unobserved");
+                    assert!(row["total_tokens"].is_null());
+                    observed.2 += 1;
+                }
+            }
+        }
+        assert_eq!(observed, (22, 1, 82));
+        assert_eq!(publications.len(), 1);
+        assert_eq!(read(range, true)["repositories"], report["repositories"]);
+        eprintln!(
+            "candidate {range} over 105 roots in {:?}: 1 publication, 1 measured, 82 unobserved, 22 unmapped",
+            started.elapsed()
+        );
+    }
 }
 
 #[test]

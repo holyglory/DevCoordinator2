@@ -2,6 +2,7 @@
 //! preclude an hourly series, request exact smaller spans and accept them as
 //! a group only if they describe the same published source data.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const UNAVAILABLE: &str = "api_interval_unavailable";
 
@@ -45,7 +46,52 @@ struct CollectionView {
 }
 
 #[derive(Default)]
-pub(in crate::usage) struct CollectionViews(Mutex<HashMap<(u32, PathBuf), CollectionView>>);
+pub(in crate::usage) struct CollectionViews {
+    opened: Mutex<HashMap<(u32, PathBuf), CollectionView>>,
+    rejected: AtomicBool,
+    restarted: bool,
+}
+
+impl CollectionViews {
+    // The producer uses the same JSON-RPC code for an expired snapshot and
+    // invalid parameters. Retry one whole collection, never individual rows
+    // against a different publication, and never retry a second rejection.
+    pub(in crate::usage) fn restart(&self) -> Option<Arc<Self>> {
+        if self.restarted || !self.rejected.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut opened = self.opened.lock().ok()?.clone();
+        for view in opened.values_mut() {
+            // Preserve each source's original socket identity and window.
+            view.requested = Instant::now();
+            view.snapshot = None;
+        }
+        Some(Arc::new(Self {
+            opened: Mutex::new(opened),
+            restarted: true,
+            ..Self::default()
+        }))
+    }
+}
+
+impl CollectionView {
+    fn opening_key(&self, source: &CodexUsageSource) -> Result<String, String> {
+        let (start, end) = self.window;
+        Ok(projection_key(
+            full_query_key(
+                source,
+                Some(&self.repository),
+                None,
+                true,
+                None,
+                &[],
+                start,
+                end,
+            )?,
+            QueryProjection::Headline,
+        ))
+    }
+}
 
 impl CollectorApi {
     pub(in crate::usage) fn collection_headline(
@@ -61,7 +107,12 @@ impl CollectorApi {
         let identity = socket_identity(path).ok_or("api_socket_unavailable")?;
         let id = (source.uid, path.to_owned());
         let deadline = deadline.min(Instant::now() + API_BUDGET);
-        let current = views.0.lock().map_err(|_| "api_busy")?.get(&id).cloned();
+        let current = views
+            .opened
+            .lock()
+            .map_err(|_| "api_busy")?
+            .get(&id)
+            .cloned();
         if let Some(mut view) = current {
             if identity != view.identity {
                 return Err("api_socket_identity_mismatch".into());
@@ -70,7 +121,12 @@ impl CollectorApi {
                 return Err("api_snapshot_inconsistent".into());
             }
             if view.snapshot.is_none() || view.repository == repository {
-                let opening = self.collection_opening(source, &view, deadline)?;
+                let opening = self.collection_opening(
+                    source,
+                    &view,
+                    view.repository == repository,
+                    deadline,
+                )?;
                 if socket_identity(path) != Some(identity) {
                     return Err("api_socket_identity_mismatch".into());
                 }
@@ -78,7 +134,7 @@ impl CollectorApi {
                     if view.snapshot.is_none() {
                         view.snapshot = first.snapshot.clone();
                         views
-                            .0
+                            .opened
                             .lock()
                             .map_err(|_| "api_busy")?
                             .insert(id.clone(), view.clone());
@@ -93,12 +149,32 @@ impl CollectorApi {
                     }
                 }
             }
-            if let Some(snapshot) = view.snapshot {
-                return self.pinned_headline(source, repository, start, end, &snapshot, deadline);
+            if let Some(snapshot) = &view.snapshot {
+                let result =
+                    self.pinned_headline(source, repository, start, end, snapshot, deadline);
+                if !views.restarted
+                    && result
+                        .as_ref()
+                        .is_err_and(|reason| reason == "api_params_invalid")
+                {
+                    // The unpinned opener may still be cached even though its
+                    // pin was rejected. Invalidate only that exact publication.
+                    let key = view.opening_key(source)?;
+                    let mut state = self.0.0.lock().map_err(|_| "api_busy")?;
+                    if state
+                        .entries
+                        .get(&key)
+                        .is_some_and(|entry| entry.report.snapshot.as_ref() == Some(snapshot))
+                    {
+                        state.entries.remove(&key);
+                    }
+                    views.rejected.store(true, Ordering::Release);
+                }
+                return result;
             }
             // The opening read failed or negotiated legacy rich reports.
             // Neither case supplies a compact lease for another repository.
-            views.0.lock().map_err(|_| "api_busy")?.remove(&id);
+            views.opened.lock().map_err(|_| "api_busy")?.remove(&id);
         }
         let requested = Instant::now();
         let first =
@@ -119,7 +195,7 @@ impl CollectorApi {
             if socket_identity(path) != Some(identity) {
                 return Err("api_socket_identity_mismatch".into());
             }
-            views.0.lock().map_err(|_| "api_busy")?.insert(
+            views.opened.lock().map_err(|_| "api_busy")?.insert(
                 id,
                 CollectionView {
                     identity,
@@ -139,22 +215,10 @@ impl CollectorApi {
         &self,
         source: &CodexUsageSource,
         view: &CollectionView,
+        opener: bool,
         deadline: Instant,
     ) -> Result<Option<Arc<Summary>>, String> {
-        let (start, end) = view.window;
-        let key = projection_key(
-            full_query_key(
-                source,
-                Some(&view.repository),
-                None,
-                true,
-                None,
-                &[],
-                start,
-                end,
-            )?,
-            QueryProjection::Headline,
-        );
+        let key = view.opening_key(source)?;
         let (lock, changed) = &*self.0;
         let mut state = lock.lock().map_err(|_| "api_busy")?;
         while view.snapshot.is_none() && state.inflight.contains_key(&key) {
@@ -165,7 +229,7 @@ impl CollectorApi {
         }
         Ok(state
             .entries
-            .get(&key)
+            .get_mut(&key)
             .filter(|entry| {
                 matches!(entry.report.report.counts, Counts::Deferred)
                     && entry.report.snapshot.is_some()
@@ -174,7 +238,13 @@ impl CollectorApi {
                         |snapshot| entry.report.snapshot.as_ref() == Some(snapshot),
                     )
             })
-            .map(|entry| entry.report.clone()))
+            .map(|entry| {
+                if opener {
+                    entry.deliver()
+                } else {
+                    entry.report.clone()
+                }
+            }))
     }
 
     fn pinned_headline(

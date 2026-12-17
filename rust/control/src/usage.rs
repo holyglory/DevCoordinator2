@@ -290,12 +290,13 @@ impl UsageService {
     ) -> Result<UsageRepositories, ProtocolError> {
         let records = self.records()?;
         let report = self.usage.repositories(&records, params.range.clone())?;
+        // Producer publication can remain behind after every requested row
+        // has settled. Only our own queued or running work merits a wait.
         if params.wait_for_refresh
             && report.repositories.iter().any(|row| {
-                row.coverage
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.refreshing)
+                row.coverage.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.progress_stage.as_deref() == Some("cache_refresh")
+                })
             })
         {
             self.usage.wait_for_refresh(None);
