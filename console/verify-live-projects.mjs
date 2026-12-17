@@ -185,6 +185,14 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
   for (const period of ['day','hour','week']) {
     const data = await measure('progress', period, () => period === 'day'
       ? visit('progress') : page.locator(`[data-progress-period="${period}"]`).click());
+    check(`Progress identifies the loaded ${period} interval in text and to screen readers`,
+      data.period === period && await page.evaluate(period => {
+        const i18n = window.DevCoordinatorI18n;
+        const unit = i18n.t('progress.' + period);
+        return document.querySelector('.progress-pulse h2')?.textContent === i18n.t('progress.heading_' + period)
+          && document.querySelector('.progress-chart-scroll')?.getAttribute('aria-label') === i18n.t('progress.scrollableCharts') + ' · ' + unit
+          && document.querySelector('.progress-period button.active')?.textContent === unit;
+      }, period));
     const details = page.locator('.progress-exact');
     if (!await details.evaluate(element => element.open)) await details.locator('summary').click();
     await details.locator('tbody').waitFor();
@@ -193,6 +201,31 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
         (counts[i] == null ? '—' : counts[i].toLocaleString(window.DevCoordinatorI18n.locale))),
       data.series.map(point => point.total_tokens));
     check(`Progress shows the measured tokens for each ${period} bucket`, matches);
+    const tests = data.series.reduce((count, point) => count + point.test_runs, 0);
+    const passed = data.series.reduce((count, point) => count + point.tests_passed, 0);
+    const total = data.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0);
+    check(`Progress shows the measured total and overall pass rate for ${period}`,
+      await page.evaluate(({total, tests, passed}) => {
+        const i18n = window.DevCoordinatorI18n;
+        const token = document.querySelector('[data-progress-evidence="tokens"] > strong');
+        const rate = document.querySelector('[data-progress-evidence="tests"] > strong');
+        const value = i18n.number(total, { notation: 'compact', maximumFractionDigits: 1 });
+        return rate?.textContent === (tests ? i18n.percent(passed / tests, { maximumFractionDigits: 0 }) : '—')
+          && token?.textContent === value && token.getAttribute('aria-label') === i18n.t('progress.measuredInPeriod',
+            { label: i18n.label('Token use'), value });
+      }, {total, tests, passed}));
+    const coverage = data.coverage.tokens;
+    check(`Progress finishes the ${period} read and dates any single-source publication delay`,
+      await page.evaluate(coverage => {
+        if (window.DevCoordinatorUsageLoading.pending(coverage)) return false;
+        const status = document.querySelector('[data-progress-evidence="tokens"] [role="status"][aria-live="polite"]');
+        const i18n = window.DevCoordinatorI18n;
+        if (!status || !status.textContent.trim()) return false;
+        if (coverage.snapshot?.progress_stage !== 'producer_publication') return true;
+        if (coverage.configured_collectors !== 1 || coverage.available_collectors !== 1) return true;
+        return status.textContent.includes(i18n.t('common.usageThrough',
+          { value: i18n.date(coverage.freshest_at_ms, { dateStyle:'medium', timeStyle:'short' }) }));
+      }, coverage));
   }
   await verifyPerformanceReload({page, base, check, project, repository, timeout});
   check('No browser exceptions or horizontal overflow', errors === 0 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));

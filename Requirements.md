@@ -524,6 +524,11 @@ not contradict them.
   daily number at an intersection. Each lane reserves a protected label area
   before the plotted buckets; a first-bucket maximum and its compact value
   label cannot intersect the lane title or supporting label.
+  The selected period's test pass rate divides all passing runs by all
+  recorded runs. A point shows its own pass rate and the two counts with
+  distinct labels. The period token total includes measured buckets only.
+  Preserve the selected series and UTC interval across language changes and
+  background refreshes when the corresponding point still exists.
 - **REQ-PROGRESS-02** (2026-08-30, done): Terminal test summaries are copied
   into a symlink-safe, repository-local metadata history bounded to the latest
   1,000 runs. It contains no output, caller identity, private path, or command;
@@ -534,7 +539,9 @@ not contradict them.
   measurable. The result exposes remaining sized and unsized work, recent
   velocity, test stability, scope movement, assumptions, and the absence of a
   target date. No release or insufficient pace produces an honest unavailable
-  state instead of a guessed date.
+  state instead of a guessed date. Translated date, confidence, remaining
+  work and quality labels must remain readable and separate at all supported
+  widths.
 - **REQ-PROGRESS-04** (2026-08-31, done): Open work for the next release follows
   the same depth-first sibling order as the Plan and uses the owner-facing task
   title, recorded status, estimate, elaboration request, and a simple reopened
@@ -550,6 +557,10 @@ not contradict them.
   update without another API read or page replacement. The named collection
   and selected repository remain primary across loading, empty, partial,
   denied, error, populated, long-content, desktop, 799 px, and narrow states.
+  Progress identifies a verified publication delay separately from active
+  loading. Its compact token response exposes no collector details. When
+  exactly one configured and available source provides a valid measurement
+  cutoff, the status names it. A cache write time cannot serve as that cutoff.
 
 ## Console navigation (REQ-CONSOLE)
 

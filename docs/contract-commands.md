@@ -866,11 +866,14 @@ Deduplicated while active; one recovery each.
   `{repository_id, display_name, open_tasks, tasks_done, planned_lines_done,
   planned_lines_total, next_release}`. Public scope is injected by the access
   guard; callers cannot pass `_repository_ids` themselves.
-- `progress.repository {repository_id, period?}` accepts `period` exactly
+- `progress.repository {repository_id, period?, wait_for_refresh?}` accepts `period` exactly
   `hour`, `day`, or `week` (default `day`). Hour uses 24 one-hour buckets, day
   uses seven one-day buckets, and week uses eight Monday-aligned seven-day
   buckets; each response also compares the immediately preceding matching
-  period.
+  period. The optional wait follows an existing cache read. When
+  `coverage.tokens.snapshot.progress_stage` is `producer_publication`,
+  the collector has newer work awaiting publication. That marker alone
+  requires no continuation. The compact response omits collector identities.
 - The result carries `series` buckets with task completions/arrivals/reopens,
   current planned lines completed, planned lines added, and net scope movement,
   terminal test counts and

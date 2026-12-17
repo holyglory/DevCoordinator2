@@ -70,5 +70,6 @@
   "refreshAfterApply": "Застосування триває; оновіть стан перед наступною дією керування",
   "applyRunning": "Застосування вже триває",
   "editDomain": "Змінити домен для {name}@{source}",
-  "repositoryLabel": "Репозиторій"
+  "repositoryLabel": "Репозиторій",
+  "recordedState": "Зафіксований стан"
 }

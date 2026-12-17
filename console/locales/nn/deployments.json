@@ -66,5 +66,6 @@
   "refreshAfterApply": "Endringane blir tekne i bruk; oppdater status før neste livssyklushandling",
   "applyRunning": "Endringane er allereie i ferd med å bli tekne i bruk",
   "editDomain": "Rediger domene for {name}@{source}",
-  "repositoryLabel": "Kodelager"
+  "repositoryLabel": "Kodelager",
+  "recordedState": "Registrert tilstand"
 }

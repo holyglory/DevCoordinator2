@@ -406,6 +406,11 @@ function deploymentSummaryItem({ label, summaryKey = '', value, note = '', facts
   </div>`;
 }
 
+function recordedStateLabel(deployments) {
+  return deployments.some(row => row.state_basis === 'recorded')
+    ? window.DevCoordinatorI18n.markup('deployments.recordedState') + ' ' : '';
+}
+
 function deploymentRecord(deployment, admin) {
   const health = deployment.health && deployment.health !== 'unknown'
     && deployment.health !== deployment.state ? badge(deployment.health) : '';
@@ -417,7 +422,7 @@ function deploymentRecord(deployment, admin) {
       <div class="deployment-record-title"><a href="${esc(navigation.featureHref('deployments', deployment.repository_id, { deployment: deployment.deployment_id }))}"><strong>${esc(deployment.name)}@${esc(deployment.source)}</strong></a></div>
       <span class="muted mono">${esc(deployment.deployment_id)}</span>
     </div>
-    <div class="deployment-record-status" aria-label="Deployment status" data-i18n-attrs='{"aria-label":"deployments.deployment_status_a62786"}'>${badge(deployment.state)} ${health} ${deployment.observed_only ? badge('observed') : ''}</div>
+    <div class="deployment-record-status" aria-label="Deployment status" data-i18n-attrs='{"aria-label":"deployments.deployment_status_a62786"}'>${recordedStateLabel([deployment])}${badge(deployment.state)} ${health} ${deployment.observed_only ? badge('observed') : ''}</div>
     <div class="deployment-record-body"><dl class="deployment-record-facts deployment-record-endpoint">
       <div><dt><span data-i18n="deployments.domain_79fa33">Domain</span></dt><dd><span class="deployment-domain">${domain}</span>${admin ? ` <button class="btn btn-small deployment-domain-edit" data-edit-domain="${esc(deployment.deployment_id)}" ${window.DevCoordinatorI18n.computedAttribute("aria-label", () => window.DevCoordinatorI18n.t("deployments.editDomain", { name: deployment.name, source: deployment.source }))}><span data-i18n="deployments.edit_262121">edit</span></button>` : ''}</dd></div>
       <div><dt><span data-i18n="deployments.port_72e9a5">Port</span></dt><dd>${deployment.route_port ?? '—'}</dd></div>
@@ -605,7 +610,7 @@ function repositoryDashboardSection(group, sources, decisions, admin, index) {
       <h2 id="${titleId}">${esc(repositoryName)}</h2>
       ${repositoryId ? `<span class="muted mono">${esc(repositoryId)}</span>` : ''}
       <span class="deployment-repository-count">${count} ${count === 1 ? window.DevCoordinatorI18n.markup("deployments.deployment_aee50b") : window.DevCoordinatorI18n.markup("deployments.deployments_01366d")}</span>
-      <strong class="deployment-repository-status ${overall.kind}">${esc(overall.text)}</strong>
+      <strong class="deployment-repository-status ${overall.kind}">${recordedStateLabel(deployments)}${esc(overall.text)}</strong>
       <button class="deployment-collapse-toggle deployment-repository-toggle" type="button" data-deployment-repository-toggle="${esc(collapseKey)}" data-ui-continuation-anchor aria-expanded="${!collapsed}" aria-controls="${bodyId}" aria-label="${collapsed ? 'Expand' : 'Collapse'} ${esc(repositoryName)} repository">${planIcon(collapsed ? 'chevron-right' : 'chevron-down')}</button>
     </header>
     <div class="deployment-repository-body" id="${bodyId}"${collapsed ? ' hidden' : ''}><div class="deployment-repository-summary" aria-label="${esc(`${repositoryName} repository summary`)}">${summary}</div>
@@ -3815,10 +3820,10 @@ const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null, rea
 // --- Repository progress and forecasting --------------------------------
 function progressDate(ms, withYear = false) {
   if (ms == null) return '—';
-  return new Intl.DateTimeFormat(window.DevCoordinatorI18n.locale, {
+  return window.DevCoordinatorI18n.date(ms, {
     weekday: 'short', month: 'short', day: 'numeric',
     ...(withYear ? { year: 'numeric' } : {}), timeZone: 'UTC',
-  }).format(new Date(ms));
+  });
 }
 
 function progressRange(forecast) {
@@ -3880,14 +3885,9 @@ function progressSegments(values, x, y) {
 }
 
 function progressBucketLabel(ms, period) {
-  const date = new Date(ms);
-  if (period === 'hour') return [new Intl.DateTimeFormat(window.DevCoordinatorI18n.locale, {
-    hour: 'numeric', timeZone: 'UTC',
-  }).format(date)];
-  return [
-    new Intl.DateTimeFormat(window.DevCoordinatorI18n.locale, { weekday: 'short', timeZone: 'UTC' }).format(date),
-    new Intl.DateTimeFormat(window.DevCoordinatorI18n.locale, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date),
-  ];
+  const format = options => window.DevCoordinatorI18n.date(ms, { ...options, timeZone: 'UTC' });
+  if (period === 'hour') return [format({ hour: 'numeric' })];
+  return [format({ weekday: 'short' }), format({ month: 'short', day: 'numeric' })];
 }
 
 function progressPointTarget(point, index, { x, y, width, height, period, label, values, first = 0 }) {
@@ -3896,17 +3896,83 @@ function progressPointTarget(point, index, { x, y, width, height, period, label,
     : period === 'week' ? `${progressDate(point.bucket_start_ms)} – ${progressDate(point.bucket_end_ms - 1, true)} · UTC`
       : `${progressDate(point.bucket_start_ms, true)} · UTC`;
   const showValues = `${label}: ${when}`;
-  return `<g class="progress-point-target" data-progress-point="${index}" data-progress-date="${esc(when)}" data-progress-label="${esc(label)}" data-progress-values="${esc(JSON.stringify(values))}" tabindex="${index === first ? 0 : -1}" role="button" aria-label="${esc(showValues)}"><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${width.toFixed(1)}" height="${height.toFixed(1)}" rx="3"/></g>`;
+  return `<g class="progress-point-target" data-progress-point="${index}" data-progress-at="${esc(point.bucket_start_ms)}" data-progress-date="${esc(when)}" data-progress-label="${esc(label)}" data-progress-values="${esc(JSON.stringify(values))}" tabindex="${index === first ? 0 : -1}" role="button" aria-label="${esc(showValues)}"><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${width.toFixed(1)}" height="${height.toFixed(1)}" rx="3"/></g>`;
+}
+
+// A refresh can add or remove a point or cross a bucket boundary. Restore
+// chart state only for the same series and UTC interval.
+function progressChartContext(root) {
+  const scroller = root.querySelector('.progress-chart-scroll');
+  const offset = scroller?.scrollLeft || 0;
+  const selector = point => {
+    const series = point?.closest('[data-progress-series]')?.dataset.progressSeries;
+    return series && point.hasAttribute('data-progress-at')
+      ? `[data-progress-series="${CSS.escape(series)}"] [data-progress-at="${CSS.escape(point.dataset.progressAt)}"]` : null;
+  };
+  const stops = [...root.querySelectorAll('[data-progress-at][tabindex="0"]')].map(selector);
+  const focused = selector(document.activeElement);
+  const visible = selector(root.querySelector('[aria-describedby="progress-point-tooltip"]'));
+  const panning = document.activeElement === scroller;
+  return handlers => {
+    const current = root.querySelector('.progress-chart-scroll');
+    if (!current) return;
+    for (const stop of stops) {
+      const point = current.querySelector(stop);
+      if (!point) continue;
+      point.closest('svg').querySelector('[tabindex="0"]')?.setAttribute('tabindex', '-1');
+      point.setAttribute('tabindex', '0');
+    }
+    current.scrollLeft = offset;
+    const target = focused && current.querySelector(focused);
+    if (panning || focused) (target || current).focus({ preventScroll: true });
+    const overlay = visible && current.querySelector(visible);
+    if (!overlay) handlers.hide();
+    else if (target !== overlay) handlers.show(overlay);
+  };
+}
+
+// Keep the full label at its normal type size even when a translation needs
+// two lines. Measure the actual SVG font inside the protected label column.
+function wrapProgressTitles(card) {
+  for (const chart of card.querySelectorAll('.progress-bar-line-chart')) {
+    const title = chart.querySelector('.progress-lane-title');
+    const caption = chart.querySelector('.progress-lane-detail');
+    const limit = Number(chart.querySelector('.progress-zero-line').getAttribute('x1')) - 28;
+    if (title.getComputedTextLength() <= limit) continue;
+    const words = title.textContent.split(/(?<=\s)/);
+    const parts = words.length > 1 ? words : Array.from(title.textContent);
+    title.replaceChildren();
+    let count = 0;
+    const appendLine = () => {
+      const line = document.createElementNS(chart.namespaceURI, 'tspan');
+      line.setAttribute('x', title.getAttribute('x'));
+      line.setAttribute('dy', count++ ? '16' : '0');
+      title.append(line);
+      return line;
+    };
+    let line = appendLine();
+    for (const word of parts) {
+      const prefix = line.textContent;
+      line.textContent = prefix + word;
+      if (prefix && line.getComputedTextLength() > limit) {
+        line.textContent = prefix;
+        line = appendLine();
+        line.textContent = word;
+      }
+    }
+    caption.setAttribute('y', Number(caption.getAttribute('y')) + (count - 1) * 16);
+  }
 }
 
 let progressChartEvents;
-function bindProgressPointValues(root) {
+function bindProgressPointValues(root, data) {
   progressChartEvents?.abort();
   const events = new AbortController();
   progressChartEvents = events;
   viewAbort.signal.addEventListener('abort', () => events.abort(), { once: true, signal: events.signal });
   const card = root.querySelector('.progress-pulse');
   if (!card) return;
+  wrapProgressTitles(card);
   const tooltip = document.createElement('div');
   tooltip.id = 'progress-point-tooltip';
   tooltip.className = 'progress-point-tooltip';
@@ -3946,7 +4012,7 @@ function bindProgressPointValues(root) {
     pointerPosition = { x: event.clientX, y: event.clientY };
     const point = event.target.closest('[data-progress-point]');
     if (moved && point) show(point);
-  });
+  }, { signal: events.signal });
   for (const point of card.querySelectorAll('[data-progress-point]')) {
     point.addEventListener('pointerenter', () => { if (!document.activeElement?.hasAttribute('data-progress-point')) show(point); });
     point.addEventListener('pointerleave', () => { if (active === point && document.activeElement !== point) hide(); });
@@ -3965,15 +4031,26 @@ function bindProgressPointValues(root) {
       points[index].focus({ preventScroll: true });
     });
   }
+  document.addEventListener('dc2:localechange', () => {
+    const canvas = card.querySelector('.progress-chart-canvas');
+    if (!canvas) return;
+    const restore = progressChartContext(card);
+    tooltip.remove();
+    canvas.innerHTML = progressLanes(data);
+    restore(bindProgressPointValues(root, data));
+  }, { signal: events.signal });
   window.addEventListener('scroll', place, { capture: true, passive: true, signal: events.signal });
   window.addEventListener('resize', place, { signal: events.signal });
   document.addEventListener('pointerdown', event => { if (!event.target.closest('[data-progress-point]')) hide(); }, { signal: events.signal });
+  return { hide, show };
 }
 
 function progressBarLineLane(data, {
   key, incomingKey, cumulativeKey, label, completedLabel, incomingLabel,
-  detail, cls, format,
+  cls, format,
 }) {
+  const i18n = window.DevCoordinatorI18n;
+  const runningTotal = i18n.t('progress.runningTotal');
   const series = progressChartValues(data);
   const width = Math.max(760, 235 + series.length * 48);
   const height = 174; const left = 252; const right = 104;
@@ -3992,11 +4069,11 @@ function progressBarLineLane(data, {
   const bars = values.map((value, index) => {
     if (!value) return '';
     const y = barY(value);
-    return `<rect x="${(center(index) - barWidth / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${(baseline - y).toFixed(1)}" rx="2" class="progress-bar progress-completed-bar progress-bar-${cls}"><title>${esc(`${completedLabel} that bucket: ${format(value)} · ${utcBucket(series[index].bucket_start_ms, true)} UTC`)}</title></rect>`;
+    return `<rect x="${(center(index) - barWidth / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${(baseline - y).toFixed(1)}" rx="2" class="progress-bar progress-completed-bar progress-bar-${cls}"><title>${esc(`${completedLabel}: ${format(value)} · ${utcBucket(series[index].bucket_start_ms, true)} UTC`)}</title></rect>`;
   }).join('');
   const incomingBars = incoming.map((value, index) => {
     if (!value) return '';
-    return `<rect x="${(center(index) - barWidth / 2).toFixed(1)}" y="${baseline}" width="${barWidth.toFixed(1)}" height="${incomingHeight(value).toFixed(1)}" rx="2" class="progress-bar progress-incoming-bar progress-incoming-${cls}"><title>${esc(`${incomingLabel} that bucket: ${format(value)} · ${utcBucket(series[index].bucket_start_ms, true)} UTC`)}</title></rect>`;
+    return `<rect x="${(center(index) - barWidth / 2).toFixed(1)}" y="${baseline}" width="${barWidth.toFixed(1)}" height="${incomingHeight(value).toFixed(1)}" rx="2" class="progress-bar progress-incoming-bar progress-incoming-${cls}"><title>${esc(`${incomingLabel}: ${format(value)} · ${utcBucket(series[index].bucket_start_ms, true)} UTC`)}</title></rect>`;
   }).join('');
   const barLabels = values.map((value, index) => {
     if (!value) return '';
@@ -4009,7 +4086,7 @@ function progressBarLineLane(data, {
     return `<text x="${center(index).toFixed(1)}" y="${y.toFixed(1)}" text-anchor="middle" class="progress-bar-value progress-incoming-value">${esc(format(value))}</text>`;
   }).join('');
   const linePoints = cumulative.map((value, index) => `${center(index).toFixed(1)},${lineY(value).toFixed(1)}`);
-  const dots = cumulative.map((value, index) => `<circle cx="${center(index).toFixed(1)}" cy="${lineY(value).toFixed(1)}" r="3" class="progress-running-dot progress-running-${cls}"><title>${esc(`${completedLabel} running total: ${format(value)} · ${utcBucket(series[index].bucket_start_ms, true)} UTC`)}</title></circle>`).join('');
+  const dots = cumulative.map((value, index) => `<circle cx="${center(index).toFixed(1)}" cy="${lineY(value).toFixed(1)}" r="3" class="progress-running-dot progress-running-${cls}"><title>${esc(`${runningTotal}: ${format(value)} · ${utcBucket(series[index].bucket_start_ms, true)} UTC`)}</title></circle>`).join('');
   const every = Math.max(1, Math.ceil(series.length / 8));
   const labels = series.map((point, index) => {
     if (index % every && index !== series.length - 1) return '';
@@ -4019,22 +4096,24 @@ function progressBarLineLane(data, {
   }).join('');
   const total = cumulative.at(-1) || 0;
   const incomingTotal = incoming.reduce((sum, value) => sum + value, 0);
-  const completedVerb = completedLabel.split(' ').at(-1).toLowerCase();
-  const incomingVerb = incomingLabel.split(' ').at(-1).toLowerCase();
+  const completedVerb = i18n.t(cls === 'tasks' ? 'progress.finished' : 'progress.completed');
+  const incomingVerb = i18n.t(cls === 'tasks' ? 'progress.created' : 'progress.added');
+  const detail = `↑ ${completedVerb} · ↓ ${incomingVerb}`;
+  const chartTitle = `${label} · ${i18n.t('progress.' + data.period)}`;
   const empty = total || incomingTotal ? '' : `<text x="${left + chartWidth / 2}" y="${baseline - 8}" text-anchor="middle" class="progress-chart-empty" data-i18n="progress.no_recorded_movement_in_this_period_59cf50">No recorded movement in this period</text>`;
   const pointTargets = series.map((point, index) => progressPointTarget(point, index, {
     x: center(index) - step / 2, y: 8, width: step, height: height - bottom - 8, period: data.period, label,
-    values: [[completedLabel, values[index].toLocaleString(window.DevCoordinatorI18n.locale)], [incomingLabel, incoming[index].toLocaleString(window.DevCoordinatorI18n.locale)], ['Completed running total', cumulative[index].toLocaleString(window.DevCoordinatorI18n.locale)]],
+    values: [[completedLabel, i18n.number(values[index])], [incomingLabel, i18n.number(incoming[index])], [runningTotal, i18n.number(cumulative[index])]],
   })).join('');
-  return `<svg class="progress-pulse-chart progress-bar-line-chart" style="min-width:${width}px" viewBox="0 0 ${width} ${height}" role="group" aria-label="${esc(label)} by ${esc(data.period)}: completed above the baseline, ${esc(incomingLabel.toLowerCase())} below, with completed running total"><title>${esc(label)} by ${esc(data.period)}</title><desc data-i18n="progress.solid_bars_above_the_baseline_show_completed_wor_587698">Solid bars above the baseline show completed work. Outlined bars below show incoming work. The thin line shows the completed running total. Exact values follow the chart.</desc><line x1="${left}" x2="${width - right}" y1="${baseline}" y2="${baseline}" class="progress-grid-h progress-zero-line"/><text x="14" y="${top + 14}" class="progress-lane-title" data-ui-verify-svg-overlap="lane title stays outside plotted work">${esc(label)}</text><text x="14" y="${top + 34}" class="progress-lane-detail" data-ui-verify-svg-overlap="lane detail stays outside plotted work">${esc(detail)}</text><text x="${width - 10}" y="${top + 22}" text-anchor="end" class="progress-lane-value progress-running-${cls}">${esc(format(total))}</text><text x="${width - 10}" y="${top + 38}" text-anchor="end" class="progress-lane-detail">${esc(completedVerb)}</text><text x="${width - 10}" y="${baseline + 24}" text-anchor="end" class="progress-lane-value progress-incoming-${cls}">${esc(format(incomingTotal))}</text><text x="${width - 10}" y="${baseline + 40}" text-anchor="end" class="progress-lane-detail">${esc(incomingVerb)}</text><polyline points="${linePoints.join(' ')}" class="progress-running-line progress-running-${cls}"/>${dots}${bars}${incomingBars}${barLabels}${incomingLabels}${empty}${labels}${pointTargets}</svg>`;
+  return `<svg data-progress-series="${cls}" class="progress-pulse-chart progress-bar-line-chart" style="min-width:${width}px" viewBox="0 0 ${width} ${height}" role="group" aria-label="${esc(chartTitle)}"><title>${esc(chartTitle)}</title><desc data-i18n="progress.solid_bars_above_the_baseline_show_completed_wor_587698">Solid bars above the baseline show completed work. Outlined bars below show incoming work. The thin line shows the completed running total. Exact values follow the chart.</desc><line x1="${left}" x2="${width - right}" y1="${baseline}" y2="${baseline}" class="progress-grid-h progress-zero-line"/><text x="14" y="${top + 14}" class="progress-lane-title" data-ui-verify-svg-overlap="lane title stays outside plotted work">${esc(label)}</text><text x="14" y="${top + 34}" class="progress-lane-detail" data-ui-verify-svg-overlap="lane detail stays outside plotted work">${esc(detail)}</text><text x="${width - 10}" y="${top + 22}" text-anchor="end" class="progress-lane-value progress-running-${cls}">${esc(format(total))}</text><text x="${width - 10}" y="${top + 38}" text-anchor="end" class="progress-lane-detail">${esc(completedVerb)}</text><text x="${width - 10}" y="${baseline + 24}" text-anchor="end" class="progress-lane-value progress-incoming-${cls}">${esc(format(incomingTotal))}</text><text x="${width - 10}" y="${baseline + 40}" text-anchor="end" class="progress-lane-detail">${esc(incomingVerb)}</text><polyline points="${linePoints.join(' ')}" class="progress-running-line progress-running-${cls}"/>${dots}${bars}${incomingBars}${barLabels}${incomingLabels}${empty}${labels}${pointTargets}</svg>`;
 }
 
 function progressEvidenceLane(data, {
-  key, label, detail, cls, format, fixedMax = null, summarize = null,
+  key, label, detail, cls, format, fixedMax = null,
 }) {
+  const i18n = window.DevCoordinatorI18n;
   const values = data.series.map((point) => point[key]);
-  const observedValues = values.filter((value) => value != null);
-  const observed = observedValues.length > 0;
+  const observed = values.some(value => value != null);
   const coverage = cls === 'tests' ? data.coverage.tests : data.coverage.tokens;
   const snapshotText = cls === 'tokens' ? usageSnapshotText(coverage) : '';
   const live = cls === 'tokens' ? ' role="status" aria-live="polite"' : '';
@@ -4042,8 +4121,8 @@ function progressEvidenceLane(data, {
   const noRepositoryHistory = missingReasons.length > 0
     && missingReasons.every((reason) => reason === 'mapping_unavailable');
   const unavailable = (coverage.snapshot?.refreshing || coverage.snapshot?.refresh_failed ? snapshotText : '') || (cls === 'tests'
-    ? 'No test runs recorded for this period.'
-    : coverage.state === 'unobserved' || noRepositoryHistory ? 'No token data recorded for this period.' : 'Some token data is missing.');
+    ? i18n.t('progress.noTests')
+    : i18n.t(coverage.state === 'unobserved' || noRepositoryHistory ? 'progress.noTokens' : 'progress.partialTokens'));
   if (!observed) return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small>${esc(detail)}</small></div><p${live}>${esc(unavailable)}</p><strong>—</strong></div>`;
   const width = Math.max(650, 220 + values.length * 38); const height = 58;
   const left = 168; const right = 92; const top = 8; const bottom = 8;
@@ -4057,22 +4136,45 @@ function progressEvidenceLane(data, {
     x: x(index) - 16, y: Math.max(0, Math.min(height - 28, y(value) - 14)), width: 32, height: 28,
     period: data.period, label, first: values.findIndex(item => item != null),
     values: cls === 'tests'
-      ? [[label, new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 2 }).format(value)], [window.DevCoordinatorI18n.t('progress.tests_e5c9d7'), Number(data.series[index].tests_passed).toLocaleString(window.DevCoordinatorI18n.locale)], [window.DevCoordinatorI18n.t('progress.task_4bc74b'), Number(data.series[index].test_runs).toLocaleString(window.DevCoordinatorI18n.locale)]]
-      : [[window.DevCoordinatorI18n.t('progress.total_tokens_e7601c'), Number(value).toLocaleString(window.DevCoordinatorI18n.locale)], [window.DevCoordinatorI18n.t('progress.token_data_fffeb5'), bucketDataStatus(data.series[index].token_coverage)]],
+      ? [[label, i18n.percent(value, { maximumFractionDigits: 2 })],
+        [i18n.t('progress.testsPassed'), i18n.number(data.series[index].tests_passed)],
+        [i18n.t('progress.recordedRuns'), i18n.number(data.series[index].test_runs)]]
+      : [[i18n.t('progress.total_tokens_e7601c'), i18n.number(value)],
+        [i18n.t('progress.token_data_fffeb5'), bucketDataStatus(data.series[index].token_coverage)]],
   })).join('');
-  const summary = summarize
-    ? summarize(observedValues)
-    : [...values].reverse().find((value) => value != null);
+  // The report weights each test run equally and sums only observed tokens.
+  const summary = data.comparison.current[key];
   const note = snapshotText || (coverage.state === 'complete' ? detail
-    : window.DevCoordinatorI18n.t('progress.missing_information_stays_blank_and_is_never_cou_f03048'));
-  const chartLabel = label;
-  const measuredLabel = `${label}: ${format(summary)}`;
-  return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small${live}>${esc(note)}</small></div><svg class="progress-evidence-chart" viewBox="0 0 ${width} ${height}" role="group" aria-label="${esc(chartLabel)}"><line x1="${left}" x2="${width - right}" y1="${height - bottom}" y2="${height - bottom}" class="progress-grid-h"/>${polylines}${dots}${pointTargets}</svg><strong aria-label="${esc(measuredLabel)}">${esc(format(summary))}</strong></div>`;
+    : i18n.t(cls === 'tokens' ? 'progress.measuredTotal' : 'progress.missingValues'));
+  const chartLabel = `${label} · ${i18n.t('progress.' + data.period)}`;
+  const measuredLabel = i18n.t('progress.measuredInPeriod', { label, value: format(summary) });
+  return `<div class="progress-evidence-lane" data-progress-evidence="${esc(cls)}"><div><strong>${esc(label)}</strong><small${live}>${esc(note)}</small></div><svg data-progress-series="${cls}" class="progress-evidence-chart" viewBox="0 0 ${width} ${height}" role="group" aria-label="${esc(chartLabel)}"><line x1="${left}" x2="${width - right}" y1="${height - bottom}" y2="${height - bottom}" class="progress-grid-h"/>${polylines}${dots}${pointTargets}</svg><strong aria-label="${esc(measuredLabel)}">${esc(format(summary))}</strong></div>`;
+}
+
+function progressLanes(data) {
+  const i18n = window.DevCoordinatorI18n;
+  return progressBarLineLane(data, {
+    key: 'tasks_completed', incomingKey: 'tasks_created', cumulativeKey: 'tasks_cumulative',
+    label: i18n.label('Tasks finished and created'), completedLabel: i18n.label('Tasks finished'),
+    incomingLabel: i18n.label('Tasks created'), cls: 'tasks', format: compactNumber,
+  }) + progressBarLineLane(data, {
+    key: 'planned_lines_completed', incomingKey: 'planned_lines_added', cumulativeKey: 'lines_cumulative',
+    label: i18n.label('Planned lines completed and added'), completedLabel: i18n.label('Planned lines completed'),
+    incomingLabel: i18n.label('Planned lines added'), cls: 'lines', format: compactNumber,
+  }) + progressEvidenceLane(data, {
+    key: 'test_pass_rate', label: i18n.label('Test pass rate'), detail: i18n.t('progress.recordedRuns'),
+    cls: 'tests', format: progressPercent, fixedMax: 1,
+  }) + progressEvidenceLane(data, {
+    key: 'total_tokens', label: i18n.label('Token use'), detail: i18n.t('progress.tokenPeriod'),
+    cls: 'tokens', format: compactNumber,
+  });
 }
 
 function progressPulseChart(data) {
+  const i18n = window.DevCoordinatorI18n;
+  const description = () => `${i18n.t('progress.scrollableCharts')} · ${i18n.t('progress.' + data.period)}`;
   if (!data.series.length) return stateBlock('empty', () => window.DevCoordinatorI18n.t("common.no_progress_buckets_in_this_period_9c9745"));
-  return `<div class="progress-chart-legend"><span><i class="progress-legend-bar" aria-hidden="true"></i><span data-i18n="progress.green_tasks_087f3a">Green = tasks</span></span><span><i class="progress-legend-bar progress-legend-lines" aria-hidden="true"></i><span data-i18n="progress.blue_planned_lines_adfe4a">Blue = planned lines</span></span><span><i class="progress-legend-bar progress-legend-incoming" aria-hidden="true"></i><span data-i18n="progress.solid_above_completed_outlined_below_incoming_333281">Solid above = completed · outlined below = incoming</span></span><span><i class="progress-legend-line" aria-hidden="true"></i><span data-i18n="progress.line_completed_running_total_e033cd">Line = completed running total</span></span></div><div class="progress-chart-scroll" tabindex="0" aria-label="Scrollable daily progress charts" data-i18n-attrs='{"aria-label":"progress.scrollable_daily_progress_charts_8b0994"}'><div class="progress-chart-canvas">${progressBarLineLane(data, { key: 'tasks_completed', incomingKey: 'tasks_created', cumulativeKey: 'tasks_cumulative', label: 'Tasks finished and created', completedLabel: 'Tasks finished', incomingLabel: 'Tasks created', detail: 'Finished above · created below', cls: 'tasks', format: compactNumber })}${progressBarLineLane(data, { key: 'planned_lines_completed', incomingKey: 'planned_lines_added', cumulativeKey: 'lines_cumulative', label: 'Planned lines completed and added', completedLabel: 'Planned lines completed', incomingLabel: 'Planned lines added', detail: 'Completed above · added below', cls: 'lines', format: compactNumber })}${progressEvidenceLane(data, { key: 'test_pass_rate', label: 'Test pass rate', detail: 'Recorded terminal runs', cls: 'tests', format: progressPercent, fixedMax: 1 })}${progressEvidenceLane(data, { key: 'total_tokens', label: 'Token use', detail: 'Provider tokens · selected period', cls: 'tokens', format: compactNumber, summarize: (items) => items.reduce((sum, value) => sum + Number(value), 0) })}<p class="progress-missing-note"><span data-i18n="progress.missing_information_stays_blank_and_is_never_cou_f03048">Missing information stays blank and is never counted as zero.</span></p></div></div>`;
+  return `<div class="progress-chart-legend"><span><i class="progress-legend-bar" aria-hidden="true"></i><span data-i18n="progress.green_tasks_087f3a">Green = tasks</span></span><span><i class="progress-legend-bar progress-legend-lines" aria-hidden="true"></i><span data-i18n="progress.blue_planned_lines_adfe4a">Blue = planned lines</span></span><span><i class="progress-legend-bar progress-legend-incoming" aria-hidden="true"></i><span data-i18n="progress.solid_above_completed_outlined_below_incoming_333281">Solid above = completed · outlined below = incoming</span></span><span><i class="progress-legend-line" aria-hidden="true"></i><span data-i18n="progress.line_completed_running_total_e033cd">Line = completed running total</span></span></div><div class="progress-chart-scroll" tabindex="0" aria-label="${esc(description())}" ${i18n.computedAttribute('aria-label', description)}><div class="progress-chart-canvas">${progressLanes(data)}</div><p class="progress-missing-note"><span data-i18n="progress.missing_information_stays_blank_and_is_never_cou_f03048">Missing information stays blank and is never counted as zero.</span></p></div>`;
 }
 
 function progressReleaseWork(data, repositoryId) {
@@ -4083,25 +4185,26 @@ function progressReleaseWork(data, repositoryId) {
     const selected = task.task_id === state.progressSelectedTaskId;
     const estimate = task.estimated_loc == null
       ? () => window.DevCoordinatorI18n.t('progress.estimateMissing') : () => window.DevCoordinatorI18n.t('progress.estimatedLines', { count: task.estimated_loc });
-    return `<button type="button" class="progress-work-row${selected ? ' selected' : ''}" data-progress-task="${esc(task.task_id)}" aria-pressed="${selected}"><span class="progress-work-title"><strong>${esc(task.title)}</strong><small>${planBadge(task.status)} <span>${window.DevCoordinatorI18n.computedMarkup(estimate)}</span>${task.reopened ? ` ${badge('reopened', 'warn')}` : ''}${task.elaboration_needed ? ` ${badge('elaboration needed', 'warn')}` : ''}</small></span><span class="ti ti-chevron-right" aria-hidden="true"></span></button>`;
+    return `<button type="button" class="progress-work-row${selected ? ' selected' : ''}" data-progress-task="${esc(task.task_id)}" aria-pressed="${selected}"><span class="progress-work-title"><strong>${esc(task.title)}</strong><small>${planBadge(task.status)} <span>${window.DevCoordinatorI18n.computedMarkup(estimate)}</span>${task.reopened ? ` <span class="badge warn">${window.DevCoordinatorI18n.markup('progress.reopened')}</span>` : ''}${task.elaboration_needed ? ` ${badge('elaboration needed', 'warn')}` : ''}</small></span><span class="ti ti-chevron-right" aria-hidden="true"></span></button>`;
   }).join('');
   return `<section class="progress-release-work" data-ui-region="progress-release-work"><div class="progress-section-heading"><div><h2>${window.DevCoordinatorI18n.markup(title)}</h2><span><span data-i18n="progress.shown_in_plan_order_2e6d9e">Shown in Plan order</span></span></div></div><div class="progress-work-column-label"><span data-i18n="progress.task_4bc74b">Task</span></div>${body}<footer>${window.DevCoordinatorI18n.markup("progress.openTasksShown", { shown: rows.length, total: data.release_work.length })} <a href="${esc(navigation.featureHref('plan', repositoryId))}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></footer></section>`;
 }
 
 function progressComparison(data) {
   const current = data.comparison.current; const previous = data.comparison.previous;
+  const i18n = window.DevCoordinatorI18n;
   const items = [
-    ['Tasks completed', compactNumber(current.tasks_completed), compactNumber(previous.tasks_completed), progressDelta(current.tasks_completed, previous.tasks_completed)],
-    ['Tasks created', compactNumber(current.tasks_created), compactNumber(previous.tasks_created), progressDelta(current.tasks_created, previous.tasks_created, { lowerIsBetter: true })],
-    ['Planned lines completed', compactNumber(current.planned_lines_completed), compactNumber(previous.planned_lines_completed), progressDelta(current.planned_lines_completed, previous.planned_lines_completed)],
-    ['Planned lines added', compactNumber(current.planned_lines_added), compactNumber(previous.planned_lines_added), progressDelta(current.planned_lines_added, previous.planned_lines_added, { lowerIsBetter: true })],
-  ];
-  const previousRange = `${progressDate(data.window.comparison_start_ms)} – ${progressDate(data.window.start_ms - 1, true)}`;
-  return `<section class="progress-comparison" aria-labelledby="progress-comparison-title"><h2 id="progress-comparison-title">${window.DevCoordinatorI18n.markup("progress.compared_with_the_previous_matching_period_value_8b4a50", {value1: previousRange})}</h2><div>${items.map(([label, now, before, delta]) => `<article><span>${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.label(label))}</span><strong>${esc(now)}</strong><small>${window.DevCoordinatorI18n.markup("progress.previous_value3_11ac0f", {value3: before})}</small>${delta}</article>`).join('')}</div></section>`;
+    ['Tasks completed', 'tasks_completed'], ['Tasks created', 'tasks_created', true],
+    ['Planned lines completed', 'planned_lines_completed'], ['Planned lines added', 'planned_lines_added', true],
+  ].map(([label, key, lowerIsBetter]) => [label, () => compactNumber(current[key]), () => compactNumber(previous[key]),
+    progressDelta(current[key], previous[key], { lowerIsBetter })]);
+  const previousRange = () => `${progressDate(data.window.comparison_start_ms)} – ${progressDate(data.window.start_ms - 1, true)}`;
+  return `<section class="progress-comparison" aria-labelledby="progress-comparison-title"><h2 id="progress-comparison-title">${i18n.computedMarkup(() => i18n.t('progress.compared_with_the_previous_matching_period_value_8b4a50', { value1: previousRange() }))}</h2><div>${items.map(([label, now, before, delta]) => `<article><span>${window.DevCoordinatorI18n.computedMarkup(() => window.DevCoordinatorI18n.label(label))}</span><strong>${i18n.computedMarkup(now)}</strong><small>${i18n.computedMarkup(() => i18n.t('progress.previous_value3_11ac0f', { value3: before() }))}</small>${delta}</article>`).join('')}</div></section>`;
 }
 
 function progressExactTable(data) {
-  return `<details class="progress-exact"><summary><span data-i18n="progress.exact_values_and_counting_method_d3025e">Exact values and counting method</span></summary><div class="tablewrap"><table><thead><tr><th><span data-i18n="progress.utc_bucket_fbd8d9">UTC bucket</span></th><th><span data-i18n="progress.tasks_done_56a9a5">Tasks done</span></th><th><span data-i18n="progress.tasks_created_df2f3a">Tasks created</span></th><th><span data-i18n="progress.planned_lines_done_bbbaf4">Planned lines done</span></th><th><span data-i18n="progress.planned_lines_added_ef2d7c">Planned lines added</span></th><th><span data-i18n="progress.tests_e5c9d7">Tests</span></th><th><span data-i18n="progress.pass_rate_dec029">Pass rate</span></th><th><span data-i18n="progress.total_tokens_e7601c">Total tokens</span></th><th><span data-i18n="progress.token_data_fffeb5">Token data</span></th></tr></thead><tbody>${data.series.map((point) => `<tr><td>${window.DevCoordinatorI18n.computedMarkup(() => utcBucket(point.bucket_start_ms, true))}</td><td>${point.tasks_completed}</td><td>${point.tasks_created}</td><td>${window.DevCoordinatorI18n.formatted('number', Number(point.planned_lines_completed))}</td><td>${window.DevCoordinatorI18n.formatted('number', Number(point.planned_lines_added))}</td><td>${point.test_runs}</td><td>${point.test_pass_rate == null ? '—' : progressPercent(point.test_pass_rate)}</td><td>${point.total_tokens == null ? '—' : Number(point.total_tokens).toLocaleString(window.DevCoordinatorI18n.locale)}</td><td>${window.DevCoordinatorI18n.computedMarkup(() => bucketDataStatus(point.token_coverage))}</td></tr>`).join('')}</tbody></table></div><p>${window.DevCoordinatorI18n.markup("progress.countingSemantics")}</p></details>`;
+  const i18n = window.DevCoordinatorI18n;
+  return `<details class="progress-exact"><summary><span data-i18n="progress.exact_values_and_counting_method_d3025e">Exact values and counting method</span></summary><div class="tablewrap"><table><thead><tr><th><span data-i18n="progress.utc_bucket_fbd8d9">UTC bucket</span></th><th><span data-i18n="progress.tasks_done_56a9a5">Tasks done</span></th><th><span data-i18n="progress.tasks_created_df2f3a">Tasks created</span></th><th><span data-i18n="progress.planned_lines_done_bbbaf4">Planned lines done</span></th><th><span data-i18n="progress.planned_lines_added_ef2d7c">Planned lines added</span></th><th><span data-i18n="progress.tests_e5c9d7">Tests</span></th><th><span data-i18n="progress.pass_rate_dec029">Pass rate</span></th><th><span data-i18n="progress.total_tokens_e7601c">Total tokens</span></th><th><span data-i18n="progress.token_data_fffeb5">Token data</span></th></tr></thead><tbody>${data.series.map((point) => `<tr><td>${window.DevCoordinatorI18n.computedMarkup(() => utcBucket(point.bucket_start_ms, true))}</td><td>${i18n.formatted('number', point.tasks_completed)}</td><td>${i18n.formatted('number', point.tasks_created)}</td><td>${window.DevCoordinatorI18n.formatted('number', Number(point.planned_lines_completed))}</td><td>${window.DevCoordinatorI18n.formatted('number', Number(point.planned_lines_added))}</td><td>${i18n.formatted('number', point.test_runs)}</td><td>${i18n.formatted('percent', point.test_pass_rate, { maximumFractionDigits: 0 })}</td><td>${i18n.formatted('number', point.total_tokens)}</td><td>${window.DevCoordinatorI18n.computedMarkup(() => bucketDataStatus(point.token_coverage))}</td></tr>`).join('')}</tbody></table></div><p>${window.DevCoordinatorI18n.markup("progress.countingSemantics")}</p></details>`;
 }
 
 function renderProgressDashboard(data, repositoryId) {
@@ -4110,13 +4213,13 @@ function renderProgressDashboard(data, repositoryId) {
     state.progressSelectedTaskId = visibleWork[0]?.task_id || null;
   }
   const selected = data.release_work.find((task) => task.task_id === state.progressSelectedTaskId) || null;
-  const periodLabels = Object.fromEntries(['hour', 'day', 'week'].map((period) => {
-    try { return [period, new Intl.DisplayNames(window.DevCoordinatorI18n.locale, { type: 'dateTimeField' }).of(period)]; } catch { return [period, period]; }
-  }));
-  const context = `<header class="progress-context" data-ui-region="progress-context"><div class="progress-identity"><h1>${destinationLink('Progress', navigation.featureHref('progress', repositoryId))}</h1></div><output class="progress-window">${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.start_ms))} – ${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.end_ms, true))} · UTC</output><div class="progress-period">${seg(['hour', 'day', 'week'], state.progressPeriod, 'progress-period', (period) => periodLabels[period])}</div><div class="progress-actions"><button class="btn btn-primary" type="button" data-progress-open-task${selected ? '' : ' disabled'}><span data-i18n="progress.open_selected_in_plan_a6478f">Open selected in plan</span></button><a href="${esc(navigation.featureHref('plan', repositoryId))}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></div></header>`;
-  const workspace = `<div class="progress-workspace" data-ui-region="progress-primary"><section class="progress-pulse"><div class="progress-section-heading"><div><h2><span data-i18n="progress.daily_progress_87dd95">Daily progress</span></h2><span>${window.DevCoordinatorI18n.markup("progress.aligned_" + state.progressPeriod)}</span></div></div>${progressPulseChart(data)}</section>${progressReleaseWork(data, repositoryId)}</div>`;
+  const context = `<header class="progress-context" data-ui-region="progress-context"><div class="progress-identity"><h1>${destinationLink('Progress', navigation.featureHref('progress', repositoryId))}</h1></div><output class="progress-window">${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.start_ms))} – ${window.DevCoordinatorI18n.computedMarkup(() => progressDate(data.window.end_ms, true))} · UTC</output><div class="progress-period">${seg(['hour', 'day', 'week'], state.progressPeriod, 'progress-period', period => window.DevCoordinatorI18n.t('progress.' + period))}</div><div class="progress-actions"><button class="btn btn-primary" type="button" data-progress-open-task${selected ? '' : ' disabled'}><span data-i18n="progress.open_selected_in_plan_a6478f">Open selected in plan</span></button><a href="${esc(navigation.featureHref('plan', repositoryId))}"><span data-i18n="progress.open_full_plan_303994">Open full plan →</span></a></div></header>`;
+  const workspace = `<div class="progress-workspace" data-ui-region="progress-primary"><section class="progress-pulse"><div class="progress-section-heading"><div><h2>${window.DevCoordinatorI18n.markup('progress.heading_' + data.period)}</h2><span>${window.DevCoordinatorI18n.markup('progress.aligned_' + data.period)}</span></div></div>${progressPulseChart(data)}</section>${progressReleaseWork(data, repositoryId)}</div>`;
   main.innerHTML = `<section class="progress-dashboard">${context}${progressForecastStrip(data)}${workspace}${progressComparison(data)}${progressExactTable(data)}</section>`;
-  bindProgressPointValues(main);
+  for (const button of main.querySelectorAll('[data-progress-period]')) {
+    window.DevCoordinatorI18n.text(button, 'progress.' + button.dataset.progressPeriod);
+  }
+  const chart = bindProgressPointValues(main, data);
   bindSeg(main, 'progress-period', (period) => { state.progressPeriod = period; viewProgress(repositoryId).then(() => $(`[data-progress-period="${period}"]`, main)?.focus()); });
   main.querySelectorAll('[data-progress-task]').forEach((button) => button.addEventListener('click', () => {
     state.progressSelectedTaskId = button.dataset.progressTask;
@@ -4132,6 +4235,7 @@ function renderProgressDashboard(data, repositoryId) {
     if (!state.progressSelectedTaskId) return;
     location.hash = navigation.featureHref('plan', repositoryId, { task: state.progressSelectedTaskId });
   });
+  return chart;
 }
 
 const viewProgress = guard(async (repositoryId, waitForRefresh = false) => {
@@ -4144,8 +4248,10 @@ const viewProgress = guard(async (repositoryId, waitForRefresh = false) => {
   const data = await api('progress.repository', { repository_id: repositoryId, period: state.progressPeriod, ...(waitForRefresh ? { wait_for_refresh: true } : {}) });
   if (identity !== usageViewIdentity()) return;
   const restore = usageRefreshContext(waitForRefresh);
-  renderProgressDashboard(data, repositoryId);
+  const restoreChart = waitForRefresh ? progressChartContext(main) : null;
+  const chart = renderProgressDashboard(data, repositoryId);
   restore();
+  restoreChart?.(chart);
   continueUsageRefresh([data.coverage.tokens], () => viewProgress(repositoryId, true), waitForRefresh);
 });
 

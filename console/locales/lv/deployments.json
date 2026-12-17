@@ -68,5 +68,6 @@
   "refreshAfterApply": "Notiek piemērošana; pirms citas dzīvescikla darbības atsvaidziniet statusu",
   "applyRunning": "Piemērošana jau notiek",
   "editDomain": "Rediģēt domēnu: {name}@{source}",
-  "repositoryLabel": "Repozitorijs"
+  "repositoryLabel": "Repozitorijs",
+  "recordedState": "Reģistrētais stāvoklis"
 }

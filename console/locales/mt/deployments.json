@@ -72,5 +72,6 @@
   "refreshAfterApply": "Il-bidliet qed jiġu applikati. Aġġorna l-istat qabel twettaq azzjoni oħra",
   "applyRunning": "Il-bidliet diġà qed jiġu applikati",
   "editDomain": "Editja d-dominju ta’ {name}@{source}",
-  "repositoryLabel": "Repożitorju"
+  "repositoryLabel": "Repożitorju",
+  "recordedState": "Stat irreġistrat"
 }

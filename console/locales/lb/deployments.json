@@ -66,5 +66,6 @@
   "refreshAfterApply": "D’Ännerunge ginn applizéiert. Aktualiséiert de Status virun der nächster Aktioun",
   "applyRunning": "D’Ännerunge gi schonn applizéiert",
   "editDomain": "Domain fir {name}@{source} änneren",
-  "repositoryLabel": "Repository"
+  "repositoryLabel": "Repository",
+  "recordedState": "Erfaasste Status"
 }

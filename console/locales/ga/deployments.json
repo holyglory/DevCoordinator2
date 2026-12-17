@@ -72,5 +72,6 @@
   "refreshAfterApply": "Tá athruithe á gcur i bhfeidhm. Athnuaigh an stádas sula dtosaíonn tú nó sula stopann tú arís.",
   "applyRunning": "Tá cur i bhfeidhm ar siúl cheana",
   "editDomain": "Cuir fearann {name}@{source} in eagar",
-  "repositoryLabel": "Stór"
+  "repositoryLabel": "Stór",
+  "recordedState": "Staid thaifeadta"
 }

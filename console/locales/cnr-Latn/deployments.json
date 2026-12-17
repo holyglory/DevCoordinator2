@@ -68,5 +68,6 @@
   "refreshAfterApply": "Primjena je u toku. Osvježite stanje prije sljedeće radnje.",
   "applyRunning": "Primjena je već u toku",
   "editDomain": "Izmijeni domen za {name}@{source}",
-  "repositoryLabel": "Repozitorijum"
+  "repositoryLabel": "Repozitorijum",
+  "recordedState": "Zabilježeno stanje"
 }

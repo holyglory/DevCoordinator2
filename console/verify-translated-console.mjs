@@ -67,8 +67,71 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
       && (await live.innerText()).includes(catalogs.common.usageIndexingCache)
       && (await live.innerText()).includes('87%')
       && (await lane.locator(':scope > strong').innerText()) === '—');
+    verify('The loading message fits the visible part of the chart without panning', await live.evaluate(node => {
+      const bounds = node.getBoundingClientRect();
+      const clip = node.closest('.progress-chart-scroll').getBoundingClientRect();
+      return bounds.left >= clip.left && bounds.right <= clip.right + 1 && node.scrollWidth <= node.clientWidth + 1;
+    }));
     daemon.releaseDelayed();
     await lane.locator('.progress-evidence-chart').waitFor();
+    const progress = catalogs.progress;
+    const expectedTitles = [catalogs.common.label_tasks_finished_and_created, catalogs.common.label_planned_lines_completed_and_added];
+    verify('Both chart titles and period controls use the selected language',
+      JSON.stringify(await page.locator('.progress-lane-title').allTextContents()) === JSON.stringify(expectedTitles)
+      && JSON.stringify(await page.locator('[data-progress-period]').allTextContents()) === JSON.stringify([progress.hour, progress.day, progress.week]));
+    verify('The heading and scroll area name the loaded period in the selected language',
+      await page.locator('.progress-pulse h2').innerText() === progress.heading_day
+      && await page.locator('.progress-chart-scroll').getAttribute('aria-label') === progress.scrollableCharts + ' · ' + progress.day);
+    const geometry = await page.locator('.progress-bar-line-chart').evaluateAll(charts => charts.map(chart => {
+      const start = chart.querySelector('.progress-zero-line').getBoundingClientRect().left;
+      const title = chart.querySelector('.progress-lane-title').getBoundingClientRect();
+      const caption = chart.querySelector('.progress-lane-detail').getBoundingClientRect();
+      return Math.ceil(Math.max(title.right - start, caption.right - start, title.bottom - caption.top));
+    }));
+    verify('Translated chart labels stay clear of each other and of the plotted values',
+      geometry.length === 2 && geometry.every(overlap => overlap <= 0), JSON.stringify(geometry));
+    const forecastWidths = viewport.width === 390 ? [320, 350, 560, 760, 1321, 1487, 390] : [viewport.width];
+    for (const width of forecastWidths) {
+      if (width !== page.viewportSize().width) await page.setViewportSize({ width, height: viewport.height });
+      const problems = await page.locator('.progress-forecast').evaluate(async forecast => {
+        // The project pane switches layout in a ResizeObserver.
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const parts = [...forecast.querySelectorAll('.progress-forecast-summary > *, .progress-forecast-quality > *')];
+        const issues = [];
+        if (parts.length !== 5) issues.push('missing forecast field');
+        const rects = part => [...part.querySelectorAll('span')].flatMap(label => [...label.getClientRects()]);
+        for (const [index, part] of parts.entries()) {
+          const bounds = part.parentElement.getBoundingClientRect();
+          if (part.scrollWidth > part.clientWidth + 1) issues.push(`field ${index} overflows`);
+          for (const box of rects(part)) {
+            if (box.left < bounds.left - 1 || box.right > bounds.right + 1) issues.push(`field ${index} outside section`);
+            for (const next of parts.slice(index + 1)) for (const other of rects(next)) {
+              if (Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top) > 1
+                && Math.max(box.left, other.left) - Math.min(box.right, other.right) < 7) {
+                issues.push(`field ${index} runs into the next label`);
+              }
+            }
+          }
+        }
+        return issues;
+      });
+      verify(`Forecast dates, confidence, remaining work and quality stay separate at ${width}px`,
+        problems.length === 0, problems.join(', '));
+    }
+    const tests = page.locator('[data-progress-evidence="tests"]');
+    await tests.locator('[data-progress-point="2"]').focus();
+    const tooltip = page.locator('#progress-point-tooltip');
+    const labels = await tooltip.locator('dt').allTextContents();
+    const rate = await page.evaluate(() => window.DevCoordinatorI18n.percent(.75));
+    verify('The test tooltip identifies the rate, passes and total runs in order',
+      await tooltip.isVisible() && labels.join('|') === [catalogs.common.label_test_pass_rate, progress.testsPassed, progress.recordedRuns].join('|')
+      && (await tooltip.locator('dd').allTextContents()).join('|') === [rate, '3', '4'].join('|'), JSON.stringify(labels));
+    const summary = lane.locator(':scope > strong');
+    verify('The accessible token total describes the selected period',
+      !!progress.measuredInPeriod && await summary.getAttribute('aria-label') === formatMessage(progress.measuredInPeriod,
+        { label: catalogs.common.label_token_use, value: await summary.innerText() }, locale));
+    await page.keyboard.press('Escape');
     const saved = await live.innerText();
     verify('The saved measurement replaces the loading message without opening Usage',
       Boolean(catalogs.common.usageSavedAt)
@@ -94,6 +157,12 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
       if (pattern == null || item.value !== formatMessage(pattern,item.args,locale)) wrong.push(item.key);
     }
     verify(`${route}: rendered bindings use the real translated catalog`, wrong.length === 0, wrong.join(', '));
+    if (route === `deployments?repository=${repository}`) {
+      const recorded = page.locator('[data-deployment-id="d0123456789abcdef"] .deployment-record-status');
+      verify('A saved deployment state is not presented as a live observation',
+        !!catalogs.deployments.recordedState && (await recorded.innerText()).includes(catalogs.deployments.recordedState)
+        && (await recorded.innerText()).includes(catalogs.common.status_running));
+    }
     if (route.startsWith('deployments') && route !== 'deployments') {
       const lifecycle = await page.locator('[data-cmd="deployment.start"], [data-cmd="deployment.stop"], [data-cmd="deployment.restart"]').evaluateAll(nodes => nodes.map(node => ({ action: node.dataset.cmd.split('.')[1], text: node.textContent })));
       verify(`${route}: lifecycle controls are localized`, lifecycle.length > 0 && lifecycle.every(item => item.text === catalogs.deployments['action_' + item.action]), JSON.stringify(lifecycle));

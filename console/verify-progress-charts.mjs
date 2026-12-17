@@ -20,6 +20,13 @@ export async function verifyProgressCharts({ page, daemon, check, scenario, base
       const data = (await (await response).json()).data;
       check(`${prefix}: period control reads the requested real API shape`, daemon.calls.some((call) =>
         call.operation === 'progress.repository' && call.params.period === period));
+      const unit = { hour: 'Hour', day: 'Day', week: 'Week' }[period];
+      const title = { hour: 'Hourly progress', day: 'Daily progress', week: 'Weekly progress' }[period];
+      check(`${prefix}: visible heading and accessible chart labels match the loaded buckets`,
+        data.period === period && await page.locator('.progress-pulse h2').innerText() === title
+        && await page.locator('.progress-chart-scroll').getAttribute('aria-label') === `Scrollable progress charts · ${unit}`
+        && await page.locator('[data-progress-series]').evaluateAll((charts, unit) =>
+          charts.length >= 2 && charts.every(chart => chart.getAttribute('aria-label')?.endsWith(' · ' + unit)), unit));
       for (const scrollToEnd of [false, true]) {
         await page.locator('.progress-chart-scroll').evaluate((element, atEnd) => {
           element.scrollLeft = atEnd ? element.scrollWidth : 0;
@@ -101,6 +108,8 @@ export async function verifyProgressCharts({ page, daemon, check, scenario, base
   await page.reload();
   await page.locator('[data-progress-evidence="tokens"] .progress-point-target').first().waitFor();
   const tokenChart = page.locator('[data-progress-evidence="tokens"]');
+  check('Progress: the overall pass rate uses all runs in the period, including earlier failures',
+    await page.locator('[data-progress-evidence="tests"] > strong').innerText() === '91%');
   check('Progress: missing token buckets have no invented point', await tokenChart.locator('[data-progress-point="0"]').count() === 0);
   await tokenChart.locator('[data-progress-point="1"]').hover();
   check('Progress: measured token values remain exact', await page.locator('#progress-point-tooltip dd').first().innerText() === '120,000');
@@ -108,7 +117,48 @@ export async function verifyProgressCharts({ page, daemon, check, scenario, base
   check('Progress: measured zero tokens remain distinct from missing buckets', await page.locator('#progress-point-tooltip dd').first().innerText() === '0');
   await page.locator('[data-progress-evidence="tests"] [data-progress-point="2"]').focus();
   check('Progress: test points reveal pass rate and measured run counts', await page.locator('#progress-point-tooltip dd').allTextContents().then(values => values.join() === '75%,3,4'));
+  check('Progress: each test value has the correct label', await page.locator('#progress-point-tooltip dl > div')
+    .evaluateAll(rows => rows.map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent].join('=')).join('|'))
+    === 'Test pass rate=75%|Tests passed=3|Recorded test runs=4');
+  check('Progress: the measured period total is identified to screen readers', await tokenChart.locator(':scope > strong')
+    .getAttribute('aria-label') === 'Token use measured in this period: 500K');
+  const reads = () => daemon.calls.filter(call => call.operation === 'progress.repository').length;
+  const before = reads();
+  await page.evaluate(async () => {
+    document.querySelector('.progress-exact').open = true;
+    await window.DevCoordinatorI18n.setLocale('de');
+  });
+  check('Progress: changing languages keeps the open table, keyboard focus and the selected point', await page.evaluate(() => {
+    const active = document.querySelector('[data-progress-evidence="tests"] [data-progress-point="2"]:focus');
+    const tooltip = document.querySelector('#progress-point-tooltip');
+    return !!active && active.getAttribute('aria-describedby') === tooltip.id && !tooltip.hidden
+      && document.querySelector('.progress-exact').open && document.querySelector('.progress-period .active').dataset.progressPeriod === 'day'
+      && document.querySelector('.progress-pulse h2').textContent === 'Täglicher Fortschritt'
+      && document.querySelector('.progress-chart-scroll').getAttribute('aria-label') === 'Scrollbare Fortschrittsdiagramme · Tag'
+      && tooltip.querySelector('strong').textContent === window.DevCoordinatorI18n.label('Test pass rate')
+      && tooltip.querySelector('dd').textContent === window.DevCoordinatorI18n.percent(.75)
+      && document.querySelector('.progress-exact tbody tr:nth-child(3) td:nth-child(7)').innerText === window.DevCoordinatorI18n.percent(.75)
+      && document.querySelector('.progress-lane-title').textContent === window.DevCoordinatorI18n.label('Tasks finished and created');
+  }) && reads() === before);
+  await page.evaluate(() => window.DevCoordinatorI18n.setLocale('en'));
+  check('Progress: switching back preserves the active English test tooltip without another read',
+    await page.locator('#progress-point-tooltip:visible dt').allTextContents().then(values => values.join() === 'Test pass rate,Tests passed,Recorded test runs')
+    && reads() === before);
   await page.keyboard.press('Escape');
+  for (const [collectors, measurement, showDate] of [[1, Date.UTC(2026, 8, 1), true], [2, Date.UTC(2026, 8, 1), false],
+    [1, null, false], [1, Date.now() + 86400000, false]]) {
+    daemon.setScenario({ ...scenario, progressReference: false, progressTokenCoverage: {
+      state: 'partial', configured_collectors: collectors, available_collectors: collectors,
+      freshest_at_ms: measurement, snapshot: { progress_stage:'producer_publication',
+        refreshing: true, refresh_failed: false, updated_at_ms: Date.now() },
+    } });
+    await page.reload();
+    const status = page.locator('[data-progress-evidence="tokens"] [role="status"]');
+    await status.waitFor();
+    check(`Progress: a cutoff requires one verified collector and a past measurement (${collectors}, ${measurement})`,
+      (await status.innerText()).includes('Usage through') === showDate
+      && !/updating|loading/i.test(await status.innerText()));
+  }
   for (const [failed, message] of [[false, 'No token data recorded for this period.'], [true, 'Usage unavailable; refresh failed.']]) {
     daemon.setScenario({ ...scenario, empty: true, progressReference: false, progressTokenCoverage: {
       state: 'unavailable', available_collectors: 0, contributing_collectors: 0,
