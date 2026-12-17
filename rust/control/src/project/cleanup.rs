@@ -375,24 +375,27 @@ impl ProjectService {
         let storage = self.cleanup_storage()?;
         let (job, data) = storage.checkout_job(&request.project_id, &request.job_id)?;
         self.checkout_authorize_plan(&request.project_id, &data.public.plan_id, caller, false)?;
+        let absent = storage.checkout_absences(&request.project_id, &job, &data.targets)?;
+        // Polling a running batch must not advance its own reviewed
+        // project revision while another exact item is being checked.
+        let terminal = matches!(
+            job.state,
+            storage_api::JobState::Completed
+                | storage_api::JobState::Partial
+                | storage_api::JobState::Cancelled
+                | storage_api::JobState::Failed
+        );
         let mut targets = Vec::new();
         for target in &data.targets {
-            let removed = job.receipts.iter().any(|receipt| {
-                receipt.artifact_id == target.artifact_id && receipt.status == "removed"
-            }) && storage.checkout_target_absent(target)?;
-            // Polling a running batch must not advance its own reviewed
-            // project revision while another exact item is being checked.
-            if removed
-                && matches!(
-                    job.state,
-                    storage_api::JobState::Completed
-                        | storage_api::JobState::Partial
-                        | storage_api::JobState::Cancelled
-                        | storage_api::JobState::Failed
-                )
-            {
-                self.checkout_record_removed(target, &job.job_id)?;
-            }
+            let removed = match absent.get(&target.artifact_id) {
+                Some(observation) if terminal && !observation.recorded => {
+                    let owner = observation.repository.execution_uid;
+                    self.checkout_record_removed(target, &job.job_id, owner)?
+                        || storage.checkout_recorded(&job, target, owner)?
+                }
+                Some(_) => true,
+                None => false,
+            };
             targets.push(removal::CheckoutResult {
                 worktree_id: target.binding.worktree_id.clone(),
                 artifact_id: target.artifact_id.clone(),
@@ -587,26 +590,11 @@ impl ProjectService {
             .iter()
             .find(|target| target.binding.worktree_id == worktree_id)
             .ok_or_else(|| missing("checkout removal receipt is not for this checkout"))?;
-        if !job
-            .receipts
-            .iter()
-            .any(|receipt| receipt.artifact_id == target.artifact_id && receipt.status == "removed")
+        let absent = storage.checkout_absences(project_id, &job, std::slice::from_ref(target))?;
+        if !absent
+            .get(&target.artifact_id)
+            .is_some_and(|item| item.recorded)
         {
-            return Err(conflict("local checkout removal is not verified"));
-        }
-        let exists_on_disk = self
-            .database
-            .read(|connection| {
-                Ok(connection
-                    .query_row(
-                        "SELECT exists_on_disk FROM project_checkouts WHERE project_id=$1 AND worktree_id=$2",
-                        params![project_id, worktree_id],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .optional()?)
-            })
-            .map_err(database_error)?;
-        if exists_on_disk != Some(false) || !crate::storage::fs::absent(&target.binding.path)? {
             return Err(conflict("local checkout removal is not verified"));
         }
         Ok(VerifiedCheckoutRemoval {
@@ -759,27 +747,66 @@ impl ProjectService {
         &self,
         target: &BoundCheckout,
         job_id: &str,
-    ) -> Result<(), ProtocolError> {
+        execution_uid: u32,
+    ) -> Result<bool, ProtocolError> {
         let project_id = target.binding.project_id.clone();
         let worktree_id = target.binding.worktree_id.clone();
         let expected_path = target.binding.path.to_string_lossy().into_owned();
+        let canonical = target.binding.canonical_path.to_string_lossy().into_owned();
+        let revision = target.binding.revision;
         let at = timestamp();
         let actor = format!("storage:{job_id}");
         let repository = target.binding.repository_id.clone();
         let physical = target.binding.physical_repository_id.clone();
         let now_ms = self.cleanup_storage()?.now_ms();
         self.database.transaction(move |connection| {
-            let changed=connection.execute("UPDATE project_checkouts SET exists_on_disk=false,lifecycle='retired',revision=revision+1,record_json=record_json || jsonb_build_object('exists',false,'lifecycle','retired','can_remove',false,'protection_reasons',jsonb_build_array('already_removed'),'revision',revision+1),updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5 AND exists_on_disk IS DISTINCT FROM false",params![at,actor,project_id,worktree_id,expected_path])?;
-            if changed>0 {
-                let nested=connection.prepare("SELECT s.record_json FROM storage_artifacts s WHERE s.removed_at_ms IS NULL AND EXISTS(SELECT 1 FROM (VALUES(s.record_json#>>'{locator,path}'),(s.record_json#>>'{locator,target}')) location(path) WHERE path=$1 OR strpos(path,$1||'/')=1) AND (EXISTS(SELECT 1 FROM project_storage p WHERE p.project_id=$2 AND p.worktree_id=$3 AND p.artifact_id=s.artifact_id) OR EXISTS(SELECT 1 FROM project_checkout_artifacts a WHERE a.project_id=$2 AND a.worktree_id=$3 AND a.artifact_id=s.artifact_id AND a.active)) ORDER BY s.artifact_id FOR UPDATE")?.query_map(params![expected_path,project_id,worktree_id],|row|row.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
-                for raw in nested {
+            let changed=connection.execute(
+                "UPDATE project_checkouts SET exists_on_disk=false,lifecycle='retired',revision=revision+1,
+                    record_json=record_json || jsonb_build_object('exists',false,'lifecycle','retired','can_remove',false,'protection_reasons',jsonb_build_array('already_removed'),'revision',revision+1),
+                    updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND absolute_path=$5
+                    AND repository_id=$6 AND physical_repository_id=$7 AND revision=$8
+                    AND protected_role IS NULL
+                    AND EXISTS (SELECT 1 FROM project_repository_memberships m
+                                JOIN repositories r ON r.repository_id=m.physical_repository_id
+                                JOIN project_sources s ON s.project_id=m.project_id AND s.repository_id=m.repository_id
+                                WHERE m.project_id=$3 AND m.repository_id=$6 AND m.physical_repository_id=$7
+                                  AND s.primary_checkout_id IS DISTINCT FROM $4
+                                  AND r.root_path=$9 AND r.registered_by_uid=$10)",
+                params![at,actor,project_id,worktree_id,expected_path,repository,physical,revision,canonical,execution_uid])?;
+            if changed > 0 {
+                let nested=connection.prepare(
+                    "WITH owned AS MATERIALIZED (
+                         SELECT artifact_id FROM project_storage WHERE project_id=$2 AND worktree_id=$3
+                         UNION SELECT artifact_id FROM project_checkout_artifacts WHERE project_id=$2 AND worktree_id=$3 AND active
+                     )
+                     SELECT s.record_json, s.removed_at_ms,
+                            p.association_id IS NULL OR (p.ownership='exclusive'
+                                AND p.bound_device=s.record_json#>>'{locator,device}'
+                                AND p.bound_inode=s.record_json#>>'{locator,inode}')
+                     FROM owned JOIN storage_artifacts s USING(artifact_id)
+                     LEFT JOIN project_checkout_artifacts p ON p.artifact_id=s.artifact_id
+                       AND p.project_id=$2 AND p.worktree_id=$3 AND p.active
+                     WHERE EXISTS (SELECT 1 FROM (VALUES(s.record_json#>>'{locator,path}'),(s.record_json#>>'{locator,target}')) location(path)
+                                   WHERE path=$1 OR starts_with(path,$1||'/'))
+                     ORDER BY s.artifact_id FOR UPDATE OF s"
+                )?.query_map(params![expected_path,project_id,worktree_id], |row| Ok((
+                    row.get::<_,String>(0)?, row.get::<_,Option<u64>>(1)?, row.get::<_,bool>(2)?,
+                )))?.collect::<crate::database::Result<Vec<_>>>()?;
+                for (raw, removed_at, bound) in nested {
                     let mut record:crate::storage::model::Record=from_json(&raw)?;
-                    record.artifact.removed_at_ms=Some(now_ms);
-                    record.artifact.deletable=false;
-                    record.artifact.automatic_eligible=false;
-                    record.artifact.revision=record.artifact.revision.saturating_add(1);
-                    record.update_sequence=crate::storage::next_sequence_in(connection)?;
-                    connection.execute("UPDATE storage_artifacts SET removed_at_ms=$1,revision=$2,record_json=$3,updated_at_ms=$1 WHERE artifact_id=$4",params![now_ms,record.artifact.revision,json(&record)?,record.artifact.artifact_id])?;
+                    if !bound || record.artifact.removed_at_ms != removed_at {
+                        return Err(DatabaseError::Domain(conflict("nested checkout artifact ownership changed")));
+                    }
+                    // Storage can reconcile the vanished build before the
+                    // project poll. Keep that evidence and settle its link.
+                    if removed_at.is_none() {
+                        record.artifact.removed_at_ms=Some(now_ms);
+                        record.artifact.deletable=false;
+                        record.artifact.automatic_eligible=false;
+                        record.artifact.revision=record.artifact.revision.saturating_add(1);
+                        record.update_sequence=crate::storage::next_sequence_in(connection)?;
+                        connection.execute("UPDATE storage_artifacts SET removed_at_ms=$1,revision=$2,record_json=$3,updated_at_ms=$1 WHERE artifact_id=$4",params![now_ms,record.artifact.revision,json(&record)?,record.artifact.artifact_id])?;
+                    }
                     connection.execute("UPDATE project_checkout_artifacts SET active=false,revision=revision+1,updated_at=$1,updated_by=$2 WHERE project_id=$3 AND worktree_id=$4 AND artifact_id=$5 AND active",params![at,actor,project_id,worktree_id,record.artifact.artifact_id])?;
                 }
                 connection.execute("DELETE FROM project_storage p WHERE p.project_id=$1 AND p.worktree_id=$2 AND (p.kind='source' OR EXISTS(SELECT 1 FROM storage_artifacts s WHERE s.artifact_id=p.artifact_id AND EXISTS(SELECT 1 FROM (VALUES(s.record_json#>>'{locator,path}'),(s.record_json#>>'{locator,target}')) location(path) WHERE path=$3 OR strpos(path,$3||'/')=1)))",params![project_id,worktree_id,expected_path])?;
@@ -787,7 +814,7 @@ impl ProjectService {
                 connection.execute("UPDATE projects SET revision=revision+1,updated_at=$1,updated_by=$2 WHERE project_id=$3",params![at,actor,project_id])?;
                 connection.execute("INSERT INTO project_events(project_id,repository_id,physical_repository_id,target_id,kind,summary,actor,at) VALUES($1,$2,$3,$4,'checkout_removed','The local checkout and its Git registration were removed; tasks and history were retained.',$5,$6)",params![project_id,repository,physical,worktree_id,actor,at])?;
             }
-            Ok(())
+            Ok(changed > 0)
         }).map_err(database_error)
     }
 }

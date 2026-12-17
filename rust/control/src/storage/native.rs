@@ -128,6 +128,13 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), ProtocolError>;
     /// Used only after a durable mutation intent exists, including restart.
     fn absent(&self, record: &Record, context: &Context) -> Result<bool, ProtocolError>;
+    fn absent_checkouts(
+        &self,
+        _targets: &[&BoundCheckout],
+        _context: &Context,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
+        Err(blocked("checkout_provider_unsupported"))
+    }
     fn absent_step(
         &self,
         record: &Record,
@@ -240,6 +247,54 @@ impl Backend for HostBackend {
         reviewed_ignored_files: Option<&[api::IgnoredFileReview]>,
     ) -> Result<(String, Option<super::model::IgnoredReview>), ProtocolError> {
         self.validate_intent(record, repository_id, now_ms, reviewed_ignored_files)
+    }
+
+    /// One fresh, complete roster per selected owner in this call only. The
+    /// mutation and recovery paths make separate calls around each change.
+    fn absent_checkouts(
+        &self,
+        targets: &[&BoundCheckout],
+        context: &Context,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
+        use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt};
+        let mut absent = BTreeSet::new();
+        let mut linked = BTreeMap::<_, Vec<_>>::new();
+        for &target in targets {
+            if !fs::absent(&target.binding.path)? {
+                continue;
+            }
+            if target.independent {
+                absent.insert(target.artifact_id.clone());
+            } else {
+                linked
+                    .entry(&target.binding.canonical_path)
+                    .or_default()
+                    .push(target);
+            }
+        }
+        for (root, group) in linked {
+            let identity = fs::identity(root)?;
+            let listing = git_worktree_bytes(root, context)?;
+            let registered = listing
+                .split(|b| *b == 0)
+                .filter_map(|field| field.strip_prefix(b"worktree "))
+                .map(OsStr::from_bytes)
+                .collect::<BTreeSet<_>>();
+            if !listing.ends_with(b"\0\0")
+                || !registered.contains(root.as_os_str())
+                || fs::identity(root)? != identity
+            {
+                return Err(blocked("git_baseline_unverified"));
+            }
+            for target in group {
+                if !registered.contains(target.binding.path.as_os_str())
+                    && fs::absent(&target.binding.path)?
+                {
+                    absent.insert(target.artifact_id.clone());
+                }
+            }
+        }
+        Ok(absent)
     }
 
     fn absent(&self, r: &Record, context: &Context) -> Result<bool, ProtocolError> {
@@ -970,7 +1025,18 @@ pub(super) fn git_bytes_with_stderr(
     git_bytes_with_stderr_limit(root, args, context, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKTREE_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn git_worktree_bytes(root: &Path, context: &Context) -> Result<Vec<u8>, ProtocolError> {
+    #[cfg(test)]
+    WORKTREE_READS.with_borrow_mut(|reads| {
+        if let Some(reads) = reads {
+            reads.push(root.to_path_buf());
+        }
+    });
     git_bytes_with_stderr_limit(
         root,
         &["worktree", "list", "--porcelain", "-z"],

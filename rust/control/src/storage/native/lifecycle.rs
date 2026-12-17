@@ -843,17 +843,9 @@ impl HostBackend {
         target: &BoundCheckout,
         context: &Context,
     ) -> Result<bool, ProtocolError> {
-        if !fs::absent(&target.binding.path)? {
-            return Ok(false);
-        }
-        if target.independent {
-            return Ok(true);
-        }
-        let worktrees = git_worktree_bytes(&target.binding.canonical_path, context)?;
-        use std::os::unix::ffi::OsStrExt;
-        Ok(!worktrees.split(|byte| *byte == 0).any(|field| {
-            field.strip_prefix(b"worktree ") == Some(target.binding.path.as_os_str().as_bytes())
-        }))
+        Ok(self
+            .absent_checkouts(&[target], context)?
+            .contains(&target.artifact_id))
     }
 
     pub(super) fn resume_checkout_target(
