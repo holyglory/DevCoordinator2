@@ -48,18 +48,28 @@ function healthGeometry(page) {
 }
 
 async function verifyIncidentResize(page) {
-  const button = page.locator('#hi-selected-detail [data-hi-disposition]');
-  await button.focus();
-  const original = await button.elementHandle();
+  const selected = page.locator('#hi-selected-detail');
+  const disposition = selected.locator('[data-hi-disposition]');
+  // A dismissed incident that has recovered has no usable Restore action.
+  // Verify that restriction and exercise the resource or deployment action instead.
+  const recovered = await selected.locator('.hi-recovered').isVisible();
+  const restore = await disposition.getAttribute('data-hi-disposition') === 'escalated';
+  assert.equal(await disposition.isDisabled(), recovered && restore);
+  const action = recovered && restore ? selected.locator('.hi-incident-actions .btn-primary') : disposition;
+  assert.equal(await action.isEnabled(), true);
+  await action.focus();
+  assert.equal(await action.evaluate(element => element === document.activeElement), true);
+  const original = await action.elementHandle();
   try {
     for (const [width, height, parent] of [[1440, 1024, '.hi-detail-host'], [390, 844, '[data-hi-row]']]) {
       await page.setViewportSize({width, height});
       const detail = page.locator(`${parent} #hi-selected-detail`);
       await detail.waitFor({state:'attached', timeout:1500});
       assert.equal(await detail.count(), 1);
-      assert.equal(await button.evaluate((element, expected) => element === expected && element === document.activeElement, original), true);
+      assert.equal(await action.evaluate((element, expected) => element === expected && element === document.activeElement, original), true);
+      assert.equal(await disposition.isDisabled(), recovered && restore);
     }
-    return await button.isVisible();
+    return await action.isVisible();
   } finally { await original.dispose(); }
 }
 
@@ -279,6 +289,8 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
       }
       await p.locator('[data-hi-dismissed]').click();
       await p.locator(`[data-hi-select="${web.incident_id}"]`).click();
+      assert.equal(await p.locator('[data-hi-disposition="escalated"]').isEnabled(), true);
+      assert.equal(await verifyIncidentResize(p), true);
       await p.locator('[data-hi-disposition="escalated"]').click();
       await p.waitForFunction(() => document.querySelector('.hi-count')?.textContent === '2');
     } finally { await ctx.close(); }
@@ -302,6 +314,19 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
     await call('health.incident.update',{incident_id:disk.incident_id,expected_revision:disk.revision,status:'dismissed'});
     await call('fixture.incident.recur');const all=await list('all');const next=all.incidents.find(i=>i.alert_key==='host/disk'&&i.condition_active);assert.notEqual(next.incident_id,disk.incident_id);assert.equal(next.status,'unreviewed');assert.equal(all.incidents.find(i=>i.incident_id===disk.incident_id).status,'dismissed');
   },page);
+  await check('Recovered incidents keep focus on an available action and cannot be restored', async () => {
+    await page.reload();
+    await page.locator('[data-hi-dismissed]').click();
+    await page.locator(`[data-hi-select="${disk.incident_id}"]`).click();
+    const detail = page.locator('#hi-selected-detail');
+    await detail.locator('.hi-recovered').waitFor();
+    const restore = detail.locator('[data-hi-disposition="escalated"]');
+    assert.equal(await restore.isDisabled(), true);
+    assert.equal(await verifyIncidentResize(page), true);
+    assert.equal(await detail.locator('[data-hi-resources]').evaluate(e => e === document.activeElement), true);
+    assert.equal(await restore.isDisabled(), true);
+    assert.equal((await list('dismissed')).incidents.find(i => i.incident_id === disk.incident_id)?.condition_active, false);
+  }, page);
   await check('Viewer cannot read or alter host incident dispositions',async()=>{
     const read=await request('health.incidents',{},'viewer@example.test');assert.equal(read.error.code,'permission_denied');const write=await request('health.incident.update',{incident_id:web.incident_id,expected_revision:3,status:'dismissed'},'viewer@example.test');assert.equal(write.error.code,'permission_denied');
   },page);
