@@ -30,11 +30,11 @@
   "selectedOptionContext": {
     "argument": "count",
     "forms": {
-      "one": "cuir comhthéacs chuig an roghnaithe rogha",
-      "other": "cuir comhthéacs chuig an roghnaithe roghanna",
-      "few": "Add context to the selected options",
-      "many": "Add context to the selected options",
-      "two": "Add context to the selected options"
+      "one": "Cuir comhthéacs leis an rogha roghnaithe",
+      "other": "Cuir comhthéacs leis na roghanna roghnaithe",
+      "few": "Cuir comhthéacs leis na roghanna roghnaithe",
+      "many": "Cuir comhthéacs leis na roghanna roghnaithe",
+      "two": "Cuir comhthéacs leis na roghanna roghnaithe"
     }
   },
   "review_set_ca242c": "athbhreithniú tacar",
@@ -46,10 +46,10 @@
     "argument": "count",
     "forms": {
       "one": "{count} tacar",
-      "other": "{count} tacair",
-      "few": "{count} sets",
-      "many": "{count} sets",
-      "two": "{count} sets"
+      "other": "{count} tacar",
+      "few": "{count} thacar",
+      "many": "{count} dtacar",
+      "two": "{count} thacar"
     }
   },
   "legacy": "Sean-chartlann",

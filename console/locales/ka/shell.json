@@ -110,5 +110,6 @@
   "closeProjects": "პროექტების სიის დახურვა",
   "moreProjects": "მეტი პროექტი",
   "noProjects": "ხელმისაწვდომი პროექტები არ არის.",
-  "loadingProjects": "პროექტები იტვირთება…"
+  "loadingProjects": "პროექტები იტვირთება…",
+  "destination_storage": "საცავი"
 }

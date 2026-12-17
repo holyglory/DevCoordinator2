@@ -154,6 +154,14 @@ group while another is held. A blocker on a coupled item holds its group.
 Atomic review cannot undo an operation already completed before an unexpected
 failure or cancellation.
 
+The Console requests an atomic review for the whole selection. A reservation
+can start after the list loads. In that case the list and the details panel
+both show which item is in use, and deletion stays disabled. Other members
+of the same selection explain why they must wait. Clearing the selection
+clears group restrictions but keeps the reservation visible. Once the work
+ends, a fresh check can confirm the item is safe again. An older response
+or a plan for a different selection cannot clear the warning.
+
 Set `include_persistent_data` only when existing authorization covers permanent
 data. Review every returned consumer, mount, directory and blocking reason, then
 call `storage.cleanup.start` with `plan_id` and `idempotency_key`. Repeating the

@@ -110,5 +110,6 @@
   "closeProjects": "Закрити список проєктів",
   "moreProjects": "Більше проєктів",
   "noProjects": "Немає доступних проєктів.",
-  "loadingProjects": "Завантаження проєктів…"
+  "loadingProjects": "Завантаження проєктів…",
+  "destination_storage": "Сховище"
 }

@@ -169,7 +169,9 @@ function displayName(tag, type = 'language') {
   return manifest.locales.find(entry => entry.tag === tag)?.englishName || tag;
 }
 function shortLocale(tag) {
-  try { return new Intl.Locale(tag).language.toUpperCase(); } catch { return String(tag).slice(0, 2).toUpperCase(); }
+  // Keep the registered language code. Intl.Locale maps cnr to sr-ME
+  // for formatting, but the selected language is still Montenegrin.
+  return tag.split('-')[0].toUpperCase();
 }
 function paintMenu() {
   if (!menu) return;

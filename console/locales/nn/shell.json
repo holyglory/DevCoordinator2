@@ -110,5 +110,6 @@
   "closeProjects": "Lukk prosjektlista",
   "moreProjects": "Fleire prosjekt",
   "noProjects": "Ingen tilgjengelege prosjekt.",
-  "loadingProjects": "Lastar prosjekt…"
+  "loadingProjects": "Lastar prosjekt…",
+  "destination_storage": "Lagring"
 }

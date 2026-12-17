@@ -110,5 +110,6 @@
   "closeProjects": "Luk projektlisten",
   "moreProjects": "Flere projekter",
   "noProjects": "Ingen tilgængelige projekter.",
-  "loadingProjects": "Indlæser projekter…"
+  "loadingProjects": "Indlæser projekter…",
+  "destination_storage": "Lager"
 }

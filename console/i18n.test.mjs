@@ -8,7 +8,7 @@ import { contaminationReason } from '../scripts/locales/audit-contamination.mjs'
 const manifest = JSON.parse(await readFile(new URL('./locales/manifest.json', import.meta.url)));
 const fixture = { ...manifest, locales: manifest.locales.map(entry => ({ ...entry, status: 'enabled' })) };
 
-test('catalog review catches observed German donor fragments in non-German plural branches', () => {
+test('catalog review catches donor fragments, wrong alphabets and broken words', () => {
   for(const locale of ['sr-Cyrl','el','bg','tr','et','fr','nl','ru','hy']) {
     for(const value of ['{count} Änderung angefordert','{count} Änderungen angefordert']) {
       assert.equal(contaminationReason(locale,'evidence','changesRequested',value),'german-donor-template');
@@ -17,6 +17,47 @@ test('catalog review catches observed German donor fragments in non-German plura
   }
   assert.equal(contaminationReason('uk','common','loading','Loading screenshot'),'phrase');
   assert.equal(contaminationReason('uk','common','detail','Your current task and history'),'english-token-cluster');
+  assert.equal(contaminationReason('lv','common','error_conflict','Mēģiniet vēlreiz. Your task is still open.'),'english-token-cluster');
+  for (const [locale, text] of [
+    ['de', 'Ablehnened'], ['nl', 'Afwijzened'], ['fr', 'Revueed'], ['it', 'Nascondied'],
+    ['pl', 'Pokaż wdrożenies ({value2})'], ['pl', 'zgłoszony sygnałs'], ['pt', 'implementaçãos'],
+    ['es', 'Componenteees'], ['es', 'señal comunicadas'], ['da', 'implementerings'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'label', text), 'malformed-inflection', text);
+  for (const [locale, text] of [
+    ['de', 'Abgelehnt'], ['da', 'Implementeringsstatus'], ['nl', 'Taakstatus'], ['pl', 'Wdrożenia'],
+    ['es', 'Componentes'], ['et', 'Andmed'], ['hr', 'Pregled'], ['mt', 'Qiegħed'], ['nn', 'Rapportering'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'label', text), null, text);
+  for (const [locale, text] of [
+    ['cnr-Latn', 'Kapacitet računарa'], ['cnr-Cyrl', 'Stono računар'],
+    ['ru', 'задачаs'], ['ru', 'Отклонитьed'], ['sr-Cyrl', 'Коришћење Codexа'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'label', text), 'mixed-alphabet-word', text);
+  for (const [locale, text] of [
+    ['cnr-Cyrl', 'Napredak'], ['sr-Latn', 'Активно'], ['cnr-Latn', 'Izaberi језик'],
+    ['mk', 'Нова invitation'], ['mk', 'Нема summary за {name}.'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'label', text), 'unexpected-script', text);
+  for (const [locale, text] of [
+    ['ga', 'Aistriúchán Gaeilge: CPU'], ['lb', 'Lëtzebuergesch: timed-out'],
+    ['mt', 'Traduzzjoni Maltija: degraded'], ['ro', 'Traducere română: host'],
+    ['mk', 'Македонски превод: warning'], ['sk', 'Slovenčina: interrupted'],
+    ['sl', 'Slovenščina: superseded'], ['rm', 'Rumantsch: applying'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'label', text, text.split(': ')[1]), 'prefixed-source', text);
+  for (const [locale, id, text] of [
+    ['sk', 'tasksNeedExplanation', '{count} úlohy potreba jeden clearer vysvetlenie. Agents see tieto requests whenever they čítať alebo aktualizovať ten plán.'],
+    ['mt', 'no_history_for_this_window_yet_samples_accumulat_f6c3ff', 'le storja għal dan tieqa għadu. Samples accumulate waqt il kordinatur ġirjiet.'],
+    ['sl', 'more_output_could_not_be_loaded_07793e', 'več izhod could ne be naloženo'],
+  ]) assert.equal(contaminationReason(locale, 'common', id, text), 'phrase', text);
+  assert.equal(contaminationReason('mt', 'common', 'label', 'Traduzzjoni Maltija: {count} sets',
+    {argument:'count',forms:{one:'{count} set',other:'{count} sets'}}), 'prefixed-source');
+  for (const [locale, text] of [
+    ['sq', 'Minne i administrerte tenester'], ['sq', 'Ingen utgjeving planlagt'],
+    ['sq', 'Målingane kunne ikkje lastast inn.'], ['rm', 'previzualizare solicitată'],
+    ['rm', 'sănătos'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'status', text), 'donor-language', text);
+  for (const [locale, text] of [
+    ['bs', '{count} zadataka treba jasnije objašnjenje.'],
+    ['hr', '{count} zadatka trebaju jasnije objašnjenje.'],
+    ['sr-Latn', '{count} zadatak zahteva jasnije objašnjenje.'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'tasksNeedExplanation', text), 'missing-explanation', text);
 });
 test('catalog review preserves German, valid loans, technical examples and translated messages', () => {
   for(const [locale,namespace,id,value] of [
@@ -26,8 +67,26 @@ test('catalog review preserves German, valid loans, technical examples and trans
     ['tr','shell','view_plan','Plan'],['et','tests','test_532eaa','Test'],
     ['el','evidence','changesRequested','Ζητήθηκαν {count} αλλαγές'],
     ['sr-Cyrl','evidence','commentAdded','Коментар је додат за {count} опције'],
+    ['cnr-Cyrl','usage','label','Употреба Codex-а и Docker слике ({count})'],
+    ['cnr-Cyrl','health','label','CPU p95'],
+    ['bg','common','apiEquivalentUsd','По цени на API, USD'],
+    ['cnr-Cyrl','auth','help','Упишите GOOGLE_CLIENT_ID у .env'],
+    ['cnr-Latn','common','label','Kapacitet računara'],
+    ['mk','glossary','languages','en, ru, pt-BR'],
+    ['mk','common','example','Ознака {name}…'],
+    ['lv','common','error_conflict','Šis ieraksts ir mainījies. Pārlādējiet to, pirms mēģināt vēlreiz.'],
     ['uk','admin','telegram_acdd1e','Telegram'],['uk','glossary','en_ru_pt_br_3c5dc6','en, ru, pt-BR'],
   ]) assert.equal(contaminationReason(locale,namespace,id,value),null,value);
+  assert.equal(contaminationReason('ga', 'health', 'cpu', 'CPU', 'CPU'), null);
+  assert.equal(contaminationReason('bg', 'common', 'apiEquivalentUsd', 'API price, USD'), 'unexpected-script');
+  assert.equal(contaminationReason('sk', 'common', 'status', 'Slovenčina: aktívna', 'active'), null);
+  assert.equal(contaminationReason('ro', 'tests', 'info', 'Sumă: SHA-256', 'SHA-256'), null);
+  assert.equal(contaminationReason('sl','common','tasksNeedExplanation','Agenti te zahteve vidijo pri branju ali posodabljanju načrta.'), null);
+  for (const [locale, text] of [
+    ['nn', 'Opne levert resultat'], ['ro', 'în așteptare'], ['rm', 'Project activ'],
+    ['sq', 'Intervali UTC'], ['sq', 'Aktivitet'], ['sq', 'Memoria e shërbimeve të menaxhuara'],
+    ['bs', '{count} zadataka treba jasnije objašnjenje. Agenti to vide kad god čitaju ili ažuriraju plan.'],
+  ]) assert.equal(contaminationReason(locale, 'common', 'tasksNeedExplanation', text), null, text);
 });
 
 test('locale matching preserves script and follows ordered supported browser preferences', () => {
@@ -96,7 +155,7 @@ test('duplicate keys are rejected and invalid translated placeholders fall back 
   assert.equal(catalog.message('uk','shell.y'),'Other');
 });
 
-test('source validation catches duplicate members without rejecting repeated words or nested names', async () => {
+test('source validation distinguishes duplicate members and checks every translated plural', async () => {
   const { duplicateKeys } = await import('../scripts/locales/json-members.mjs');
   assert.deepEqual(duplicateKeys('{"name":"One","name":"Two"}'), ['name']);
   assert.deepEqual(duplicateKeys('{"x":{"one":"a","one":"b"}}'), ['one']);
@@ -104,4 +163,16 @@ test('source validation catches duplicate members without rejecting repeated wor
   assert.deepEqual(duplicateKeys('{"message":"name name name","escaped":"\\\"name\\\""}'), []);
   assert.deepEqual(duplicateKeys('{"list":[{}, {"x":1}],"empty":{}}'), []);
   assert.throws(() => duplicateKeys('{broken JSON}'));
+  const { sourceMatches } = await import('../scripts/locales/source-matches.mjs');
+  const source = {argument:'count',forms:{one:'{count} task',other:'{count} tasks'}};
+  const localized = {argument:'count',forms:{
+    one:'{count} tasc', other:'{count} tasc', few:'{count} tasks', many:'{count} tasks', two:'{count} thasc',
+  }};
+  assert.deepEqual(sourceMatches(source, localized), [
+    {form:'few',value:'{count} tasks'}, {form:'many',value:'{count} tasks'},
+  ]);
+  assert.deepEqual(sourceMatches(source, {forms:{other:'{count} task'}}), [{form:'other',value:'{count} task'}]);
+  assert.deepEqual(sourceMatches('API', 'API'), [{form:null,value:'API'}]);
+  assert.deepEqual(sourceMatches('Name', 'Numm'), []);
+  assert.deepEqual(sourceMatches(source, undefined), []);
 });

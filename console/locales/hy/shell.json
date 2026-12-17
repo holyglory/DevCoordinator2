@@ -110,5 +110,6 @@
   "closeProjects": "Փակել նախագծերի ցանկը",
   "moreProjects": "Ավելի շատ նախագծեր",
   "noProjects": "Հասանելի նախագծեր չկան։",
-  "loadingProjects": "Նախագծերը բեռնվում են…"
+  "loadingProjects": "Նախագծերը բեռնվում են…",
+  "destination_storage": "Պահեստ"
 }

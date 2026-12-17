@@ -26,7 +26,7 @@ window.DevCoordinatorProjectExplorer = (() => {
     return knownStates.has(value || 'unknown') ? t(`state_${value || 'unknown'}`) : String(value).replaceAll('_', ' ');
   }
   const status = value => `<span class="pe-state pe-state-${/^[a-z_]+$/.test(value || '') ? value : 'unknown'}"><span aria-hidden="true"></span>${escape(stateLabel(value))}</span>`;
-  const knownReasons = new Set('current_deployment active_worktree dirty_worktree canonical_checkout unreviewed_ignored_files unique_worktree_commits active_lease credential_unavailable github_auth_failed remote_unavailable github_rate_limited process_inventory_incomplete process_inventory_unavailable ignored_files_unverified checkout_status_unverified clone_has_linked_worktrees unpreserved_local_history'.split(' '));
+  const knownReasons = new Set('current_deployment retained_process_data worktree_index_review_required active_worktree dirty_worktree canonical_checkout unreviewed_ignored_files unique_worktree_commits active_lease credential_unavailable github_auth_failed remote_unavailable github_rate_limited process_inventory_incomplete process_inventory_unavailable ignored_files_unverified checkout_status_unverified clone_has_linked_worktrees unpreserved_local_history'.split(' '));
   const reasonText = reason => knownReasons.has(reason) ? t(`reason_${reason}`) : String(reason).replaceAll('_', ' ');
   const lifecycleLabel = item => item.immutable_generation ? (item.deployment_references || []).find(r => ['current', 'rollback'].includes(r.kind))?.kind || item.lifecycle : item.lifecycle;
 

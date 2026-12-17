@@ -128,6 +128,8 @@
   "role_clone": "Clone",
   "role_unknown": "Unknown role",
   "reason_current_deployment": "Needed by a deployment",
+  "reason_retained_process_data": "Contains data kept after a deployment was retired",
+  "reason_worktree_index_review_required": "Review the Git index for flags that can hide changes to tracked files",
   "reason_active_worktree": "In active use",
   "reason_dirty_worktree": "Uncommitted changes",
   "reason_canonical_checkout": "Retained primary checkout",

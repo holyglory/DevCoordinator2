@@ -110,5 +110,6 @@
   "closeProjects": "Aizvērt projektu sarakstu",
   "moreProjects": "Vairāk projektu",
   "noProjects": "Nav pieejamu projektu.",
-  "loadingProjects": "Ielādē projektus…"
+  "loadingProjects": "Ielādē projektus…",
+  "destination_storage": "Krātuve"
 }

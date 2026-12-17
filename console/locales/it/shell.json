@@ -110,5 +110,6 @@
   "closeProjects": "Chiudi l’elenco dei progetti",
   "moreProjects": "Altri progetti",
   "noProjects": "Nessun progetto disponibile.",
-  "loadingProjects": "Caricamento dei progetti…"
+  "loadingProjects": "Caricamento dei progetti…",
+  "destination_storage": "Archiviazione"
 }

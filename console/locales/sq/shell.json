@@ -110,5 +110,6 @@
   "closeProjects": "Mbyll listën e projekteve",
   "moreProjects": "Më shumë projekte",
   "noProjects": "Nuk ka projekte të disponueshme.",
-  "loadingProjects": "Po ngarkohen projektet…"
+  "loadingProjects": "Po ngarkohen projektet…",
+  "destination_storage": "Hapësira ruajtëse"
 }

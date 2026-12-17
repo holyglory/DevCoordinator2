@@ -58,11 +58,11 @@
   "value7_steps_531b1f": {
     "argument": "value7",
     "forms": {
-      "one": "{value7} céim",
-      "other": "{value7} céimeanna",
-      "few": "{value7} steps",
-      "many": "{value7} steps",
-      "two": "{value7} steps"
+      "one": "{value7} chéim",
+      "other": "{value7} céim",
+      "few": "{value7} chéim",
+      "many": "{value7} gcéim",
+      "two": "{value7} chéim"
     }
   },
   "viewport_280503": "amharcphort",

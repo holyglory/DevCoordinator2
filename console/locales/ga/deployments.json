@@ -40,11 +40,11 @@
   "containerCount": {
     "argument": "count",
     "forms": {
-      "one": "{count} coimeádán",
-      "other": "{count} coimeádáin",
-      "few": "{count} containers",
-      "many": "{count} containers",
-      "two": "{count} containers"
+      "one": "{count} choimeádán",
+      "other": "{count} coimeádán",
+      "few": "{count} choimeádán",
+      "many": "{count} gcoimeádán",
+      "two": "{count} choimeádán"
     }
   },
   "apply_97a5e4": "cuir i bhfeidhm",
@@ -60,9 +60,9 @@
     "forms": {
       "one": "{count} imscaradh",
       "other": "{count} imscaradh",
-      "few": "{count} deployments",
-      "many": "{count} deployments",
-      "two": "{count} deployments"
+      "few": "{count} imscaradh",
+      "many": "{count} n-imscaradh",
+      "two": "{count} imscaradh"
     }
   },
   "action_start": "Tosaigh",

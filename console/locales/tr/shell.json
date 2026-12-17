@@ -110,5 +110,6 @@
   "closeProjects": "Proje listesini kapat",
   "moreProjects": "Daha fazla proje",
   "noProjects": "Kullanılabilir proje yok.",
-  "loadingProjects": "Projeler yükleniyor…"
+  "loadingProjects": "Projeler yükleniyor…",
+  "destination_storage": "Depolama"
 }

@@ -109,11 +109,11 @@
   "browse_all_value1_screenshots_81fcf6": {
     "argument": "value1",
     "forms": {
-      "one": "brabhsáil an {value1} scáileán",
-      "other": "brabhsáil go léir {value1} scáileáin",
-      "few": "Browse all {value1} screenshots",
-      "many": "Browse all {value1} screenshots",
-      "two": "Browse all {value1} screenshots"
+      "one": "Brabhsáil an ghabháil scáileáin ({value1})",
+      "other": "Brabhsáil na gabhálacha scáileáin go léir ({value1})",
+      "few": "Brabhsáil na gabhálacha scáileáin go léir ({value1})",
+      "many": "Brabhsáil na gabhálacha scáileáin go léir ({value1})",
+      "two": "Brabhsáil na gabhálacha scáileáin go léir ({value1})"
     }
   },
   "earlier_run_value1_68bdba": "níos luaithe rith · {value1}",

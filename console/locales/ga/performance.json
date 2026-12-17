@@ -63,21 +63,21 @@
   "value1_more_activities_a0186b": {
     "argument": "value1",
     "forms": {
-      "one": "{value1} níos mó gníomhaíocht",
-      "other": "{value1} níos mó gníomhaíochtaí",
-      "few": "{value1} more activities",
-      "many": "{value1} more activities",
-      "two": "{value1} more activities"
+      "one": "Gníomhaíocht bhreise: {value1}",
+      "other": "Gníomhaíochtaí breise: {value1}",
+      "few": "Gníomhaíochtaí breise: {value1}",
+      "many": "Gníomhaíochtaí breise: {value1}",
+      "two": "Gníomhaíochtaí breise: {value1}"
     }
   },
   "value1_revisions_ed2971": {
     "argument": "value1",
     "forms": {
       "one": "{value1} leasú",
-      "other": "{value1} leasuithe",
-      "few": "{value1} revisions",
-      "many": "{value1} revisions",
-      "two": "{value1} revisions"
+      "other": "{value1} leasú",
+      "few": "{value1} leasú",
+      "many": "{value1} leasú",
+      "two": "{value1} leasú"
     }
   },
   "activity_38da15": "gníomhaíocht",
@@ -94,11 +94,11 @@
   "value1_attributed_outcomes_6e3dca": {
     "argument": "value1",
     "forms": {
-      "one": "{value1} curtha i leith toradh",
-      "other": "{value1} curtha i leith torthaí",
-      "few": "{value1} attributed outcomes",
-      "many": "{value1} attributed outcomes",
-      "two": "{value1} attributed outcomes"
+      "one": "Toradh sannta: {value1}",
+      "other": "Torthaí sannta: {value1}",
+      "few": "Torthaí sannta: {value1}",
+      "many": "Torthaí sannta: {value1}",
+      "two": "Torthaí sannta: {value1}"
     }
   },
   "review_usage_value1_a681eb": "athbhreithniú úsáid · {value1}",
@@ -136,5 +136,30 @@
   "pricesPartial": "Tá roinnt praghsanna ar iarraidh",
   "missingRatesNote": "Tá líon na gcomharthaí taifeadta; tá praghsanna comhfhreagracha na samhlacha ar iarraidh.",
   "missingBreakdownNote": "Níl líon na n-iarratas ná sonraí costais in aghaidh na gníomhaíochta ar fáil.",
-  "recordedData": "Sonraí taifeadta"
+  "recordedData": "Sonraí taifeadta",
+  "activityCostNote": "Comharthaí de réir an tsoláthraí agus costas measta de réir rátaí API do gach gníomhaíocht.",
+  "standardBasis": "Gnáthrátaí an API",
+  "tokenDetails": "Miondealú ar na comharthaí",
+  "showDetails": "Taispeáin miondealú na gcomharthaí do «{name}»",
+  "uncachedInput": "Ionchur nach bhfuil sa taisce",
+  "cacheWrite": "Scríobh sa taisce",
+  "reasoningOutput": "Comharthaí réasúnaíochta",
+  "inputCost": "Costas ionchuir",
+  "cachedCost": "Costas ionchuir ón taisce",
+  "writeCost": "Costas scríofa sa taisce",
+  "outputCost": "Costas aschuir",
+  "allRecordedTotal": "Iomlán taifeadta",
+  "planTotal": "Iomlán na míreanna pleanála",
+  "activityTotal": "Iomlán na ngníomhaíochtaí",
+  "outcomeTotal": "Iomlán an toraidh",
+  "reviewRevision": "Leagan {number}",
+  "verifiedDelivery": "Seachadadh deimhnithe",
+  "verificationPending": "Ag fanacht le deimhniú",
+  "label_active_agent_time": "Am gníomhach an ghníomhaire",
+  "label_elapsed_execution_time": "Am rite caite",
+  "label_recorded_waiting_time": "Am feithimh taifeadta",
+  "reduction": "Laghdú",
+  "increase": "Méadú",
+  "activityBreakdown": "Miondealú gníomhaíochta",
+  "decisionHeading": "Cinneadh"
 }

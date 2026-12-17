@@ -110,5 +110,6 @@
   "closeProjects": "Fermer la liste des projets",
   "moreProjects": "Plus de projets",
   "noProjects": "Aucun projet disponible.",
-  "loadingProjects": "Chargement des projets…"
+  "loadingProjects": "Chargement des projets…",
+  "destination_storage": "Stockage"
 }

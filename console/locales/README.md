@@ -21,11 +21,16 @@ runtime's `text` and `markup` bindings. Language changes update those explicit
 bindings in place. Never translate by matching arbitrary DOM text: tasks, user
 names, comments, log output and artifact content are not application messages.
 
-The shared namespaces load first; feature fragments load on demand. Each source
-and translated namespace is assembled atomically. Failed downloads remain
-retryable; missing messages use English. Simplified and Traditional Chinese and
-Serbian script choices are matched separately. Browser preferences are language
-preferences, not claims that the browser has installed a Console translation.
+Shared namespaces load first. Feature fragments load on demand. Keep messages
+used by more than one page in a shared namespace. For example, Progress and
+Usage must both be able to describe saved measurements on a direct visit.
+The browser assembles each source and translated namespace atomically.
+It can retry failed downloads and uses English for missing messages.
+The picker distinguishes both Chinese
+scripts and both scripts for Serbian and Montenegrin. Its short label uses
+the registered language code even when a formatting service treats it as an
+alias of another language. Browser preferences determine which enabled
+language the Console tries first. The catalog determines availability.
 
 To add a language, add its canonical tag, English/native names, direction,
 one to three representative speaking countries, and namespace file arrays.
@@ -41,15 +46,22 @@ Romansh explicitly falls back to English collation where native collation is
 unavailable. Missing English-fallback messages keep English plural grammar.
 Linguistic review is separate from key parity; copying English into a locale is
 not a completed translation. Keep the locale draft until review is complete.
-Run `node scripts/locales/audit-content.mjs --locale TAG` to find exact English
-product messages and `node scripts/locales/audit-contamination.mjs --locale TAG`
-to review mixed-language phrases and partial substitutions. Review every
-candidate in context; technical identifiers and brand names may remain, but a
-mixed-language sentence must be rewritten in the target language. These audits
-are admission evidence alongside rendered route checks, not replacements for
-linguistic review. The contamination check includes narrow regression guards
-for observed German donor fragments; it is not a general language detector.
-Read every namespace and every plural branch before admitting a locale.
+Run `node scripts/locales/audit-content.mjs --locale TAG` for longer English
+matches and `node scripts/locales/audit-equality.mjs --locale TAG` for all
+exact matches, including short labels. Each translated plural branch is
+compared with every English form, including when a language has more forms
+than English. The report names the matching branch in the translation.
+
+Run `node scripts/locales/audit-contamination.mjs --locale TAG --strict`
+to check for known translation prefixes, mixed scripts, malformed words with
+English endings, untranslated phrases and fragments copied from another
+language. The checks cover specific errors
+seen in these catalogs and can miss other mistakes. Omit `--locale TAG` to
+review all languages. Review every finding in context, including shared words,
+brand names and technical identifiers. Record justified matches with the
+review and rewrite any mixed-language sentence. Read every namespace and
+plural branch, then run the translated browser journey in both themes as
+described in [Console verification](../../docs/console.md).
 
 The first rollout covers nationally official/co-official written languages in
 the agreed Council of Europe scope, plus Russian and four East Asian entries.

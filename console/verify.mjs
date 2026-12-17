@@ -325,6 +325,8 @@ const fixtures = (scenario) => {
     'test.log.failure_context': { contexts: [{ line_start: 41999, line_end: 42000, byte_start: 8388500, byte_end: 8388608, text: 'assertion failed', occurrences: 2, fingerprint: `sha256:${'b'.repeat(64)}` }], next_cursor: null, response_truncated: false },
     'health.summary': { host: { cpu_percent: 93.4, memory_total: 264122252 * 1024, memory_used: 108579328 * 1024, memory_available: 155542924 * 1024, swap_total: 0, swap_used: 0, load_1: 8.32, load_5: 8.39, load_15: 7.69, fs_size: 2113513742336, fs_free: 148698841088, fs_used: 1964814901248, ncpu: 32, reconciliation: { managed_cpu_percent: 40.1, daemon_cpu_percent: 0.3, other_cpu_percent: 53.0, managed_memory: 50e9, daemon_memory: 120e6, other_memory: 60e9 } }, storage: { fs_used: 1964814901248, managed_repositories: 4e11, devcoordinator_state: 5e7, docker_shared: 3e10, docker_images: 2.7e10, docker_build_cache: 2.8e9, docker_shared_volumes: 1e8, other: 1.5e12 }, unhealthy_deployments: scenario.empty ? [] : [{ ...degraded, reasons: [{ component: 'worker', state: 'failed', detail: 'exited 1: boom' }, { component: 'api', state: 'stopped', detail: null }] }, { deployment_id: OBS, name: 'existing-compose-stack', source: 'observed', state: 'running', health: 'unhealthy', repository_name: 'legacy-repo', observed_only: true, reasons: [{ component: 'app', state: 'running', detail: 'container healthcheck failing (Up 3 days (unhealthy))' }] }], active_tests: scenario.empty ? [] : ['unit'], container_counts: { 'managed-test': 1, 'managed-preview': 0, 'managed-permanent': 3, 'orphaned-managed': 1, unmanaged: 43 }, alerts: scenario.empty ? [] : [{ alert_key: 'host/cpu', kind: 'host_cpu', subject_kind: 'host', subject_id: 'host', severity: 'warning', message: 'host CPU 93% sustained', opened_at: new Date().toISOString(), last_seen_at: new Date().toISOString() }, { alert_key: 'component/d1111111111111111/worker/unhealthy', kind: 'component_unhealthy', subject_kind: 'component', subject_id: 'd1111111111111111/worker', severity: 'critical', message: 'component d1111111111111111/worker is failed', opened_at: new Date().toISOString(), last_seen_at: new Date().toISOString() }], sampling: { retention_days: 30 } },
     'health.repositories': { repositories: scenario.empty ? [] : [{ repository_id: 'r9999999999999999', display_name: 'legacy-repo', root_path: '/srv/repos/legacy-repo', cpu_percent: 2.5, memory_bytes: 123456789, storage_bytes: 45678, storage: {}, health: 'healthy', deployments: [observed], trend_cpu: [2, 2, 3, 2, 2, 3, 2, 2, 3, 2, 2, 3], trend_memory: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] }, { repository_id: 'r0123456789abcdef', display_name: 'repo-one', root_path: '/srv/repos/repo-one', cpu_percent: 40.1, memory_bytes: 5e10, storage_bytes: 4e11, storage: {}, health: 'unhealthy', deployments: [running, degraded], trend_cpu: [1, 5, 3, 8, 2, 9, 4, 7, 3, 6, 2, 5], trend_memory: [1, 1, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5] }, { repository_id: 'r2', display_name: LONG, root_path: `/srv/repos/${LONG}`, cpu_percent: 0, memory_bytes: 0, storage_bytes: 1234567890123, storage: {}, health: 'none', deployments: [], trend_cpu: [], trend_memory: [] }], devcoordinator: { cpu_percent: 0.3, memory_bytes: 120e6, storage_bytes: 5e7 }, shared_unattributed: { cpu_percent: 53, memory_bytes: 60e9, storage: { docker_shared: 3e10, docker_images: 2.7e10, docker_build_cache: 2.8e9, docker_shared_volumes: 1e8, other: 1.5e12 } }, host: {} },
+    'storage.policy.get': { repository_id: null, revision: 1, automatic: false,
+      cache_idle_seconds: 7 * 86400, data_idle_seconds: 30 * 86400, minimum_verified_backups: 2, inherited: false },
     'health.containers': { containers: scenario.empty ? [] : [
       { id: 'a'.repeat(64), name: 'devcoordinator2-deploy-x-db', image: 'postgres:16-alpine', state: 'running', status: 'Up 3 days', created: '2026-08-20 10:00:00 +0000 UTC', repository_id: 'r0123456789abcdef', deployment_id: DEP, component: 'db', run_id: null, caller_uid: 1000, client: 'claude', ttl_seconds: null, data: 'persistent', classification: 'managed-permanent', cpu_percent: 1.2, memory_bytes: 2677821440, pids: 7, container_layer_bytes: 0 },
       { id: 'b'.repeat(64), name: 'legacy-thing-1', image: 'some/image:latest', state: 'running', status: 'Up 6 weeks', created: '2026-07-01', repository_id: null, deployment_id: null, component: null, run_id: null, caller_uid: null, client: null, ttl_seconds: null, data: null, classification: 'unmanaged', cpu_percent: 12.5, memory_bytes: 9e9, pids: 100, container_layer_bytes: null },
@@ -423,6 +425,9 @@ const SCENARIOS = {
   dashboardUsagePending: { identity: 'owner@example.test', admin: true, dashboardUsagePending: true, targetedOnly: true },
   dashboardUsageUnobserved: { identity: 'owner@example.test', admin: true, dashboardUsageUnobserved: true, targetedOnly: true },
   progressPartial: { identity: 'owner@example.test', admin: true, partial: true, targetedOnly: true },
+  progressIndexing: { identity: 'owner@example.test', admin: true, cacheState: 'loading', targetedOnly: true },
+  progressRefreshing: { identity: 'owner@example.test', admin: true, cacheState: 'stale', targetedOnly: true },
+  progressRefreshFailed: { identity: 'owner@example.test', admin: true, cacheState: 'failed', targetedOnly: true },
   progressTokenPartial: { identity: 'owner@example.test', admin: true, progressTokenPartial: true, targetedOnly: true },
   progressReference: { identity: 'owner@example.test', admin: true, progressReference: true, targetedOnly: true },
   logEmpty: { identity: 'owner@example.test', admin: true, logEmpty: true, targetedOnly: true },
@@ -464,6 +469,80 @@ const destinationHref = view => {
 const PROJECT_DETAIL_VIEWS = new Set([`#/plan/${REPO}`, `#/progress/${REPO}`, `#/usage/${REPO}`, `#/performance/${REPO}`, `#/decisions/${REPO}`]);
 const ADMIN_ONLY = ['agent.settings.get', 'agent.settings.save', 'agent.roles.save', 'agent.capabilities.report', 'agent.instruction.current', 'health.summary', 'health.incidents', 'health.incident.update', 'health.containers', 'health.container_remove', 'user.list', 'user.invite', 'user.remove', 'grant.set', 'grant.remove', 'test.list', 'test.start', 'test.stop', 'test.history', 'test.artifact.catalog', 'test.artifact.file', 'test.log.catalog', 'test.log.tail', 'test.log.search', 'test.log.range', 'test.log.failure_context', 'test.log.retention.get', 'test.log.retention.set', 'test.evidence.get', 'test.evidence.image', 'test.evidence.feedback.create', 'test.evidence.feedback.reply', 'test.evidence.feedback.edit', 'test.evidence.feedback.state', 'test.evidence.feedback.delete', 'test.capacity.get', 'test.capacity.set', 'deployment.apply', 'deployment.rollback', 'deployment.remove', 'deployment.set_domain', 'task.create', 'task.update', 'release.create', 'release.update', 'release.request', 'release.deliver', 'decision.record', 'decision.summarize'];
 const OPERATOR_ONLY = ['usage.repositories', 'usage.repository', 'progress.repositories', 'progress.repository'];
+
+// The Console may inspect a plan but this fixture never implements removal.
+function storageFixture(operation, params, populated = false) {
+  const now = Date.now();
+  const common = { revision:1, repository_id:REPO, filesystem_id:null, group_id:null, group_name:null,
+    last_used_at_ms:null, observed_since_ms:now - 172800000, verified_at_ms:now, eligible_at_ms:null,
+    protected:false, deletable:false, automatic_eligible:false, dependencies:[], aliases:[], removed_at_ms:null };
+  const id = n => 'sa' + String(n).padStart(16, '0');
+  if (operation === 'storage.inventory' && params.query === 'retained-copy') {
+    const artifacts = [
+      ['recognized','worktree','source_worktree','retained_process_data'],
+      ['managed','volume','permanent_data','current_deployment'],
+      ['retention_owned','evidence','retained_evidence','required_evidence'],
+      ['cleanup_owned','worktree','source_worktree','worktree_index_review_required'],
+      ['observed_cleanup_candidate','image','runtime_resource','active_consumer'],
+      ['docker_host_network','network','runtime_resource','docker_system_network'],
+      ['local_builder_cache','build_cache','rebuildable','active_lease'],
+      ['unknown','unknown','unknown','ownership_unknown'],
+      ['new_owner_code','unknown','unknown','new_reason_code'],
+    ].map(([ownership, kind, effect, reason], index) => ({
+      ...common, artifact_id:id(index), repository_name:'retained-copy', accounting_id:id(index),
+      name:['Service settings','PostgreSQL','Run report','Source copy','Build image','Host network','Local cache','Unclassified','Other'][index],
+      kind, effect, ownership, allocated_bytes:index ? 12840000000 : 4096,
+      last_used_at_ms:index ? now - 86400000 : null, safety:'protected', reasons:[reason],
+    }));
+    return inventory(artifacts);
+  }
+  // Model a lease acquired after inventory. A later single-volume review
+  // observes its release. The artifact and its revision have not changed.
+  const leasePair = params.query === 'new-lease' || params.artifact_ids?.some(key => [id(20), id(21)].includes(key));
+  const blocked = leasePair && params.artifact_ids?.length === 2;
+  const volumes = leasePair ? [['Active data', 5], ['Historic archive', 2]] : [
+    ['PostgreSQL (legacy)', 106.2], ['ClickHouse (legacy)', 31], ['Capture WAL', 15.6],
+    ['Redpanda', 14.6], ['Raw archive', 2.2],
+  ];
+  const rows = volumes.map(([name, gib], i) => {
+    const artifact_id = id((leasePair ? 20 : 10) + i);
+    return { ...common, artifact_id, name, accounting_id:artifact_id, repository_name:leasePair ? 'new-lease' : 'GlobalFinance',
+      group_id:'legacy', group_name:'Legacy v3', kind:'volume', effect:'permanent_data', ownership:'cleanup_owned',
+      allocated_bytes:Math.round(gib * 2 ** 30), safety:'safe', reasons:['retired_disposal_approved'], deletable:true };
+  });
+  if (operation === 'storage.inventory') {
+    if (leasePair) return inventory(rows);
+    if (!populated || params.query) return inventory([], null);
+    return inventory([...rows,
+      ...['PostgreSQL', 'ClickHouse', 'Orphaned data', 'Build output'].map((name, i) => ({
+        ...common, artifact_id:id(30+i), name, accounting_id:id(30+i), repository_name:'Current research',
+        group_id:'current', kind:['volume','volume','backing_directory','build_cache'][i],
+        effect:['permanent_data','permanent_data','unknown','rebuildable'][i],
+        ownership:['managed','managed','unknown','local_builder_cache'][i],
+        allocated_bytes:[null,null,9019431322,1181116006][i], last_used_at_ms:i < 2 ? now : null,
+        safety:['in_use','in_use','needs_review','safe'][i], deletable:i === 3,
+        reasons:[['current_deployment','current_deployment','ownership_unknown','unused_rebuildable'][i]],
+      })),
+    ]);
+  }
+  const items = rows.filter(row => params.artifact_ids.includes(row.artifact_id)).map(
+    ({ artifact_id, revision, name, kind, effect, allocated_bytes }, i) => ({
+      artifact_id, revision, name, kind, effect, allocated_bytes,
+      blockers:blocked ? [i ? 'atomic_selection_blocked' : 'active_lease'] : [],
+    }));
+  if (!items.length || items.length !== params.artifact_ids.length || !params.include_persistent_data
+      || params.atomic !== true || params.automatic !== false) {
+    return { ok:false, error:{ code:'storage_conflict', message:'unexpected selection' } };
+  }
+  return { ok:true, data:{ plan_id:'sp0123456789abcdef', created_at_ms:now, expires_at_ms:now + 300000,
+    items, reclaimable_bytes:blocked ? 0 : items.reduce((sum, item) => sum + item.allocated_bytes, 0),
+    ready:!blocked, atomic:true, automatic:false, includes_persistent_data:true } };
+
+  function inventory(artifacts, last_scan_at_ms = now) {
+    return { ok:true, data:{ revision:1, artifacts, filesystems:[], last_scan_at_ms,
+      coverage_gaps:[], next_offset:null, total:artifacts.length } };
+  }
+}
 
 // Match the native registry's explicit project/source/physical relationships.
 // A test that requests an arbitrary or unassigned ID cannot acquire membership.
@@ -634,6 +713,23 @@ async function startFakeDaemon(dir) {
           for (const row of payload.data.models.slice(0, 2)) row.cost.unknown_observations = null;
           payload.data.totals.cached_input_tokens = null;
         }
+        if (scenario.usageZeroRates && payload.ok && req.operation === 'usage.repository') {
+          payload = structuredClone(payload);
+          const data = payload.data;
+          data.totals.cached_input_tokens = 0;
+          for (const row of [data.totals, ...data.models, ...data.outcomes, ...data.activities]) {
+            if (row.cost?.estimated_usd_micros != null) row.cost.estimated_usd_micros = 0;
+          }
+        }
+        if (scenario.usageMissingBreakdowns && payload.ok && req.operation === 'usage.repository') {
+          payload = structuredClone(payload);
+          const data = payload.data;
+          data.time.request_to_delivery = { measured_ms:0, unknown_intervals:1 };
+          data.time.execution_wall = { measured_ms:0, unknown_intervals:0 };
+          data.tools.outcomes = [];
+          delete data.models;
+          delete data.outcomes;
+        }
         if (scenario.usageSignedComponents && payload.ok && req.operation === 'usage.repository') {
           payload = structuredClone(payload);
           Object.assign(payload.data.totals, { input_tokens: -4, cached_input_tokens: -2, output_tokens: payload.data.totals.total_tokens + 4, reasoning_tokens: -1 });
@@ -654,7 +750,17 @@ async function startFakeDaemon(dir) {
           for (const item of items) {
             const coverage = req.operation === 'progress.repository' ? item.coverage.tokens : item.coverage;
             coverage.snapshot = snapshot;
-            if (publication) Object.assign(coverage, {
+            if (publication && req.operation === 'progress.repository') {
+              // Progress projects TokenCoverage. It never includes Usage's
+              // source catalog or loader state, so expose only the verified
+              // publication frontier on this projection.
+              item.coverage.tokens = {
+                state: 'complete', has_gaps: false, configured_collectors: 1,
+                available_collectors: 1, contributing_collectors: 1,
+                freshest_at_ms: PUBLICATION_WATERMARK, unavailable_reasons: {},
+                snapshot: { ...snapshot, progress_stage: snapshot.progress_stage || 'producer_publication' },
+              };
+            } else if (publication) Object.assign(coverage, {
               state: 'partial', has_gaps: true, configured_collectors: 1, available_collectors: 1, contributing_collectors: 1,
               loading: null, unavailable_reasons: {}, database_schemas: [3],
               sources: [{ source: 'fixture-collector', contract_version: 1, format_version: 3,
@@ -691,6 +797,16 @@ async function startFakeDaemon(dir) {
         mutable.failNextTaskUpdate = false;
       }
       if (scenario.error && cmd !== 'user.whoami') return reply({ ok: false, error: { code: 'internal_error', message: 'simulated daemon fault', detail: '' } });
+      if (cmd === 'storage.inventory' || cmd === 'storage.cleanup.plan') {
+        const result = storageFixture(cmd, req.params, process.env.CONSOLE_VERIFY_STORAGE_POPULATED === '1');
+        if (cmd === 'storage.cleanup.plan' && result.ok) {
+          const next = mutable.nextStorageReview;
+          mutable.nextStorageReview = null;
+          if (next === 'non-atomic') result.data.atomic = false;
+          if (next === 'delay' && !draining) await new Promise(resolve => delayedReplies.add(resolve));
+        }
+        return reply(result);
+      }
       if (['project.list','project.status','project.context'].includes(cmd)) return reply(projectFixture(cmd,req.params,scenario));
       if (cmd === 'project.refresh' && scenario.sourceWarning) return reply({ok:true,data:{job_id:'fixture-refresh',state:'partial'}});
       if (cmd === 'design.sketch.search' || cmd === 'design.sketch.list') return reply({ok:true,data:{sketches:[],nodes:[],has_more:false}});
@@ -996,6 +1112,25 @@ async function startFakeDaemon(dir) {
         const result = structuredClone(fixtures({ ...scenario, stopped: mutable.stopped,
           usageUnavailable: scenario.usageUnavailable && !(scenario.usageReason && req.params.wait_for_refresh),
           serviceStopped: mutable.serviceStopped })['usage.repository']);
+        const selected = req.params.worktree_ids;
+        result.worktree_scope = {
+          worktrees: ['wmain', 'wfeature', 'wrelease'].map(id => ({ worktree_id: id, label: id, available: false })),
+          selected_worktree_ids: selected ?? null, include_unassigned: req.params.include_unassigned ?? true,
+          attribution_available: false,
+        };
+        if (selected) {
+          const empty = !selected.length && !req.params.include_unassigned;
+          const missing = { worktree_mapping_unavailable: 1 };
+          if (scenario.usageScopeReadFailure) missing.api_source_unavailable = 1;
+          Object.assign(result.coverage, { state: empty ? 'unobserved' : 'unavailable', has_gaps: !empty, loading: null,
+            contributing_collectors: 0, available_collectors: 0, snapshot: null, freshest_at_ms: null,
+            unavailable_reasons: empty ? {} : missing });
+          Object.assign(result.totals, { total_tokens: null, model_requests: null, tool_calls: null, operations: null });
+          result.series = []; result.models = []; result.activities = []; result.outcomes = [];
+        } else if (scenario.usageScopeRefresh && !mutable.cacheReleased) {
+          if (req.params.wait_for_refresh) await new Promise(resolve => delayedReplies.add(resolve));
+          else result.coverage.snapshot = { refreshing: true, progress_stage: 'cache_refresh', updated_at_ms: Date.now() - 8000 };
+        }
         result.range = req.params.range || '24h';
         const count = result.range === '30d' ? 30 : result.range === '7d' ? 28 : 24;
         const step = result.range === '30d' ? 86400000 : result.range === '7d' ? 21600000 : 3600000;
@@ -1004,7 +1139,7 @@ async function startFakeDaemon(dir) {
           const start = Date.UTC(2026, 7, 29) - (count - index) * step;
           return { ...source, bucket_start_ms: start, bucket_end_ms: start + step };
         });
-        if (scenario.measuredIntervals) {
+        if (scenario.measuredIntervals && !selected) {
           // Exercise a gap and an observed zero alongside the measured bars.
           Object.assign(result.series[1], {total_tokens:null, coverage:'unobserved', phases:{}});
           Object.assign(result.series[2], {total_tokens:0, phases:{}});
@@ -1042,6 +1177,7 @@ async function startFakeDaemon(dir) {
     setScenario: (s) => { draining = false; for (const release of headerReplies) release(); headerReplies.clear(); mutable.headersReleased = false; for (const release of delayedReplies) release(); delayedReplies.clear(); scenario = s; mutable.cacheReleased = false; mutable.testSweepMutated = false; mutable.stopped = false; mutable.serviceStopped = false; mutable.taskUpdates.clear(); mutable.createdTasks.length = 0; mutable.previewRequested = false; mutable.failNextTaskUpdate = false; mutable.failNextLogCatalog = !!s.logCatalogError; mutable.failNextLogRead = !!s.logReadError; mutable.failNextLogPage = !!s.logPageError; mutable.usageCollectionReads = 0; mutable.performancePendingServed.clear(); mutable.capacityCap = 80; mutable.logAge = 86400; mutable.logDepth = 3; mutable.evidenceFeedback.length = 0; mutable.feedbackSequence = 0; calls.length = 0; },
     setEvidenceImage: (bytes, width, height) => { mutable.evidenceImage = Buffer.from(bytes); mutable.evidenceWidth = width; mutable.evidenceHeight = height; },
     failNextTaskUpdate: () => { mutable.failNextTaskUpdate = true; },
+    nextStorageReview: mode => { mutable.nextStorageReview = mode; },
     mutateTestSweep: () => { mutable.testSweepMutated = true; },
     releaseDelayed: () => { mutable.cacheReleased = true; mutable.headersReleased = true; for (const release of headerReplies) release(); headerReplies.clear(); for (const release of delayedReplies) release(); delayedReplies.clear(); },
     async drain() {
@@ -1379,6 +1515,26 @@ async function main() {
       check('usage-only: phase chart fits without horizontal scrolling', await page.locator('.usage-chart-scroll').evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
       const unknownObservations = page.locator('[data-usage-model-detail] dl div').filter({ has: page.locator('dt', { hasText: 'Unknown observations' }) }).locator('dd');
       check('usage-only: measured zero observations remains zero', await unknownObservations.innerText() === '0');
+      daemon.setScenario({ ...SCENARIOS.populated, workspaceLongList: true, usageZeroRates: true });
+      await page.reload();
+      await page.locator('[data-usage-model-detail] dl').waitFor();
+      check('usage-only: zero cost is measured but has no share of a zero total',
+        (await page.locator('.usage-model-amount').allTextContents()).join('|') === '$0.0000|$0.0000|—'
+        && (await page.locator('.usage-model-share').allTextContents()).every(text => text === '—')
+        && await page.locator('.usage-model-bar i').evaluateAll(bars => bars.length === 3 && bars.every(bar => bar.style.width === '0%')));
+      check('usage-only: a measured cache ratio of zero remains visible',
+        await page.locator('.usage-metric .v').last().textContent() === '0.0%');
+      daemon.setScenario({ ...SCENARIOS.populated, workspaceLongList: true, usageMissingBreakdowns: true });
+      await page.reload();
+      await page.locator('.usage-rails').waitFor();
+      const durations = await page.locator('.usage-rail strong').allTextContents();
+      check('usage-only: unmeasured duration differs from measured zero and partial elapsed time',
+        durations.length === 3 && durations[0] === '—' && durations[1] === '0s'
+        && durations[2] !== '—' && durations[2] !== '0s');
+      const outcomes = await page.locator('.usage-lower section').last().innerText();
+      check('usage-only: a missing outcome breakdown preserves the measured tool count',
+        outcomes.includes('Tool calls') && outcomes.includes('236') && outcomes.includes('Unavailable')
+        && !outcomes.includes('No tool outcomes'));
       daemon.setScenario({ ...SCENARIOS.populated, workspaceLongList: true, usageSignedComponents: true });
       await page.reload();
       await page.locator('[data-usage-model-detail] dl').waitFor();
@@ -1421,6 +1577,93 @@ async function main() {
       await page.click('[data-usage-worktree-apply]');
       await page.waitForSelector('.usage-worktree-unavailable');
       check('usage-only: empty selection is an explicit unavailable state', /No worktrees selected/.test(await page.locator('.usage-worktree-unavailable').innerText()));
+      const toggleScope = page.locator('[data-usage-worktree-scope-toggle]');
+      const applyScope = page.locator('[data-usage-worktree-apply]');
+      const scopeFocused = () => toggleScope.evaluate(element => document.activeElement === element);
+      const openScope = () => toggleScope.press('Enter');
+      const chooseSubset = async () => {
+        await openScope();
+        await page.locator('[data-usage-worktree-id="wfeature"]').uncheck();
+        await applyScope.press('Enter');
+        await page.locator('.usage-worktree-unavailable').waitFor();
+      };
+      const heldWithoutTotals = async () => await page.locator('.usage-worktree-unavailable').count() === 1
+        && await page.locator('.usage-metrics').count() === 0;
+      check('usage-only: empty selection is neutral and returns keyboard focus', await scopeFocused()
+        && !await page.locator('.usage-coverage-indicator.bad').count() && await heldWithoutTotals());
+
+      await openScope();
+      await page.keyboard.press('Shift+Tab');
+      check('usage-only: reverse tab closes the selection and returns focus to its button',
+        await scopeFocused() && await toggleScope.getAttribute('aria-expanded') === 'false');
+      if (await applyScope.isHidden()) await openScope();
+      await page.locator('[data-usage-worktree-all]').press('Shift+Tab');
+      check('usage-only: reverse tab from the first checkbox also dismisses the selection',
+        await scopeFocused() && await toggleScope.getAttribute('aria-expanded') === 'false');
+      if (await applyScope.isHidden()) await openScope();
+      await applyScope.press('Tab');
+      check('usage-only: tab leaving the last action closes the selection before reaching the next control',
+        await applyScope.isHidden() && await page.locator('[data-codex-range]:focus').count() === 1);
+
+      // Hold an outstanding read for all worktrees across a selection change.
+      // An earlier result must never appear under the new scope label.
+      await isolateScenario(page, daemon, { ...SCENARIOS.populated, usageScopeRefresh: true });
+      const refreshStarted = page.waitForRequest(request => request.url().endsWith('/usage.repository')
+        && request.postDataJSON()?.wait_for_refresh);
+      await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
+      const earlier = await refreshStarted;
+      const settled = earlier.response().then(response => response?.finished());
+      await chooseSubset();
+      check('usage-only: unmapped worktrees keep focus and show the reason for the setup gap',
+        await scopeFocused() && await heldWithoutTotals() && await page.locator('.usage-coverage-indicator.setup').count() === 1);
+      daemon.releaseDelayed();
+      await settled;
+      await waitForRenderFrame(page);
+      check('usage-only: a late repository reply cannot publish totals for a worktree subset',
+        await heldWithoutTotals() && (await toggleScope.innerText()).includes('2') && await scopeFocused());
+      await page.locator('[data-usage-coverage-hint-toggle]').click();
+      check('usage-only: worktree coverage explains separate totals', /common Git root/.test(await page.locator('.usage-coverage-popover').innerText()));
+      await page.keyboard.press('Escape');
+      await openScope();
+      await page.locator('[data-usage-worktree-all]').check();
+      await applyScope.press('Enter');
+      await page.locator('.usage-metrics').waitFor();
+      check('usage-only: selecting all keeps focus and restores the total', await scopeFocused() && !await page.locator('.usage-worktree-unavailable').count());
+      daemon.setScenario({ ...SCENARIOS.populated, usageScopeReadFailure: true });
+      await chooseSubset();
+      check('usage-only: a separate read failure remains visible alongside a worktree setup gap',
+        await heldWithoutTotals() && await page.locator('.usage-coverage-indicator.bad').count() === 1);
+      await isolateScenario(page, daemon, { ...SCENARIOS.populated, usageScopeRefresh: true });
+      const draftRead = page.waitForRequest(request => request.url().endsWith('/usage.repository')
+        && request.postDataJSON()?.wait_for_refresh);
+      await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
+      await draftRead;
+      await openScope();
+      const lastTree = page.locator('[data-usage-worktree-id="wrelease"]');
+      await lastTree.press('Space');
+      daemon.releaseDelayed();
+      await waitForSettledCall(daemon, page, call => call.operation === 'usage.repository' && call.params.wait_for_refresh);
+      await page.locator('.usage-coverage-indicator.indexing').waitFor({ state: 'detached' });
+      check('usage-only: refresh preserves a worktree draft and its focused checkbox',
+        await lastTree.isVisible() && !await lastTree.isChecked() && await lastTree.evaluate(node => node === document.activeElement));
+      await page.keyboard.press('Escape');
+      check('usage-only: leaving a worktree draft keeps the applied selection',
+        (await toggleScope.innerText()).includes('All worktrees') && await page.locator('.usage-metrics').count() === 1);
+      await isolateScenario(page, daemon, { ...SCENARIOS.populated, workspaceLongList: true });
+      await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
+      await page.locator('.usage-metrics').waitFor();
+      daemon.setScenario({ ...SCENARIOS.populated, delayMs: 2000, delayOperations: ['usage.repository'] });
+      const delayedSubset = page.waitForRequest(request => request.url().endsWith('/usage.repository')
+        && request.postDataJSON()?.worktree_ids?.length === 2);
+      const subsetReady = chooseSubset();
+      await delayedSubset;
+      const languageControl = page.locator('#language-toggle');
+      await languageControl.focus();
+      daemon.releaseDelayed();
+      await subsetReady;
+      check('usage-only: applying a selection leaves subsequent focus changes alone',
+        await languageControl.evaluate(node => node === document.activeElement));
+      daemon.setScenario({ ...SCENARIOS.populated });
       await page.setViewportSize({ width: 390, height: 844 });
       await page.reload();
       await page.waitForSelector('.usage-phase-chart');

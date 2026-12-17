@@ -110,5 +110,6 @@
   "closeProjects": "Tanca la llista de projectes",
   "moreProjects": "Més projectes",
   "noProjects": "No hi ha projectes disponibles.",
-  "loadingProjects": "S’estan carregant els projectes…"
+  "loadingProjects": "S’estan carregant els projectes…",
+  "destination_storage": "Emmagatzematge"
 }
