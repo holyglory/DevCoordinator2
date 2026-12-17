@@ -273,8 +273,8 @@ const fixtures = (scenario) => {
     },
     tools: { outcomes: usageHasNoMeasurements ? [] : [
       { outcome: 'completed', count: 176 }, { outcome: 'failed', count: 19 },
-      { outcome: 'interrupted', count: 21 }, { outcome: 'rejected', count: 12 },
-      { outcome: 'unknown', count: 8 }], families: usageHasNoMeasurements ? [] : [
+      { outcome: 'blocked', count: 21 }, { outcome: 'cancelled', count: 12 },
+      { outcome: 'incomplete', count: 8 }], families: usageHasNoMeasurements ? [] : [
       { family: 'execution', count: 150 }, { family: 'coding', count: 64 }] },
     semantics: { tokens: 'provider total_tokens only; cached input and reasoning are subsets', time: 'wall, execution, phase, agent, and tool durations are separate', coverage: 'partial and unavailable collectors never contribute synthetic zeroes' },
   };
@@ -1136,6 +1136,15 @@ async function startFakeDaemon(dir) {
           else result.coverage.snapshot = { refreshing: true, progress_stage: 'cache_refresh', updated_at_ms: Date.now() - 8000 };
         }
         result.range = req.params.range || '24h';
+        // Older reports use different outcomes. Keep their labels distinct
+        // from the five types sent by current usage providers.
+        if (result.range === '7d' && result.tools.outcomes.length) {
+          result.tools.outcomes = [
+            { outcome: 'completed', count: 176 }, { outcome: 'failed', count: 19 },
+            { outcome: 'interrupted', count: 21 }, { outcome: 'rejected', count: 12 },
+            { outcome: 'unknown', count: 8 },
+          ];
+        }
         const count = result.range === '30d' ? 30 : result.range === '7d' ? 28 : 24;
         const step = result.range === '30d' ? 86400000 : result.range === '7d' ? 21600000 : 3600000;
         if (result.series.length) result.series = Array.from({ length: count }, (_, index) => {

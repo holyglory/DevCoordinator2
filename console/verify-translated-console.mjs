@@ -244,6 +244,14 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
                 }));
           });
           verify(`Activity labels align with all token, price and percentage values at ${width}px`, aligned);
+          const toolsFit = await page.locator('.usage-outcomes').evaluate(table =>
+            table.scrollWidth <= table.clientWidth + 1 && [...table.children].every(row => {
+              const [label, count, share] = row.children;
+              return [label, count, share].every(cell => cell.scrollWidth <= cell.clientWidth + 1)
+                && label.getBoundingClientRect().right <= count.getBoundingClientRect().left
+                && count.getBoundingClientRect().right <= share.getBoundingClientRect().left;
+            }));
+          verify(`Tool results fit beside their counts and shares at ${width}px`, toolsFit);
           const costsFit = await page.locator('.usage-dashboard').evaluate(root => {
             const fit = selector => [...root.querySelectorAll(selector)].every(el =>
               !el.clientWidth || el.scrollWidth <= el.clientWidth + 1);
@@ -292,8 +300,8 @@ export async function verifyTranslatedConsole({ page, daemon, scenario, check, b
         verify('Time and tool results use the selected language',
           [catalogs.common.label_request_to_delivery_wall, catalogs.common.label_execution_wall_union, catalogs.common.label_summed_agent_active]
             .every(label => label && railLabels.includes(label))
-          && ['completed', 'failed', 'interrupted', 'rejected', 'unknown']
-            .every(status => catalogs.usage['tool_' + status] && toolLabels.includes(catalogs.usage['tool_' + status])));
+          && toolLabels.length === 5 && ['completed', 'failed', 'blocked', 'cancelled', 'incomplete']
+            .every((status, i) => catalogs.usage['tool_' + status] && toolLabels[i] === catalogs.usage['tool_' + status]));
         const bar = page.locator('[data-usage-chart-point]').first();
         await bar.focus();
         const hoverText = await page.locator('[data-usage-chart-tooltip]').innerText();
