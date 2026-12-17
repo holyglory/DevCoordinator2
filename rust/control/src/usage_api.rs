@@ -935,7 +935,7 @@ impl CollectorApi {
         resolve: bool,
         deadline: Instant,
         save: impl FnOnce(&str) -> Result<(), ProtocolError>,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<(String, Instant), ProtocolError> {
         let path = source
             .api_socket
             .as_ref()
@@ -949,7 +949,7 @@ impl CollectorApi {
                 && link.socket == socket
                 && link.checked.elapsed() < SOURCE_READ_BUDGET
             {
-                return Ok(link.key.clone());
+                return Ok((link.key.clone(), link.checked));
             }
             if !resolve {
                 return Err(source_error("mapping_pending"));
@@ -965,8 +965,11 @@ impl CollectorApi {
             source,
             &repository.root_path,
             deadline.min(Instant::now() + API_BUDGET),
-        )
-        .map_err(source_error)?;
+        );
+        if socket_identity(path) != Some(socket) {
+            return Err(source_error("api_socket_identity_mismatch"));
+        }
+        let key = key.map_err(source_error)?;
         // No cache lock spans the socket call or the authority transaction.
         // A failed save must be retried from a fresh producer confirmation.
         save(&key)?;
@@ -981,16 +984,17 @@ impl CollectorApi {
         {
             state.repository_links.remove(&oldest);
         }
+        let checked = Instant::now();
         state.repository_links.insert(
             id,
             ConfirmedLink {
                 socket,
                 root: repository.root_path.clone(),
                 key: key.clone(),
-                checked: Instant::now(),
+                checked,
             },
         );
-        Ok(key)
+        Ok((key, checked))
     }
 
     /// Only a negotiated, measured repository headline can substitute for
@@ -1608,6 +1612,7 @@ impl CollectorApi {
     }
 }
 
+#[derive(Clone, Copy)]
 struct SummaryQuery<'a> {
     repository: Option<&'a str>,
     worktree_keys: Option<&'a [String]>,
@@ -1622,6 +1627,43 @@ struct SummaryQuery<'a> {
 }
 
 fn fetch(
+    source: &CodexUsageSource,
+    query: SummaryQuery<'_>,
+    note_capability: impl Fn(bool) -> bool,
+    deadline: Instant,
+) -> Result<(Summary, usize), String> {
+    let identity = source.api_socket.as_deref().and_then(socket_identity);
+    let result = fetch_once(source, query, &note_capability, deadline);
+    if !result
+        .as_ref()
+        .is_err_and(|reason| reason == "api_source_busy")
+    {
+        return result;
+    }
+    // The producer explicitly refused admission. Keep just this exact
+    // request in its existing slot for one retry. A foreground continuation
+    // can still return pending and no cache lock spans the delay or RPC.
+    if Instant::now() + API_BUDGET >= deadline {
+        return Err("api_source_unavailable".into());
+    }
+    std::thread::sleep(API_BUDGET);
+    if identity.is_none() || source.api_socket.as_deref().and_then(socket_identity) != identity {
+        return Err("api_socket_identity_mismatch".into());
+    }
+    let query = SummaryQuery {
+        require_headline: true,
+        ..query
+    };
+    fetch_once(source, query, note_capability, deadline).map_err(|reason| {
+        if reason == "api_source_busy" {
+            "api_source_unavailable".into()
+        } else {
+            reason
+        }
+    })
+}
+
+fn fetch_once(
     source: &CodexUsageSource,
     query: SummaryQuery<'_>,
     note_capability: impl FnOnce(bool) -> bool,
@@ -1942,12 +1984,33 @@ fn exchange(
                     return match (response.get("result"), response.get("error")) {
                         (Some(result), None) => Ok(result.clone()),
                         (None, Some(error)) => {
-                            // Only fixed numeric categories cross this boundary.
-                            // Upstream message/data may contain private source
-                            // details and must never enter reports or logs.
+                            // Only recognize the producer's exact, public
+                            // signals on their corresponding request. Never
+                            // copy upstream text or data into reports or logs.
                             let reason = match error.get("code").and_then(Value::as_i64) {
+                                Some(-32603)
+                                    if method == "localUsage/summary"
+                                        && params["includeReview"] == false
+                                        && error["data"]["source"] == "usage-v2"
+                                        && error["data"]["coverage"] == "unavailable"
+                                        && error["data"]["retryable"] == true
+                                        && matches!(
+                                            error["data"]["reason"].as_str(),
+                                            Some("reader_busy" | "snapshot_capacity_busy")
+                                        ) =>
+                                {
+                                    "api_source_busy"
+                                }
                                 Some(-32603) => "api_source_unavailable",
                                 Some(-32601) => "api_contract_unsupported",
+                                Some(-32602)
+                                    if method == "localUsage/summary"
+                                        && params["expectedSnapshot"].is_string()
+                                        && error["message"]
+                                            == "local usage snapshot changed; restart pagination" =>
+                                {
+                                    "api_snapshot_expired"
+                                }
                                 Some(-32602) => "api_params_invalid",
                                 Some(-32600 | -32700) => "api_request_invalid",
                                 Some(_) => "api_source_error",
