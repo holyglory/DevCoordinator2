@@ -8,6 +8,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub(super) const PAGE: usize = 32;
+/// A directory stamp is a bounded path and metadata digest, much smaller than
+/// an artifact record. Its own limit keeps directory-only walks from yielding
+/// a maintenance turn every 32 entries. Capture also bounds encoded bytes.
+pub(super) const DIRECTORY_PAGE: usize = 128;
+
+/// Scheduling only. An interrupted attempt is deliberately not a receipt.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum SourcePriority {
+    Started(i64),
+    Observed(u64),
+    Configured,
+}
 
 /// Flat-root receipts remain readable in both directions. Git keys carry their
 /// own version and never collide with an earlier unbound source page.
@@ -140,21 +152,79 @@ impl ScanPass {
 
     /// Scheduling hints only. Reattachment separately verifies freshness,
     /// current ownership and the complete captured incarnation.
-    pub fn completed_sources(
+    pub(super) fn source_priorities(
         &self,
         db: &Database,
         keys: &[String],
-    ) -> Result<BTreeMap<String, u64>, ProtocolError> {
+    ) -> Result<BTreeMap<String, SourcePriority>, ProtocolError> {
         debug_assert!(keys.len() <= PAGE);
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let keys = json(keys)?;
         db.maintenance(|c| {
+            // Before the start marker existed, only an unsealed directory,
+            // tracked or artifact page might identify an interrupted root.
+            // Seek its first chunk by key, never enumerate a giant subtree.
             let mut query = c.prepare(
-                "SELECT root_key,captured_at_ms FROM storage_scan_roots
-                 WHERE job_id=$1 AND pass<$2 AND root_key IN (SELECT jsonb_array_elements_text($3::jsonb))",
+                "SELECT k,
+                    (SELECT captured_at_ms FROM storage_scan_roots
+                     WHERE job_id=$1 AND pass<$2 AND root_key=k),
+                    GREATEST(
+                        (SELECT max(pass) FROM storage_scan_roots
+                         WHERE job_id=$1 AND pass<$2
+                           AND root_key IN (k||'/started',k||'/directories/0',k||'/tracked/0')),
+                        (SELECT pass FROM storage_scan_pages
+                         WHERE job_id=$1 AND root_key=k AND pass<$2
+                         ORDER BY pass DESC LIMIT 1))
+                 FROM jsonb_array_elements_text($3::jsonb) AS wanted(k)",
             )?;
-            Ok(query.query_map(params![self.job,self.number,keys],|r|Ok((r.get(0)?,r.get(1)?)))?
-                .collect::<Result<_,_>>()?)
-        }).map_err(db_error)
+            let mut priorities = BTreeMap::new();
+            for row in query.query_map(params![self.job, self.number, keys], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<u64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })? {
+                let (key, observed, started) = row?;
+                if let Some(priority) = observed
+                    .map(SourcePriority::Observed)
+                    .or_else(|| started.map(SourcePriority::Started))
+                {
+                    priorities.insert(key, priority);
+                }
+            }
+            Ok(priorities)
+        })
+        .map_err(db_error)
+    }
+
+    /// Keep a private scheduling hint even if interrupted before the first
+    /// page. It has a distinct key, cannot seal any artifact and is reclaimed
+    /// with the job's other private pages.
+    pub(super) fn start_source(
+        &self,
+        db: &Database,
+        root: &str,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        db.maintenance_transaction(|c| {
+            if self.number > 1 {
+                c.execute(
+                    "DELETE FROM storage_scan_roots WHERE job_id=$1 AND root_key=$2 AND pass<=$3",
+                    params![self.job, root, self.number],
+                )?;
+            }
+            c.execute(
+                "INSERT INTO storage_scan_roots VALUES($1,$2||'/started',$3,'null'::jsonb,$4)
+                 ON CONFLICT(job_id,root_key) DO UPDATE SET
+                    pass=excluded.pass,captured_at_ms=excluded.captured_at_ms",
+                params![self.job, root, self.number, now as i64],
+            )?;
+            Ok(())
+        })
+        .map_err(db_error)
     }
 
     pub(super) fn finish_root(
@@ -216,7 +286,7 @@ impl ScanPass {
         paths: &BTreeMap<PathBuf, String>,
         now: u64,
     ) -> Result<(), ProtocolError> {
-        debug_assert!(!paths.is_empty() && paths.len() <= PAGE);
+        debug_assert!(!paths.is_empty() && paths.len() <= DIRECTORY_PAGE);
         self.write_coverage(db, &format!("{root}/directories/{page}"), json(paths)?, now)
     }
 
@@ -228,7 +298,9 @@ impl ScanPass {
     ) -> Result<Option<BTreeMap<PathBuf, String>>, ProtocolError> {
         Ok(self
             .coverage_chunk(db, root, &format!("{root}/directories/{page}"))?
-            .filter(|paths: &BTreeMap<PathBuf, String>| !paths.is_empty() && paths.len() <= PAGE))
+            .filter(|paths: &BTreeMap<PathBuf, String>| {
+                !paths.is_empty() && paths.len() <= DIRECTORY_PAGE
+            }))
     }
 
     fn coverage_chunk<T: serde::de::DeserializeOwned>(

@@ -4,6 +4,7 @@ use super::HostBackend;
 use crate::storage::{
     fs,
     model::{Context, Discovery},
+    scan_pages::SourcePriority,
     unavailable,
 };
 use checkpoints::{Capture, Resume, ResumeStep};
@@ -87,7 +88,7 @@ struct SourceCursor {
     oldest_source_at_ms: Option<u64>,
     roots: VecDeque<SourceRoot>,
     unchecked: VecDeque<SourceRoot>,
-    deferred: BTreeMap<(u64, usize), SourceRoot>,
+    deferred: BTreeMap<(SourcePriority, usize), SourceRoot>,
     current: Option<SourceTraversal>,
     pending: Option<(Candidate, fs::MeasurementCursor, u64)>,
     capture: Option<Capture>,
@@ -285,7 +286,7 @@ impl SourceCursor {
                     || self
                         .capture
                         .as_ref()
-                        .is_some_and(|c| c.directories.len() >= crate::storage::scan_pages::PAGE)
+                        .is_some_and(Capture::directory_batch_full)
                     || out.tracked_source_directories.len() >= crate::storage::scan_pages::PAGE)
             {
                 self.flush(backend, context, out)?;
