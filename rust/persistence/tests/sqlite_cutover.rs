@@ -330,8 +330,14 @@ fn inspection_keeps_ordinary_fts_named_tables_and_copy_rolls_back() {
 #[ignore = "explicit six-million-row offline SQLite migration acceptance"]
 fn six_million_metric_rows_copy_and_verify_after_postgres_restart() {
     let cluster = FixtureCluster::start().unwrap();
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/postgres-fixtures");
+    let config = cluster.create_database("cutover_scale").unwrap();
+    // Keep the large source beside this fixture's data directory even when
+    // the configured fixture root is on a different volume from the checkout.
+    let base = config
+        .data_directory
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .expect("fixture cluster directory");
     let directory = tempfile::Builder::new()
         .prefix("sqlite-scale-")
         .tempdir_in(base)
@@ -341,7 +347,6 @@ fn six_million_metric_rows_copy_and_verify_after_postgres_restart() {
     let sqlite = rusqlite::Connection::open(&path).unwrap();
     sqlite.execute_batch("WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<6000000) INSERT INTO metric_minutes SELECT 'repository',printf('scale-%08d',n),'cpu_percent','2026-11-01T12:00Z',1.0,1.5,2.0,3 FROM rows; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
     drop(sqlite);
-    let config = cluster.create_database("cutover_scale").unwrap();
     let database = Persistence::connect(&config).unwrap();
     let started = std::time::Instant::now();
     let receipt = import_sqlite(&database, &path).unwrap();
