@@ -1255,24 +1255,36 @@ impl StorageService {
         // room for authorization, job decoding, response encoding and IPC.
         let deadline = Instant::now() + Duration::from_secs(6);
         let limit = p.limit.unwrap_or(20).clamp(1, 50) as usize;
-        let before = p.before_ms.unwrap_or(i64::MAX as u64);
-        let (sql, params) =
-            history_query(p.artifact_id.as_deref(), before as i64, (limit + 1) as u32);
+        let (sql, params) = history_query(&p, (limit + 1) as u32)?;
         let rows = self
             .database
-            .read_query_before(deadline, sql, params, |row| row.get::<_, String>(0))
+            .read_query_before(deadline, &sql, params, |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(history_read_error)?
             .ok_or_else(|| history_retry(unavailable("storage_history_timeout")))?;
-        let more = rows.len() > limit;
+        // Use the same keys that determined the database order. An older
+        // millisecond only needs the original exclusive timestamp cursor.
+        let (next_before_ms, next_before_job_id) = match rows.get(limit) {
+            Some((_, following, _)) => {
+                let (_, at, id) = &rows[limit - 1];
+                (Some(*at), (at == following).then(|| id.clone()))
+            }
+            None => (None, None),
+        };
         let jobs = rows
             .into_iter()
             .take(limit)
-            .map(|s| parse::<api::Job>(&s))
+            .map(|(s, _, _)| parse::<api::Job>(&s))
             .collect::<Result<Vec<_>, _>>()?;
-        let next_before_ms = more.then(|| jobs.last().map(|j| j.created_at_ms)).flatten();
         Ok(api::History {
             jobs,
             next_before_ms,
+            next_before_job_id,
         })
     }
 
@@ -1976,24 +1988,41 @@ pub(crate) fn not_found(code: &str) -> ProtocolError {
 /// Drive filtered reads from receipt keys, independent of the current
 /// catalogue. Multiple steps count once and the original job stays intact.
 fn history_query(
-    artifact: Option<&str>,
-    before: i64,
+    request: &api::HistoryRequest,
     limit: u32,
-) -> (&'static str, Vec<crate::database::Value>) {
-    match artifact {
-        Some(id) => (
-            "SELECT j.job_json FROM (
-                 SELECT DISTINCT job_id FROM storage_item_receipts WHERE artifact_id=$1
-             ) AS matching JOIN storage_jobs j USING(job_id)
-             WHERE j.created_at_ms<$2 ORDER BY j.created_at_ms DESC,j.job_id DESC LIMIT $3",
-            crate::database::params![id, before, limit],
-        ),
-        None => (
-            "SELECT job_json FROM storage_jobs WHERE created_at_ms<$1
-             ORDER BY created_at_ms DESC,job_id DESC LIMIT $2",
-            crate::database::params![before, limit],
-        ),
-    }
+) -> Result<(String, Vec<crate::database::Value>), ProtocolError> {
+    use crate::database::params;
+    let before = request.before_ms.and_then(|ms| i64::try_from(ms).ok());
+    let (predicate, mut values) = match (before, request.before_job_id.as_deref()) {
+        (Some(ms), Some(id))
+            if (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) =>
+        {
+            ("(j.created_at_ms,j.job_id)<($2,$3)", params![limit, ms, id])
+        }
+        (_, Some(_)) => return Err(invalid("invalid_storage_history_cursor")),
+        (Some(ms), None) => ("j.created_at_ms<$2", params![limit, ms]),
+        (None, None) => ("TRUE", params![limit]),
+    };
+    // Keep each predicate directly indexable. Only a parameter number and
+    // fixed SQL fragments vary between statements, never caller values.
+    let join = if let Some(id) = request.artifact_id.as_deref() {
+        values.push(id.into());
+        format!(
+            "JOIN (SELECT DISTINCT job_id FROM storage_item_receipts
+                       WHERE artifact_id=${}) AS matching USING(job_id)",
+            values.len()
+        )
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT j.job_json,j.created_at_ms,j.job_id FROM storage_jobs j {join}
+                       WHERE {predicate} ORDER BY j.created_at_ms DESC,j.job_id DESC LIMIT $1"
+    );
+    Ok((sql, values))
 }
 
 fn history_read_error(error: DatabaseError) -> ProtocolError {
@@ -2019,7 +2048,7 @@ pub(crate) fn history_retry(error: ProtocolError) -> ProtocolError {
         id: "retry-history-read".into(),
         action: Action::Retry,
         operation: Some(devcoordinator2_api::OperationId::StorageHistory.name().into()),
-        effect: "Retry only the same storage.history read with the original artifact filter, before_ms cursor and limit. Keep the prior page and never repeat cleanup.".into(),
+        effect: "Retry only the same storage.history read with the original artifact filter, before_ms, before_job_id if present, and limit. Keep the prior page and never repeat cleanup.".into(),
         target: None,
         cost: None,
         risk: None,

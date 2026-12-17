@@ -2202,8 +2202,8 @@ mod tests {
         let history = restarted
             .history(api::HistoryRequest {
                 artifact_id: Some(receipt.artifact_id.clone()),
-                before_ms: None,
                 limit: Some(5),
+                ..Default::default()
             })
             .unwrap();
         let sealed = history

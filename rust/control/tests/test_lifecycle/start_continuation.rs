@@ -182,7 +182,8 @@ fn storage_history_cli_returns_retained_receipts_or_a_timely_read_diagnostic() {
                         'removed_at_ms',at_ms+1))),
                  '{}'::jsonb,at_ms
              FROM (VALUES ('ha',100,'retired'),('hb',200,'retired'),('hc',300,'other'),
-                          ('hd',400,'retired'),('he',400,'retired'),('hf',500,'other'))
+                          ('hc2',400,'other'),('hd',400,'retired'),('he',400,'retired'),
+                          ('hf',500,'other'))
                   AS jobs(id,at_ms,artifact);
              INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json)
              SELECT job_id,job_json#>>'{receipts,0,artifact_id}',step,job_json#>'{receipts,0}'
@@ -243,6 +244,53 @@ fn storage_history_cli_returns_retained_receipts_or_a_timely_read_diagnostic() {
     };
     let filtered = json!({"artifact_id":"retired","limit":2});
     let original = read(filtered.clone(), &["he", "hd"], json!(400));
+    assert!(original.get("next_before_job_id").is_none());
+    // Use only the cursor the real CLI returns. Multiple steps in one job
+    // must not duplicate it, even when three jobs share a millisecond.
+    for (mut params, expected) in [
+        (
+            json!({"artifact_id":"retired","limit":1}),
+            vec!["he", "hd", "hb", "ha"],
+        ),
+        (
+            json!({"limit":1}),
+            vec!["hf", "he", "hd", "hc2", "hc", "hb", "ha"],
+        ),
+        (
+            json!({"limit":3}),
+            vec!["hf", "he", "hd", "hc2", "hc", "hb", "ha"],
+        ),
+    ] {
+        let mut seen = Vec::new();
+        loop {
+            let (reply, _) = call(params.clone());
+            assert_eq!(reply["ok"], true, "{reply}");
+            let data = &reply["data"];
+            let jobs = data["jobs"].as_array().unwrap();
+            assert!(!jobs.is_empty());
+            seen.extend(
+                jobs.iter()
+                    .map(|job| job["job_id"].as_str().unwrap().to_owned()),
+            );
+            assert!(seen.len() <= expected.len());
+            let Some(ms) = data["next_before_ms"].as_u64() else {
+                assert!(data.get("next_before_job_id").is_none());
+                break;
+            };
+            params["before_ms"] = json!(ms);
+            if let Some(id) = data.get("next_before_job_id") {
+                assert_eq!(ms, 400);
+                assert_eq!(id, &jobs.last().unwrap()["job_id"]);
+                params["before_job_id"] = id.clone();
+            } else {
+                params.as_object_mut().unwrap().remove("before_job_id");
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "history must retain every job across a split tie"
+        );
+    }
     read(
         json!({"artifact_id":"retired","before_ms":400,"limit":2}),
         &["hb", "ha"],
@@ -254,6 +302,24 @@ fn storage_history_cli_returns_retained_receipts_or_a_timely_read_diagnostic() {
         &["hc", "hb", "ha"],
         Value::Null,
     );
+    read(
+        json!({"before_ms":u64::MAX,"limit":2}),
+        &["hf", "he"],
+        json!(400),
+    );
+    read(json!({"before_ms":0,"limit":1}), &[], Value::Null);
+    for params in [
+        json!({"before_job_id":"he"}),
+        json!({"before_ms":u64::MAX,"before_job_id":"he"}),
+        json!({"before_ms":400,"before_job_id":""}),
+        json!({"before_ms":400,"before_job_id":"bad\nvalue"}),
+        json!({"before_ms":400,"before_job_id":"invalid/identifier"}),
+        json!({"before_ms":400,"before_job_id":"x".repeat(129)}),
+    ] {
+        let (reply, _) = call(params);
+        assert_eq!(reply["error"]["code"], "params_invalid");
+        assert_eq!(reply["error"]["message"], "invalid_storage_history_cursor");
+    }
     let diagnostic = |(reply, elapsed): (Value, Duration), reason: &str| {
         eprintln!(
             "retained history diagnostic {reason} in {} ms",
@@ -276,12 +342,18 @@ fn storage_history_cli_returns_retained_receipts_or_a_timely_read_diagnostic() {
     lock.execute_batch("LOCK TABLE storage_item_receipts IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     diagnostic(call(filtered.clone()), "storage_history_timeout");
-    // Take most of the same read budget admitting the request. Granting a
-    // new six seconds for the lock would miss the client's ten-second window.
+    // The sole reader waits for the same table. Its lock timeout releases
+    // the pool slot. Starting a new six-second budget at that point would
+    // miss the client's ten-second window.
     let held = database.persistence().acquire(Lane::Read).unwrap();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(4500));
-        drop(held);
+        let reader = held.unchecked_transaction().unwrap();
+        reader.execute_batch("SET LOCAL lock_timeout=4500").unwrap();
+        let failure = reader
+            .execute_batch("SELECT 1 FROM storage_item_receipts LIMIT 1")
+            .expect_err("the other reader must wait for the receipt table");
+        assert!(failure.is_timeout());
+        reader.rollback().unwrap();
     });
     let delayed = call(filtered.clone());
     release.join().unwrap();

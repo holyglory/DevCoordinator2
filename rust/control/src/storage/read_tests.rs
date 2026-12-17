@@ -910,16 +910,25 @@ fn retained_history_uses_indexed_pages_for_present_absent_and_global_reads() {
         })
         .unwrap();
     let mut scans = Vec::new();
-    for (artifact, expected) in [(Some("removed-2"), 1), (Some("absent"), 0), (None, 2)] {
-        let page = service
-            .history(api::HistoryRequest {
-                artifact_id: artifact.map(str::to_owned),
-                before_ms: None,
-                limit: Some(2),
-            })
-            .unwrap();
+    for (artifact, before_ms, before_job_id, expected) in [
+        (Some("removed-2"), None, None, 1),
+        (Some("absent"), None, None, 0),
+        (None, None, None, 2),
+        (Some("removed-2"), Some(2), Some("history-3"), 1),
+        (Some("removed-2"), Some(2), Some("history-2"), 0),
+        (Some("removed-2"), Some(2), None, 0),
+        (None, Some(2), None, 1),
+        (None, Some(2), Some("history-2"), 1),
+    ] {
+        let request = api::HistoryRequest {
+            artifact_id: artifact.map(str::to_owned),
+            before_ms,
+            before_job_id: before_job_id.map(str::to_owned),
+            limit: Some(2),
+        };
+        let (sql, params) = history_query(&request, 3).unwrap();
+        let page = service.history(request).unwrap();
         assert_eq!(page.jobs.len(), expected);
-        let (sql, params) = history_query(artifact, i64::MAX, 3);
         let report: serde_json::Value = fixture
             .database
             .read(|c| {
@@ -940,7 +949,10 @@ fn retained_history_uses_indexed_pages_for_present_absent_and_global_reads() {
             "storage_jobs_history"
         };
         eprintln!(
-            "retained history matching={expected} blocks={blocks} execution_ms={}",
+            "retained history filtered={} timestamp={} companion={} matching={expected} blocks={blocks} execution_ms={}",
+            artifact.is_some(),
+            before_ms.is_some(),
+            before_job_id.is_some(),
             report[0]["Execution Time"]
         );
         if !text.contains(index) || text.contains("Seq Scan") || blocks > 100 {

@@ -731,7 +731,8 @@ mod tests {
                 }),
                 "review.receipt" => serde_json::json!({"reference":"review-fixture@1"}),
                 "storage.history" => {
-                    serde_json::json!({"artifact_id":"private-fixture","before_ms":40,"limit":2})
+                    serde_json::json!({"artifact_id":"private-fixture","before_ms":40,
+                        "before_job_id":"private-cursor","limit":2})
                 }
                 "review.record" => serde_json::json!({
                     "expected_revision":0,
@@ -761,9 +762,11 @@ mod tests {
                 let error = result.unwrap_err();
                 assert_eq!(error.code, ErrorCode::DaemonUnavailable);
                 assert!(!format!("{error:?}").contains("private-fixture"));
+                assert!(!format!("{error:?}").contains("private-cursor"));
                 let advice = error.recovery.expect("recover the same retained page");
                 assert!(advice.retryable && !advice.waitable);
                 assert_eq!(advice.options[0].operation.as_deref(), Some(operation));
+                assert!(advice.options[0].effect.contains("before_job_id"));
             }
         }
     }
