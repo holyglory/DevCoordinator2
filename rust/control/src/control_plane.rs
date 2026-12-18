@@ -88,7 +88,7 @@ impl ControlPlane {
         &self.storage
     }
 
-    #[cfg(feature = "test-fixtures")]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_fixture_storage_backend(
         mut self,
         backend: Arc<dyn crate::storage::native::Backend>,
