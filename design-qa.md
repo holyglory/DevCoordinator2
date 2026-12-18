@@ -1831,3 +1831,278 @@ visible labels on wider screens and monitor confusion between browsing
 and adding.
 
 Final result: passed
+
+## Console recovery and settings • 2026-12-18
+
+Product Design audit `audit-dc2-console-recovery-544` covers the existing
+Console screens affected by the maintenance release. It follows the kept
+designs and the decision to retain the Policy Matrix (decision 243).
+The interrupted download fix changes startup behavior without adding a view.
+
+The reviewed implementation is `fe5158e525c22f785848713fd2e5be547e007b1b`.
+Its Console tree is `38f589b27437dc4f7b2bd7e9e825812a34cb1ae2` and its edge
+tree is `74d9884706812b0e121b04d72390e6b949ae04c5`. Those trees identify
+the files under review independently of changes elsewhere in the release.
+
+Before comparing the images I checked the active selections for steps 1–6
+and verified the bytes of each source image. I compared the complete browser
+viewport with the selected source at matching theme and dimensions. For
+Settings I also inspected the 1487 × 1058 source raster at its declared
+1440 × 1024 logical size. Each step links the unedited viewport capture from
+the isolated browser run. Each adjacent provenance file names its generator
+and records its dimensions and SHA-256. Full pages, manual decisions and
+observations are retained under the same run IDs.
+
+### What the user can do
+
+1. **Open the selected project’s Sketches page** — passed.
+
+   Atlas stays selected in the 247 px left rail. The seven groups, teal
+   underline, visible search, Details control and empty collection agree
+   with the light reference. The subtitle and pencil give project context
+   and an edit entry point. At phone widths the search and details controls
+   stack without obscuring navigation.
+
+   Reference `sa0f8f5fdf2bdd167` (light). Run
+   `formal-web-ui-mxtdju6d-492781e0`, `cell-0005`, 1487 × 1058.
+
+   ![Atlas selected with Sketches underlined and the collection controls visible](design-qa/console-recovery/01-project-shell.png)
+
+2. **Trace a branch to its checkout** — passed.
+
+   The clock-divider selection highlights both trees. The line ends at one
+   verified local copy. The example build has no proven link, so there is no
+   second line. The inspector remains reachable by scrolling under the
+   taller shared header. The text distinguishes a ready checkout from a
+   remote refresh still in progress. Opening history, cancelling an edit and
+   returning preserve selection. Primary edits stay protected.
+
+   Reference `s3ab8fce40b07f39e` (dark). Run
+   `formal-web-ui-mxtdge1q-8a18e590`, `cell-0003`, 1487 × 1058.
+
+   ![Dark project trees with clock-divider connected to the verified local copy](design-qa/console-recovery/02-project-explorer.png)
+
+3. **Inspect a complete routing profile** — passed.
+
+   The dark screen keeps scope, harness and freshness together above the
+   six-column table. The view now contains all 13 roles. Each row has a
+   readable label and its identifier. This closes the earlier three-role
+   comparison gap. Scope and source labels distinguish inherited rules from
+   overrides. The fixture saved and reloaded choices, kept unedited roles
+   inherited and cleared incompatible efforts. Changing a routing-only
+   harness did not switch providers. The controlled discovery check found 12
+   models and 69 supported pairings. The formal captures mask field values.
+   The interaction checks read the controls directly.
+
+   Reference `sa69a7f252db8c65d` (dark). Run
+   `formal-web-ui-mxtdbirs-702e24d2`, `cell-0014`, 1440 × 1024.
+
+   ![The global policy matrix, fresh capability status and 13 role labels](design-qa/console-recovery/03-agent-settings.png)
+
+4. **Check a storage selection before removal** — passed.
+
+   The five eligible volumes in the legacy group carry checkmarks, a Safe to
+   delete label and an individual reason. Two current databases and
+   uncertain backing data remain outside the selection. The inspector
+   identifies one item above the total, with a separate Protect action and a
+   permanent deletion warning. The displayed 170 GiB rounds 169.7 GiB.
+   Retention values follow the configured policy. Selection and removal
+   tests used isolated data.
+
+   Reference `s7b4de24cfd2223ad` (dark). Run
+   `formal-web-ui-mxtdcn2m-1609078b`, `cell-0002`, 1487 × 1058.
+
+   ![The five verified legacy volumes selected with current data protected](design-qa/console-recovery/04-storage.png)
+
+5. **Read recorded Performance figures and inspect a period** — passed.
+
+   The seven-day selection shows 32M recorded and 6.4M for the period. Text
+   identifies missing rates and missing activity detail. Two charts and six
+   rows remain visible. Different sample figures, the shared navigation
+   height and legend wrapping explain the vertical differences. Keyboard
+   inspection, Escape, next and previous period, and lifetime detail retain
+   their context. Exact values remain available independently of color.
+
+   Reference `s5f8db40349080d73` (dark). Run
+   `formal-web-ui-mxtdmyti-27e8f6b8`, `cell-0002`, 1523 × 1033.
+
+   ![Performance for a week with recorded usage and missing prices disclosed](design-qa/console-recovery/05-performance-loading.png)
+
+6. **Open the private Release checks room** — passed.
+
+   The light inbox preserves the room list, message order, PDF attachment
+   and empty composer. The sample contains 27 rooms, four members and five
+   messages. Two of four acknowledgements are visible. Sender labels,
+   timestamps and per-message receipts reflect the selected identity and
+   current activity. Administrator, viewer and first-run paths keep their
+   distinct controls.
+
+   Reference `s5524711960c6d28e` (light). Run
+   `formal-web-ui-mxtenlmu-087bb375`, `cell-0076`, 1487 × 1058.
+
+   ![A private fixture room with recent messages and the composer](design-qa/console-recovery/06-agent-hub.png)
+
+7. **Follow an incident through a width change** — passed.
+
+   The compact incident strip leaves host capacity, trends and repository
+   actions visible. Expanding, searching and changing width kept focus on
+   the same available action. A failed save left the incident visible.
+   Dismissal, recovery, recurrence, paging and viewer restrictions passed
+   against an isolated database. Decisions 150, 151 and 153 define the
+   desktop and phone behavior. The three older images below are historical
+   comparisons. None was promoted to a current sketch.
+
+   Requirement check (incident navigation). Run
+   `formal-web-ui-mxtd4jnm-25c8e2c1`, `cell-0008`, 1440 × 1024.
+
+   ![Collapsed incident strip with host metrics and repository actions](design-qa/console-recovery/07-health.png)
+
+   **7a. Open the inbox on desktop** — passed. At 1487 × 1058 the
+   collapsed strip (`s6a1aa030267029d0`, `cell-0010`) retains the attention
+   count and access to dismissed items. Expanding it (`s6434256fdab0b3d1`,
+   `cell-0020`) places the explanation next to the selected incident. Both
+   timestamps have enough width. The current shell uses a menu and the
+   shared teal selection color. The two recorded incidents use Active and
+   Dismissed filters. Only the recorded response and supported deployment
+   link appear, consistent with decision 151 on escalation evidence.
+
+   ![Inbox on the left with the selected preview incident and four answers on the right](design-qa/console-recovery/07b-incident-desktop.png)
+
+   **7b. Continue on a phone** — passed. The 853 × 1844 historical image
+   `sbdb2c8aa3abc5ea4` corresponds to a 427 × 922 browser viewport rounded
+   to whole CSS pixels. The selected row expands in place. The explanation,
+   agent response, reason for involving the owner and next step precede
+   the actions. Search and filters take extra height above the selected
+   row. Details & logs follows the actions, so at 320 px a short scroll
+   is necessary. Formal screenshots suppress input text and placeholders.
+
+   ![Inline incident explanation with Open deployment, Dismiss and Details and logs](design-qa/console-recovery/07c-incident-phone.png)
+
+   Dark run `formal-web-ui-mxtjwe60-636bc868` includes the phone capture
+   in `cell-0011`. Light run `formal-web-ui-mxtjw1ru-87f0bf31` covers the
+   same cases. Both repeated the entire Health matrix with the additional
+   viewport. Search, focus across the 760 px boundary and the disabled
+   Restore action were checked in the interactive journey.
+
+8. **Recover an interrupted language download** — passed.
+
+   One interrupted catalog request recovered once in the same page. Two
+   transport failures produced the existing short explanation and reachable
+   Reload button shown here. Reload restored the address, language and
+   theme. An HTTP error and invalid JSON still followed the error path. This
+   change only retries reads of static catalogs.
+
+   Requirement check (startup recovery). Run
+   `formal-web-ui-mxtd9dv5-74978e04`, `cell-0003`, 1487 × 1058.
+
+   ![The persistent startup error and Reload control](design-qa/console-recovery/08-startup.png)
+
+9. **Inspect a model on a narrow translated Usage page** — passed.
+
+   In the Bulgarian phone view the highlighted model opens its figures
+   directly below the list. The chart legend wraps without covering the
+   bars. The price, provider tokens and request count stay readable. Missing
+   input and output breakdowns use dashes. Inspection preserves the selected
+   period. These figures come from a fixture and make no claim about an
+   individual project’s current spend.
+
+   Requirement check (localized inspection). Run
+   `formal-web-ui-mxtdbvb0-16164227`, `cell-0002`, 390 × 844.
+
+   ![A selected model and inline details in Bulgarian on a phone](design-qa/console-recovery/09-usage.png)
+
+### Coverage and iteration history
+
+The complete Chromium checks covered 19 suites, 202 runs and 1,158 required
+cases. Each run reported fresh, complete, eligible coverage with zero gaps.
+All 202 manual reviews passed. An independent check matched each of the
+2,316 viewport and full-page files to the corresponding review digest.
+The private index has SHA-256
+`62193bb6adf4ab0baeb117ee702943e497dd6ef35da2c4140e2782cf1e624367`.
+It also records the hash of each formal receipt, manual review and set of
+observations. The sample images contain synthetic records. Live identities
+and private project content are excluded.
+
+The browser checks covered 48 project and profile interactions, 30 Health
+checks, 36 Agent hub checks and 49,507 assertions across 47 enabled locale
+entries. The locale count applies to the translated catalog scope. Features
+declared to use the source language have no translation claim here.
+
+Earlier testing caught a switch warning for a routing-only choice, a lost
+selection after Save and a profile check that refused an ordinary read.
+The corrected paths passed with provider and routing-only choices. A slow
+tree render and a transient network change caused earlier browser failures.
+The interrupted download was reproduced during repeated Hub loads. The
+first regression run failed 16 of 537 checks. The corrected run passed all
+537. All 240 subsequent Hub loads succeeded. In a separate stress run,
+changes to the host network interrupted unrelated page resources. All 480
+repetitions passed on an isolated loopback network. That experiment does
+not establish recovery from every possible network outage.
+
+The Hub verification also retained earlier response-time failures. The
+complete fifth run passed 346 cases with the original limits. We checked
+both themes, phone and wide layouts, viewer access and empty rooms. No
+failed pass or reused capture contributed to the final counts.
+
+### Readability, accessibility and remaining polish
+
+The original headings, compact labels and type weights keep actions separate
+from explanations. Teal focus and selection indicators follow the existing
+Console palette. Icons, status text and numeric details still identify states
+without relying on color. The selected sketches contain illustrative data.
+The audit checked control order, visual hierarchy, spacing, asset placement,
+responsive reflow, typed labels and keyboard behavior. It does not certify
+screen-reader behavior or physical devices.
+
+- P3. At the reference height the thirteenth Settings row and Save require
+  scrolling. Make the end of the form easier to discover in a future layout
+  review. The controls remain in document order without a fixed overlay.
+- P3. A wrapped Performance legend can shift the Exact values link relative
+  to its neighbor. Align the links when chart heights differ. Both controls
+  remain readable and operable. The previously noted repeated History label
+  remains a copy refinement.
+
+### Shared Console comparison
+
+The shared Console served release
+`a106ac49c5af3dbb4be9acf1594ac3d6f77a5d86` on 18 December at 22:53 UTC.
+The running edge and Console paths matched that source, as did ten
+downloaded assets. All four protected origins returned the expected page
+for an authorized request and redirected a signed-out request to sign-in.
+The six current sketch selections and their image hashes still matched the
+sources used above.
+
+The read-only browser check covered steps 1–6, with a second pass through
+step 3 at 390 × 844. It made 122 requests and passed 59 checks across seven
+visits. All 13 private screenshots matched their recorded hashes and sizes.
+The capture masks hide identities, project content and saved choices.
+The private receipt `live-qa-279/receipt.json` has SHA-256
+`5ac8e25007295bf08aadcce34a40fff049072b7cb39eaef9df7c810404264315`.
+
+On desktop, scope, capability freshness and the six-column table match the
+reviewed hierarchy. On the phone, roles stack under their labels and Save
+changes has a visible keyboard focus ring next to Reset to defaults. Both
+sizes showed 13 roles and 12 available models. Switching to repository
+scope and reloading preserved the saved choices. Cancelling an Explorer
+edit kept the same branch selected. Sketches, Agent hub and Storage opened
+without changing data. Performance loaded a period total and the values
+table. There were no browser errors, writes or horizontal overflows.
+
+The preview and reviewed Console trees differ only in the language
+download retry and its test. The successful-load layout is unchanged.
+The failure and recovery cases in step 8 were exercised against the
+reviewed implementation. Real saves, incident changes and storage
+disposal used isolated fixtures. The deployment check must bind the
+installed retry to its own release evidence.
+
+### Final checklist
+
+- All nine journeys have a verdict and a matching capture.
+- Six current designs, the approved Health behavior and the startup and
+  Usage requirements have been compared at the stated sizes and themes.
+- Formal and manual receipts cover all required cases. The earlier failed
+  attempts remain available for diagnosis.
+- No P0, P1 or P2 findings remain. The P3 observations above are optional
+  improvements.
+
+final result: passed
