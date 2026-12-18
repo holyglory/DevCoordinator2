@@ -175,6 +175,12 @@ pub fn validate_dev_coordinator_contract(
             "active_revision",
             "pending_apply",
             "plan.overview",
+            "agent.message.poll",
+            "agent.message.claim",
+            "agent.message.ack",
+            "after_id",
+            "has_more",
+            "message_id",
             "decision.record",
             "decision.tail",
             "decision.search",
@@ -315,6 +321,13 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["lease_id"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
         ),
+        "agent.message.poll" => (
+            &["repository_id", "limit", "after_id"],
+            &["messages", "has_more"],
+        ),
+        "agent.message.claim" | "agent.message.ack" => {
+            (&["repository_id", "message_id"], &["message"])
+        }
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.checkout.remove.job" => {
@@ -334,6 +347,23 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if matches!(
+        name,
+        "agent.message.poll" | "agent.message.claim" | "agent.message.ack"
+    ) {
+        let message = &observed["outputSchema"]["$defs"]["AgentMessage"]["properties"];
+        for field in [
+            "message_id",
+            "repository_id",
+            "kind",
+            "claimed_by",
+            "acknowledged",
+        ] {
+            if message.get(field).is_none() {
+                return Err(format!("missing AgentMessage.{field} in {name}"));
             }
         }
     }
@@ -456,6 +486,9 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
+    "agent.message.poll",
+    "agent.message.claim",
+    "agent.message.ack",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
     "project.checkout.remove.job",
@@ -610,6 +643,8 @@ mod tests {
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
+                "agent.message.poll" => ("inputSchema", "after_id"),
+                "agent.message.claim" | "agent.message.ack" => ("inputSchema", "message_id"),
                 "project.checkout.remove.job" => ("outputSchema", "targets"),
                 "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
                 _ => ("inputSchema", "atomic"),
@@ -633,6 +668,12 @@ mod tests {
             );
         }
         for required in [
+            "agent.message.poll",
+            "agent.message.claim",
+            "agent.message.ack",
+            "after_id",
+            "has_more",
+            "message_id",
             "route_lease_conflict",
             "route_component",
             "route_withdrawal_reason",
@@ -690,6 +731,9 @@ mod tests {
                 "CheckoutResult",
                 "fully_removed",
             ),
+            ("agent.message.poll", "AgentMessage", "message_id"),
+            ("agent.message.claim", "AgentMessage", "claimed_by"),
+            ("agent.message.ack", "AgentMessage", "acknowledged"),
             ("project.checkout.remove.job", "Job", "receipts"),
             ("project.checkout.remove.job", "ItemReceipt", "space_change"),
         ] {

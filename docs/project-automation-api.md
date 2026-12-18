@@ -7,6 +7,30 @@ generic alarms and wakeups; other clients receive Coordinator agent messages.
 A delivered or acknowledged reminder does not complete a review. Runtime-owned
 implementation delivery alarms remain separate from review schedules.
 
+## Repository message delivery
+
+Use `agent.message.poll` with `repository_id`. Each pass begins without
+`after_id`. The server clamps `limit` to 1–100. Pages contain pending messages
+in ascending creation time, with bytewise `message_id` breaking ties. Times are
+compared as instants, including offsets and fractional seconds. An extra matching
+row sets `has_more`. If true, pass the final row's `message_id` as the exclusive
+`after_id` in the same repository. Even an acknowledged or resolved row still
+locates its page boundary. An unknown, malformed or foreign cursor returns
+`params_invalid`. Check the repository, restart the pass and deduplicate by ID.
+
+A pass reads a changing queue. New arrivals can sort before a previous cursor.
+Start the next pass from the beginning. Automatic tool attachments contain only
+a bounded subset of review reminders. They do not replace polling. An inactive,
+transferred or completed review drops out of pending delivery.
+
+A live `claimed_by` reserves a message for that actor. An expired claim appears
+unclaimed. Use `agent.message.claim` with the repository and message IDs for a
+ten-minute claim and `agent.message.ack` with the same IDs while that claim
+remains yours. Both return the message changed by that operation. On contention
+or a stale reminder, reread the queue and the governing review policy. Only a
+validated `review.record` completes a review. Preserve the underlying Plan task
+and receipt history regardless of message delivery.
+
 ## Caller work context
 
 An optional `client.work` is exactly this versioned snake_case envelope:
