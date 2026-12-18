@@ -67,17 +67,20 @@ impl AgentRuntime {
             match self.step(shutdown.clone()).await {
                 Ok(true) => continue,
                 Ok(false) => {
+                    // Telegram wakes the loop directly. Hub messages can also
+                    // arrive through another process, so bound the idle wait.
                     tokio::select! {
-                        _ = self.wake.notified() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-                        changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return; } },
+                        _ = tokio::time::timeout(Duration::from_secs(1), self.wake.notified()) => {},
+                        _ = shutdown.wait_for(|stop| *stop) => return,
                     }
                 }
                 Err(error) => {
                     tracing::warn!(code=%error.code, "Telegram agent turn will retry");
-                    tokio::select! {
-                        _ = tokio::time::sleep(RETRY_DELAY) => {},
-                        changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return; } },
+                    if tokio::time::timeout(RETRY_DELAY, shutdown.wait_for(|stop| *stop))
+                        .await
+                        .is_ok()
+                    {
+                        return;
                     }
                 }
             }
@@ -289,8 +292,9 @@ async fn run_provider(
     let result = tokio::select! {
         biased;
         _ = shutdown.wait_for(|stop| *stop) => Err(invalid("agent provider turn cancelled")),
-        _ = tokio::time::sleep(TURN_TIMEOUT) => Err(invalid("agent provider turn timed out")),
-        result = exchange(&mut child, input) => result,
+        result = tokio::time::timeout(TURN_TIMEOUT, exchange(&mut child, input)) => {
+            result.unwrap_or_else(|_| Err(invalid("agent provider turn timed out")))
+        },
     };
     let (status, stdout) = match result {
         Ok(completed) => completed,
