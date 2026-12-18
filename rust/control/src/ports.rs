@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 
 use crate::database::OptionalExtension;
+use devcoordinator2_api::results::RouteWithdrawalReason;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::database::{Database, DatabaseError};
@@ -239,37 +241,200 @@ pub fn route_lease(
     generation: Option<u32>,
     expected: Option<&str>,
 ) -> Result<Option<String>, DatabaseError> {
-    Ok(connection.query_row(
-        "SELECT p.lease_id FROM port_assignments p
-         JOIN components c ON c.deployment_id=p.deployment_id AND c.name=p.component
-         JOIN deployments d ON d.deployment_id=p.deployment_id
-         WHERE p.deployment_id=$1 AND p.component=$2 AND p.port=$3 AND p.generation=0
-           AND p.lease_id IS NOT NULL AND ($5::text IS NULL OR p.lease_id=$5)
-           AND c.state='running' AND c.health='healthy' AND c.generation IN (0,$4)
-           AND (d.current_generation=$4 OR (d.state='applying' AND EXISTS(
-             SELECT 1 FROM generations g WHERE g.deployment_id=d.deployment_id AND g.number=$4 AND g.state='candidate')))",
-        crate::database::params![deployment_id,component,port,generation,expected],
-        |row| row.get(0),
-    ).optional()?)
+    Ok(check_route_lease(
+        connection,
+        deployment_id,
+        component,
+        port,
+        generation,
+        expected,
+    )?
+    .ok())
 }
 
-pub fn withdraw_conflict(
+pub(crate) fn check_route_lease(
     connection: &crate::database::Connection,
     deployment_id: &str,
     component: &str,
+    port: u16,
+    generation: Option<u32>,
+    expected: Option<&str>,
+) -> Result<Result<String, RouteWithdrawalReason>, DatabaseError> {
+    // Keep creation, validation and publication on the same predicates. Only
+    // a positive result on every guard can return a lease, including on NULL.
+    Ok(connection.query_row(
+        "SELECT p.lease_id,
+            COALESCE(c.generation IN (0,$4) AND
+              (d.current_generation=$4 OR (d.state='applying' AND EXISTS(
+               SELECT 1 FROM generations g WHERE g.deployment_id=d.deployment_id AND g.number=$4 AND g.state='candidate'))),false),
+            COALESCE(c.state='running' AND c.health='healthy',false)
+         FROM port_assignments p
+         JOIN components c ON c.deployment_id=p.deployment_id AND c.name=p.component
+         JOIN deployments d ON d.deployment_id=p.deployment_id
+         WHERE p.deployment_id=$1 AND p.component=$2 AND p.port=$3 AND p.generation=0
+           AND p.lease_id IS NOT NULL AND ($5::text IS NULL OR p.lease_id=$5)",
+        crate::database::params![deployment_id,component,port,generation,expected],
+        |row| Ok(if !row.get::<_, bool>(1)? {
+            Err(RouteWithdrawalReason::GenerationMismatch)
+        } else if !row.get::<_, bool>(2)? {
+            Err(RouteWithdrawalReason::ComponentUnhealthy)
+        } else {
+            Ok(row.get(0)?)
+        }),
+    ).optional()?.unwrap_or(Err(RouteWithdrawalReason::LeaseMismatch)))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ManagedRoute {
+    pub domain: String,
+    pub component: String,
+    pub port: Option<u16>,
+    pub generation: Option<u32>,
+    pub lease_id: Option<String>,
+    published_at: String,
+    // Transient compare-and-set fence, including republishing the same
+    // generation/lease inside published_at's one-second resolution.
+    #[serde(skip)]
+    row_version: String,
+}
+
+/// Private evidence, never authority to republish a route. The public event
+/// and status include only the typed reason, not the old port or lease.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RouteWithdrawal {
+    pub route: ManagedRoute,
+    pub reason: RouteWithdrawalReason,
+    pub was_running: bool,
+}
+
+impl ManagedRoute {
+    pub(crate) fn from_row(row: &crate::database::Row<'_>) -> crate::database::Result<Self> {
+        Ok(Self {
+            domain: row.get(0)?,
+            component: row.get(1)?,
+            port: row.get(2)?,
+            generation: row.get(3)?,
+            lease_id: row.get(4)?,
+            published_at: row.get(5)?,
+            row_version: row.get(6)?,
+        })
+    }
+
+    pub(crate) fn read(
+        connection: &crate::database::Connection,
+        deployment_id: &str,
+    ) -> Result<Option<Self>, DatabaseError> {
+        Ok(connection.query_row(
+            "SELECT domain,component,port,generation,lease_id,published_at,xmin::text FROM domain_routes WHERE deployment_id=$1",
+            [deployment_id], Self::from_row,
+        ).optional()?)
+    }
+
+    pub(crate) fn lease_failure(
+        &self,
+        connection: &crate::database::Connection,
+        deployment_id: &str,
+    ) -> Result<Option<RouteWithdrawalReason>, DatabaseError> {
+        let (Some(port), Some(lease)) = (self.port, self.lease_id.as_deref()) else {
+            return Ok(Some(RouteWithdrawalReason::LeaseMismatch));
+        };
+        Ok(check_route_lease(
+            connection,
+            deployment_id,
+            &self.component,
+            port,
+            self.generation,
+            Some(lease),
+        )?
+        .err())
+    }
+
+    pub(crate) fn withdrawal(
+        &self,
+        connection: &crate::database::Connection,
+        deployment_id: &str,
+    ) -> Result<Option<RouteWithdrawal>, DatabaseError> {
+        if self.port.is_some() || self.lease_id.is_some() {
+            return Ok(None);
+        }
+        let saved: Option<String> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key=$1",
+                [format!("route_withdrawal:{deployment_id}")],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(saved
+            .and_then(|value| serde_json::from_str::<RouteWithdrawal>(&value).ok())
+            .filter(|saved| {
+                saved.route.domain == self.domain
+                    && saved.route.component == self.component
+                    && saved.route.generation == self.generation
+                    && saved.route.published_at == self.published_at
+            }))
+    }
+}
+
+pub(crate) fn clear_withdrawal(
+    connection: &crate::database::Connection,
+    deployment_id: &str,
 ) -> Result<(), DatabaseError> {
     connection.execute(
-        "UPDATE domain_routes SET port=NULL,lease_id=NULL WHERE deployment_id=$1",
-        [deployment_id],
+        "DELETE FROM meta WHERE key=$1",
+        [format!("route_withdrawal:{deployment_id}")],
     )?;
-    connection.execute(
-        // Withdrawing an obsolete route during a cutover must not revoke the
-        // apply owner's candidate eligibility. The route still fails closed.
-        "UPDATE deployments SET state='degraded' WHERE deployment_id=$1 AND state!='applying'",
-        [deployment_id],
-    )?;
-    connection.execute("UPDATE components SET last_error='route_lease_conflict' WHERE deployment_id=$1 AND name=$2", crate::database::params![deployment_id,component])?;
     Ok(())
+}
+
+pub(crate) fn withdraw_conflict(
+    connection: &crate::database::Connection,
+    deployment_id: &str,
+    route: &ManagedRoute,
+    reason: RouteWithdrawalReason,
+) -> Result<bool, DatabaseError> {
+    // Probes run outside the write transaction. A replacement route must
+    // never inherit a stale probe failure, or be removed by one.
+    let updated = connection.execute(
+        "UPDATE domain_routes SET port=NULL,lease_id=NULL
+         WHERE deployment_id=$1 AND domain=$2 AND component=$3 AND port=$4
+           AND generation IS NOT DISTINCT FROM $5 AND lease_id IS NOT DISTINCT FROM $6
+           AND published_at=$7 AND xmin::text=$8",
+        crate::database::params![
+            deployment_id,
+            route.domain,
+            route.component,
+            route.port,
+            route.generation,
+            route.lease_id,
+            route.published_at,
+            route.row_version
+        ],
+    )?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    // Never replace an application failure, an intentional stop, or an apply
+    // owner's candidate eligibility with the result of a route probe.
+    let was_running = connection.execute(
+        "UPDATE deployments SET state='degraded' WHERE deployment_id=$1 AND state='running'",
+        [deployment_id],
+    )? == 1;
+    let saved = RouteWithdrawal {
+        route: route.clone(),
+        reason,
+        was_running,
+    };
+    let value = serde_json::to_string(&saved).map_err(|_| {
+        DatabaseError::Domain(devcoordinator2_api::ProtocolError::new(
+            devcoordinator2_api::ErrorCode::InternalError,
+            "cannot encode route withdrawal evidence",
+        ))
+    })?;
+    connection.execute(
+        "INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (format!("route_withdrawal:{deployment_id}"), value),
+    )?;
+    Ok(true)
 }
 
 fn host_bindable(port: u16) -> bool {

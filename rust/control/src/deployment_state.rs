@@ -940,14 +940,20 @@ impl DeploymentStore {
                     "SELECT EXISTS(SELECT 1 FROM domain_routes WHERE domain=$1 AND deployment_id!=$2 UNION ALL SELECT 1 FROM observed_routes WHERE domain=$1)",
                     crate::database::params![domain,deployment_id], |row| row.get(0),
                 )?;
-                let lease_id = match port {
-                    Some(port) => crate::ports::route_lease(transaction, &deployment_id, &component, port, generation, None)?,
-                    None => None,
+                let lease = match (other, port) {
+                    (true, _) => Err(devcoordinator2_api::results::RouteWithdrawalReason::DomainConflict),
+                    (false, Some(port)) => crate::ports::check_route_lease(transaction, &deployment_id, &component, port, generation, None)?.map(Some),
+                    (false, None) => Ok(None),
                 };
-                if other || (port.is_some() && lease_id.is_none()) {
-                    crate::ports::withdraw_conflict(transaction, &deployment_id, &component)?;
-                    return Ok(true);
-                }
+                let lease_id = match lease {
+                    Ok(lease) => lease,
+                    Err(reason) => {
+                        if let Some(route) = crate::ports::ManagedRoute::read(transaction, &deployment_id)? {
+                            crate::ports::withdraw_conflict(transaction, &deployment_id, &route, reason)?;
+                        }
+                        return Ok(true);
+                    }
+                };
                 transaction.execute("DELETE FROM domain_routes WHERE deployment_id=$1", [&deployment_id])?;
                 transaction.execute(
                     "INSERT INTO domain_routes(domain,deployment_id,component,port,generation,published_at,lease_id) VALUES($1,$2,$3,$4,$5,$6,$7)",
@@ -959,6 +965,7 @@ impl DeploymentStore {
             } else {
                 transaction.execute("DELETE FROM domain_routes WHERE deployment_id=$1", [&deployment_id])?;
             }
+            crate::ports::clear_withdrawal(transaction, &deployment_id)?;
             Ok(false)
         }).map_err(database_error)?;
         if conflict {
@@ -1080,11 +1087,15 @@ impl DeploymentStore {
                 )?;
                 if had_route {
                     if let Some(domain) = stored_effective {
+                        if row.domain.as_deref() != Some(&domain) {
+                            crate::ports::clear_withdrawal(transaction, &deployment_id)?;
+                        }
                         transaction.execute(
-                            "UPDATE domain_routes SET domain=$1,published_at=$2 WHERE deployment_id=$3",
+                            "UPDATE domain_routes SET domain=$1,published_at=$2 WHERE deployment_id=$3 AND domain!=$1",
                             crate::database::params![domain,now,deployment_id],
                         )?;
                     } else {
+                        crate::ports::clear_withdrawal(transaction, &deployment_id)?;
                         transaction.execute(
                             "DELETE FROM domain_routes WHERE deployment_id=$1",
                             [&deployment_id],
@@ -1093,6 +1104,7 @@ impl DeploymentStore {
                 } else if let (Some(domain), Some((component, port, generation))) =
                     (stored_effective, target)
                 {
+                    crate::ports::clear_withdrawal(transaction, &deployment_id)?;
                     let lease = match port {
                         Some(port) => crate::ports::route_lease(transaction, &deployment_id, &component, port, generation, None)?,
                         None => None,
@@ -1274,6 +1286,7 @@ impl DeploymentStore {
                         (format!("retired_process:{deployment_id}"), receipt))?;
                 }
                 verify(transaction)?;
+                crate::ports::clear_withdrawal(transaction, &deployment_id)?;
                 for table in [
                     "domain_routes",
                     "port_assignments",
@@ -2417,6 +2430,53 @@ independent_services=["worker"]
         assert_eq!(
             count, 1,
             "failed replacement rolled back its initial deletes"
+        );
+        // A probe that observed an earlier publication cannot withdraw its
+        // replacement, even with the same stable lease and timestamp.
+        let prior = database
+            .read(|connection| crate::ports::ManagedRoute::read(connection, &managed))
+            .unwrap()
+            .unwrap();
+        store
+            .set_route(Some("managed"), &managed, Some("api"), Some(20000), Some(1))
+            .unwrap();
+        database
+            .transaction(|connection| {
+                assert!(!crate::ports::withdraw_conflict(
+                    connection,
+                    &managed,
+                    &prior,
+                    devcoordinator2_api::results::RouteWithdrawalReason::ListenerUnreachable
+                )?);
+                let current = crate::ports::ManagedRoute::read(connection, &managed)?.unwrap();
+                assert_eq!(current.port, Some(20000));
+                assert!(current.withdrawal(connection, &managed)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        let conflict = store
+            .set_route(Some("native"), &managed, Some("api"), Some(20000), Some(1))
+            .unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::RouteLeaseConflict);
+        database
+            .read(|connection| {
+                let route = crate::ports::ManagedRoute::read(connection, &managed)?.unwrap();
+                assert_eq!(route.domain, "managed");
+                assert!(route.port.is_none());
+                assert_eq!(
+                    route.withdrawal(connection, &managed)?.unwrap().reason,
+                    devcoordinator2_api::results::RouteWithdrawalReason::DomainConflict
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .observed_status(&deployment.deployment_id)
+                .unwrap()
+                .unwrap()
+                .route_port,
+            Some(20002)
         );
         store
             .set_observed_domain(&deployment.deployment_id, None, None, None, None)

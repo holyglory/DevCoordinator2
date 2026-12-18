@@ -2514,6 +2514,7 @@ fn owned_notification(event: &TelegramEvent) -> Option<results::OwnedEvent> {
                 kind: event.kind.clone(),
                 repository_id,
                 deployment_id,
+                route_withdrawal_reason: None,
                 component: event
                     .fields
                     .get("component")

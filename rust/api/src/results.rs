@@ -1875,6 +1875,20 @@ pub struct DeploymentBlocker {
     pub message: String,
 }
 
+/// The safety check that failed at withdrawal time. Verify current conditions separately.
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteWithdrawalReason {
+    DomainConflict,
+    LeaseMismatch,
+    GenerationMismatch,
+    ComponentUnhealthy,
+    RuntimeUnverified,
+    BindingMismatch,
+    PortOwnershipUnverified,
+    ListenerUnreachable,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentReadiness {
@@ -1884,6 +1898,8 @@ pub struct DeploymentReadiness {
     pub pending_apply: Option<bool>,
     #[serde(default)]
     pub source_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_withdrawal_reason: Option<RouteWithdrawalReason>,
     #[serde(default)]
     pub next_actions: Vec<crate::recovery::RecoveryOption>,
     pub blockers: Vec<DeploymentBlocker>,
@@ -3245,6 +3261,8 @@ pub struct DeploymentOwnedEvent {
     pub deployment_id: String,
     pub component: Option<String>,
     pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_withdrawal_reason: Option<RouteWithdrawalReason>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

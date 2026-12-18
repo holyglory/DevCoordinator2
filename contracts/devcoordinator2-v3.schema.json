@@ -45264,6 +45264,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -45406,6 +45416,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -45982,6 +46006,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -46290,6 +46324,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -47020,6 +47068,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -47162,6 +47220,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -47696,6 +47768,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -47838,6 +47920,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -48386,6 +48482,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -48528,6 +48634,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -49076,6 +49196,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -49218,6 +49348,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -49766,6 +49910,16 @@
               "ready": {
                 "type": "boolean"
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "source_state": {
                 "default": "",
                 "type": "string"
@@ -49908,6 +50062,20 @@
               "user_action_required"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -74176,6 +74344,16 @@
                   "null"
                 ]
               },
+              "route_withdrawal_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteWithdrawalReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "state": {
                 "type": [
                   "string",
@@ -74556,6 +74734,20 @@
               "escalation"
             ],
             "type": "object"
+          },
+          "RouteWithdrawalReason": {
+            "description": "The safety check that failed at withdrawal time. Verify current conditions separately.",
+            "enum": [
+              "domain_conflict",
+              "lease_mismatch",
+              "generation_mismatch",
+              "component_unhealthy",
+              "runtime_unverified",
+              "binding_mismatch",
+              "port_ownership_unverified",
+              "listener_unreachable"
+            ],
+            "type": "string"
           },
           "TestOwnedEvent": {
             "additionalProperties": false,
