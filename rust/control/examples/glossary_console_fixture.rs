@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use devcoordinator2_api::{ClientKind, RequestEnvelope};
 use devcoordinator2_control::access::{Caller, RouteAccessSection};
-use devcoordinator2_control::config::Config;
+use devcoordinator2_control::config::{CodexUsageSource, Config};
 use devcoordinator2_control::control_plane::ControlPlane;
 use devcoordinator2_control::daemon::OperationExecutor;
 use devcoordinator2_control::database::{Database, DatabaseConfig};
@@ -57,6 +57,39 @@ fn own_postgres(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// Opt in to one explicitly supplied CLI as the nonroot test user. An
+// inherited capability policy would take precedence over that source.
+fn codex_source() -> Result<CodexUsageSource, Box<dyn std::error::Error>> {
+    let uid = rustix::process::getuid();
+    if uid.is_root()
+        || uid != rustix::process::geteuid()
+        || std::env::var_os("DEVCOORDINATOR2_INSTANCE_ENV").as_deref()
+            != Some(std::ffi::OsStr::new("/dev/null"))
+        || std::env::var_os("DEVCOORDINATOR2_AGENT_CAPABILITY_SOURCES_FILE").is_some()
+    {
+        return Err(
+            "projects-codex requires a nonroot runner with isolated instance policy".into(),
+        );
+    }
+    let mut args = std::env::args_os().skip(3);
+    let executable = PathBuf::from(args.next().ok_or("missing fixture CLI")?);
+    let codex_home = PathBuf::from(args.next().ok_or("missing fixture Codex home")?);
+    if args.next().is_some()
+        || !executable.is_absolute()
+        || !executable.is_file()
+        || !codex_home.is_absolute()
+        || !codex_home.is_dir()
+    {
+        return Err("projects-codex requires an absolute CLI and Codex home".into());
+    }
+    Ok(CodexUsageSource {
+        uid: uid.as_raw(),
+        executable,
+        codex_home,
+        api_socket: None,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(
         std::env::args()
@@ -69,7 +102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = std::env::args().nth(2).as_deref() == Some("tickets");
     let agent_hub = std::env::args().nth(2).as_deref() == Some("agent-hub");
     let projects_native = std::env::args().nth(2).as_deref() == Some("projects-native");
-    let projects = projects_native || std::env::args().nth(2).as_deref() == Some("projects");
+    let projects_codex = std::env::args().nth(2).as_deref() == Some("projects-codex");
+    let codex = projects_codex.then(codex_source).transpose()?;
+    let projects =
+        projects_native || projects_codex || std::env::args().nth(2).as_deref() == Some("projects");
     let _native_guard = if projects_native {
         Some(projects_fixture::NativeFixture::admit(&root)?)
     } else {
@@ -174,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         compose_env_allowlist_file: None,
         compose_env_authorizations: HashSet::new(),
         codex_usage_sources_file: None,
-        codex_usage_sources: Vec::new(),
+        codex_usage_sources: codex.into_iter().collect(),
     };
     let plane = ControlPlane::with_adapters(
         config.clone(),
@@ -229,14 +265,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let catalog_worker = if projects_codex {
+        // Put the first periodic turn well outside the test. The browser's
+        // real settings read must wake the ordinary capability job.
+        database.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO coordinator_maintenance(job_key,due_at_ms,priority)
+                 VALUES('capability-refresh',(extract(epoch FROM clock_timestamp())*1000)::bigint+3600000,0)",
+            )?;
+            Ok(())
+        })?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let scheduler =
+            devcoordinator2_control::maintenance::Scheduler::new(database.clone(), 1, 4)?;
+        let runner = scheduler.clone();
+        let jobs = devcoordinator2_control::maintenance::jobs::periodic(&plane)
+            .into_iter()
+            .filter(|j| j.job.name() == "capability-refresh")
+            .collect();
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let handle = runtime.spawn(async move { runner.serve(jobs, rx).await });
+        Some((runtime, scheduler, shutdown, handle))
+    } else {
+        None
+    };
+
     for line in std::io::stdin().lock().lines() {
         let request: RequestEnvelope = serde_json::from_str(&line?)?;
         let public = request.client.identity.is_some();
         let caller = Caller {
             via_edge: public,
             pid: 1,
-            uid: if public { 999 } else { 1000 },
-            gid: 1000,
+            uid: if public {
+                999
+            } else if projects_codex {
+                rustix::process::getuid().as_raw()
+            } else {
+                1000
+            },
+            gid: if projects_codex && !public {
+                rustix::process::getgid().as_raw()
+            } else {
+                1000
+            },
             client_kind: if public {
                 ClientKind::Edge
             } else {
@@ -328,6 +402,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         writeln!(output, "{response}")?;
         output.flush()?;
+    }
+    if let Some((runtime, scheduler, shutdown, handle)) = catalog_worker {
+        let _ = shutdown.send(true);
+        runtime.block_on(handle)?;
+        scheduler.shutdown_and_join();
     }
     if let (Some(runtime), Some((shutdown, handle, scheduler))) = (&native_runtime, native_worker) {
         let _ = shutdown.send(true);

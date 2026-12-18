@@ -404,10 +404,17 @@ impl ControlPlane {
         )
     }
 
-    pub fn refresh_agent_capabilities(&self) -> Result<(), ProtocolError> {
+    pub(crate) fn agent_capability_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.agent_routing.refresh_signal()
+    }
+
+    pub(crate) fn refresh_agent_capabilities(
+        &self,
+        budget: std::time::Duration,
+    ) -> Result<(), ProtocolError> {
         let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
         self.agent_routing
-            .refresh_capabilities(&self.config, now_ms)
+            .refresh_capabilities(&self.config, now_ms, budget)
     }
 
     fn capture_usage_context(&self, params: &Value, caller: &Caller) {
@@ -986,8 +993,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     )?;
                 }
                 let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
-                self.agent_routing
-                        .settings(p.scope, p.repository_id, p.harness, now_ms)
+                self.agent_routing.get_settings(p, now_ms)
             };
     AgentSettingsSave => {
                 let p: devcoordinator2_api::params::AgentSettingsSave = params;
@@ -1028,6 +1034,9 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
             };
     AgentInstructionCurrent => {
                 let p: devcoordinator2_api::params::AgentInstructionCurrent = params;
+                if let Some(repository_id) = &p.repository_id {
+                    self.repository_by_id(repository_id, false)?;
+                }
                 let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
                 self.agent_routing.instruction(
                     p.repository_id,

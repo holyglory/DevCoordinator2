@@ -1,7 +1,8 @@
 //! Durable harness routing policy and concise current-work instructions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::database::OptionalExtension;
 use devcoordinator2_api::agent_routing::{Action, Capabilities, Role, Rule, RuleInput, Scope};
@@ -9,9 +10,33 @@ use devcoordinator2_api::{ClientKind, ErrorCode, ProtocolError};
 
 use crate::config::Config;
 use crate::database::{Database, DatabaseError};
+use crate::repository::agent_profiles;
 
 const DEFAULT_EXPIRY_MS: u64 = 24 * 60 * 60 * 1000;
 const DISCOVERY_REFRESH_INTERVAL_MS: u64 = 60 * 60 * 1000;
+const DISCOVERY_RETRY_INTERVAL_MS: u64 = 60 * 1000;
+const PROVIDERS: [ClientKind; 2] = [ClientKind::Codex, ClientKind::Antigravity];
+
+#[derive(Default)]
+struct Discovery {
+    pending: VecDeque<ClientKind>,
+    attempts: BTreeMap<&'static str, u64>,
+}
+
+impl Discovery {
+    fn request(&mut self, harness: ClientKind, now_ms: u64) -> bool {
+        if self.pending.contains(&harness)
+            || self
+                .attempts
+                .get(harness_text(harness))
+                .is_some_and(|last| now_ms.saturating_sub(*last) < DISCOVERY_RETRY_INTERVAL_MS)
+        {
+            return false;
+        }
+        self.pending.push_back(harness);
+        true
+    }
+}
 
 const DEFAULT_ROLES: &[(&str, &str)] = &[
     ("ui_design", "UI design"),
@@ -32,16 +57,16 @@ const DEFAULT_ROLES: &[(&str, &str)] = &[
 #[derive(Clone)]
 pub struct AgentRoutingService {
     database: Database,
-    discovery_lock: Arc<Mutex<()>>,
-    last_discovery_attempt_ms: Arc<Mutex<BTreeMap<String, u64>>>,
+    discovery: Arc<Mutex<Discovery>>,
+    refresh_signal: Arc<tokio::sync::Notify>,
 }
 
 impl AgentRoutingService {
     pub fn new(database: Database) -> Result<Self, ProtocolError> {
         let service = Self {
             database,
-            discovery_lock: Arc::new(Mutex::new(())),
-            last_discovery_attempt_ms: Arc::new(Mutex::new(BTreeMap::new())),
+            discovery: Default::default(),
+            refresh_signal: Default::default(),
         };
         service.seed_roles()?;
         Ok(service)
@@ -66,105 +91,80 @@ impl AgentRoutingService {
             .map_err(db_error)
     }
 
-    pub fn ensure_capability(
-        &self,
-        config: &Config,
-        harness: ClientKind,
-        now_ms: u64,
-    ) -> Result<Capabilities, ProtocolError> {
-        let current = self
-            .database
-            .read(move |c| read_capability(c, harness, now_ms))
-            .map_err(db_error)?;
-        if current.reported_at_ms.is_some() && current.fresh {
-            return Ok(current);
-        }
-        let guard = self
-            .discovery_lock
-            .lock()
-            .map_err(|_| invalid("agent capability discovery lock unavailable"))?;
-        let latest = self
-            .database
-            .read(move |c| read_capability(c, harness, now_ms))
-            .map_err(db_error)?;
-        if latest.reported_at_ms.is_some() && latest.fresh {
-            drop(guard);
-            return Ok(latest);
-        }
-        let key = harness_text(harness).to_owned();
-        {
-            let attempts = self
-                .last_discovery_attempt_ms
-                .lock()
-                .map_err(|_| invalid("agent capability discovery state unavailable"))?;
-            if attempts.get(&key).is_some_and(|attempt| {
-                now_ms.saturating_sub(*attempt) < DISCOVERY_REFRESH_INTERVAL_MS
-            }) {
-                drop(guard);
-                return Ok(latest);
-            }
-        }
-        self.last_discovery_attempt_ms
-            .lock()
-            .map_err(|_| invalid("agent capability discovery state unavailable"))?
-            .insert(key.clone(), now_ms);
-        let Ok(discovered) = crate::capability_discovery::discover(config, harness, now_ms) else {
-            drop(guard);
-            return Ok(latest);
-        };
-        self.store_discovered(&discovered, harness_text(harness), now_ms)?;
-        self.last_discovery_attempt_ms
-            .lock()
-            .map_err(|_| invalid("agent capability discovery state unavailable"))?
-            .remove(&key);
-        drop(guard);
-        self.database
-            .read(move |c| read_capability(c, harness, now_ms))
-            .map_err(db_error)
+    pub(crate) fn refresh_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.refresh_signal)
     }
 
-    pub fn refresh_capabilities(&self, config: &Config, now_ms: u64) -> Result<(), ProtocolError> {
-        let _guard = self
-            .discovery_lock
-            .lock()
-            .map_err(|_| invalid("agent capability discovery lock unavailable"))?;
-        for harness in [ClientKind::Codex, ClientKind::Antigravity] {
-            let current = self
-                .database
-                .read(move |c| read_capability(c, harness, now_ms))
-                .map_err(db_error)?;
-            let due = current.reported_at_ms.is_none_or(|reported| {
-                now_ms.saturating_sub(reported) >= DISCOVERY_REFRESH_INTERVAL_MS
-            });
-            if !due {
-                continue;
-            }
-            let key = harness_text(harness).to_owned();
-            let attempted_recently = self
-                .last_discovery_attempt_ms
+    /// Reads only nudge the existing maintenance job. The scheduler owns
+    /// activation, admission and the durable single-worker lease.
+    fn request_refresh(&self, current: &Capabilities, now_ms: u64) {
+        if !current.fresh
+            && PROVIDERS.contains(&current.harness)
+            && self
+                .discovery
                 .lock()
-                .map_err(|_| invalid("agent capability discovery state unavailable"))?
-                .get(&key)
-                .is_some_and(|attempt| {
-                    now_ms.saturating_sub(*attempt) < DISCOVERY_REFRESH_INTERVAL_MS
-                });
-            if attempted_recently {
-                continue;
-            }
-            self.last_discovery_attempt_ms
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request(current.harness, now_ms)
+        {
+            self.refresh_signal.notify_one();
+        }
+    }
+
+    pub(crate) fn refresh_capabilities(
+        &self,
+        config: &Config,
+        now_ms: u64,
+        budget: Duration,
+    ) -> Result<(), ProtocolError> {
+        let start = Instant::now();
+        let reports = self
+            .database
+            .read(|c| {
+                PROVIDERS
+                    .into_iter()
+                    .map(|h| read_capability(c, h, now_ms))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(db_error)?;
+        let harness = {
+            let mut state = self
+                .discovery
                 .lock()
-                .map_err(|_| invalid("agent capability discovery state unavailable"))?
-                .insert(key.clone(), now_ms);
-            if let Ok(discovered) = crate::capability_discovery::discover(config, harness, now_ms) {
-                self.store_discovered(&discovered, harness_text(harness), now_ms)?;
-                self.last_discovery_attempt_ms
-                    .lock()
-                    .map_err(|_| invalid("agent capability discovery state unavailable"))?
-                    .remove(&key);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for current in reports {
+                if !current.fresh
+                    || current.reported_at_ms.is_none_or(|reported| {
+                        now_ms.saturating_sub(reported) >= DISCOVERY_REFRESH_INTERVAL_MS
+                    })
+                {
+                    state.request(current.harness, now_ms);
+                } else {
+                    // A local report may have satisfied the request meanwhile.
+                    state.pending.retain(|h| *h != current.harness);
+                }
             }
-            // Discovery owns an external timeout; one source is the bounded
-            // unit of work for a scheduler turn.
-            break;
+            let Some(harness) = state.pending.pop_front() else {
+                return Ok(());
+            };
+            // Keep the remaining provider ahead of later requests, including
+            // when a slow or unavailable first source is already due again.
+            if !state.pending.is_empty() {
+                self.refresh_signal.notify_one();
+            }
+            state.attempts.insert(harness_text(harness), now_ms);
+            harness
+        };
+        // One external probe per turn. No lock or database connection spans it.
+        let remaining = budget.saturating_sub(start.elapsed());
+        if let Ok(discovered) =
+            crate::capability_discovery::discover(config, harness, now_ms, remaining)
+        {
+            self.store_discovered(&discovered, harness_text(harness), now_ms)?;
+            self.discovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attempts
+                .remove(harness_text(harness));
         }
         Ok(())
     }
@@ -184,10 +184,11 @@ impl AgentRoutingService {
         let harness = harness_text(capabilities.harness);
         let expires_at_ms = capabilities.expires_at_ms;
         let source = source.to_owned();
+        // A report received during discovery wins over the older probe.
         self.database
-            .call(move |c| {
+            .maintenance(move |c| {
                 c.execute(
-                    "INSERT INTO agent_capabilities(harness,models_json,efforts_json,pairs_json,reported_at_ms,expires_at_ms,reported_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(harness) DO UPDATE SET models_json=excluded.models_json,efforts_json=excluded.efforts_json,pairs_json=excluded.pairs_json,reported_at_ms=excluded.reported_at_ms,expires_at_ms=excluded.expires_at_ms,reported_by=excluded.reported_by",
+                    "INSERT INTO agent_capabilities(harness,models_json,efforts_json,pairs_json,reported_at_ms,expires_at_ms,reported_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(harness) DO UPDATE SET models_json=excluded.models_json,efforts_json=excluded.efforts_json,pairs_json=excluded.pairs_json,reported_at_ms=excluded.reported_at_ms,expires_at_ms=excluded.expires_at_ms,reported_by=excluded.reported_by WHERE agent_capabilities.reported_at_ms < EXCLUDED.reported_at_ms",
                     crate::database::params![harness, models_json, efforts_json, pairs_json, now_ms as i64, expires_at_ms.map(|value| value as i64), source],
                 )?;
                 Ok(())
@@ -202,10 +203,41 @@ impl AgentRoutingService {
         harness: ClientKind,
         now_ms: u64,
     ) -> Result<devcoordinator2_api::agent_routing::Settings, ProtocolError> {
-        let repo = normalize_repo(scope, repository_id)?;
-        let repo_for_query = repo.clone();
+        self.get_settings(
+            devcoordinator2_api::params::AgentSettingsGet {
+                scope,
+                repository_id,
+                harness,
+                include_repositories: false,
+                after_repository_id: None,
+            },
+            now_ms,
+        )
+    }
+
+    pub(crate) fn get_settings(
+        &self,
+        input: devcoordinator2_api::params::AgentSettingsGet,
+        now_ms: u64,
+    ) -> Result<devcoordinator2_api::agent_routing::Settings, ProtocolError> {
+        let scope = input.scope;
+        let harness = input.harness;
+        let requested = normalize_repo(scope, input.repository_id)?;
+        if input.after_repository_id.as_ref().is_some_and(|id| {
+            !input.include_repositories
+                || id.is_empty()
+                || id.len() > 128
+                || id.chars().any(char::is_control)
+        }) {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "a repository cursor requires a valid profile page request",
+            ));
+        }
         let harness_text = harness_text(harness);
         let (
+            repo,
+            page,
             roles,
             roles_revision,
             global_rules,
@@ -215,7 +247,23 @@ impl AgentRoutingService {
             capability,
         ) = self
             .database
-            .read(move |c| {
+            .read_transaction(move |c| {
+                c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
+                let repo = if scope == Scope::Repository {
+                    agent_profiles::profile(c, &requested, harness_text)?
+                } else {
+                    requested
+                };
+                let page = input
+                    .include_repositories
+                    .then(|| {
+                        agent_profiles::choices(
+                            c,
+                            input.after_repository_id.as_deref().unwrap_or_default(),
+                            harness_text,
+                        )
+                    })
+                    .transpose()?;
                 let roles = read_roles(c)?;
                 let roles_revision: u32 = c.query_row(
                     "SELECT COALESCE(MAX(revision),0) FROM agent_roles",
@@ -223,13 +271,15 @@ impl AgentRoutingService {
                     |r| r.get(0),
                 )?;
                 let global = read_rules(c, "global", "", harness_text)?;
-                let repository = if repo_for_query.is_empty() {
+                let repository = if repo.is_empty() {
                     None
                 } else {
-                    Some(read_rules(c, "repository", &repo_for_query, harness_text)?)
+                    Some(read_rules(c, "repository", &repo, harness_text)?)
                 };
                 let capability = read_capability(c, harness, now_ms)?;
                 Ok((
+                    repo,
+                    page,
                     roles,
                     roles_revision,
                     global.0,
@@ -240,9 +290,14 @@ impl AgentRoutingService {
                 ))
             })
             .map_err(db_error)?;
+        self.request_refresh(&capability, now_ms);
+        // The global editor owns its rules. A repository inherits both
+        // explicit global rules and the built-in fallback until it saves
+        // an override of its own for that exact role.
+        let inherits_global = scope == Scope::Repository;
         let mut effective = BTreeMap::new();
         for rule in global_rules {
-            effective.insert(rule.role_id.clone(), (rule, true));
+            effective.insert(rule.role_id.clone(), (rule, inherits_global));
         }
         if let Some(repository_rules) = repository_rules {
             for rule in repository_rules {
@@ -285,7 +340,7 @@ impl AgentRoutingService {
                         action: Action::NeverSpawn,
                         model: None,
                         effort: None,
-                        inherited: false,
+                        inherited: inherits_global,
                         stale: false,
                     }
                 }
@@ -305,6 +360,8 @@ impl AgentRoutingService {
             roles,
             rules,
             capabilities: capability,
+            next_repository_id: page.as_ref().and_then(|p| p.next.clone()),
+            repositories: page.map(|p| p.repositories),
         })
     }
 
@@ -316,24 +373,32 @@ impl AgentRoutingService {
     ) -> Result<devcoordinator2_api::agent_routing::Settings, ProtocolError> {
         let repo = normalize_repo(input.scope, input.repository_id)?;
         let harness_text = harness_text(input.harness);
-        let capability = self
-            .database
-            .read(move |c| read_capability(c, input.harness, now_ms))
-            .map_err(db_error)?;
-        validate_rules(&input.rules, &capability, &self.roles()?)?;
+        if input.scope == Scope::Global && input.expected_repository_id.is_some() {
+            return Err(invalid("global settings cannot pin a repository"));
+        }
         let rules_json = serde_json::to_string(&input.rules)
             .map_err(|_| invalid("cannot encode routing rules"))?;
         let scope_text = scope_text(input.scope);
-        let repo_for_write = repo.clone();
+        let repo_for_write = input.expected_repository_id.unwrap_or_else(|| repo.clone());
         let actor = actor.to_owned();
         let now = now_text();
         self.database
-            .transaction(move |tx| {
-                tx.query_row(
-                    "SELECT pg_advisory_xact_lock(hashtextextended('routing:'||$1||':'||$2||':'||$3,0))",
-                    crate::database::params![scope_text, repo_for_write, harness_text],
-                    |_| Ok(()),
-                )?;
+            .transaction(|tx| {
+                // A reset may make a copy start following its root. Serialize
+                // both IDs in a fixed order and re-check the intended target
+                // after waiting, even if the two revisions happen to match.
+                for id in BTreeSet::from([&repo, &repo_for_write]) {
+                    tx.query_row(
+                        "SELECT pg_advisory_xact_lock(hashtextextended('routing:'||$1||':'||$2||':'||$3,0))",
+                        crate::database::params![scope_text, id, harness_text],
+                        |_| Ok(()),
+                    )?;
+                }
+                if input.scope == Scope::Repository
+                    && agent_profiles::profile(tx, &repo, harness_text)? != repo_for_write
+                {
+                    return Err(invalid("reload agent settings because the repository profile changed").into());
+                }
                 let current: Option<u32> = tx
                     .query_row(
                         "SELECT revision FROM agent_routing_settings WHERE scope=$1 AND repository_id=$2 AND harness=$3",
@@ -344,7 +409,10 @@ impl AgentRoutingService {
                 if current.unwrap_or(0) != input.expected_revision {
                     return Err(invalid("agent settings revision conflict").into());
                 }
-                let revision = input.expected_revision + 1;
+                let capability = read_capability(tx, input.harness, now_ms)?;
+                validate_rules(&input.rules, &capability, &read_roles(tx)?)?;
+                let revision = input.expected_revision.checked_add(1)
+                    .ok_or_else(|| invalid("agent settings revision limit reached"))?;
                 tx.execute(
                     "INSERT INTO agent_routing_settings(scope,repository_id,harness,revision,rules_json,updated_at,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(scope,repository_id,harness) DO UPDATE SET revision=excluded.revision,rules_json=excluded.rules_json,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
                     crate::database::params![scope_text, repo_for_write, harness_text, revision, rules_json, now, actor],
@@ -459,26 +527,22 @@ impl AgentRoutingService {
         effort: Option<String>,
         now_ms: u64,
     ) -> Result<devcoordinator2_api::results::AgentInstruction, ProtocolError> {
-        let settings = self
-            .settings(Scope::Repository, repository_id.clone(), harness, now_ms)
-            .or_else(|_| self.settings(Scope::Global, None, harness, now_ms))?;
+        let scope = if repository_id.is_some() {
+            Scope::Repository
+        } else {
+            Scope::Global
+        };
+        let settings = self.settings(scope, repository_id.clone(), harness, now_ms)?;
         let current_model = model;
         let current_effort = effort;
         let mut assignments = Vec::new();
-        for role in &settings.roles {
+        for role in settings.roles.iter().filter(|role| !role.retired) {
             let rule = settings
                 .rules
                 .iter()
                 .find(|r| r.role_id == role.role_id)
                 .cloned()
-                .unwrap_or(Rule {
-                    role_id: role.role_id.clone(),
-                    action: Action::NeverSpawn,
-                    model: None,
-                    effort: None,
-                    inherited: false,
-                    stale: false,
-                });
+                .ok_or_else(|| invalid("active agent role has no effective rule"))?;
             let (resolved, reason) = match rule.action {
                 Action::NeverSpawn => (true, Some("owned".to_owned())),
                 Action::AlwaysSpawn => (true, Some("spawn".to_owned())),
@@ -835,6 +899,7 @@ mod tests {
                 devcoordinator2_api::params::AgentSettingsSave {
                     scope: Scope::Global,
                     repository_id: None,
+                    expected_repository_id: None,
                     harness: ClientKind::Codex,
                     expected_revision: 0,
                     rules: vec![RuleInput {
@@ -878,6 +943,7 @@ mod tests {
                 devcoordinator2_api::params::AgentSettingsSave {
                     scope: Scope::Global,
                     repository_id: None,
+                    expected_repository_id: None,
                     harness: ClientKind::Codex,
                     expected_revision: 0,
                     rules: vec![RuleInput {
@@ -921,6 +987,7 @@ mod tests {
                 devcoordinator2_api::params::AgentSettingsSave {
                     scope: Scope::Global,
                     repository_id: None,
+                    expected_repository_id: None,
                     harness: ClientKind::Codex,
                     expected_revision: 0,
                     rules: vec![RuleInput {
@@ -954,6 +1021,7 @@ mod tests {
             devcoordinator2_api::params::AgentSettingsSave {
                 scope: Scope::Global,
                 repository_id: None,
+                expected_repository_id: None,
                 harness: ClientKind::Codex,
                 expected_revision: 0,
                 rules: vec![],
@@ -988,18 +1056,23 @@ mod tests {
             crate::database::Database::open(temp.path().join("authority.sqlite3")).unwrap(),
         )
         .unwrap();
-        let first = service
-            .ensure_capability(&config, ClientKind::Codex, 1_000)
-            .unwrap();
+        let refresh = |now| {
+            service
+                .refresh_capabilities(&config, now, Duration::from_secs(10))
+                .unwrap();
+            service
+                .settings(Scope::Global, None, ClientKind::Codex, now)
+                .unwrap()
+                .capabilities
+        };
+        let first = refresh(1_000);
         assert!(first.fresh);
         assert_eq!(first.models, vec!["fixture-model"]);
         assert_eq!(first.efforts, vec!["high"]);
         assert_eq!(first.pairs.len(), 1);
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "1");
 
-        let cached = service
-            .ensure_capability(&config, ClientKind::Codex, 1_001)
-            .unwrap();
+        let cached = refresh(1_001);
         assert!(cached.fresh);
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "1");
         let saved = service
@@ -1007,6 +1080,7 @@ mod tests {
                 devcoordinator2_api::params::AgentSettingsSave {
                     scope: Scope::Global,
                     repository_id: None,
+                    expected_repository_id: None,
                     harness: ClientKind::Codex,
                     expected_revision: 0,
                     rules: vec![RuleInput {
@@ -1038,9 +1112,7 @@ mod tests {
             r#"{"models":[{"slug":"fixture-next","visibility":"list","supported_reasoning_levels":[{"effort":"max"}]}]}"#,
         )
         .unwrap();
-        let refreshed = service
-            .ensure_capability(&config, ClientKind::Codex, 1_000 + DEFAULT_EXPIRY_MS + 1)
-            .unwrap();
+        let refreshed = refresh(1_000 + DEFAULT_EXPIRY_MS + 1);
         assert!(refreshed.fresh);
         assert_eq!(refreshed.models, vec!["fixture-next"]);
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "2");
@@ -1065,6 +1137,7 @@ mod tests {
                 devcoordinator2_api::params::AgentSettingsSave {
                     scope: Scope::Global,
                     repository_id: None,
+                    expected_repository_id: None,
                     harness: ClientKind::Codex,
                     expected_revision: saved.revision,
                     rules: vec![RuleInput {
@@ -1109,12 +1182,33 @@ mod tests {
             crate::database::Database::open(temp.path().join("authority.sqlite3")).unwrap(),
         )
         .unwrap();
-        let capabilities = service
-            .ensure_capability(&config, ClientKind::Codex, 2_000)
+        let budget = Duration::from_secs(10);
+        service
+            .refresh_capabilities(&config, 2_000, budget)
             .unwrap();
+        let capabilities = service
+            .settings(Scope::Global, None, ClientKind::Codex, 2_000)
+            .unwrap()
+            .capabilities;
         assert!(!capabilities.fresh);
         assert!(capabilities.models.is_empty());
         assert!(capabilities.pairs.is_empty());
+        // Both provider slots remain due after a long, busy maintenance
+        // interval. A failing first source must not starve the second one.
+        service
+            .refresh_capabilities(&config, 2_000 + DISCOVERY_REFRESH_INTERVAL_MS, budget)
+            .unwrap();
+        service
+            .refresh_capabilities(&config, 2_000 + 2 * DISCOVERY_REFRESH_INTERVAL_MS, budget)
+            .unwrap();
+        assert!(
+            service
+                .discovery
+                .lock()
+                .unwrap()
+                .attempts
+                .contains_key("antigravity")
+        );
     }
 
     #[test]
@@ -1136,8 +1230,13 @@ mod tests {
             std::path::PathBuf::from(home).join(".codex"),
             executable,
         );
-        let capabilities = crate::capability_discovery::discover(&config, ClientKind::Codex, 3_000)
-            .expect("installed Codex debug models catalog should be readable");
+        let capabilities = crate::capability_discovery::discover(
+            &config,
+            ClientKind::Codex,
+            3_000,
+            Duration::from_secs(10),
+        )
+        .expect("installed Codex debug models catalog should be readable");
         assert!(capabilities.fresh);
         assert!(!capabilities.models.is_empty());
         assert!(!capabilities.efforts.is_empty());

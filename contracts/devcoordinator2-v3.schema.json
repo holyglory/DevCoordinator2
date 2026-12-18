@@ -1211,8 +1211,21 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "after_repository_id": {
+            "description": "Resume at the cursor from the preceding profile page.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "harness": {
             "$ref": "#/$defs/ClientKind"
+          },
+          "include_repositories": {
+            "description": "Include a bounded page of active profiles for the selected harness.",
+            "type": "boolean"
           },
           "repository_id": {
             "default": null,
@@ -1260,8 +1273,21 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "after_repository_id": {
+                "description": "Resume at the cursor from the preceding profile page.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "harness": {
                 "$ref": "#/$defs/ClientKind"
+              },
+              "include_repositories": {
+                "description": "Include a bounded page of active profiles for the selected harness.",
+                "type": "boolean"
               },
               "repository_id": {
                 "default": null,
@@ -1378,6 +1404,33 @@
             ],
             "type": "object"
           },
+          "RepositoryChoice": {
+            "additionalProperties": false,
+            "properties": {
+              "display_name": {
+                "type": "string"
+              },
+              "independent_override": {
+                "description": "An existing profile is kept separate until its exact rules are cleared.",
+                "type": "boolean"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "source_repository_id": {
+                "description": "The active source whose rules will apply after clearing this exception.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "repository_id",
+              "display_name"
+            ],
+            "type": "object"
+          },
           "Role": {
             "additionalProperties": false,
             "properties": {
@@ -1457,6 +1510,21 @@
           },
           "harness": {
             "$ref": "#/$defs/ClientKind"
+          },
+          "next_repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/$defs/RepositoryChoice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "repository_id": {
             "type": [
@@ -1588,6 +1656,13 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "expected_repository_id": {
+            "description": "Pin the resolved settings repository when saving through a copy.\nIf omitted, the requested repository must still own its own profile.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expected_revision": {
             "format": "uint32",
             "minimum": 0,
@@ -1689,6 +1764,13 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
+              "expected_repository_id": {
+                "description": "Pin the resolved settings repository when saving through a copy.\nIf omitted, the requested repository must still own its own profile.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "expected_revision": {
                 "format": "uint32",
                 "minimum": 0,
@@ -1821,6 +1903,33 @@
             ],
             "type": "object"
           },
+          "RepositoryChoice": {
+            "additionalProperties": false,
+            "properties": {
+              "display_name": {
+                "type": "string"
+              },
+              "independent_override": {
+                "description": "An existing profile is kept separate until its exact rules are cleared.",
+                "type": "boolean"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "source_repository_id": {
+                "description": "The active source whose rules will apply after clearing this exception.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "repository_id",
+              "display_name"
+            ],
+            "type": "object"
+          },
           "Role": {
             "additionalProperties": false,
             "properties": {
@@ -1900,6 +2009,21 @@
           },
           "harness": {
             "$ref": "#/$defs/ClientKind"
+          },
+          "next_repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/$defs/RepositoryChoice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "repository_id": {
             "type": [

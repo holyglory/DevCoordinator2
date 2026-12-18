@@ -1895,6 +1895,13 @@ pub struct AgentSettingsGet {
     #[serde(default)]
     pub repository_id: Option<String>,
     pub harness: crate::ClientKind,
+    /// Include a bounded page of active profiles for the selected harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_repositories: bool,
+    /// Resume at the cursor from the preceding profile page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub after_repository_id: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -1904,6 +1911,10 @@ pub struct AgentSettingsSave {
     #[serde(default)]
     pub repository_id: Option<String>,
     pub harness: crate::ClientKind,
+    /// Pin the resolved settings repository when saving through a copy.
+    /// If omitted, the requested repository must still own its own profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_repository_id: Option<String>,
     pub expected_revision: u32,
     #[schemars(length(max = 128))]
     pub rules: Vec<crate::agent_routing::RuleInput>,
