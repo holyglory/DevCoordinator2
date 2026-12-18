@@ -288,6 +288,7 @@
   "agent_administration": "Διαχείριση",
   "agent_settings": "Ρυθμίσεις πρακτόρων",
   "agent_configure_routing": "Ορίστε πώς κάθε περιβάλλον εκτέλεσης κατανέμει την εργασία στους πράκτορες που ξεκινά.",
+  "agent_switch_provider": "Μετά την αποθήκευση, ο πράκτορας του Telegram θα χρησιμοποιεί το {provider}.",
   "agent_administrator_only": "Μόνο για διαχειριστές",
   "agent_scope": "Πεδίο εφαρμογής",
   "agent_global_defaults": "Γενικές προεπιλογές",
