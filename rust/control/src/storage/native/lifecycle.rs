@@ -1478,6 +1478,14 @@ fn git_state_probed(
     remote_heads.sort_unstable();
     remote_heads.dedup();
     let remote_roots = AncestryRoots::observe(probe, path, &remote_heads, context)?;
+    #[cfg(test)]
+    if let Some(target) = context
+        .checkout_removals
+        .values()
+        .find(|t| t.binding.path == *path)
+    {
+        checkout_step(target, CheckoutStep::GitObserved);
+    }
     let mut merge_commit = None;
     let mut integrated = false;
     if let (Some(proof), Some(url), Some(branch)) =

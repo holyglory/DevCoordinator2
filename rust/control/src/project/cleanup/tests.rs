@@ -2117,6 +2117,73 @@ fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
 
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for case in ["missing", "rewind", "arriving"] {
+        let fixture = CheckoutFixture::new();
+        let second = add_second_checkout(&fixture);
+        let root = &fixture.fixture.repository;
+        let outside = fixture.fixture._temporary.path().join("publisher");
+        git(root, &["commit", "-q", "--allow-empty", "-m", "preserved"]);
+        git(root, &["push", "-q", "origin", "main"]);
+        let origin = git(root, &["remote", "get-url", "origin"]);
+        git(root, &["clone", "-q", &origin, outside.to_str().unwrap()]);
+        let plan = review_siblings(&fixture);
+        assert!(plan.ready && !plan.requires_approval && !plan.atomic);
+        let fetch = root.clone();
+        let prior = fixture.checkout.clone();
+        CHECKOUT_MUTATION.set(Some((
+            "second-checkout",
+            CheckoutStep::BeforeGuard,
+            Box::new(move || {
+                assert!(!prior.exists());
+                if case == "rewind" {
+                    git(
+                        &outside,
+                        &["push", "-q", "origin", "+HEAD~:refs/heads/main"],
+                    );
+                } else {
+                    git(
+                        &outside,
+                        &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+                    );
+                    git(&outside, &["push", "-q", "origin", "main"]);
+                }
+                if case == "arriving" {
+                    // Simulate the independent developer's fetch completing
+                    // after the worker observed an unavailable remote tip.
+                    CHECKOUT_MUTATION.set(Some((
+                        "second-checkout",
+                        CheckoutStep::GitObserved,
+                        Box::new(move || {
+                            git(&fetch, &["fetch", "-q", "origin", "main"]);
+                        }),
+                    )));
+                }
+            }),
+        )));
+        let result = fixture.execute(fixture.start(&plan, None));
+        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_eq!(result.job.receipts.len(), 2);
+        assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
+        assert!(root.join("source.txt").is_file() && outside.is_dir());
+        if case == "arriving" {
+            assert!(result.targets[1].fully_removed, "{:?}", result.job);
+            assert!(result.targets[1].receipt_id.is_some());
+            assert!(!second.exists());
+        } else {
+            assert!(second.join("source.txt").is_file());
+            assert!(!result.targets[1].fully_removed && result.targets[1].receipt_id.is_none());
+            assert_eq!(
+                result.job.receipts[1].code.as_deref(),
+                Some("checkout_git_changed")
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn reviewed_batch_rechecks_an_advance_after_the_first_receipt() {
     use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
     for change in ["ordinary", "selected", "new_ref", "after_unlink"] {

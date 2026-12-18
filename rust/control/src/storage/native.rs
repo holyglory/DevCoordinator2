@@ -1078,6 +1078,7 @@ pub(super) fn git_bytes_with_stderr(
 pub(crate) enum CheckoutStep {
     BeforeGuard,
     BeforeIntent,
+    GitObserved,
     FinalCheck,
     FilesRemoved,
 }

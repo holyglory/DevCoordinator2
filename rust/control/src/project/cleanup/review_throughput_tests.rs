@@ -538,7 +538,12 @@ fn late_project_edit_rechecks_only_the_unstarted_checkout() {
                 fresh.project_revision,
                 if case == "expired" { 1 } else { 2 }
             );
-            assert_eq!(fresh.targets, plan.targets[1..]);
+            let original = plan
+                .targets
+                .iter()
+                .find(|t| t.worktree_id == "feature-checkout")
+                .unwrap();
+            assert_eq!(&fresh.targets, std::slice::from_ref(original));
             assert!(fresh.ready && !fresh.requires_approval);
         } else {
             assert!(result.job.refreshed_plan_ids.is_empty());
