@@ -961,7 +961,7 @@ pub(super) fn cancellation_receipts(world: &mut World) -> Result<(), String> {
         .ok_or("repository missing")?
         .to_owned();
     data(&world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":"Cancellation fixture","path":world.repo.join("cache"),"kind":"dependency_cache"}))?)?;
-    let inventory = scanned(world, &repo, "cancellation-inventory")?;
+    let inventory = adoption_inventory(world, &repo, "cancellation-inventory")?;
     let ids = inventory["artifacts"]
         .as_array()
         .ok_or("cancellation artifacts missing")?
@@ -1150,7 +1150,7 @@ pub(super) fn shared_alias_protection(world: &mut World) -> Result<(), String> {
     ] {
         data(&world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":label,"path":path,"kind":"dependency_cache"}))?)?;
     }
-    let inventory = scanned(world, &repo, "shared-aliases")?;
+    let inventory = adoption_inventory(world, &repo, "shared-aliases")?;
     let rows = inventory["artifacts"]
         .as_array()
         .unwrap()
@@ -2003,7 +2003,7 @@ pub(super) fn wait_pending_scans(world: &World) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn complete_scan(world: &World, repo: &str, key: &str) -> Result<(), String> {
+fn complete_scan(world: &World, repo: &str, key: &str) -> Result<(), String> {
     let scan = world.call(
         "storage.scan",
         json!({"repository_id":repo,"idempotency_key":key}),
@@ -2027,7 +2027,20 @@ pub(super) fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, Str
     inventory(world, repo)
 }
 
-pub(super) fn inventory(world: &World, repo: &str) -> Result<Value, String> {
+// A scan requested by registration may start during the explicit scan.
+// Take the approval snapshot after both. The ordering scenarios elsewhere
+// intentionally keep their scans concurrent.
+pub(super) fn adoption_inventory(
+    world: &World,
+    repository: &str,
+    key: &str,
+) -> Result<Value, String> {
+    complete_scan(world, repository, key)?;
+    wait_pending_scans(world)?;
+    inventory(world, repository)
+}
+
+fn inventory(world: &World, repo: &str) -> Result<Value, String> {
     let inventory = world.call(
         "storage.inventory",
         json!({"repository_id":repo,"limit":100}),
@@ -2099,7 +2112,7 @@ pub(super) fn automatic_policy_boundaries(world: &mut World) -> Result<(), Strin
     world.write_owned("retired/data/output", vec![51u8; 16384])?;
     data(&world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":"Policy cache","path":world.repo.join("cache"),"kind":"dependency_cache"}))?)?;
     data(&world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":"Retired data","path":world.repo.join("retired"),"kind":"unknown"}))?)?;
-    let inventory = scanned(world, &repo, "policy-initial")?;
+    let inventory = adoption_inventory(world, &repo, "policy-initial")?;
     let rows = inventory["artifacts"]
         .as_array()
         .ok_or("policy rows missing")?;
@@ -3114,7 +3127,7 @@ pub(super) fn worktrees_and_backup_floor(world: &mut World) -> Result<(), String
     world.write_owned("backups/invalid/data", "damaged backup")?;
     world.write_owned("backups/invalid/backup-manifest.json",json!({"lineage":"fixture-database","created_at_ms":now,"files":[{"file":"data","sha256":"0".repeat(64)}]}).to_string())?;
     data(&world.call("storage.roots.set",json!({"repository_id":repo,"expected_revision":0,"label":"Recovery generations","path":world.repo.join("backups"),"kind":"backup"}))?)?;
-    let inventory = scanned(world, &repo, "worktree-and-backup-inventory")?;
+    let inventory = adoption_inventory(world, &repo, "worktree-and-backup-inventory")?;
     let rows = inventory["artifacts"]
         .as_array()
         .ok_or("storage inventory missing")?;

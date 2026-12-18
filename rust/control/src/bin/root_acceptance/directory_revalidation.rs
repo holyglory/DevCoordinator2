@@ -32,7 +32,8 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         }),
     )?)?
     .clone();
-    let inventory = adoption_inventory(world, &repository, "neutral-staging-initial")?;
+    let inventory =
+        super::storage_cases::adoption_inventory(world, &repository, "neutral-staging-initial")?;
     let rows = inventory["artifacts"]
         .as_array()
         .ok_or("directory rows missing")?;
@@ -363,15 +364,6 @@ mod hardlinks;
 
 #[path = "directory_revalidation/repository_dependencies.rs"]
 mod repository_dependencies;
-
-// A scan requested by registration may start during the explicit scan.
-// Take the approval snapshot after both. The ordering scenarios elsewhere
-// intentionally keep their scans concurrent.
-fn adoption_inventory(world: &World, repository: &str, key: &str) -> Result<Value, String> {
-    super::storage_cases::complete_scan(world, repository, key)?;
-    super::storage_cases::wait_pending_scans(world)?;
-    super::storage_cases::inventory(world, repository)
-}
 
 pub(super) fn internal_hardlinks(world: &mut World) -> Result<(), String> {
     hardlinks::run(world)

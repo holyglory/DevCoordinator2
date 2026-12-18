@@ -151,7 +151,7 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         "retained destination aliases the source"
     );
     data(&world.call("storage.roots.set", json!({"repository_id":repository,"expected_revision":0,"label":"Reviewed generated hardlink fixture","path":staging,"kind":"unknown"}))?)?;
-    let inventory = super::adoption_inventory(
+    let inventory = super::super::storage_cases::adoption_inventory(
         world,
         repository.as_str().ok_or("repository missing")?,
         "closed-hardlink-initial",
