@@ -837,9 +837,42 @@ fn load_job_optional(
     id: Option<&str>,
     key: Option<(&str, &str)>,
 ) -> Result<Option<api::Job>, DatabaseError> {
-    let row=c.query_row("SELECT job_id,project_id,kind,state,queued_at,started_at,finished_at,error,revision,result_json::text FROM project_jobs WHERE project_id=$1 AND ($2::text IS NULL OR job_id=$2) AND ($3::text IS NULL OR (idempotency_key=$3 AND kind=$4)) ORDER BY queued_at DESC LIMIT 1",params![project,id,key.map(|k|k.0),key.map(|k|k.1)],|r|Ok((api::Job{job_id:r.get(0)?,project_id:r.get(1)?,kind:r.get(2)?,state:r.get(3)?,queued_at:r.get(4)?,started_at:r.get(5)?,finished_at:r.get(6)?,error:r.get(7)?,revision:r.get(8)?,retirement:None},r.get::<_,Option<String>>(9)?))).optional()?;
-    row.map(|(mut job, result)| {
+    // Older workers wrote a terminal retry instruction at the first failure.
+    // Keep that evidence for completion, including across duplicate admissions.
+    let row = c
+        .query_row(
+            "SELECT job_id,project_id,kind,state,queued_at,started_at,finished_at,
+                CASE WHEN kind='refresh' AND state IN ('queued','running') THEN NULL ELSE error END,
+                revision,result_json::text,
+                CASE WHEN kind='refresh' THEN (cursor::jsonb->'progress')::text END
+         FROM project_jobs WHERE project_id=$1 AND ($2::text IS NULL OR job_id=$2)
+           AND ($3::text IS NULL OR (idempotency_key=$3 AND kind=$4))
+         ORDER BY queued_at DESC LIMIT 1",
+            params![project, id, key.map(|k| k.0), key.map(|k| k.1)],
+            |r| {
+                Ok((
+                    api::Job {
+                        job_id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        kind: r.get(2)?,
+                        state: r.get(3)?,
+                        queued_at: r.get(4)?,
+                        started_at: r.get(5)?,
+                        finished_at: r.get(6)?,
+                        error: r.get(7)?,
+                        revision: r.get(8)?,
+                        retirement: None,
+                        refresh_progress: None,
+                    },
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(mut job, result, progress)| {
         job.retirement = result.as_deref().map(from_json).transpose()?;
+        job.refresh_progress = progress.as_deref().map(from_json).transpose()?;
         Ok(job)
     })
     .transpose()

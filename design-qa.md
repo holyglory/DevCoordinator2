@@ -1698,3 +1698,42 @@ The tracked Console file manifest has SHA-256
 `ee0759977df8e1aeab4fa1ffacf2f33f134dd5d49759c20d37968c6993fc6537`.
 
 Isolated Product Design comparison final result: passed
+
+### Current branches during checkout inspection
+
+In Copies, a refresh used to leave the displayed branch at an old commit
+until every checkout had been inspected. A partial result could leave the
+old commit on screen indefinitely. The Git and PostgreSQL scenario now
+checks that the new commit appears during a slow inspection. After a
+partial result, successful updates remain visible alongside the error.
+Retry starts a new refresh. The selected branch, search and unsaved editor
+survive the update. The new test waits for inspection to finish before
+asserting whether the checkout is dirty.
+
+Review `audit-dc2-refresh-20261218-a1` covered 194 successful runs with
+1,046 viewport and full-page pairs and 16 supplemental Storage captures.
+Two timing failures led to a complete rerun of the 15 general suites.
+The fifth full Agent Hub attempt met the original limits. Earlier failures
+remain available for diagnosis. All 40 Explorer interactions passed.
+The comparison used the same five selected designs as the previous review.
+The table identifies fresh captures by their SHA-256 prefixes.
+
+| Journey | Captures | Observations |
+| --- | --- | --- |
+| Atlas and Sketches | `32ef2d8a30f5`, `c24758bf434a`, phone `8163c43719cc` | The 247 px rail and directory align with the design. Search and Details share a line below the input on phones. |
+| Copies during refresh | `4cb1858e7a6b`, `49397c177af5` | The clock-divider row connects to its one active copy. Show commits opens three rows. The refresh message and remote verification state stay distinct. The taller directory puts details below the initial view. |
+| Storage inspection | `b73adeead703` | The focused volume appears above the five-volume total. Both protected databases and uncertain backing data remain outside the selection. |
+| Seven days of Performance | `b1d5d034fad1`, `b86a1fd3d101` | The compact controls, two charts and six rows fit. The focused period shows 6,400,000 input tokens, 640,000 cached tokens and unavailable prices. |
+| Release checks room | `dd5b5485bba1` | All five messages, the two-of-four acknowledgement, results PDF and composer fit beside the list of 27 rooms. |
+
+No P0, P1 or P2 findings remain. The repeated History heading and
+uneven Exact values link spacing remain P3. The same fixture, language
+and privacy limits apply. The shared Console and installed source
+require separate live checks.
+
+The evidence for `p4cae4d0093c8905e` has SHA-256
+`679095c5b9997f5477adc08b68cd1c17dabf95becdff4ee79992faca22b32793`.
+The tracked Console file manifest has SHA-256
+`ef2ca975f7eb6ef4ca931b456a017f2d9cdf331a71a14c340ea520dfad8ae71f`.
+
+Isolated Product Design comparison final result: passed

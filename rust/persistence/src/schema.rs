@@ -151,6 +151,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "storage_history_lookup",
         include_str!("../migrations/0029_storage_history_lookup.sql"),
     ),
+    (
+        30,
+        "checkout_storage_paths",
+        include_str!("../migrations/0030_checkout_storage_paths.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

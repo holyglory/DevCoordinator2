@@ -12,15 +12,28 @@ GitHub observation. A failed refresh leaves the last successful observation
 visible with its age and failure. Unknown space and remote preservation remain
 unknown rather than appearing as zero bytes or a successful backup.
 
-A local refresh publishes the complete Git branch and checkout list before
-inspecting individual copies. Each copy's storage limit applies to its own
-files and associated outputs. An unavailable copy remains protected while
-other copies finish. For a partial result, check the first failed observation
-in `project.job.status` and the error on each affected source. Resolve the
-reported access, registration or inventory problem and retry
-`project.refresh` with a new `idempotency_key`. If a local branch moves
-before its commit history is refreshed, update the project inventory first
-and then request the history again.
+Refresh first publishes the branch and checkout lists for all authorized
+repositories. Explorer reads the first available inventory and checks again
+when all inventories have been attempted. It keeps the refresh indicator
+visible while the worker inspects individual copies and contacts GitHub.
+You can read a new branch head during inspection. A missing cleanliness or
+remote observation is still unknown.
+
+Each copy's storage limit applies to its own files and associated outputs.
+The worker checks the full owner, path and identity of the selected outputs.
+It also checks explicit external links and unbound nested outputs. A stale
+association or changed Git head leaves the affected copy unverified. A slow
+Git status gets one more attempt on a later worker turn. Follow the same
+job while it runs.
+
+Explorer reloads successful observations even when another check fails.
+A partial result keeps the previous project-wide update time. Check the first
+failure in `project.job.status` and the error on each affected source. Resolve
+the reported access, registration or inventory problem, then choose **Retry**
+or request `project.refresh` with a new `idempotency_key`. If a local branch
+moves before its commit history is refreshed, update the project inventory
+first and then request the history again. See the [refresh progress
+fields](contract-commands.md#projectrefresh--projectjobstatus).
 
 Independent projects take turns on the existing refresh worker. A long
 history scan yields after each bounded step so another project's inventory
