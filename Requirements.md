@@ -122,12 +122,18 @@ not contradict them.
   and never reconnects or resurrects work
   (DC2-2026-09-01-UPGRADE-TEST-DRAIN,
   DC2-2026-09-01-TRUSTED-LIVE-CHECKOUT).
-- **REQ-TEST-16** (2026-09-02, done): Host-wide Auto capacity begins at
-  twice the online logical CPU count and remains stable during one workload
-  epoch. After an epoch containing a run of at least ten minutes, it increases
-  25% when admission was saturated for at least half the samples and CPU and
-  memory p95 were both below 90%; it decreases 25% when CPU or memory stayed at
-  or above 98% for four 15-second samples spanning at least 45 seconds. Memory
+- **REQ-TEST-16** (2026-12-18, done): Host-wide Auto capacity begins at
+  twice the available logical CPU count and retains learned capacity on restart.
+  When local checks wait behind the learned limit, two consecutive 15-second
+  observations of spare CPU and safe memory allow more checks immediately.
+  Grow by up to the number of idle logical CPUs, at least one when below 98%,
+  at most doubling and never exceeding demand or the administrator maximum.
+  After a ten-minute workload epoch, capacity can still increase 25% with
+  saturation in at least half the samples and CPU and memory p95 below 90%.
+  CPU pressure requires at least three continuous minutes at or above 98%.
+  A gap in sampling or a lower reading breaks that interval. Short peaks do
+  not count against future learning. Sustained pressure marks a ten-minute
+  epoch for a 25% reduction. Memory
   uses `MemAvailable`. Sustained CPU pressure pauses new grants without killing
   active work until two samples put both measures below 95%. A host memory
   emergency (available memory at or below 10%) immediately pauses grants and
