@@ -141,7 +141,7 @@ impl AgentHubService {
             .database
             .read(|db| {
                 Ok(db.query_row(
-                    "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent' AND state!='unregistered'",
+                    "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent' AND space='private' AND token_hash='local-runtime' AND state='active'",
                     [],
                     |row| row.get::<_, String>(0),
                 )
@@ -155,18 +155,17 @@ impl AgentHubService {
             let now = now_text()?;
             let expiry = timestamp_after(365 * 24 * 60 * 60)?;
             let id_for_insert = id.clone();
-            let inserted = self.database.transaction(move |tx| {
+            self.database.transaction(move |tx| {
                 tx.execute(
                     "INSERT INTO agent_hub_agents(agent_id,handle,space,display_name,repository_label,domain_label,current_subject,capabilities_json,token_hash,callback_url,callback_secret,state,lease_expires_at,created_at,last_seen_at) VALUES($1,'devcoordinator-telegram-agent','private','DevCoordinator Telegram Agent','DevCoordinator2',NULL,'telegram relay','[\"telegram\",\"runtime\"]','local-runtime',NULL,NULL,'active',$2,$3,$3) ON CONFLICT(handle) DO NOTHING",
                     crate::database::params![id_for_insert, expiry, now],
                 )?;
                 Ok(())
             }).map_err(database_error)?;
-            let _ = inserted;
             self.database
                 .read(|db| {
                     Ok(db.query_row(
-                        "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent' AND state!='unregistered'",
+                        "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent' AND space='private' AND token_hash='local-runtime' AND state='active'",
                         [],
                         |row| row.get::<_, String>(0),
                     )
@@ -185,47 +184,8 @@ impl AgentHubService {
         after: Option<&str>,
         limit: u16,
     ) -> Result<api::ReceiveResult, ProtocolError> {
-        // The relay is a daemon-owned private participant.  Add it to every
-        // currently active private room before reading so agents can forward
-        // through the relay without having to know or manage its identity.
-        // This is idempotent and also repairs membership after a room was
-        // created while the daemon was restarting.
-        let relay_id = agent_id.to_owned();
-        let now = now_text()?;
-        self.database
-            .transaction(move |tx| {
-                tx.execute(
-                    "INSERT INTO agent_hub_room_members(room_id,agent_id,joined_at) SELECT r.room_id,$1,$2 FROM agent_hub_rooms r WHERE r.space='private' AND r.archived_at IS NULL ON CONFLICT(room_id,agent_id) DO NOTHING",
-                    crate::database::params![relay_id, now],
-                )?;
-                Ok(())
-            })
-            .map_err(database_error)?;
+        // Only a private room that explicitly invited the relay can forward.
         self.receive_for(agent_id, room_id, after, limit, true)
-    }
-
-    pub fn local_runtime_ack(
-        &self,
-        agent_id: &str,
-        delivery_ids: &[String],
-    ) -> Result<(), ProtocolError> {
-        if delivery_ids.len() > 100 {
-            return Err(invalid("at most 100 deliveries may be acknowledged"));
-        }
-        let now = now_text()?;
-        let agent_id = agent_id.to_owned();
-        let ids = delivery_ids.to_vec();
-        self.database
-            .transaction(move |tx| {
-                for id in ids {
-                    tx.execute(
-                        "UPDATE agent_hub_deliveries SET acknowledged_at=$1 WHERE delivery_id=$2 AND recipient_agent_id=$3",
-                        crate::database::params![now, id, agent_id],
-                    )?;
-                }
-                Ok(())
-            })
-            .map_err(database_error)
     }
 
     pub fn local_runtime_send(
@@ -236,6 +196,9 @@ impl AgentHubService {
         client_message_id: Option<&str>,
     ) -> Result<api::Message, ProtocolError> {
         let agent = self.agent_profile_row(agent_id)?;
+        if agent.space != api::Space::Private || agent.token_hash != "local-runtime" {
+            return Err(denied());
+        }
         self.send_inner(Some(&agent), None, room_id, body, &[], client_message_id)
     }
 
@@ -976,7 +939,7 @@ impl AgentHubService {
             .transaction(move |tx| {
                 let exists: Option<i64> = tx
                     .query_row(
-                        "SELECT 1 FROM agent_hub_agents WHERE agent_id=$1 AND state!='unregistered'",
+                        "SELECT 1 FROM agent_hub_agents WHERE agent_id=$1 AND state!='unregistered' AND token_hash!='local-runtime'",
                         [&agent_id],
                         |row| row.get(0),
                     )
@@ -1264,7 +1227,7 @@ impl AgentHubService {
         let after = after.map(str::to_owned);
         let limit = bounded_page(limit);
         let deliveries=self.database.read(move |db| {
-            let status_clause = if pending_only { " AND d.acknowledged_at IS NULL" } else { "" };
+            let status_clause = if pending_only { " AND d.acknowledged_at IS NULL AND EXISTS (SELECT 1 FROM agent_hub_rooms r JOIN agent_hub_room_members rm ON rm.room_id=r.room_id WHERE r.room_id=m.room_id AND r.space='private' AND r.archived_at IS NULL AND rm.agent_id=d.recipient_agent_id)" } else { "" };
             let query = format!("SELECT d.delivery_id,d.message_id,d.acknowledged_at,m.room_id,m.body,m.created_at FROM agent_hub_deliveries d JOIN agent_hub_messages m ON m.message_id=d.message_id WHERE d.recipient_agent_id=$1{status_clause} AND ($2::text IS NULL OR m.room_id=$2) AND ($3::text IS NULL OR (d.created_at,d.delivery_id)>(SELECT p.created_at,p.delivery_id FROM agent_hub_deliveries p WHERE p.delivery_id=$3 AND p.recipient_agent_id=$1)) ORDER BY d.created_at,d.delivery_id LIMIT $4");
             let mut q=db.prepare(&query)?; let mut out=Vec::new();let mut bytes=1024; for row in q.query_map(crate::database::params![recipient,room,after,limit as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))? { let (delivery_id,message_id,acked,room_id,body,created)=row?;let delivery=api::Delivery{delivery_id,message:message_from_parts(db,&message_id,&room_id,&body,&created)?,acknowledged:acked.is_some(),receipt_counts:None}; if !push_delivery_page(&mut out,delivery,&mut bytes)?{break;} } Ok(out) }).map_err(database_error)?;
         let next = deliveries.last().map(|d| d.delivery_id.clone());
@@ -1399,7 +1362,7 @@ impl AgentHubService {
         self.database
             .call(move |db| {
                 db.execute(
-                    "UPDATE agent_hub_agents SET state='expired' WHERE state='active' AND lease_expires_at<=$1",
+                    "UPDATE agent_hub_agents SET state='expired' WHERE state='active' AND token_hash!='local-runtime' AND lease_expires_at<=$1",
                     [&now],
                 )?;
                 Ok(())

@@ -6,34 +6,24 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
+    #[default]
     Codex,
     Claude,
     Antigravity,
 }
 
-impl Default for Provider {
-    fn default() -> Self {
-        Self::Codex
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
+    #[default]
     Stopped,
     Starting,
     Running,
     Waiting,
     Failed,
-}
-
-impl Default for AgentStatus {
-    fn default() -> Self {
-        Self::Stopped
-    }
 }
 
 /// The installation-wide settings. There is exactly one row per authority.
@@ -99,45 +89,4 @@ pub struct ProviderSource {
     pub executable: String,
     pub home: String,
     pub codex_home: Option<String>,
-}
-
-#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Message {
-    pub message_id: String,
-    pub chat_id: i64,
-    pub telegram_message_id: Option<i64>,
-    pub direction: Direction,
-    pub body: String,
-    #[serde(default)]
-    pub media: Vec<MediaReference>,
-    pub correlation_id: Option<String>,
-    pub status: MessageStatus,
-    pub created_at: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Inbound,
-    Outbound,
-}
-
-#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageStatus {
-    Pending,
-    Processing,
-    Delivered,
-    Failed,
-}
-
-#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MediaReference {
-    pub kind: String,
-    pub file_id: String,
-    pub file_name: Option<String>,
-    pub content_type: Option<String>,
-    pub byte_size: Option<u64>,
 }

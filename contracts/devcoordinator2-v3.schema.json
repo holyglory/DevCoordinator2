@@ -1593,6 +1593,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "expected_runtime_revision": {
+            "description": "Opt in to atomically switching the installation agent with global rules.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "harness": {
             "$ref": "#/$defs/ClientKind"
           },
@@ -1693,6 +1702,15 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "expected_runtime_revision": {
+                "description": "Opt in to atomically switching the installation agent with global rules.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "harness": {
                 "$ref": "#/$defs/ClientKind"

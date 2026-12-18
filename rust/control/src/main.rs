@@ -483,7 +483,7 @@ async fn run_daemon(config: &Config) -> ExitCode {
         plane.persistent_agent().clone(),
         plane.telegram().clone(),
         plane.agent_hub().clone(),
-        plane.events().clone(),
+        &config.socket_path,
     );
     let agent_fence = installation_fence.clone();
     let mut agent_shutdown = shutdown_rx.clone();

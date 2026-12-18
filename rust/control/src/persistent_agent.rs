@@ -47,11 +47,17 @@ pub struct SessionUpdate {
 #[derive(Clone)]
 pub struct PersistentAgentService {
     database: Database,
+    #[cfg(test)]
+    pub(crate) test_source: Option<api::ProviderSource>,
 }
 
 impl PersistentAgentService {
     pub fn new(database: Database) -> Result<Self, ProtocolError> {
-        let service = Self { database };
+        let service = Self {
+            database,
+            #[cfg(test)]
+            test_source: None,
+        };
         let execution_uid = config::read_agent_runtime_sources()
             .ok()
             .and_then(|sources| {
@@ -62,8 +68,7 @@ impl PersistentAgentService {
                     .map(|source| i64::from(source.uid))
             })
             .unwrap_or(1);
-        // Migrations create the rows. This idempotent guard keeps isolated
-        // fixtures and rolling upgrades readable while never replacing state.
+        // Seed the installation once, preserving session IDs and cursors on restart.
         service
             .database
             .call(|connection| {
@@ -148,17 +153,24 @@ impl PersistentAgentService {
                         "persistent agent settings revision conflict",
                     )));
                 }
+                let switching = transaction.query_row("SELECT provider<>$1 OR execution_uid<>$2 FROM agent_runtime_settings WHERE singleton=1",
+                    crate::database::params![provider,i64::from(settings.execution_uid)], |row| row.get::<_,bool>(0))?;
+                if switching && transaction.query_row("SELECT active_request_id IS NOT NULL FROM agent_runtime_session WHERE singleton=1 FOR UPDATE",[],|row|row.get::<_,bool>(0))? {
+                    return Err(DatabaseError::Domain(invalid("wait for the active turn before changing provider or account")));
+                }
                 transaction.execute(
                     "UPDATE agent_runtime_settings SET revision=revision+1,enabled=$1,provider=$2,execution_uid=$3,working_directory=$4,chat_allowlist=$5::jsonb,event_filters=$6::jsonb,updated_at=$7,updated_by=$8 WHERE singleton=1",
                     crate::database::params![settings.enabled, provider, i64::from(settings.execution_uid), working_directory, allowlist, filters, now, actor],
                 )?;
+                if switching {
                 // A provider switch starts a new provider conversation, while
                 // preserving Telegram and event cursors for at-least-once
                 // recovery.
                 transaction.execute(
-                    "UPDATE agent_runtime_session SET provider=$1,provider_session_id=NULL,active_request_id=NULL,status='stopped',last_error=NULL,updated_at=$2 WHERE singleton=1 AND provider<>$1",
+                    "UPDATE agent_runtime_session SET provider=$1,provider_session_id=NULL,active_request_id=NULL,status='stopped',last_error=NULL,updated_at=$2 WHERE singleton=1",
                     crate::database::params![provider, now],
                 )?;
+                }
                 Ok(())
             })
             .map_err(database_error)?;
@@ -233,10 +245,10 @@ impl PersistentAgentService {
         {
             validate_session_id(value)?;
         }
-        if let Some(value) = update.last_error.as_ref().and_then(|value| value.as_ref()) {
-            if value.len() > MAX_ERROR_BYTES || value.chars().any(char::is_control) {
-                return Err(invalid("persistent agent error is invalid or too long"));
-            }
+        if let Some(value) = update.last_error.as_ref().and_then(|value| value.as_ref())
+            && (value.len() > MAX_ERROR_BYTES || value.chars().any(char::is_control))
+        {
+            return Err(invalid("persistent agent error is invalid or too long"));
         }
         let provider = update.provider.map(provider_text);
         let provider_session_id = update
@@ -282,6 +294,12 @@ impl PersistentAgentService {
     }
 
     pub fn source(&self, provider: api::Provider) -> Result<api::ProviderSource, ProtocolError> {
+        #[cfg(test)]
+        if let Some(source) = &self.test_source
+            && source.provider == provider
+        {
+            return Ok(source.clone());
+        }
         config::read_agent_runtime_sources()
             .map_err(|_| invalid("agent runtime source policy is unavailable"))?
             .into_iter()
@@ -297,7 +315,7 @@ impl PersistentAgentService {
         provider_session_id: Option<&str>,
     ) -> Result<LaunchSpec, ProtocolError> {
         let source = self.source(provider)?;
-        if source.uid != execution_uid {
+        if execution_uid == 0 || source.uid != execution_uid {
             return Err(invalid(
                 "selected agent provider account does not match the configured execution account",
             ));
@@ -313,7 +331,13 @@ impl PersistentAgentService {
             return Err(invalid("agent provider paths are unavailable"));
         }
         let arguments = provider_arguments(provider, provider_session_id)?;
+        let account = crate::usage::user_record(execution_uid)
+            .map_err(|_| invalid("agent provider account is unavailable"))?;
         let mut environment = vec![
+            ("USER".into(), account.name.clone()),
+            ("LOGNAME".into(), account.name),
+            ("LANG".into(), "C.UTF-8".into()),
+            ("DEVCOORDINATOR2_AGENT_RUNTIME".into(), "1".into()),
             (OsString::from("HOME"), OsString::from(&source.home)),
             (
                 OsString::from("PATH"),
@@ -344,6 +368,10 @@ fn provider_arguments(
 ) -> Result<Vec<OsString>, ProtocolError> {
     if let Some(session) = provider_session_id {
         validate_session_id(session)?;
+        // A stored identity is always a positional value, never a CLI switch.
+        if !valid_provider_session(session) {
+            return Err(invalid("agent provider session identity is invalid"));
+        }
     }
     let mut arguments = match provider {
         api::Provider::Codex => vec![
@@ -355,13 +383,14 @@ fn provider_arguments(
         api::Provider::Claude => vec![
             "--print".into(),
             "--output-format".into(),
-            "stream-json".into(),
+            "json".into(),
             "--permission-mode".into(),
             "bypassPermissions".into(),
             "--dangerously-skip-permissions".into(),
         ],
         api::Provider::Antigravity => vec![
-            "-p".into(),
+            "--input-format".into(),
+            "stream-json".into(),
             "--output-format".into(),
             "stream-json".into(),
             "--dangerously-skip-permissions".into(),
@@ -380,16 +409,31 @@ fn provider_arguments(
             }
         }
     }
+    if provider == api::Provider::Codex {
+        arguments.push("-".into());
+    }
     Ok(arguments)
 }
 
+pub(crate) fn valid_provider_session(value: &str) -> bool {
+    value.len() <= MAX_SESSION_ID_BYTES
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn validate_settings(settings: &api::Settings) -> Result<(), ProtocolError> {
-    if settings.working_directory.is_empty()
+    if settings.execution_uid == 0
+        || settings.working_directory.is_empty()
         || settings.working_directory.len() > MAX_WORKING_DIRECTORY_BYTES
         || !std::path::Path::new(&settings.working_directory).is_absolute()
         || settings.working_directory.chars().any(char::is_control)
         || settings.chat_allowlist.len() > MAX_ALLOWLIST
-        || settings.chat_allowlist.iter().any(|id| *id == 0)
+        || settings.chat_allowlist.contains(&0)
         || settings.event_filters.len() > MAX_FILTERS
         || settings.event_filters.iter().any(|filter| {
             filter.is_empty()
@@ -529,19 +573,31 @@ mod tests {
             OsString::from("--skip-git-repo-check"),
             OsString::from("--json"),
             OsString::from("--dangerously-bypass-approvals-and-sandbox"),
+            OsString::from("-"),
         ];
         assert_eq!(
             provider_arguments(api::Provider::Codex, Some("thread-123")).unwrap(),
             expected_codex
         );
         assert_eq!(
-            provider_arguments(api::Provider::Claude, Some("thread-123")).unwrap()[..2],
-            [OsString::from("--print"), OsString::from("--output-format")]
+            provider_arguments(api::Provider::Claude, Some("thread-123")).unwrap(),
+            [
+                "--print",
+                "--output-format",
+                "json",
+                "--permission-mode",
+                "bypassPermissions",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "thread-123"
+            ]
+            .map(OsString::from)
         );
         assert_eq!(
             provider_arguments(api::Provider::Antigravity, Some("thread-123")).unwrap(),
             vec![
-                OsString::from("-p"),
+                OsString::from("--input-format"),
+                OsString::from("stream-json"),
                 OsString::from("--output-format"),
                 OsString::from("stream-json"),
                 OsString::from("--dangerously-skip-permissions"),
@@ -550,6 +606,8 @@ mod tests {
             ]
         );
         assert!(provider_arguments(api::Provider::Antigravity, Some("bad id")).is_err());
+        assert!(provider_arguments(api::Provider::Codex, Some("--last")).is_err());
+        assert!(provider_arguments(api::Provider::Claude, Some("../other")).is_err());
     }
 
     #[test]

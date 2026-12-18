@@ -1905,6 +1905,9 @@ pub struct AgentSettingsSave {
     pub repository_id: Option<String>,
     pub harness: crate::ClientKind,
     pub expected_revision: u32,
+    /// Opt in to atomically switching the installation agent with global rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_runtime_revision: Option<u32>,
     #[schemars(length(max = 128))]
     pub rules: Vec<crate::agent_routing::RuleInput>,
 }

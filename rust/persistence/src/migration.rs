@@ -868,6 +868,7 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
     const POSTGRES_ONLY_TABLES: &[&str] = &[
         "agent_runtime_settings",
         "agent_runtime_session",
+        "agent_runtime_notifications",
         "telegram_agent_inbox",
         "telegram_agent_routes",
         "storage_scan_passes",

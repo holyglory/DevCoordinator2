@@ -17,7 +17,7 @@ import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {constants} from 'node:fs';
 import {verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
-import {verifyLiveAgentHub} from './verify-live-agent-hub.mjs';
+import {verifyLiveAgentHub, verifyLiveTelegramAgent} from './verify-live-agent-hub.mjs';
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
 import {verifyLiveStartup} from './verify-localization.mjs';
 import {verifyLiveHealth} from './verify-health.mjs';
@@ -196,6 +196,7 @@ async function main(){
 const nativeJourneys = new Map([
   ['projects', [verifyLiveProjects, 'project-explorer']],
   ['agent-hub', [verifyLiveAgentHub, 'agent-hub-console']],
+  ['telegram-agent', [verifyLiveTelegramAgent, 'persistent-telegram-agent']],
   ['project-usage', [verifyLiveProjectUsage, 'console-project-usage']],
   ['console-startup', [verifyLiveStartup, 'console-startup']],
   ['console-health', [verifyLiveHealth, 'console-health']],

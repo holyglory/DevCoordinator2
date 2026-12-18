@@ -391,30 +391,7 @@ struct UsagePolicySource {
 
 fn read_usage_policy(path: Option<&Path>) -> Result<Vec<CodexUsageSource>, ConfigError> {
     let Some(path) = path else {
-        // The capability policy already names the installation's trusted
-        // Codex source. Reuse that binding when no separate usage policy is
-        // installed. Claude remains explicitly configured through the runtime
-        // policy because it is not a capability source.
-        return read_agent_capability_sources().map(|sources| {
-            sources
-                .into_iter()
-                .filter_map(|source| {
-                    if source.harness != ClientKind::Codex {
-                        return None;
-                    }
-                    let codex_home = source.codex_home?;
-                    let executable = source.executable;
-                    Some(CodexUsageSource {
-                        uid: source.uid,
-                        executable,
-                        api_socket: Some(
-                            codex_home.join("app-server-control/app-server-control.sock"),
-                        ),
-                        codex_home,
-                    })
-                })
-                .collect()
-        });
+        return Ok(Vec::new());
     };
     let policy: UsagePolicy = read_private_json(path, "Codex usage source policy")?;
     if policy.schema != 1 || policy.sources.len() > 32 {
@@ -591,8 +568,10 @@ pub fn read_agent_runtime_sources() -> Result<Vec<ProviderSource>, ConfigError> 
         // Existing installations already carry a private Codex usage binding.
         // Reusing that binding keeps the default provider available during a
         // rolling upgrade before the optional runtime-source policy is added.
-        if result.is_empty() {
-            if let Some(usage_path) = std::env::var("DEVCOORDINATOR2_CODEX_USAGE_SOURCES_FILE")
+        if !result
+            .iter()
+            .any(|source| source.provider == Provider::Codex)
+            && let Some(usage_path) = std::env::var("DEVCOORDINATOR2_CODEX_USAGE_SOURCES_FILE")
                 .ok()
                 .filter(|value| !value.is_empty())
                 .or_else(|| {
@@ -601,23 +580,47 @@ pub fn read_agent_runtime_sources() -> Result<Vec<ProviderSource>, ConfigError> 
                         .cloned()
                 })
                 .map(PathBuf::from)
+        {
+            result.extend(
+                read_usage_policy(Some(&usage_path))?
+                    .into_iter()
+                    .map(|source| ProviderSource {
+                        provider: Provider::Codex,
+                        uid: source.uid,
+                        executable: source.executable.to_string_lossy().into_owned(),
+                        home: source
+                            .codex_home
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .to_string_lossy()
+                            .into_owned(),
+                        codex_home: Some(source.codex_home.to_string_lossy().into_owned()),
+                    }),
+            );
+        }
+        // Use the trusted account's normal CLI locations only when no
+        // explicit runtime policy was supplied. Never search the daemon PATH.
+        if let Some(owner) = result
+            .iter()
+            .find(|source| source.provider == Provider::Codex)
+            .cloned()
+        {
+            for (provider, program) in
+                [(Provider::Claude, "claude"), (Provider::Antigravity, "agy")]
             {
-                result.extend(
-                    read_usage_policy(Some(&usage_path))?
-                        .into_iter()
-                        .map(|source| ProviderSource {
-                            provider: Provider::Codex,
-                            uid: source.uid,
-                            executable: source.executable.to_string_lossy().into_owned(),
-                            home: source
-                                .codex_home
-                                .parent()
-                                .unwrap_or_else(|| Path::new("/"))
-                                .to_string_lossy()
-                                .into_owned(),
-                            codex_home: Some(source.codex_home.to_string_lossy().into_owned()),
-                        }),
-                );
+                if result.iter().any(|source| source.provider == provider) {
+                    continue;
+                }
+                let candidate = PathBuf::from(&owner.home).join(".local/bin").join(program);
+                if candidate.is_file() {
+                    result.push(ProviderSource {
+                        provider,
+                        uid: owner.uid,
+                        executable: candidate.to_string_lossy().into_owned(),
+                        home: owner.home.clone(),
+                        codex_home: None,
+                    });
+                }
             }
         }
         return Ok(result);

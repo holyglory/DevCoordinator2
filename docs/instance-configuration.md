@@ -246,8 +246,9 @@ visible while the daemon's existing maintenance loop retries it.
 ## Persistent Telegram agent provider sources
 
 The installation has one serialized Telegram agent. Its credentials remain in
-the provider account's home directory, while the daemon stores only the
-provider name and resumable session identity. The runtime source policy is a
+the provider account's home directory. PostgreSQL retains the settings,
+session identity, authorized inbox, routes and pending notifications. Downloads
+use a private directory removed at the end of the turn. The runtime source policy is a
 root-owned mode-0600 regular non-symlink JSON file.
 
 ```json
@@ -276,7 +277,13 @@ can use its existing `sudo` authorization. The global harness selection in
 Console chooses the runtime provider. Codex is the default. The runtime keeps
 one provider session, consumes Telegram text, captions, photos, audio, video,
 documents, and voice notes, and resumes its durable inbox after a daemon or
-Console restart.
+Console restart. The daemon launches each turn with systemd under that
+non-root UID. The account needs a working, authenticated CLI. An explicit
+`DEVCOORDINATOR2_AGENT_RUNTIME_SOURCES_FILE` is authoritative. Otherwise the
+daemon uses existing capability and Codex usage bindings and looks for
+`claude` and `agy` in the same Codex account’s `~/.local/bin`. Configure
+Antigravity with provider `antigravity` and the absolute path to `agy`.
+Use the same account for all providers you want to switch between in Console.
 
 ## Codex usage sources
 

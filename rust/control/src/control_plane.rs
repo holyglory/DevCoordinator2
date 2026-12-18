@@ -1013,6 +1013,9 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
             };
     AgentRuntimeStatusGet => self.persistent_agent.session();
     AgentRuntimeTelegramSend => {
+                if !self.telegram.configured() || params.chat_id == 0 || params.text.trim().is_empty() || params.text.chars().count() > 4000 {
+                    return Err(ProtocolError::new(ErrorCode::ParamsInvalid, "A configured Telegram bot, destination and 1-4000 characters are required."));
+                }
                 self.telegram.enqueue(params.chat_id, &params.text)?;
                 Ok(devcoordinator2_api::EmptyParams {})
             };
@@ -1030,6 +1033,17 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     )?;
                 }
                 let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
+                if p.expected_runtime_revision.is_some() {
+                    use devcoordinator2_api::persistent_agent::Provider;
+                    let provider=match p.harness {
+                        devcoordinator2_api::ClientKind::Codex=>Provider::Codex,
+                        devcoordinator2_api::ClientKind::Claude=>Provider::Claude,
+                        devcoordinator2_api::ClientKind::Antigravity=>Provider::Antigravity,
+                        _=>return Err(ProtocolError::new(ErrorCode::ParamsInvalid,"Unsupported Telegram provider.")),
+                    };
+                    let current=self.persistent_agent.settings()?;
+                    self.persistent_agent.launch_spec(provider,current.execution_uid,&current.working_directory,None)?;
+                }
                 self.agent_routing.save_settings(p, &actor, now_ms)
             };
     AgentRolesSave => {
