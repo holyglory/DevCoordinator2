@@ -1,7 +1,9 @@
 //! The real v3 endpoint, native CLI, executor, project editor and PostgreSQL.
 //! No copy, save or reopen ever targets a host user's profile.
 use super::*;
+use clap::Parser;
 use devcoordinator2_control::{
+    cli::{Cli, Invocation},
     control_plane::ControlPlane,
     daemon::{App, DaemonEndpoint},
     platform::HostClock,
@@ -38,6 +40,10 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        Self::with_invocation(&["local-project", "observe"])
+    }
+
+    fn with_invocation(arguments: &[&str]) -> Self {
         let world = LifecycleWorld::new();
         let base = world._temporary.path();
         let home = base.join("disposable-owner");
@@ -60,6 +66,22 @@ impl Project {
         permissions(&editor, 0o700);
         fs::create_dir(&out).unwrap();
         fs::write(world.worktree.join(".gitignore"), "public-proof/\n").unwrap();
+        let mut command = vec![CLI];
+        command.extend_from_slice(arguments);
+        command.extend_from_slice(&["--target", TARGET, "--output", "public-proof"]);
+        let parsed = Cli::try_parse_from(&command);
+        if arguments.contains(&"--help") {
+            assert_eq!(
+                parsed.unwrap_err().kind(),
+                clap::error::ErrorKind::DisplayHelp
+            );
+        } else {
+            assert!(matches!(
+                parsed.unwrap().into_invocation(),
+                Ok(Invocation::ObserveProject { .. })
+            ));
+        }
+        let command = serde_json::to_string(&command).unwrap();
         let definition = format!(
             r#"
 schema = 2
@@ -67,7 +89,7 @@ schema = 2
 [[test.book.check]]
 name = "owner-open"
 tier = "release"
-command = ["{CLI}", "local-project", "observe", "--target", "{TARGET}", "--output", "public-proof"]
+command = {command}
 retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536 }}]
 "#
         );
@@ -181,6 +203,9 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
         .run()
         .await
         .unwrap();
+        if !expect_save {
+            assert!(report.checks[0].retained_artifacts.is_empty());
+        }
         assert_eq!(
             report.status,
             if expect_save {
@@ -634,8 +659,94 @@ async fn a_running_summary_and_matching_environment_do_not_authorize_an_ungovern
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_client_helpers_leave_with_the_refused_or_interrupted_check() {
+    use devcoordinator2_executor_protocol::LeafStatus;
+    use rustix::fs::{FlockOperation, flock};
+    let mut survivors = Vec::new();
+    for (case, marker) in [
+        ("interrupted", "dc2 disposable interrupted notebook\n"),
+        (
+            "invalid response",
+            "dc2 disposable invalid reply notebook\n",
+        ),
+        ("lingering", "dc2 disposable lingering notebook\n"),
+    ] {
+        let interrupt = case == "interrupted";
+        let p = block_in_place(Project::new);
+        let notebook = p.project.join("notebook.txt");
+        fs::write(&notebook, marker).unwrap();
+        let handle = fs::File::open(notebook).unwrap();
+        let cancellation = Cancellation::default();
+        let executor = Executor::new(
+            p.plan.clone(),
+            Arc::new(LocalPermitProvider::unbounded()),
+            cancellation.clone(),
+        )
+        .unwrap();
+        let task = tokio::spawn(executor.run());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !p.project.join("ready").exists() {
+                assert!(!task.is_finished(), "disposable editor did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if interrupt {
+            cancellation.cancel();
+        }
+        let report = task.await.unwrap().unwrap();
+        let unlocked = || flock(&handle, FlockOperation::NonBlockingLockExclusive).is_ok();
+        if !unlocked() {
+            survivors.push(case);
+            // Release the bounded fixture even when the regression reproduces.
+            fs::File::create_new(p.project.join("finish")).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !unlocked() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(report.status, RunStatus::Failed);
+        assert_eq!(
+            report.checks[0].status,
+            if interrupt {
+                LeafStatus::Cancelled
+            } else {
+                LeafStatus::Failed
+            }
+        );
+        assert!(report.checks[0].retained_artifacts.is_empty());
+        assert!(!p.out.join("project.json").exists());
+        if case == "lingering" {
+            assert!(p.project.join("chapter.txt").exists());
+            assert!(!p.project.join("unexpected-reopen").exists());
+        }
+    }
+    assert!(
+        survivors.is_empty(),
+        "a client helper still has the notebook open after {survivors:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsafe_or_unrelated_input_refuses_before_launching_the_product() {
+    // Help exits successfully without performing an observation. Preexisting
+    // private files can have the same names as the three public results.
+    let help = block_in_place(|| Project::with_invocation(&["local-project", "observe", "--help"]));
+    help.set_profile(&help.out, &help.editor, RELEASE);
+    for name in ["delivery.json", "project.json"] {
+        fs::write(help.out.join(name), b"disposable private data").unwrap();
+    }
+    help.execute(false).await;
+    assert!(!help.log_dir().join("evidence/retained/book-proof").exists());
+    assert_eq!(help.count(), 0);
+
     for case in [
+        "overlap-client",
+        "overlap-between",
         "unbound",
         "foreign",
         "credential-client",
@@ -650,7 +761,22 @@ async fn unsafe_or_unrelated_input_refuses_before_launching_the_product() {
         "profile",
         "adapter",
     ] {
-        let p = block_in_place(Project::new);
+        let p = block_in_place(|| match case {
+            "overlap-client" => {
+                Project::with_invocation(&["--client", "codex", "local-project", "observe"])
+            }
+            "overlap-between" => Project::with_invocation(&[
+                "--format=json",
+                "--session",
+                "local-project",
+                "local-project",
+                "--effort=max",
+                "--model",
+                "observe",
+                "observe",
+            ]),
+            _ => Project::new(),
+        });
         match case {
             "unbound" | "foreign" | "wrong-release" => {
                 let mut profile: Value =
@@ -678,7 +804,7 @@ async fn unsafe_or_unrelated_input_refuses_before_launching_the_product() {
             "credential" => fs::write(p.project.join(".env"), b"").unwrap(),
             "executable" => permissions(&p.project.join("notebook.txt"), 0o700),
             "host" => permissions(&p.project, 0o755),
-            "overlap" => {
+            "overlap" | "overlap-client" | "overlap-between" => {
                 p.set_profile(&p.out, &p.editor, RELEASE);
                 fs::write(
                     p.out.join("must-not-retain.txt"),

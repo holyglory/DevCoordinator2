@@ -9,6 +9,7 @@ use devcoordinator2_api::{
 };
 use devcoordinator2_executor_protocol::ExecutionPlan;
 use rustix::fs::{Mode, OFlags};
+use rustix::process::{Pid, WaitId, WaitIdOptions};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -61,8 +62,7 @@ async fn interact(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
     // SAFETY: this pre-exec hook makes only direct Linux syscalls. The
     // borrowed project descriptor lives through spawn. No service handles
     // or inherited completion channels are passed to the product.
@@ -110,12 +110,19 @@ async fn interact(
     let opened = tokio::time::timeout(Duration::from_secs(60), read)
         .await
         .map_err(|_| refuse())??;
-    // A prior client still running in this group is not a cold reopen.
-    let gone = matches!(rustix::process::Pid::from_raw(pid as i32), Some(group)
-        if rustix::process::test_kill_process_group(group) == Err(rustix::io::Errno::SRCH));
+    // The direct child was reaped above. Any adopted helper, including one
+    // still shutting down, prevents us from proving a cold reopen.
+    if !matches!(
+        rustix::process::waitid(
+            WaitId::All,
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
+        ),
+        Err(rustix::io::Errno::CHILD)
+    ) {
+        return Err(refuse());
+    }
     let measured = project.measure()?;
-    if !gone
-        || opened.version != 1
+    if opened.version != 1
         || opened.phase != phase
         || opened.pid != pid
         || measured.bytes == 0
@@ -303,6 +310,13 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
         return Err(refuse());
     }
     let initial = project.measure()?;
+    // Keep the client and its helpers in the executor's dedicated process
+    // group for cancellation and error cleanup. This one-command observer
+    // adopts any orphaned helpers so each phase can verify a complete exit.
+    if rustix::process::getpgrp() != rustix::process::getpid() {
+        return Err(refuse());
+    }
+    rustix::process::set_child_subreaper(Some(Pid::INIT)).map_err(|_| refuse())?;
     let mut pids = vec![];
     let (generation, save) = interact(&project, "save", &mut pids).await?;
     if initial.generation_sha256 == generation.generation_sha256 {

@@ -32,6 +32,27 @@ pub use retention::{
 };
 pub use runner::Executor;
 
+/// Match the direct owner-side invocation and its single declared result.
+/// The executor and the local-project verifier must agree before publication.
+/// A zero exit alone may only mean that the CLI displayed help.
+pub fn direct_local_project_target(check: &protocol::CheckPlan) -> Option<&str> {
+    let [retained] = check.retained_artifacts.as_slice() else {
+        return None;
+    };
+    let [binary, mode, action, field, target, output, directory] = check.command.as_deref()? else {
+        return None;
+    };
+    (std::path::Path::new(binary).is_absolute()
+        && mode == "local-project"
+        && action == "observe"
+        && field == "--target"
+        && !target.starts_with('-')
+        && output == "--output"
+        && !directory.starts_with('-')
+        && directory == &retained.path)
+        .then_some(target.as_str())
+}
+
 /// Stable private environment filename shared by the daemon and case executor.
 pub fn case_environment_key(check: &str, case: &str) -> String {
     use sha2::{Digest, Sha256};

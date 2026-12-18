@@ -196,14 +196,6 @@ pub(crate) fn direct_check<'a>(
         .iter()
         .find(|c| c.name == check)
         .ok_or_else(refuse)?;
-    let [retained] = direct.retained_artifacts.as_slice() else {
-        return Err(refuse());
-    };
-    let [binary, mode, action, field, selected, output, directory] =
-        direct.command.as_deref().ok_or_else(refuse)?
-    else {
-        return Err(refuse());
-    };
     let (current, log) = crate::test_state::TestRunStore::run_paths(root, run_id);
     if plan.run_id != run_id
         || Path::new(&plan.worktree_root) != root
@@ -226,13 +218,7 @@ pub(crate) fn direct_check<'a>(
         || direct.qualification_of.is_some()
         || direct.completion != CompletionMode::Process
         || direct.cwd != "."
-        || !Path::new(binary).is_absolute()
-        || mode != "local-project"
-        || action != "observe"
-        || field != "--target"
-        || selected != target
-        || output != "--output"
-        || directory != &retained.path
+        || devcoordinator2_executor_core::direct_local_project_target(direct) != Some(target)
     {
         return Err(refuse());
     }
