@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { explorerFormalConfig, projectNavigationFormalConfig } from './project-explorer-formal.mjs';
-import { hasFreshGithubObservation } from './verify-live-projects.mjs';
+import { hasFreshGithubObservation, retainedPrimary } from './verify-live-projects.mjs';
 const execute = promisify(execFile);
 
 const atlas = { project: 'project-atlas', repository: 'r1111111111111111' };
@@ -267,6 +267,19 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   });
   await check('Primary local edits remain protected from removal',async()=>{
     const data=await call('project.status',{project_id:id});const primary=data.checkouts.find(c=>c.role==='primary'&&c.absolute_path===fixture.primary);assert.ok(primary);
+    // Leave the other repository on page one. Resolve this primary from
+    // the real registry, then reject stale or unrelated lookup responses.
+    const firstPage={...data,checkouts:data.checkouts.filter(row=>row.worktree_id!==primary.worktree_id)};
+    const lookup=async read=>retainedPrimary(firstPage,primary.repository_id,read);
+    const resolved=await lookup(async(operation,params)=>{
+      assert.equal(operation,'project.checkout.get');
+      assert.deepEqual(params,{project_id:id,worktree_id:primary.worktree_id});
+      return call(operation,params);
+    });
+    assert.equal(resolved.worktree_id,primary.worktree_id);
+    for(const invalid of [{worktree_id:'other'},{repository_id:'other'},{role:'worktree'},{exists:false},{can_remove:true}]) {
+      await assert.rejects(lookup(async()=>({...resolved,...invalid})),assert.AssertionError);
+    }
     const params={project_id:id,expected_project_revision:data.revision,targets:[{worktree_id:primary.worktree_id,expected_revision:primary.revision}],idempotency_key:'browser-primary-removal-review'};
     const result=await request('project.checkout.remove.plan',params,'operator@example.test');
     if (result.ok) {
