@@ -32,7 +32,7 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         }),
     )?)?
     .clone();
-    let inventory = super::storage_cases::scanned(world, &repository, "neutral-staging-initial")?;
+    let inventory = adoption_inventory(world, &repository, "neutral-staging-initial")?;
     let rows = inventory["artifacts"]
         .as_array()
         .ok_or("directory rows missing")?;
@@ -363,6 +363,13 @@ mod hardlinks;
 
 #[path = "directory_revalidation/repository_dependencies.rs"]
 mod repository_dependencies;
+// Wait only in the adoption fixtures. Other scenarios intentionally overlap
+// scheduled and explicit scans to verify ordering and cancellation.
+fn adoption_inventory(world: &World, repository: &str, key: &str) -> Result<Value, String> {
+    super::storage_cases::wait_pending_scans(world)?;
+    super::storage_cases::scanned(world, repository, key)
+}
+
 pub(super) fn internal_hardlinks(world: &mut World) -> Result<(), String> {
     hardlinks::run(world)
 }

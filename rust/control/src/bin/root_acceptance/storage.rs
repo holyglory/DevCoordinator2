@@ -933,9 +933,25 @@ pub(super) fn retained_evidence_after_run(world: &World, run_id: &str) -> Result
     Ok(())
 }
 
-pub(super) fn cancellation_receipts(world: &mut World) -> Result<(), String> {
+// A configured cache inside Git needs an observable HEAD and index. Commit
+// the source metadata before placing any generated files in the checkout.
+fn configured_cache_checkout(world: &World, ignore: &str) -> Result<(), String> {
     world.write_config("schema = 2\n")?;
-    world.write_owned(".gitignore", "cache/\n")?;
+    world.write_owned(".gitignore", ignore)?;
+    world.git(&["add", ".gitignore", ".devcoordinator.toml"])?;
+    world.git(&[
+        "-c",
+        "user.name=Storage fixture",
+        "-c",
+        "user.email=storage@example.invalid",
+        "commit",
+        "-qm",
+        "Configured cache source",
+    ])
+}
+
+pub(super) fn cancellation_receipts(world: &mut World) -> Result<(), String> {
+    configured_cache_checkout(world, "cache/\n")?;
     for n in 0..16 {
         world.write_owned(&format!("cache/item-{n}/data"), vec![7u8; 4096])?;
     }
@@ -1094,8 +1110,7 @@ pub(super) fn current_stopped_data(world: &World, volume: &str) -> Result<(), St
 }
 
 pub(super) fn shared_alias_protection(world: &mut World) -> Result<(), String> {
-    world.write_config("schema = 2\n")?;
-    world.write_owned(".gitignore", "cache/\n")?;
+    configured_cache_checkout(world, "cache/\n")?;
     world.write_owned("cache/shared/data", vec![6u8; 16384])?;
     const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
     world.write_owned("cache/shared/CACHEDIR.TAG", CACHE_TAG)?;
@@ -2061,8 +2076,7 @@ fn wait_automatic_receipt(world: &World, id: &str) -> Result<(), String> {
 }
 
 pub(super) fn automatic_policy_boundaries(world: &mut World) -> Result<(), String> {
-    world.write_config("schema = 2\n")?;
-    world.write_owned(".gitignore", "cache/\nretired/\n")?;
+    configured_cache_checkout(world, "cache/\nretired/\n")?;
     let registered = world.call("repository.register", json!({"path":world.repo}))?;
     let repo = data(&registered)?["repository_id"]
         .as_str()
@@ -2926,9 +2940,12 @@ pub(super) fn worktrees_and_backup_floor(world: &mut World) -> Result<(), String
             path.to_str().unwrap(),
             "HEAD",
         ])?;
-        if name != "clean-worktree" {
-            data(&world.call("repository.register", json!({"path":path}))?)?;
-        }
+        // The clean checkout also owns a configured root for its children.
+        let registration = world.call("repository.register", json!({"path":path}))?;
+        ensure!(
+            data(&registration)?["repository_id"] == repo,
+            "linked fixture registered under a different repository"
+        );
         trees.push(path);
     }
     let cache_path = trees[3].join("node_modules");
