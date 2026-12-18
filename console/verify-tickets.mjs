@@ -14,25 +14,74 @@ import {canonicalJson} from '../edge/lib/routes-store.mjs';
 
 const root=path.resolve(path.dirname(new URL(import.meta.url).pathname),'..');
 const out=process.env.TICKET_VERIFY_OUT || '/tmp/dc2-ticket-journey';
-const fixture=process.env.TICKET_FIXTURE_BINARY || '/home/DevCoordinator2/target/debug/examples/glossary_console_fixture';
-const binary=process.env.TICKET_MCP_BINARY || '/home/DevCoordinator2/target/debug/devcoordinator2';
-const {chromium}=createRequire('/opt/holyskills-validation-runtime/package.json')('playwright');
-const checks=[],servers=[],mcps=[],errors=[];let browser,temporary,ticketId,origin,upstream;
+const fixture=process.env.TICKET_FIXTURE_BINARY || path.join(root,'target/debug/examples/glossary_console_fixture');
+const binary=process.env.TICKET_MCP_BINARY || path.join(root,'target/debug/devcoordinator2');
+const runtime=process.env.CONSOLE_VERIFY_PLAYWRIGHT || '/opt/holyskills-validation-runtime';
+const {chromium}=createRequire(path.join(runtime,'package.json'))('playwright');
+const checks=[],errors=[];let browser,temporary,ticketId,origin,upstream;
 await fs.mkdir(out,{recursive:true});
 const log=async(name,value)=>fs.writeFile(path.join(out,name),typeof value==='string'?value:JSON.stringify(value,null,2));
 async function check(name,work,page){const start=Date.now();try{await work();checks.push({name,status:'passed',duration_ms:Date.now()-start});}catch(error){const file=`failure-${checks.length}.log`;await log(file,error.stack||String(error));if(page)await page.screenshot({path:path.join(out,`${file}.png`),fullPage:true}).catch(()=>{});checks.push({name,status:'failed',evidence:file});}}
 
+// Register every resource at creation, including ones whose first request fails.
+const cleanup=[];
+function startChild(command,args,label,env=process.env) {
+  const child=spawn(command,args,{env,stdio:['pipe','pipe','pipe']});
+  let failure;
+  const closed=new Promise(resolve=>{
+    child.once('error',error=>{failure=error;});
+    child.stdin.on('error',error=>{failure??=error;});
+    child.once('close',(code,signal)=>{
+      if(code!==0)failure??=new Error(label+' exited with '+(signal??code));
+      resolve();
+    });
+  });
+  child.stderr.on('data',data=>fs.appendFile(path.join(out,label+'.log'),data));
+  const stop=async()=>{
+    if(child.stdin.writable)child.stdin.end();
+    await closed;
+    if(failure) throw failure;
+  };
+  cleanup.push(stop);
+  return {child,stop};
+}
+
+async function database(directory,name){
+  const databaseRoot=path.join(directory,'postgres-owner');
+  const owner=startChild(fixture,[databaseRoot,'postgres-owner'],name+'-postgres',{
+    ...process.env,
+    DEVCOORDINATOR2_TEST_POSTGRES_ROOT:process.env.DEVCOORDINATOR2_TEST_POSTGRES_ROOT||path.join(databaseRoot,'postgres')
+  });
+  const output=readline.createInterface({input:owner.child.stdout})[Symbol.asyncIterator]();
+  const ready=async()=>{
+    const line=await output.next();
+    assert.equal(line.value,'ready',name+' database did not start');
+  };
+  await ready();
+  return async()=>{owner.child.stdin.write('restart\n');await ready();};
+}
+
+function rejectPending(child,pending,label) {
+  child.once('close',()=>{
+    for(const entry of pending.values())entry.reject(new Error(label+' exited'));
+    pending.clear();
+  });
+}
+
 async function server(name){
   const directory=path.join(temporary,name);await fs.mkdir(directory);
-  let child,sequence=0,offline=false;const pending=new Map();
+  const restartDatabase=await database(directory,name);
+  let backend,sequence=0,offline=false;const pending=new Map();
   const start=()=>{
-    child=spawn(fixture,[path.join(directory,'authority'),'tickets',`${name}.example`],{stdio:['pipe','pipe','pipe']});
-    child.stderr.on('data',data=>fs.appendFile(path.join(out,`${name}-backend.log`),data));
-    readline.createInterface({input:child.stdout}).on('line',line=>{let result;try{result=JSON.parse(line);}catch{return;}const callback=pending.get(result.id);pending.delete(result.id);callback?.resolve(result);});
-    child.on('exit',()=>{for(const entry of pending.values())entry.reject(new Error('Fixture exited'));pending.clear();});
+    backend=startChild(fixture,[path.join(directory,'authority'),'tickets',name+'.example','retained-postgres'],name+'-backend');
+    readline.createInterface({input:backend.child.stdout}).on('line',line=>{let result;try{result=JSON.parse(line);}catch{return;}const callback=pending.get(result.id);pending.delete(result.id);callback?.resolve(result);});
+    rejectPending(backend.child,pending,'Fixture');
   };
   const request=(operation,params={},identity=null)=>new Promise((resolve,reject)=>{
-    const id=`request-${++sequence}`;pending.set(id,{resolve,reject});child.stdin.write(JSON.stringify({protocol:3,id,operation,params,client:{kind:identity?'edge':'other',identity}})+'\n');
+    const id='request-'+(++sequence);
+    if(!backend.child.stdin.writable)return reject(new Error('Fixture is not running'));
+    pending.set(id,{resolve,reject});
+    backend.child.stdin.write(JSON.stringify({protocol:3,id,operation,params,client:{kind:identity?'edge':'other',identity}})+'\n');
   });
   start();assert.equal((await request('ping')).ok,true);
   const socketPath=path.join(directory,'bridge.sock');
@@ -40,28 +89,75 @@ async function server(name){
     if(offline){socket.destroy();return;}
     let buffer='';socket.on('error',()=>{});socket.on('data',data=>{buffer+=data;if(!buffer.endsWith('\n'))return;const input=JSON.parse(buffer);buffer='';request(input.operation,input.params,input.client.identity||null).then(result=>socket.end(JSON.stringify({...result,id:input.id})+'\n'),()=>socket.destroy());});
   });
-  await new Promise(resolve=>socketServer.listen(socketPath,resolve));
+  cleanup.push(async()=>{if(socketServer.listening)await new Promise(resolve=>socketServer.close(resolve));});
+  await new Promise((resolve,reject)=>socketServer.once('error',reject).listen(socketPath,resolve));
   const payload={generation:1,published_at:new Date().toISOString(),domain:`${name}.example`,routes:[],access:{owners:['owner@example.test'],grants:[]}};
   const routesFile=path.join(directory,'routes.json');await fs.writeFile(routesFile,JSON.stringify({schema:1,payload_sha256:crypto.createHash('sha256').update(canonicalJson(payload)).digest('hex'),...payload}));
   const edge=await createEdge({baseDomain:`${name}.example`,consoleHost:'127.0.0.1',httpPort:0,httpOnly:true,sessionSecret:crypto.randomBytes(32).toString('hex'),oidcIssuer:'http://127.0.0.1:1',oidcClientId:'',oidcClientSecret:'',routesFile,stateDir:path.join(directory,'edge'),daemonSocket:socketPath,consoleDir:path.join(root,'console'),trustLocalConsole:true},{log:{warn(){},error(){},info(){},debug(){}}});
+  cleanup.push(()=>edge.close());
   const [port]=await edge.listen();const base=`http://127.0.0.1:${port}`;
-  const value={base,socketPath,request,setOffline(value){offline=value;},async call(operation,params={},identity){const response=await request(operation,params,identity);assert.equal(response.ok,true,`${operation}: ${response.error?.message}`);return response.data;},async restart(){const stopped=new Promise(resolve=>child.once('exit',resolve));child.stdin.end();await stopped;start();assert.equal((await request('ping')).ok,true);},async stop(){await edge.close();socketServer.close();child.stdin.end();}};
-  servers.push(value);return value;
+  return {
+    base,socketPath,request,setOffline(value){offline=value;},
+    async call(operation,params={},identity){
+      const response=await request(operation,params,identity);
+      assert.equal(response.ok,true,operation+': '+response.error?.message);
+      return response.data;
+    },
+    async restart(){
+      await backend.stop();
+      await restartDatabase();
+      start();
+      assert.equal((await request('ping')).ok,true);
+    }
+  };
 }
 async function mcp(server){
-  const child=spawn(binary,['mcp'],{env:{...process.env,DEVCOORDINATOR2_SOCKET:server.socketPath},stdio:['pipe','pipe','pipe']});
+  const {child}=startChild(binary,['mcp'],'tickets-mcp',{
+    ...process.env,DEVCOORDINATOR2_SOCKET:server.socketPath,
+    DEVCOORDINATOR2_INSTANCE_ENV:path.join(temporary,'absent-instance.env')
+  });
   let seq=0;const pending=new Map();
   readline.createInterface({input:child.stdout}).on('line',line=>{const result=JSON.parse(line);const callback=pending.get(result.id);pending.delete(result.id);callback?.resolve(result);});
-  const rpc=(method,params)=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
-  child.on('exit',()=>{for(const e of pending.values())e.reject(new Error('MCP exited'));pending.clear();});
+  const rpc=(method,params)=>new Promise((resolve,reject)=>{
+    if(!child.stdin.writable)return reject(new Error('MCP is not running'));
+    const id=++seq;
+    pending.set(id,{resolve,reject});
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
+  });
+  rejectPending(child,pending,'MCP');
   const ready=await rpc('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'codex',version:'1'}});assert.ok(!ready.error);
   child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
-  const client={rpc,async call(name,args){const result=await rpc('tools/call',{name:'call_operation',arguments:{operation:name,params:args}});assert.ok(!result.error,JSON.stringify(result.error));assert.equal(result.result.isError,false,JSON.stringify(result.result.content));return result.result.structuredContent;},close(){child.stdin.end();}};mcps.push(client);return client;
+  return {rpc,async call(name,args){const result=await rpc('tools/call',{name:'call_operation',arguments:{operation:name,params:args}});assert.ok(!result.error,JSON.stringify(result.error));assert.equal(result.result.isError,false,JSON.stringify(result.result.content));return result.result.structuredContent;}};
 }
 const remote=async(server,action,credential=null,extra={})=>{
   const response=await fetch(server.base+'/.well-known/devcoordinator2/tickets',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,credential,server_label:credential?'Third server':null,...extra})});return response.json();
 };
 const action=(server,action,target)=>server.call('ticket.request',{target,action});
+async function verifyPublicFiles(comment) {
+  for(const original of uploadFiles){
+    const file=comment.attachments.find(item=>item.name==='reply-'+original.name);
+    assert.ok(file);
+    assert.equal(file.byte_size,original.buffer.length);
+    const hash=crypto.createHash('sha256');
+    let offset=0,chunks=0;
+    do {
+      const reply=await remote(upstream,{kind:'file',ticket_id:ticketId,comment_id:comment.id,file_id:file.id,offset});
+      assert.equal(reply.ok,true);
+      const chunk=reply.data;
+      assert.equal(chunk.offset,offset);
+      assert.deepEqual(chunk.attachment,file);
+      const bytes=Buffer.from(chunk.data_base64,'base64');
+      assert.ok(bytes.length>0&&bytes.length<=32768);
+      offset+=bytes.length;
+      assert.ok(offset<=file.byte_size);
+      assert.equal(chunk.next_offset,offset===file.byte_size?null:offset);
+      hash.update(bytes);chunks++;
+    } while(offset<file.byte_size);
+    if(original.mimeType==='text/plain')assert.ok(chunks>1,'the public journey must cross an attachment chunk boundary');
+    assert.equal(hash.digest('hex'),file.sha256);
+    assert.equal(file.sha256,crypto.createHash('sha256').update(original.buffer).digest('hex'));
+  }
+}
 function storedZip(name,body){
   const n=Buffer.from(name),data=Buffer.from(body),local=Buffer.alloc(30),central=Buffer.alloc(46),end=Buffer.alloc(22);
   local.writeUInt32LE(0x04034b50);local.writeUInt16LE(20,4);local.writeUInt32LE(data.length,18);local.writeUInt32LE(data.length,22);local.writeUInt16LE(n.length,26);
@@ -70,12 +166,18 @@ function storedZip(name,body){
   return Buffer.concat([local,n,data,central,n,end]);
 }
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4GkAAAAASUVORK5CYII=','base64');
-const uploadFiles=[{name:'backup-screen.png',mimeType:'image/png',buffer:png},{name:'requirements.txt',mimeType:'text/plain',buffer:Buffer.from('Preserve seven days of backups.')}];
+// Cross the wire limit even when the PNG happens to compress into one chunk.
+const requirements='Preserve seven days of backups.\n'.repeat(1200)+'End of requirements.';
+const uploadFiles=[{name:'backup-screen.png',mimeType:'image/png',buffer:png},{name:'requirements.txt',mimeType:'text/plain',buffer:Buffer.from(requirements)}];
 
 try {
   temporary=await fs.mkdtemp(path.join(os.tmpdir(),'dc2-ticket-'));
-  [origin,upstream]=await Promise.all([server('atlas'),server('upstream')]);
-  browser=await chromium.launch();const context=await browser.newContext({viewport:{width:1487,height:1058}});const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
+  const started=await Promise.allSettled([server('atlas'),server('upstream')]);
+  for(const entry of started)if(entry.status==='rejected')throw entry.reason;
+  [origin,upstream]=started.map(entry=>entry.value);
+  browser=await chromium.launch();
+  cleanup.push(()=>browser.close());
+  const context=await browser.newContext({viewport:{width:1487,height:1058}});const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
   await check('configure the upstream through Console and preserve it on reload',async()=>{
     await page.goto(origin.base+'/#/requests');await page.getByRole('button',{name:'Upstream server',exact:true}).click();await page.locator('[name=upstream]').fill(upstream.base);await page.getByRole('button',{name:'Save setting',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('dialog'));
     await page.reload();await page.getByRole('button',{name:'New request',exact:true}).waitFor();assert.equal((await origin.call('ticket.settings')).upstream,upstream.base);
@@ -89,7 +191,7 @@ try {
   await check('each originating-server reply retains multiple attachments after reload',async()=>{
     await page.locator('#ticket-reply').fill('Here are the requested details.');await page.locator('.ticket-composer input[type=file]').setInputFiles(uploadFiles.map(f=>({...f,name:'reply-'+f.name})));await page.waitForFunction(()=>document.querySelectorAll('.ticket-composer .ticket-pending small').length===2&&[...document.querySelectorAll('.ticket-composer .ticket-pending small')].every(e=>e.textContent==='Attached'));
     await page.getByRole('button',{name:'Send reply',exact:true}).click();await page.locator('.ticket-comment').first().waitFor();await page.reload();await page.locator('.ticket-comment').first().waitFor();assert.equal(await page.locator('.ticket-comment .ticket-file').count(),2);
-    await page.getByRole('button',{name:'View reply-requirements.txt',exact:true}).click();await page.waitForSelector('dialog pre');assert.equal(await page.locator('dialog pre').textContent(),'Preserve seven days of backups.');await page.getByRole('button',{name:'Close dialog',exact:true}).click();
+    await page.getByRole('button',{name:'View reply-requirements.txt',exact:true}).click();await page.waitForSelector('dialog pre');assert.equal(await page.locator('dialog pre').textContent(),requirements);await page.getByRole('button',{name:'Close dialog',exact:true}).click();
     await page.getByRole('button',{name:'View reply-backup-screen.png',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.ticket-preview-image')?.complete);assert.ok(await page.locator('.ticket-preview-image').evaluate(e=>e.naturalWidth>0));await page.getByRole('button',{name:'Close dialog',exact:true}).click();
   },page);
   const admin=await context.newPage();admin.on('pageerror',e=>errors.push(e.message));
@@ -102,12 +204,23 @@ try {
   await check('public readers see comments and files but cannot mutate, spoof authority or read other Console data',async()=>{
     const result=await remote(upstream,{kind:'get',ticket_id:ticketId});assert.equal(result.ok,true);assert.equal(result.data.can_manage,false);const ticket=result.data.ticket;
     const comments=await remote(upstream,{kind:'comments',ticket_id:ticketId,offset:0,limit:20});assert.equal(comments.data.items.length,2);
-    const file=comments.data.items[0].attachments[0];const bytes=await remote(upstream,{kind:'file',ticket_id:ticketId,comment_id:comments.data.items[0].id,file_id:file.id,offset:0});assert.equal(bytes.ok,true);assert.equal(crypto.createHash('sha256').update(Buffer.from(bytes.data.data_base64,'base64')).digest('hex'),file.sha256);
+    await verifyPublicFiles(comments.data.items[0]);
+    const unrelated=await remote(upstream,{
+      kind:'file',ticket_id:ticketId,comment_id:comments.data.items[1].id,
+      file_id:comments.data.items[0].attachments[0].id,offset:0
+    });
+    assert.equal(unrelated.ok,false);
     for(const credential of [null,'1'.repeat(64)]){
       const denied=await remote(upstream,{kind:'edit',ticket_id:ticketId,expected_revision:ticket.revision,title:'Unwanted change',body:'Rejected'},credential);assert.equal(denied.ok,false);assert.equal(denied.error.code,'permission_denied');
     }
     assert.equal((await remote(upstream,{kind:'get',ticket_id:ticketId},null,{administrator:true})).ok,false);
-    const anon=await browser.newContext();const publicPage=await anon.newPage();await publicPage.goto(upstream.base+'/requests?ticket='+ticketId);await publicPage.locator('.ticket-subject h2').waitFor();assert.equal(await publicPage.locator('#ticket-edit,.ticket-composer,#ticket-new').count(),0);await publicPage.screenshot({path:path.join(out,'public-wide.png'),fullPage:true});await anon.close();
+    // The local loopback exception must never apply to a forwarded reader.
+    const anon=await browser.newContext({extraHTTPHeaders:{forwarded:'for=192.0.2.1'}});
+    const privateRead=await anon.request.post(upstream.base+'/api/v3/deployment.list',{data:{}});
+    assert.equal(privateRead.status(),401);
+    const publicPage=await anon.newPage();
+    publicPage.on('pageerror',error=>errors.push(error.message));
+    await publicPage.goto(upstream.base+'/requests?ticket='+ticketId);await publicPage.locator('.ticket-subject h2').waitFor();assert.equal(await publicPage.locator('#ticket-edit,.ticket-composer,#ticket-new').count(),0);await publicPage.screenshot({path:path.join(out,'public-wide.png'),fullPage:true});await anon.close();
     const ordinary=await origin.request('ticket.settings',{},'viewer@example.test');assert.equal(ordinary.ok,true);assert.equal(ordinary.data.can_configure,false);const deniedSetting=await origin.request('ticket.configure',{upstream:'other.example',expected_revision:ordinary.data.revision},'viewer@example.test');assert.equal(deniedSetting.ok,false);
   },page);
   await check('real MCP clients on both servers create, discuss, close and discover public tickets',async()=>{
@@ -134,6 +247,7 @@ try {
   await check('restart both databases without losing ticket ownership, settings, replies or files',async()=>{
     await origin.restart();await upstream.restart();assert.equal((await origin.call('ticket.settings')).upstream,upstream.base);
     const result=await action(origin,{kind:'get',ticket_id:ticketId});assert.equal(result.ticket.closed,true);assert.equal(result.can_manage,true);assert.equal(result.ticket.attachments.length,2);const replies=await action(origin,{kind:'comments',ticket_id:ticketId,offset:0,limit:20});assert.equal(replies.items.length,4);assert.equal(replies.items[1].attachments.length,2);
+    await verifyPublicFiles(replies.items[0]);
   },page);
   await check('selected inbox remains usable in both themes and wide/narrow layouts',async()=>{
     await page.goto(origin.base+'/#/requests?ticket='+ticketId);await page.locator('.ticket-comment').first().waitFor();
@@ -173,11 +287,23 @@ try {
   await check('changing the upstream keeps old tickets reachable; removal hides the ticket and its files',async()=>{
     const settings=await origin.call('ticket.settings');await origin.call('ticket.configure',{upstream:'local',expected_revision:settings.revision});const local=await action(origin,{kind:'create',request_key:'local-mode',title:'Local upstream',body:'This server owns the ticket.',attachments:[]});assert.equal(local.ticket.upstream,'https://atlas.example');
     const old=await action(origin,{kind:'get',ticket_id:ticketId},upstream.base);assert.equal(old.ticket.id,ticketId);
+    const download={kind:'file',ticket_id:ticketId,file_id:old.ticket.attachments[0].id,offset:0};
+    assert.equal((await remote(upstream,download)).ok,true);
     await page.goto(origin.base+`/#/requests?ticket=${ticketId}&target=${encodeURIComponent(upstream.base)}`);await page.locator('.ticket-menu summary').click();await page.getByRole('button',{name:'Remove request',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('.ticket-subject'));assert.equal((await remote(upstream,{kind:'get',ticket_id:ticketId})).ok,false);
+    assert.equal((await remote(upstream,download)).ok,false);
   },page);
 }catch(error){await log('fatal.log',error.stack||String(error));checks.push({name:'journey setup',status:'failed',evidence:'fatal.log'});}
 finally{
-  for(const client of mcps)client.close();await browser?.close();for(const server of servers)await server.stop();
+  const failed=[];
+  for(const close of cleanup.reverse()){
+    try{await close();}catch(error){failed.push(error.message);}
+  }
+  // Even a child that failed to start has emitted close by this point.
+  if(temporary)await fs.rm(temporary,{recursive:true,force:true});
+  if(failed.length){
+    await log('shutdown.log',failed);
+    checks.push({name:'fixture shutdown',status:'failed',evidence:'shutdown.log'});
+  }
   await log('report.json',{checks,page_errors:errors});console.log(JSON.stringify({checks:checks.length,passed:checks.filter(c=>c.status==='passed').length,failures:checks.filter(c=>c.status==='failed'),report:path.join(out,'report.json')}));
-  process.exitCode=checks.some(c=>c.status==='failed')?1:0;
+  process.exitCode=errors.length||checks.some(c=>c.status==='failed')?1:0;
 }

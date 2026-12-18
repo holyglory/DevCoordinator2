@@ -1253,11 +1253,27 @@ async function waitForSettledCall(daemon, page, predicateOrCommand) {
 async function main() {
   await fs.mkdir(OUT, { recursive: true });
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-verify-'));
+  const cleanup = [];
+  try {
+    await run(tmp, cleanup);
+  } finally {
+    const errors = [];
+    for (const close of cleanup.reverse()) {
+      try { await close(); } catch (error) { errors.push(error); }
+    }
+    await fs.rm(tmp, { recursive: true, force: true });
+    if (errors.length) throw new AggregateError(errors, 'Console fixture shutdown failed');
+  }
+}
+
+async function run(tmp, cleanup) {
   const daemon = await startFakeDaemon(tmp);
+  cleanup.push(() => daemon.close());
   const payload = { generation: 1, published_at: 'x', domain: BASE, routes: [], access: { owners: ['owner@example.test'], grants: [] } };
   await fs.writeFile(path.join(tmp, 'routes.json'), JSON.stringify({ schema: 1, payload_sha256: crypto.createHash('sha256').update(canonicalJson(payload)).digest('hex'), ...payload }));
   const secret = 'console-verify-secret-0123456789';
   const edge = await createEdge({ baseDomain: BASE, consoleHost: HOST, httpPort: 0, httpOnly: true, sessionSecret: secret, oidcIssuer: 'http://127.0.0.1:1/', oidcClientId: '', oidcClientSecret: '', routesFile: path.join(tmp, 'routes.json'), stateDir: path.join(tmp, 'edge-state'), daemonSocket: daemon.socketPath, uiSourceRevision: process.env.CONSOLE_VERIFY_SOURCE_REVISION || '', consoleDir: path.resolve(path.dirname(new URL(import.meta.url).pathname)) }, { log: { info() {}, warn() {}, error: (...a) => console.error('edge', ...a), debug() {} } });
+  cleanup.push(() => edge.close());
   const [port] = await edge.listen();
   const sessions = createSessionManager({ secret, ttlMs: 3600000, cookieName: 'dc2_session', cookieDomain: `.${BASE}`, secure: false });
   const holdFile = process.env.CONSOLE_VERIFY_HOLD_FILE;
@@ -1271,6 +1287,7 @@ async function main() {
     const targetUrl = `http://${HOST}:${port}/${holdView}`;
     if (holdView.startsWith('#/tests/')) {
       const captureBrowser = await pw.chromium.launch({ args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`] });
+      cleanup.push(() => captureBrowser.close());
       const captureContext = await captureBrowser.newContext({ viewport: EVIDENCE_WIDE });
       await captureContext.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: `.${BASE}`, path: '/' }]);
       const capturePage = await captureContext.newPage();
@@ -1282,7 +1299,7 @@ async function main() {
         EVIDENCE_WIDE.width,
         EVIDENCE_WIDE.height,
       );
-      await captureBrowser.close();
+      await cleanup.pop()();
     }
     let previewServer = null;
     let previewUrl = targetUrl;
@@ -1304,6 +1321,7 @@ async function main() {
         });
         request.pipe(upstream);
       });
+      cleanup.push(() => new Promise((resolve) => previewServer.close(resolve)));
       await new Promise((resolve) => previewServer.listen(0, '127.0.0.1', resolve));
       previewUrl = `http://127.0.0.1:${previewServer.address().port}/${holdView}`;
     }
@@ -1319,12 +1337,10 @@ async function main() {
       process.once('SIGINT', resolve);
       process.once('SIGTERM', resolve);
     });
-    if (previewServer) await new Promise((resolve) => previewServer.close(resolve));
-    await edge.close();
-    await daemon.close();
     return;
   }
   const browser = await pw.chromium.launch({ args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`] });
+  cleanup.push(() => browser.close());
   const report = { checks: [], failures: [] };
   const check = (name, ok, detail = '') => { report.checks.push({ name, ok, detail }); appendFileSync(path.join(OUT, 'checks.jsonl'), `${JSON.stringify({ name, ok, detail })}\n`); if (!ok) report.failures.push(`${name}: ${detail}`); };
   const appSource = await fs.readFile(new URL('./app.js', import.meta.url), 'utf8');
@@ -1336,7 +1352,6 @@ async function main() {
     catch (error) { check('ordinary reload acceptance', false, error.message); }
     finally {
       await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
-      await browser.close(); await edge.close(); await daemon.close();
     }
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures }));
     process.exitCode = report.failures.length ? 1 : 0;
@@ -1344,45 +1359,41 @@ async function main() {
   }
 
   if (process.env.CONSOLE_VERIFY_PROGRESS_ONLY) {
+    const context = await browser.newContext({ viewport: VIEWPORTS.wide, hasTouch: true, colorScheme: process.env.CONSOLE_VERIFY_THEME || 'light' });
+    const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
+    await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
     try {
-      const context = await browser.newContext({ viewport: VIEWPORTS.wide, hasTouch: true, colorScheme: process.env.CONSOLE_VERIFY_THEME || 'light' });
-      const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
-      await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
-      const page = await context.newPage();
-      page.setDefaultTimeout(8000);
-      try {
-        await verifyProgressCharts({ page, daemon, check, scenario: SCENARIOS.progressReference,
-          baseUrl: `http://${HOST}:${port}/`, output: OUT,
-          settle: (period) => waitForSettledCall(daemon, page,
-            (call) => call.operation === 'progress.repository' && call.params.period === period) });
-      } catch (error) { check('Progress chart verification', false, error.message); }
-      await context.close();
-      await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
-      console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
-      process.exitCode = report.failures.length ? 1 : 0;
-    } finally { await browser.close(); await edge.close(); await daemon.close(); }
+      await verifyProgressCharts({ page, daemon, check, scenario: SCENARIOS.progressReference,
+        baseUrl: `http://${HOST}:${port}/`, output: OUT,
+        settle: (period) => waitForSettledCall(daemon, page,
+          (call) => call.operation === 'progress.repository' && call.params.period === period) });
+    } catch (error) { check('Progress chart verification', false, error.message); }
+    await context.close();
+    await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
+    process.exitCode = report.failures.length ? 1 : 0;
     return;
   }
 
   if (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY || process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY || process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY || process.env.CONSOLE_VERIFY_TESTS_DESIGN_ONLY || process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY || process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY || process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY || process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY) {
-    try {
-      const translatedViewports = process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? [{ width: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_WIDTH || 1440), height: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_HEIGHT || 900) }] : process.env.CONSOLE_VERIFY_AUDIT ? [{ width: 1487, height: 1058 }] : [...(process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? [{ width: 1810, height: 1226 }, { width: 1523, height: 1033 }, { width: 1001, height: 900 }] : []), { width: 1440, height: 900 }, { width: 1239, height: 843 }, { width: 927, height: 873 }, { width: 390, height: 844 }];
-      for (const viewport of translatedViewports) {
-        for (const theme of process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? ['dark'] : ['light', 'dark']) {
-          const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: theme });
-          const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
-          await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
-          const page = await context.newPage();
-          page.setDefaultTimeout(8000);
-          try { await (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
-          catch (error) { const state=await page.locator('main').innerText().catch(()=> ''); check(`Console journey ${theme} ${viewport.width}`, false, `${error.message} (${new URL(page.url()).hash}) ${state.slice(0,320)}`); }
-          await context.close();
-        }
+    const translatedViewports = process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? [{ width: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_WIDTH || 1440), height: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_HEIGHT || 900) }] : process.env.CONSOLE_VERIFY_AUDIT ? [{ width: 1487, height: 1058 }] : [...(process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? [{ width: 1810, height: 1226 }, { width: 1523, height: 1033 }, { width: 1001, height: 900 }] : []), { width: 1440, height: 900 }, { width: 1239, height: 843 }, { width: 927, height: 873 }, { width: 390, height: 844 }];
+    for (const viewport of translatedViewports) {
+      for (const theme of process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? ['dark'] : ['light', 'dark']) {
+        const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: theme });
+        const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
+        await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
+        const page = await context.newPage();
+        page.setDefaultTimeout(8000);
+        try { await (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
+        catch (error) { const state=await page.locator('main').innerText().catch(()=> ''); check(`Console journey ${theme} ${viewport.width}`, false, `${error.message} (${new URL(page.url()).hash}) ${state.slice(0,320)}`); }
+        await context.close();
       }
-      await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
-      console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
-      process.exitCode = report.failures.length ? 1 : 0;
-    } finally { await browser.close(); await edge.close(); await daemon.close(); }
+    }
+    await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
+    process.exitCode = report.failures.length ? 1 : 0;
     return;
   }
 
@@ -1460,7 +1471,6 @@ async function main() {
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
     process.exitCode = report.failures.length ? 1 : 0;
-    await browser.close(); await edge.close(); await daemon.close();
     return;
   }
 
@@ -1694,7 +1704,6 @@ async function main() {
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
     process.exitCode = report.failures.length ? 1 : 0;
-    await browser.close(); await edge.close(); await daemon.close();
     return;
   }
 
@@ -1800,7 +1809,7 @@ async function main() {
       await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
       console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
       process.exitCode = report.failures.length ? 1 : 0;
-    } finally { daemon.releaseDelayed(); await browser.close(); await edge.close(); await daemon.close(); }
+    } finally { daemon.releaseDelayed(); }
     return;
   }
 
@@ -2068,7 +2077,6 @@ async function main() {
   }
 
   if (process.env.CONSOLE_VERIFY_STATES_ONLY) {
-    await browser.close(); await edge.close(); await daemon.close();
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures }));
     process.exitCode = report.failures.length ? 1 : 0;
@@ -3668,14 +3676,11 @@ async function main() {
 
   try { await verifyAssetRefresh({ browser, check }); }
   catch (error) { check('ordinary reload acceptance', false, error.message); }
-  await browser.close();
-  await edge.close();
-  await daemon.close();
   report.summary = { checks: report.checks.length, failures: report.failures.length, screenshots: OUT };
   await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report.summary));
   for (const f of report.failures) console.log('FAIL', f);
-  process.exit(report.failures.length ? 1 : 0);
+  process.exitCode = report.failures.length ? 1 : 0;
 }
 
 main().catch((error) => { console.error(error); process.exit(2); });
