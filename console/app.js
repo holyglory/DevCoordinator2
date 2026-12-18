@@ -240,7 +240,7 @@ async function api(operation, params = {}, abortable = true) {
       const page = await apiPage(operation, { ...params, after_worktree_id: cursor }, abortable);
       result.runs.push(...page.runs); result.next_worktree_id = page.next_worktree_id;
     }
-  } else if (operation === 'repository.list' || (operation === 'plan.overview' && (result.repositories || result.headers))) {
+  } else if (operation === 'repository.list' || (operation === 'agent.settings.get' && params.include_repositories) || (operation === 'plan.overview' && (result.repositories || result.headers))) {
     const collection = result.headers ? 'headers' : 'repositories';
     while (result.next_repository_id) {
       const cursor = result.next_repository_id; advance(cursor);
@@ -4356,28 +4356,207 @@ function agentRuleOptions(rule, capabilities) {
   const availableEfforts = capabilities?.efforts || [];
   const models = availableModels.map((model) => `<option value="${esc(model)}"${rule.model === model ? ' selected' : ''}>${esc(model)}</option>`).join('');
   const efforts = availableEfforts.map((effort) => `<option value="${esc(effort)}" data-agent-effort-option="${esc(effort)}"${rule.effort === effort ? ' selected' : ''}>${esc(effort)}</option>`).join('');
-  const staleModel = rule.model && !availableModels.includes(rule.model) ? `<option value="${esc(rule.model)}" selected>${esc(rule.model)} (${agentText('stale').toLowerCase()})</option>` : '';
+  const staleModel = rule.model && !availableModels.includes(rule.model) ? `<option value="${esc(rule.model)}" selected disabled>${esc(rule.model)} (${agentText('stale').toLowerCase()})</option>` : '';
   const staleEffort = rule.effort && !availableEfforts.includes(rule.effort) ? `<option value="${esc(rule.effort)}" selected>${esc(rule.effort)} (${agentText('stale').toLowerCase()})</option>` : '';
   return { action, models: `<option value="">${agentText('select_model')}</option>${models}${staleModel}`, efforts: `<option value="">${agentText('select_effort')}</option>${efforts}${staleEffort}`, disabled: capabilities?.fresh ? '' : ' disabled' };
 }
-function syncAgentPair(row, capabilities) {
-  const model = $('[data-agent-model]', row)?.value;
-  const allowed = new Set((capabilities?.pairs || []).filter((pair) => pair.model === model).map((pair) => pair.effort));
-  $('[data-agent-effort]', row)?.querySelectorAll('[data-agent-effort-option]')?.forEach((option) => { option.disabled = Boolean(model) && allowed.size > 0 && !allowed.has(option.value); });
+function syncAgentPair(row, capabilities, modelChanged = false) {
+  const model = $('[data-agent-model]', row).value;
+  const efforts = $('[data-agent-effort]', row);
+  const pairs = capabilities?.pairs || [];
+  const allowed = new Set(pairs.filter(pair => pair.model === model).map(pair => pair.effort));
+  for (const option of efforts.options) {
+    if (!option.value) continue;
+    option.disabled = !option.hasAttribute('data-agent-effort-option') || !model || (pairs.length > 0 && !allowed.has(option.value));
+  }
+  // Show a stale saved target on first paint. Once the model is changed
+  // the old effort must not survive as a hidden, disabled selection.
+  if (modelChanged && efforts.selectedOptions[0]?.disabled) efforts.value = '';
+  const cell = $('[data-agent-status]', row);
+  const stale = $('[data-agent-action]', row).value !== 'never_spawn' &&
+    ((model && (!capabilities.fresh || !capabilities.models.includes(model))) ||
+     (efforts.value && (!capabilities.fresh || efforts.selectedOptions[0]?.disabled)));
+  cell.innerHTML = stale ? `<span class="agent-status warn agent-row-status">${agentText('stale_target')}</span>` : '';
+}
+// The first read asks the service to refresh a missing or expired catalog.
+// Fetch only the harness catalog while it is warming up. Never replace the
+// form, its revision, or the user's pending choices with a newer profile.
+function watchAgentCatalog(settings, table, signal) {
+  const {harness} = settings;
+  if (settings.capabilities.fresh || !['codex', 'antigravity'].includes(harness)) return;
+  // A transient discovery failure is eligible again after one minute.
+  // Leave time for that second attempt to finish, then stop polling.
+  const delays = [250, 500, 1000, 2000, 4000, 8000, 15000, 15000, 15000, 15000, 15000];
+  let timer;
+  const next = () => {
+    if (!signal.aborted && delays.length) timer = window.setTimeout(refresh, delays.shift());
+  };
+  async function refresh() {
+    if (signal.aborted || !table.isConnected) return;
+    let catalog;
+    try {
+      catalog = (await api('agent.settings.get', {scope:'global', harness})).capabilities;
+    } catch (error) {
+      if (['busy','daemon_unavailable','network'].includes(error.code)) next();
+      return;
+    }
+    if (signal.aborted || !table.isConnected || catalog.harness !== harness) return;
+    if (!catalog.fresh) return next();
+    settings.capabilities = catalog;
+    const status = $('.agent-capability .agent-status', main);
+    const [label, kind] = agentFreshText(catalog);
+    status.className = 'agent-status ' + kind;
+    status.textContent = label;
+    $('.agent-capability small', main).textContent = agentText('updated', {value:new Date(catalog.reported_at_ms).toLocaleString()});
+    for (const row of table.querySelectorAll('[data-agent-role]')) {
+      const model = $('[data-agent-model]', row), effort = $('[data-agent-effort]', row);
+      const options = agentRuleOptions({model:model.value, effort:effort.value}, catalog);
+      model.innerHTML = options.models;
+      effort.innerHTML = options.efforts;
+      model.disabled = effort.disabled = false;
+      syncAgentPair(row, catalog);
+    }
+  }
+  signal.addEventListener('abort', () => clearTimeout(timer), {once:true});
+  next();
+}
+async function readAgentSettings(scope, harness, requestedId, signal) {
+  const repository = scope === 'repository';
+  const query = { scope: repository && !requestedId ? 'global' : scope, harness };
+  if (repository) query.include_repositories = true;
+  if (requestedId) query.repository_id = requestedId;
+  const first = await api('agent.settings.get', query);
+  if (signal.aborted) return null;
+  if (!repository) return {settings:first, repositories:[]};
+
+  // A page may consist entirely of copies. Follow every server cursor and
+  // select only the profile returned by this harness, even after a reset.
+  const repositories = first.repositories;
+  if (!Array.isArray(repositories) || repositories.some(r => !r.repository_id || !r.display_name) ||
+      new Set(repositories.map(r => r.repository_id)).size !== repositories.length) {
+    throw new ApiError('bad_response', 'Invalid Agent Settings repository choices');
+  }
+  if (!repositories.length) return {settings:null, repositories};
+  const settings = requestedId ? first : await api('agent.settings.get', {
+    scope, harness, repository_id:repositories[0].repository_id,
+  });
+  if (signal.aborted) return null;
+  if (settings.scope !== scope || settings.harness !== harness ||
+      !repositories.some(r => r.repository_id === settings.repository_id)) {
+    throw new ApiError('conflict', 'Repository profile changed. Reload Agent Settings.');
+  }
+  return {settings, repositories};
 }
 const viewAgentSettings = guard(async () => {
-  const scope = state.agentScope === 'repository' ? 'repository' : 'global'; let repositoryId = scope === 'repository' ? state.agentRepositoryId : null; let overview = { repositories: [] };
-  if (scope === 'repository' && !repositoryId) { overview = await api('repository.list', {}); repositoryId = overview.repositories?.[0]?.repository_id || null; state.agentRepositoryId = repositoryId; }
-  if (scope === 'repository' && !repositoryId) { main.innerHTML = stateBlock('empty', () => agentText('no_repositories')); return; }
-  const [settings, repositoryOverview] = await Promise.all([api('agent.settings.get', { scope, repository_id: repositoryId, harness: state.agentHarness }), scope === 'repository' && !overview.repositories.length ? api('repository.list', {}) : Promise.resolve(overview)]); overview = repositoryOverview;
-  const repositories = overview.repositories || []; const [freshText, freshKind] = agentFreshText(settings.capabilities);
-  const repoOptions = repositories.map((repo) => `<option value="${esc(repo.repository_id)}"${repo.repository_id === repositoryId ? ' selected' : ''}>${esc(repo.display_name)}</option>`).join('');
-  const rows = settings.roles.filter((role) => !role.retired).map((role) => { const rule = settings.rules.find((candidate) => candidate.role_id === role.role_id) || { role_id: role.role_id, action: 'never_spawn', model: null, effort: null, inherited: false, stale: false }; const options = agentRuleOptions(rule, settings.capabilities); const stale = rule.action === 'never_spawn' ? '' : rule.stale ? `<span class="agent-status warn agent-row-status">${agentText('stale_target')}</span>` : '<span class="agent-row-status" aria-hidden="true"></span>'; return `<tr data-agent-role="${esc(role.role_id)}"><td data-label="${agentText('role')}"><strong>${esc(role.title)}</strong><small class="muted mono">${esc(role.role_id)}</small></td><td data-label="${agentText('action')}"><select aria-label="${agentText('action')} — ${esc(role.title)}" data-agent-action>${options.action}</select></td><td data-label="${agentText('model')}"><select aria-label="${agentText('model')} — ${esc(role.title)}" data-agent-model${options.disabled}>${options.models}</select></td><td data-label="${agentText('effort')}"><select aria-label="${agentText('effort')} — ${esc(role.title)}" data-agent-effort${options.disabled}>${options.efforts}</select></td><td data-label="${agentText('capability_status')}">${stale}</td><td data-label="${agentText('source')}">${rule.inherited ? `<span class="muted">${agentText('global_default')}</span>` : `<span class="muted">${agentText('this_scope')}</span>`}</td></tr>`; }).join('');
-  main.innerHTML = `<section class="agent-settings-page"><header class="agent-settings-heading"><div><p class="eyebrow">${agentText('administration').toUpperCase()}</p><h1><a class="destination-link" href="#/admin">${agentText('settings')}</a></h1><p class="muted">${agentText('configure_routing')}</p></div><span class="agent-admin-badge">${agentText('administrator_only')}</span></header><section class="agent-settings-controls"><div class="agent-control-group"><span class="agent-control-label">${agentText('scope')}</span><div class="seg" role="tablist"><button type="button" class="${scope === 'global' ? 'active' : ''}" data-agent-scope="global">${agentText('global_defaults')}</button><button type="button" class="${scope === 'repository' ? 'active' : ''}" data-agent-scope="repository">${agentText('repository_override')}</button></div>${scope === 'repository' ? `<select id="agent-repository" aria-label="${agentText('repository')}">${repoOptions}</select>` : `<small class="muted">${agentText('applied_to_all_repositories')}</small>`}</div><div class="agent-control-group"><label class="agent-control-label" for="agent-harness">${agentText('harness')}</label><select id="agent-harness">${AGENT_HARNESSES.map((harness) => `<option value="${harness}"${state.agentHarness === harness ? ' selected' : ''}>${harness[0].toUpperCase() + harness.slice(1)}</option>`).join('')}</select></div><div class="agent-capability"><span class="agent-control-label">${agentText('capabilities_reported')}</span><strong class="agent-status ${freshKind}">${freshText}</strong><small class="muted">${settings.capabilities.reported_at_ms ? agentText('updated', { value: new Date(settings.capabilities.reported_at_ms).toLocaleString() }) : agentText('no_capabilities')}</small></div><button class="btn" type="button" id="agent-manage-roles">${agentText('manage_roles')}</button></section><section class="agent-matrix"><div class="agent-matrix-heading"><div><h2>${agentText('work_role_configuration')}</h2><p class="muted">${agentText('choose_spawn_target')}</p></div><span class="muted">${agentText('revision', { value: settings.revision })}</span></div><div class="tablewrap"><table class="agent-role-table"><thead><tr><th>${agentText('role')}</th><th>${agentText('action')}</th><th>${agentText('model')}</th><th>${agentText('effort')}</th><th>${agentText('capability_status')}</th><th>${agentText('source')}</th></tr></thead><tbody>${rows}</tbody></table></div></section><section class="agent-settings-footer"><p class="muted">${agentText('inheritance_note')}</p><div><button class="btn" type="button" id="agent-reset">${agentText('reset_to_defaults')}</button><button class="btn btn-primary" type="button" id="agent-save">${agentText('save_changes')}</button></div></section></section>`;
-  main.querySelectorAll('[data-agent-role]').forEach((row) => { syncAgentPair(row, settings.capabilities); $('[data-agent-model]', row)?.addEventListener('change', () => syncAgentPair(row, settings.capabilities)); });
-  bindSeg(main, 'agent-scope', (next) => { state.agentScope = next; if (next === 'repository' && !state.agentRepositoryId) state.agentRepositoryId = repositories[0]?.repository_id || null; render(); });
-  $('#agent-repository', main)?.addEventListener('change', (event) => { state.agentRepositoryId = event.target.value; render(); }); $('#agent-harness', main)?.addEventListener('change', (event) => { state.agentHarness = event.target.value; render(); }); $('#agent-reset', main)?.addEventListener('click', () => render()); $('#agent-manage-roles', main)?.addEventListener('click', () => openAgentRolesDialog(settings.roles, settings.roles_revision));
-  $('#agent-save', main)?.addEventListener('click', async (event) => { const rules = [...main.querySelectorAll('[data-agent-role]')].map((row) => { const action = $('[data-agent-action]', row).value; const model = action === 'never_spawn' ? null : ($('[data-agent-model]', row).value || null); const effort = action === 'never_spawn' ? null : ($('[data-agent-effort]', row).value || null); const original = settings.rules.find((candidate) => candidate.role_id === row.dataset.agentRole); if (scope === 'repository' && original?.inherited && original.action === action && original.model === model && original.effort === effort) return null; return { role_id: row.dataset.agentRole, action, model, effort }; }).filter(Boolean); await act(event.currentTarget, 'agent.settings.save', { scope, repository_id: repositoryId, harness: state.agentHarness, expected_revision: settings.revision, rules }, () => render()); });
+  const signal = viewAbort.signal, harness = state.agentHarness;
+  const scope = state.agentScope === 'repository' ? 'repository' : 'global';
+  const loaded = await readAgentSettings(scope, harness, scope === 'repository' ? state.agentRepositoryId : null, signal);
+  if (!loaded || signal.aborted) return;
+  const {settings, repositories} = loaded;
+  if (!settings) {
+    state.agentRepositoryId = null;
+    state.agentScope = 'global';
+    toast(() => agentText('no_repositories'));
+    return render();
+  }
+  const repositoryId = settings.repository_id;
+  if (scope === 'repository') state.agentRepositoryId = repositoryId;
+  const selected = repositories.find(r => r.repository_id === repositoryId);
+  const [freshText, freshKind] = agentFreshText(settings.capabilities);
+  const repoOptions = repositories.map(repo => {
+    const suffix = repo.independent_override ? ' — ' + agentText('repository_override') : '';
+    return `<option value="${esc(repo.repository_id)}"${repo === selected ? ' selected' : ''}>${esc(repo.display_name + suffix)}</option>`;
+  }).join('');
+  const renderRules = rules => settings.roles.filter((role) => !role.retired).map((role) => { const rule = rules.find((candidate) => candidate.role_id === role.role_id) || { role_id: role.role_id, action: 'never_spawn', model: null, effort: null, inherited: false, stale: false }; const options = agentRuleOptions(rule, settings.capabilities); return `<tr data-agent-role="${esc(role.role_id)}"><td data-label="${agentText('role')}"><strong>${esc(role.title)}</strong><small class="muted mono">${esc(role.role_id)}</small></td><td data-label="${agentText('action')}"><select aria-label="${agentText('action')} — ${esc(role.title)}" data-agent-action>${options.action}</select></td><td data-label="${agentText('model')}"><select aria-label="${agentText('model')} — ${esc(role.title)}" data-agent-model${options.disabled}>${options.models}</select></td><td data-label="${agentText('effort')}"><select aria-label="${agentText('effort')} — ${esc(role.title)}" data-agent-effort${options.disabled}>${options.efforts}</select></td><td data-label="${agentText('capability_status')}" data-agent-status></td><td data-label="${agentText('source')}">${rule.inherited ? `<span class="muted">${agentText('global_default')}</span>` : `<span class="muted">${agentText('this_scope')}</span>`}</td></tr>`; }).join('');
+  main.innerHTML = `<section class="agent-settings-page"><header class="agent-settings-heading"><div><p class="eyebrow">${agentText('administration').toUpperCase()}</p><h1><a class="destination-link" href="#/admin">${agentText('settings')}</a></h1><p class="muted">${agentText('configure_routing')}</p></div><span class="agent-admin-badge">${agentText('administrator_only')}</span></header><section class="agent-settings-controls"><div class="agent-control-group"><span class="agent-control-label">${agentText('scope')}</span><div class="seg" role="tablist"><button type="button" class="${scope === 'global' ? 'active' : ''}" data-agent-scope="global">${agentText('global_defaults')}</button><button type="button" class="${scope === 'repository' ? 'active' : ''}" data-agent-scope="repository">${agentText('repository_override')}</button></div>${scope === 'repository' ? `<select id="agent-repository" aria-label="${agentText('repository')}">${repoOptions}</select>` : `<small class="muted">${agentText('applied_to_all_repositories')}</small>`}</div><div class="agent-control-group"><label class="agent-control-label" for="agent-harness">${agentText('harness')}</label><select id="agent-harness">${AGENT_HARNESSES.map((harness) => `<option value="${harness}"${state.agentHarness === harness ? ' selected' : ''}>${harness[0].toUpperCase() + harness.slice(1)}</option>`).join('')}</select></div><div class="agent-capability"><span class="agent-control-label">${agentText('capabilities_reported')}</span><strong class="agent-status ${freshKind}">${freshText}</strong><small class="muted">${settings.capabilities.reported_at_ms ? agentText('updated', { value: new Date(settings.capabilities.reported_at_ms).toLocaleString() }) : agentText('no_capabilities')}</small></div><button class="btn" type="button" id="agent-manage-roles">${agentText('manage_roles')}</button></section><section class="agent-matrix"><div class="agent-matrix-heading"><div><h2>${agentText('work_role_configuration')}</h2><p class="muted">${agentText('choose_spawn_target')}</p></div><span class="muted">${agentText('revision', { value: settings.revision })}</span></div><div class="tablewrap"><table class="agent-role-table"><thead><tr><th>${agentText('role')}</th><th>${agentText('action')}</th><th>${agentText('model')}</th><th>${agentText('effort')}</th><th>${agentText('capability_status')}</th><th>${agentText('source')}</th></tr></thead><tbody>${renderRules(settings.rules)}</tbody></table></div></section><section class="agent-settings-footer"><p class="muted">${agentText('inheritance_note')}</p><div><button class="btn" type="button" id="agent-reset">${agentText('reset_to_defaults')}</button><button class="btn btn-primary" type="button" id="agent-save">${agentText('save_changes')}</button></div></section></section>`;
+  // A render can keep the outgoing editor visible while it resolves
+  // the next scope. Retire that specific form as soon as its read expires.
+  const editor = $('.agent-settings-page', main);
+  signal.addEventListener('abort', () => { editor.inert = true; }, {once:true});
+  const refreshEditor = async selector => {
+    const pending = render();
+    const owner = viewAbort;
+    await pending;
+    if (!owner.signal.aborted) $(selector, main)?.focus({preventScroll:true});
+  };
+  bindSeg(main, 'agent-scope', next => {
+    if (next === scope) return;
+    state.agentScope = next;
+    refreshEditor(next === 'repository' ? '#agent-repository' : '[data-agent-scope="global"]');
+  });
+  $('#agent-repository', main)?.addEventListener('change', event => {
+    state.agentRepositoryId = event.target.value;
+    refreshEditor('#agent-repository');
+  });
+  $('#agent-harness', main).addEventListener('change', event => {
+    state.agentHarness = event.target.value;
+    refreshEditor('#agent-harness');
+  });
+  $('#agent-manage-roles', main).addEventListener('click', () => openAgentRolesDialog(settings.roles, settings.roles_revision));
+  const table = $('.agent-role-table', main);
+  const save = $('#agent-save', main);
+  const reset = $('#agent-reset', main);
+  let baseline = settings.rules;
+  let resetStaged = false;
+  const updateRows = () => {
+    for (const row of table.querySelectorAll('[data-agent-role]')) {
+      syncAgentPair(row, settings.capabilities);
+      row.addEventListener('change', event => syncAgentPair(row, settings.capabilities, event.target.matches('[data-agent-model]')));
+    }
+  };
+  updateRows();
+  watchAgentCatalog(settings, table, signal);
+
+  // Reset is a preview. Neither the saved revision nor the selection changes
+  // until Save succeeds. An older copy with its own profile will rejoin its
+  // source if the administrator saves the empty override.
+  reset.addEventListener('click', async () => {
+    if (signal.aborted || save.disabled) return;
+    save.disabled = reset.disabled = true;
+    try {
+      let defaults;
+      if (scope === 'repository') {
+        const source = selected.source_repository_id;
+        const inherited = await api('agent.settings.get', source
+          ? {scope, harness, repository_id:source}
+          : {scope:'global', harness});
+        if (signal.aborted) return;
+        if (inherited.roles_revision !== settings.roles_revision || (source && inherited.repository_id !== source)) {
+          throw new ApiError('conflict', 'Agent roles or repository changed. Reload Agent Settings.');
+        }
+        defaults = inherited.rules.map(rule => ({...rule, inherited:!source || rule.inherited}));
+      } else {
+        defaults = settings.rules.map(rule => ({role_id:rule.role_id, action:'never_spawn', model:null, effort:null}));
+      }
+      baseline = defaults;
+      resetStaged = true;
+      $('tbody', table).innerHTML = renderRules(defaults);
+      updateRows();
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, 'bad');
+    } finally { save.disabled = reset.disabled = false; }
+  });
+  save.addEventListener('click', async () => {
+    if (signal.aborted || save.disabled) return;
+    const edits = [...table.querySelectorAll('[data-agent-role]')].map(row => {
+      const action = $('[data-agent-action]', row).value;
+      const model = action === 'never_spawn' ? null : $('[data-agent-model]', row).value || null;
+      const effort = action === 'never_spawn' ? null : $('[data-agent-effort]', row).value || null;
+      const original = baseline.find(candidate => candidate.role_id === row.dataset.agentRole);
+      const unchanged = original && original.action === action && original.model === model && original.effort === effort;
+      return {rule:{role_id:row.dataset.agentRole, action, model, effort}, unchanged, inherited:original?.inherited};
+    });
+    const rules = resetStaged && edits.every(edit => edit.unchanged) ? [] : edits
+      .filter(edit => !(edit.unchanged && edit.inherited))
+      .map(edit => edit.rule);
+    const input = {scope, harness, expected_revision:settings.revision, rules};
+    if (repositoryId) Object.assign(input, {repository_id:repositoryId, expected_repository_id:repositoryId});
+    await act(save, 'agent.settings.save', input, result => {
+      if (signal.aborted) return;
+      if (scope === 'repository') state.agentRepositoryId = result.repository_id;
+      return refreshEditor('#agent-save');
+    });
+  });
 });
 function openAgentRolesDialog(roles, revision) { document.getElementById('agent-roles-dialog')?.remove(); const dialog = document.createElement('dialog'); dialog.id = 'agent-roles-dialog'; dialog.className = 'agent-roles-dialog'; dialog.innerHTML = `<div class="dialog-head"><h2>${agentText('roles_title')}</h2><button class="dialog-close" type="button" aria-label="${agentText('close')}">×</button></div><form class="dialog-form"><div class="agent-role-editor">${roles.map((role) => `<div class="agent-role-editor-row"><span>${esc(role.role_id)}</span><input name="title:${esc(role.role_id)}" value="${esc(role.title)}" maxlength="200"><label class="agent-retired"><input type="checkbox" name="retired:${esc(role.role_id)}"${role.retired ? ' checked' : ''}> ${agentText('retired')}</label></div>`).join('')}</div><fieldset class="agent-new-role"><legend>${agentText('add_role')}</legend><input name="new_role_id" placeholder="${agentText('role_id_placeholder')}" maxlength="80"><input name="new_role_title" placeholder="${agentText('role_title_placeholder')}" maxlength="200"></fieldset><div class="dialog-actions"><button class="btn" type="button" data-agent-role-cancel>${agentText('cancel')}</button><button class="btn btn-primary" type="submit">${agentText('save_roles')}</button></div></form></dialog>`; document.body.appendChild(dialog); dialog.showModal(); const close = () => { dialog.close(); dialog.remove(); }; $('.dialog-close', dialog).addEventListener('click', close); $('[data-agent-role-cancel]', dialog).addEventListener('click', close); $('form', dialog).addEventListener('submit', async (event) => { event.preventDefault(); const form = new FormData(event.target); const result = roles.map((role, index) => ({ role_id: role.role_id, title: form.get(`title:${role.role_id}`), position: index, retired: form.get(`retired:${role.role_id}`) === 'on' })); const newId = String(form.get('new_role_id') || '').trim(); const newTitle = String(form.get('new_role_title') || '').trim(); if (newId || newTitle) result.push({ role_id: newId, title: newTitle, position: result.length, retired: false }); await act($('button[type=submit]', dialog), 'agent.roles.save', { expected_revision: revision, roles: result }, () => { close(); render(); }); }); requestAnimationFrame(() => $('input', dialog)?.focus()); }
 

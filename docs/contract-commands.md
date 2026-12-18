@@ -1248,12 +1248,32 @@ The daemon can also populate the same report shape from configured same-owner
 harness executables. Codex uses `codex debug models` and accepts visible models
 with their supported reasoning levels. Antigravity uses `agy models` and
 accepts only bounded lines with an explicit effort suffix or thinking label.
-The first valid source for each harness is selected; stale data remains
-visible while the daemon refreshes it, and source paths, identities, raw
-output, credentials, and command errors never enter the protocol.
+The first valid source for each harness is selected. Reading settings or
+instructions for a missing or stale supported catalog signals bounded background
+discovery. A read returns the available state immediately. Source paths,
+identities, raw output, credentials and command errors stay private.
+
+For `agent.settings.get`, specify `scope` and `harness`, plus `repository_id`
+for repository scope. Set `include_repositories: true` to read profile choices.
+The server examines up to 50 registrations per page. Pass `next_repository_id`
+as the next `after_repository_id` on the same query, even when `repositories`
+is empty. Stop when no cursor remains. These pages describe one harness.
+
+A verified copy ordinarily uses its source profile. An existing nonempty
+exception for that harness stays available as `independent_override`, with
+`source_repository_id` identifying its source. A name match or common hosted
+remote cannot join profiles. The settings response names the effective
+`repository_id`. Use that ID and `expected_revision` on save. When addressing
+a copy by its original ID, supply the effective `expected_repository_id` from
+the read. It defaults to the requested ID. Omit it for global saves. The server
+rechecks the identity and revision before writing. Reread on conflict. Saving
+an empty rule list for a separate exception restores its source inheritance
+and retains history. Check the returned effective profile.
 
 `agent.instruction.current` returns structured assignments plus concise text for
-the current harness. The optional client `model` and `effort` metadata resolve
+the current harness. With a confirmed `repository_id` it keeps that requested
+identity and uses the same profile resolution as settings. Retired roles are
+excluded. The optional client `model` and `effort` metadata resolve
 conditional rules; absent metadata leaves those assignments unresolved. A
 successful response supplies a cache expiry for harnesses that need to retain
 the instruction while the Coordinator is temporarily unavailable.

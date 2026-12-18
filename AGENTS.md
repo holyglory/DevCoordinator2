@@ -176,6 +176,9 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   withdrawal guard, genuine apply failures, protected refusals and any
   same-generation recovery advice. Preserve original ports, leases, finite
   service receipts and evidence. Never exercise route loss on a live service.
+- For agent routing changes, exercise the current instruction and settings
+  through real dispatch. Check automatic catalog discovery, repository copies,
+  saved exceptions and stale selections in isolation. Keep live profiles intact.
 - Exercise test admission and recovery in isolated fixtures. A matching run
   covers the same source, configuration, selection, tier and proof. Preserve
   different requests through contention and require explicit replacement of

@@ -278,6 +278,23 @@ not contradict them.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
 
+## Agent Settings and assignments (REQ-ROUTING)
+
+- **REQ-ROUTING-01** (2026-12-18) Wake bounded background discovery when
+  settings or instructions need a supported catalog. Coalesce requests, keep
+  reads responsive and preserve stale data on failure. Show availability once
+  per harness. Never invent a pair or expose provider credentials.
+- **REQ-ROUTING-02** (2026-12-18) Show one profile per verified source and
+  harness. Use registered membership or verified local clone provenance.
+  Preserve independent exceptions, ambiguous sources and unrelated profiles.
+  Follow every page. Settings and effective assignments must agree. Check the
+  intended profile and revision again before saving. Keep rule history.
+- **REQ-ROUTING-03** (2026-12-18) Keep the role editor usable across viewport
+  sizes and keyboard navigation. Preserve edits during discovery. Require
+  supported pairs for new targets. Reset previews the inherited result until
+  saved. Preserve unchanged inherited rules and omit retired roles from current
+  instructions.
+
 ## Project inventory (REQ-PROJECT)
 
 - **REQ-PROJECT-01** (2026-12-18) Publish the branch and worktree inventory

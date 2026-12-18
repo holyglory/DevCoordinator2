@@ -16,7 +16,7 @@ import {createRequire} from 'node:module';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {constants} from 'node:fs';
-import {verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
+import {verifyLiveAgentSettings,verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
 import {verifyLiveAgentHub} from './verify-live-agent-hub.mjs';
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
 import {verifyLiveStartup} from './verify-localization.mjs';
@@ -183,7 +183,7 @@ async function verifyV3({root,out,source,base,request,check}){
 async function observeNative({root,out,source,base,request,check,target,expectedCommit}){
   const html=await request('/'),pingReply=await request('/api/v3/ping','{}'),ping=JSON.parse(pingReply.body);
   check('native Console HTML is available',html.status===200&&html.type?.startsWith('text/html'));
-  if(['console-project-shell','console-startup','console-health'].includes(target))check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
+  if(['console-project-shell','console-startup','console-health','console-agent-settings'].includes(target))check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
   check('installed daemon commit is identified',ping.ok&&/^[a-f0-9]{40}$/.test(ping.data.source_commit)&&(!expectedCommit||ping.data.source_commit===expectedCommit));
   const paths=execFileSync('git',['ls-files','-z','--','console'],{cwd:root,maxBuffer:1048576}).toString().split('\0').filter(file=>file&&!path.basename(file).startsWith('.')&&/\.(html|css|js|mjs|svg|woff2|ttf|pfb|bcmap|wasm|png|ico|json|txt)$/i.test(file)).sort();
   const assets=createHash('sha256').update('devcoordinator2-console-assets-v1\0');
@@ -194,6 +194,7 @@ async function observeNative({root,out,source,base,request,check,target,expected
 
 async function main(){
 const nativeJourneys = new Map([
+  ['agent-settings', [verifyLiveAgentSettings, 'console-agent-settings']],
   ['projects', [verifyLiveProjects, 'project-explorer']],
   ['agent-hub', [verifyLiveAgentHub, 'agent-hub-console']],
   ['project-usage', [verifyLiveProjectUsage, 'console-project-usage']],
