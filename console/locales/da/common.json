@@ -288,6 +288,7 @@
   "agent_administration": "Administration",
   "agent_settings": "Agentindstillinger",
   "agent_configure_routing": "Vælg, hvordan hvert kørselsmiljø fordeler arbejde til de agenter, det starter.",
+  "agent_switch_provider": "Når du gemmer, vil Telegram-agenten bruge {provider}.",
   "agent_administrator_only": "Kun for administratorer",
   "agent_scope": "Omfang",
   "agent_global_defaults": "Globale standardindstillinger",

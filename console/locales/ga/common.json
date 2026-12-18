@@ -297,6 +297,7 @@
   "agent_administration": "Riarachán",
   "agent_settings": "Socruithe gníomhairí",
   "agent_configure_routing": "Cumraigh conas a dháileann gach timpeallacht reatha obair ar na gníomhairí a thosaíonn sí.",
+  "agent_switch_provider": "Nuair a shábhálfaidh tú na hathruithe, úsáidfidh gníomhaire Telegram {provider}.",
   "agent_administrator_only": "Riarthóirí amháin",
   "agent_scope": "Raon feidhme",
   "agent_global_defaults": "Réamhshocruithe domhanda",

@@ -288,6 +288,7 @@
   "agent_administration": "Verwaltung",
   "agent_settings": "Astellunge fir Agenten",
   "agent_configure_routing": "Leet fest, wéi all Lafzäitëmfeld d’Aarbecht un nei gestart Agente verdeelt.",
+  "agent_switch_provider": "Nom Späichere benotzt den Telegram-Agent {provider}.",
   "agent_administrator_only": "Nëmme fir Administrateuren",
   "agent_scope": "Beräich",
   "agent_global_defaults": "Global Standardwäerter",

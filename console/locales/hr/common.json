@@ -291,6 +291,7 @@
   "agent_administration": "Administracija",
   "agent_settings": "Postavke agenata",
   "agent_configure_routing": "Odredite kako svako izvršno okruženje dodjeljuje poslove agentima koje pokrene.",
+  "agent_switch_provider": "Nakon spremanja agent za Telegram koristit će {provider}.",
   "agent_administrator_only": "Samo za administratore",
   "agent_scope": "Područje primjene",
   "agent_global_defaults": "Opće zadane postavke",

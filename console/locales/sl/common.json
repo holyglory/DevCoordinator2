@@ -294,6 +294,7 @@
   "agent_administration": "Skrbništvo",
   "agent_settings": "Nastavitve agentov",
   "agent_configure_routing": "Nastavite, kako posamezno izvajalno okolje dodeli delo novim agentom.",
+  "agent_switch_provider": "Po shranjevanju bo agent za Telegram uporabljal {provider}.",
   "agent_administrator_only": "Samo za skrbnike",
   "agent_scope": "Obseg",
   "agent_global_defaults": "Splošne privzete nastavitve",

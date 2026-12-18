@@ -294,6 +294,7 @@
   "agent_administration": "Administravimas",
   "agent_settings": "Agentų nuostatos",
   "agent_configure_routing": "Nurodykite, kaip kiekviena vykdymo aplinka paskirsto darbą paleidžiamiems agentams.",
+  "agent_switch_provider": "Įrašius pakeitimus „Telegram“ agentas naudos „{provider}“.",
   "agent_administrator_only": "Tik administratoriui",
   "agent_scope": "Taikymo sritis",
   "agent_global_defaults": "Bendrosios numatytosios nuostatos",
