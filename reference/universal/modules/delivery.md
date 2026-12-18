@@ -18,31 +18,23 @@
   inspectable result. Publish them on the cadence below without waiting for
   the whole feature or broad release validation. Batch small changes instead
   of requiring an expensive deployment after every implementation batch.
-- A deployment or release row is not, by itself, qualified delivery evidence.
-  For a delivery-clock target, use the Coordinator's retained-evidence path:
-  complete a governed run, retain the artifact, create the bounded
-  `release.deliver_evidence` request with its compact verification document,
-  read the returned receipt, require `qualified: true`, and pass that receipt
-  ID to the matching Coordinator outcome and set the next generic delivery alarm. `release deliver` records
-  deployment metadata only and must not be used as the delivery evidence
-  reference. Do not pass a preview directory or a full screenshot/journey
-  bundle as the bounded request; the request is separate from the retained
-  artifact and the verification file inside that artifact.
-  The request names the exact release, repository/worktree path, governed run,
-  check, retained artifact, manifest digest, source digest, target, delivery
-  kind, completion-inventory file and verification-file name. The completion
-  inventory is a separate bounded `completion.json` document inside the
-  retained artifact; it carries the claim and capability rows. The verification
-  file is a separate bounded `Verification` document inside the retained artifact; it carries
-  the observed file digest, access URL, checked timestamp, and exact web
-  deployment generation when the kind is `web-deployment`.
-- For a private project that must remain in place, use the Coordinator's
-  `local-project` workflow only for an authorized save through the owner's
-  compatible local product. Require the same saved result on first and cold
-  reopen, a full fresh release check and the qualified local receipt. Keep
-  private paths and contents out of evidence. Disclose that access requires
-  the owner and local client and that the project stays in place without
-  transfer. A missing adapter leaves verification outstanding.
+- Only a `qualified: true` receipt from `release.deliver_evidence` counts
+  toward a delivery clock. Record its ID on the matching Coordinator outcome
+  and schedule the next generic alarm. `release deliver` records metadata only.
+  Retain the governed run's artifact. Send a separate bounded request naming
+  the exact release, repository/worktree path, run, check, retained artifact,
+  manifest and source digests, target, delivery kind and both evidence filenames.
+  Never send a preview directory or screenshot/journey bundle as the request.
+  Inside the artifact, keep two separate bounded documents. `completion.json`
+  lists the claim and capability rows. `Verification` gives the observed file
+  digest, access URL, check time and, for `web-deployment`, the exact
+  deployment generation.
+- Use `local-project` only for authorized in-place private saves through the
+  owner's compatible local product. Require identical results on first and
+  cold reopen, a fresh full release check and qualified local receipt. Omit
+  private paths and contents from evidence. Disclose that access requires the
+  owner and local client and the project stays in place without transfer.
+  Without an adapter, verification remains outstanding.
 - For each delivery-eligible project/workstream target, resolve the delivery
   interval and overdue hard-stop threshold from applicable project
   instructions and user-confirmed Coordinator decisions. Project-specific
