@@ -1,0 +1,10 @@
+{
+  "artifact_type": "test-fixture-snapshot",
+  "fixture_id": "servers-paused-900-20261218",
+  "generator": "Console verifyServers and Playwright inspection",
+  "height": 1024,
+  "schema_version": 1,
+  "sha256": "2d9c076a81f4e7b97192d6d7255c5f333969450f0b4c6e8a9fa4896454dedff3",
+  "source": "isolated-test-fixture",
+  "width": 900
+}

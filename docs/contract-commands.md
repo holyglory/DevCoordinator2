@@ -1348,3 +1348,15 @@ and shared key metadata. Send that revision as `expected_revision` to
 with a new `name` (1–80 characters) to change its label, or
 `agent.hub.key.revoke` to invalidate both accepted values. A stale
 revision requires a fresh read before another change.
+
+
+## execution.*
+
+[Direct execution](execution-hosts.md) uses the administrator operations
+`execution.list`, `execution.configure`, `execution.tailscale`, `execution.submit`,
+`execution.status` and `execution.commit` through the CLI or MCP. The last three
+require a local non-root caller. The submitting account can read private
+result chunks with `execution.result` or download the verified archive with
+`execution-download`. The destination account uses `execution.broker` for
+local admission and recovery. No execution command travels in an SSH shell
+argument. The wire protocol carries the job over standard input.

@@ -1,0 +1,10 @@
+{
+  "artifact_type": "test-fixture-snapshot",
+  "fixture_id": "servers-servers-forge-dark-1511-20261218",
+  "generator": "Console verifyServers and Playwright inspection",
+  "height": 1041,
+  "schema_version": 1,
+  "sha256": "32f58bbcbe3c73d64b78888d871979e40bd0dc34693972c2176000e6aeaef8e6",
+  "source": "isolated-test-fixture",
+  "width": 1511
+}
