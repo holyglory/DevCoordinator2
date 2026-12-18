@@ -324,6 +324,30 @@ repository owner. The registered root identity, membership and aliases must
 still match. Unknown unowned directories, credentials, Git metadata, special
 files, external hard links, mounts, live consumers, pins and leases retain their
 normal safety refusals. Unrelated directories are neither traversed nor updated.
+
+### Configured output inside a Git checkout
+
+A configured root can sit inside a linked checkout. Discovery and removal
+must agree on the closest owner. The registered worktree paths, native
+directories, Git membership, primary repository and common directory must
+still agree. The index and committed tree can each protect source. An ignored
+inner path can still be tracked by an enclosing checkout. A closer unknown
+repository, a moved registration or missing ownership evidence holds the
+item. These checks also apply when the observation is recent.
+
+For a hold, retain the receipt and look up its exact `artifact_id` using
+`storage.artifact.get`. If a legacy observation lacks the checkout proof,
+`configured_checkout_revalidation_required` calls for a full
+`storage.revalidate` with the current revision and a new key. Check that the
+decision still covers the same directory, content and owner before making a
+new plan. A refresh grants no disposal rights. For `git_owner_unknown` or
+changed membership, compare `storage.roots.list` with the current registration.
+After a move, observe the confirmed scope again and evaluate it separately.
+For `tracked_source` leave the directory in place. Do not edit the index to
+make the item eligible.
+
+### Link and activity checks
+
 For these adopted generated directories, multiply-linked files may be observed
 only when a complete bounded walk proves that every native link is named inside
 the same target. The proof verifies directory entries, file identities, link counts and

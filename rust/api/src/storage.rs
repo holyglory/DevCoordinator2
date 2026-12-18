@@ -415,6 +415,17 @@ impl Job {
         let code = match reason {
             "artifact_changed" => ErrorCode::StorageConflict,
             "next_build_inputs_changed" => ErrorCode::StorageBlocked,
+            "git_owner_unknown"
+            | "worktree_membership_changed"
+            | "configured_checkout_revalidation_required"
+            | "tracked_source"
+            | "revalidation_root_membership_changed"
+            | "configured_root_identity_changed"
+                if self.reclaimed_bytes == 0
+                    && matches!(self.receipts.as_slice(), [item] if item.blocked_reason() == Some(reason)) =>
+            {
+                ErrorCode::StorageBlocked
+            }
             _ => return,
         };
         self.recovery =

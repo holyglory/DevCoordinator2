@@ -164,7 +164,7 @@ impl SourceRoot {
                 .map(|r| r.root.revision);
             // Retain the registered-root format so interrupted flat scans can
             // still remeasure and recognize older job-private pages.
-            let stamp = json(&(
+            let flat = json(&(
                 group,
                 revision,
                 &self.path,
@@ -174,7 +174,21 @@ impl SourceRoot {
                 stat.mtime_nsec(),
             ))
             .ok()?;
-            (hash(stamp.as_bytes()), Coverage::Flat(Vec::new()))
+            // A Git index change need not touch the scoped directory. Older
+            // flat checkpoints cannot supply this owner or its index check.
+            let key = if let Some(owner) = &self.checkout {
+                let indexes = owner
+                    .indexes()
+                    .map(|(index, head)| {
+                        let index = std::fs::symlink_metadata(index).ok()?;
+                        index.is_file().then(|| (head, stamp(&index)))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                hash(json(&(flat, &owner.proof, indexes)).ok()?.as_bytes())
+            } else {
+                hash(flat.as_bytes())
+            };
+            (key, Coverage::Flat(Vec::new()))
         } else {
             (
                 self.source_key()?,
