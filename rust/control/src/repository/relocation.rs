@@ -91,7 +91,7 @@ pub(crate) fn directory_identity(path: &Path) -> Result<String, ProtocolError> {
     open_directory_identity(&directory, &metadata)
 }
 
-fn open_directory_identity(
+pub(super) fn open_directory_identity(
     directory: &std::fs::File,
     metadata: &std::fs::Metadata,
 ) -> Result<String, ProtocolError> {
@@ -206,6 +206,21 @@ fn native_identity(info: &WorktreeInfo) -> Result<NativeIdentity, ProtocolError>
         worktree_root,
         git,
         git_relative,
+    })
+}
+
+pub(super) fn matches_pinned_checkout(
+    info: &WorktreeInfo,
+    repository: &str,
+    common: &str,
+    worktree: &str,
+    git: &str,
+) -> bool {
+    native_identity(info).is_ok_and(|observed| {
+        observed.repository_root == repository
+            && observed.common == common
+            && observed.worktree_root == worktree
+            && observed.git == git
     })
 }
 

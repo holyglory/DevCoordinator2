@@ -22,6 +22,25 @@ devcoordinator2 schema test.start
 devcoordinator2 call test.start --params '{"path":"/absolute/repository","test":"checks"}'
 ```
 
+## Resolve agent assignments
+
+Read `agent.instruction.current` for the actual client, supplying the confirmed
+`repository_id` for repository work when known. Include model and effort only
+when known. Respect the returned expiry. An unavailable catalog cannot justify
+guessing a supported target.
+
+For authorized profile work, use `agent.settings.get` with the intended scope
+and harness. Set `include_repositories` to list profile choices. Pass each
+`next_repository_id` back as `after_repository_id` even after an empty page,
+until the cursor is absent. Use the effective repository ID returned on read.
+An `independent_override` identifies an existing copy-specific exception.
+Review its `source_repository_id` before clearing it. Preserve unrelated rules
+and scopes. In `agent.settings.save` bind `expected_revision` and, for repository
+edits, `expected_repository_id` to the profile read. On conflict read again
+before applying any still-authorized edit. Only use fresh reported model and
+effort pairs. A missing or stale catalog can refresh in the background. Reread
+it after a bounded wait. Never fabricate a report or change another profile.
+
 ## Choose the product-owned surface
 
 - Use `test.start`, `test.retry`, `test.status`, `test.stop`, `test.list` and `test.capacity.*` for repository tests.

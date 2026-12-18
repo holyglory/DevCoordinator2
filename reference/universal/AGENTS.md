@@ -13,14 +13,14 @@ and more-specific project rules
 retain their existing precedence. Policy updates append context; do not rewrite
 earlier model messages or reload unchanged instructions.
 
-- At the beginning of each work session, fetch the current concise ownership and
-  spawn instruction from the configured Coordinator with `agent.instruction.current`.
-  The CLI form is `devcoordinator2 --client <harness> [--model <model>] [--effort <effort>] call agent.instruction.current`.
-  Identify the harness and provide the current model and effort when the harness
-  knows them. Cache a successful response only until its returned expiry. If the
-  Coordinator is unavailable and no unexpired cached response exists, continue
-  with these universal instructions and treat dynamic ownership as unresolved;
-  never invent a current model, effort level, or spawn assignment.
+- Start each work session by fetching the configured Coordinator's current
+  ownership and spawn instruction. Use
+  `devcoordinator2 --client <harness> [--model <model>] [--effort <effort>] call agent.instruction.current`.
+  Supply the model and effort when known. Include the confirmed `repository_id`
+  for repository work when available. Cache success only until its stated expiry.
+  If unavailable without a valid cached response, follow these instructions and
+  leave dynamic ownership unresolved. Never invent a model, effort, repository
+  or spawn assignment.
 
 - Assign every new chat to its project automatically when the intended project
   is clear. A missing usage assignment calls for a lookup before any question.

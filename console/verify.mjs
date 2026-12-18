@@ -1091,6 +1091,19 @@ async function startFakeDaemon(dir) {
         }
         return reply({ ok: true, data: result });
       }
+      if (cmd === 'agent.settings.get') {
+        const profile = fixtures(scenario)[cmd];
+        const { harness, scope, repository_id, include_repositories, after_repository_id } = req.params;
+        const data = { ...profile, scope, harness, repository_id:repository_id || null,
+          capabilities:{...profile.capabilities, harness} };
+        if (include_repositories) {
+          // Verified copies alone may consume a complete first page.
+          const second = after_repository_id === 'r0000000000000001';
+          data.repositories = second ? [{repository_id:REPO, display_name:'repo-one'}] : [];
+          data.next_repository_id = second ? null : 'r0000000000000001';
+        }
+        return reply({ ok:true, data });
+      }
       if (cmd === 'repository.list') {
         const repository = { repository_id: REPO, root_path: '/repo-one', display_name: 'repo-one', registered_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-01T00:00:00Z', archived_at: null, archived_by_uid: null, archive_note: null, merged_into_repository_id: null, worktrees: [{ worktree_id: 'wmain', worktree_path: '/repo-one' }, { worktree_id: 'wfeature', worktree_path: '/repo-one/.worktrees/feature-ux' }, { worktree_id: 'wrelease', worktree_path: '/repo-one/.worktrees/release-candidate' }] };
         if (scenario.workspaceViewer) return reply({ ok: false, error: { code: 'permission_denied', message: 'Registry requires administrator', detail: '' } });
@@ -3582,11 +3595,70 @@ async function run(tmp, cleanup) {
   check('agent settings: the legacy link resolves to the real role matrix inside Admin',
     new URL(page.url()).hash === '#/admin?settings=agents' && /Work role configuration/.test(await page.innerText('main'))
     && await page.locator('.agent-role-table tbody tr').count() === 3);
-  const beforeHarnessChange = await page.locator('.agent-role-table').elementHandle();
-  await page.selectOption('#agent-harness', 'claude');
+  // A failed discovery has a one minute retry delay. Keep this editor open
+  // through that boundary, including the operator's unsaved selection.
+  const warming = await context.newPage();
+  await warming.clock.install();
+  let catalogReads = 0, available = false;
+  await warming.route('**/api/v3/agent.settings.get', async route => {
+    const body = {ok:true,data:fixtures(SCENARIOS.populated)['agent.settings.get'],protocol:3};
+    if (!available) Object.assign(body.data.capabilities, {
+      fresh:false,reported_at_ms:null,expires_at_ms:null,models:[],efforts:[],pairs:[],
+    });
+    await route.fulfill({json:body});
+    catalogReads++;
+  });
+  await warming.goto(`http://${HOST}:${port}/#/admin?settings=agents`);
+  const editing = warming.locator('[data-agent-role="testing"]');
+  await editing.locator('[data-agent-action]').selectOption('always_spawn');
+  const before = await editing.elementHandle();
+  try {
+    let elapsed = 0;
+    for (const delay of [300,600,1100,2100,4100,8100,16000,16000,16000,16000,16000]) {
+      const first = catalogReads;
+      elapsed += delay;
+      available = elapsed >= 60000;
+      await warming.clock.fastForward(delay);
+      for (let i=0; i<80 && catalogReads===first; i++) await new Promise(resolve=>setTimeout(resolve,25));
+      if (catalogReads===first) break;
+      await warming.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+      if (available && await warming.locator('.agent-capability .agent-status.ok').isVisible()) break;
+    }
+    check('agent settings: an open editor gets the second catalog without losing a change',
+      available && catalogReads <= 12 && await warming.locator('.agent-capability .agent-status.ok').isVisible() &&
+      await before.evaluate(el=>el.isConnected) && await editing.locator('[data-agent-action]').inputValue()==='always_spawn' &&
+      await editing.locator('[data-agent-model] option[value="gpt-6-astra"]').count()===1);
+  } finally {
+    await before.dispose();
+    await warming.close();
+  }
+  // Hold a real request in flight so a prior form cannot accidentally
+  // authorize a write to the profile being replaced.
+  let resume;
+  const readStarted = page.waitForRequest('**/api/v3/agent.settings.get');
+  const held = new Promise(resolve => { resume = resolve; });
+  const intercept = async route => {
+    await held;
+    await route.continue();
+  };
+  await page.route('**/api/v3/agent.settings.get', intercept, {times:1});
+  try {
+    await page.selectOption('#agent-harness', 'claude');
+    await readStarted;
+    check('agent settings: an outgoing profile cannot save or reset while the next selection loads',
+      await page.evaluate(() => ['agent-save', 'agent-reset'].every(id => {
+        const node = document.getElementById(id);
+        return !node || node.matches(':disabled') || node.closest('[inert]');
+      })));
+  } finally { resume(); }
+  await page.waitForFunction(() => document.activeElement?.id === 'agent-harness'
+    && document.activeElement.value === 'claude'
+    && !document.querySelector('#agent-save')?.disabled);
   await waitForSettledCall(daemon, page, call => call.operation === 'agent.settings.get' && call.params.harness === 'claude');
-  await page.waitForFunction(previous => !previous.isConnected && document.querySelector('#agent-harness')?.value === 'claude' && !!document.querySelector('.agent-role-table'), beforeHarnessChange);
-  await beforeHarnessChange.dispose();
+
+  // The installation-owned provider revision is checked when a global profile changes.
+  check('agent settings: global provider switch checks the runtime revision', daemon.calls.some(c => c.operation === 'agent.settings.save' && c.params.expected_runtime_revision === 3));
+
   check('agent settings: changing harness rereads the harness profile', daemon.calls.some((c) => c.operation === 'agent.settings.get' && c.params.harness === 'claude'));
   await page.selectOption('[data-agent-role="backend_implementation"] [data-agent-action]', 'always_spawn');
   await page.selectOption('[data-agent-role="backend_implementation"] [data-agent-model]', 'gpt-6-astra');
@@ -3594,11 +3666,25 @@ async function run(tmp, cleanup) {
   await page.click('#agent-save');
   await waitForSettledCall(daemon, page, 'agent.settings.save');
   check('agent settings: saving a role posts the action, model and effort', daemon.calls.some((c) => c.operation === 'agent.settings.save' && c.params.rules.some((rule) => rule.role_id === 'backend_implementation' && rule.action === 'always_spawn')));
+  await page.waitForFunction(() => document.activeElement?.id === 'agent-save' && !document.activeElement.disabled);
+  check('agent settings: save rereads the resulting profile', daemon.calls.filter((c) =>
+    c.operation === 'agent.settings.get' && c.params.harness === 'claude').length >= 2
+    && daemon.calls.filter(c => c.operation === 'agent.settings.save').every(c => c.params.harness === 'claude'));
+  await page.click('[data-agent-scope="repository"]');
+  await page.waitForFunction(() => document.activeElement?.id === 'agent-repository');
+  check('agent settings: follow a page of hidden copies to the selectable source',
+    await page.inputValue('#agent-repository') === REPO &&
+    daemon.calls.some(c => c.operation === 'agent.settings.get' && c.params.harness === 'claude'
+      && c.params.include_repositories && c.params.after_repository_id === 'r0000000000000001') &&
+    daemon.calls.some(c => c.operation === 'agent.settings.get' && c.params.scope === 'repository'
+      && c.params.harness === 'claude' && c.params.repository_id === REPO));
+
   check('agent settings: save rereads the resulting profile', daemon.calls.filter((c) => c.operation === 'agent.settings.get').length >= 2);
   check('agent settings: global provider switch checks the runtime revision', daemon.calls.some(c => c.operation === 'agent.settings.save' && c.params.harness === 'claude' && c.params.expected_runtime_revision === 3));
   await page.reload();
   await page.waitForSelector('.agent-role-table');
   check('agent settings: reload restores the saved Telegram provider', await page.inputValue('#agent-harness') === 'claude');
+
   check('administrator actions never open a native confirmation dialog', nativeDialogCount === 0, `${nativeDialogCount} native dialogs`);
   await context.close();
 

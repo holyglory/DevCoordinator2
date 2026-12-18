@@ -615,3 +615,17 @@ Never spawn do not repeat an unavailable or stale catalog warning. Model and
 effort selectors contain only exact pairs from the latest valid provider
 catalog; stale saved targets remain visible for recovery but cannot be saved as
 new targets.
+
+When discovery is pending, the open editor rechecks the same harness for a
+limited time, including a second attempt after a transient discovery failure.
+A successful refresh updates the choices without discarding edits.
+Changing the model clears an incompatible effort. If a catalog stays empty,
+check the [configured provider](instance-configuration.md) before trying again.
+
+The repository menu lists verified source profiles. Existing copy-specific
+overrides remain labeled separately for their harness. Similar names alone do
+not combine repositories. An ambiguous label includes the repository ID.
+Reset previews the inherited settings. Saving that reset clears only the
+selected override. A separate copy then returns to its source profile.
+Changing scope, harness or repository reloads the selection. A conflicting
+revision or reassigned profile requires a fresh read before another save.

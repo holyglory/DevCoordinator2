@@ -239,9 +239,16 @@ thinking label. The daemon clears the environment, sets the configured user's
 `HOME`, uses the existing bounded subprocess timeout and output capture, and
 never returns source paths, account identities, raw output, or errors.
 
-Missing sources and failed refreshes preserve the last valid catalog. A first
-read attempts a bounded refresh when no catalog exists; stale data remains
-visible while the daemon's existing maintenance loop retries it.
+A read through `agent.settings.get` or `agent.instruction.current` returns the
+current state immediately. A missing or stale catalog for a supported harness
+signals the existing maintenance worker. Concurrent reads share the attempt.
+The worker keeps normal admission and lease controls and handles one provider
+per turn. Failed attempts have a one-minute retry interval. Successful discovery
+uses a one-hour refresh interval and a 24-hour default expiry. Reports still
+honor their recorded expiry. A missing executable or failed discovery preserves
+the last valid catalog, marked stale when expired. Recheck the same harness.
+If it remains empty, verify the existing source configuration and installer
+account. An absent provider does not establish support for any model.
 
 ## Persistent Telegram agent provider sources
 
