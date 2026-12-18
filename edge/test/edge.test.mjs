@@ -114,7 +114,18 @@ before(async () => {
   [port] = await edge.listen();
 });
 
-after(async () => { await edge?.close(); await issuer?.close(); upstream?.closeAllConnections?.(); await new Promise((r) => upstream?.close(r)); await new Promise((r) => daemon?.close(r)); });
+after(async () => {
+  try {
+    await edge?.close();
+    await issuer?.close();
+    upstream?.closeAllConnections?.();
+    for (const server of [upstream, daemon]) {
+      if (server?.listening) await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    if (tmp) await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
 
 for (const secure of [false, true]) {
   test(`stopping the ${secure ? 'HTTPS' : 'HTTP'} edge closes idle, pending and refused upgrades`, async () => {
