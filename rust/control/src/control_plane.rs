@@ -2644,6 +2644,8 @@ mod tests {
     use tempfile::tempdir;
     use time::macros::datetime;
 
+    mod messages;
+
     fn config(root: &Path) -> Config {
         Config {
             socket_path: root.join("daemon.sock"),

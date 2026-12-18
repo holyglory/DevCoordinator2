@@ -1334,6 +1334,16 @@ conditional rules; absent metadata leaves those assignments unresolved. A
 successful response supplies a cache expiry for harnesses that need to retain
 the instruction while the Coordinator is temporarily unavailable.
 
+## Repository messages
+
+Use `agent.message.poll` with `repository_id` and optional `limit` (1–100).
+Start without `after_id`. While `has_more` is true, use the last `message_id`
+as the exclusive `after_id` in that repository. Begin each new pass without
+a cursor. Use `agent.message.claim` and `agent.message.ack` only for the
+assigned message. Both require `repository_id` and `message_id`. See
+[repository message delivery](project-automation-api.md#repository-message-delivery)
+for ordering, recovery, claim expiry and review completion.
+
 ## Agent hub
 
 The dedicated Agent hub uses `agent.hub.*` operations through CLI `call` and
