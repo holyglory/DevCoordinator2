@@ -71,8 +71,11 @@ async fn dispatch(args: Vec<std::ffi::OsString>) -> Result<i32, String> {
             );
             Ok(0)
         }
-        "run" if args.len() == 2 => run(Path::new(&args[1]), false).await,
-        "run-local" if args.len() == 2 => run(Path::new(&args[1]), true).await,
+        "run" if args.len() == 2 => run(Path::new(&args[1]), Mode::Governed).await,
+        "run" if args.len() == 3 && args[2] == "--confirm-inputs" => {
+            run(Path::new(&args[1]), Mode::ConfirmInputs).await
+        }
+        "run-local" if args.len() == 2 => run(Path::new(&args[1]), Mode::Local).await,
         "fixture" if args.len() == 2 => {
             fixture_command(args[1].to_str().ok_or("invalid fixture node")?).await
         }
@@ -142,10 +145,53 @@ async fn fixture_command(node: &str) -> Result<i32, String> {
     Ok(if response["ok"] == true { 0 } else { 1 })
 }
 
-async fn run(path: &Path, local: bool) -> Result<i32, String> {
+enum Mode {
+    Local,
+    Governed,
+    ConfirmInputs,
+}
+
+// Use only the keys from this run's private, daemon-prepared environment.
+// Compare the values actually received from systemd, never ambient caller
+// hints, a reported role, or an arbitrary list supplied by the repository.
+fn launch_environment(
+    plan: &ExecutionPlan,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let unavailable = "governed execution environment is unavailable";
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(Path::new(&plan.current_dir).join("env"))
+        .map_err(|_| unavailable)?;
+    if !file
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_REPORT_BYTES as u64)
+    {
+        return Err(unavailable.into());
+    }
+    let mut keys = String::new();
+    file.take(MAX_REPORT_BYTES as u64 + 1)
+        .read_to_string(&mut keys)
+        .map_err(|_| unavailable)?;
+    if keys.len() > MAX_REPORT_BYTES {
+        return Err(unavailable.into());
+    }
+    let mut env = std::collections::BTreeMap::new();
+    for line in keys.lines() {
+        let (key, _) = line.split_once('=').ok_or(unavailable)?;
+        if key.is_empty() || !key.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()) {
+            return Err(unavailable.into());
+        }
+        env.insert(key.to_owned(), std::env::var(key).map_err(|_| unavailable)?);
+    }
+    Ok(env)
+}
+
+async fn run(path: &Path, mode: Mode) -> Result<i32, String> {
     let plan = load_plan(path)?;
     let report_path = PathBuf::from(&plan.current_dir).join("check-report.json");
-    let permits: Arc<dyn PermitProvider> = if local {
+    let permits: Arc<dyn PermitProvider> = if matches!(mode, Mode::Local) {
         let logical_cpus = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
@@ -157,7 +203,13 @@ async fn run(path: &Path, local: bool) -> Result<i32, String> {
         let socket = env::var_os("DEVCOORDINATOR_CAPACITY_SOCKET").ok_or_else(|| {
             "DEVCOORDINATOR_CAPACITY_SOCKET is required for governed run; use run-local only for direct self-validation".to_owned()
         })?;
-        Arc::new(UnixPermitProvider::new(PathBuf::from(socket)).map_err(|error| error.to_string())?)
+        let provider =
+            UnixPermitProvider::new(PathBuf::from(socket)).map_err(|error| error.to_string())?;
+        Arc::new(if matches!(mode, Mode::ConfirmInputs) {
+            provider.with_plan(&plan, &launch_environment(&plan)?)
+        } else {
+            provider
+        })
     };
     let cancellation = Cancellation::default();
     let signal_cancellation = cancellation.clone();

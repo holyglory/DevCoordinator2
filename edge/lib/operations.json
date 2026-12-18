@@ -1910,6 +1910,16 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "test.capacity.preview": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "responseTimeoutSeconds": null
+    },
     "test.capacity.set": {
       "passiveWait": false,
       "policy": {
