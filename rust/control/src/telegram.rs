@@ -1881,6 +1881,7 @@ mod tests {
         fail_sends: u32,
         fail_polls: u32,
         poll_offsets: Vec<i64>,
+        poll_timeouts: Vec<(u64, StdDuration)>,
     }
 
     #[derive(Default)]
@@ -1920,7 +1921,7 @@ mod tests {
             &'a self,
             method: TelegramMethod,
             payload: Value,
-            _timeout: StdDuration,
+            timeout: StdDuration,
         ) -> TelegramHttpFuture<'a> {
             Box::pin(async move {
                 let mut state = self.state.lock().expect("fake HTTP state");
@@ -1935,6 +1936,9 @@ mod tests {
                             .and_then(Value::as_i64)
                             .unwrap_or_default();
                         state.poll_offsets.push(offset);
+                        state
+                            .poll_timeouts
+                            .push((payload["timeout"].as_u64().unwrap(), timeout));
                         Ok(Value::Array(
                             state
                                 .updates
@@ -2070,74 +2074,6 @@ mod tests {
 
         fs::write(&token, "123:bad/token\n").expect("unsafe token bytes");
         assert_eq!(read_private_token(&token), None);
-    }
-
-    #[test]
-    fn consecutive_maintenance_polls_allow_the_three_second_telegram_wait() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-
-        let world = World::new();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let http = ReqwestTelegramHttp::new(&url, "fixture".into()).unwrap();
-        let service = TelegramService::with_dependencies(
-            world.database.clone(),
-            Some(Arc::new(http)),
-            world.clock.clone(),
-            Arc::new(TestRandom),
-        );
-        // Telegram can hold a rapid repeat with the same offset for three
-        // seconds even when the caller requests a shorter timeout.
-        listener.set_nonblocking(true).unwrap();
-        let peer = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + StdDuration::from_secs(8);
-            let mut polls = 0;
-            while polls < 2 && std::time::Instant::now() < deadline {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(StdDuration::from_millis(5));
-                    continue;
-                };
-                stream
-                    .set_read_timeout(Some(StdDuration::from_secs(2)))
-                    .unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut header = String::new();
-                let mut length = 0;
-                loop {
-                    header.clear();
-                    assert!(reader.read_line(&mut header).unwrap() > 0);
-                    if header == "\r\n" {
-                        break;
-                    }
-                    if let Some(size) = header.to_ascii_lowercase().strip_prefix("content-length:")
-                    {
-                        length = size.trim().parse::<usize>().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let request = serde_json::from_slice::<Value>(&body).unwrap();
-                assert_eq!(request["offset"], 0);
-                assert_eq!(request["timeout"], 3);
-                if polls == 1 {
-                    std::thread::sleep(StdDuration::from_millis(3100));
-                }
-                let reply = r#"{"ok":true,"result":[]}"#;
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-                polls += 1;
-            }
-            polls
-        });
-        for _ in 0..2 {
-            assert_eq!(
-                service
-                    .maintenance_step(true, StdDuration::from_secs(4))
-                    .unwrap(),
-                0
-            );
-        }
-        assert_eq!(peer.join().unwrap(), 2);
     }
 
     #[test]
@@ -2545,6 +2481,21 @@ echo '{"type":"turn.completed"}'
             .maintenance_step(true, StdDuration::from_secs(2))
             .unwrap();
         assert!(world.service.list(None).unwrap().last_error.is_none());
+
+        // On repeated offsets Telegram can hold the poll for three seconds.
+        // Leave time for the response inside each real maintenance budget.
+        let budget = StdDuration::from_secs(4);
+        for _ in 0..2 {
+            assert_eq!(world.service.maintenance_step(true, budget).unwrap(), 0);
+        }
+        let http = world.http.state.lock().unwrap();
+        let count = http.poll_offsets.len();
+        assert_eq!(http.poll_offsets[count - 1], http.poll_offsets[count - 2]);
+        for &(wait_seconds, deadline) in &http.poll_timeouts[count - 2..] {
+            assert_eq!(wait_seconds, 3);
+            assert!(deadline > StdDuration::from_secs(wait_seconds));
+            assert!(deadline <= budget);
+        }
     }
 
     #[test]
