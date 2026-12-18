@@ -26,7 +26,7 @@ impl Default for RepairConfig {
     fn default() -> Self {
         Self {
             installed_manifest: "/etc/devcoordinator2/install-manifest.json".into(),
-            cache_root: "/var/lib/devcoordinator2-sources".into(),
+            cache_root: devcoordinator2_api::project::INSTALLER_SOURCE_ROOT.into(),
             edge_env: "/etc/devcoordinator2/edge.env".into(),
             edge_unit_path: "/etc/systemd/system/devcoordinator2-edge.service".into(),
             edge_unit: "devcoordinator2-edge.service".into(),

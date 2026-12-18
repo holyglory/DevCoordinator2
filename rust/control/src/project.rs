@@ -31,6 +31,8 @@ pub struct ProjectService {
     events: Option<crate::events::EventService>,
     wake: Arc<tokio::sync::Notify>,
     last_refresh_project: Arc<Mutex<Option<String>>>,
+    #[cfg(test)]
+    installer_fixture: Option<(std::path::PathBuf, u32)>,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Scope {
@@ -75,6 +77,8 @@ impl ProjectService {
             events: None,
             wake: Arc::new(tokio::sync::Notify::new()),
             last_refresh_project: Arc::default(),
+            #[cfg(test)]
+            installer_fixture: None,
         }
     }
     pub fn with_storage(mut self, storage: StorageService) -> Self {

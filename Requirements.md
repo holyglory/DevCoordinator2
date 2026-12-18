@@ -349,6 +349,11 @@ not contradict them.
   fails. Keep the selection, search, unsaved edits and pending indicator.
   A partial result remains visibly incomplete. The existing Retry control
   requests a new observation after a terminal refresh failure.
+- **REQ-PROJECT-04** (2026-12-18) Treat installer-owned edge sources as
+  protected deployment copies. Never register or remove them as developer
+  worktrees. Check ownership and exact detached Git metadata, preserve
+  historical copies and distinguish them from current ones. Report incomplete
+  observations when the evidence conflicts. Keep one copy of each hold.
 
 ## Managed cleanup (REQ-CLEANUP)
 

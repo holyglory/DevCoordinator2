@@ -63,7 +63,7 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
     // npm may install one executable under two names in the same dependency tree.
     fs::hard_link(target.join("derived.bin"), target.join("installed-command"))
         .map_err(|error| error.to_string())?;
-    let inventory = super::super::storage_cases::scanned(
+    let inventory = super::super::storage_cases::adoption_inventory(
         world,
         &repository,
         "repository-node-dependencies-initial",
@@ -267,7 +267,8 @@ fn verify_cargo_target(world: &World, repository: &str, linked: &Path) -> Result
     for path in [&target, &marker, &payload, &rustc_info] {
         chown_path(path, world.harness.caller_uid, world.harness.caller_gid)?;
     }
-    let inventory = super::super::storage_cases::scanned(world, repository, "linked-cargo-target")?;
+    let inventory =
+        super::super::storage_cases::adoption_inventory(world, repository, "linked-cargo-target")?;
     let original = inventory["artifacts"]
         .as_array()
         .ok_or("missing Cargo inventory")?

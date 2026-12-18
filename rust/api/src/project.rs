@@ -4,6 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub mod artifacts;
 pub mod cleanup;
 pub mod relocation;
+/// Private detached sources reserved for the installer and edge rollback.
+pub const INSTALLER_SOURCE_ROOT: &str = "/var/lib/devcoordinator2-sources";
 fn default_limit() -> u16 {
     50
 }
