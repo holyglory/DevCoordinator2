@@ -876,6 +876,96 @@ fn native_storage_pages_match_current_safety_without_loading_the_catalog() {
 }
 
 #[test]
+fn retained_history_uses_indexed_pages_for_present_absent_and_global_reads() {
+    let fixture = Fixture::new();
+    let service = service(&fixture);
+    for batch in 0..5_i64 {
+        fixture.database.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO storage_jobs(job_id,kind,state,idempotency_key,request_sha256,
+                     actor,caller_uid,job_json,request_json,created_at_ms)
+                 SELECT 'history-'||n,'cleanup','completed','history-'||n,'digest','fixture',1,
+                      jsonb_build_object('job_id','history-'||n,'kind','cleanup','state','completed',
+                        'created_at_ms',n,'started_at_ms',n,'completed_at_ms',n,
+                        'actor','fixture','plan_id','plan-'||n,'reclaimed_bytes',64,
+                        'receipts',jsonb_build_array(jsonb_build_object(
+                            'artifact_id','removed-'||n,'status','removed','removed_at_ms',n))),
+                      '{}'::jsonb,n FROM generate_series($1::bigint,$2::bigint) n",
+                [batch*5000+1,(batch+1)*5000],
+            )?;
+            tx.execute(
+                "INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json)
+                 SELECT job_id,job_json#>>'{receipts,0,artifact_id}',1,job_json#>'{receipts,0}'
+                 FROM storage_jobs WHERE created_at_ms BETWEEN $1 AND $2",
+                [batch*5000+1,(batch+1)*5000],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+    fixture
+        .database
+        .call(|c| {
+            c.execute_batch("ANALYZE storage_jobs; ANALYZE storage_item_receipts")?;
+            Ok(())
+        })
+        .unwrap();
+    let mut scans = Vec::new();
+    for (artifact, before_ms, before_job_id, expected) in [
+        (Some("removed-2"), None, None, 1),
+        (Some("absent"), None, None, 0),
+        (None, None, None, 2),
+        (Some("removed-2"), Some(2), Some("history-3"), 1),
+        (Some("removed-2"), Some(2), Some("history-2"), 0),
+        (Some("removed-2"), Some(2), None, 0),
+        (None, Some(2), None, 1),
+        (None, Some(2), Some("history-2"), 1),
+    ] {
+        let request = api::HistoryRequest {
+            artifact_id: artifact.map(str::to_owned),
+            before_ms,
+            before_job_id: before_job_id.map(str::to_owned),
+            limit: Some(2),
+        };
+        let (sql, params) = history_query(&request, 3).unwrap();
+        let page = service.history(request).unwrap();
+        assert_eq!(page.jobs.len(), expected);
+        let report: serde_json::Value = fixture
+            .database
+            .read(|c| {
+                Ok(c.query_row(
+                    &format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"),
+                    params,
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let plan = &report[0]["Plan"];
+        let blocks = plan["Shared Hit Blocks"].as_u64().unwrap()
+            + plan["Shared Read Blocks"].as_u64().unwrap();
+        let text = plan.to_string();
+        let index = if artifact.is_some() {
+            "storage_receipts_by_artifact"
+        } else {
+            "storage_jobs_history"
+        };
+        eprintln!(
+            "retained history filtered={} timestamp={} companion={} matching={expected} blocks={blocks} execution_ms={}",
+            artifact.is_some(),
+            before_ms.is_some(),
+            before_job_id.is_some(),
+            report[0]["Execution Time"]
+        );
+        if !text.contains(index) || text.contains("Seq Scan") || blocks > 100 {
+            scans.push((expected, blocks));
+        }
+    }
+    assert!(
+        scans.is_empty(),
+        "history inspected unrelated jobs or receipts: {scans:?}"
+    );
+}
+
+#[test]
 fn bounded_worktree_intent_preserves_blockers_and_live_safety_guards() {
     let fixture = Fixture::new();
     let service = service(&fixture);

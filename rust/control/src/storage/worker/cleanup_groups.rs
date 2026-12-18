@@ -16,6 +16,23 @@ pub(super) struct Hold {
 pub(super) enum GroupOutcome {
     Settled,
     Deferred(ProtocolError),
+    Paused,
+}
+
+/// Shutdown suspends an admitted job. It is neither a failed probe nor a
+/// request to cancel the remaining items. Finite execution has no signal.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Shutdown<'a>(Option<&'a watch::Receiver<bool>>);
+
+impl Shutdown<'_> {
+    pub(super) fn requested(self) -> bool {
+        self.0.is_some_and(|signal| *signal.borrow())
+    }
+}
+
+pub(super) enum Step {
+    Complete,
+    Paused,
 }
 
 impl From<ProtocolError> for Hold {
@@ -83,8 +100,14 @@ impl StorageService {
                 }
             };
             let id = id.to_owned();
-            let result = self.blocking(move |service| service.execute_job(&id)).await;
+            let signal = shutdown.clone();
+            let result = self
+                .blocking(move |service| service.execute_job_until(&id, Shutdown(Some(&signal))))
+                .await;
             drop(step);
+            if *shutdown.borrow() {
+                return Ok(());
+            }
             let Err(error) = &result else {
                 return result;
             };
@@ -109,7 +132,11 @@ impl StorageService {
         }
     }
 
-    pub(super) fn execute_cleanup(&self, job: &api::Job) -> Result<(), ProtocolError> {
+    pub(super) fn execute_cleanup(
+        &self,
+        job: &api::Job,
+        shutdown: Shutdown<'_>,
+    ) -> Result<(), ProtocolError> {
         let plan = self.stored_plan(
             job.plan_id
                 .as_deref()
@@ -157,6 +184,9 @@ impl StorageService {
         }
         let mut deferred = None;
         for indices in groups {
+            if shutdown.requested() {
+                return Ok(());
+            }
             let latest = self.job(&job.job_id)?;
             if !matches!(latest.state, api::JobState::Running) {
                 break;
@@ -191,17 +221,17 @@ impl StorageService {
             }
             // A previously started effect first needs the exact intent/absence
             // protocol. Reissuing a plan must never explain an unverified loss.
-            let started = !completed.is_empty()
-                || group
-                    .records
-                    .iter()
-                    .any(|record| pending.contains(&record.artifact.artifact_id));
+            let recovering = group
+                .records
+                .iter()
+                .any(|record| pending.contains(&record.artifact.artifact_id));
+            let started = !completed.is_empty() || recovering;
             let refresh = local && plan.disposable(&indices);
             if !started && !refresh && self.now_ms() >= group.public.expires_at_ms {
                 self.hold_group(&latest, &group, Some(blocked("plan_expired").into()))?;
                 continue;
             }
-            let _claims = match self.lock_resources(&job.job_id, &group.records) {
+            let claims = match self.lock_resources(&job.job_id, &group.records) {
                 Ok(guard) => guard,
                 Err(error) if started && transient(&error) => return Err(error),
                 Err(error) if transient(&error) => {
@@ -213,16 +243,29 @@ impl StorageService {
                     continue;
                 }
             };
-            if !started && let Err(hold) = self.prepare_group(&latest, &plan, &mut group, refresh) {
-                if transient(&hold.error) {
-                    deferred = Some(hold.error);
-                    continue;
+            if !started {
+                match self.prepare_group(&latest, &plan, &mut group, refresh, shutdown) {
+                    Ok(Step::Complete) => {}
+                    Ok(Step::Paused) => return Ok(()),
+                    Err(hold) => {
+                        if transient(&hold.error) {
+                            deferred = Some(hold.error);
+                        } else {
+                            self.hold_group(&latest, &group, Some(hold))?;
+                        }
+                        continue;
+                    }
                 }
-                self.hold_group(&latest, &group, Some(hold))?;
-                continue;
             }
-            if let GroupOutcome::Deferred(error) = self.execute_group(&latest, &plan, &group)? {
-                deferred = Some(error);
+            match self.execute_group(&latest, &plan, &group, shutdown)? {
+                GroupOutcome::Settled => {}
+                GroupOutcome::Deferred(error) => deferred = Some(error),
+                GroupOutcome::Paused => {
+                    if recovering {
+                        claims.retain_for_recovery();
+                    }
+                    return Ok(());
+                }
             }
         }
 
@@ -449,7 +492,11 @@ impl StorageService {
         plan: &StoredPlan,
         group: &mut StoredPlan,
         refresh: bool,
-    ) -> Result<(), Hold> {
+        shutdown: Shutdown<'_>,
+    ) -> Result<Step, Hold> {
+        if shutdown.requested() {
+            return Ok(Step::Paused);
+        }
         self.check_cleanup_policy(group)?;
         let now = self.now_ms();
         let expired = now >= group.public.expires_at_ms;
@@ -492,6 +539,9 @@ impl StorageService {
             BTreeMap::new()
         };
         for (i, bound) in group.records.iter_mut().enumerate() {
+            if shutdown.requested() {
+                return Ok(Step::Paused);
+            }
             let check = || -> Result<bool, ProtocolError> {
                 let current = current
                     .get(&ids[i])
@@ -524,23 +574,31 @@ impl StorageService {
                 Ok(false)
             };
             if check().map_err(|error| Hold::item(i, error))? {
-                let refreshed = self
-                    .observe_for_cleanup(job, &current[&ids[i]])
-                    .map_err(|error| Hold::observation(i, error))?;
+                let Some(refreshed) = self
+                    .observe_for_cleanup(job, &current[&ids[i]], shutdown)
+                    .map_err(|error| Hold::observation(i, error))?
+                else {
+                    return Ok(Step::Paused);
+                };
                 bound.artifact.verified_at_ms = refreshed.artifact.verified_at_ms;
                 reissue = true;
             }
         }
         if !reissue && group.records.len() == 1 {
-            return Ok(());
+            return Ok(Step::Complete);
         }
         for (i, record) in group.records.iter().enumerate() {
-            let check = || -> Result<Context, ProtocolError> {
+            if shutdown.requested() {
+                return Ok(Step::Paused);
+            }
+            let check = || -> Result<Option<Context>, ProtocolError> {
                 let latest = self.job(&job.job_id)?;
                 if !matches!(latest.state, api::JobState::Running) {
                     return Err(blocked("cleanup_cancelled"));
                 }
-                let mut context = self.context()?;
+                let Some(mut context) = self.context_until(None, None, shutdown)? else {
+                    return Ok(None);
+                };
                 self.checkout_job_context(plan, group, &latest, &ids[i], &mut context)?;
                 if reissue && let Some(target) = context.checkout_removals.get_mut(&ids[i]) {
                     // This context is solely for the read-only comparison. It
@@ -548,28 +606,49 @@ impl StorageService {
                     target.expires_at_ms = context.now_ms;
                     context.checkout_sampled_at = None;
                 }
-                Ok(context)
+                Ok(Some(context))
             };
-            let context = check().map_err(|error| Hold::item(i, error))?;
+            let Some(context) = check().map_err(|error| Hold::item(i, error))? else {
+                return Ok(Step::Paused);
+            };
+            if shutdown.requested() {
+                return Ok(Step::Paused);
+            }
             self.backend
                 .validate(record, &context, &ids)
                 .map_err(|error| Hold::observation(i, error))?;
         }
+        if shutdown.requested() {
+            return Ok(Step::Paused);
+        }
         if reissue {
             self.publish_refresh(job, group)?;
         }
-        Ok(())
+        Ok(Step::Complete)
     }
 
-    fn observe_for_cleanup(&self, job: &api::Job, bound: &Record) -> Result<Record, ProtocolError> {
+    fn observe_for_cleanup(
+        &self,
+        job: &api::Job,
+        bound: &Record,
+        shutdown: Shutdown<'_>,
+    ) -> Result<Option<Record>, ProtocolError> {
         let mut cursor = ReobserveCursor::default();
-        let mut context = self.context()?;
+        let Some(mut context) = self.context_until(None, None, shutdown)? else {
+            return Ok(None);
+        };
         loop {
+            if shutdown.requested() {
+                return Ok(None);
+            }
             if !matches!(self.job(&job.job_id)?.state, api::JobState::Running) {
                 return Err(blocked("cleanup_cancelled"));
             }
             if cursor.needs_context() {
-                context = self.context()?;
+                let Some(fresh) = self.context_until(None, None, shutdown)? else {
+                    return Ok(None);
+                };
+                context = fresh;
             }
             if let Some(candidate) = self.backend.reobserve_step(
                 bound,
@@ -588,7 +667,7 @@ impl StorageService {
                 {
                     return Err(blocked("checks_expired"));
                 }
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
         }
     }

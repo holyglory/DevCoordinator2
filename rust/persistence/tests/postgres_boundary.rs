@@ -400,6 +400,85 @@ fn request_index_upgrade_preserves_native_rows(cluster: &FixtureCluster) {
 }
 
 #[test]
+fn retained_history_upgrade_rolls_back_both_indexes_and_preserves_receipts() {
+    let cluster = FixtureCluster::start().unwrap();
+    let database = origin_upgrade_fixture(&cluster, "history_upgrade", 28);
+    database
+        .transaction::<_, Error, _>(|tx| {
+            tx.execute_batch(
+                "INSERT INTO storage_jobs(job_id,kind,state,idempotency_key,request_sha256,actor,
+                    caller_uid,job_json,request_json,created_at_ms)
+             VALUES ('retained','cleanup','completed','original','digest','fixture',1,
+                      '{\"job_id\":\"retained\",\"state\":\"completed\"}','{}',100);
+             INSERT INTO storage_item_receipts(job_id,artifact_id,step,receipt_json)
+             SELECT 'retained','prior-output',step,'{\"status\":\"removed\"}'::jsonb
+             FROM generate_series(1,2) AS steps(step);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let snapshot = |database: &Persistence| {
+        database
+            .read::<_, Error, _>(|c| {
+                c.query_row(
+                    "SELECT (SELECT value FROM meta WHERE key='schema_version'),
+                    (SELECT jsonb_agg(to_jsonb(j) ORDER BY job_id) FROM storage_jobs j),
+                    (SELECT jsonb_agg(to_jsonb(r) ORDER BY job_id,artifact_id,step)
+                     FROM storage_item_receipts r),
+                    (SELECT jsonb_agg(to_jsonb(m) ORDER BY version)
+                     FROM dc2_schema_migrations m WHERE version<=28)",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+    };
+    let indexes = |database: &Persistence| {
+        database
+            .read::<_, Error, _>(|c| {
+                c.query_row(
+                    "SELECT (SELECT max(version) FROM dc2_schema_migrations),
+                    (SELECT count(*) FROM pg_indexes WHERE schemaname='public'
+                     AND indexname IN ('storage_receipts_by_artifact','storage_jobs_history'))",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+            })
+            .unwrap()
+    };
+    let before = snapshot(&database);
+    assert_eq!(indexes(&database), (28, 0));
+    // The second index cannot be created while a writer holds its table.
+    // Refusal must not leave the first one or a newer migration journal.
+    let blocker = database.acquire(Lane::Write).unwrap();
+    let hold = blocker.unchecked_transaction().unwrap();
+    hold.execute_batch("LOCK TABLE storage_jobs IN ROW EXCLUSIVE MODE")
+        .unwrap();
+    let result = database.migrate();
+    hold.rollback().unwrap();
+    assert!(
+        matches!(result,Err(error) if error.is_timeout()),
+        "index migration must respect the lock timeout"
+    );
+    assert_eq!(indexes(&database), (28, 0));
+    assert_eq!(snapshot(&database), before);
+    database.migrate().unwrap();
+    assert!(indexes(&database).0 >= 29);
+    assert_eq!(indexes(&database).1, 2);
+    let reopened = Persistence::connect(database.config()).unwrap();
+    reopened.migrate().unwrap();
+    assert_eq!(snapshot(&reopened), before);
+    assert_eq!(indexes(&reopened), indexes(&database));
+}
+
+#[test]
 fn authority_schema_pools_timeouts_rollback_and_restart() {
     let cluster = FixtureCluster::start().expect("real PostgreSQL fixture");
     let mut config = cluster.create_database("boundary").unwrap();

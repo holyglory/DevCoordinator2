@@ -645,9 +645,8 @@ mod tests {
     fn jobs(service: &StorageService) -> Vec<api::Job> {
         service
             .history(api::HistoryRequest {
-                artifact_id: None,
-                before_ms: None,
                 limit: Some(50),
+                ..Default::default()
             })
             .unwrap()
             .jobs

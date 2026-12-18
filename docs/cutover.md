@@ -354,6 +354,13 @@ observers reconnect from their last cursor after the activation window; accepted
 finite operations must finish before the old process stops. Failed draining
 reopens admission and preserves the accepted work.
 
+Managed cleanup jobs persist across daemon restarts. On shutdown the worker
+pauses before admitting another removal and saves the outcome of an active
+step. A native operation or database wait already in progress can still take
+time. After the new daemon starts, inspect the same job and its receipts.
+Recovery uses its existing authorization and deadlines. Do not start a
+second cleanup to resume the first.
+
 Later updates are developed and validated in worktrees, merged to `origin/main`,
 and fast-forwarded into the clean canonical checkout. Each activation uses a
 new owned PostgreSQL candidate database restored from a verified private backup.
