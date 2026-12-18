@@ -152,12 +152,47 @@ export async function verifyLocalization({ page, daemon, check, baseUrl, output,
   verify('no page errors', errors.length === 0, errors.join('; '));
 }
 
-// In the installed Console the browser drops only exact, same-origin script
+// In the installed Console the browser drops only exact, same-origin static
 // requests in its own tab. Every successful response comes from the live site.
 async function verifyStartupRecovery({ page, starts, verify, theme, locale, translatedPrefix }) {
   const address = page.url();
   const origin = new URL(address).origin;
   const english = JSON.parse(await fs.readFile(new URL('./locales/en/shell.json', import.meta.url)));
+  const catalog = url => url.origin === origin && url.pathname === '/locales/en/health.json';
+  const ready = page.locator('[data-hi-repo-search]');
+  const reload = page.locator('#main > button.btn');
+  const outcomes = ['interrupted once', 'offline'];
+  // Synthetic responses belong only to the isolated, translated fixture.
+  if (translatedPrefix) outcomes.push('HTTP error', 'invalid JSON');
+  for (const outcome of outcomes) {
+    const before = starts();
+    let attempts = 0;
+    await page.route(catalog, route => {
+      attempts++;
+      if (outcome === 'HTTP error') return route.fulfill({ status: 503 });
+      if (outcome === 'invalid JSON') return route.fulfill({ contentType: 'application/json', body: '{' });
+      if (outcome === 'interrupted once' && attempts > 1) return route.fallback();
+      return route.abort('connectionreset');
+    });
+    try {
+      await page.reload();
+      await ready.or(reload).first().waitFor();
+    } finally { await page.unroute(catalog); }
+    if (outcome === 'interrupted once') {
+      verify('one interrupted catalog recovers automatically before the only application start',
+        attempts === 2 && starts() === before + 1 && await ready.isVisible() && !await reload.count());
+    } else {
+      verify(`catalog ${outcome} leaves one working Reload and stops before application startup`,
+        attempts === (outcome === 'offline' ? 2 : 1) && starts() === before &&
+        await reload.count() === 1 && await reload.isVisible() && await reload.innerText() === english.reload);
+    }
+    if (await reload.isVisible()) await reload.click();
+    await ready.waitFor();
+    verify(`catalog ${outcome} recovery preserves the original address, theme and language`,
+      starts() === before + 1 && page.url() === address &&
+      await page.locator('html').getAttribute('data-theme') === theme &&
+      await page.locator('html').getAttribute('lang') === locale);
+  }
   const graph = ['navigation.js', 'i18n.mjs', 'i18n-core.mjs'];
   const interruptions = [
     ...['bootstrap.mjs', ...graph, 'theme.js'].map(file => [file, [file]]),
