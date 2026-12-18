@@ -1077,6 +1077,7 @@ pub(super) fn git_bytes_with_stderr(
 #[derive(PartialEq)]
 pub(crate) enum CheckoutStep {
     BeforeGuard,
+    BeforeIntent,
     FinalCheck,
     FilesRemoved,
 }

@@ -472,7 +472,14 @@ fn issued_clean_checkout_survives_an_unrelated_branch_edit() {
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn late_project_edit_rechecks_only_the_unstarted_checkout() {
     use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
-    for case in ["selected", "dirty", "unrelated"] {
+    for case in [
+        "selected",
+        "dirty",
+        "unrelated",
+        "late_selected",
+        "late_unrelated",
+        "expired",
+    ] {
         let fixture = CheckoutFixture::new();
         prepare_branch_edits(&fixture);
         let second = add_second_checkout(&fixture);
@@ -481,17 +488,27 @@ fn late_project_edit_rechecks_only_the_unstarted_checkout() {
         let service = fixture.service.clone();
         let first = fixture.checkout.clone();
         let prior = second.clone();
+        let clock = fixture.now.clone();
+        let expires = plan.expires_at_ms;
         CHECKOUT_MUTATION.set(Some((
             "feature-checkout",
-            CheckoutStep::BeforeGuard,
+            if case.starts_with("late_") || case == "expired" {
+                CheckoutStep::BeforeIntent
+            } else {
+                CheckoutStep::BeforeGuard
+            },
             Box::new(move || {
                 assert!(!prior.exists());
+                if case == "expired" {
+                    clock.store(expires + 1, Ordering::SeqCst);
+                    return;
+                }
                 if case == "dirty" {
                     fs::write(first.join("source.txt"), "keep this edit\n").unwrap();
                 }
                 update_intent(
                     &service,
-                    if case == "selected" {
+                    if matches!(case, "selected" | "late_selected") {
                         "feature"
                     } else {
                         "other"
@@ -506,7 +523,7 @@ fn late_project_edit_rechecks_only_the_unstarted_checkout() {
         assert_eq!(result.job.receipts[0].status, "removed");
         assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
         assert!(!second.exists());
-        if case == "unrelated" {
+        if matches!(case, "unrelated" | "late_unrelated" | "expired") {
             assert!(result.targets[1].fully_removed, "{:?}", result.job);
             assert!(result.targets[1].receipt_id.is_some());
             assert!(!fixture.checkout.exists());
@@ -517,7 +534,10 @@ fn late_project_edit_rechecks_only_the_unstarted_checkout() {
                 .unwrap();
             assert_eq!(successor.predecessor_id.as_ref(), Some(&plan.plan_id));
             let fresh = successor.checkout_removal.unwrap().public;
-            assert_eq!(fresh.project_revision, 2);
+            assert_eq!(
+                fresh.project_revision,
+                if case == "expired" { 1 } else { 2 }
+            );
             assert_eq!(fresh.targets, plan.targets[1..]);
             assert!(fresh.ready && !fresh.requires_approval);
         } else {
