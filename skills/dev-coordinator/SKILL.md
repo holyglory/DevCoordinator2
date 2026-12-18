@@ -74,6 +74,20 @@ devcoordinator2 call test.start --params '{"path":"/absolute/repository","test":
   bearer keys in prompts, repository files, ordinary results, or logs.
 - Use `deployment.list`, `deployment.preflight`, `deployment.apply`, `deployment.status`, `deployment.start`, `deployment.stop`, `deployment.restart`, `deployment.rollback`, `deployment.logs` and `deployment.remove`
   for declared permanent or preview deployments.
+- If `deployment.status` reports `route_lease_conflict`, keep the route
+  withdrawn. Read `route_component`, `readiness.route_withdrawal_reason` when
+  present, the selected generation, source and current blockers. Check the
+  actual update history before diagnosing a failed apply. A past withdrawal
+  reason alone cannot establish the present cause or authorize recovery.
+  For `restore-compose-route` in `readiness.next_actions`, confirm the same
+  managed deployment, component, generation and lease still apply. Recheck
+  preflight, ownership and live health. Within the existing start authority,
+  use `deployment.start` on that exact component. Stop if circumstances have
+  changed and reassess the effects. Verify the resulting route, listener,
+  unchanged generation and intended URL. Do not reapply solely to publish
+  a withdrawn route or reconstruct missing proof by hand. Starting an older
+  healthy component does not resolve a failed update. Verify the newest
+  attempt separately before reporting success.
 - Run `deployment.preflight` before retrying a failed Docker or PostgreSQL
   deployment. A `docker_network_unavailable` blocker identifies a missing
   host bridge or veth and includes the recovery boundary: repair Docker

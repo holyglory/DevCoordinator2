@@ -135,6 +135,10 @@ pub fn validate_dev_coordinator_contract(
             "deployment.apply",
             "deployment.status",
             "deployment.start",
+            "route_lease_conflict",
+            "route_component",
+            "route_withdrawal_reason",
+            "restore-compose-route",
             "deployment.stop",
             "deployment.restart",
             "deployment.rollback",
@@ -266,6 +270,24 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             ],
         ),
         "test.status" => (&["path"], &["checks", "capacity"]),
+        "deployment.status" => (
+            &["deployment_id"],
+            &[
+                "current_generation",
+                "route_component",
+                "route_port",
+                "readiness",
+            ],
+        ),
+        "deployment.start" => (
+            &["deployment_id", "component"],
+            &[
+                "current_generation",
+                "route_component",
+                "route_port",
+                "readiness",
+            ],
+        ),
         "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
         "storage.lease.set" => (
             &["artifact_ids", "lease_id", "duration_seconds"],
@@ -343,6 +365,20 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             return Err("capacity preview must not accept caller-supplied authority".into());
         }
     }
+    if matches!(name, "deployment.status" | "deployment.start") {
+        let readiness = &observed["outputSchema"]["$defs"]["DeploymentReadiness"]["properties"];
+        for field in [
+            "ready",
+            "source_state",
+            "route_withdrawal_reason",
+            "next_actions",
+            "blockers",
+        ] {
+            if readiness.get(field).is_none() {
+                return Err(format!("missing DeploymentReadiness.{field} in {name}"));
+            }
+        }
+    }
     if name == "test.status" {
         let defs = &observed["outputSchema"]["$defs"];
         for (definition, fields) in [
@@ -377,6 +413,8 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
 }
 
 const RECOVERY_OPERATIONS: &[&str] = &[
+    "deployment.status",
+    "deployment.start",
     "test.start",
     "test.retry",
     "test.capacity.preview",
@@ -530,6 +568,8 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "deployment.start" => ("inputSchema", "component"),
+                "deployment.status" => ("outputSchema", "route_component"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
@@ -556,7 +596,24 @@ mod tests {
                     .contains("differs")
             );
         }
+        for name in ["deployment.status", "deployment.start"] {
+            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
+            schema["outputSchema"]["$defs"]["DeploymentReadiness"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("route_withdrawal_reason")
+                .unwrap();
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains("route_withdrawal_reason")
+            );
+        }
         for required in [
+            "route_lease_conflict",
+            "route_component",
+            "route_withdrawal_reason",
+            "restore-compose-route",
             "storage.lease.set",
             "storage.lease.release",
             "artifact_revalidation_in_progress",

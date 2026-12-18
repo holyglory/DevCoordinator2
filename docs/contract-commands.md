@@ -686,16 +686,18 @@ Reference args on every command except `list`: `path` (required) plus
   `repository_config_invalid`. Ambiguous project storage, a conflicting
   lookup or a changed mount returns `configuration_conflict`.
   An identical running specification returns
-  the status with `unchanged: true`.
+  the status with `unchanged: true` when the last update succeeded.
+  Following a failed update, starting a healthy older component leaves the
+  failed update visible. An explicit apply retries the update.
   Native Compose applies validate every declared service. Finite services are
   recreated for a changed candidate, must exit 0, and produce bounded
   generation receipts; long-running services must be running/healthy. An
   instance-authorized ignored `env_file` is passed by validated path only.
 - `deployment.status` → `{deployment_id, name, source, repository_id, state
   (running|stopped|degraded|applying|failed), current_generation,
-  previous_generation, domain, route_port, ttl_expires_at, components:
+  previous_generation, domain, route_component, route_port, ttl_expires_at, components:
   [{name, type, state, health, generation, binding{kind, identity}, port,
-  restarts, owned, independent_control, last_error, services?: [{name, role
+  lease_id?, restarts, owned, independent_control, last_error, services?: [{name, role
   (`finite|running`), state, desired_state, containers, independent}],
   completed_services?: [{service, generation, container_id, image_id,
   exit_code, started_at, finished_at, recorded_at}]}], log_dir}`.
@@ -710,6 +712,26 @@ Reference args on every command except `list`: `path` (required) plus
   responses), never a readiness success. Lists report runtime state only;
   use explicit status for source freshness. Observed-only
   deployments have no managed-source readiness claim.
+  A missing route blocks readiness. A route withdrawal alone does not mean
+  the last apply failed. A deployment event and the inactive route's
+  readiness can include `route_withdrawal_reason`, the guard that failed at
+  the time of withdrawal. Older or unmatched records may omit it. Possible
+  reasons are `domain_conflict`, `lease_mismatch`, `generation_mismatch`,
+  `component_unhealthy`, `runtime_unverified`, `binding_mismatch`,
+  `port_ownership_unverified` and `listener_unreachable`. A later healthy
+  observation does not erase the historical event. Automatic process
+  recovery rechecks the original port and lease across reconciliation
+  passes. Clearing the public route cannot remove a recorded domain,
+  generation, binding or lease conflict.
+  A `route_lease_conflict` with present proof of a healthy, independently
+  controllable managed Compose component can offer `restore-compose-route`
+  in `readiness.next_actions`. Use the returned `deployment_id` and
+  `route_component` as `deployment.start` parameters `deployment_id` and
+  `component`. The recommendation depends on the selected source, generation,
+  binding, previous lease, port, listener and preflight checks. Status does
+  not publish the route. Recheck current status and authorization before
+  starting because intervening changes can cause a service to resume.
+  Verify readiness, route acknowledgement and the original URL afterward.
 - `deployment.wait` waits for `applied`, `ready`, `source_current`, or
   `route_acknowledged` until a caller-supplied RFC 3339 deadline. It subscribes
   before rechecking state and wakes on the target deployment's changes,
