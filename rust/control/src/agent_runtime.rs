@@ -520,6 +520,10 @@ fn parse_provider_output(
                             );
                         }
                         Some("turn.started" | "item.started" | "item.updated") => {}
+                        // Codex emits an error event for a stream retry too.
+                        // Require a fresh final answer after it, a completed
+                        // turn, the expected thread and a successful exit.
+                        Some("error") if event["message"].is_string() => reply = None,
                         Some("item.completed") => {
                             let item = &event["item"];
                             if item["type"] == "agent_message"
@@ -734,8 +738,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"id","r
     fn provider_output_extracts_session_and_result() {
         let codex = br#"{"type":"thread.started","thread_id":"thread-1"}
 {"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5"}
 {"type":"item.completed","item":{"type":"command_execution","text":"private output","session_id":"other"}}
-{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
+{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"done"}}
 {"type":"turn.completed","usage":{"text":"other"}}"#;
         let claude = br#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"thread-1"}"#;
         let agy = br#"{"event":"init","conversation_id":"thread-1"}
@@ -762,6 +767,15 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"id","r
             serde_json::json!({"event": "user", "message": {"content": "line 1\nline 2"}})
         );
         for failure in [
+            r#"{"type":"error","message":"private diagnostic"}
+{"type":"turn.completed"}"#,
+            r#"{"type":"error","message":"retry"}
+{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}
+{"type":"turn.failed"}"#,
+            r#"{"type":"error","message":"retry"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"stale"}}
+{"type":"error","message":"connection dropped"}
+{"type":"turn.completed"}"#,
             r#"{"type":"item.completed","item":{"type":"command_execution","text":"private"}}
 {"type":"turn.completed"}"#,
             r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"#,
