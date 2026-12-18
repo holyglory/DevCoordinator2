@@ -300,6 +300,11 @@ not contradict them.
   supported pairs for new targets. Reset previews the inherited result until
   saved. Preserve unchanged inherited rules and omit retired roles from current
   instructions.
+- **REQ-ROUTING-04** (2026-12-18) Show the new Telegram provider before
+  saving a switch to Codex, Claude or Antigravity in global settings. Guard
+  that switch with the observed runtime revision. Choosing a harness without
+  saving, editing a repository, or saving Cursor or Other leaves the provider
+  unchanged.
 
 ## Project inventory (REQ-PROJECT)
 

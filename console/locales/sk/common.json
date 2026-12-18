@@ -294,6 +294,7 @@
   "agent_administration": "Správa",
   "agent_settings": "Nastavenia agentov",
   "agent_configure_routing": "Nastavte, ako jednotlivé prostredia prideľujú prácu novým agentom.",
+  "agent_switch_provider": "Po uložení bude agent pre Telegram používať {provider}.",
   "agent_administrator_only": "Iba pre správcu",
   "agent_scope": "Rozsah",
   "agent_global_defaults": "Globálne predvolené nastavenia",

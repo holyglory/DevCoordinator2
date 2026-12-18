@@ -81,6 +81,7 @@ export function agentSettingsFormalConfig({root,base,theme,playwrightModuleDir,c
   const viewports = [320,390,620,621,900,901,960,961,1050,1200,1201,1440,1487].map(width => ({
     name:`w${width}`,width,height:width===1487?1058:width<620?844:930,colorScheme:theme,
   }));
+  viewports.push({name:'approved',width:1440,height:1024,colorScheme:theme});
   const files = ['index.html','bootstrap.mjs','app.js','navigation.js','project-shell.js','workspace.js',
     'theme.js','i18n.mjs','i18n-core.mjs','locales/manifest.json','locales/en/common.json','locales/en/shell.json'];
   const matrix = '.agent-role-table';

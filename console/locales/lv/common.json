@@ -291,6 +291,7 @@
   "agent_administration": "Administrēšana",
   "agent_settings": "Aģentu iestatījumi",
   "agent_configure_routing": "Norādiet, kā katra izpildvide sadala darbu starp palaistajiem aģentiem.",
+  "agent_switch_provider": "Pēc saglabāšanas Telegram aģents izmantos {provider}.",
   "agent_administrator_only": "Tikai administratoram",
   "agent_scope": "Tvērums",
   "agent_global_defaults": "Vispārīgie noklusējumi",

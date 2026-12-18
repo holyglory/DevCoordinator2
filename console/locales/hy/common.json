@@ -291,6 +291,7 @@
   "agent_administration": "Կառավարում",
   "agent_settings": "Գործակալների կարգավորումներ",
   "agent_configure_routing": "Նշեք, թե յուրաքանչյուր գործարկման միջավայր ինչպես է բաշխում աշխատանքը գործարկվող գործակալների միջև։",
+  "agent_switch_provider": "Պահելուց հետո Telegram-ի գործակալը կօգտագործի {provider} ծառայությունը։",
   "agent_administrator_only": "Միայն կառավարիչների համար",
   "agent_scope": "Կիրառման տիրույթ",
   "agent_global_defaults": "Ընդհանուր սկզբնադիր կարգավորումներ",

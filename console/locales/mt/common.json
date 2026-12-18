@@ -297,6 +297,7 @@
   "agent_administration": "Amministrazzjoni",
   "agent_settings": "Settings tal-aġenti",
   "agent_configure_routing": "Ikkonfigura kif kull ambjent ta’ tħaddim iqassam ix-xogħol lill-aġenti li jniedi.",
+  "agent_switch_provider": "Meta tissejvja, l-aġent ta’ Telegram se juża {provider}.",
   "agent_administrator_only": "Għall-amministraturi biss",
   "agent_scope": "Ambitu",
   "agent_global_defaults": "Valuri globali prestabbiliti",

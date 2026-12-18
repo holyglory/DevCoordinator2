@@ -288,6 +288,7 @@
   "agent_administration": "Administration",
   "agent_settings": "Agentinställningar",
   "agent_configure_routing": "Ange hur varje körmiljö fördelar arbete till agenterna den startar.",
+  "agent_switch_provider": "När du sparar kommer Telegram-agenten att använda {provider}.",
   "agent_administrator_only": "Endast för administratörer",
   "agent_scope": "Omfattning",
   "agent_global_defaults": "Globala standardinställningar",
