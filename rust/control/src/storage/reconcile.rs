@@ -324,6 +324,8 @@ impl ReconcileCursor {
                         if old.artifact.removed_at_ms.is_some()
                             || old.resource_key != record.resource_key
                             || next_identity_changed
+                            || (old.configured_checkout != record.configured_checkout
+                                && !old.same_configured_output(record))
                         {
                             record.artifact.revision = old.artifact.revision + 1;
                             record.artifact.observed_since_ms = self.now;
@@ -372,6 +374,7 @@ impl ReconcileCursor {
                             || old.ancestor_keys != record.ancestor_keys
                             || activity_changed
                             || old.worktree_baseline != record.worktree_baseline
+                            || old.configured_checkout != record.configured_checkout
                             || old.blockers != record.blockers
                             || old.artifact.dependencies != record.artifact.dependencies;
                         record.artifact.revision = old.artifact.revision + u64::from(changed);

@@ -5,7 +5,7 @@ use crate::{access::Caller, project::ProjectService, repository::Registry};
 use devcoordinator2_api::{ClientKind, project, project::relocation};
 use std::{os::unix::fs::MetadataExt, path::Path, process::Command};
 
-fn principal() -> Caller {
+pub(super) fn principal() -> Caller {
     assert_eq!(unsafe { libc::geteuid() }, 0);
     let uid = std::env::var("DEVCOORDINATOR2_TEST_POSTGRES_UID")
         .unwrap()
@@ -30,7 +30,7 @@ fn principal() -> Caller {
     }
 }
 
-fn git(path: &Path, args: &[&str], caller: &Caller) {
+pub(super) fn git(path: &Path, args: &[&str], caller: &Caller) {
     let output = Command::new("/usr/bin/setpriv")
         .args([
             format!("--reuid={}", caller.uid),

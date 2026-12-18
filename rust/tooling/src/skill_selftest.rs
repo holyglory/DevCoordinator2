@@ -151,6 +151,10 @@ pub fn validate_dev_coordinator_contract(
             "storage.register",
             "inspect-registration",
             "storage.revalidate",
+            "storage.artifact.get",
+            "configured_checkout_revalidation_required",
+            "git_owner_unknown",
+            "tracked_source",
             "storage.scan",
             "storage.job.status",
             "scan_progress",
@@ -368,6 +372,10 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["artifact_id", "expected_revision", "idempotency_key"],
             &["job_id", "state"],
         ),
+        "storage.artifact.get" => (
+            &["artifact_id"],
+            &["artifact_id", "revision", "safety", "reasons"],
+        ),
         "storage.job.status" => (
             &["job_id"],
             &["job_id", "state", "receipts", "scan_progress", "recovery"],
@@ -487,6 +495,19 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         }
     }
     if name == "storage.job.status" {
+        for (def, fields) in [
+            ("ItemReceipt", ["artifact_id", "code", "status"]),
+            ("RecoveryOption", ["operation", "target", "prerequisites"]),
+        ] {
+            for field in fields {
+                if observed["outputSchema"]["$defs"][def]["properties"]
+                    .get(field)
+                    .is_none()
+                {
+                    return Err(format!("missing {def}.{field} in {name}"));
+                }
+            }
+        }
         let progress = &observed["outputSchema"]["$defs"]["ScanProgress"]["properties"];
         for field in [
             "phase",
@@ -567,6 +588,7 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.scan",
     "storage.register",
     "storage.revalidate",
+    "storage.artifact.get",
     "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
@@ -726,6 +748,7 @@ mod tests {
                 "deployment.status" => ("outputSchema", "route_component"),
                 "storage.register" => ("inputSchema", "expected_revision"),
                 "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
+                "storage.artifact.get" => ("inputSchema", "artifact_id"),
                 "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "agent.settings.get" => ("inputSchema", "include_repositories"),
@@ -773,6 +796,10 @@ mod tests {
             "storage.register",
             "inspect-registration",
             "storage.revalidate",
+            "storage.artifact.get",
+            "configured_checkout_revalidation_required",
+            "git_owner_unknown",
+            "tracked_source",
             "storage.job.status",
             "scan_progress",
             "steps_completed",
@@ -841,6 +868,8 @@ mod tests {
             ("storage.job.status", "ScanProgress", "steps_completed"),
             ("storage.job.status", "ScanProgress", "last_success_at_ms"),
             ("storage.job.status", "ScanProgress", "retry_reason"),
+            ("storage.job.status", "ItemReceipt", "code"),
+            ("storage.job.status", "RecoveryOption", "target"),
             (
                 "project.checkout.remove.job",
                 "CheckoutResult",
