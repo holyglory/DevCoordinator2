@@ -1418,8 +1418,10 @@ impl TelegramService {
         let result = runtime.block_on(async {
             let work = async {
                 if poll {
-                    self.poll_batch(0, budget.min(StdDuration::from_secs(3)), true)
-                        .await
+                    // Telegram can hold a rapid repeat at the same offset for
+                    // three seconds even with timeout=0. Allow the remainder
+                    // of the four-second step for the HTTP round trip.
+                    self.poll_batch(3, budget, true).await
                 } else {
                     self.deliver_batch(1, budget.min(StdDuration::from_secs(3)), true)
                         .await
@@ -2068,6 +2070,74 @@ mod tests {
 
         fs::write(&token, "123:bad/token\n").expect("unsafe token bytes");
         assert_eq!(read_private_token(&token), None);
+    }
+
+    #[test]
+    fn consecutive_maintenance_polls_allow_the_three_second_telegram_wait() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let world = World::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let http = ReqwestTelegramHttp::new(&url, "fixture".into()).unwrap();
+        let service = TelegramService::with_dependencies(
+            world.database.clone(),
+            Some(Arc::new(http)),
+            world.clock.clone(),
+            Arc::new(TestRandom),
+        );
+        // Telegram can hold a rapid repeat with the same offset for three
+        // seconds even when the caller requests a shorter timeout.
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(8);
+            let mut polls = 0;
+            while polls < 2 && std::time::Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(StdDuration::from_millis(5));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(StdDuration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut header = String::new();
+                let mut length = 0;
+                loop {
+                    header.clear();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        length = size.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request = serde_json::from_slice::<Value>(&body).unwrap();
+                assert_eq!(request["offset"], 0);
+                assert_eq!(request["timeout"], 3);
+                if polls == 1 {
+                    std::thread::sleep(StdDuration::from_millis(3100));
+                }
+                let reply = r#"{"ok":true,"result":[]}"#;
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                polls += 1;
+            }
+            polls
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                service
+                    .maintenance_step(true, StdDuration::from_secs(4))
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(peer.join().unwrap(), 2);
     }
 
     #[test]

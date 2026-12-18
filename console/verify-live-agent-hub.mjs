@@ -177,14 +177,16 @@ export async function verifyLiveTelegramAgent({root, base, check, request}) {
     page.on('pageerror', error => errors.push(error.name));
     for (const width of [1440,390]) {
       await page.setViewportSize({width,height:900});
-      const response = await page.goto(base.href + '#/admin?settings=agents');
+      // Reusing the same fragment URL does not fetch another document.
+      const response = page.url() === 'about:blank'
+        ? await page.goto(base.href + '#/admin?settings=agents')
+        : await page.reload();
       check('The Console serves the installed release', response?.headers()['x-ui-source-revision'] === `git:${expected}`);
       await page.locator('.agent-role-table tbody tr').first().waitFor();
       check('The saved global provider is selected', await page.locator('#agent-harness').inputValue() === settings.provider);
       check('The Telegram explanation and save button are present', (await page.locator('.agent-settings-heading').innerText()).includes('Telegram')
         && await page.locator('#agent-save').isVisible());
       check('The page fits the viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      await page.reload();
     }
     const after = await read('agent.runtime.status.get');
     check('Reload preserves the conversation', !session.provider_session_id || session.provider_session_id === after.provider_session_id);
