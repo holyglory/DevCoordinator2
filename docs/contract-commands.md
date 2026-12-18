@@ -377,6 +377,20 @@ p95_memory_percent, saturation_fraction, epoch_seconds}`. Evidence values may
 be null when unavailable. Use `call test.capacity.get` to read and
 `call test.capacity.set --params '{"cap":null}'` to restore Auto admission.
 
+Auto remembers its learned limit across restarts. When local checks are
+waiting at that limit, two consecutive samples about 15 seconds apart with
+CPU below 98% and memory use below 90% can admit more work. The increase
+uses the smaller idle core estimate, with at least one extra check and at
+most twice the current concurrency. The queue length and any administrator
+maximum bound the increase. A new observation period starts after growth.
+
+CPU use at or above 98% must continue for three minutes to pause new grants
+or trigger a reduction. Lower or missing readings and missed samples reset
+that timer. Short peaks remain visible in the reported CPU percentile but do
+not penalize later growth. Memory emergencies still pause grants immediately.
+The broker preserves work already running during a CPU pause and resumes
+after two readings below 95% for both CPU and memory.
+
 While a run with approved remote work is registered, the optional `remote`
 object reports `execution_limit` (2), `collection_limit` (1), `executing`,
 `collecting`, `waiting_for_execution` and `waiting_for_collection`. Overall
