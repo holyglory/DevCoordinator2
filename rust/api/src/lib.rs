@@ -1674,6 +1674,47 @@ mod tests {
         });
         let mut job: storage::Job = serde_json::from_value(prior).unwrap();
         check_terminal_cleanup_guidance(job.clone());
+        for reason in [
+            "git_owner_unknown",
+            "worktree_membership_changed",
+            "configured_checkout_revalidation_required",
+            "tracked_source",
+            "configured_root_identity_changed",
+            "revalidation_root_membership_changed",
+        ] {
+            let mut held = job.clone();
+            held.error_code = Some(reason.into());
+            held.receipts[0].code = held.error_code.clone();
+            held.populate_recovery();
+            let advice = held
+                .recovery
+                .as_ref()
+                .expect("specific Git or configured root hold");
+            assert!(!advice.retryable && !advice.waitable && advice.example.is_none());
+            assert_eq!(advice.reason, reason);
+            assert_eq!(
+                advice.options[0].operation.as_deref(),
+                Some("storage.artifact.get")
+            );
+            assert_eq!(advice.options[0].target.as_deref(), Some("sa-test"));
+            let detail = advice.options[0].prerequisites.join(" ");
+            if reason == "configured_checkout_revalidation_required" {
+                assert!(detail.contains("storage.revalidate") && detail.contains("new"));
+            }
+            held.receipts[0].removed_at_ms = Some(15);
+            held.populate_recovery();
+            assert!(
+                held.recovery.is_none(),
+                "must not replay a completed effect"
+            );
+            held.kind = "checkout_review".into();
+            held.receipts.clear();
+            held.populate_recovery();
+            assert!(
+                held.recovery.is_none(),
+                "must not advise storage checks for a checkout review"
+            );
+        }
         assert!(job.recovery.is_none());
         job.populate_recovery();
         let status = serde_json::to_value(&job).unwrap();
@@ -1753,6 +1794,36 @@ mod tests {
         job.plan_id = Some(plan.plan_id.clone());
         job.error_code = Some("cleanup_has_blocked_items".into());
         for (source, reason, operation) in [
+            (
+                Op::StorageCleanupStart,
+                "git_owner_unknown",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "worktree_membership_changed",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "tracked_source",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "configured_checkout_revalidation_required",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "revalidation_root_membership_changed",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "configured_root_identity_changed",
+                Op::StorageArtifactGet,
+            ),
             (
                 Op::StorageCleanupStart,
                 "plan_expired",

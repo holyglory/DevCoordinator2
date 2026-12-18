@@ -147,7 +147,32 @@ pub(crate) fn next_operation(
         "Read the selected checkout again and compare its identity, owner and current revision.",
         "Keep the original selection. Continue only if the intended change still applies to that checkout.",
     );
+    let storage = matches!(
+        source,
+        Some(Op::StorageCleanupStart | Op::StorageRevalidate | Op::StorageRegister)
+    );
     let (next, effect, prerequisite) = match (code, reason) {
+        (StorageBlocked, "configured_checkout_revalidation_required") if storage => (
+            Op::StorageArtifactGet,
+            "Inspect the exact artifact. Its earlier checks did not verify the configured directory's Git owner.",
+            "For the same approved output, request a full storage.revalidate with its current revision and a new key. Check storage.job.status for a revalidated receipt before requesting a new storage.cleanup.plan. For unapproved output, run storage.scan on that root and review it separately. Never replay the old request.",
+        ),
+        (
+            StorageBlocked,
+            "git_owner_unknown"
+            | "worktree_membership_changed"
+            | "revalidation_root_membership_changed"
+            | "configured_root_identity_changed",
+        ) if storage => (
+            Op::StorageArtifactGet,
+            "Inspect the exact artifact and compare its root and owner with storage.roots.list and the current Git checkout registration.",
+            "Keep the item in place. If the owner and contents still match, use storage.revalidate with a new key where supported. After a move or registration change, scan the confirmed root again and review its artifacts separately. Never transfer an approval.",
+        ),
+        (StorageBlocked, "tracked_source") if storage => (
+            Op::StorageArtifactGet,
+            "Preserve the tracked source in this directory. Review it in its owning Git checkout.",
+            "Leave tracked files and index protections intact. Exclude the directory from cleanup and review independent outputs separately.",
+        ),
         (StorageBlocked, "checkout_git_membership_changed" | "checkout_membership_changed")
             if checkout =>
         {

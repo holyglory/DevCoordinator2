@@ -218,6 +218,14 @@ Compare slow progress with `test.capacity.get` and continue independent
 work. Do not duplicate the job or change capacity to get another turn.
 Read the terminal result, receipts and any recovery guidance.
 For `artifact_changed`, compare the current revision of the same artifact.
+For `configured_checkout_revalidation_required`, inspect the held receipt's
+artifact with `storage.artifact.get`. When the same generated directory, owner
+and disposal decision are confirmed, request a full `storage.revalidate` with
+its current revision and a fresh key. Review the result before making a new
+plan. For `git_owner_unknown` or changed membership, check the registered root
+and all enclosing Git checkouts. Observe the confirmed scope again after a
+move. Keep `tracked_source` intact even when another checkout ignores it.
+Never transfer approval or replay a blocked cleanup.
 For `next_build_inputs_changed`, check the output, source and build settings.
 Preserve local edits and scan that repository again with a fresh key. Register
 the current output only if it is proven rebuildable and the existing authority

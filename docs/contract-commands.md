@@ -916,6 +916,12 @@ journey. The typed registry is the schema authority:
 - `storage.cleanup.plan` binds exact identities, revisions, dependencies and
   effective policy. `storage.cleanup.start` executes that plan with an
   idempotency key. `storage.job.status|cancel` observe or cancel the operation.
+  For `configured_checkout_revalidation_required`, inspect the exact receipt
+  with `storage.artifact.get`, revalidate the same eligible artifact with a
+  fresh key and check the new result. For `git_owner_unknown`, verify the
+  configured root and enclosing registrations. Preserve `tracked_source`.
+  [Configured output](storage.md#configured-output-inside-a-git-checkout)
+  explains why an unrelated checkout's ignore rules cannot prove disposal.
   When a targeted revalidation fails with `artifact_changed` or
   `next_build_inputs_changed`, `storage.job.status` adds optional `recovery`
   guidance. Compare the exact artifact and follow the new steps in

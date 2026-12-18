@@ -266,7 +266,10 @@ impl LinkClosure {
     // Walking in directory order can require one open file for *every*
     // artifact in two successive Cargo incremental directories. Instead hold
     // one pin from the first through the final unlink of each shared inode.
-    pub(super) fn remove_shared(&mut self) -> Result<(), ProtocolError> {
+    pub(super) fn remove_shared(
+        &mut self,
+        attempted: &mut Option<&mut bool>,
+    ) -> Result<(), ProtocolError> {
         let mut parents = BTreeMap::new();
         let mut groups = BTreeMap::<Identity, Vec<Binding>>::new();
         for (&parent, inode) in &self.inodes {
@@ -301,6 +304,7 @@ impl LinkClosure {
                 } else {
                     pin = Some(pin_name(&dir, &name, &stat)?);
                 }
+                before_unlink(attempted);
                 unix::unlinkat(&dir, &name, AtFlags::empty())
                     .map_err(|_| unavailable("directory_remove_failed"))?;
                 self.after_unlink(&stat, pin.as_ref())?;
@@ -463,6 +467,7 @@ pub fn remove_generated_tree(
     path: &Path,
     expected: Identity,
     baseline: Option<[u8; 32]>,
+    attempted: &mut bool,
     check_use: impl FnOnce(&BTreeSet<Identity>) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
     let observed = measure(path)?;
@@ -497,6 +502,7 @@ pub fn remove_generated_tree(
         true,
         RemovalGuards {
             links: Some(&mut guard),
+            attempted: Some(attempted),
             ..RemovalGuards::default()
         },
     )

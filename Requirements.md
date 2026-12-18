@@ -413,6 +413,13 @@ not contradict them.
   to advance and yield to urgent cleanup and overdue checkout reviews.
   Honor current capacity, pressure, pauses and shutdown. Progress never
   establishes freshness or permission to remove anything.
+- **REQ-CLEANUP-10** (2026-12-18) Verify the owner of configured generated
+  output in primary and linked checkouts. Match current registration and
+  native Git identity at discovery, revalidation and removal. Preserve source
+  tracked in any enclosing checkout, including staged files and staged
+  deletions. Hold ambiguous or changed owners and legacy plans without proof.
+  Allow a new full check of the same eligible registered artifact. Preserve
+  active use, recoverability, data, evidence and all prior deadlines.
 
 - **REQ-CLEANUP-11** (2026-12-18) Bound disposal registration within the
   ordinary transport window, including queue time, native inspection and
