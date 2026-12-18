@@ -2166,7 +2166,8 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
         assert!(CHECKOUT_MUTATION.take().is_none());
         assert_eq!(result.job.receipts.len(), 2);
         assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
-        assert!(root.join("source.txt").is_file() && outside.is_dir());
+        assert!(root.join("source.txt").is_file());
+        assert!(fixture.fixture._temporary.path().join("publisher").is_dir());
         if case == "arriving" {
             assert!(result.targets[1].fully_removed, "{:?}", result.job);
             assert!(result.targets[1].receipt_id.is_some());
