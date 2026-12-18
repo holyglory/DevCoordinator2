@@ -105,6 +105,16 @@ impl Registry {
         &self,
         path: &Path,
     ) -> Result<(RegisteredRepository, u32, u32), ProtocolError> {
+        self.registered_execution_source_for(path, None)
+    }
+
+    /// Validate a local account before running even a read-only Git helper.
+    /// Existing authorized Console reads use the registered account directly.
+    pub(crate) fn registered_execution_source_for(
+        &self,
+        path: &Path,
+        expected: Option<(u32, u32)>,
+    ) -> Result<(RegisteredRepository, u32, u32), ProtocolError> {
         validate_absolute_path(path)?;
         let requested = path_text(path)?;
         let (registration,uid)=self.database.read(move|connection|{
@@ -122,6 +132,12 @@ impl Registry {
         }
         let gid = crate::systemd::primary_gid(uid)
             .map_err(|_| repository_not_found("Registered execution account is unavailable."))?;
+        if expected.is_some_and(|account| account != (uid, gid)) {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "The registered execution account does not match the caller.",
+            ));
+        }
         let resolved = resolve_worktree(path, Some((uid, gid)))?;
         let (repository_id, worktree_id) = self.identity_for_info(&resolved)?;
         if path_text(&resolved.worktree_root)? != registration.worktree_path

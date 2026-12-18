@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,22 @@ pub trait TestCommand: Send + Sync + 'static {
         gid: u32,
     ) -> Result<String, TestCommandError>;
 
+    fn source_digest_while_connected(
+        &self,
+        executor: &Path,
+        worktree: &Path,
+        uid: u32,
+        gid: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<String, TestCommandError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(TestCommandError::Invocation(
+                "test admission cancelled".into(),
+            ));
+        }
+        self.source_digest(executor, worktree, uid, gid)
+    }
+
     fn receipts_match(
         &self,
         executor: &Path,
@@ -61,6 +78,17 @@ impl TestCommand for HostTestCommand {
         uid: u32,
         gid: u32,
     ) -> Result<String, TestCommandError> {
+        self.source_digest_while_connected(executor, worktree, uid, gid, &AtomicBool::new(false))
+    }
+
+    fn source_digest_while_connected(
+        &self,
+        executor: &Path,
+        worktree: &Path,
+        uid: u32,
+        gid: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<String, TestCommandError> {
         validate_executor(executor)?;
         validate_worktree(worktree)?;
         let output = run_as(
@@ -75,6 +103,7 @@ impl TestCommand for HostTestCommand {
             gid,
             None,
             Duration::from_secs(120),
+            Some(cancelled),
         )?;
         require_success(&output, "source digest failed")?;
         #[derive(Deserialize)]
@@ -124,6 +153,7 @@ impl TestCommand for HostTestCommand {
             gid,
             Some(payload),
             Duration::from_secs(120),
+            None,
         )?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -158,6 +188,7 @@ impl TestCommand for HostTestCommand {
             gid,
             None,
             Duration::from_secs(5),
+            None,
         )
         .is_ok_and(|output| output.status.success())
     }
@@ -189,6 +220,7 @@ fn run_as(
     gid: u32,
     stdin: Option<Vec<u8>>,
     timeout: Duration,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Output, TestCommandError> {
     if !program.is_absolute() || !cwd.is_absolute() || timeout.is_zero() {
         return Err(TestCommandError::Invalid(
@@ -233,6 +265,12 @@ fn run_as(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if cancelled() {
+        return Err(TestCommandError::Invocation(
+            "test admission cancelled".into(),
+        ));
+    }
     let mut child = command.spawn().map_err(invocation_error)?;
     let input = child.stdin.take();
     let writer = stdin.zip(input).map(|(payload, mut input)| {
@@ -257,9 +295,14 @@ fn run_as(
             break status;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline || cancelled() {
             let _ = child.kill();
             let _ = child.wait();
+            if cancelled() {
+                return Err(TestCommandError::Invocation(
+                    "test admission cancelled".into(),
+                ));
+            }
             return Err(TestCommandError::Invocation(
                 "governed-test helper timed out".into(),
             ));

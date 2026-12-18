@@ -25,6 +25,10 @@ use crate::platform::{
     Clock, HostClock, HostMonotonicClock, HostRandom, MonotonicClock, RandomSource,
 };
 
+mod observation;
+pub(crate) mod remote;
+use remote::{Decision, RemotePeer, Route};
+
 pub const CAPACITY_PROTOCOL_SCHEMA: u8 = 1;
 pub const CAP_MIN: u32 = 1;
 pub const CAP_MAX: u32 = 65_535;
@@ -103,9 +107,9 @@ pub trait FixtureHandler: Send + Sync {
     fn execute(&self, node: &str, cancelled: Arc<AtomicBool>) -> Result<(), String>;
 }
 
-struct FixtureCancellation(Arc<AtomicBool>);
+struct PeerCancellation(Arc<AtomicBool>);
 
-impl Drop for FixtureCancellation {
+impl Drop for PeerCancellation {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
@@ -187,6 +191,7 @@ struct State {
     learned: u32,
     cap: Option<u32>,
     registered_runs: BTreeMap<String, u32>,
+    remote: remote::RemoteState,
     resources: BTreeMap<String, BTreeMap<String, Vec<ResourceClaim>>>,
     reservations: BTreeMap<u64, Reservation>,
     queues: BTreeMap<String, VecDeque<u64>>,
@@ -219,12 +224,14 @@ struct Pending {
     leaf_id: String,
     waited: bool,
     queued_at: f64,
+    remote: Option<Route>,
     outcome: PendingOutcome,
 }
 
 #[derive(Clone, Debug)]
 enum PendingOutcome {
     Waiting,
+    Verifying,
     Granted(Grant),
     Denied(String),
 }
@@ -241,6 +248,7 @@ struct Grant {
 struct ActivePermit {
     run_id: String,
     leaf_id: String,
+    remote: Option<Route>,
     review_turn: Option<ReviewTurn>,
 }
 
@@ -253,6 +261,9 @@ struct ReviewTurn {
 #[derive(Debug)]
 struct Reservation {
     run_id: String,
+    check: String,
+    peer: Option<u32>,
+    queued_at: f64,
     claims: Vec<ResourceClaim>,
     granted: bool,
 }
@@ -306,7 +317,8 @@ impl NativePermit {
                 .expiring_removal(broker.inner.monotonic.seconds())
                 .is_none()
             && state.effective() >= turn.capacity
-            && state.active.len() <= state.effective() as usize
+            && state.local_active() <= state.effective() as usize
+            && state.within_cap()
             && broker.inner.monotonic.seconds() < turn.deadline
     }
 
@@ -365,6 +377,8 @@ struct AcquireRequest {
     action: String,
     run_id: String,
     leaf_id: String,
+    #[serde(default)]
+    plan_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -605,6 +619,7 @@ impl CapacityBroker {
         let (adjustment, learned, cap) = {
             let mut state = self.state()?;
             state.registered_runs.remove(run_id);
+            state.remove_remote_run(run_id);
             state.resources.remove(run_id);
             state
                 .reservations
@@ -633,7 +648,7 @@ impl CapacityBroker {
     }
 
     pub fn snapshot(&self) -> Result<Capacity, ProtocolError> {
-        let (learned_capacity, effective_capacity, cap, active, waiting, paused) = {
+        let (learned_capacity, effective_capacity, cap, active, waiting, paused, remote) = {
             let state = self.state()?;
             (
                 state.learned,
@@ -642,6 +657,7 @@ impl CapacityBroker {
                 saturating_u32(state.active.len()),
                 saturating_u32(state.waiting()),
                 state.paused,
+                state.remote_capacity(),
             )
         };
         let last_adjustment = self
@@ -673,6 +689,7 @@ impl CapacityBroker {
             })
             .map_err(database_error)?;
         Ok(Capacity {
+            remote,
             learned_capacity,
             effective_capacity,
             cap,
@@ -855,7 +872,8 @@ impl CapacityBroker {
     }
 
     async fn serve_connection(&self, mut stream: UnixStream) -> std::io::Result<()> {
-        let peer_uid = stream.peer_cred()?.uid();
+        let peer = stream.peer_cred()?;
+        let peer_uid = peer.uid();
         let raw = match timeout(READ_DEADLINE, read_line(&mut stream)).await {
             Ok(Ok(raw)) => raw,
             _ => {
@@ -868,6 +886,9 @@ impl CapacityBroker {
                 if request.schema == CAPACITY_PROTOCOL_SCHEMA
                     && matches!(request.action.as_str(), "acquire" | "fixture" | "reserve")
                     && valid_run_id(&request.run_id)
+                    && request.plan_digest.as_ref().is_none_or(|value| {
+                        value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
                     && !request.leaf_id.is_empty()
                     && request.leaf_id.len() <= 512 =>
             {
@@ -878,8 +899,20 @@ impl CapacityBroker {
                 return Ok(());
             }
         };
+        let remote = match self.remote_peer(&request, &peer) {
+            Ok(value) => value,
+            Err(_) => {
+                send_denied(&mut stream, "executor identity is unavailable").await;
+                return Ok(());
+            }
+        };
         if request.action == "reserve" {
-            let id = match self.queue_reservation(&request.run_id, &request.leaf_id, peer_uid) {
+            let id = match self.queue_reservation_from(
+                &request.run_id,
+                &request.leaf_id,
+                peer_uid,
+                remote.as_ref().map(|r| r.pid),
+            ) {
                 Ok(id) => id,
                 Err(_) => {
                     send_denied(&mut stream, "resource ownership was not declared").await;
@@ -948,7 +981,7 @@ impl CapacityBroker {
                 return Ok(());
             };
             let cancelled = Arc::new(AtomicBool::new(false));
-            let _cancellation_guard = FixtureCancellation(cancelled.clone());
+            let _cancellation_guard = PeerCancellation(cancelled.clone());
             let worker_cancelled = cancelled.clone();
             let mut worker = tokio::task::spawn_blocking(move || {
                 handler.execute(&request.leaf_id, worker_cancelled)
@@ -970,14 +1003,19 @@ impl CapacityBroker {
             timeout(WRITE_DEADLINE, stream.write_all(&encoded)).await??;
             return Ok(());
         }
-        let pending_id =
-            match self.enqueue_request(&request.run_id, &request.leaf_id, peer_uid, false) {
-                Ok(pending_id) => pending_id,
-                Err(_) => {
-                    send_denied(&mut stream, "run identity is unavailable").await;
-                    return Ok(());
-                }
-            };
+        let pending_id = match self.enqueue_leaf(
+            &request.run_id,
+            &request.leaf_id,
+            peer_uid,
+            false,
+            remote.as_ref(),
+        ) {
+            Ok(pending_id) => pending_id,
+            Err(_) => {
+                send_denied(&mut stream, "run identity is unavailable").await;
+                return Ok(());
+            }
+        };
         let mut early_input = [0_u8; 4096];
         let mut ownership = ConnectionPermit {
             broker: self.clone(),
@@ -991,6 +1029,20 @@ impl CapacityBroker {
                 Some(PendingOutcome::Denied(message)) => {
                     send_denied(&mut stream, &message).await;
                     return Ok(());
+                }
+                Some(PendingOutcome::Verifying) => {
+                    let Some(remote) = &remote else { return Ok(()) };
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let _cancel_on_exit = PeerCancellation(cancelled.clone());
+                    let mut worker = remote.verify(request.leaf_id.clone(), cancelled);
+                    let decision = tokio::select! {
+                        result = &mut worker => result.unwrap_or(Decision::Deny),
+                        _ = stream.read(&mut early_input) => return Ok(()),
+                        _ = self.verification_ended(pending_id) => continue,
+                    };
+                    self.finish_verification(pending_id, remote, decision)
+                        .map_err(protocol_io)?;
+                    continue;
                 }
                 Some(PendingOutcome::Waiting) | None => {}
             }
@@ -1035,7 +1087,18 @@ impl CapacityBroker {
         Ok(())
     }
 
+    #[cfg(test)]
     fn queue_reservation(&self, run: &str, check: &str, uid: u32) -> Result<u64, ProtocolError> {
+        self.queue_reservation_from(run, check, uid, None)
+    }
+
+    fn queue_reservation_from(
+        &self,
+        run: &str,
+        check: &str,
+        uid: u32,
+        peer: Option<u32>,
+    ) -> Result<u64, ProtocolError> {
         let mut state = self.state()?;
         if state.stopping || state.registered_runs.get(run) != Some(&uid) {
             return Err(ProtocolError::new(
@@ -1060,6 +1123,9 @@ impl CapacityBroker {
             id,
             Reservation {
                 run_id: run.into(),
+                check: check.into(),
+                peer,
+                queued_at: self.inner.monotonic.seconds(),
                 claims,
                 granted: false,
             },
@@ -1100,6 +1166,17 @@ impl CapacityBroker {
         uid: u32,
         native: bool,
     ) -> Result<u64, ProtocolError> {
+        self.enqueue_leaf(run_id, leaf_id, uid, native, None)
+    }
+
+    fn enqueue_leaf(
+        &self,
+        run_id: &str,
+        leaf_id: &str,
+        uid: u32,
+        native: bool,
+        remote: Option<&RemotePeer>,
+    ) -> Result<u64, ProtocolError> {
         let now = self.inner.monotonic.seconds();
         let pending_id = {
             let mut state = self.state()?;
@@ -1116,14 +1193,11 @@ impl CapacityBroker {
             }
             let pending_id = state.next_pending_id;
             state.next_pending_id = state.next_pending_id.wrapping_add(1).max(1);
-            if state.queues.get(run_id).is_none_or(VecDeque::is_empty) {
-                state.schedule_turn(run_id);
+            if let Some(remote) = remote {
+                state.queue_remote(run_id, leaf_id, pending_id, remote)?;
+            } else {
+                state.queue_local(run_id, pending_id);
             }
-            state
-                .queues
-                .entry(run_id.to_owned())
-                .or_default()
-                .push_back(pending_id);
             state.pending.insert(
                 pending_id,
                 Pending {
@@ -1131,6 +1205,7 @@ impl CapacityBroker {
                     leaf_id: leaf_id.to_owned(),
                     waited: false,
                     queued_at: now,
+                    remote: remote.map(|r| r.route),
                     outcome: PendingOutcome::Waiting,
                 },
             );
@@ -1153,10 +1228,12 @@ impl CapacityBroker {
             .pending
             .get(&pending_id)
             .map(|pending| pending.outcome.clone());
-        if outcome
-            .as_ref()
-            .is_some_and(|outcome| !matches!(outcome, PendingOutcome::Waiting))
-        {
+        if outcome.as_ref().is_some_and(|outcome| {
+            matches!(
+                outcome,
+                PendingOutcome::Granted(_) | PendingOutcome::Denied(_)
+            )
+        }) {
             state.pending.remove(&pending_id);
         }
         Ok(outcome)
@@ -1168,6 +1245,8 @@ impl CapacityBroker {
         let Some(pending) = state.pending.remove(&pending_id) else {
             return Ok(());
         };
+        state.remote.queued.retain(|id| *id != pending_id);
+        state.remote.verifying.remove(&pending_id);
         if let PendingOutcome::Granted(grant) = &pending.outcome {
             state.active.remove(&grant.permit_id);
         }
@@ -1218,9 +1297,7 @@ impl CapacityBroker {
         if let Ok(mut state) = self.inner.state.lock() {
             state.stopping = true;
             for pending in state.pending.values_mut() {
-                if matches!(pending.outcome, PendingOutcome::Waiting) {
-                    pending.outcome = PendingOutcome::Denied("broker shutting down".into());
-                }
+                pending.outcome = PendingOutcome::Denied("broker shutting down".into());
             }
             state.queues.clear();
             state.round_robin.clear();
@@ -1229,6 +1306,7 @@ impl CapacityBroker {
             state.active.clear();
             state.reservations.clear();
             state.resources.clear();
+            state.remote = remote::RemoteState::default();
         }
         self.inner.notify.notify_waiters();
     }
@@ -1284,6 +1362,7 @@ impl State {
             learned,
             cap,
             registered_runs: BTreeMap::new(),
+            remote: remote::RemoteState::default(),
             resources: BTreeMap::new(),
             reservations: BTreeMap::new(),
             queues: BTreeMap::new(),
@@ -1316,7 +1395,21 @@ impl State {
     }
 
     fn waiting(&self) -> usize {
+        self.local_waiting() + self.remote.queued.len() + self.remote.verifying.len()
+    }
+
+    fn local_waiting(&self) -> usize {
         self.queues.values().map(VecDeque::len).sum()
+    }
+
+    fn queue_local(&mut self, run_id: &str, id: u64) {
+        if self.queues.get(run_id).is_none_or(VecDeque::is_empty) {
+            self.schedule_turn(run_id);
+        }
+        self.queues
+            .entry(run_id.to_owned())
+            .or_default()
+            .push_back(id);
     }
 
     fn start_epoch(&mut self, run_id: &str, now: f64) {
@@ -1442,7 +1535,15 @@ impl State {
     }
 
     fn grant_ready(&mut self, random: &dyn RandomSource, now: f64) -> Result<(), ProtocolError> {
-        while !self.paused && self.active.len() < self.effective() as usize {
+        while !self.stopping && !self.paused && self.has_room() {
+            // Reserve a bounded place before a potentially slow host check.
+            // No executor receives a permit until the broker commits it.
+            if self.select_remote() {
+                continue;
+            }
+            if self.local_active() >= self.effective() as usize {
+                break;
+            }
             let Some((run_id, extend_review)) = self.next_run(now) else {
                 break;
             };
@@ -1464,33 +1565,45 @@ impl State {
                 }
                 continue;
             }
-            let permit_id = unique_permit_id(random, &self.active)?;
-            let effective_capacity = self.effective();
-            if let Some(pending) = self.pending.get_mut(&pending_id) {
-                let grant = Grant {
-                    permit_id: permit_id.clone(),
-                    learned_capacity: self.learned,
-                    effective_capacity,
-                    waited: pending.waited,
-                };
-                self.active.insert(
-                    permit_id,
-                    ActivePermit {
-                        run_id: pending.run_id.clone(),
-                        leaf_id: pending.leaf_id.clone(),
-                        review_turn: extend_review.then_some(ReviewTurn {
-                            deadline: now
-                                + if effective_capacity == 1 {
-                                    SOLE_SLOT_REVIEW_SECONDS
-                                } else {
-                                    REVIEW_TURN_SECONDS
-                                },
-                            capacity: effective_capacity,
-                        }),
-                    },
-                );
-                pending.outcome = PendingOutcome::Granted(grant);
-            }
+            self.grant(pending_id, extend_review, random, now)?;
+        }
+        Ok(())
+    }
+
+    fn grant(
+        &mut self,
+        pending_id: u64,
+        extend_review: bool,
+        random: &dyn RandomSource,
+        now: f64,
+    ) -> Result<(), ProtocolError> {
+        let permit_id = unique_permit_id(random, &self.active)?;
+        let effective_capacity = self.effective();
+        if let Some(pending) = self.pending.get_mut(&pending_id) {
+            let grant = Grant {
+                permit_id: permit_id.clone(),
+                learned_capacity: self.learned,
+                effective_capacity,
+                waited: pending.waited,
+            };
+            self.active.insert(
+                permit_id,
+                ActivePermit {
+                    run_id: pending.run_id.clone(),
+                    leaf_id: pending.leaf_id.clone(),
+                    remote: pending.remote,
+                    review_turn: extend_review.then_some(ReviewTurn {
+                        deadline: now
+                            + if effective_capacity == 1 {
+                                SOLE_SLOT_REVIEW_SECONDS
+                            } else {
+                                REVIEW_TURN_SECONDS
+                            },
+                        capacity: effective_capacity,
+                    }),
+                },
+            );
+            pending.outcome = PendingOutcome::Granted(grant);
         }
         Ok(())
     }
@@ -1505,8 +1618,10 @@ impl State {
         if self.epoch_started.is_none() && !self.memory_emergency {
             return;
         }
-        let saturated = self.waiting() > 0
-            || (!self.active.is_empty() && self.active.len() >= self.effective() as usize);
+        // Waiting for a different host is never evidence that this machine
+        // needs additional CPU slots.
+        let saturated =
+            self.local_waiting() > 0 || self.local_active() >= self.effective() as usize;
         if self.epoch_started.is_some() {
             self.samples.push((cpu, memory, saturated));
         }
@@ -1859,6 +1974,7 @@ fn protocol_io(error: ProtocolError) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod remote_admission;
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::tempdir;

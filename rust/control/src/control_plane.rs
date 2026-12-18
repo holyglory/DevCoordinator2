@@ -1343,6 +1343,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 let result = self.tests.start(params, caller)?;
                 Ok(result)
             };
+    TestCapacityPreview => self.tests.preview_capacity(params, caller);
     TestContainerCreate => {
                 self.test_containers.create(params, caller)
             };

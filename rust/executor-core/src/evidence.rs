@@ -859,7 +859,7 @@ fn identity(metadata: &fs::Metadata) -> (u64, u64, i64, i64) {
     )
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut result = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

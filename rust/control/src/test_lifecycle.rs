@@ -58,6 +58,42 @@ use launch::RunCoverage;
 pub(crate) use launch::changed_worktree;
 
 mod launch;
+mod remote_capacity;
+
+struct PreparedSelection {
+    specification: TestSpec,
+    config_diagnostics: Vec<devcoordinator2_api::results::TestConfigDiagnostic>,
+    selected: Vec<CheckPlan>,
+    coverage: RunCoverage,
+}
+
+fn command_path<'a>(check: &'a CheckPlan, environment: &'a BTreeMap<String, String>) -> &'a str {
+    check
+        .env
+        .get("PATH")
+        .or_else(|| environment.get("PATH"))
+        .map_or(CHECK_PATH, String::as_str)
+}
+
+// Keep preview, start and grant on the same execution-account probe. A
+// command may be selected by the effective PATH, not the daemon's PATH.
+fn resolve_program(
+    probe: &dyn TestCommand,
+    (uid, gid): (u32, u32),
+    worktree: &Path,
+    cwd: &str,
+    executable: &str,
+    path: &str,
+) -> Option<PathBuf> {
+    if executable.contains('/') {
+        let candidate = worktree.join(cwd).join(executable);
+        return probe.executable(&candidate, uid, gid).then_some(candidate);
+    }
+    path.split(':')
+        .filter(|part| !part.is_empty())
+        .map(|part| Path::new(part).join(executable))
+        .find(|candidate| probe.executable(candidate, uid, gid))
+}
 
 const CHECK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const LAUNCH_VERIFY: Duration = Duration::from_secs(10);
@@ -678,6 +714,181 @@ impl TestLifecycle {
         )
     }
 
+    // Both an administrative preview and a real start resolve aliases, tiers,
+    // composed checks and their closure here. Preview never opens a run slot.
+    fn prepare_selection(
+        &self,
+        params: &StartTest,
+        origin: Option<&RetryEvidence>,
+        worktree: &Path,
+        (execution_uid, execution_gid): (u32, u32),
+        launching: Option<&str>,
+    ) -> Result<PreparedSelection, ProtocolError> {
+        let requested_tier = origin.map_or_else(
+            || executor_tier(params.tier.clone()),
+            |origin| origin.requested_tier,
+        );
+        let targets = origin.map_or(params.targets.as_slice(), |origin| &origin.targets);
+        let cases = origin.map_or(&params.cases, |origin| &origin.case_selection);
+        // An omitted test on retry refers to the failed named test, even if a
+        // new default has been chosen since. Compositions retain every target.
+        let test_name = if targets.is_empty() {
+            origin
+                .map(|origin| origin.test.as_str())
+                .or(params.test.as_deref())
+        } else {
+            None
+        };
+        let requested = &params.checks;
+        let invalid_selection = |error| launch::invalid_retry_selection(error, origin);
+        let (specification, config_diagnostics) =
+            crate::repository_config::load_requested_test_spec(
+                worktree,
+                test_name,
+                targets,
+                requested,
+                cases,
+                requested_tier,
+            )
+            .map_err(|error| invalid_selection(config_error(error)))?;
+        let resolve = |name: &String| {
+            specification
+                .check_aliases
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.clone())
+        };
+        let case_selection = cases
+            .iter()
+            .map(|(check, cases)| (resolve(check), cases.clone()))
+            .collect::<BTreeMap<_, _>>();
+        if case_selection.len() != cases.len() {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "case selections repeat a check through aliases",
+            ));
+        }
+        for (name, cases) in &case_selection {
+            let check = specification
+                .checks
+                .iter()
+                .find(|check| &check.name == name)
+                .ok_or_else(|| {
+                    ProtocolError::new(
+                        ErrorCode::ParamsInvalid,
+                        "case selection names an unknown check",
+                    )
+                })?;
+            check
+                .validate_case_selection(cases)
+                .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error.to_string()))?;
+        }
+        let mut selections = requested.iter().map(resolve).collect::<Vec<_>>();
+        for check in case_selection.keys() {
+            if !selections.contains(check) {
+                selections.push(check.clone());
+            }
+        }
+        let requested = selections.as_slice();
+        if !self.inner.command.executor_available(&self.inner.executor) {
+            return Err(ProtocolError::new(
+                ErrorCode::TestStartFailed,
+                "Rust governed-test executor is unavailable; build the locked release target before starting tests",
+            ));
+        }
+        if let Some(origin) = origin {
+            validate_retry(origin, &requested[0], &specification).map_err(invalid_selection)?;
+        }
+        if requested.iter().collect::<HashSet<_>>().len() != requested.len() {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "check selection contains duplicates",
+            ));
+        }
+        let mut normal_requested = Vec::new();
+        let mut shared_requested = false;
+        for check in requested {
+            if let Some(minimum) = crate::test_databases::shared_phase_tier(&specification, check) {
+                if minimum > requested_tier {
+                    return Err(ProtocolError::new(
+                        ErrorCode::ParamsInvalid,
+                        "database phase is outside the requested validation tier",
+                    ));
+                }
+                shared_requested = true;
+            } else {
+                normal_requested.push(check.clone());
+            }
+        }
+        let selected = if shared_requested && normal_requested.is_empty() {
+            Vec::new()
+        } else {
+            selected_closure(&specification.checks, &normal_requested, requested_tier)
+                .map_err(invalid_selection)?
+        };
+        for check in &selected {
+            for case in check.cases.iter().flatten() {
+                if let Some(branch) = &case.postgres {
+                    let postgres =
+                        postgres_for_check(&specification, &check.name).ok_or_else(|| {
+                            ProtocolError::new(
+                                ErrorCode::RepositoryConfigInvalid,
+                                "PostgreSQL case has no declared fixture",
+                            )
+                        })?;
+                    if branch != "default" && !postgres.templates.contains_key(branch) {
+                        return Err(ProtocolError::new(
+                            ErrorCode::RepositoryConfigInvalid,
+                            "PostgreSQL case names an undeclared template",
+                        ));
+                    }
+                }
+            }
+        }
+        crate::test_databases::validate_shared_phase_names(&specification, &selected, requested)
+            .map_err(|error| ProtocolError::new(ErrorCode::RepositoryConfigInvalid, error))?;
+        self.validate_executables(
+            worktree,
+            &specification,
+            &selected,
+            execution_uid,
+            execution_gid,
+        )?;
+
+        // Inventory can block on systemd. Fingerprint only after it
+        // returns and leave the global drain gate open for other worktrees.
+        if let Some(worktree_id) = launching {
+            self.check_worktree_units(worktree_id)?;
+        }
+        let source_digest = self
+            .inner
+            .command
+            .source_digest(&self.inner.executor, worktree, execution_uid, execution_gid)
+            .map_err(command_start_error)?;
+        let coverage = RunCoverage {
+            test: specification.name.clone(),
+            targets: specification.targets.clone(),
+            case_selection,
+            requested_tier,
+            selection: requested.to_vec(),
+            proof: if requested.is_empty() {
+                ProofKind::Complete
+            } else {
+                ProofKind::Selected
+            },
+            source_digest,
+            config_digest: specification.config_digest.clone(),
+            origin_run_id: None,
+            fresh_from_run_id: None,
+        };
+        Ok(PreparedSelection {
+            specification,
+            config_diagnostics,
+            selected,
+            coverage,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn start_inner(
         &self,
@@ -761,38 +972,18 @@ impl TestLifecycle {
                     .map_err(|error| launch::invalid_retry_origin(error, run_id))
             })
             .transpose()?;
-        let requested_tier = origin.as_ref().map_or_else(
-            || executor_tier(params.tier),
-            |origin| origin.requested_tier,
-        );
-        let targets = origin
-            .as_ref()
-            .map_or(params.targets.as_slice(), |origin| &origin.targets);
-        let cases = origin
-            .as_ref()
-            .map_or(&params.cases, |origin| &origin.case_selection);
-        // An omitted test on retry refers to the failed named test, even if a
-        // new default has been chosen since. Compositions retain every target.
-        let test_name = if targets.is_empty() {
-            origin
-                .as_ref()
-                .map(|origin| origin.test.as_str())
-                .or(params.test.as_deref())
-        } else {
-            None
-        };
-        let requested = &params.checks;
-        let invalid_selection = |error| launch::invalid_retry_selection(error, origin.as_ref());
-        let (specification, config_diagnostics) =
-            crate::repository_config::load_requested_test_spec(
-                &worktree,
-                test_name,
-                targets,
-                requested,
-                cases,
-                requested_tier,
-            )
-            .map_err(|error| invalid_selection(config_error(error)))?;
+        let PreparedSelection {
+            specification,
+            config_diagnostics,
+            selected,
+            mut coverage,
+        } = self.prepare_selection(
+            &params,
+            origin.as_ref(),
+            &worktree,
+            execution,
+            Some(&registered.worktree_id),
+        )?;
         let scoped = |error| {
             launch::scoped(
                 error,
@@ -803,139 +994,6 @@ impl TestLifecycle {
                     .is_empty()
                     .then_some(specification.name.as_str()),
             )
-        };
-        let resolve = |name: &String| {
-            specification
-                .check_aliases
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone())
-        };
-        let case_selection = cases
-            .iter()
-            .map(|(check, cases)| (resolve(check), cases.clone()))
-            .collect::<BTreeMap<_, _>>();
-        if case_selection.len() != cases.len() {
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                "case selections repeat a check through aliases",
-            ));
-        }
-        for (name, cases) in &case_selection {
-            let check = specification
-                .checks
-                .iter()
-                .find(|check| &check.name == name)
-                .ok_or_else(|| {
-                    ProtocolError::new(
-                        ErrorCode::ParamsInvalid,
-                        "case selection names an unknown check",
-                    )
-                })?;
-            check
-                .validate_case_selection(cases)
-                .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error.to_string()))?;
-        }
-        let mut selections = requested.iter().map(resolve).collect::<Vec<_>>();
-        for check in case_selection.keys() {
-            if !selections.contains(check) {
-                selections.push(check.clone());
-            }
-        }
-        let requested = selections.as_slice();
-        if !self.inner.command.executor_available(&self.inner.executor) {
-            return Err(ProtocolError::new(
-                ErrorCode::TestStartFailed,
-                "Rust governed-test executor is unavailable; build the locked release target before starting tests",
-            ));
-        }
-        if let Some(origin) = origin.as_ref() {
-            validate_retry(origin, &requested[0], &specification).map_err(invalid_selection)?;
-        }
-        if requested.iter().collect::<HashSet<_>>().len() != requested.len() {
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                "check selection contains duplicates",
-            ));
-        }
-        let mut normal_requested = Vec::new();
-        let mut shared_requested = false;
-        for check in requested {
-            if let Some(minimum) = crate::test_databases::shared_phase_tier(&specification, check) {
-                if minimum > requested_tier {
-                    return Err(ProtocolError::new(
-                        ErrorCode::ParamsInvalid,
-                        "database phase is outside the requested validation tier",
-                    ));
-                }
-                shared_requested = true;
-            } else {
-                normal_requested.push(check.clone());
-            }
-        }
-        let selected = if shared_requested && normal_requested.is_empty() {
-            Vec::new()
-        } else {
-            selected_closure(&specification.checks, &normal_requested, requested_tier)
-                .map_err(invalid_selection)?
-        };
-        for check in &selected {
-            for case in check.cases.iter().flatten() {
-                if let Some(branch) = &case.postgres {
-                    let postgres =
-                        postgres_for_check(&specification, &check.name).ok_or_else(|| {
-                            ProtocolError::new(
-                                ErrorCode::RepositoryConfigInvalid,
-                                "PostgreSQL case has no declared fixture",
-                            )
-                        })?;
-                    if branch != "default" && !postgres.templates.contains_key(branch) {
-                        return Err(ProtocolError::new(
-                            ErrorCode::RepositoryConfigInvalid,
-                            "PostgreSQL case names an undeclared template",
-                        ));
-                    }
-                }
-            }
-        }
-        crate::test_databases::validate_shared_phase_names(&specification, &selected, requested)
-            .map_err(|error| ProtocolError::new(ErrorCode::RepositoryConfigInvalid, error))?;
-        self.validate_executables(
-            &worktree,
-            &specification,
-            &selected,
-            execution_uid,
-            execution_gid,
-        )?;
-
-        // Inventory can block on systemd. Fingerprint only after it
-        // returns and leave the global drain gate open for other worktrees.
-        self.check_worktree_units(&registered.worktree_id)?;
-        let source_digest = self
-            .inner
-            .command
-            .source_digest(
-                &self.inner.executor,
-                &worktree,
-                execution_uid,
-                execution_gid,
-            )
-            .map_err(command_start_error)?;
-        let mut coverage = RunCoverage {
-            test: specification.name.clone(),
-            targets: specification.targets.clone(),
-            case_selection,
-            requested_tier,
-            selection: requested.to_vec(),
-            proof: if requested.is_empty() {
-                ProofKind::Complete
-            } else {
-                ProofKind::Selected
-            },
-            source_digest,
-            config_digest: specification.config_digest.clone(),
-            origin_run_id: None,
-            fresh_from_run_id: None,
         };
         let mut reused = BTreeMap::new();
         if let Some(origin) = &origin {
@@ -1067,6 +1125,25 @@ impl TestLifecycle {
                 .into_owned(),
         );
         let containers = Vec::new();
+        let mut executor_command = vec![
+            self.inner.executor.as_os_str().to_owned(),
+            OsString::from("run"),
+            prepared.current_path.join(PLAN_FILE).into_os_string(),
+        ];
+        if let Some(remote) = self.remote_run(
+            caller,
+            &registered,
+            &plan,
+            &specification.targets,
+            &unit,
+            &environment,
+        ) {
+            if let Err(error) = self.inner.capacity.register_remote_run(&run_id, remote) {
+                self.rollback_accepted_start(&worktree, &run_id, &containers);
+                return Err(error);
+            }
+            executor_command.push(OsString::from("--confirm-inputs"));
+        }
         if let Err(error) = self.inner.store.write_environment(
             &prepared.current,
             &environment,
@@ -1161,11 +1238,7 @@ impl TestLifecycle {
             timeout_seconds: specification.timeout_seconds,
             working_directory: worktree.clone(),
             environment_file: Some(prepared.current_path.join(ENV_FILE)),
-            command: vec![
-                self.inner.executor.as_os_str().to_owned(),
-                OsString::from("run"),
-                prepared.current_path.join(PLAN_FILE).into_os_string(),
-            ],
+            command: executor_command,
             scratch_directory: prepared.current_path.join("scratch"),
         };
         if let Err(error) = self.verify_launch_inputs(&worktree, &coverage, execution) {
@@ -2297,31 +2370,15 @@ impl TestLifecycle {
                 .flatten()
             {
                 let executable = &command[0];
-                let path = check
-                    .env
-                    .get("PATH")
-                    .or_else(|| specification.env.get("PATH"))
-                    .map_or(CHECK_PATH, String::as_str);
-                let cwd = if check.cwd == "." {
-                    worktree.to_owned()
-                } else {
-                    worktree.join(&check.cwd)
-                };
-                let candidates = if executable.contains('/') {
-                    vec![if Path::new(executable).is_absolute() {
-                        PathBuf::from(executable)
-                    } else {
-                        cwd.join(executable)
-                    }]
-                } else {
-                    path.split(':')
-                        .filter(|part| !part.is_empty())
-                        .map(|part| Path::new(part).join(executable))
-                        .collect()
-                };
-                if !candidates
-                    .iter()
-                    .any(|candidate| self.inner.command.executable(candidate, uid, gid))
+                if resolve_program(
+                    self.inner.command.as_ref(),
+                    (uid, gid),
+                    worktree,
+                    &check.cwd,
+                    executable,
+                    command_path(check, &specification.env),
+                )
+                .is_none()
                 {
                     return Err(ProtocolError::new(
                         ErrorCode::TestStartFailed,
@@ -2770,6 +2827,7 @@ impl TestLifecycle {
             .filter(|report| report_matches(handle, report))
         {
             let _ = apply_report(&mut summary, report);
+            self.inner.capacity.project_admission(&mut summary, false);
             retry_evidence_written = self
                 .inner
                 .store
@@ -2871,6 +2929,7 @@ impl TestLifecycle {
         summary.report_issue = issue;
         if let Some(report) = report {
             apply_report(summary, &report).map_err(state_error)?;
+            self.inner.capacity.project_admission(summary, true);
         }
         if summary.report_issue.is_some() {
             summary.readiness_eligible = false;
@@ -3453,6 +3512,7 @@ fn apply_report(
 
 fn api_check(check: &CheckReport) -> Result<CheckProjection, crate::test_state::TestStateError> {
     Ok(CheckProjection {
+        admission: None,
         phase_durations: check
             .phase_durations
             .iter()
