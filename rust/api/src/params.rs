@@ -470,6 +470,28 @@ fn wait_for_test_slot() -> bool {
     true
 }
 
+/// Inspect a single check in the proposed start selection. The host chooses
+/// the scheduling policy separately. This operation grants no capacity.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewTestCapacity {
+    #[schemars(length(min = 1))]
+    pub path: String,
+    #[schemars(length(min = 1, max = 256))]
+    pub check: String,
+    #[serde(default)]
+    pub test: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub cases: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default = "release_tier")]
+    pub tier: ValidationTier,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartMode {

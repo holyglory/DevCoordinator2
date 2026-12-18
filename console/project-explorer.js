@@ -42,7 +42,7 @@ window.DevCoordinatorProjectExplorer = (() => {
       projectId, view: ['overview', 'copies', 'branches', 'storage', 'history'].includes(query.get('view')) ? query.get('view') : 'overview',
       data: null, branchId: query.get('branch') || '', checkoutId: query.get('checkout') || '',
       open: new Set(), collapsed: new Set(), commits: new Map(), detailReads: new Map(), showCommits: false, query: '', edit: null,
-      error: '', refreshing: false, retireKeys: new Map(), read: 0, queryRead: 0, disposed: false, observer: null,
+      error: '', refreshing: false, refreshIncomplete: false, retryRefresh: false, retireKeys: new Map(), read: 0, queryRead: 0, disposed: false, observer: null,
     };
     const alive = () => !signal.aborted && !s.disposed && root.isConnected && mounts.get(root) === session;
     const cacheKey = `${identity?.email || 'local'}:${identity?.administrator ? 'admin' : 'member'}:${projectId}`;
@@ -88,7 +88,7 @@ window.DevCoordinatorProjectExplorer = (() => {
       history.replaceState(history.state, '', target);
       onSelection?.(selection);
     }
-    const fault = error => { if (!alive() || error?.code === 'stale' || error?.name === 'AbortError') return; s.error = error?.message || t('requestFailed'); paintState(); };
+    const fault = error => { if (!alive() || error?.code === 'stale' || error?.name === 'AbortError') return; s.error = error?.message || t('requestFailed'); s.retryRefresh = error?.retryRefresh === true; paintState(); };
     const key = purpose => `explorer-${purpose}-${crypto.randomUUID()}`;
     const action = async fn => { try { return await fn(); } catch (error) { fault(error); return null; } };
     const restoreDocumentScroll = view => {
@@ -133,12 +133,12 @@ window.DevCoordinatorProjectExplorer = (() => {
     signal.addEventListener('abort', session.dispose, { once: true });
     function paintState() {
       const box = find('error'); box.hidden = !s.error;
-      box.replaceChildren(); if (s.error) { const text = document.createElement('span'); text.textContent = s.error; const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-small'; retry.textContent = t('retry'); retry.addEventListener('click', () => action(loadStatus)); box.append(text, retry); }
+      box.replaceChildren(); if (s.error) { const text = document.createElement('span'); text.textContent = s.error; const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-small'; retry.textContent = t('retry'); retry.addEventListener('click', () => action(s.retryRefresh ? refresh : loadStatus)); box.append(text, retry); }
       find('refresh').disabled = s.refreshing;
       find('refresh').setAttribute('aria-busy', String(s.refreshing));
       if (s.data) {
         const problems = s.data.repositories.filter(r => r.error || r.refresh_state === 'failed');
-        find('freshness').textContent = s.refreshing ? t('refreshing') : problems.length ? t('refreshIncomplete') : s.data.refreshed_at ? `${t('updated')} ${date(s.data.refreshed_at)}` : t('notRefreshed');
+        find('freshness').textContent = s.refreshing ? t('refreshing') : (s.refreshIncomplete || problems.length) ? t('refreshIncomplete') : s.data.refreshed_at ? `${t('updated')} ${date(s.data.refreshed_at)}` : t('notRefreshed');
         find('freshness').title = problems.map(r => `${r.name}: ${reasonText(r.error || 'unavailable')}`).join('\n');
       }
     }
@@ -437,19 +437,38 @@ window.DevCoordinatorProjectExplorer = (() => {
       try {
         const job = await api('project.refresh', { project_id: s.projectId, include_remote: true, idempotency_key: key('refresh') }, false);
         if (!alive()) return;
-        await watch(job);
-        if (alive()) await loadStatus();
+        let firstInventory = false, allInventories = false;
+        const current = await watch(job, async progress => {
+          if (!progress?.inventories_processed || allInventories) return;
+          const all = progress.inventories_processed >= progress.repositories_total;
+          if (firstInventory && !all) return;
+          // Show the first available heads and the last inventory without
+          // reading a full snapshot on every subsequent checkout inspection.
+          firstInventory = true; allInventories = all;
+          await action(loadStatus);
+        });
+        if (!alive() || !current) return;
+        s.refreshIncomplete = !['succeeded', 'completed', 'complete'].includes(current.state) || Boolean(current.error);
+        await loadStatus();
+        if (s.refreshIncomplete) {
+          const message = current.error || t('refreshIncomplete');
+          const error = new Error(knownReasons.has(message) ? reasonText(message) : message);
+          error.retryRefresh = true;
+          throw error;
+        }
       } finally { s.refreshing = false; if (alive()) paintState(); }
     }
-    async function watch(job) {
+    async function watch(job, onRefreshProgress) {
       let current = job, cursor = null;
       while (alive() && !finalJobs.has(current.state)) {
+        if (onRefreshProgress) await onRefreshProgress(current.refresh_progress);
+        if (!alive()) return;
         const events = await api('event.wait', { cursor, filters: [{ filter_id: 'project-explorer', categories: ['other'], kinds: ['project.refreshed', 'project.refresh.completed', 'project.refresh.failed', 'project.updated', 'storage.job.finished', 'storage.job.failed'], deadline_at: new Date(Date.now() + 15000).toISOString() }] });
         if (!alive()) return;
         cursor = events.cursor;
         current = await api('project.job.status', { project_id: s.projectId, job_id: job.job_id });
       }
-      if (alive() && current.error) throw new Error(reasonText(current.error));
+      if (alive() && !onRefreshProgress && current.error) throw new Error(reasonText(current.error));
       return current;
     }
     async function historyPage(more = false) {

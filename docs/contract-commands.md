@@ -296,6 +296,22 @@ also includes `phases` for fixture preparation, case execution and cleanup.
 Fixture and cleanup log selectors require both check and case identities.
 Measurements never control success progression.
 
+While a check waits, `checks[].execution.capacity_wait_ms` includes the
+time already spent in the current wait. A queued process has no process
+start time. Use the optional `admission` on a check or one of its cases to
+see what can proceed. It reports `location` (`local` or `remote`), with a
+numeric `host` and `role` (`execute` or `collect`) for approved remote work.
+While waiting, `wait_ms` is the age of the oldest live request, measured
+on the monotonic clock. `queue_position` starts at one and describes arrival
+order within the queue. Fair turns and resource eligibility can change grant
+order. A missing observation gives no position or time estimate.
+
+The waiting `reason` can be `local_capacity`, `administrator_cap`,
+`remote_host`, `coordination_capacity`, `resource_conflict`, `verifying`,
+`memory_emergency`, `sustained_pressure` or `fair_turn`. Keep the admitted
+request and its original deadline. Inspect `test.capacity.get` and wait for
+the tracked run. No status field authorizes a duplicate start or a cap change.
+
 summary.json fields (result schema 2; schema 1 is not read or translated):
 `schema_version`, `run_id`, `test`, `requested_tier`, `readiness_eligible`,
 `proof`, `selection`, `origin_run_id`,
@@ -326,6 +342,27 @@ no failure log. Diagnostic files expire with their owning run's existing
 retention policy; no diagnostic is `log_not_found`, and missing or changed
 retained bytes are `test_log_unavailable`.
 
+## test.capacity.preview
+
+Use the registered non-root execution account locally. Supply `path` and the
+single `check` to inspect. Supply the same optional `test` or `targets`,
+`checks`, `cases` and `tier` as the proposed `test.start`. The singular
+`check` identifies a leaf inside that selection. It does not narrow the
+selection. Omitting `tier` selects release as on start.
+
+The operation validates the inputs and returns `uid`, `gid`, `repository_id`,
+`worktree_id`, `test`, `check`, `requested_tier`, `source_digest`,
+`config_digest` and `binding_digest`. It never launches the test, acquires a
+slot, edits a policy or reserves the result. Do not send an identity, host,
+role or digest as a request field. A remote Console identity cannot perform
+a local preview. Correct an invalid or ineligible selection before previewing
+again. Use an ordinary managed start for local work.
+
+Only the separate [instance policy](instance-configuration.md#remote-test-coordination)
+can authorize that exact binding. A different source, checkout, command,
+selection or effective configuration needs a fresh review. Treat the response
+as private administrative data. Keep it out of repository files and logs.
+
 ## test.capacity.get | test.capacity.set
 
 - `test.capacity.get` takes no arguments.
@@ -339,6 +376,13 @@ reason, previous_capacity, new_capacity, cap, p95_cpu_percent,
 p95_memory_percent, saturation_fraction, epoch_seconds}`. Evidence values may
 be null when unavailable. Use `call test.capacity.get` to read and
 `call test.capacity.set --params '{"cap":null}'` to restore Auto admission.
+
+While a run with approved remote work is registered, the optional `remote`
+object reports `execution_limit` (2), `collection_limit` (1), `executing`,
+`collecting`, `waiting_for_execution` and `waiting_for_collection`. Overall
+`active` and `waiting` include remote work. A full local Auto budget can
+coexist with approved remote work. The administrator maximum and pressure
+pauses apply across all three kinds of work.
 
 ## test.log.catalog
 
@@ -501,6 +545,47 @@ Errors: `test_not_found`, `unit_stop_failed`.
 The reason is stored as `termination_reason` operational metadata and never
 changes cancellation into a test failure.
 
+## project.refresh | project.job.status
+
+Call `project.refresh` with `project_id`, a unique `idempotency_key` and
+optional `include_remote` (defaults to true). Set it to false for local Git
+and checkout observations. Follow the returned `job_id` and `project_id`
+with `project.job.status`. The same key returns the original job for the
+same actor and scope. Equivalent queued or running refreshes can share a job
+when the authorized physical repositories and remote option match. Retain
+that job ID across waits, including during automatic inspection recovery.
+
+Both operations can return `refresh_progress` on a refresh. It may be
+absent on older records and does not apply to commit or retirement jobs.
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | Next stage, one of `inventory`, `checkouts`, `retry`, `github_branches`, `github_pull_requests` or `complete`. Check the job state for success. |
+| `repositories_total` | Number of authorized physical repositories in the request. |
+| `inventories_processed` | Inventories attempted, including unavailable repositories. |
+| `checkouts_processed` | Inspections completed since progress recording began, including held and missing copies. |
+| `inspection_retries` | Deferred follow-up checks scheduled on this job. |
+| `incomplete` | At least one failure has been confirmed. A false value during execution does not guarantee success. |
+| `last_progress_at` | Time of the last saved step, including a GitHub page. Can be null before the first step. Polls do not advance it. |
+
+Local inventory has priority over per-copy inspection. Read the resulting
+heads with `project.status` or the scoped branch operations. Independently
+check the exact head, cleanliness and remote observation needed for your
+operation. An incomplete observation cannot establish cleanup eligibility.
+
+Each inspection batch yields after at most 16 rows, sooner at the worker
+budget or after a row reaches the 500 ms slice. The usual Git status allowance
+is three seconds. A timeout can schedule one further attempt of up to six
+seconds in a later turn, with fresh identity checks. An interrupted older job
+resumes at its saved position. Do not extrapolate a percentage or deadline
+from the counters.
+
+While the refresh runs, `error` stays empty. At a terminal `partial`
+result, read the first failure and the per-source observations. Successful
+sources retain their updates. Only a successful refresh advances the
+project's `refreshed_at`. Address the reported cause and use a new key for
+a new observation. Reusing the previous key retrieves its retained result.
+
 ## repository.register
 
 Args: `path` (required). Registration also happens implicitly on first
@@ -601,16 +686,18 @@ Reference args on every command except `list`: `path` (required) plus
   `repository_config_invalid`. Ambiguous project storage, a conflicting
   lookup or a changed mount returns `configuration_conflict`.
   An identical running specification returns
-  the status with `unchanged: true`.
+  the status with `unchanged: true` when the last update succeeded.
+  Following a failed update, starting a healthy older component leaves the
+  failed update visible. An explicit apply retries the update.
   Native Compose applies validate every declared service. Finite services are
   recreated for a changed candidate, must exit 0, and produce bounded
   generation receipts; long-running services must be running/healthy. An
   instance-authorized ignored `env_file` is passed by validated path only.
 - `deployment.status` → `{deployment_id, name, source, repository_id, state
   (running|stopped|degraded|applying|failed), current_generation,
-  previous_generation, domain, route_port, ttl_expires_at, components:
+  previous_generation, domain, route_component, route_port, ttl_expires_at, components:
   [{name, type, state, health, generation, binding{kind, identity}, port,
-  restarts, owned, independent_control, last_error, services?: [{name, role
+  lease_id?, restarts, owned, independent_control, last_error, services?: [{name, role
   (`finite|running`), state, desired_state, containers, independent}],
   completed_services?: [{service, generation, container_id, image_id,
   exit_code, started_at, finished_at, recorded_at}]}], log_dir}`.
@@ -625,6 +712,26 @@ Reference args on every command except `list`: `path` (required) plus
   responses), never a readiness success. Lists report runtime state only;
   use explicit status for source freshness. Observed-only
   deployments have no managed-source readiness claim.
+  A missing route blocks readiness. A route withdrawal alone does not mean
+  the last apply failed. A deployment event and the inactive route's
+  readiness can include `route_withdrawal_reason`, the guard that failed at
+  the time of withdrawal. Older or unmatched records may omit it. Possible
+  reasons are `domain_conflict`, `lease_mismatch`, `generation_mismatch`,
+  `component_unhealthy`, `runtime_unverified`, `binding_mismatch`,
+  `port_ownership_unverified` and `listener_unreachable`. A later healthy
+  observation does not erase the historical event. Automatic process
+  recovery rechecks the original port and lease across reconciliation
+  passes. Clearing the public route cannot remove a recorded domain,
+  generation, binding or lease conflict.
+  A `route_lease_conflict` with present proof of a healthy, independently
+  controllable managed Compose component can offer `restore-compose-route`
+  in `readiness.next_actions`. Use the returned `deployment_id` and
+  `route_component` as `deployment.start` parameters `deployment_id` and
+  `component`. The recommendation depends on the selected source, generation,
+  binding, previous lease, port, listener and preflight checks. Status does
+  not publish the route. Recheck current status and authorization before
+  starting because intervening changes can cause a service to resume.
+  Verify readiness, route acknowledgement and the original URL afterward.
 - `deployment.wait` waits for `applied`, `ready`, `source_current`, or
   `route_acknowledged` until a caller-supplied RFC 3339 deadline. It subscribes
   before rechecking state and wakes on the target deployment's changes,
@@ -730,16 +837,60 @@ journey. The typed registry is the schema authority:
 
 - `storage.inventory`, `storage.artifact.get`, `storage.history` return bounded
   cached inventory and receipts. No filesystem walk runs in an ordinary read.
+  History returns distinct jobs in descending creation time and job ID order.
+  The optional `artifact_id` matches a retained receipt. The default `limit`
+  is 20, clamped to 1–50. The optional `before_ms` alone excludes its entire
+  millisecond. Use `next_before_ms` as the next `before_ms` until null.
+  Only when the page splits a tie, also copy `next_before_job_id` to
+  `before_job_id`. The pair excludes the last returned job and continues
+  within that millisecond. The companion requires a timestamp in the range
+  0–9223372036854775807 and a 1–128 byte job ID using ASCII letters, digits,
+  period, colon, underscore or hyphen. An invalid pair returns
+  `params_invalid` with `invalid_storage_history_cursor`. A larger unsigned
+  timestamp alone includes all stored timestamps.
+  Database timeouts return `storage_unavailable` with
+  `storage_history_timeout`. Pool unavailability can also return
+  `storage_unavailable`. A client response timeout remains
+  `daemon_unavailable`. Transient history errors with `recovery.retryable`
+  allow another read with the same arguments. They have no waitable job and
+  confer no authority to retry a mutation.
 - `storage.scan` and `storage.legacy.register` return a durable job immediately.
   To scan one registered root, read its ID and revision with
   `storage.roots.list`, then pass
   `"root": {"root_id": "<id>", "expected_revision": <revision>}` to
   `storage.scan` with an idempotency key. A changed root requires a fresh
-  registration read. Omitting `root` scans the configured scope. Scan progress
-  is saved between discovery batches and resumes after a daemon restart.
+  registration read. Omitting `root` scans the configured scope. Follow
+  the same job ID after a restart. Complete checkpoints can be reused
+  after verification. A running scan reports `scan_progress` with `phase`,
+  `steps_completed`, `last_success_at_ms` and `retry_reason`. These counters
+  describe the current worker attempt. A targeted `storage.revalidate` job
+  does not report scan counters. Use `storage.job.status` for its receipts.
+  A step waiting for capacity can be overdue without a retry error.
 - `storage.register`, `storage.protection.set`, `storage.policy.get|set`,
   `storage.roots.list|set`, and `storage.lease.set|release` manage ownership,
   protection, retention settings, declared storage roots and current use.
+  `storage.lease.set` takes 1–200 `artifact_ids`, `duration_seconds`
+  from 1 to 86,400, and an optional `lease_id`. Reusing a lease ID
+  requests a replacement selection and expiry. `storage.lease.release`
+  takes the exact `lease_id`. Both return `lease_id`, `artifact_ids`
+  and `expires_at_ms`. A new lease or extension can proceed across a
+  confirmed read-only revalidation if it preserves existing active coverage.
+  It cannot override a cleanup claim.
+  The duration starts after waiting for the artifact and existing lease
+  rows. Check the returned expiry before use. A `storage_conflict` with
+  `lease_changed`, `lease_clock_changed` or `lease_expired` cannot confirm
+  active protection. Recheck the selection and current protection before
+  requesting a new grant. A grant can expire while its commit completes.
+- A conflicting storage claim returns `busy` and applies no part of the change.
+  `artifact_cleanup_in_progress` identifies cleanup,
+  `artifact_revalidation_in_progress` identifies a conflicting observation
+  and `artifact_storage_claimed` covers other or unresolved claims.
+  When `recovery.waitable` is true, use the `target` of the
+  `storage.job.status` wait option as the exact `job_id`. If no active
+  owner is confirmed, the inspection option points to
+  `storage.artifact.get` and the response is not waitable.
+  Recheck the requested IDs and their current ownership after a wait.
+  A completed job never guarantees that a build still exists.
 - `storage.cleanup.plan` binds exact identities, revisions, dependencies and
   effective policy. `storage.cleanup.start` executes that plan with an
   idempotency key. `storage.job.status|cancel` observe or cancel the operation.
@@ -756,6 +907,12 @@ journey. The typed registry is the schema authority:
   prerequisites. These terminal replies have `retryable: false` and
   `waitable: false`. They preserve the original error and item results.
   Missing or inconsistent plan references can leave guidance absent.
+  For `project.checkout.remove.job`, match each `targets[].worktree_id` to
+  the reviewed copy. Use that target's current `fully_removed` and
+  `receipt_id` for branch retirement. A final Git refusal before any unlink
+  produces a `blocked` item with its reason and no `space_change`. Earlier
+  removals keep their receipts. Inspect a `partial` item for effects before
+  preparing a new review.
 
 Mutations require the current revision where specified. Plans expire after
 five minutes. Changed identities, active consumers, policy changes, protected
@@ -829,7 +986,13 @@ Deduplicated while active; one recovery each.
   counts, execution time and cost remain unknown. Sources without compact
   support return measured fields from a validated rich summary. The optional
   `wait_for_refresh` flag waits up to 650 ms for display entries to settle.
-  Further reads share unfinished requests.
+  Further reads share unfinished requests. The worker confirms identities
+  before requesting a common snapshot. A confirmed expiry permits one new
+  snapshot with the same cutoff. A repeated expiry is reported as
+  `api_snapshot_expired`. A saved list retains its last complete measurements
+  and their original times if the replacement also expires. A newly confirmed
+  missing mapping still takes effect. An unrelated parameter error remains
+  `api_params_invalid` for that request.
 - `usage.repository {repository_id, range?}` returns one content-free combined
   report: coverage/source counts, provider-native top-level token categories,
   fixed UTC phase buckets, activity and outcome totals, API-equivalent cost
@@ -860,11 +1023,14 @@ Deduplicated while active; one recovery each.
   `{repository_id, display_name, open_tasks, tasks_done, planned_lines_done,
   planned_lines_total, next_release}`. Public scope is injected by the access
   guard; callers cannot pass `_repository_ids` themselves.
-- `progress.repository {repository_id, period?}` accepts `period` exactly
+- `progress.repository {repository_id, period?, wait_for_refresh?}` accepts `period` exactly
   `hour`, `day`, or `week` (default `day`). Hour uses 24 one-hour buckets, day
   uses seven one-day buckets, and week uses eight Monday-aligned seven-day
   buckets; each response also compares the immediately preceding matching
-  period.
+  period. The optional wait follows an existing cache read. When
+  `coverage.tokens.snapshot.progress_stage` is `producer_publication`,
+  the collector has newer work awaiting publication. That marker alone
+  requires no continuation. The compact response omits collector identities.
 - The result carries `series` buckets with task completions/arrivals/reopens,
   current planned lines completed, planned lines added, and net scope movement,
   terminal test counts and

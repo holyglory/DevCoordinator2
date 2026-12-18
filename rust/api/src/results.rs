@@ -803,6 +803,8 @@ pub struct ExecutionProgress {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<CheckAdmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<CasePhaseReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +819,8 @@ pub struct CaseProjection {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<CheckAdmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phase_durations: Vec<PhaseDuration>,
     #[serde(default)]
@@ -1307,6 +1311,79 @@ pub struct Retention {
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TestCapacityBinding {
+    pub uid: u32,
+    pub gid: u32,
+    pub repository_id: String,
+    pub worktree_id: String,
+    pub test: String,
+    pub check: String,
+    pub requested_tier: crate::params::ValidationTier,
+    pub source_digest: String,
+    pub config_digest: String,
+    pub binding_digest: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityLocation {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRole {
+    Execute,
+    Collect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityWaitReason {
+    LocalCapacity,
+    AdministratorCap,
+    RemoteHost,
+    CoordinationCapacity,
+    ResourceConflict,
+    Verifying,
+    MemoryEmergency,
+    SustainedPressure,
+    FairTurn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckAdmission {
+    pub location: CapacityLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RemoteRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CapacityWaitReason>,
+    /// One-based order among requests in this queue. Eligibility and fair
+    /// turns can change the order in which requests receive permits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
+    /// Monotonic time since the oldest currently waiting request was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCapacity {
+    pub execution_limit: u32,
+    pub collection_limit: u32,
+    pub executing: u32,
+    pub collecting: u32,
+    pub waiting_for_execution: u32,
+    pub waiting_for_collection: u32,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapacityAdjustment {
     pub event_id: u64,
     pub at: String,
@@ -1324,6 +1401,9 @@ pub struct CapacityAdjustment {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capacity {
+    /// Coordinated remote work is included in active and waiting totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteCapacity>,
     pub learned_capacity: u32,
     pub effective_capacity: u32,
     pub cap: Option<u32>,
@@ -1795,6 +1875,20 @@ pub struct DeploymentBlocker {
     pub message: String,
 }
 
+/// The safety check that failed at withdrawal time. Verify current conditions separately.
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteWithdrawalReason {
+    DomainConflict,
+    LeaseMismatch,
+    GenerationMismatch,
+    ComponentUnhealthy,
+    RuntimeUnverified,
+    BindingMismatch,
+    PortOwnershipUnverified,
+    ListenerUnreachable,
+}
+
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentReadiness {
@@ -1804,6 +1898,8 @@ pub struct DeploymentReadiness {
     pub pending_apply: Option<bool>,
     #[serde(default)]
     pub source_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_withdrawal_reason: Option<RouteWithdrawalReason>,
     #[serde(default)]
     pub next_actions: Vec<crate::recovery::RecoveryOption>,
     pub blockers: Vec<DeploymentBlocker>,
@@ -2605,6 +2701,65 @@ pub struct UsageCost {
 }
 
 impl UsageCost {
+    pub fn priced_tier(tier: &str) -> bool {
+        matches!(
+            tier,
+            "standard" | "fast" | "flex" | "batch" | "ultrafast" | "mixed"
+        )
+    }
+
+    /// Gross input includes reads and writes. Keep signed corrections, and
+    /// only narrow after the complete subtraction so intermediates cannot wrap.
+    pub fn uncached_input(&self) -> Option<i64> {
+        let gross = i128::from(self.input_tokens?);
+        let reads = i128::from(self.cached_input_tokens?);
+        let writes = i128::from(self.cache_write_tokens?);
+        i64::try_from(gross - reads - writes).ok()
+    }
+
+    /// Validate the complete source fields before interpreting rounding.
+    fn price_and_components(&self) -> Option<(u64, u64)> {
+        if self.status != "complete"
+            || self.basis != "api_equivalent"
+            || self.currency != "USD"
+            || !Self::priced_tier(&self.processing_tier)
+            || self.unknown_tokens != 0
+            || self.unknown_requests.unwrap_or(0) != 0
+            || self.unknown_observations.unwrap_or(0) != 0
+            || !self.unavailable_reasons.is_empty()
+            || !self
+                .rate_card_refs
+                .iter()
+                .any(|card| !card.trim().is_empty())
+            || self.uncached_input_tokens? != self.uncached_input()?
+            || self.output_tokens.is_none()
+        {
+            return None;
+        }
+        let total = self.estimated_usd_micros?;
+        let components = self
+            .input_usd_micros?
+            .checked_add(self.cached_input_usd_micros?)?
+            .checked_add(self.cache_write_usd_micros?)?
+            .checked_add(self.output_usd_micros?)?;
+        Some((total, components))
+    }
+
+    /// Historical producers could round an aggregate above four truncated
+    /// components by up to three microdollars. Keep those reports readable.
+    pub fn valid_reported_price(&self) -> bool {
+        self.price_and_components()
+            .and_then(|(total, parts)| total.checked_sub(parts))
+            .is_some_and(|delta| delta <= 3)
+    }
+
+    /// The official valuation sums four individually rounded charges.
+    /// A partial or inconsistent price cannot win an efficiency comparison.
+    pub fn comparable_api_cost(&self) -> Option<u64> {
+        let (total, components) = self.price_and_components()?;
+        (total == components).then_some(total)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.estimated_usd_micros.is_none()
             && self.input_usd_micros.is_none()
@@ -2649,9 +2804,32 @@ pub struct UsageActivity {
     pub total_tokens: u64,
     pub share: Option<f64>,
     pub operations: Option<u64>,
+    /// Observed operation links. Absence means the producer did not supply
+    /// that breakdown, and a recorded zero does not rule out unlinked work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_operations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_operations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<UsageActivityTiming>,
     pub provenance: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "UsageCost::is_empty")]
     pub cost: UsageCost,
+}
+
+/// Time measured for this repository category only. Different categories
+/// may overlap. Their durations cannot be added to recover time to outcome.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageActivityTiming {
+    /// Sum of independently measured agent activity.
+    pub active_agent_ms: crate::outcomes::OutcomeMeasurement,
+    /// Union of execution intervals. Overlapping source unions have no exact total.
+    pub elapsed_execution_ms: crate::outcomes::OutcomeMeasurement,
+    /// Union of observed waits. Unobserved waits have no exact duration.
+    pub recorded_wait_ms: crate::outcomes::OutcomeMeasurement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_reasons: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -3083,6 +3261,8 @@ pub struct DeploymentOwnedEvent {
     pub deployment_id: String,
     pub component: Option<String>,
     pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_withdrawal_reason: Option<RouteWithdrawalReason>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

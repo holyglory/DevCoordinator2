@@ -1619,6 +1619,7 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
     let mut check = summary.checks.as_ref().unwrap()[0].clone();
     check.cases = (0..32)
         .map(|index| devcoordinator2_api::results::CaseProjection {
+            admission: None,
             phases: Vec::new(),
             execution: None,
             id: format!("case-{index}-{}", "x".repeat(96)),
@@ -5831,6 +5832,8 @@ include!("test_lifecycle/producer_scratch_retention.rs");
 mod focused_validation;
 #[path = "test_lifecycle/launch_observation.rs"]
 mod launch_observation;
+#[path = "test_lifecycle/remote_capacity.rs"]
+mod remote_capacity;
 #[path = "test_lifecycle/run_selection.rs"]
 mod run_selection;
 #[path = "test_lifecycle/start_continuation.rs"]

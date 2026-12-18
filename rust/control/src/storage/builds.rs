@@ -587,7 +587,7 @@ impl StorageService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         automation_test_support::Fixture,
@@ -596,9 +596,19 @@ mod tests {
     };
     use std::{fs as disk, sync::Arc};
 
-    struct EmptyDocker;
+    #[derive(Default)]
+    struct EmptyDocker {
+        probe:
+            std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
     impl DockerControl for EmptyDocker {
         fn invoke(&self, _: DockerInvocation) -> Result<DockerOutput, DockerError> {
+            if let Some((entered, release)) = self.probe.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .unwrap();
+            }
             Ok(DockerOutput {
                 exit_code: 0,
                 stdout: String::new(),
@@ -612,13 +622,13 @@ mod tests {
         }
     }
 
-    fn setup() -> (Fixture, StorageService, PathBuf) {
+    pub(in crate::storage) fn setup() -> (Fixture, StorageService, PathBuf) {
         let fixture = Fixture::new();
         let mut service = service(&fixture);
         service.backend = Arc::new(native::HostBackend::with_docker(
             fixture.config.clone(),
             fixture.database.clone(),
-            Arc::new(EmptyDocker),
+            Arc::new(EmptyDocker::default()),
         ));
         let base = fixture._temporary.path().join("project");
         let builds = base.join("builds");
@@ -633,7 +643,7 @@ mod tests {
         (fixture, service, builds)
     }
 
-    fn begin(path: &Path, purpose: Purpose) -> api::BuildRequest {
+    pub(in crate::storage) fn begin(path: &Path, purpose: Purpose) -> api::BuildRequest {
         api::BuildRequest {
             path: path.to_str().unwrap().into(),
             run_id: "1".repeat(32),
@@ -645,14 +655,13 @@ mod tests {
     fn jobs(service: &StorageService) -> Vec<api::Job> {
         service
             .history(api::HistoryRequest {
-                artifact_id: None,
-                before_ms: None,
                 limit: Some(50),
+                ..Default::default()
             })
             .unwrap()
             .jobs
     }
-    fn profile(target: &Path) {
+    pub(in crate::storage) fn profile(target: &Path) {
         let d = target.join("debug");
         for name in ["deps", "build", ".fingerprint"] {
             disk::create_dir_all(d.join(name)).unwrap();
@@ -666,6 +675,136 @@ mod tests {
         disk::write(d.join(".cargo-lock"), "").unwrap();
         disk::write(d.join("deps/test-123"), "binary").unwrap();
         disk::hard_link(d.join("deps/test-123"), d.join("test")).unwrap();
+    }
+    struct Later(time::OffsetDateTime);
+    impl crate::platform::Clock for Later {
+        fn now_utc(&self) -> time::OffsetDateTime {
+            self.0
+        }
+    }
+
+    #[test]
+    fn reusable_output_can_be_leased_during_its_native_revalidation() {
+        use std::{sync::mpsc, time::Duration};
+        let (fixture, mut service, builds) = setup();
+        let target = builds.join("reusable-output");
+        disk::create_dir(&target).unwrap();
+        let caller = system_caller();
+        let mut build = begin(&target, Purpose::Reusable);
+        service.build(build.clone(), &caller).unwrap();
+        profile(&target);
+        build.action = Action::Succeeded;
+        let finished = service.build(build, &caller).unwrap();
+        // The build ended before this request. A lease now records later
+        // use and makes the worker's bound observation stale.
+        service.clock = Arc::new(Later(service.clock.now_utc() + time::Duration::minutes(1)));
+        let id = finished.artifact_id.clone();
+        let unrelated = crate::storage::read_tests::record("unrelated", service.now_ms());
+        crate::storage::read_tests::save(&service, &unrelated);
+        let check = service
+            .revalidate(
+                api::Revalidate {
+                    artifact_id: id.clone(),
+                    expected_revision: finished.revision,
+                    idempotency_key: "check-reusable".into(),
+                },
+                &caller,
+            )
+            .unwrap();
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let docker = EmptyDocker {
+            probe: std::sync::Mutex::new(Some((entered, resume))),
+        };
+        service.backend = Arc::new(native::HostBackend::with_docker(
+            fixture.config.clone(),
+            fixture.database.clone(),
+            Arc::new(docker),
+        ));
+        let request = |lease_id, duration_seconds| api::LeaseSet {
+            artifact_ids: vec![id.clone()],
+            lease_id,
+            duration_seconds,
+        };
+        let lease = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| service.execute_queued_job_for_fixture(&check.job_id));
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(matches!(
+                service.job(&check.job_id).unwrap().state,
+                api::JobState::Running
+            ));
+            let protect = (|| -> Result<_, ProtocolError> {
+                let lease = service.lease(request(None, 21_600), &caller)?;
+                let lease = service.lease(request(Some(lease.lease_id), 43_200), &caller)?;
+                let held = service.artifact(&id)?;
+                assert!(held.reasons.iter().any(|r| r == "active_lease"));
+                assert!(
+                    !held.deletable && !held.automatic_eligible && held.verified_at_ms.is_none()
+                );
+                for error in [
+                    service
+                        .lease(
+                            api::LeaseSet {
+                                artifact_ids: vec!["unrelated".into()],
+                                lease_id: Some(lease.lease_id.clone()),
+                                duration_seconds: 86_400,
+                            },
+                            &caller,
+                        )
+                        .unwrap_err(),
+                    service
+                        .lease(request(Some(lease.lease_id.clone()), 1), &caller)
+                        .unwrap_err(),
+                    service
+                        .release_lease(
+                            api::LeaseRelease {
+                                lease_id: lease.lease_id.clone(),
+                            },
+                            &caller,
+                        )
+                        .unwrap_err(),
+                ] {
+                    assert_eq!(error.message, "artifact_revalidation_in_progress");
+                    let advice = error.recovery.expect("identify the actual reader");
+                    assert!(advice.waitable && !advice.retryable);
+                    assert_eq!(
+                        advice.options[0].operation.as_deref(),
+                        Some("storage.job.status")
+                    );
+                    assert_eq!(advice.options[0].target.as_ref(), Some(&check.job_id));
+                }
+                assert_eq!(service.record("unrelated")?.artifact.revision, 1);
+                Ok(lease)
+            })();
+            release.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+            protect.expect("a read-only check must permit protection of this reusable target")
+        });
+        let result = service.job(&check.job_id).unwrap();
+        assert!(matches!(result.state, api::JobState::Failed));
+        assert_eq!(result.receipts.len(), 1);
+        assert_eq!(result.receipts[0].artifact_id, id);
+        assert_eq!(result.receipts[0].status, "blocked");
+        assert_eq!(result.error_code.as_deref(), Some("artifact_changed"));
+        let latest = service.record(&id).unwrap();
+        assert_eq!(latest.artifact.last_used_at_ms, Some(service.now_ms()));
+        assert!(latest.artifact.revision > finished.revision);
+        let held = service.artifact(&id).unwrap();
+        assert!(held.reasons.iter().any(|r| r == "active_lease"));
+        assert!(!held.deletable && !held.automatic_eligible && held.verified_at_ms.is_none());
+        assert_eq!(lease.expires_at_ms, service.now_ms() + 43_200_000);
+        assert!(target.join("debug/test").is_file());
+        service
+            .release_lease(
+                api::LeaseRelease {
+                    lease_id: lease.lease_id,
+                },
+                &caller,
+            )
+            .unwrap();
+        let released = service.artifact(&id).unwrap();
+        assert!(!released.reasons.iter().any(|r| r == "active_lease"));
+        assert!(!released.deletable && released.verified_at_ms.is_none());
     }
     #[test]
     fn register_lease_and_retire_with_failed_global_discovery() {
@@ -681,12 +820,6 @@ mod tests {
         assert!(jobs(&service).is_empty());
         // A crashed producer never sends a terminal event. Time starts at
         // lease expiry, and expiration alone cannot authorize an unlink.
-        struct Later(time::OffsetDateTime);
-        impl crate::platform::Clock for Later {
-            fn now_utc(&self) -> time::OffsetDateTime {
-                self.0
-            }
-        }
         let mut later = service.clone();
         later.clock = Arc::new(Later(service.clock.now_utc() + time::Duration::minutes(16)));
         let interrupted = later.artifact(&active.artifact_id).unwrap();

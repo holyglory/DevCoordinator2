@@ -638,6 +638,8 @@ impl HeadlineSummary {
                 provider_tokens: tokens,
                 provider_token_hours: r.provider_token_hours,
                 provider_tokens_by_activity: Vec::new(),
+                timing_by_activity: None,
+                operations_by_activity: None,
                 measured_execution_interval_sum_ms: None,
                 cost: None,
                 worktrees: Vec::new(),
@@ -689,6 +691,8 @@ pub(super) struct Report {
     pub provider_tokens: Vec<Token>,
     provider_token_hours: Option<Vec<ProviderTokenHour>>,
     pub provider_tokens_by_activity: Vec<Activity>,
+    timing_by_activity: Option<Vec<TimedActivity>>,
+    operations_by_activity: Option<Vec<OperationActivity>>,
     #[serde(default)]
     pub measured_execution_interval_sum_ms: Option<u64>,
     #[serde(default)]
@@ -759,6 +763,8 @@ pub(super) struct SourceCost {
     pub output_tokens: i64,
     pub reasoning_tokens: i64,
     pub provider_total_tokens: u64,
+    pub cache_write_unknown_observations: u64,
+    pub unknown_tokens: u64,
     pub priced_observations: u64,
     pub unknown_observations: u64,
     pub rate_card_refs: Vec<String>,
@@ -767,6 +773,7 @@ pub(super) struct SourceCost {
 
 impl SourceCost {
     fn usage_cost(&self) -> UsageCost {
+        let writes_known = self.cache_write_unknown_observations == 0;
         UsageCost {
             status: self.status.clone(),
             basis: self.basis.clone(),
@@ -782,12 +789,12 @@ impl SourceCost {
             output_usd_micros: self.output_usd_micros,
             input_tokens: Some(self.input_tokens),
             cached_input_tokens: Some(self.cached_input_tokens),
-            cache_write_tokens: Some(self.cache_write_tokens),
-            uncached_input_tokens: Some(self.uncached_input_tokens),
+            cache_write_tokens: writes_known.then_some(self.cache_write_tokens),
+            uncached_input_tokens: writes_known.then_some(self.uncached_input_tokens),
             output_tokens: Some(self.output_tokens),
             reasoning_tokens: Some(self.reasoning_tokens),
             unknown_requests: None,
-            unknown_tokens: 0,
+            unknown_tokens: self.unknown_tokens,
             unknown_observations: Some(self.unknown_observations),
             rate_card_ref: self.rate_card_refs.first().cloned(),
             rate_card_refs: self.rate_card_refs.clone(),
@@ -925,6 +932,110 @@ pub(super) struct Activity {
     pub unknown_observations: u64,
 }
 
+#[derive(Clone, Deserialize)]
+struct TimedActivity {
+    phase: Option<String>,
+    activity: Option<String>,
+    timing: ActivityTimes,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityTimes {
+    active_ms: OutcomeMeasurement,
+    elapsed_ms: OutcomeMeasurement,
+    wait_ms: OutcomeMeasurement,
+    #[serde(default)]
+    unknown_reasons: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationActivity {
+    phase: Option<String>,
+    activity: Option<String>,
+    count: u64,
+    retry_operations: Option<u64>,
+    rework_operations: Option<u64>,
+}
+
+impl Report {
+    fn activity_effort(&self, result: &mut SourceReport) {
+        let category = |phase: &Option<String>, activity: &Option<String>| {
+            (
+                safe_phase(phase.as_deref().unwrap_or_default()),
+                safe_label(activity.as_deref().unwrap_or_default()),
+            )
+        };
+        for row in self.timing_by_activity.as_deref().unwrap_or_default() {
+            let key = category(&row.phase, &row.activity);
+            result.evidence = true;
+            result.activities.entry(key.clone()).or_default();
+            let mut timing = UsageActivityTiming {
+                active_agent_ms: row.timing.active_ms.clone(),
+                elapsed_execution_ms: row.timing.elapsed_ms.clone(),
+                recorded_wait_ms: row.timing.wait_ms.clone(),
+                unknown_reasons: BTreeMap::new(),
+            };
+            for value in [
+                &mut timing.active_agent_ms,
+                &mut timing.elapsed_execution_ms,
+                &mut timing.recorded_wait_ms,
+            ] {
+                value.exact = value
+                    .exact
+                    .filter(|&exact| exact == value.measured && value.unknown == 0);
+            }
+            for (reason, count) in &row.timing.unknown_reasons {
+                // Producer keys are "operation_kind:reason". Keep only
+                // content-free labels, never arbitrary collector text.
+                let reason = reason.split_once(':').map_or_else(
+                    || safe_label(reason),
+                    |(kind, name)| format!("{}:{}", safe_label(kind), safe_label(name)),
+                );
+                let value = timing.unknown_reasons.entry(reason).or_default();
+                *value = value.saturating_add(*count);
+            }
+            result
+                .activity_timing
+                .entry(key)
+                .and_modify(|previous| merge_activity_timing(previous, &timing))
+                .or_insert(timing);
+        }
+
+        // The operation projection is partitioned by provenance. Its counts
+        // describe the same operations as the review rows, never extra work.
+        let mut operations = BTreeMap::new();
+        for row in self.operations_by_activity.as_deref().unwrap_or_default() {
+            let key = category(&row.phase, &row.activity);
+            result.evidence |= row.count > 0;
+            result.activities.entry(key.clone()).or_default();
+            let count = operations.entry(key.clone()).or_insert(0_u64);
+            *count = count.saturating_add(row.count);
+            for (map, value) in [
+                (&mut result.activity_retries, row.retry_operations),
+                (&mut result.activity_rework, row.rework_operations),
+            ] {
+                let total = map.entry(key.clone()).or_insert(Some(0));
+                *total = total.and_then(|total| total.checked_add(value?));
+            }
+        }
+        for (key, count) in operations {
+            if result
+                .activity_operations
+                .get(&key)
+                .is_some_and(|existing| *existing != count)
+            {
+                result.activity_retries.remove(&key);
+                result.activity_rework.remove(&key);
+                increment(&mut result.coverage_events, "activity_operation_mismatch");
+            } else {
+                result.activity_operations.insert(key, count);
+            }
+        }
+    }
+}
+
 impl CollectorApi {
     /// Persistent links predate checkout moves. Only a recent confirmation
     /// from this producer for this root can authorize their use.
@@ -935,7 +1046,7 @@ impl CollectorApi {
         resolve: bool,
         deadline: Instant,
         save: impl FnOnce(&str) -> Result<(), ProtocolError>,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<(String, Instant), ProtocolError> {
         let path = source
             .api_socket
             .as_ref()
@@ -949,7 +1060,7 @@ impl CollectorApi {
                 && link.socket == socket
                 && link.checked.elapsed() < SOURCE_READ_BUDGET
             {
-                return Ok(link.key.clone());
+                return Ok((link.key.clone(), link.checked));
             }
             if !resolve {
                 return Err(source_error("mapping_pending"));
@@ -965,8 +1076,11 @@ impl CollectorApi {
             source,
             &repository.root_path,
             deadline.min(Instant::now() + API_BUDGET),
-        )
-        .map_err(source_error)?;
+        );
+        if socket_identity(path) != Some(socket) {
+            return Err(source_error("api_socket_identity_mismatch"));
+        }
+        let key = key.map_err(source_error)?;
         // No cache lock spans the socket call or the authority transaction.
         // A failed save must be retried from a fresh producer confirmation.
         save(&key)?;
@@ -981,16 +1095,17 @@ impl CollectorApi {
         {
             state.repository_links.remove(&oldest);
         }
+        let checked = Instant::now();
         state.repository_links.insert(
             id,
             ConfirmedLink {
                 socket,
                 root: repository.root_path.clone(),
                 key: key.clone(),
-                checked: Instant::now(),
+                checked,
             },
         );
-        Ok(key)
+        Ok((key, checked))
     }
 
     /// Only a negotiated, measured repository headline can substitute for
@@ -1608,6 +1723,7 @@ impl CollectorApi {
     }
 }
 
+#[derive(Clone, Copy)]
 struct SummaryQuery<'a> {
     repository: Option<&'a str>,
     worktree_keys: Option<&'a [String]>,
@@ -1622,6 +1738,43 @@ struct SummaryQuery<'a> {
 }
 
 fn fetch(
+    source: &CodexUsageSource,
+    query: SummaryQuery<'_>,
+    note_capability: impl Fn(bool) -> bool,
+    deadline: Instant,
+) -> Result<(Summary, usize), String> {
+    let identity = source.api_socket.as_deref().and_then(socket_identity);
+    let result = fetch_once(source, query, &note_capability, deadline);
+    if !result
+        .as_ref()
+        .is_err_and(|reason| reason == "api_source_busy")
+    {
+        return result;
+    }
+    // The producer explicitly refused admission. Keep just this exact
+    // request in its existing slot for one retry. A foreground continuation
+    // can still return pending and no cache lock spans the delay or RPC.
+    if Instant::now() + API_BUDGET >= deadline {
+        return Err("api_source_unavailable".into());
+    }
+    std::thread::sleep(API_BUDGET);
+    if identity.is_none() || source.api_socket.as_deref().and_then(socket_identity) != identity {
+        return Err("api_socket_identity_mismatch".into());
+    }
+    let query = SummaryQuery {
+        require_headline: true,
+        ..query
+    };
+    fetch_once(source, query, note_capability, deadline).map_err(|reason| {
+        if reason == "api_source_busy" {
+            "api_source_unavailable".into()
+        } else {
+            reason
+        }
+    })
+}
+
+fn fetch_once(
     source: &CodexUsageSource,
     query: SummaryQuery<'_>,
     note_capability: impl FnOnce(bool) -> bool,
@@ -1942,12 +2095,33 @@ fn exchange(
                     return match (response.get("result"), response.get("error")) {
                         (Some(result), None) => Ok(result.clone()),
                         (None, Some(error)) => {
-                            // Only fixed numeric categories cross this boundary.
-                            // Upstream message/data may contain private source
-                            // details and must never enter reports or logs.
+                            // Only recognize the producer's exact, public
+                            // signals on their corresponding request. Never
+                            // copy upstream text or data into reports or logs.
                             let reason = match error.get("code").and_then(Value::as_i64) {
+                                Some(-32603)
+                                    if method == "localUsage/summary"
+                                        && params["includeReview"] == false
+                                        && error["data"]["source"] == "usage-v2"
+                                        && error["data"]["coverage"] == "unavailable"
+                                        && error["data"]["retryable"] == true
+                                        && matches!(
+                                            error["data"]["reason"].as_str(),
+                                            Some("reader_busy" | "snapshot_capacity_busy")
+                                        ) =>
+                                {
+                                    "api_source_busy"
+                                }
                                 Some(-32603) => "api_source_unavailable",
                                 Some(-32601) => "api_contract_unsupported",
+                                Some(-32602)
+                                    if method == "localUsage/summary"
+                                        && params["expectedSnapshot"].is_string()
+                                        && error["message"]
+                                            == "local usage snapshot changed; restart pagination" =>
+                                {
+                                    "api_snapshot_expired"
+                                }
                                 Some(-32602) => "api_params_invalid",
                                 Some(-32600 | -32700) => "api_request_invalid",
                                 Some(_) => "api_source_error",
@@ -2071,6 +2245,10 @@ fn validate_projection(
         || match projection {
             QueryProjection::Rich => {
                 summary.review.is_none()
+                    || summary
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| r.activity_page.is_some())
                     || summary.report.projection.is_some()
                     || matches!(summary.report.counts, Counts::Deferred)
             }
@@ -2157,27 +2335,12 @@ fn validate_projection(
     {
         return Err("api_snapshot_inconsistent".into());
     }
+    if let Some(review) = &summary.review {
+        cost_wire::validate_review_costs(review)?;
+    }
     if let Some(cost) = &summary.report.cost {
-        let provider_total = summary
-            .report
-            .provider_tokens
-            .iter()
-            .filter(|token| token.category == "total_tokens")
-            .try_fold(0u64, |total, token| {
-                total.checked_add(u64::try_from(token.measured_tokens).ok()?)
-            });
-        let components = [
-            cost.input_usd_micros,
-            cost.cached_input_usd_micros,
-            cost.cache_write_usd_micros,
-            cost.output_usd_micros,
-        ];
-        let total = components
-            .iter()
-            .flatten()
-            .try_fold(0u64, |sum, v| sum.checked_add(*v));
         let valid_tier = match cost.processing_tier.as_str() {
-            "standard" | "mixed" => true,
+            tier if UsageCost::priced_tier(tier) => true,
             "unknown" => {
                 cost.status == "unavailable"
                     && cost.estimated_usd_micros.is_none()
@@ -2192,12 +2355,8 @@ fn validate_projection(
             || !valid_tier
             || !matches!(cost.status.as_str(), "complete" | "partial" | "unavailable")
             || (cost.status == "complete"
-                && (components.iter().any(Option::is_none)
-                    || total
-                        .zip(cost.estimated_usd_micros)
-                        .is_none_or(|(parts, total)| total < parts || total - parts > 3)
-                    || Some(cost.provider_total_tokens) != provider_total
-                    || cost.rate_card_refs.is_empty()))
+                && (!cost.usage_cost().valid_reported_price()
+                    || !cost_wire::matches_provider(cost, &summary.report.provider_tokens)))
             || cost
                 .rate_card_refs
                 .iter()
@@ -2312,7 +2471,14 @@ impl Summary {
             token_buckets_observed: vec![false; buckets],
             bucket_coverage: vec![CoverageState::Unobserved; buckets],
             // Aggregated durations cannot be unioned across collectors. Do not invent intervals.
-            request_unknown: 1,
+            request_unknown: self
+                .review
+                .as_ref()
+                .map_or(1, |r| r.time.request_to_delivery.unknown_intervals),
+            supplied_request_ms: self
+                .review
+                .as_ref()
+                .map(|r| r.time.request_to_delivery.measured_ms),
             execution_unknown: u64::from(self.review.is_none()),
             agent_unknown: u64::from(self.review.is_none()),
             ..Default::default()
@@ -2376,6 +2542,68 @@ impl Summary {
                 }
             }
         }
+        if let Some(review) = &self.review {
+            // These are repository rows even when the outcome projection is
+            // workstream-scoped. The report already accounts for their tokens
+            // by provenance. Attach each category's other measurements once.
+            let mut seen = BTreeSet::new();
+            for row in &review.activities {
+                let key = (safe_phase(&row.phase), safe_label(&row.activity));
+                if !seen.insert(key.clone())
+                    || result
+                        .activities
+                        .get(&key)
+                        .is_some_and(|tokens| *tokens != row.total_tokens)
+                {
+                    result.supplied_activity_costs.remove(&key);
+                    result.activity_operations.remove(&key);
+                    increment(&mut result.coverage_events, "activity_projection_mismatch");
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    result.activities.entry(key.clone())
+                {
+                    // A zero-token operation still contributes effort. A
+                    // positive row without matching token evidence cannot
+                    // establish a category price.
+                    if row.total_tokens != 0 {
+                        increment(&mut result.coverage_events, "activity_projection_mismatch");
+                        continue;
+                    }
+                    slot.insert(0);
+                }
+                if let Some(operations) = row.operations {
+                    result.activity_operations.insert(key.clone(), operations);
+                }
+                if !row.cost.is_empty() {
+                    result.supplied_activity_costs.insert(key, row.cost.clone());
+                }
+            }
+            for phase in &review.time.phases {
+                let name = safe_phase(&phase.phase);
+                let current = result.supplied_phase_ms.entry(name.clone()).or_default();
+                let unknown = result.phase_unknown.entry(name).or_default();
+                *unknown = unknown
+                    .saturating_add(phase.unknown_intervals)
+                    .max(u64::from(*current > 0 && phase.measured_ms > 0));
+                *current = (*current).max(phase.measured_ms);
+            }
+            for outcome in &review.tools.outcomes {
+                let count = result
+                    .tool_outcomes
+                    .entry(safe_label(&outcome.outcome))
+                    .or_default();
+                *count = count.saturating_add(outcome.count);
+            }
+            for family in &review.tools.families {
+                let count = result
+                    .tool_families
+                    .entry(safe_label(&family.family))
+                    .or_default();
+                *count = count.saturating_add(family.count);
+            }
+        }
+        r.activity_effort(&mut result);
         // The caller checks coverage before accepting filtered results.
         // A repository total alone cannot stand in for a worktree subset.
         let _ = (worktree_keys, include_unassigned);
@@ -2450,15 +2678,16 @@ impl Summary {
 /// Never add a producer estimate and a local estimate of the same source.
 /// Missing components remain unknown and make the combined valuation partial.
 pub(super) fn merge_costs(costs: &[UsageCost], source_gaps: bool) -> UsageCost {
+    let tier = costs
+        .first()
+        .map_or("unknown", |cost| cost.processing_tier.as_str());
     let mut result = UsageCost {
         basis: "api_equivalent".into(),
         currency: "USD".into(),
-        processing_tier: if !costs.is_empty()
-            && costs.iter().all(|cost| cost.processing_tier == "unknown")
-        {
-            "unknown".into()
+        processing_tier: if costs.iter().any(|cost| cost.processing_tier != tier) {
+            "mixed".into()
         } else {
-            "standard".into()
+            tier.into()
         },
         ..Default::default()
     };
@@ -2526,6 +2755,7 @@ pub(super) fn merge_costs(costs: &[UsageCost], source_gaps: bool) -> UsageCost {
         partial |= cost.status != "complete";
         result.unknown_tokens = result.unknown_tokens.saturating_add(cost.unknown_tokens);
         refs.extend(cost.rate_card_refs.clone());
+        refs.extend(cost.rate_card_ref.clone());
         for card in &cost.matched_rate_cards {
             if !result.matched_rate_cards.contains(card) {
                 result.matched_rate_cards.push(card.clone());

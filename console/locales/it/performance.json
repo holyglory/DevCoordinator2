@@ -149,6 +149,7 @@
   "reviewRevision": "Revisione {number}",
   "verifiedDelivery": "Consegna verificata",
   "verificationPending": "Verifica in attesa",
+  "timeToOutcome": "Tempo fino alla verifica del risultato",
   "label_active_agent_time": "Tempo di attività dell’agente",
   "label_elapsed_execution_time": "Tempo di esecuzione trascorso",
   "label_recorded_waiting_time": "Tempo di attesa registrato",

@@ -88,8 +88,11 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
             outcomes.textContent.includes(t('usage.tool_calls_da5122')) && outcomes.textContent.includes(number(input.calls)));
       }
       const values = [...outcomes.querySelectorAll('.usage-outcomes > div:not(.usage-outcome-total)')];
+      // The Console keeps new producer outcome names visible until they have
+      // a translation. Verify their exact text and count alongside known labels.
+      const localized = new Set(['completed', 'failed', 'blocked', 'cancelled', 'incomplete', 'interrupted', 'rejected', 'unknown']);
       return values.length === input.outcomes.length && input.outcomes.every(({outcome, count}) =>
-        values.some(row => row.firstElementChild.textContent === t('usage.tool_' + outcome)
+        values.some(row => row.firstElementChild.textContent === (localized.has(outcome) ? t('usage.tool_' + outcome) : outcome)
           && row.querySelector('strong').textContent === number(count)));
     }, {durations:[data.time.request_to_delivery, data.time.execution_wall, data.time.summed_agent_active],
       calls:data.totals.tool_calls, outcomes:data.tools.outcomes});
@@ -185,6 +188,14 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
   for (const period of ['day','hour','week']) {
     const data = await measure('progress', period, () => period === 'day'
       ? visit('progress') : page.locator(`[data-progress-period="${period}"]`).click());
+    check(`Progress identifies the loaded ${period} interval in text and to screen readers`,
+      data.period === period && await page.evaluate(period => {
+        const i18n = window.DevCoordinatorI18n;
+        const unit = i18n.t('progress.' + period);
+        return document.querySelector('.progress-pulse h2')?.textContent === i18n.t('progress.heading_' + period)
+          && document.querySelector('.progress-chart-scroll')?.getAttribute('aria-label') === i18n.t('progress.scrollableCharts') + ' · ' + unit
+          && document.querySelector('.progress-period button.active')?.textContent === unit;
+      }, period));
     const details = page.locator('.progress-exact');
     if (!await details.evaluate(element => element.open)) await details.locator('summary').click();
     await details.locator('tbody').waitFor();
@@ -193,6 +204,31 @@ export async function verifyProjectUsageJourney({page, base, check, project, rep
         (counts[i] == null ? '—' : counts[i].toLocaleString(window.DevCoordinatorI18n.locale))),
       data.series.map(point => point.total_tokens));
     check(`Progress shows the measured tokens for each ${period} bucket`, matches);
+    const tests = data.series.reduce((count, point) => count + point.test_runs, 0);
+    const passed = data.series.reduce((count, point) => count + point.tests_passed, 0);
+    const total = data.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0);
+    check(`Progress shows the measured total and overall pass rate for ${period}`,
+      await page.evaluate(({total, tests, passed}) => {
+        const i18n = window.DevCoordinatorI18n;
+        const token = document.querySelector('[data-progress-evidence="tokens"] > strong');
+        const rate = document.querySelector('[data-progress-evidence="tests"] > strong');
+        const value = i18n.number(total, { notation: 'compact', maximumFractionDigits: 1 });
+        return rate?.textContent === (tests ? i18n.percent(passed / tests, { maximumFractionDigits: 0 }) : '—')
+          && token?.textContent === value && token.getAttribute('aria-label') === i18n.t('progress.measuredInPeriod',
+            { label: i18n.label('Token use'), value });
+      }, {total, tests, passed}));
+    const coverage = data.coverage.tokens;
+    check(`Progress finishes the ${period} read and dates any single-source publication delay`,
+      await page.evaluate(coverage => {
+        if (window.DevCoordinatorUsageLoading.pending(coverage)) return false;
+        const status = document.querySelector('[data-progress-evidence="tokens"] [role="status"][aria-live="polite"]');
+        const i18n = window.DevCoordinatorI18n;
+        if (!status || !status.textContent.trim()) return false;
+        if (coverage.snapshot?.progress_stage !== 'producer_publication') return true;
+        if (coverage.configured_collectors !== 1 || coverage.available_collectors !== 1) return true;
+        return status.textContent.includes(i18n.t('common.usageThrough',
+          { value: i18n.date(coverage.freshest_at_ms, { dateStyle:'medium', timeStyle:'short' }) }));
+      }, coverage));
   }
   await verifyPerformanceReload({page, base, check, project, repository, timeout});
   check('No browser exceptions or horizontal overflow', errors === 0 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -246,6 +282,22 @@ export async function verifyPerformanceReload({page, base, check, project, repos
   }
 }
 
+// The checkout list in project.status is paginated. Follow the selected
+// repository's primary ID even when a different primary is on the first page.
+export async function retainedPrimary(project, repositoryId, call) {
+  const repository = project.repositories.find(row => row.repository_id === repositoryId);
+  assert.ok(repository?.primary_checkout_id, 'Selected repository must identify its primary checkout');
+  const worktree_id = repository.primary_checkout_id;
+  const primary = project.checkouts.find(row => row.worktree_id === worktree_id)
+    ?? await call('project.checkout.get', {project_id:project.project.project_id, worktree_id});
+  assert.equal(primary?.worktree_id, worktree_id);
+  assert.equal(primary.repository_id, repositoryId);
+  assert.equal(primary.role, 'primary');
+  assert.equal(primary.exists, true);
+  assert.equal(primary.can_remove, false);
+  return primary;
+}
+
 export async function verifyLiveProjects({root,out,base,request,check,checks}) {
   const projectId=process.env.CONSOLE_VERIFY_PROJECT_ID;
   const branchId=process.env.CONSOLE_VERIFY_BRANCH_ID;
@@ -260,9 +312,10 @@ export async function verifyLiveProjects({root,out,base,request,check,checks}) {
   const ping=await call('ping',{});check('Installed daemon matches the merged source',ping.source_commit===commit);
   const project=await call('project.status',{project_id:projectId});
   const branch=await call('project.branch.get',{project_id:projectId,branch_id:branchId});
-  check('The real project owns the selected branch',project.repositories.some(r=>r.repository_id===branch.repository_id));
-  const github=project.repositories.filter(r=>hasFreshGithubObservation(r));
-  check('The project has a recent complete live GitHub branch observation',github.length>0);
+  const repository=project.repositories.find(r=>r.repository_id===branch.repository_id);
+  check('The real project owns the selected branch',Boolean(repository));
+  check('The selected repository has a recent complete live GitHub branch observation',hasFreshGithubObservation(repository));
+  const primary=await retainedPrimary(project,branch.repository_id,call);
   const {chromium}=createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT||path.join(root,'ci/playwright'),'package.json'))('playwright');
   const browser=await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
   try {
@@ -285,17 +338,19 @@ export async function verifyLiveProjects({root,out,base,request,check,checks}) {
       await page.locator(`[data-project-view=${view}]`).click();await page.locator(`.pe-${view}`).waitFor();
       check(`${view} has real visible content`,(await page.locator(`.pe-${view}`).innerText()).length>0);
     }
-    await page.goto(route);await page.locator(`[data-pe-branch="${branchId}"]`).waitFor();
-    const primary=project.checkouts.find(c=>c.role==='primary');
-    if(primary){
-      await page.goto(`${base.href}#/projects/${projectId}?checkout=${primary.worktree_id}`);
-      await page.locator('[data-pe-remove]').click();await page.locator('.pe-removal-dialog[data-removal-result]').waitFor({timeout:300000});
-      check('Retained primary has no enabled removal',await page.locator('.pe-removal-dialog [data-start]:enabled').count()===0);
-      await page.locator('.pe-removal-dialog footer [data-close]').click();
-    }
+    await page.goto(`${base.href}#/projects/${projectId}?checkout=${primary.worktree_id}`);
+    const explorer=page.locator(`[data-project-explorer][data-pe-checkout="${primary.worktree_id}"]`);
+    await explorer.locator('[data-pe-inspector][aria-busy="false"]').waitFor();
+    await explorer.locator('[data-pe-remove]').click();
+    const dialog=page.locator('.pe-removal-dialog[data-removal-result]');
+    await dialog.waitFor({timeout:300000});
+    check('Retained primary has no enabled removal',
+      /primary|canonical|protected|linked.worktrees/i.test(await dialog.innerText())
+      && await dialog.locator('[data-start]:enabled').count()===0);
+    await dialog.locator('footer [data-close]').click();
     await page.setViewportSize({width:390,height:844});await page.goto(route);await page.locator(`[data-pe-branch="${branchId}"]`).waitFor();
     check('Live phone layout fits the viewport',await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     check('Live Console has no browser exceptions',errors.length===0);
-    await fs.writeFile(path.join(out,'project-observation.json'),JSON.stringify({schema:1,result:'passed',project_id:projectId,branch_id:branchId,source_commit:commit,github_observations:github.map(r=>({repository_id:r.repository_id,...r.github_observation})),checked_at_ms:Date.now(),checks:checks.map(c=>({name:c.name,passed:c.passed}))}),{mode:0o600,flag:'wx'});
+    await fs.writeFile(path.join(out,'project-observation.json'),JSON.stringify({schema:1,result:'passed',project_id:projectId,branch_id:branchId,source_commit:commit,github_observations:[{repository_id:repository.repository_id,...repository.github_observation}],checked_at_ms:Date.now(),checks:checks.map(c=>({name:c.name,passed:c.passed}))}),{mode:0o600,flag:'wx'});
   } finally {await browser.close();}
 }

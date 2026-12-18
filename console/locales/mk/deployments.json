@@ -66,5 +66,6 @@
   "refreshAfterApply": "Примената е во тек. Освежете ја состојбата пред да преземете друго дејство.",
   "applyRunning": "Примената веќе е во тек",
   "editDomain": "Уреди го доменот за {name}@{source}",
-  "repositoryLabel": "Репозиториум"
+  "repositoryLabel": "Репозиториум",
+  "recordedState": "Евидентирана состојба"
 }

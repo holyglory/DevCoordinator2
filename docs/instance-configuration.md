@@ -22,6 +22,7 @@ stripping one pair of surrounding quotes.
 | `DEVCOORDINATOR2_STATE_DIR` | `/var/lib/devcoordinator2` | non-database runtime state; PostgreSQL has a separate dedicated data directory |
 | `DEVCOORDINATOR2_DATABASE_CONFIG` | `/etc/devcoordinator2/postgres.json` | mode-0600 service-owned JSON containing `{schema:1,connection:"host=/run/devcoordinator2-postgres dbname=devcoordinator2 user=devcoordinator2"}`; only daemon and installer read it |
 | `DEVCOORDINATOR2_UNIT_PREFIX` | `devcoordinator2-test` | transient test unit prefix (dev instances use e.g. `devcoordinator2-dev`) |
+| `DEVCOORDINATOR2_REMOTE_TEST_CAPACITY_FILE` | (unset) | optional absolute path to the host's private remote coordination policy, supplied only through the daemon process environment |
 | `DEVCOORDINATOR2_SLICE` | `devcoordinator2-tests.slice` | parent slice for test units; the installed slice applies `MemoryHigh=70%` and `MemoryMax=80%` to disposable test workloads |
 | `DEVCOORDINATOR2_CLIENT_GROUP` | `devcoordinator2-clients` | Unix group granted socket access |
 | `DEVCOORDINATOR2_PORT_RANGE` | `20000-29999` | host port range the daemon leases to deployment components |
@@ -59,6 +60,61 @@ identity field as authority. The Unix socket remains the first path. The
 bridge does not listen on TCP or change operation authorization. Interrupted
 processing files produce a bounded re-query error rather than replaying a
 mutation.
+
+## Remote test coordination
+
+By default all checks use ordinary local admission. Use this option only
+for a reviewed, lightweight wrapper that dispatches work to a known remote
+machine or retrieves an existing result. A local build, a command that
+can switch to local execution, or a wrapper whose destination can change
+without review belongs in the ordinary queue. The coordinator accounts for
+capacity. The wrapper still owns remote transport, exact ticket and result
+verification, credentials and cleanup. This setting grants no network or data
+access and never changes the execution account.
+
+1. Review the wrapper, destination, input handling, dependencies and actual
+   local cost under existing development authority. Use the same numeric host
+   for every route to the same machine. Choose `execute` for remote work and
+   `collect` only for retrieving completed work. Do not use scripts or mutable
+   inputs outside the reviewed source to choose a different workload.
+2. As the registered non-root user, call
+   [`test.capacity.preview`](contract-commands.md#testcapacitypreview)
+   with the exact planned start selection and check. Keep its entire response
+   `data` object as the binding. A preview checks eligibility, not the
+   behavior of the command. Only direct uncached process checks are eligible.
+   Keep local builds, discovery, database fixtures, environment-file
+   consumers, reused results and commands that consume local artifacts under
+   ordinary admission. The binding includes the resolved executable's
+   identity. Use an absolute executable or a search path of absolute
+   directories. Review and preview again after a tool replacement.
+3. Use a private JSON file with `schema` equal to `1` and `authorizations`
+   containing at most 128 objects. Each has exactly `binding` (the complete
+   preview data), `host` (an integer from 1 to 32) and `role` (`execute` or
+   `collect`). Bindings must have distinct digests. An empty policy is
+   `{"schema":1,"authorizations":[]}`. Preserve unrelated approvals. Install
+   atomically as a root-owned regular file with mode `0600`, at most 64 KiB,
+   under a canonical root-owned directory without group or other writes.
+   Keep the file outside the repository. Never put hostnames, commands,
+   ticket contents or credentials in the policy.
+4. Configure the absolute path in the daemon's process environment. The
+   installed unit reads `/etc/devcoordinator2/instance.env`. A checkout's
+   `.env` cannot enable a policy. Apply a changed environment through the
+   reviewed service upgrade. File contents are read on start of a run and
+   checked again before a grant. Remove the exact row to revoke it. An
+   approval added after launch does not promote an existing ordinary wait.
+5. Start the intended managed test once and inspect `test.status` and
+   `test.capacity.get`. A grant requires the registered owner, current
+   executor and plan, unchanged source, configuration, selection and exact
+   approval. A missing, invalid, revoked or stale policy gives no extra
+   capacity. Ordinary work can still run under local limits. A peer or
+   ownership failure can prevent execution. Resolve the cause without
+   replaying an uncertain recovery or bypassing the broker.
+
+Two execution slots and one collection slot cover the local cost of remote
+coordination. Both roles share exclusive use of each approved host. A busy
+local Auto queue alone does not occupy those slots. The administrator cap,
+pressure pauses, named resources, normal test admission and drain still
+apply. Lowering a cap or revoking a binding leaves active work intact.
 
 ## Compose environment-file authorization
 

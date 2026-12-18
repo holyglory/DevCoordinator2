@@ -68,5 +68,6 @@
   "refreshAfterApply": "Rakendamine käib; värskenda olekut enne järgmist elutsükli toimingut",
   "applyRunning": "Rakendamine juba käib",
   "editDomain": "Muuda domeeni {name}@{source} jaoks",
-  "repositoryLabel": "Hoidla"
+  "repositoryLabel": "Hoidla",
+  "recordedState": "Salvestatud olek"
 }

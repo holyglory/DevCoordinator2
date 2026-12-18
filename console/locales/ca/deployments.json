@@ -68,5 +68,6 @@
   "refreshAfterApply": "S’estan aplicant els canvis; actualitza l’estat abans d’una altra acció del cicle de vida",
   "applyRunning": "Ja s’estan aplicant els canvis",
   "editDomain": "Edita el domini de {name}@{source}",
-  "repositoryLabel": "Repositori"
+  "repositoryLabel": "Repositori",
+  "recordedState": "Estat registrat"
 }

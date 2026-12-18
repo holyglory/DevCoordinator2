@@ -70,5 +70,6 @@
   "refreshAfterApply": "Trwa wdrażanie; odśwież stan przed kolejną operacją cyklu życia",
   "applyRunning": "Wdrażanie już trwa",
   "editDomain": "Edytuj domenę dla {name}@{source}",
-  "repositoryLabel": "Repozytorium"
+  "repositoryLabel": "Repozytorium",
+  "recordedState": "Zapisany stan"
 }

@@ -5,6 +5,7 @@ mod checkout_sources;
 mod cleanup;
 pub(crate) mod evidence;
 pub mod fs;
+mod leases;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) use lifecycle::relocate_source_paths;
@@ -47,6 +48,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub const SAFETY_FRESH_MS: u64 = 300_000;
@@ -1250,92 +1252,41 @@ impl StorageService {
     }
 
     pub fn history(&self, p: api::HistoryRequest) -> Result<api::History, ProtocolError> {
+        // The ordinary caller has ten seconds for the entire exchange. Leave
+        // room for authorization, job decoding, response encoding and IPC.
+        let deadline = Instant::now() + Duration::from_secs(6);
         let limit = p.limit.unwrap_or(20).clamp(1, 50) as usize;
-        let before = p.before_ms.unwrap_or(i64::MAX as u64);
-        let rows=self.database.read(move|c| {
-            let mut q=c.prepare("SELECT job_json FROM storage_jobs WHERE created_at_ms < $1 AND ($2::text IS NULL OR EXISTS(SELECT 1 FROM storage_item_receipts i WHERE i.job_id=storage_jobs.job_id AND i.artifact_id=$2)) ORDER BY created_at_ms DESC,job_id DESC LIMIT $3")?;
-            Ok(q.query_map(crate::database::params![before as i64,p.artifact_id,(limit+1) as u32],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
-        }).map_err(db_error)?;
-        let more = rows.len() > limit;
+        let (sql, params) = history_query(&p, (limit + 1) as u32)?;
+        let rows = self
+            .database
+            .read_query_before(deadline, &sql, params, |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(history_read_error)?
+            .ok_or_else(|| history_retry(unavailable("storage_history_timeout")))?;
+        // Use the same keys that determined the database order. An older
+        // millisecond only needs the original exclusive timestamp cursor.
+        let (next_before_ms, next_before_job_id) = match rows.get(limit) {
+            Some((_, following, _)) => {
+                let (_, at, id) = &rows[limit - 1];
+                (Some(*at), (at == following).then(|| id.clone()))
+            }
+            None => (None, None),
+        };
         let jobs = rows
             .into_iter()
             .take(limit)
-            .map(|s| parse::<api::Job>(&s))
+            .map(|(s, _, _)| parse::<api::Job>(&s))
             .collect::<Result<Vec<_>, _>>()?;
-        let next_before_ms = more.then(|| jobs.last().map(|j| j.created_at_ms)).flatten();
         Ok(api::History {
             jobs,
             next_before_ms,
+            next_before_job_id,
         })
-    }
-
-    pub fn lease(&self, p: api::LeaseSet, caller: &Caller) -> Result<api::Lease, ProtocolError> {
-        if p.artifact_ids.is_empty()
-            || p.artifact_ids.len() > MAX_SELECTION
-            || !(1..=86_400).contains(&p.duration_seconds)
-        {
-            return Err(invalid("invalid_lease"));
-        }
-        let resources = p
-            .artifact_ids
-            .iter()
-            .map(|id| self.record(id).map(|r| (r.resource_key, r.ancestor_keys)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let lease = api::Lease {
-            lease_id: p.lease_id.unwrap_or(new_id("sl")?),
-            artifact_ids: p.artifact_ids,
-            expires_at_ms: self.now_ms().saturating_add(p.duration_seconds * 1000),
-        };
-        let copy = lease.clone();
-        let value = json(&lease)?;
-        let actor = caller.actor();
-        let now = self.now_ms();
-        self.database.transaction(move|c| {
-            for (resource,ancestors) in resources {locks::ensure_tree_editable(c,&resource,&ancestors,None)?;}
-            let old=c.query_row("SELECT lease_json FROM storage_leases WHERE lease_id=$1",[&copy.lease_id],|r|r.get::<_,String>(0)).optional()?;
-            if let Some(old)=old {remember_lease_use(c,&parse::<api::Lease>(&old).map_err(DatabaseError::Domain)?,now)?;}
-            remember_lease_use(c,&copy,now)?;
-            c.execute("INSERT INTO storage_leases VALUES($1,$2,$3,$4) ON CONFLICT(lease_id) DO UPDATE SET lease_json=excluded.lease_json,expires_at_ms=excluded.expires_at_ms",crate::database::params![copy.lease_id,actor,value,copy.expires_at_ms as i64])?;Ok(())
-        }).map_err(db_error)?;
-        self.wake.notify_one();
-        Ok(lease)
-    }
-
-    pub fn release_lease(
-        &self,
-        p: api::LeaseRelease,
-        caller: &Caller,
-    ) -> Result<api::Lease, ProtocolError> {
-        let actor = caller.actor();
-        let now = self.now_ms();
-        let value = self
-            .database
-            .transaction(move |c| {
-                let value = c
-                    .query_row(
-                        "SELECT lease_json FROM storage_leases WHERE lease_id=$1",
-                        [&p.lease_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| DatabaseError::Domain(not_found("lease_not_found")))?;
-                let mut lease: api::Lease = parse(&value).map_err(DatabaseError::Domain)?;
-                remember_lease_use(c, &lease, now)?;
-                lease.expires_at_ms = now;
-                c.execute(
-                    "UPDATE storage_leases SET expires_at_ms=$1,lease_json=$2 WHERE lease_id=$3",
-                    crate::database::params![
-                        now as i64,
-                        json(&lease).map_err(DatabaseError::Domain)?,
-                        p.lease_id
-                    ],
-                )?;
-                change(c, None, "lease_released", &actor, now, "{}")?;
-                Ok(lease)
-            })
-            .map_err(db_error)?;
-        self.wake.notify_one();
-        Ok(value)
     }
 
     pub(crate) fn queue<T: Serialize>(
@@ -1804,38 +1755,6 @@ impl StorageService {
     }
 }
 
-fn remember_lease_use(
-    c: &crate::database::Transaction<'_>,
-    lease: &api::Lease,
-    now: u64,
-) -> Result<(), DatabaseError> {
-    for id in &lease.artifact_ids {
-        let value = c
-            .query_row(
-                "SELECT record_json FROM storage_artifacts WHERE artifact_id=$1",
-                [id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(value) = value else {
-            continue;
-        };
-        let mut record: Record = parse(&value).map_err(DatabaseError::Domain)?;
-        if record.artifact.removed_at_ms.is_some() {
-            continue;
-        }
-        locks::ensure_tree_editable(c, &record.resource_key, &record.ancestor_keys, None)?;
-        let use_at = lease.expires_at_ms.min(now);
-        if record.artifact.last_used_at_ms.is_none_or(|at| at < use_at) {
-            record.artifact.last_used_at_ms = Some(use_at);
-            record.artifact.revision += 1;
-            record.update_sequence = next_sequence(c)?;
-            c.execute("UPDATE storage_artifacts SET revision=$1,record_json=$2,updated_at_ms=$3 WHERE artifact_id=$4",crate::database::params![record.artifact.revision as i64,json(&record).map_err(DatabaseError::Domain)?,now as i64,id])?;
-        }
-    }
-    Ok(())
-}
-
 fn order_contained_directories(
     ordered: &mut Vec<String>,
     records: &BTreeMap<String, Record>,
@@ -1966,6 +1885,80 @@ pub(crate) fn unavailable(code: &str) -> ProtocolError {
 pub(crate) fn not_found(code: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::StorageNotFound, code)
 }
+/// Drive filtered reads from receipt keys, independent of the current
+/// catalogue. Multiple steps count once and the original job stays intact.
+fn history_query(
+    request: &api::HistoryRequest,
+    limit: u32,
+) -> Result<(String, Vec<crate::database::Value>), ProtocolError> {
+    use crate::database::params;
+    let before = request.before_ms.and_then(|ms| i64::try_from(ms).ok());
+    let (predicate, mut values) = match (before, request.before_job_id.as_deref()) {
+        (Some(ms), Some(id))
+            if (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) =>
+        {
+            ("(j.created_at_ms,j.job_id)<($2,$3)", params![limit, ms, id])
+        }
+        (_, Some(_)) => return Err(invalid("invalid_storage_history_cursor")),
+        (Some(ms), None) => ("j.created_at_ms<$2", params![limit, ms]),
+        (None, None) => ("TRUE", params![limit]),
+    };
+    // Keep each predicate directly indexable. Only a parameter number and
+    // fixed SQL fragments vary between statements, never caller values.
+    let join = if let Some(id) = request.artifact_id.as_deref() {
+        values.push(id.into());
+        format!(
+            "JOIN (SELECT DISTINCT job_id FROM storage_item_receipts
+                       WHERE artifact_id=${}) AS matching USING(job_id)",
+            values.len()
+        )
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT j.job_json,j.created_at_ms,j.job_id FROM storage_jobs j {join}
+                       WHERE {predicate} ORDER BY j.created_at_ms DESC,j.job_id DESC LIMIT $1"
+    );
+    Ok((sql, values))
+}
+
+fn history_read_error(error: DatabaseError) -> ProtocolError {
+    use crate::database::Error;
+    match error {
+        DatabaseError::Query(e) if e.is_timeout() => {
+            history_retry(unavailable("storage_history_timeout"))
+        }
+        DatabaseError::Query(Error::Pool(_) | Error::Closed) => history_retry(db_error(error)),
+        DatabaseError::Query(Error::Postgres(ref e)) if e.is_closed() => {
+            history_retry(db_error(error))
+        }
+        other => db_error(other),
+    }
+}
+
+pub(crate) fn history_retry(error: ProtocolError) -> ProtocolError {
+    use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
+    let mut guidance = Guidance::transient(&error.message, "storage_history_read");
+    guidance.retryable = true;
+    guidance.waitable = false;
+    guidance.options.push(RecoveryOption {
+        id: "retry-history-read".into(),
+        action: Action::Retry,
+        operation: Some(devcoordinator2_api::OperationId::StorageHistory.name().into()),
+        effect: "Retry only the same storage.history read with the original artifact filter, before_ms, before_job_id if present, and limit. Keep the prior page and never repeat cleanup.".into(),
+        target: None,
+        cost: None,
+        risk: None,
+        prerequisites: vec![],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    error.with_recovery(guidance)
+}
+
 pub(crate) fn db_error(error: DatabaseError) -> ProtocolError {
     match error {
         DatabaseError::Domain(e) => e,

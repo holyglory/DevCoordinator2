@@ -68,5 +68,6 @@
   "refreshAfterApply": "Dəyişikliklər tətbiq edilir; növbəti həyat dövrü əməliyyatından əvvəl vəziyyəti yeniləyin",
   "applyRunning": "Dəyişikliklərin tətbiqi artıq davam edir",
   "editDomain": "{name}@{source} üçün domeni redaktə et",
-  "repositoryLabel": "Repozitoriya"
+  "repositoryLabel": "Repozitoriya",
+  "recordedState": "Qeydə alınmış vəziyyət"
 }

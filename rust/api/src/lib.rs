@@ -906,6 +906,7 @@ operation_catalog! {
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
     TestStart, "test.start", "Start the selected checks or attach to matching active coverage. Replacement requires the exact active run ID.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_start"], params::StartTest, results::TestStarted, Finite;
+    TestCapacityPreview, "test.capacity.preview", "Compute one local check's exact review binding without launching a test or changing capacity.", READ_REPOSITORY_ADMIN, Protocol, ["test_capacity_preview"], params::PreviewTestCapacity, results::TestCapacityBinding, Finite;
     TestContainerCreate, "test.container.create", "Create one daemon-owned temporary container for a running governed check.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_create"], test_containers::ContainerCreate, test_containers::ContainerOperationResult;
     TestContainerStart, "test.container.start", "Start one exact daemon-owned temporary test container.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_start"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
     TestContainerInspect, "test.container.inspect", "Inspect one exact daemon-owned temporary test container.", READ_REPOSITORY_ADMIN, Protocol, ["test_container_inspect"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
@@ -994,8 +995,8 @@ operation_catalog! {
     ReviewPolicySet, "review.policy.set", "Set a continuing repository/workstream review schedule.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_policy_set"], review_policy::Set, review_policy::Policy;
     ReviewPolicyStatus, "review.policy.status", "Read review obligation and delivery route.", READ_REPOSITORY_ADMIN, Protocol, ["review_policy_status"], review_policy::Scope, Option<review_policy::Policy>;
     ReviewDeliveryRegister, "review.delivery.register", "Register a leased native alarm delivery capability.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_delivery_register"], review_policy::Register, review_policy::Policy;
-    ReviewPrepare, "review.prepare", "Prepare bounded canonical usage and outcome evidence without scheduling work.", READ_REPOSITORY_ADMIN, Protocol, ["review_prepare"], review::Prepare, review::Prepared, Extended;
-    ReviewRecord, "review.record", "Append an evidence-backed review revision with optimistic concurrency.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_record"], review::Record, review::Revision, Extended;
+    ReviewPrepare, "review.prepare", "Read canonical activity, outcome, cost and timing evidence and any pending agent workflow measurement.", READ_REPOSITORY_ADMIN, Protocol, ["review_prepare"], review::Prepare, review::Prepared, Extended;
+    ReviewRecord, "review.record", "Record a version 2 agent workflow review. Measure applied changes on comparable verified outcomes by wall time first, then official API cost.", APPEND_REPOSITORY_ADMIN, Protocol, ["review_record"], review::Record, review::Revision, Extended;
     ReviewShow, "review.show", "Read bounded immutable review revisions.", READ_REPOSITORY_ADMIN, Protocol, ["review_show"], review::Show, review::Page;
     ReviewReceipt, "review.receipt", "Read one exact immutable structured review revision.", READ_REPOSITORY_ADMIN, Protocol, ["review_receipt"], review::Reference, review::Revision;
     ReleaseEvidence, "release.evidence", "Read an exact delivery receipt; qualification and verification time are server-derived.", READ_REPOSITORY_ADMIN, Protocol, ["release_evidence"], review::Reference, delivery::Receipt;
@@ -1401,9 +1402,10 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 240);
-        assert_eq!(tools.len(), 210);
+        assert_eq!(OPERATIONS.len(), 241);
+        assert_eq!(tools.len(), 211);
         for (name, policy) in [
+            ("test.capacity.preview", READ_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
             ("agent.hub.key.revoke", DESTRUCTIVE_SERVER_ADMIN),
         ] {

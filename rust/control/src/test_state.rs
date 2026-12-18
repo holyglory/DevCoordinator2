@@ -508,6 +508,21 @@ impl TestRunStore {
         uid: u32,
         gid: u32,
     ) -> Result<(), TestStateError> {
+        let payload = Self::environment_bytes(environment)?;
+        atomic_bytes(current, ENV_FILE, &payload, 0o600, uid, gid)
+    }
+
+    pub(crate) fn matches_environment(
+        &self,
+        current: &File,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<bool, TestStateError> {
+        Ok(read_json_bytes(current, ENV_FILE)? == Some(Self::environment_bytes(environment)?))
+    }
+
+    fn environment_bytes(
+        environment: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, TestStateError> {
         let mut payload = Vec::new();
         for (name, value) in environment {
             if !valid_environment_name(name) || value.contains(['\n', '\r']) {
@@ -519,7 +534,7 @@ impl TestRunStore {
             writeln!(payload, "{name}=\"{escaped}\"")
                 .map_err(|error| TestStateError::Filesystem(error.to_string()))?;
         }
-        atomic_bytes(current, ENV_FILE, &payload, 0o600, uid, gid)
+        Ok(payload)
     }
 
     pub fn write_database_environment(

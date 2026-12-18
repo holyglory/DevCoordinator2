@@ -255,6 +255,19 @@ impl Peer {
         identity: impl Fn(&Path) -> Result<Option<String>, Value> + Send + Sync + 'static,
         respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_handshake(root, home, cap, messages, || true, identity, respond)
+    }
+
+    pub(crate) fn with_handshake(
+        root: &Path,
+        home: &Path,
+        cap: Option<Value>,
+        messages: Vec<Message>,
+        handshake: impl Fn() -> bool + Send + Sync + 'static,
+        identity: impl Fn(&Path) -> Result<Option<String>, Value> + Send + Sync + 'static,
+        respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> Self {
+        let handshake = Arc::new(handshake);
         let resolver = Arc::new(identity);
         let messages = Arc::new(messages);
         std::fs::create_dir_all(home.join("usage-v2")).unwrap();
@@ -285,11 +298,18 @@ impl Peer {
                 let observed = observed.clone();
                 let responder = responder.clone();
                 let resolver = resolver.clone();
+                let handshake = handshake.clone();
                 let messages = messages.clone();
                 child_handles.lock().unwrap().push(std::thread::spawn(move || {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
+                    if !handshake() {
+                        // Withhold the upgrade until the client abandons the request.
+                        // The socket timeout above bounds a broken client.
+                        std::io::copy(&mut &stream, &mut std::io::sink()).unwrap();
+                        return;
+                    }
                     let mut ws = tungstenite::accept(stream).unwrap();
                     let init: Value =
                         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();

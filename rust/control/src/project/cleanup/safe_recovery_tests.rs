@@ -563,6 +563,112 @@ fn independently_clean_siblings_progress_without_approving_loss() {
 
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn peer_advances_never_change_atomic_approved_client_or_legacy_authority() {
+    for change in [
+        "approved_alias",
+        "atomic",
+        "approved",
+        "unapproved",
+        "client",
+        "other_starter",
+        "legacy",
+    ] {
+        let fixture = CheckoutFixture::new();
+        let second = add_second_checkout(&fixture);
+        let peer = add_sibling(&fixture, "ongoing", "ongoing", "ongoing-checkout");
+        let loss = matches!(change, "approved" | "unapproved" | "approved_alias");
+        if change == "approved_alias" {
+            git(
+                &peer,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            );
+        }
+        if loss {
+            fs::write(second.join("draft"), "reviewed work").unwrap();
+            own_fixture_tree(&second);
+        }
+        let reviewer = if change == "client" {
+            administrator()
+        } else {
+            caller()
+        };
+        let starter = if change == "other_starter" {
+            administrator()
+        } else {
+            reviewer.clone()
+        };
+        let plan = review_pair(&fixture, Some(change == "atomic"), &reviewer);
+        assert!(plan.ready);
+        assert_eq!(plan.requires_approval, loss);
+        let approval = (loss && change != "unapproved").then(|| fixture.approve(&plan).receipt_id);
+        if change == "legacy" {
+            // Older ordered-roster plans predate the optional batch proof.
+            fixture.fixture.database.transaction(|connection| {
+                assert_eq!(connection.execute(
+                    "UPDATE storage_plans SET plan_json=plan_json #- '{checkout_removal,targets,0,member,batch}'
+                        #- '{checkout_removal,targets,1,member,batch}'
+                        #- '{checkout_removal,targets,0,member,aliases}'
+                        #- '{checkout_removal,targets,1,member,aliases}' WHERE plan_id=$1",
+                    [&plan.plan_id],
+                )?, 1);
+                Ok(())
+            }).unwrap();
+        }
+        let queued = fixture
+            .service
+            .checkout_remove_start(fixture.start(&plan, approval), &starter)
+            .unwrap();
+        if change == "approved_alias" {
+            git(
+                &peer,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/ongoing",
+                ],
+            );
+        } else {
+            git(&peer, &["commit", "--allow-empty", "-qm", "later peer"]);
+        }
+        fixture
+            .storage
+            .execute_queued_job_for_fixture(&queued.job.job_id)
+            .unwrap();
+        let result = fixture.storage.job(&queued.job.job_id).unwrap();
+        assert!(
+            matches!(result.state, storage_api::JobState::Failed),
+            "{change}: {result:?}"
+        );
+        assert!(
+            result
+                .receipts
+                .iter()
+                .any(|r| r.code.as_deref() == Some("checkout_git_changed")),
+            "{change}: {result:?}"
+        );
+        assert!(
+            result
+                .receipts
+                .iter()
+                .all(|r| r.status == "blocked" && r.space_change.is_none())
+        );
+        assert!(result.refreshed_plan_ids.is_empty());
+        assert!(fixture.checkout.is_dir() && second.is_dir());
+        if loss {
+            assert_eq!(
+                fs::read_to_string(second.join("draft")).unwrap(),
+                "reviewed work"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn console_atomic_and_approved_batches_preflight_every_checkout_before_removal() {
     for (actor, atomic, loss) in [
         (caller(), Some(true), false),

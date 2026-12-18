@@ -146,6 +146,7 @@
   "reviewRevision": "Version {number}",
   "verifiedDelivery": "Auslieferung bestätigt",
   "verificationPending": "Prüfung steht aus",
+  "timeToOutcome": "Zeit bis zum geprüften Ergebnis",
   "label_active_agent_time": "Aktive Zeit des Agenten",
   "label_elapsed_execution_time": "Verstrichene Ausführungszeit",
   "label_recorded_waiting_time": "Erfasste Wartezeit",

@@ -250,6 +250,13 @@ fn performance_cost_components_accept_scalar_null_and_measured_transport_values(
         assert_eq!(result.cost.unknown_observations, Some(unknown), "{name}");
         let usage = result.usage.unwrap();
         assert_eq!(usage.activities.len(), 1, "{name}");
+        let activity = &usage.activities[0].cost;
+        assert_eq!(activity.input_usd_micros, expected, "{name}");
+        assert_eq!(
+            activity.cached_input_usd_micros, expected_remainder,
+            "{name}"
+        );
+        assert_eq!(activity.unknown_observations, Some(unknown), "{name}");
         assert_eq!(usage.outcomes.rows.len(), 1, "{name}");
         assert_eq!(
             usage.outcomes.totals.cost.unknown_observations,
@@ -347,7 +354,7 @@ fn performance_headlines_preserve_exact_components_and_nullable_deferred_counts(
             assert!(result["cost"][amount].is_null());
         }
         assert_eq!(result["cost"]["input_tokens"], 100);
-        assert_eq!(result["cost"]["uncached_input_tokens"], 20);
+        assert_eq!(result["cost"]["uncached_input_tokens"], Value::Null);
         assert_eq!(result["cost"]["cache_write_tokens"], Value::Null);
         assert_eq!(
             result["coverage"]["state"], "complete",
@@ -513,7 +520,7 @@ fn signed_components_survive_headline_and_rich_transport_without_changing_totals
                             for (field, quantity) in [
                                 ("inputTokens", -4),
                                 ("cachedInputTokens", -2),
-                                ("uncachedInputTokens", -2),
+                                ("uncachedInputTokens", -9),
                                 ("outputTokens", output),
                                 ("reasoningTokens", -1),
                                 ("cacheWriteTokens", 7),
@@ -560,7 +567,7 @@ fn signed_components_survive_headline_and_rich_transport_without_changing_totals
                 assert_eq!(result["totals"][field], expected);
                 assert_eq!(result["cost"][field], expected);
             }
-            assert_eq!(result["cost"]["uncached_input_tokens"], -2 * source_count);
+            assert_eq!(result["cost"]["uncached_input_tokens"], -9 * source_count);
             assert_eq!(result["cost"]["cache_write_tokens"], 7 * source_count);
             assert_eq!(
                 result["cost"]["estimated_usd_micros"],
@@ -702,6 +709,10 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
                 let mut value = response(params, START + WEEK, 135);
                 value["review"]["time"]["execution_wall"] =
                     json!({"measured_ms":wall,"unknown_intervals":unknown_wall});
+                value["review"]["time"]["request_to_delivery"] =
+                    json!({"measured_ms":wall + 5,"unknown_intervals":unknown_wall});
+                value["review"]["time"]["phases"] =
+                    json!([{"phase":"testing","measured_ms":wall,"unknown_intervals":unknown_wall}]);
                 value["review"]["time"]["summed_agent_active"] =
                     json!({"measured_ms":wall * 2,"unknown_intervals":unknown_wall});
                 value["review"]["outcomes"]["totals"]["elapsedExecutionMs"] =
@@ -709,6 +720,27 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
                 value["review"]["outcomes"]["unattributed"]["elapsedExecutionMs"] =
                     json!({"measured":elapsed,"exact":exact,"unknown":unknown_elapsed});
                 value["report"]["measuredExecutionIntervalSumMs"] = json!(9_000);
+                value["report"]["timingByActivity"] = json!([
+                    {"phase":"implementation","activity":"coding","timing":{
+                        "activeMs":{"measured":wall*2,"exact":(unknown_wall == 0).then_some(wall*2),"unknown":unknown_wall},
+                        "elapsedMs":{"measured":elapsed,"exact":exact,"unknown":unknown_elapsed},
+                        "waitMs":{"measured":elapsed/10,"exact":exact.map(|ms| ms/10),"unknown":unknown_elapsed},
+                        "unknownReasons":{}
+                    }},
+                    {"phase":"testing","activity":"integration_testing","timing":{
+                        "activeMs":{"measured":0,"exact":null,"unknown":0},
+                        "elapsedMs":{"measured":0,"exact":null,"unknown":0},
+                        "waitMs":{"measured":21,"exact":null,"unknown":1},
+                        "unknownReasons":{"wait:missing_end":1}
+                    }}
+                ]);
+                value["report"]["operationsByActivity"] = json!([
+                    {"phase":"implementation","activity":"coding","provenance":"declared",
+                        "count":1,"retryOperations":1,"reworkOperations":0,"measuredIntervalSumMs":9_000},
+                    {"phase":"implementation","activity":"coding","provenance":"inferred",
+                        "count":1,"retryOperations":0,"reworkOperations":1,"measuredIntervalSumMs":9_000}
+                ]);
+                value["review"]["activities"][0]["operations"] = json!(2);
                 value
             }));
         }
@@ -742,6 +774,25 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
             expected_unknown
         );
         assert_eq!(
+            prepared.usage.time.request_to_delivery.measured_ms,
+            expected_wall + 5
+        );
+        assert_eq!(
+            prepared.usage.time.request_to_delivery.unknown_intervals,
+            sources
+                .iter()
+                .map(|s| s.1)
+                .sum::<u64>()
+                .max(u64::from(sources.len() > 1))
+        );
+        assert_eq!(prepared.usage.time.phases.len(), 1);
+        assert_eq!(prepared.usage.time.phases[0].phase, "testing");
+        assert_eq!(prepared.usage.time.phases[0].measured_ms, expected_wall);
+        assert_eq!(
+            prepared.usage.time.phases[0].unknown_intervals,
+            expected_unknown
+        );
+        assert_eq!(
             prepared.usage.time.summed_agent_active.measured_ms,
             sources.iter().map(|source| source.0 * 2).sum::<u64>()
         );
@@ -757,6 +808,45 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
         assert_eq!(measured.measured, expected_elapsed);
         assert_eq!(measured.exact, expected_exact);
         assert_eq!(measured.unknown, expected_unknown);
+        assert_eq!(prepared.usage.activities.len(), 2);
+        let coding = &prepared.usage.activities[0];
+        let collectors = sources.len() as u64;
+        assert_eq!(coding.activity, "coding");
+        assert_eq!(coding.operations, Some(2 * collectors));
+        assert_eq!(coding.retry_operations, Some(collectors));
+        assert_eq!(coding.rework_operations, Some(collectors));
+        let timing = coding.timing.as_ref().unwrap();
+        assert_eq!(timing.elapsed_execution_ms, *measured);
+        assert_eq!(
+            timing.active_agent_ms.measured,
+            sources.iter().map(|s| s.0 * 2).sum::<u64>()
+        );
+        assert_eq!(
+            timing.active_agent_ms.exact,
+            sources
+                .iter()
+                .all(|s| s.1 == 0)
+                .then_some(timing.active_agent_ms.measured)
+        );
+        assert_eq!(timing.recorded_wait_ms.measured, expected_elapsed / 10);
+        assert_eq!(
+            timing.recorded_wait_ms.exact,
+            expected_exact.map(|ms| ms / 10)
+        );
+        assert_eq!(timing.recorded_wait_ms.unknown, expected_unknown);
+        let wait_only = &prepared.usage.activities[1];
+        assert_eq!(wait_only.total_tokens, 0);
+        assert_eq!(wait_only.activity, "integration_testing");
+        assert_eq!(wait_only.operations, None);
+        assert_eq!(wait_only.retry_operations, None);
+        assert_eq!(wait_only.rework_operations, None);
+        let timing = wait_only.timing.as_ref().unwrap();
+        assert_eq!(timing.active_agent_ms.exact, None);
+        assert_eq!(timing.elapsed_execution_ms.exact, None);
+        assert_eq!(timing.recorded_wait_ms.measured, 21);
+        assert_eq!(timing.recorded_wait_ms.unknown, collectors);
+        assert_eq!(timing.recorded_wait_ms.exact, None);
+        assert_eq!(timing.unknown_reasons["wait:missing_end"], collectors);
         assert!(
             prepared
                 .usage
@@ -769,6 +859,10 @@ fn rich_execution_unions_preserve_source_measurements_without_summing_sources() 
         let performance = plane.execute("performance.overview", json!({
             "repository_id":"project-alpha","window_start_ms":START,"window_end_ms":START + WEEK
         }), &Caller { work: None, ..caller() }).unwrap();
+        assert_eq!(
+            performance["usage"]["activities"],
+            serde_json::to_value(&prepared.usage.activities).unwrap()
+        );
         assert_eq!(
             performance["usage"]["time"]["execution_wall"]["measured_ms"],
             expected_wall
@@ -1030,10 +1124,43 @@ fn activity_response(params: &Value, count: usize) -> Value {
             total_tokens: 20,
             share: None,
             operations: None,
+            retry_operations: None,
+            rework_operations: None,
+            timing: None,
             provenance: [("declared".into(), 20)].into(),
             cost: UsageCost::default(),
         })
         .collect();
+    if count == 40 {
+        review.activities[0].operations = Some(2);
+        review.activities[0].cost = UsageCost {
+            basis: "api_equivalent".into(),
+            currency: "USD".into(),
+            processing_tier: "standard".into(),
+            status: "unavailable".into(),
+            input_tokens: Some(17),
+            cached_input_tokens: Some(8),
+            cache_write_tokens: Some(2),
+            uncached_input_tokens: Some(7),
+            output_tokens: Some(3),
+            reasoning_tokens: Some(1),
+            unknown_observations: Some(1),
+            unavailable_reasons: [("rate_card_missing".into(), 1)].into(),
+            ..Default::default()
+        };
+        review.tools.outcomes[0].count = 13;
+        review.tools.families = (0..13)
+            .map(|i| devcoordinator2_api::results::ToolFamily {
+                family: if i == 0 {
+                    "/private/tool".into()
+                } else {
+                    format!("tool_{i}")
+                },
+                count: 1,
+            })
+            .collect();
+        value["report"]["counts"]["tools"] = json!(13);
+    }
     if let Some(first) = review.outcomes.rows.first_mut() {
         first.effort.provider_total_tokens = OutcomeMeasurement {
             measured: total - 25,
@@ -1047,6 +1174,13 @@ fn activity_response(params: &Value, count: usize) -> Value {
             exact: Some(10),
             unknown: 0,
         };
+        next.effort
+            .activities
+            .insert("coding".into(), next.effort.provider_total_tokens.clone());
+        first.effort.activities.insert(
+            "research".into(),
+            first.effort.provider_total_tokens.clone(),
+        );
         review.outcomes.rows.push(next);
         review.outcomes.total_rows = 2;
         review.outcomes.attributed.operations = 2;
@@ -1124,7 +1258,6 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
         serde_json::to_vec(&usage).unwrap().len() > 16 * 1024,
         "fixture must cross the compact review ceiling"
     );
-    assert!(serde_json::to_vec(&usage).unwrap().len() <= 64 * 1024);
     assert_eq!(shown.total_tokens.measured, 800);
     assert_eq!(usage.outcomes.totals.activities.len(), 8);
     for measurement in usage.outcomes.totals.activities.values() {
@@ -1143,7 +1276,21 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
                 && activity.cost.estimated_usd_micros.is_none())
     );
     for activity in &usage.activities {
-        assert_eq!(activity.operations, None);
+        assert!(activity.timing.is_none());
+        assert_eq!(activity.retry_operations, None);
+        assert_eq!(activity.rework_operations, None);
+        if activity.phase == "planning" && activity.activity == "coding" {
+            assert_eq!(activity.operations, Some(2));
+            assert_eq!(activity.cost.input_tokens, Some(17));
+            assert_eq!(activity.cost.cached_input_tokens, Some(8));
+            assert_eq!(activity.cost.cache_write_tokens, Some(2));
+            assert_eq!(activity.cost.uncached_input_tokens, Some(7));
+            assert_eq!(activity.cost.output_tokens, Some(3));
+            assert_eq!(activity.cost.reasoning_tokens, Some(1));
+            assert_eq!(activity.cost.unavailable_reasons["rate_card_missing"], 1);
+        } else {
+            assert_eq!(activity.operations, None);
+        }
         assert_eq!(
             activity.cost.model_requests, None,
             "activity token observations do not establish unique request counts"
@@ -1185,19 +1332,73 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
     assert_eq!(next.outcomes.totals.activities.len(), 8);
     assert_eq!(next.outcomes.rows[0].outcome_id, "other-outcome");
 
-    let packet: Prepared = serde_json::from_value(
-        plane
+    let mut request = input();
+    request.outcome_limit = Some(1);
+    let prepare = |request: &Prepare| {
+        let result = plane
             .execute(
                 "review.prepare",
-                serde_json::to_value(input()).unwrap(),
+                serde_json::to_value(request).unwrap(),
                 &authorized,
             )
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(serde_json::to_vec(&packet.usage).unwrap().len() <= 16 * 1024);
+            .unwrap();
+        let envelope = devcoordinator2_api::ResponseEnvelope::success("review", result).unwrap();
+        let wire: Value =
+            serde_json::from_slice(&devcoordinator2_api::encode_response(&envelope)).unwrap();
+        assert_eq!(wire["ok"], true);
+        serde_json::from_value::<Prepared>(wire["data"].clone()).unwrap()
+    };
+    let packet = prepare(&request);
+    assert!(serde_json::to_vec(&packet.usage).unwrap().len() > 16 * 1024);
+    assert_eq!(packet.usage.activities, usage.activities);
+    assert!(!packet.usage.coverage.token_observations.is_empty());
+    assert!(!packet.usage.coverage.events.is_empty());
+    assert!(!packet.usage.outcomes.kinds.is_empty());
+    assert_eq!(
+        packet.usage.outcomes.rows[0].effort.activities["research"].measured,
+        775
+    );
+    assert_eq!(packet.usage.tools.families.len(), 13);
+    assert!(
+        packet
+            .usage
+            .tools
+            .families
+            .iter()
+            .any(|row| row.family == "unknown")
+    );
+    assert!(
+        !serde_json::to_string(&packet)
+            .unwrap()
+            .contains("/private/tool")
+    );
+    assert!(
+        packet
+            .usage
+            .tools
+            .outcomes
+            .iter()
+            .any(|row| row.outcome == "completed" && row.count == 13)
+    );
     assert!(packet.usage.outcomes.totals.activities.is_empty());
     let scoped: devcoordinator2_api::performance::ReviewResult = serde_json::from_value(plane.execute("performance.review", json!({"repository_id":"project-alpha", "reference":saved.reference, "outcome_limit":1}), &authorized).unwrap()).unwrap();
+    let mut same_window = scoped.usage.clone();
+    same_window
+        .outcomes
+        .next_cursor
+        .clone_from(&packet.usage.outcomes.next_cursor);
+    assert_eq!(packet.usage, same_window);
+    request.outcome_cursor = Some(packet.usage.outcomes.next_cursor.unwrap());
+    let last = prepare(&request).usage;
+    assert_eq!(last.activities, scoped.usage.activities);
+    assert_eq!(last.coverage, scoped.usage.coverage);
+    assert_eq!(last.outcomes.kinds, scoped.usage.outcomes.kinds);
+    assert_eq!(last.outcomes.rows[0].outcome_id, "other-outcome");
+    assert_eq!(
+        last.outcomes.rows[0].effort.activities["coding"].measured,
+        10
+    );
+    assert!(last.outcomes.next_cursor.is_none());
     assert_eq!(scoped.usage.activities.len(), 40);
     assert!(
         scoped.usage.outcomes.totals.activities.is_empty(),
@@ -1226,12 +1427,34 @@ fn performance_activity_breakdowns_survive_paging_and_keep_review_scope() {
 }
 
 #[test]
-fn performance_activity_breakdowns_fail_explicitly_beyond_display_bound() {
+fn oversized_activity_matrices_continue_without_duplicate_or_missing_categories() {
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
     let peer = Peer::start(root, &root.join("large-source"), |params| {
-        activity_response(params, 200)
+        if params["workstreamId"].is_null() {
+            return activity_response(params, 450);
+        }
+        let mut response = activity_response(params, 180);
+        let mix = response["review"]["outcomes"]["rows"][1]["effort"]["activities"]
+            .as_object_mut()
+            .unwrap();
+        for i in 0..1400 {
+            mix.insert(
+                format!("category_{i}"),
+                json!({"measured":0,"exact":null,"unknown":1}),
+            );
+        }
+        response
     });
+    let authorized = caller();
+    crate::usage_context::ingest(
+        &fixture.database,
+        authorized.uid,
+        "project-alpha",
+        authorized.work.as_ref().unwrap(),
+        START + 1,
+    )
+    .unwrap();
     fixture.config.codex_usage_sources = vec![peer.source.clone()];
     let plane = ControlPlane::with_adapters(
         fixture.config.clone(),
@@ -1240,9 +1463,101 @@ fn performance_activity_breakdowns_fail_explicitly_beyond_display_bound() {
         Arc::new(FixtureClock),
     )
     .unwrap();
-    let error = plane.execute("performance.overview", json!({"repository_id":"project-alpha", "window_start_ms":START, "window_end_ms":START + WEEK, "outcome_limit":1}), &Caller {work:None, ..caller()}).unwrap_err();
-    assert_eq!(error.code, ErrorCode::ParamsInvalid);
-    assert!(error.message.contains("exceeds the supported size"));
+    let caller = Caller {
+        work: None,
+        ..authorized
+    };
+    for operation in ["review.prepare", "performance.overview"] {
+        let mut params = json!({"repository_id":"project-alpha", "window_start_ms":START + 3, "window_end_ms":START + WEEK, "outcome_limit":1});
+        let mut names = std::collections::BTreeSet::new();
+        let mut count = 0;
+        let mut pages = 0;
+        loop {
+            let result = plane.execute(operation, params.clone(), &caller).unwrap();
+            let envelope = devcoordinator2_api::ResponseEnvelope::success(
+                "x".repeat(devcoordinator2_api::MAX_REQUEST_BYTES),
+                result,
+            )
+            .unwrap();
+            let wire = devcoordinator2_api::encode_response(&envelope);
+            let reply: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(reply["ok"], true);
+            let usage = &reply["data"]["usage"];
+            assert_eq!(usage["activity_page"]["offset"], count);
+            assert_eq!(usage["activity_page"]["total_rows"], 450);
+            assert_eq!(usage["totals"]["total_tokens"], 9000);
+            let rows = usage["activities"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(names.insert(row["activity"].as_str().unwrap().to_owned()));
+                assert_eq!(row["provenance"]["declared"], 20);
+                assert_eq!(row["total_tokens"], 20);
+            }
+            count += rows.len();
+            pages += 1;
+            let cursor = &usage["outcomes"]["nextCursor"];
+            if cursor.is_null() {
+                break;
+            }
+            if pages == 1 {
+                let id = cursor.as_str().unwrap().split_once(':').unwrap().0;
+                let mut invalid = params.clone();
+                for position in ["0", "0:0", "0:450", "0:451", "1:0", "0::1"] {
+                    invalid["outcome_cursor"] = json!(format!("{id}:{position}"));
+                    assert_eq!(
+                        plane
+                            .execute(operation, invalid.clone(), &caller)
+                            .unwrap_err()
+                            .code,
+                        ErrorCode::ParamsInvalid
+                    );
+                }
+                invalid["outcome_cursor"] = cursor.clone();
+                invalid["window_start_ms"] = json!(START + 1);
+                assert_eq!(
+                    plane.execute(operation, invalid, &caller).unwrap_err().code,
+                    ErrorCode::ParamsInvalid
+                );
+            }
+            params["outcome_cursor"] = cursor.clone();
+        }
+        assert!(pages > 1);
+        assert_eq!(count, 450);
+        assert_eq!(
+            names,
+            (0..450).map(|i| format!("activity_{i:03}")).collect()
+        );
+    }
+
+    // The full table fits beside the first outcome. A larger second row
+    // must continue without repeating the table or losing its own mix.
+    let mut params = serde_json::to_value(input()).unwrap();
+    let first = plane
+        .execute("review.prepare", params.clone(), &caller)
+        .unwrap();
+    assert_eq!(first["usage"]["activities"].as_array().unwrap().len(), 180);
+    assert!(first["usage"]["activity_page"].is_null());
+    assert_eq!(
+        first["usage"]["outcomes"]["rows"].as_array().unwrap().len(),
+        1
+    );
+    params["outcome_cursor"] = first["usage"]["outcomes"]["nextCursor"].clone();
+    let last = plane.execute("review.prepare", params, &caller).unwrap();
+    let usage = &last["usage"];
+    assert_eq!(
+        usage["activity_page"],
+        json!({"offset":180,"total_rows":180})
+    );
+    assert_eq!(usage["activities"], json!([]));
+    assert_eq!(usage["outcomes"]["rows"][0]["outcomeId"], "other-outcome");
+    assert_eq!(
+        usage["outcomes"]["rows"][0]["effort"]["activities"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1401
+    );
+    assert!(usage["outcomes"]["nextCursor"].is_null());
 }
 
 #[test]
@@ -1344,6 +1659,47 @@ fn check_cleared_worktrees(plane: &ControlPlane, user: &Caller, range: &str, buc
     }
 }
 
+// wait_for_refresh covers one foreground interval. A real producer can still
+// own the query after that interval. Keep verifying the selection on every
+// reply and only continue a pending read, never a failed or completed one.
+fn settled_repository_detail(
+    plane: &ControlPlane,
+    user: &Caller,
+    mut params: Value,
+    check: impl Fn(&Value),
+) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    params["wait_for_refresh"] = json!(false);
+    check(
+        &plane
+            .execute("usage.repository", params.clone(), user)
+            .unwrap(),
+    );
+    params["wait_for_refresh"] = json!(true);
+    loop {
+        let detail = plane
+            .execute("usage.repository", params.clone(), user)
+            .unwrap();
+        check(&detail);
+        let coverage = &detail["coverage"];
+        if coverage["unavailable_reasons"] != json!({"api_refresh_pending":1})
+            && !matches!(
+                coverage["snapshot"]["progress_stage"].as_str(),
+                Some("cache_refresh" | "source_read")
+            )
+        {
+            return detail;
+        }
+        assert_ne!(coverage["snapshot"]["refresh_failed"], true);
+        assert!(
+            std::time::Instant::now() < deadline
+                && plane.usage().wait_for_display_refresh(deadline)
+                && plane.usage().wait_for_collector_refresh(deadline),
+            "repository detail did not settle"
+        );
+    }
+}
+
 fn check_worktree_gap(
     plane: &ControlPlane,
     user: &Caller,
@@ -1352,32 +1708,28 @@ fn check_worktree_gap(
     range: &str,
     reason: &str,
 ) {
-    for wait in [false, true] {
-        let detail = plane
-            .execute(
-                "usage.repository",
-                json!({"repository_id":"project-alpha","range":range,"wait_for_refresh":wait,
-                "worktree_ids":ids,"include_unassigned":include_unassigned}),
-                user,
-            )
-            .unwrap();
-        let scope = &detail["worktree_scope"];
-        assert_eq!(scope["selected_worktree_ids"], ids);
-        assert_eq!(scope["include_unassigned"], include_unassigned);
-        assert_eq!(scope["attribution_available"], false);
-        assert!(detail["totals"]["total_tokens"].is_null());
-        if wait {
-            assert_eq!(
-                detail["coverage"]["unavailable_reasons"],
-                json!({(reason):1})
-            );
-            assert_eq!(
-                detail["coverage"]["snapshot"]["refresh_failed"],
-                reason == "api_params_invalid"
-            );
+    let detail = settled_repository_detail(
+        plane,
+        user,
+        json!({"repository_id":"project-alpha","range":range,
+            "worktree_ids":ids,"include_unassigned":include_unassigned}),
+        |detail| {
+            let scope = &detail["worktree_scope"];
+            assert_eq!(scope["selected_worktree_ids"], ids);
+            assert_eq!(scope["include_unassigned"], include_unassigned);
+            assert_eq!(scope["attribution_available"], false);
+            assert!(detail["totals"]["total_tokens"].is_null());
             assert!(!detail.to_string().contains("fixture-private"));
-        }
-    }
+        },
+    );
+    assert_eq!(
+        detail["coverage"]["unavailable_reasons"],
+        json!({(reason):1})
+    );
+    assert_eq!(
+        detail["coverage"]["snapshot"]["refresh_failed"],
+        reason == "api_params_invalid"
+    );
 }
 
 fn check_unavailable_worktrees(plane: &ControlPlane, user: &Caller) {
@@ -1637,15 +1989,20 @@ fn progress_distinguishes_a_completed_chart_from_an_active_read() {
 fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readable() {
     let mut fixture = Fixture::new();
     let root = fixture._temporary.path();
+    let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let available = restored.clone();
     let peer = Peer::with_identity(
         root,
         &root.join("usage-home"),
         Some(capability()),
         Vec::new(),
-        |path| match path.file_name().unwrap().to_str().unwrap() {
+        move |path| match path.file_name().unwrap().to_str().unwrap() {
             "repo" => Ok(Some(KEY.to_owned())),
             "moved" => Ok(Some(KEY.replace('b', "c"))),
             "unmapped" => Ok(None),
+            "restored" => Ok(available
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| KEY.to_owned())),
             "invalid" => Ok(Some("fixture-private".into())),
             _ => Err(json!({"code":-32603})),
         },
@@ -1819,6 +2176,25 @@ fn usage_identity_tracks_the_requested_checkout_even_when_old_history_is_readabl
             json!(root.join("invalid"))
         ]
     );
+    drop(requests);
+    relocate("restored");
+    assert_eq!(
+        list_row()["coverage"]["unavailable_reasons"]["mapping_unavailable"],
+        1
+    );
+    restored.store(true, std::sync::atomic::Ordering::SeqCst);
+    let different_range = plane
+        .execute(
+            "usage.repositories",
+            json!({"range":"7d","wait_for_refresh":true}),
+            &authorized,
+        )
+        .unwrap();
+    assert_eq!(
+        different_range["repositories"][0]["total_tokens"], 135,
+        "a prior negative probe cannot disable another collection's lookup"
+    );
+    assert_eq!(link(), KEY);
 }
 
 #[test]
@@ -1837,6 +2213,345 @@ fn all_repositories_restart_a_rejected_lease_once_without_mixing_publications() 
 }
 
 #[test]
+fn all_repositories_survive_slow_identity_gaps_across_parallel_continuations() {
+    check_all_repository_ranges(105, ListLease::Congested);
+}
+
+#[test]
+fn repository_list_checks_source_identity_again_after_preparation() {
+    use crate::usage_api_fixture::ResponseGate;
+    use std::time::Duration;
+
+    let mut fixture = Fixture::new();
+    register_list_roots(&fixture, 2, |_, path| std::fs::create_dir(path).unwrap());
+    let root = fixture._temporary.path();
+    let gate = ResponseGate::default();
+    let blocked = gate.clone();
+    let (observed, next_root) = std::sync::mpsc::channel();
+    let peer = Peer::with_identity(
+        root,
+        &root.join("usage-home"),
+        Some(capability()),
+        vec![],
+        move |path| {
+            if path.ends_with("repo-001") {
+                observed.send(()).unwrap();
+                blocked.wait();
+                Ok(Some(KEY.into()))
+            } else {
+                Ok(None)
+            }
+        },
+        |_| panic!("never send a summary using a different socket"),
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = candidate_usage_plane(&fixture, START + WEEK);
+    let _drain = DrainUsage(plane.usage());
+    let release = gate.release_on_drop();
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |wait| {
+        plane
+            .execute(
+                "usage.repositories",
+                json!({"range":"24h","wait_for_refresh":wait}),
+                &user,
+            )
+            .unwrap()
+    };
+    read(false);
+    next_root.recv_timeout(Duration::from_secs(3)).unwrap();
+    let socket = peer.source.api_socket.as_ref().unwrap();
+    std::fs::rename(socket, root.join("original.sock")).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    release.release();
+    let settled = read(true);
+    let rows = settled["repositories"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row["total_tokens"].is_null());
+        assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], true);
+        assert_eq!(
+            row["coverage"]["unavailable_reasons"],
+            json!({"api_socket_identity_mismatch":1}),
+            "neither a missing nor a confirmed identity may cross a socket change"
+        );
+    }
+}
+
+#[test]
+fn repository_list_stops_a_twice_expired_view_without_showing_two_publications() {
+    check_repeated_list_expiry(false);
+    check_repeated_list_expiry(true);
+}
+
+fn check_repeated_list_expiry(warm: bool) {
+    use crate::usage_api_fixture::{ResponseGate, headline_response};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut fixture = Fixture::new();
+    register_list_roots(&fixture, 9, |_, path| std::fs::create_dir(path).unwrap());
+    let root = fixture._temporary.path();
+    let mut cap = capability();
+    cap["supportsTokenHeadlines"] = json!(true);
+    let gate = ResponseGate::default();
+    let blocked = gate.clone();
+    let (observed, next_view) = std::sync::mpsc::channel();
+    let attempts = AtomicUsize::new(0);
+    let peer = Peer::with_identity(
+        root,
+        &root.join("usage-home"),
+        Some(cap),
+        vec![],
+        |path| {
+            let id = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("repo-")
+                .unwrap_or("0")
+                .parse::<usize>()
+                .unwrap();
+            Ok(Some(format!("repo_{id:040x}")))
+        },
+        move |params| {
+            if params["expectedSnapshot"].is_null() {
+                attempts.fetch_add(1, Ordering::SeqCst);
+            }
+            let view = attempts.load(Ordering::SeqCst) - usize::from(warm);
+            let id = usize::from_str_radix(
+                params["repositoryKey"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("repo_"),
+                16,
+            )
+            .unwrap();
+            if view == 2 && id == 1 {
+                observed.send(()).unwrap();
+                blocked.wait();
+            }
+            if (view == 1 && id >= 5) || (view == 2 && id >= 3) {
+                return Err(json!({"code":-32602,
+                    "message":"local usage snapshot changed; restart pagination"}));
+            }
+            let mut answer = headline_response(params, START + WEEK);
+            answer["snapshot"]["sourceWatermark"] =
+                json!(format!("usage-v2:headline:view-{view}:g7:w42"));
+            Ok(answer)
+        },
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = candidate_usage_plane(&fixture, START + WEEK);
+    let _drain = DrainUsage(plane.usage());
+    let release = gate.release_on_drop();
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let read = |wait| {
+        plane
+            .execute(
+                "usage.repositories",
+                json!({"range":"24h","wait_for_refresh":wait}),
+                &user,
+            )
+            .unwrap()
+    };
+    if warm {
+        let previous = read(true);
+        assert!(
+            previous["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["coverage"]["sources"][0]["source_watermark"]
+                    == "usage-v2:headline:view-0:g7:w42")
+        );
+        plane.usage().expire_collector_cache();
+        plane.usage().expire_repository_lists();
+    }
+    let started = Instant::now();
+    while next_view.try_recv().is_err() {
+        read(false);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let during = read(false);
+    let rows = during["repositories"].as_array().unwrap();
+    if !warm {
+        assert_eq!(
+            rows[0]["coverage"]["sources"][0]["source_watermark"],
+            "usage-v2:headline:view-2:g7:w42"
+        );
+    }
+    for row in &rows[usize::from(!warm)..] {
+        if warm {
+            assert_eq!(
+                row["coverage"]["sources"][0]["source_watermark"],
+                "usage-v2:headline:view-0:g7:w42",
+                "retain the last complete list during restart"
+            );
+        } else {
+            assert!(
+                row["total_tokens"].is_null(),
+                "old publication visible during restart"
+            );
+        }
+        assert_eq!(row["coverage"]["snapshot"]["refreshing"], true);
+        assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], false);
+    }
+    release.release();
+    let settled = read(true);
+    assert_eq!(read(true), settled);
+    for (i, row) in settled["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
+        assert_eq!(
+            row["coverage"]["snapshot"]["refresh_failed"],
+            warm || i >= 3
+        );
+        if warm {
+            assert_eq!(row["total_tokens"], 120);
+            assert!(row["coverage"]["loading"].is_null());
+            assert_eq!(
+                row["coverage"]["sources"][0]["source_watermark"],
+                "usage-v2:headline:view-0:g7:w42"
+            );
+            assert_eq!(row["coverage"]["events"]["api_snapshot_stale"], 1);
+            assert_eq!(row["coverage"]["events"]["api_snapshot_expired"], 1);
+            assert_eq!(row["coverage"]["snapshot"]["updated_at_ms"], START + WEEK);
+        } else if i >= 3 {
+            assert!(row["total_tokens"].is_null());
+            assert_eq!(
+                row["coverage"]["unavailable_reasons"],
+                json!({"api_snapshot_expired":1})
+            );
+        } else {
+            assert_eq!(row["total_tokens"], 120);
+            assert_eq!(
+                row["coverage"]["sources"][0]["source_watermark"],
+                "usage-v2:headline:view-2:g7:w42"
+            );
+        }
+    }
+    let requests = peer.requests.lock().unwrap();
+    let calls = requests
+        .iter()
+        .filter(|r| r["method"] == "localUsage/summary")
+        .count();
+    assert_eq!(
+        calls,
+        10 + usize::from(warm) * 9,
+        "one rejection per view, no more requests on the dead pin"
+    );
+}
+
+#[test]
+fn repository_list_bounds_transient_identity_and_producer_contention() {
+    use crate::usage_api_fixture::headline_response;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    for (stalls, busy, failures, terminal) in [
+        (1, "", 0, None),
+        (2, "", 0, Some("api_handshake_incomplete")),
+        (0, "reader_busy", 1, None),
+        (0, "snapshot_capacity_busy", 1, None),
+        (0, "reader_busy", 2, Some("api_source_unavailable")),
+        (0, "reader_unavailable", 1, Some("api_source_unavailable")),
+        (0, "other_source", 1, Some("api_source_unavailable")),
+    ] {
+        let mut fixture = Fixture::new();
+        let root = fixture._temporary.path();
+        let mut cap = capability();
+        cap["supportsTokenHeadlines"] = json!(true);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let attempts = connections.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let responses = reads.clone();
+        let peer = Peer::with_handshake(
+            root,
+            &root.join("usage-home"),
+            Some(cap),
+            vec![],
+            move || attempts.fetch_add(1, Ordering::SeqCst) >= stalls,
+            |_| Ok(Some(KEY.into())),
+            move |params| {
+                if responses.fetch_add(1, Ordering::SeqCst) < failures {
+                    let (source, reason) = if busy == "other_source" {
+                        ("fixture-private", "reader_busy")
+                    } else {
+                        ("usage-v2", busy)
+                    };
+                    return Err(json!({"code":-32603,"message":"fixture-private",
+                        "data":{"source":source,"coverage":"unavailable",
+                            "reason":reason,"retryable":true}}));
+                }
+                Ok(headline_response(params, START + WEEK))
+            },
+        );
+        fixture.config.codex_usage_sources = vec![peer.source.clone()];
+        let plane = candidate_usage_plane(&fixture, START + WEEK);
+        let _drain = DrainUsage(plane.usage());
+        let user = Caller {
+            work: None,
+            ..caller()
+        };
+        let read = || {
+            let before = Instant::now();
+            let response = plane
+                .execute(
+                    "usage.repositories",
+                    json!({"range":"24h","wait_for_refresh":true}),
+                    &user,
+                )
+                .unwrap();
+            assert!(before.elapsed() < Duration::from_secs(1));
+            assert!(!response.to_string().contains("fixture-private"));
+            response["repositories"][0].clone()
+        };
+        let started = Instant::now();
+        let row = loop {
+            let row = read();
+            let status = &row["coverage"]["snapshot"];
+            if status["refreshing"] != true {
+                break row;
+            }
+            assert_eq!(status["refresh_failed"], false);
+            assert!(row["total_tokens"].is_null());
+            assert!(started.elapsed() < Duration::from_secs(10));
+        };
+        assert_eq!(
+            row["coverage"]["snapshot"]["refresh_failed"],
+            terminal.is_some(),
+            "stalls={stalls}, source={busy}, failures={failures}"
+        );
+        if let Some(reason) = terminal {
+            assert!(row["total_tokens"].is_null());
+            assert_eq!(row["coverage"]["unavailable_reasons"], json!({(reason):1}));
+        } else {
+            assert_eq!(row["total_tokens"], 120);
+        }
+        assert_eq!(read(), row);
+        let summaries = failures + usize::from(terminal.is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), summaries);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            (stalls + 1).min(2) + summaries
+        );
+    }
+}
+
+#[test]
 #[ignore = "runs the full collection beyond the thirty-second display freshness interval"]
 fn all_repositories_slow_mixed_ranges_settle_before_revalidation() {
     check_all_repository_ranges(105, ListLease::Slow);
@@ -1847,6 +2562,7 @@ enum ListLease {
     Ready,
     Delayed,
     Expired,
+    Congested,
     Slow,
 }
 
@@ -1917,15 +2633,20 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         std::sync::Mutex::new(std::collections::BTreeMap::<u64, (u64, Option<Instant>)>::new());
     let slow = lease == ListLease::Slow;
     let rotating = lease == ListLease::Expired;
-    let full_size = slow || rotating;
+    let congested = lease == ListLease::Congested;
+    let full_size = slow || rotating || congested;
     let missing = move |id: u64| id == 52 || (full_size && (31..52).contains(&id));
     let watermark = |start, attempt| format!("usage-v2:headline:range-{start}-{attempt}:g7:w42");
+    let resolving = arrived.clone();
     let peer = Peer::with_identity(
         root,
         &root.join("usage-home"),
         Some(cap),
         vec![],
         move |path| {
+            if congested {
+                let _ = resolving.try_send(());
+            }
             let i = path
                 .file_name()
                 .unwrap()
@@ -1935,6 +2656,12 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 .unwrap_or("0")
                 .parse::<u64>()
                 .unwrap();
+            if congested && missing(i) {
+                // Three lists cross the same run of 22 absent roots. Each
+                // response fits its IPC budget, but a contiguous run exceeds
+                // five seconds even if a restarted list runs by itself.
+                std::thread::sleep(Duration::from_millis(245));
+            }
             Ok((!missing(i)).then(|| format!("repo_{i:040x}")))
         },
         move |params| {
@@ -1961,15 +2688,23 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
             let (attempt, last_response) = attempts.entry(start).or_default();
             if params["expectedSnapshot"].is_null() {
                 *attempt += 1;
-            } else if (rotating && id == 70 && (*attempt == 1 || start == RANGES[2].1))
+            } else if (rotating && id == 70 && *attempt == 1)
                 || params["expectedSnapshot"] != watermark(start, *attempt)
-                || (slow && last_response.is_none_or(|at| at.elapsed() > Duration::from_secs(5)))
+                || ((slow || congested)
+                    && last_response.is_none_or(|at| at.elapsed() > Duration::from_secs(5)))
             {
-                // Expiry and a persistent parameter rejection share the same
-                // public JSON-RPC code. Neither private payload is admissible.
-                return Err(
-                    json!({"code":-32602, "message":"fixture-private", "data":"fixture-private"}),
-                );
+                return Err(json!({
+                    "code":-32602,
+                    "message":"local usage snapshot changed; restart pagination"
+                }));
+            } else if rotating
+                && ((id == 4 && start == RANGES[0].1) || (id == 70 && start == RANGES[2].1))
+            {
+                // A genuine parameter error uses the same code. Neither this
+                // row nor the rest of the collection should be retried for it.
+                return Err(json!({"code":-32602,
+                        "message":"local usage snapshot changed; restart pagination fixture-private",
+                        "data":"fixture-private"}));
             }
             if slow {
                 std::thread::sleep(Duration::from_millis(140));
@@ -2090,11 +2825,26 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
     }
 
     let began = Instant::now();
-    let until = began + Duration::from_secs(if slow { 90 } else { 10 });
+    let until = began
+        + Duration::from_secs(if slow {
+            90
+        } else if congested {
+            55
+        } else {
+            10
+        });
     let mut longest_wait = Duration::ZERO;
     let populated = loop {
-        let reports = RANGES.map(|(range, _, _)| {
-            let (report, elapsed) = read(range, true);
+        let progress = if congested {
+            std::thread::scope(|scope| {
+                RANGES
+                    .map(|(range, _, _)| scope.spawn(move || read(range, true)))
+                    .map(|request| request.join().unwrap())
+            })
+        } else {
+            RANGES.map(|(range, _, _)| read(range, true))
+        };
+        let reports = progress.map(|(report, elapsed)| {
             longest_wait = longest_wait.max(elapsed);
             report
         });
@@ -2120,6 +2870,21 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         "a cold read left part of the list unadmitted"
     );
     eprintln!("{count} repositories, longest bounded continuation {longest_wait:?}");
+    if congested {
+        let failures = populated.each_ref().map(|report| {
+            report["repositories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["coverage"]["unavailable_reasons"]["api_params_invalid"] == 1)
+                .count()
+        });
+        eprintln!(
+            "Parallel collections after slow mapping gaps settled in {:?}, invalid rows {failures:?}",
+            began.elapsed()
+        );
+        assert_eq!(failures, [0; 3]);
+    }
     if slow {
         assert!(began.elapsed() > Duration::from_secs(30));
         eprintln!("Three slow ranges settled in {:?}", began.elapsed());
@@ -2138,7 +2903,7 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
                 .parse::<u64>()
                 .unwrap();
             assert_eq!(row["range"], range);
-            if rotating && id == 70 && range == "30d" {
+            if rotating && ((id == 70 && range == "30d") || (id == 4 && range == "24h")) {
                 assert!(row["total_tokens"].is_null());
                 assert_eq!(row["coverage"]["snapshot"]["refreshing"], false);
                 assert_eq!(row["coverage"]["snapshot"]["refresh_failed"], true);
@@ -2215,8 +2980,15 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         assert!((mapped..=mapped * expected_attempts as usize).contains(&batch.len()));
         assert!(batch[0]["expectedSnapshot"].is_null());
         let mut attempt = 0;
-        for request in &batch {
+        for (index, request) in batch.iter().enumerate() {
             if request["expectedSnapshot"].is_null() {
+                if attempt > 0 {
+                    assert_eq!(
+                        batch[index - 1]["repositoryKey"],
+                        format!("repo_{:040x}", 70),
+                        "only a rejected snapshot permits restarting {range}"
+                    );
+                }
                 attempt += 1;
             } else {
                 assert_eq!(
@@ -2237,9 +3009,10 @@ fn check_all_repository_ranges(count: usize, lease: ListLease) {
         .filter(|r| r["method"] == "localUsage/repositoryIdentity")
         .count();
     if full_size {
-        assert!(
-            (83 + 22 * RANGES.len()..=83 + 22 * RANGES.len() * expected_attempts as usize)
-                .contains(&confirmations)
+        assert_eq!(
+            confirmations,
+            83 + 22 * RANGES.len(),
+            "a publication restart must preserve this cycle's identity confirmations"
         );
     } else {
         assert_eq!(confirmations, count - 1 + RANGES.len());
@@ -3256,7 +4029,9 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
     // successful but unobserved identities, existing non-repositories and
     // absent roots through the same candidate's real identity resolver.
     register_list_roots(fixture, 105, |index, path| {
-        if index <= 82 {
+        // Keep the 22 missing identities together between two groups
+        // of measured/unobserved roots, not beyond the last pinned read.
+        if !(31..=52).contains(&index) {
             assert!(
                 std::process::Command::new("git")
                     .args(["init", "--quiet", "--template="])
@@ -3266,7 +4041,7 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
                     .status
                     .success()
             );
-        } else if index <= 90 {
+        } else if index <= 38 {
             std::fs::create_dir(path).unwrap();
         }
     });
@@ -3291,16 +4066,20 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
     };
     let started = Instant::now();
     let ranges = ["24h", "7d", "30d"];
+    let parallel = |wait| {
+        std::thread::scope(|scope| {
+            ranges
+                .map(|range| scope.spawn(move || read(range, wait)))
+                .map(|request| request.join().unwrap())
+        })
+    };
     for _ in 0..2 {
-        for range in ranges {
-            assert_eq!(
-                read(range, false)["repositories"].as_array().unwrap().len(),
-                105
-            );
+        for report in parallel(false) {
+            assert_eq!(report["repositories"].as_array().unwrap().len(), 105);
         }
     }
     let reports = loop {
-        let reports = ranges.map(|range| read(range, true));
+        let reports = parallel(true);
         if reports.iter().all(|report| {
             report["repositories"]
                 .as_array()
@@ -3356,15 +4135,13 @@ fn check_candidate_repository_ranges(fixture: &Fixture, end: u64, tokens: u64) {
         );
     }
     check_unavailable_worktrees(&plane, &user);
-    let all = plane
-        .execute(
-            "usage.repository",
-            json!({"repository_id":"project-alpha","wait_for_refresh":true}),
-            &user,
-        )
-        .unwrap();
+    let all = settled_repository_detail(
+        &plane,
+        &user,
+        json!({"repository_id":"project-alpha"}),
+        |detail| assert_eq!(detail["worktree_scope"]["attribution_available"], false),
+    );
     assert_eq!(all["totals"]["total_tokens"], tokens);
-    assert_eq!(all["worktree_scope"]["attribution_available"], false);
     check_cleared_worktrees(&plane, &user, "24h", 24);
 }
 

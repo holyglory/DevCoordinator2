@@ -366,12 +366,12 @@ pub fn publish(
             [generation.to_string()],
         )?;
         let candidates = {
-            let mut statement = connection.prepare("SELECT deployment_id,component,port,generation,lease_id FROM domain_routes WHERE port IS NOT NULL")?;
-            statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,u16>(2)?, row.get::<_,Option<u32>>(3)?, row.get::<_,Option<String>>(4)?)))?.collect::<Result<Vec<_>,_>>()?
+            let mut statement = connection.prepare("SELECT domain,component,port,generation,lease_id,published_at,xmin::text,deployment_id FROM domain_routes WHERE port IS NOT NULL")?;
+            statement.query_map([], |row| Ok((row.get::<_,String>(7)?, crate::ports::ManagedRoute::from_row(row)?)))?.collect::<Result<Vec<_>,_>>()?
         };
-        for (deployment, component, port, selected, lease) in candidates {
-            if lease.is_none() || crate::ports::route_lease(connection, &deployment, &component, port, selected, lease.as_deref())?.is_none() {
-                crate::ports::withdraw_conflict(connection, &deployment, &component)?;
+        for (deployment, route) in candidates {
+            if let Some(reason) = route.lease_failure(connection, &deployment)? {
+                crate::ports::withdraw_conflict(connection, &deployment, &route, reason)?;
             }
         }
         let mut routes = Vec::new();
@@ -830,6 +830,17 @@ mod tests {
         )
         .unwrap();
         assert!(document.routes.is_empty());
+        database
+            .read(|connection| {
+                let withdrawn = crate::ports::ManagedRoute::read(connection, "d1")?.unwrap();
+                assert!(withdrawn.port.is_none() && withdrawn.lease_id.is_none());
+                assert_eq!(
+                    withdrawn.withdrawal(connection, "d1")?.unwrap().reason,
+                    devcoordinator2_api::results::RouteWithdrawalReason::LeaseMismatch
+                );
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(
             database
                 .read(|c| Ok(c.query_row(

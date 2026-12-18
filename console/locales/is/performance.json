@@ -146,6 +146,7 @@
   "reviewRevision": "Útgáfa {number}",
   "verifiedDelivery": "Afhending staðfest",
   "verificationPending": "Bíður staðfestingar",
+  "timeToOutcome": "Tími þar til niðurstaða er staðfest",
   "label_active_agent_time": "Virkur tími fulltrúa",
   "label_elapsed_execution_time": "Liðinn keyrslutími",
   "label_recorded_waiting_time": "Skráður biðtími",

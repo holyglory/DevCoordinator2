@@ -131,6 +131,16 @@ Sources without the compact capability still use the validated rich response.
 An omitted or null identity indicates a missing mapping. A malformed
 non-null identity reports `api_contract_unsupported`.
 
+Before requesting a compact view, the worker checks repository identities
+one row at a time, rotating among pending collections. An interrupted or
+timed-out identity handshake or read gets one more bounded attempt for the
+same socket. A positive proof from another range can be used only for the
+same root and verified source within its original lifetime. A missing
+identity applies only to this repository, root, socket and refresh cycle.
+It cannot establish a lasting mapping or a negative result for another read.
+This keeps a slow sequence of missing mappings outside the lifetime of a
+compact source snapshot.
+
 If the first source query is still running after a bounded wait, the next row
 checks that same query for its published view. Only the opening repository
 can use its measurements. Other repositories request their own totals from
@@ -155,10 +165,21 @@ capacity does not signal a source failure. The request thread never runs a
 separate scan of rich summaries before this refresh.
 
 The source can stop accepting an old snapshot while a list is loading.
-If a request with `expectedSnapshot` receives `-32602`, the consumer can
-open a new view once for that collection. It retains the original cutoff
-and rechecks the entire list. A second rejection, an error on the opening
-request or a mismatched reply remains visible. Completed pinned results
+When the source explicitly reports expiry for the requested
+`expectedSnapshot`, the consumer can open a new view once for that
+collection. It retains the original cutoff, withholds partial values from
+the abandoned view and rechecks the entire list. A second expiry stops
+requests against that view. In a cold list, measured rows from the new
+view remain available and missing measurements report `api_snapshot_expired`.
+For a warm list, the cache holds the last completed measurements until
+all requested rows settle. Both saved rows and staged replacements count
+against the page and total byte limits. If the second view also expires,
+the cache discards its partial measurements and marks the saved values
+stale with the failed refresh reason, keeping the original measurement
+times. A newly confirmed missing mapping still replaces an old measurement.
+
+An ordinary parameter error stays on its own row. Errors on the opening
+request and mismatched replies remain visible. Completed pinned results
 remain reusable for the identical snapshot while the cache retains them.
 Other ranges keep their own progress and place in the queue.
 
@@ -212,6 +233,24 @@ Source active-agent time is the sum of per-agent/thread unions and remains
 separate from wall time. Repository active measurements are not allocated into
 phases or outcomes. Diagnostic operation-interval sums remain separate snapshot
 metadata and are never substituted for any union.
+
+For a rich report, join `timingByActivity` and `operationsByActivity` to
+the token and cost rows by phase and activity. Sum operation counts across
+provenance groups once. Retain activities observed only in time or operations.
+The optional `usage.activities[].timing` object gives `active_agent_ms`,
+`elapsed_execution_ms` and `recorded_wait_ms` with measured, exact and
+unknown values. The same row can include `retry_operations` and
+`rework_operations`. Missing counters stay absent. Do not sum durations
+across overlapping categories to compute time to a verified outcome.
+
+Validate a complete price against the provider quantities for each available
+component, including signed adjustments. Keep the processing tier supplied
+by the producer and use `mixed` across unlike tiers. Preserve unpriced token
+counts. When `cacheWriteUnknownObservations` is positive, neither the
+write count nor the derived uncached count is exact. Keep both unavailable
+and show any measured subtotal as partial. Compare prices only when the
+four individually rounded charges add up to the exact reported total.
+An older report with a rounding difference can still be displayed.
 
 Cost availability reasons retain their bounded content-free labels and counts.
 A producer can return an unknown processing tier for an empty period. This is
@@ -283,11 +322,14 @@ custom period boundaries remain unchanged. Pending overview and review
 measurements use loading text until their bounded source read completes, rather
 than claiming that data is unavailable or that the period has no outcomes.
 
-Compact review usage pages retain their 16 KiB evidence-packet budget. Dedicated
-Performance usage pages retain measured activity, outcome, kind, and coverage
-breakdowns within a 64 KiB page budget; a page that cannot fit fails explicitly.
-Complete Performance results are bounded to 128 KiB, leaving room for the
-transport envelope. A repository-wide Performance chart may aggregate canonical
+Review and Performance reads retain the full activity, outcome, kind, cost,
+time and coverage breakdowns. There is no review-specific byte cap. Follow
+`usage.outcomes.nextCursor` to the end of the frozen result, including pages
+without outcome rows. When the transport requires activity slices,
+`usage.activity_page` supplies the offset and total row count. Append those
+rows in order. Without that field the activity table is complete and can
+repeat across pages. Count repeated aggregates only once.
+A repository-wide Performance chart may aggregate canonical
 repository activity rows when the producer omits that aggregate map. Explicit
 producer maps remain intact, and repository rows never allocate activity to a
 named workstream or outcome.
@@ -349,13 +391,22 @@ A failed refresh preserves these measurements with
 replaces them. Cold failures still have no measurements. Existing memory, byte,
 admission, retry and eviction bounds apply; no usage copy is stored durably.
 
-Matching JSON-RPC error replies use fixed categories derived only from their
-integer code: internal error (`-32603`) is `api_source_unavailable`, missing
+Matching JSON-RPC error replies use fixed categories. The default mapping
+for internal error (`-32603`) is `api_source_unavailable`, missing
 method (`-32601`) is `api_contract_unsupported`, invalid parameters (`-32602`)
 is `api_params_invalid`, and invalid request or parse errors (`-32600` or
 `-32700`) are `api_request_invalid`. Other integer error codes are
 `api_source_error`. Missing or malformed codes and ambiguous result/error
-replies remain contract failures. Upstream messages and error data are never
+replies remain contract failures.
+
+Two specific summary replies also require an exact producer signal.
+Only a pinned request receiving `-32602` with the producer's fixed
+snapshot-change message can identify an expired view. For a compact read,
+`-32603` with an explicit retryable usage-v2 admission refusal
+(`reader_busy` or `snapshot_capacity_busy` and unavailable coverage)
+allows one bounded retry of the same request in its existing slot. Verify
+the socket again and preserve the original deadline. A second refusal
+reports source unavailability. Upstream messages and error data are never
 copied into reports. A source error clears query loading, preserves existing
 measurements with failed-refresh coverage, and can recover on a later read.
 
@@ -387,6 +438,15 @@ the cache loader finishes. Usage and Progress continue actual cache/query
 work, but completed usage-v2 reads with only publication backlog do not start
 immediate or repeated refresh requests. Snapshots without usage-v2 source
 provenance retain the legacy refresh continuation behavior.
+
+Progress omits the private source list. Its token snapshot reports
+`progress_stage: "producer_publication"` when verified usage-v2 evidence
+shows a publication delay after the owned reads have finished. The page
+can stop waiting even when `refreshing` remains true. A loader, a pending
+source or an active `cache_refresh` or `source_read` still takes priority.
+Only one configured, available collector with a valid positive
+`freshest_at_ms` no later than the current time can supply a single
+measurement cutoff. A multi-source result keeps its saved-time label.
 
 ## Verification and activation
 

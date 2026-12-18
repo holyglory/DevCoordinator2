@@ -114,6 +114,9 @@ pub trait Job: Send + Sync + 'static {
     }
     fn run(&self, budget: &mut Budget, cursor: Option<String>) -> JobResult;
 }
+// An explicit worker which owns a broker permit needs the durable retry
+// time without another submission. Other callers only consume the result.
+type StepReply = Result<(JobResult, u64), String>;
 struct Request {
     job: Arc<dyn Job>,
     duration: Duration,
@@ -122,7 +125,7 @@ struct Request {
     cursor: Option<String>,
     interval: Option<Duration>,
     forced: bool,
-    reply: oneshot::Sender<Result<JobResult, String>>,
+    reply: oneshot::Sender<StepReply>,
 }
 struct Queue {
     items: VecDeque<Request>,
@@ -235,7 +238,8 @@ fn run_worker(database: &Database, shared: &Shared) {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
-        if matches!(&result, Ok(result) if !matches!(result.status, JobStatus::Deferred {..})) {
+        if matches!(&result, Ok((result, _)) if !matches!(result.status, JobStatus::Deferred {..}))
+        {
             shared.changed.send_replace(());
         }
         let _ = request.reply.send(result);
@@ -295,7 +299,7 @@ impl Scheduler {
         cursor: Option<String>,
         interval: Option<Duration>,
         forced: bool,
-    ) -> Result<oneshot::Receiver<Result<JobResult, String>>, String> {
+    ) -> Result<oneshot::Receiver<StepReply>, String> {
         let shared = &self.pool.shared;
         if shared.stop.load(Ordering::Acquire) {
             return Err("maintenance scheduler is stopping".into());
@@ -346,6 +350,17 @@ impl Scheduler {
         budget: Budget,
         cursor: Option<String>,
     ) -> Result<JobResult, String> {
+        self.submit_paced(job, budget, cursor)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    pub(crate) async fn submit_paced(
+        &self,
+        job: Arc<dyn Job>,
+        budget: Budget,
+        cursor: Option<String>,
+    ) -> StepReply {
         self.enqueue(job, budget, cursor, None, false)?
             .await
             .map_err(|_| "maintenance result unavailable")?
@@ -359,6 +374,7 @@ impl Scheduler {
         self.enqueue(job, budget, cursor, None, false)?
             .blocking_recv()
             .map_err(|_| "maintenance result unavailable")?
+            .map(|(result, _)| result)
     }
     pub fn shutdown(&self) {
         self.pool.shutdown();
@@ -381,8 +397,20 @@ impl Scheduler {
         let deadline = not_before_ms.map_or(Duration::from_secs(1), |due| {
             Duration::from_millis(due.saturating_sub(now_ms()))
         });
+        let changed = async {
+            if not_before_ms.is_some() {
+                // A completion can free a queue slot, but it cannot make a
+                // saved cursor or an outstanding lease due. Only shutdown
+                // can interrupt this explicit deadline.
+                let _ = events
+                    .wait_for(|_| self.pool.shared.stop.load(Ordering::Acquire))
+                    .await;
+            } else {
+                let _ = events.changed().await;
+            }
+        };
         tokio::select! {
-            _ = tokio::time::timeout(deadline, events.changed()) => {},
+            _ = tokio::time::timeout(deadline, changed) => {},
             _ = shutdown.changed() => return false,
         }
         !self.pool.shared.stop.load(Ordering::Acquire) && !*shutdown.borrow()
@@ -447,7 +475,7 @@ fn now_ms() -> u64 {
         .as_millis()
         .min(i64::MAX as u128) as u64
 }
-fn run_step(database: &Database, shared: &Shared, request: &Request) -> Result<JobResult, String> {
+fn run_step(database: &Database, shared: &Shared, request: &Request) -> StepReply {
     let key = request.job.key();
     let now = now_ms();
     let claimed=database.maintenance_transaction(|tx|{
@@ -469,11 +497,14 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> Result<J
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(key, due);
             }
-            return Ok(JobResult {
-                status: JobStatus::Deferred { not_before_ms: due },
-                rows: 0,
-                bytes: 0,
-            });
+            return Ok((
+                JobResult {
+                    status: JobStatus::Deferred { not_before_ms: due },
+                    rows: 0,
+                    bytes: 0,
+                },
+                due,
+            ));
         }
     };
     let mut budget = Budget::new(request.duration, request.max_rows, request.max_bytes);
@@ -553,5 +584,5 @@ fn run_step(database: &Database, shared: &Shared, request: &Request) -> Result<J
             .unwrap_or_else(|p| p.into_inner())
             .insert(key, due);
     }
-    Ok(result)
+    Ok((result, due))
 }

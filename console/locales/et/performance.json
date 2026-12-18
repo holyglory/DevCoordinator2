@@ -148,6 +148,7 @@
   "reviewRevision": "Versioon {number}",
   "verifiedDelivery": "Tarne kinnitatud",
   "verificationPending": "Ootab kinnitamist",
+  "timeToOutcome": "Aeg kontrollitud tulemuseni",
   "label_active_agent_time": "Agendi aktiivne aeg",
   "label_elapsed_execution_time": "Kulunud täitmisaeg",
   "label_recorded_waiting_time": "Registreeritud ooteaeg",

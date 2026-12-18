@@ -219,6 +219,13 @@ impl StorageService {
                 let value = connection.query_row("SELECT record_json FROM storage_artifacts WHERE artifact_id=$1 FOR UPDATE", [&bound.artifact.artifact_id], |row| row.get::<_, String>(0)).optional()?;
                 let current = value.map(|value| parse::<Record>(&value).map_err(DatabaseError::Domain)).transpose()?;
                 if current.as_ref().is_some_and(|current| same_bound(current, bound)) {
+                    // A lease can be added during native observation even
+                    // when its timestamp matches the previous last use.
+                    let result = if refreshed && super::leases::active(connection, bound, now)? {
+                        refreshed = false;
+                        code = Some("active_lease".into());
+                        Err(blocked("active_lease"))
+                    } else { result };
                     let mut record = match result {
                         Ok(record) => record,
                         Err(_) => {
@@ -336,6 +343,75 @@ mod tests {
     // The existing root worktree journey exercises actual native probes and
     // cleanup. These focused database integration tests isolate interleavings
     // that are difficult to force through the operating-system journey.
+    #[test]
+    fn lease_arriving_after_native_checks_cannot_publish_new_proof_for_a_related_path() {
+        let fixture = Fixture::new();
+        let service = read_tests::service(&fixture);
+        let now = service.now_ms();
+        let mut bound = target(&service);
+        // A coincident clock tick need not change the stored last-use time.
+        // Neither can a different ID for the same directory change this row.
+        bound.artifact.last_used_at_ms = Some(now);
+        bound.ancestor_keys.push("resource-parent".into());
+        read_tests::save(&service, &bound);
+        for id in ["target", "alias", "parent", "child", "unrelated"] {
+            if id != "target" {
+                let mut other = read_tests::record(id, now);
+                match id {
+                    "alias" => other.resource_key.clone_from(&bound.resource_key),
+                    "child" => other.ancestor_keys.push(bound.resource_key.clone()),
+                    "unrelated" => other.ancestor_keys.clone_from(&bound.ancestor_keys),
+                    _ => {}
+                }
+                read_tests::save(&service, &other);
+            }
+            let job = service.revalidate(request(&bound, id), &caller()).unwrap();
+            let _guard = service
+                .lock_resources(&job.job_id, std::slice::from_ref(&bound))
+                .unwrap();
+            // A restart can leave a queued reader with its exact claim.
+            let lease = service
+                .lease(
+                    api::LeaseSet {
+                        lease_id: None,
+                        artifact_ids: vec![id.into()],
+                        duration_seconds: 600,
+                    },
+                    &caller(),
+                )
+                .unwrap();
+            let unchanged = service.record("target").unwrap();
+            assert_eq!(unchanged.update_sequence, bound.update_sequence);
+            let mut observed = bound.clone();
+            observed.artifact.verified_at_ms = Some(now);
+            service
+                .commit_revalidation(&job.job_id, &bound, Ok(observed))
+                .unwrap();
+            let final_job = service.job(&job.job_id).unwrap();
+            bound = service.record("target").unwrap();
+            if id == "unrelated" {
+                assert!(matches!(final_job.state, api::JobState::Completed));
+                assert_eq!(bound.artifact.verified_at_ms, Some(now));
+            } else {
+                assert_eq!(
+                    final_job.error_code.as_deref(),
+                    Some("active_lease"),
+                    "{id}"
+                );
+                assert_eq!(final_job.receipts[0].status, "blocked");
+                assert!(bound.artifact.verified_at_ms.is_none());
+            }
+            service
+                .release_lease(
+                    api::LeaseRelease {
+                        lease_id: lease.lease_id,
+                    },
+                    &caller(),
+                )
+                .unwrap();
+        }
+    }
+
     #[test]
     fn target_receipt_is_atomic_and_retry_precedes_revision_validation() {
         let fixture = Fixture::new();

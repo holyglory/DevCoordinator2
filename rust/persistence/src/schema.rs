@@ -148,23 +148,18 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
     (
         29,
-        "persistent_agent_runtime",
-        include_str!("../migrations/0029_persistent_agent_runtime.sql"),
+        "storage_history_lookup",
+        include_str!("../migrations/0029_storage_history_lookup.sql"),
     ),
     (
         30,
-        "telegram_agent_inbox",
-        include_str!("../migrations/0030_telegram_agent_inbox.sql"),
+        "checkout_storage_paths",
+        include_str!("../migrations/0030_checkout_storage_paths.sql"),
     ),
     (
         31,
-        "telegram_agent_routes",
-        include_str!("../migrations/0031_telegram_agent_routes.sql"),
-    ),
-    (
-        32,
-        "telegram_agent_raw_messages",
-        include_str!("../migrations/0032_telegram_agent_raw_messages.sql"),
+        "persistent_agent",
+        include_str!("../migrations/0031_persistent_agent.sql"),
     ),
 ];
 

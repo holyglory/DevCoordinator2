@@ -66,5 +66,6 @@
   "refreshAfterApply": "適用中です。次の起動・停止操作の前に状態を更新してください",
   "applyRunning": "すでに適用中です",
   "editDomain": "{name}@{source} のドメインを編集",
-  "repositoryLabel": "リポジトリ"
+  "repositoryLabel": "リポジトリ",
+  "recordedState": "記録時の状態"
 }

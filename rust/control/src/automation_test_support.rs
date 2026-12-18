@@ -80,6 +80,43 @@ impl Fixture {
     }
 }
 
+/// The exact public sign-in resources from 8a2927a796c292e8662e4555ad012ac2791d4150.
+/// Their names changed, and today's translations and namespace list evolve
+/// independently. Keep these original bytes available even on shallow clones.
+pub(super) fn public_sign_in_v1() -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/console-sign-in-v1");
+    let base = PathBuf::from("console/locales");
+    let bytes = std::fs::read(source.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut files = std::collections::BTreeMap::from([(base.join("manifest.json"), bytes)]);
+    assert_eq!(manifest["version"], 1);
+    let locales = manifest["locales"].as_array().unwrap();
+    assert_eq!(locales.len(), 47);
+    for locale in locales {
+        let tag = locale["tag"].as_str().unwrap();
+        assert!(!tag.is_empty() && tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+        let relative = format!("{tag}/auth.json");
+        assert_eq!(locale["files"]["auth"], serde_json::json!([relative]));
+        let bytes = std::fs::read(source.join(format!("{tag}.json"))).unwrap();
+        let mut messages: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let plural = messages
+            .as_object_mut()
+            .unwrap()
+            .remove("retrySeconds")
+            .unwrap();
+        assert_eq!(plural["argument"], "count");
+        let forms: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(plural["forms"].clone()).unwrap();
+        assert!(forms.contains_key("other"));
+        let messages: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(messages).unwrap();
+        assert!(messages.contains_key("openConsole") && messages.contains_key("signIn"));
+        assert!(files.insert(base.join(relative), bytes).is_none());
+    }
+    files
+}
+
 /// A real complete Git inventory whose trailing worktree lies beyond 64 KiB.
 pub(super) fn add_large_worktree_inventory(
     repository: &std::path::Path,

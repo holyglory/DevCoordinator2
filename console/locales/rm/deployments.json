@@ -66,5 +66,6 @@
   "refreshAfterApply": "Las midadas vegnan applitgadas. Actualisai il stadi avant la proxima acziun",
   "applyRunning": "Las midadas vegnan gia applitgadas",
   "editDomain": "Modifitgar la domena per {name}@{source}",
-  "repositoryLabel": "Deposit da code"
+  "repositoryLabel": "Deposit da code",
+  "recordedState": "Stadi registrà"
 }

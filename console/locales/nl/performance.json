@@ -146,6 +146,7 @@
   "reviewRevision": "Versie {number}",
   "verifiedDelivery": "Levering geverifieerd",
   "verificationPending": "Wacht op verificatie",
+  "timeToOutcome": "Tijd tot geverifieerd resultaat",
   "label_active_agent_time": "Actieve tijd van de agent",
   "label_elapsed_execution_time": "Verstreken uitvoeringstijd",
   "label_recorded_waiting_time": "Geregistreerde wachttijd",

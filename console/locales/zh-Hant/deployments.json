@@ -66,5 +66,6 @@
   "refreshAfterApply": "正在套用變更；執行其他執行狀態操作前，請重新整理狀態",
   "applyRunning": "正在套用變更",
   "editDomain": "編輯 {name}@{source} 的網域",
-  "repositoryLabel": "儲存庫"
+  "repositoryLabel": "儲存庫",
+  "recordedState": "記錄的狀態"
 }

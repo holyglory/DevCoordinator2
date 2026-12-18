@@ -146,6 +146,7 @@
   "reviewRevision": "수정본 {number}",
   "verifiedDelivery": "전달 확인 완료",
   "verificationPending": "확인 대기 중",
+  "timeToOutcome": "결과 검증까지 걸린 시간",
   "label_active_agent_time": "에이전트 활동 시간",
   "label_elapsed_execution_time": "실행 경과 시간",
   "label_recorded_waiting_time": "기록된 대기 시간",

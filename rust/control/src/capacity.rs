@@ -25,16 +25,22 @@ use crate::platform::{
     Clock, HostClock, HostMonotonicClock, HostRandom, MonotonicClock, RandomSource,
 };
 
+mod observation;
+pub(crate) mod remote;
+use remote::{Decision, RemotePeer, Route};
+
 pub const CAPACITY_PROTOCOL_SCHEMA: u8 = 1;
 pub const CAP_MIN: u32 = 1;
 pub const CAP_MAX: u32 = 65_535;
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
-// After a long queue wait, make one checkout review turn useful even when
-// foreground leaves run for minutes. The original maintenance budgets still
-// apply to every step. Only one permit can continue across steps at a time.
-const REVIEW_WAIT_SECONDS: f64 = 15.0;
+// After a long queue wait one native turn may span several separately
+// paced maintenance steps. A scan and a targeted check share a single turn,
+// including its original deadline and handoff bound, however many are queued.
+const NATIVE_WAIT_SECONDS: f64 = 15.0;
 const REVIEW_TURN_SECONDS: f64 = 30.0;
-const SOLE_SLOT_REVIEW_SECONDS: f64 = 2.0;
+const OBSERVATION_TURN_SECONDS: f64 = 8.0;
+const SOLE_SLOT_TURN_SECONDS: f64 = 2.0;
+const MAX_OBSERVATION_GRANTS: usize = 128;
 pub const MIN_EPOCH_SECONDS: f64 = 600.0;
 const PRESSURE_PERCENT: f64 = 98.0;
 const RECOVERY_PERCENT: f64 = 95.0;
@@ -103,9 +109,9 @@ pub trait FixtureHandler: Send + Sync {
     fn execute(&self, node: &str, cancelled: Arc<AtomicBool>) -> Result<(), String>;
 }
 
-struct FixtureCancellation(Arc<AtomicBool>);
+struct PeerCancellation(Arc<AtomicBool>);
 
-impl Drop for FixtureCancellation {
+impl Drop for PeerCancellation {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
@@ -165,13 +171,14 @@ struct Inner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckoutClass {
+enum NativeClass {
     Review,
     Removal,
+    Observation,
 }
 
 #[derive(Debug, Default)]
-struct CheckoutQueue {
+struct NativeQueue {
     waiting: VecDeque<String>,
     served_since_regular: bool,
 }
@@ -179,7 +186,7 @@ struct CheckoutQueue {
 #[derive(Debug, PartialEq, Eq)]
 enum SchedulingTurn {
     Run(String),
-    Checkout(CheckoutClass),
+    Native(NativeClass),
 }
 
 #[derive(Debug)]
@@ -187,14 +194,16 @@ struct State {
     learned: u32,
     cap: Option<u32>,
     registered_runs: BTreeMap<String, u32>,
+    remote: remote::RemoteState,
     resources: BTreeMap<String, BTreeMap<String, Vec<ResourceClaim>>>,
     reservations: BTreeMap<u64, Reservation>,
     queues: BTreeMap<String, VecDeque<u64>>,
     round_robin: VecDeque<SchedulingTurn>,
-    checkout_runs: BTreeMap<String, CheckoutClass>,
+    native_runs: BTreeMap<String, NativeClass>,
     cleanup_deadlines: BTreeMap<String, f64>,
-    reviews: CheckoutQueue,
-    removals: CheckoutQueue,
+    reviews: NativeQueue,
+    removals: NativeQueue,
+    observations: NativeQueue,
     pending: BTreeMap<u64, Pending>,
     active: BTreeMap<String, ActivePermit>,
     next_pending_id: u64,
@@ -219,12 +228,14 @@ struct Pending {
     leaf_id: String,
     waited: bool,
     queued_at: f64,
+    remote: Option<Route>,
     outcome: PendingOutcome,
 }
 
 #[derive(Clone, Debug)]
 enum PendingOutcome {
     Waiting,
+    Verifying,
     Granted(Grant),
     Denied(String),
 }
@@ -241,18 +252,24 @@ struct Grant {
 struct ActivePermit {
     run_id: String,
     leaf_id: String,
-    review_turn: Option<ReviewTurn>,
+    remote: Option<Route>,
+    paced_turn: Option<PacedTurn>,
 }
 
-#[derive(Clone, Debug)]
-struct ReviewTurn {
+#[derive(Clone, Copy, Debug)]
+struct PacedTurn {
+    class: NativeClass,
     deadline: f64,
     capacity: u32,
+    handoffs_left: usize,
 }
 
 #[derive(Debug)]
 struct Reservation {
     run_id: String,
+    check: String,
+    peer: Option<u32>,
+    queued_at: f64,
     claims: Vec<ResourceClaim>,
     granted: bool,
 }
@@ -286,7 +303,7 @@ pub(crate) struct NativePermit {
 impl NativePermit {
     /// Check the live broker again between independently cancellable steps.
     /// The deadline belongs to the original grant and cannot be renewed.
-    fn can_continue_checkout_review(&self) -> bool {
+    fn can_continue(&self) -> bool {
         let broker = &self.ownership.broker;
         let Ok(state) = broker.state() else {
             return false;
@@ -296,40 +313,45 @@ impl NativePermit {
             .permit_id
             .as_ref()
             .and_then(|id| state.active.get(id))
-            .and_then(|permit| permit.review_turn.as_ref())
+            .and_then(|permit| permit.paced_turn.as_ref())
         else {
             return false;
         };
-        !state.stopping
-            && !state.paused
-            && state
-                .expiring_removal(broker.inner.monotonic.seconds())
-                .is_none()
-            && state.effective() >= turn.capacity
-            && state.active.len() <= state.effective() as usize
-            && broker.inner.monotonic.seconds() < turn.deadline
+        state.valid_turn(turn, broker.inner.monotonic.seconds())
+            && (turn.class != NativeClass::Observation || state.observations.waiting.is_empty())
     }
 
-    /// Continue is durably paced. Submitting immediately would be deferred,
-    /// while an unrelated maintenance completion cannot make our cursor due.
-    /// Keep a single deadline and yield promptly on broker changes or shutdown.
-    pub(crate) async fn wait_checkout_review_step(
-        &self,
-        shutdown: &mut watch::Receiver<bool>,
-    ) -> bool {
+    /// Only a successful step can offer its unused time to an already
+    /// waiting observation. Dropping a permit never does this implicitly.
+    pub(crate) fn finish_step(mut self) {
+        if let Some(id) = self.ownership.permit_id.take() {
+            let _ = self.ownership.broker.release_permit(&id, true);
+        }
+    }
+
+    /// The cursor is durably paced even if this job must yield. Wait outside
+    /// capacity when a peer can use the slot or this turn has ended.
+    pub(crate) async fn after_step(self, shutdown: &mut watch::Receiver<bool>) -> Option<Self> {
+        let broker = self.ownership.broker.clone();
+        let mut held = Some(self);
         let delay = crate::maintenance::wait_for_continuation();
         tokio::pin!(delay);
         loop {
-            let notified = self.ownership.broker.inner.notify.notified();
-            if *shutdown.borrow() || !self.can_continue_checkout_review() {
-                return false;
+            let notified = broker.inner.notify.notified();
+            if *shutdown.borrow() {
+                return None;
+            }
+            if held.as_ref().is_some_and(|permit| !permit.can_continue())
+                && let Some(permit) = held.take()
+            {
+                permit.finish_step();
             }
             tokio::select! {
-                _ = &mut delay => return !*shutdown.borrow() && self.can_continue_checkout_review(),
-                _ = notified => {},
+                _ = &mut delay => return held.filter(|permit| !*shutdown.borrow() && permit.can_continue()),
+                _ = notified, if held.is_some() => {},
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
-                        return false;
+                        return None;
                     }
                 }
             }
@@ -365,6 +387,8 @@ struct AcquireRequest {
     action: String,
     run_id: String,
     leaf_id: String,
+    #[serde(default)]
+    plan_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -515,7 +539,11 @@ impl CapacityBroker {
         run_id: &str,
         uid: u32,
     ) -> Result<(), ProtocolError> {
-        self.register(run_id, uid, Some(CheckoutClass::Review), None)
+        self.register(run_id, uid, Some(NativeClass::Review), None)
+    }
+
+    pub(crate) fn register_observation(&self, run_id: &str, uid: u32) -> Result<(), ProtocolError> {
+        self.register(run_id, uid, Some(NativeClass::Observation), None)
     }
 
     pub(crate) fn register_expiring_cleanup(
@@ -525,28 +553,28 @@ impl CapacityBroker {
         remaining: Duration,
     ) -> Result<(), ProtocolError> {
         let deadline = self.inner.monotonic.seconds() + remaining.as_secs_f64();
-        self.register(run_id, uid, Some(CheckoutClass::Removal), Some(deadline))
+        self.register(run_id, uid, Some(NativeClass::Removal), Some(deadline))
     }
 
     fn register(
         &self,
         run_id: &str,
         uid: u32,
-        checkout: Option<CheckoutClass>,
+        class: Option<NativeClass>,
         cleanup_deadline: Option<f64>,
     ) -> Result<(), ProtocolError> {
         validate_run_id(run_id)?;
         let mut state = self.state()?;
         if let Some(existing) = state.registered_runs.get(run_id)
-            && (*existing != uid || state.checkout_runs.get(run_id).copied() != checkout)
+            && (*existing != uid || state.native_runs.get(run_id).copied() != class)
         {
             return Err(ProtocolError::new(
                 ErrorCode::PermissionDenied,
                 format!("run {run_id} registration has a different owner or scheduling class"),
             ));
         }
-        if let Some(class) = checkout {
-            state.checkout_runs.insert(run_id.to_owned(), class);
+        if let Some(class) = class {
+            state.native_runs.insert(run_id.to_owned(), class);
         }
         if let Some(deadline) = cleanup_deadline {
             state
@@ -605,6 +633,7 @@ impl CapacityBroker {
         let (adjustment, learned, cap) = {
             let mut state = self.state()?;
             state.registered_runs.remove(run_id);
+            state.remove_remote_run(run_id);
             state.resources.remove(run_id);
             state
                 .reservations
@@ -617,7 +646,7 @@ impl CapacityBroker {
                 }
             }
             state.remove_turn(run_id);
-            state.checkout_runs.remove(run_id);
+            state.native_runs.remove(run_id);
             state.cleanup_deadlines.remove(run_id);
             state.active.retain(|_, permit| permit.run_id != run_id);
             state.finish_run(run_id, now);
@@ -633,7 +662,7 @@ impl CapacityBroker {
     }
 
     pub fn snapshot(&self) -> Result<Capacity, ProtocolError> {
-        let (learned_capacity, effective_capacity, cap, active, waiting, paused) = {
+        let (learned_capacity, effective_capacity, cap, active, waiting, paused, remote) = {
             let state = self.state()?;
             (
                 state.learned,
@@ -642,6 +671,7 @@ impl CapacityBroker {
                 saturating_u32(state.active.len()),
                 saturating_u32(state.waiting()),
                 state.paused,
+                state.remote_capacity(),
             )
         };
         let last_adjustment = self
@@ -673,6 +703,7 @@ impl CapacityBroker {
             })
             .map_err(database_error)?;
         Ok(Capacity {
+            remote,
             learned_capacity,
             effective_capacity,
             cap,
@@ -855,7 +886,8 @@ impl CapacityBroker {
     }
 
     async fn serve_connection(&self, mut stream: UnixStream) -> std::io::Result<()> {
-        let peer_uid = stream.peer_cred()?.uid();
+        let peer = stream.peer_cred()?;
+        let peer_uid = peer.uid();
         let raw = match timeout(READ_DEADLINE, read_line(&mut stream)).await {
             Ok(Ok(raw)) => raw,
             _ => {
@@ -868,6 +900,9 @@ impl CapacityBroker {
                 if request.schema == CAPACITY_PROTOCOL_SCHEMA
                     && matches!(request.action.as_str(), "acquire" | "fixture" | "reserve")
                     && valid_run_id(&request.run_id)
+                    && request.plan_digest.as_ref().is_none_or(|value| {
+                        value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
                     && !request.leaf_id.is_empty()
                     && request.leaf_id.len() <= 512 =>
             {
@@ -878,8 +913,20 @@ impl CapacityBroker {
                 return Ok(());
             }
         };
+        let remote = match self.remote_peer(&request, &peer) {
+            Ok(value) => value,
+            Err(_) => {
+                send_denied(&mut stream, "executor identity is unavailable").await;
+                return Ok(());
+            }
+        };
         if request.action == "reserve" {
-            let id = match self.queue_reservation(&request.run_id, &request.leaf_id, peer_uid) {
+            let id = match self.queue_reservation_from(
+                &request.run_id,
+                &request.leaf_id,
+                peer_uid,
+                remote.as_ref().map(|r| r.pid),
+            ) {
                 Ok(id) => id,
                 Err(_) => {
                     send_denied(&mut stream, "resource ownership was not declared").await;
@@ -948,7 +995,7 @@ impl CapacityBroker {
                 return Ok(());
             };
             let cancelled = Arc::new(AtomicBool::new(false));
-            let _cancellation_guard = FixtureCancellation(cancelled.clone());
+            let _cancellation_guard = PeerCancellation(cancelled.clone());
             let worker_cancelled = cancelled.clone();
             let mut worker = tokio::task::spawn_blocking(move || {
                 handler.execute(&request.leaf_id, worker_cancelled)
@@ -970,14 +1017,19 @@ impl CapacityBroker {
             timeout(WRITE_DEADLINE, stream.write_all(&encoded)).await??;
             return Ok(());
         }
-        let pending_id =
-            match self.enqueue_request(&request.run_id, &request.leaf_id, peer_uid, false) {
-                Ok(pending_id) => pending_id,
-                Err(_) => {
-                    send_denied(&mut stream, "run identity is unavailable").await;
-                    return Ok(());
-                }
-            };
+        let pending_id = match self.enqueue_leaf(
+            &request.run_id,
+            &request.leaf_id,
+            peer_uid,
+            false,
+            remote.as_ref(),
+        ) {
+            Ok(pending_id) => pending_id,
+            Err(_) => {
+                send_denied(&mut stream, "run identity is unavailable").await;
+                return Ok(());
+            }
+        };
         let mut early_input = [0_u8; 4096];
         let mut ownership = ConnectionPermit {
             broker: self.clone(),
@@ -991,6 +1043,20 @@ impl CapacityBroker {
                 Some(PendingOutcome::Denied(message)) => {
                     send_denied(&mut stream, &message).await;
                     return Ok(());
+                }
+                Some(PendingOutcome::Verifying) => {
+                    let Some(remote) = &remote else { return Ok(()) };
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let _cancel_on_exit = PeerCancellation(cancelled.clone());
+                    let mut worker = remote.verify(request.leaf_id.clone(), cancelled);
+                    let decision = tokio::select! {
+                        result = &mut worker => result.unwrap_or(Decision::Deny),
+                        _ = stream.read(&mut early_input) => return Ok(()),
+                        _ = self.verification_ended(pending_id) => continue,
+                    };
+                    self.finish_verification(pending_id, remote, decision)
+                        .map_err(protocol_io)?;
+                    continue;
                 }
                 Some(PendingOutcome::Waiting) | None => {}
             }
@@ -1035,7 +1101,18 @@ impl CapacityBroker {
         Ok(())
     }
 
+    #[cfg(test)]
     fn queue_reservation(&self, run: &str, check: &str, uid: u32) -> Result<u64, ProtocolError> {
+        self.queue_reservation_from(run, check, uid, None)
+    }
+
+    fn queue_reservation_from(
+        &self,
+        run: &str,
+        check: &str,
+        uid: u32,
+        peer: Option<u32>,
+    ) -> Result<u64, ProtocolError> {
         let mut state = self.state()?;
         if state.stopping || state.registered_runs.get(run) != Some(&uid) {
             return Err(ProtocolError::new(
@@ -1060,6 +1137,9 @@ impl CapacityBroker {
             id,
             Reservation {
                 run_id: run.into(),
+                check: check.into(),
+                peer,
+                queued_at: self.inner.monotonic.seconds(),
                 claims,
                 granted: false,
             },
@@ -1100,6 +1180,17 @@ impl CapacityBroker {
         uid: u32,
         native: bool,
     ) -> Result<u64, ProtocolError> {
+        self.enqueue_leaf(run_id, leaf_id, uid, native, None)
+    }
+
+    fn enqueue_leaf(
+        &self,
+        run_id: &str,
+        leaf_id: &str,
+        uid: u32,
+        native: bool,
+        remote: Option<&RemotePeer>,
+    ) -> Result<u64, ProtocolError> {
         let now = self.inner.monotonic.seconds();
         let pending_id = {
             let mut state = self.state()?;
@@ -1107,7 +1198,7 @@ impl CapacityBroker {
             // the same UID and with the exact job and leaf identifiers.
             if state.stopping
                 || state.registered_runs.get(run_id) != Some(&uid)
-                || (!native && state.checkout_runs.contains_key(run_id))
+                || (!native && state.native_runs.contains_key(run_id))
             {
                 return Err(ProtocolError::new(
                     ErrorCode::PermissionDenied,
@@ -1116,14 +1207,11 @@ impl CapacityBroker {
             }
             let pending_id = state.next_pending_id;
             state.next_pending_id = state.next_pending_id.wrapping_add(1).max(1);
-            if state.queues.get(run_id).is_none_or(VecDeque::is_empty) {
-                state.schedule_turn(run_id);
+            if let Some(remote) = remote {
+                state.queue_remote(run_id, leaf_id, pending_id, remote)?;
+            } else {
+                state.queue_local(run_id, pending_id);
             }
-            state
-                .queues
-                .entry(run_id.to_owned())
-                .or_default()
-                .push_back(pending_id);
             state.pending.insert(
                 pending_id,
                 Pending {
@@ -1131,6 +1219,7 @@ impl CapacityBroker {
                     leaf_id: leaf_id.to_owned(),
                     waited: false,
                     queued_at: now,
+                    remote: remote.map(|r| r.route),
                     outcome: PendingOutcome::Waiting,
                 },
             );
@@ -1153,10 +1242,12 @@ impl CapacityBroker {
             .pending
             .get(&pending_id)
             .map(|pending| pending.outcome.clone());
-        if outcome
-            .as_ref()
-            .is_some_and(|outcome| !matches!(outcome, PendingOutcome::Waiting))
-        {
+        if outcome.as_ref().is_some_and(|outcome| {
+            matches!(
+                outcome,
+                PendingOutcome::Granted(_) | PendingOutcome::Denied(_)
+            )
+        }) {
             state.pending.remove(&pending_id);
         }
         Ok(outcome)
@@ -1168,6 +1259,8 @@ impl CapacityBroker {
         let Some(pending) = state.pending.remove(&pending_id) else {
             return Ok(());
         };
+        state.remote.queued.retain(|id| *id != pending_id);
+        state.remote.verifying.remove(&pending_id);
         if let PendingOutcome::Granted(grant) = &pending.outcome {
             state.active.remove(&grant.permit_id);
         }
@@ -1192,14 +1285,25 @@ impl CapacityBroker {
     }
 
     fn release(&self, permit_id: &str) -> Result<(), ProtocolError> {
-        let now = self.inner.monotonic.seconds();
+        self.release_permit(permit_id, false)
+    }
+
+    fn release_permit(&self, permit_id: &str, progressed: bool) -> Result<(), ProtocolError> {
         let (adjustment, learned, cap) = {
             let mut state = self.state()?;
+            let now = self.inner.monotonic.seconds();
             let Some(permit) = state.active.remove(permit_id) else {
                 return Ok(());
             };
+            let remaining = permit.paced_turn.filter(|turn| {
+                progressed
+                    && turn.class == NativeClass::Observation
+                    && turn.handoffs_left > 0
+                    && !state.observations.waiting.is_empty()
+                    && state.valid_turn(turn, now)
+            });
             state.finish_run(&permit.run_id, now);
-            state.grant_ready(self.inner.random.as_ref(), now)?;
+            state.grant_available(self.inner.random.as_ref(), now, remaining)?;
             let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
             (adjustment, state.learned, state.cap)
         };
@@ -1218,17 +1322,17 @@ impl CapacityBroker {
         if let Ok(mut state) = self.inner.state.lock() {
             state.stopping = true;
             for pending in state.pending.values_mut() {
-                if matches!(pending.outcome, PendingOutcome::Waiting) {
-                    pending.outcome = PendingOutcome::Denied("broker shutting down".into());
-                }
+                pending.outcome = PendingOutcome::Denied("broker shutting down".into());
             }
             state.queues.clear();
             state.round_robin.clear();
             state.reviews.waiting.clear();
             state.removals.waiting.clear();
+            state.observations.waiting.clear();
             state.active.clear();
             state.reservations.clear();
             state.resources.clear();
+            state.remote = remote::RemoteState::default();
         }
         self.inner.notify.notify_waiters();
     }
@@ -1284,14 +1388,16 @@ impl State {
             learned,
             cap,
             registered_runs: BTreeMap::new(),
+            remote: remote::RemoteState::default(),
             resources: BTreeMap::new(),
             reservations: BTreeMap::new(),
             queues: BTreeMap::new(),
             round_robin: VecDeque::new(),
-            checkout_runs: BTreeMap::new(),
+            native_runs: BTreeMap::new(),
             cleanup_deadlines: BTreeMap::new(),
-            reviews: CheckoutQueue::default(),
-            removals: CheckoutQueue::default(),
+            reviews: NativeQueue::default(),
+            removals: NativeQueue::default(),
+            observations: NativeQueue::default(),
             pending: BTreeMap::new(),
             active: BTreeMap::new(),
             next_pending_id: 1,
@@ -1316,7 +1422,21 @@ impl State {
     }
 
     fn waiting(&self) -> usize {
+        self.local_waiting() + self.remote.queued.len() + self.remote.verifying.len()
+    }
+
+    fn local_waiting(&self) -> usize {
         self.queues.values().map(VecDeque::len).sum()
+    }
+
+    fn queue_local(&mut self, run_id: &str, id: u64) {
+        if self.queues.get(run_id).is_none_or(VecDeque::is_empty) {
+            self.schedule_turn(run_id);
+        }
+        self.queues
+            .entry(run_id.to_owned())
+            .or_default()
+            .push_back(id);
     }
 
     fn start_epoch(&mut self, run_id: &str, now: f64) {
@@ -1332,21 +1452,22 @@ impl State {
         self.run_started.entry(run_id.to_owned()).or_insert(now);
     }
 
-    fn checkout_queue(&mut self, class: CheckoutClass) -> &mut CheckoutQueue {
+    fn native_queue(&mut self, class: NativeClass) -> &mut NativeQueue {
         match class {
-            CheckoutClass::Review => &mut self.reviews,
-            CheckoutClass::Removal => &mut self.removals,
+            NativeClass::Review => &mut self.reviews,
+            NativeClass::Removal => &mut self.removals,
+            NativeClass::Observation => &mut self.observations,
         }
     }
 
-    // Each native checkout class has one place in the outer rotation.
+    // Each native class has one place in the outer rotation.
     // Individual job registrations rotate independently inside that turn.
     fn schedule_turn(&mut self, run_id: &str) {
-        if let Some(&class) = self.checkout_runs.get(run_id) {
-            let waiting = &mut self.checkout_queue(class).waiting;
+        if let Some(&class) = self.native_runs.get(run_id) {
+            let waiting = &mut self.native_queue(class).waiting;
             waiting.push_back(run_id.to_owned());
             if waiting.len() == 1 {
-                self.round_robin.push_back(SchedulingTurn::Checkout(class));
+                self.round_robin.push_back(SchedulingTurn::Native(class));
             }
         } else {
             self.round_robin
@@ -1355,12 +1476,12 @@ impl State {
     }
 
     fn remove_turn(&mut self, run_id: &str) {
-        if let Some(&class) = self.checkout_runs.get(run_id) {
-            let waiting = &mut self.checkout_queue(class).waiting;
+        if let Some(&class) = self.native_runs.get(run_id) {
+            let waiting = &mut self.native_queue(class).waiting;
             waiting.retain(|id| id != run_id);
             if waiting.is_empty() {
                 self.round_robin
-                    .retain(|turn| *turn != SchedulingTurn::Checkout(class));
+                    .retain(|turn| *turn != SchedulingTurn::Native(class));
             }
         } else {
             self.round_robin
@@ -1368,18 +1489,26 @@ impl State {
         }
     }
 
-    fn overdue_review(&self, now: f64) -> bool {
-        self.reviews
+    fn overdue(&self, queue: &NativeQueue, now: f64) -> bool {
+        queue
             .waiting
             .front()
             .and_then(|id| self.queues.get(id))
             .and_then(VecDeque::front)
             .and_then(|id| self.pending.get(id))
-            .is_some_and(|request| now - request.queued_at >= REVIEW_WAIT_SECONDS)
-            && !self
-                .active
-                .values()
-                .any(|permit| permit.review_turn.is_some())
+            .is_some_and(|request| now - request.queued_at >= NATIVE_WAIT_SECONDS)
+    }
+
+    fn valid_turn(&self, turn: &PacedTurn, now: f64) -> bool {
+        !self.stopping
+            && !self.paused
+            && !self.memory_emergency
+            && self.expiring_removal(now).is_none()
+            && self.effective() >= turn.capacity
+            && self.local_active() <= self.effective() as usize
+            && self.within_cap()
+            && now < turn.deadline
+            && (turn.class != NativeClass::Observation || !self.overdue(&self.reviews, now))
     }
 
     /// An expired authorization never takes a priority turn away from a
@@ -1399,16 +1528,33 @@ impl State {
             .map(|(index, _)| index)
     }
 
-    fn next_run(&mut self, now: f64) -> Option<(String, bool)> {
-        // Time-sensitive removals and an overdue review may each advance
-        // once between regular turns. Earlier cleanup deadlines advance
-        // first, with FIFO ties. Ordinary registrations keep their order.
-        let overdue = self.overdue_review(now);
+    fn next_run(
+        &mut self,
+        now: f64,
+        remaining: Option<PacedTurn>,
+    ) -> Option<(String, Option<PacedTurn>)> {
+        // Only one extended native turn at once. Urgent removals and
+        // overdue reviews precede observations, which can advance only
+        // once between ordinary turns. A handoff continues the same turn.
+        let current = self
+            .active
+            .values()
+            .find_map(|permit| permit.paced_turn.map(|turn| turn.class));
+        let available = current.is_none();
+        let overdue = available && self.overdue(&self.reviews, now);
         let urgent = self.expiring_removal(now);
         let advance = if urgent.is_some() && !self.removals.served_since_regular {
-            Some(CheckoutClass::Removal)
+            Some(NativeClass::Removal)
         } else if overdue && !self.reviews.served_since_regular {
-            Some(CheckoutClass::Review)
+            Some(NativeClass::Review)
+        } else if remaining.is_some()
+            || (available
+                && urgent.is_none()
+                && !overdue
+                && !self.observations.served_since_regular
+                && self.overdue(&self.observations, now))
+        {
+            Some(NativeClass::Observation)
         } else {
             None
         };
@@ -1416,34 +1562,78 @@ impl State {
             .and_then(|class| {
                 self.round_robin
                     .iter()
-                    .position(|turn| *turn == SchedulingTurn::Checkout(class))
+                    .position(|turn| *turn == SchedulingTurn::Native(class))
             })
             .unwrap_or(0);
         match self.round_robin.remove(index)? {
             SchedulingTurn::Run(id) => {
                 self.reviews.served_since_regular = false;
                 self.removals.served_since_regular = false;
-                Some((id, false))
+                // A concurrent test on another slot must not renew this
+                // window. Give the next waiting test its turn on release.
+                self.observations.served_since_regular = current == Some(NativeClass::Observation);
+                Some((id, None))
             }
-            SchedulingTurn::Checkout(class) => {
-                let queue = self.checkout_queue(class);
+            SchedulingTurn::Native(class) => {
+                let queue = self.native_queue(class);
                 queue.served_since_regular = true;
-                let id = if advance == Some(CheckoutClass::Removal) {
+                let id = if advance == Some(NativeClass::Removal) {
                     queue.waiting.remove(urgent?)?
                 } else {
                     queue.waiting.pop_front()?
                 };
                 if !queue.waiting.is_empty() {
-                    self.round_robin.push_back(SchedulingTurn::Checkout(class));
+                    self.round_robin.push_back(SchedulingTurn::Native(class));
                 }
-                Some((id, class == CheckoutClass::Review && overdue))
+                let paced = if let Some(mut turn) = remaining {
+                    debug_assert_eq!(class, NativeClass::Observation);
+                    turn.handoffs_left -= 1;
+                    Some(turn)
+                } else if (class == NativeClass::Review && overdue)
+                    || advance == Some(NativeClass::Observation)
+                {
+                    let capacity = self.effective();
+                    let seconds = if capacity == 1 {
+                        SOLE_SLOT_TURN_SECONDS
+                    } else if class == NativeClass::Review {
+                        REVIEW_TURN_SECONDS
+                    } else {
+                        OBSERVATION_TURN_SECONDS
+                    };
+                    Some(PacedTurn {
+                        class,
+                        capacity,
+                        deadline: now + seconds,
+                        handoffs_left: MAX_OBSERVATION_GRANTS - 1,
+                    })
+                } else {
+                    None
+                };
+                Some((id, paced))
             }
         }
     }
 
     fn grant_ready(&mut self, random: &dyn RandomSource, now: f64) -> Result<(), ProtocolError> {
-        while !self.paused && self.active.len() < self.effective() as usize {
-            let Some((run_id, extend_review)) = self.next_run(now) else {
+        self.grant_available(random, now, None)
+    }
+
+    fn grant_available(
+        &mut self,
+        random: &dyn RandomSource,
+        now: f64,
+        mut remaining: Option<PacedTurn>,
+    ) -> Result<(), ProtocolError> {
+        while !self.stopping && !self.paused && self.has_room() {
+            // Reserve a bounded place before a potentially slow host check.
+            // No executor receives a permit until the broker commits it.
+            if self.select_remote() {
+                continue;
+            }
+            if self.local_active() >= self.effective() as usize {
+                break;
+            }
+            let Some((run_id, paced_turn)) = self.next_run(now, remaining.take()) else {
                 break;
             };
             let Some(queue) = self.queues.get_mut(&run_id) else {
@@ -1464,33 +1654,36 @@ impl State {
                 }
                 continue;
             }
-            let permit_id = unique_permit_id(random, &self.active)?;
-            let effective_capacity = self.effective();
-            if let Some(pending) = self.pending.get_mut(&pending_id) {
-                let grant = Grant {
-                    permit_id: permit_id.clone(),
-                    learned_capacity: self.learned,
-                    effective_capacity,
-                    waited: pending.waited,
-                };
-                self.active.insert(
-                    permit_id,
-                    ActivePermit {
-                        run_id: pending.run_id.clone(),
-                        leaf_id: pending.leaf_id.clone(),
-                        review_turn: extend_review.then_some(ReviewTurn {
-                            deadline: now
-                                + if effective_capacity == 1 {
-                                    SOLE_SLOT_REVIEW_SECONDS
-                                } else {
-                                    REVIEW_TURN_SECONDS
-                                },
-                            capacity: effective_capacity,
-                        }),
-                    },
-                );
-                pending.outcome = PendingOutcome::Granted(grant);
-            }
+            self.grant(pending_id, paced_turn, random)?;
+        }
+        Ok(())
+    }
+
+    fn grant(
+        &mut self,
+        pending_id: u64,
+        paced_turn: Option<PacedTurn>,
+        random: &dyn RandomSource,
+    ) -> Result<(), ProtocolError> {
+        let permit_id = unique_permit_id(random, &self.active)?;
+        let effective_capacity = self.effective();
+        if let Some(pending) = self.pending.get_mut(&pending_id) {
+            let grant = Grant {
+                permit_id: permit_id.clone(),
+                learned_capacity: self.learned,
+                effective_capacity,
+                waited: pending.waited,
+            };
+            self.active.insert(
+                permit_id,
+                ActivePermit {
+                    run_id: pending.run_id.clone(),
+                    leaf_id: pending.leaf_id.clone(),
+                    remote: pending.remote,
+                    paced_turn,
+                },
+            );
+            pending.outcome = PendingOutcome::Granted(grant);
         }
         Ok(())
     }
@@ -1505,8 +1698,10 @@ impl State {
         if self.epoch_started.is_none() && !self.memory_emergency {
             return;
         }
-        let saturated = self.waiting() > 0
-            || (!self.active.is_empty() && self.active.len() >= self.effective() as usize);
+        // Waiting for a different host is never evidence that this machine
+        // needs additional CPU slots.
+        let saturated =
+            self.local_waiting() > 0 || self.local_active() >= self.effective() as usize;
         if self.epoch_started.is_some() {
             self.samples.push((cpu, memory, saturated));
         }
@@ -1859,6 +2054,8 @@ fn protocol_io(error: ProtocolError) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod observation_turns;
+    mod remote_admission;
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::tempdir;
@@ -2040,6 +2237,9 @@ mod tests {
             })
             .expect("persisted");
         assert_eq!(persisted, 6);
+        observation_turns::backlog(&broker, &monotonic, 4);
+        observation_turns::backlog(&broker, &monotonic, 1);
+        observation_turns::preemption(&broker, &monotonic).await;
         check_review_turn_under_foreground_churn(&broker, &monotonic).await;
         check_overlapping_review_turns(&broker, &monotonic);
     }
@@ -2079,19 +2279,19 @@ mod tests {
         drop(second);
         drop(claim_native(broker, fg1));
         let b = claim_native(broker, b);
-        assert!(a.can_continue_checkout_review());
-        assert!(!b.can_continue_checkout_review());
+        assert!(a.can_continue());
+        assert!(!b.can_continue());
         drop(b);
         let foreground = claim_native(broker, fg2);
         clock.advance(29);
-        assert!(a.can_continue_checkout_review());
+        assert!(a.can_continue());
         broker.set_cap(Some(1), "fixture").unwrap();
-        assert!(!a.can_continue_checkout_review());
+        assert!(!a.can_continue());
         drop(foreground);
-        assert!(!a.can_continue_checkout_review());
+        assert!(!a.can_continue());
         clock.advance(1);
         broker.set_cap(Some(2), "fixture").unwrap();
-        assert!(!a.can_continue_checkout_review());
+        assert!(!a.can_continue());
         drop(a);
 
         // A cancelled queue head leaves no stale priority. Pressure and a
@@ -2104,13 +2304,13 @@ mod tests {
         broker.cancel_pending(cancelled).unwrap();
         drop(first);
         let next = claim_native(broker, next);
-        assert!(next.can_continue_checkout_review());
+        assert!(next.can_continue());
         broker.record_sample(Some(20.0), Some(91.0));
-        assert!(!next.can_continue_checkout_review());
+        assert!(!next.can_continue());
         broker.record_sample(Some(20.0), Some(20.0));
         broker.record_sample(Some(20.0), Some(20.0));
         broker.unregister_run("next-review").unwrap();
-        assert!(!next.can_continue_checkout_review());
+        assert!(!next.can_continue());
         drop(next);
         drop(second);
         for id in ["regular", "review-a", "review-b", "cancelled-review"] {
@@ -2122,9 +2322,9 @@ mod tests {
 
     async fn check_paced_review(
         broker: &CapacityBroker,
-        permit: &NativePermit,
+        permit: NativePermit,
         shutdown: &mut watch::Receiver<bool>,
-    ) {
+    ) -> NativePermit {
         use crate::maintenance::{Budget, Job, JobResult, JobStatus, Scheduler};
         struct Pages;
         impl Job for Pages {
@@ -2154,7 +2354,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(first.status, JobStatus::Continue { .. }));
-        assert!(permit.wait_checkout_review_step(shutdown).await);
+        let permit = permit.after_step(shutdown).await.unwrap();
         let second = scheduler
             .submit_async(Arc::new(Pages), budget(), None)
             .await
@@ -2163,6 +2363,7 @@ mod tests {
         assert_eq!(broker.snapshot().unwrap().active, 1);
         assert!(broker.snapshot().unwrap().waiting > 0);
         scheduler.shutdown_and_join();
+        permit
     }
 
     async fn check_review_turn_under_foreground_churn(
@@ -2245,22 +2446,22 @@ mod tests {
         broker.release(&held.permit_id).unwrap();
         let review = claim_native(broker, pending["review-0"]);
         let (stop, mut shutdown) = watch::channel(false);
-        check_paced_review(broker, &review, &mut shutdown).await;
-        assert!(review.can_continue_checkout_review());
+        let review = check_paced_review(broker, review, &mut shutdown).await;
+        assert!(review.can_continue());
         clock.advance(1);
-        assert!(review.can_continue_checkout_review());
+        assert!(review.can_continue());
         clock.advance(1);
-        assert!(!review.can_continue_checkout_review());
+        assert!(!review.can_continue());
         drop(review);
         drop(claim_native(broker, pending["foreground-1"]));
         let next = claim_native(broker, pending["review-1"]);
-        assert!(next.can_continue_checkout_review());
+        assert!(next.can_continue());
 
         // Reviewed removals receive a prompt turn even if they arrive after
         // the overdue review started. A second cannot bypass the next test.
         let (keep, ()) = tokio::join!(
             biased;
-            next.wait_checkout_review_step(&mut shutdown),
+            next.after_step(&mut shutdown),
             async {
                 for (run, seconds) in [("removal-expired", 1), ("removal-b", 253), ("removal-a", 5)] {
                     broker.register_expiring_cleanup(run, uid, Duration::from_secs(seconds)).unwrap();
@@ -2268,25 +2469,23 @@ mod tests {
                     assert!(broker.enqueue_request(run, "storage", uid, false).is_err());
                     pending.insert(run.into(), broker.enqueue(run, "storage", uid).unwrap());
                 }
+                clock.advance(2);
             }
         );
-        assert!(!keep);
-        clock.advance(2);
-        drop(next);
+        assert!(keep.is_none());
         drop(claim_native(broker, pending["removal-a"]));
         drop(claim_native(broker, pending["foreground-2"]));
         drop(claim_native(broker, pending["removal-b"]));
         broker.unregister_run("removal-expired").unwrap();
         pending.remove("removal-expired");
         let cancelled = claim_native(broker, pending["review-2"]);
-        assert!(cancelled.can_continue_checkout_review());
+        assert!(cancelled.can_continue());
         let (keep, ()) = tokio::join!(
             biased;
-            cancelled.wait_checkout_review_step(&mut shutdown),
+            cancelled.after_step(&mut shutdown),
             async { stop.send(true).unwrap() }
         );
-        assert!(!keep);
-        drop(cancelled);
+        assert!(keep.is_none());
         drop(claim_native(broker, pending["foreground-3"]));
         for run in pending.keys() {
             broker.unregister_run(run).unwrap();

@@ -66,5 +66,6 @@
   "refreshAfterApply": "正在应用更改；执行其他运行操作前，请刷新状态",
   "applyRunning": "正在应用更改",
   "editDomain": "编辑 {name}@{source} 的域名",
-  "repositoryLabel": "仓库"
+  "repositoryLabel": "仓库",
+  "recordedState": "记录的状态"
 }

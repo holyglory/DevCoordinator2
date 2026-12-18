@@ -76,8 +76,12 @@ available for retry.
 ## Verification
 
 `console/verify-tickets.mjs` extends the existing isolated Console/control-plane
-fixture into a two-server journey. It drives real HTTP edges, SQLite persistence,
-the rendered Console, and actual MCP clients. The storage suite additionally
+fixture into a two-server journey. It drives two local HTTP edges, separate
+PostgreSQL databases, the rendered Console and actual MCP clients. It restarts
+both databases and both backends, checks ownership and replies, and verifies
+every attachment chunk against the original bytes. Each run removes its own
+temporary data after shutdown and retains its separate evidence directory.
+The storage suite additionally
 checks transactional file failures, retry identities, exact comment/file
 association, database reopening and bounded discussion pages. Neither fixture
 uses the installed daemon or live ticket data.

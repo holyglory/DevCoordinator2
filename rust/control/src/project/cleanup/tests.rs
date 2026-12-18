@@ -741,41 +741,10 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
 }
 
 fn original_auth_catalogs(checkout: &Path) {
-    // Reconstruct the public version-1 resources at 8a2927a from their
-    // byte-identical renamed catalogs. Agent Hub was added after the rename.
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
-    let destination = checkout.join("console/locales");
-    fs::create_dir_all(&destination).unwrap();
-    let manifest = fs::read_to_string(source.join("manifest.json"))
-        .unwrap()
-        .replace("/auth-messages.json", "/auth.json")
-        .replace(",\n        \"agent-hub\": [\n          \"en/agent-hub.json\"\n        ]", "")
-        .replace(",\n    \"agent-hub\": {\n      \"sourceLocale\": \"en\",\n      \"status\": \"source-only\"\n    }", "");
-    fs::write(destination.join("manifest.json"), &manifest).unwrap();
-    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-    assert_eq!(manifest["version"], 1);
-    let locales = manifest["locales"].as_array().unwrap();
-    assert_eq!(locales.len(), 47);
-    for locale in locales {
-        let tag = locale["tag"].as_str().unwrap();
-        let relative = format!("{tag}/auth.json");
-        assert_eq!(locale["files"]["auth"], serde_json::json!([relative]));
-        let bytes = fs::read(source.join(tag).join("auth-messages.json")).unwrap();
-        let mut messages: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let plural = messages
-            .as_object_mut()
-            .unwrap()
-            .remove("retrySeconds")
-            .unwrap();
-        assert_eq!(plural["argument"], "count");
-        let forms: std::collections::BTreeMap<String, String> =
-            serde_json::from_value(plural["forms"].clone()).unwrap();
-        assert!(forms.contains_key("other"));
-        let messages: std::collections::BTreeMap<String, String> =
-            serde_json::from_value(messages).unwrap();
-        assert!(messages.contains_key("openConsole") && messages.contains_key("signIn"));
-        fs::create_dir(destination.join(tag)).unwrap();
-        fs::write(destination.join(relative), bytes).unwrap();
+    for (relative, bytes) in crate::automation_test_support::public_sign_in_v1() {
+        let path = checkout.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
 }
 
@@ -2116,6 +2085,13 @@ fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
         assert!(plan.ready, "{:?}", plan);
         if count == 2 {
             validate_legacy_first_target(&fixture, &plan).unwrap();
+        } else if count == 7 {
+            // Also cover movement of the matching origin and tracking refs
+            // before a local batch is rechecked after a delay.
+            let root = &fixture.fixture.repository;
+            git(root, &["commit", "--allow-empty", "-qm", "later main"]);
+            git(root, &["push", "-q", "origin", "main"]);
+            fixture.now.store(plan.expires_at_ms + 1, Ordering::SeqCst);
         }
         let result = fixture.execute(fixture.start(&plan, None));
         assert!(
@@ -2133,7 +2109,120 @@ fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
         assert_eq!(retained.matches("worktree ").count(), 1);
         assert!(fixture.fixture.repository.exists());
         if count == 7 {
+            assert!(!result.job.refreshed_plan_ids.is_empty());
             assert_bounded_live_status(&fixture, &result);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn reviewed_batch_rechecks_an_advance_after_the_first_receipt() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for change in ["ordinary", "selected", "new_ref", "after_unlink"] {
+        let fixture = CheckoutFixture::new();
+        let second = add_second_checkout(&fixture);
+        let peer = add_sibling(&fixture, "ongoing", "ongoing", "ongoing-checkout");
+        let private = PathBuf::from(git(&second, &["rev-parse", "--absolute-git-dir"]));
+        assert!(private.starts_with(&fixture.fixture.repository));
+        let plan = review_siblings(&fixture);
+        assert!(plan.ready && !plan.requires_approval);
+        let queued = fixture
+            .service
+            .checkout_remove_start(fixture.start(&plan, None), &caller())
+            .unwrap();
+        let storage = fixture.storage.clone();
+        let job_id = queued.job.job_id.clone();
+        let first = fixture.checkout.clone();
+        let advancing = if change == "selected" {
+            second.clone()
+        } else {
+            peer.clone()
+        };
+        let earlier = Arc::new(AtomicU64::new(u64::MAX));
+        let captured = earlier.clone();
+        CHECKOUT_MUTATION.set(Some((
+            "second-checkout",
+            if change == "after_unlink" {
+                CheckoutStep::FilesRemoved
+            } else {
+                CheckoutStep::FinalCheck
+            },
+            Box::new(move || {
+                let job = storage.job(&job_id).unwrap();
+                assert_eq!(job.receipts.len(), 1);
+                assert_eq!(job.receipts[0].status, "removed");
+                assert!(!first.exists());
+                captured.store(job.reclaimed_bytes, Ordering::SeqCst);
+                match change {
+                    "after_unlink" => {
+                        // Fail Git deregistration after the filesystem effect.
+                        fs::write(private.join("locked"), "fixture").unwrap();
+                        own_fixture_tree(&private);
+                    }
+                    "new_ref" => {
+                        git(&advancing, &["branch", "new-ref"]);
+                    }
+                    _ => {
+                        fs::write(advancing.join("source.txt"), "new work\n").unwrap();
+                        git(&advancing, &["commit", "-qam", "continue work"]);
+                    }
+                }
+            }),
+        )));
+        fixture
+            .storage
+            .execute_queued_job_for_fixture(&queued.job.job_id)
+            .unwrap();
+        assert!(CHECKOUT_MUTATION.take().is_none());
+        let result = fixture
+            .service
+            .checkout_remove_job(
+                removal::JobReference {
+                    project_id: "product".into(),
+                    job_id: queued.job.job_id,
+                },
+                &caller(),
+            )
+            .unwrap();
+        assert!(peer.exists());
+        assert_eq!(result.job.receipts.len(), 2);
+        assert_eq!(result.job.receipts[0].status, "removed");
+        for target in &result.targets {
+            let removed = target.worktree_id == "feature-checkout" || change == "ordinary";
+            assert_eq!(target.fully_removed, removed, "{change}: {:?}", result.job);
+            assert_eq!(target.receipt_id.is_some(), removed);
+        }
+        let last = &result.job.receipts[1];
+        match change {
+            "ordinary" => {
+                assert!(matches!(result.job.state, storage_api::JobState::Completed));
+                assert_eq!(last.status, "removed");
+                assert!(!second.exists());
+                assert_eq!(
+                    fs::read_to_string(peer.join("source.txt")).unwrap(),
+                    "new work\n"
+                );
+            }
+            "after_unlink" => {
+                assert!(!second.exists());
+                assert_eq!(last.status, "partial");
+                assert_eq!(last.code.as_deref(), Some("worktree_removal_failed"));
+            }
+            _ => {
+                assert!(matches!(result.job.state, storage_api::JobState::Partial));
+                assert_eq!(last.status, "blocked");
+                assert_eq!(last.code.as_deref(), Some("checkout_git_changed"));
+                assert!(last.removed_at_ms.is_none() && last.space_change.is_none());
+                assert_eq!(result.job.reclaimed_bytes, earlier.load(Ordering::SeqCst));
+                assert!(second.is_dir());
+                if change == "selected" {
+                    assert_eq!(
+                        fs::read_to_string(second.join("source.txt")).unwrap(),
+                        "new work\n"
+                    );
+                }
+            }
         }
     }
 }
@@ -2369,13 +2458,40 @@ fn reviewed_sibling_is_not_a_recovery_root_for_another_target() {
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
-    for changed in [
-        None,
-        Some("checkout_git_head_changed"),
-        Some("checkout_git_preservation_changed"),
+    for (scope, changed) in [
+        ("alias", Some("checkout_git_changed")),
+        ("single", None),
+        ("single", Some("checkout_git_head_changed")),
+        ("single", Some("checkout_git_preservation_changed")),
+        ("ordinary", None),
+        ("atomic", Some("checkout_git_changed")),
+        ("loss", Some("checkout_git_changed")),
     ] {
         let fixture = CheckoutFixture::new();
-        let review = queued_review(&fixture, "linked-history");
+        let review = if scope == "single" {
+            queued_review(&fixture, "linked-history")
+        } else {
+            let second = add_second_checkout(&fixture);
+            // A clone normally carries a symbolic default-branch alias.
+            // A push advances its resolved value alongside origin/main.
+            git(
+                &second,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            if scope == "loss" {
+                fs::write(second.join("draft"), "pending work").unwrap();
+            }
+            queued_review_for_targets(
+                &fixture,
+                "linked-history",
+                &["feature-checkout", "second-checkout"],
+                Some(scope == "atomic"),
+            )
+        };
         let job = &review.job.job_id;
         fixture
             .storage
@@ -2402,10 +2518,13 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                     break;
                 }
                 Err(error) => {
-                    panic!("unrelated main advancement invalidated the review: {error:?}")
+                    panic!("{scope}: unrelated main advancement invalidated the review: {error:?}")
                 }
                 Ok(true) => {
-                    assert!(changed.is_none() && advanced);
+                    assert!(
+                        changed.is_none() && advanced,
+                        "{scope}: review must reject a changed proof"
+                    );
                     let plan = fixture
                         .service
                         .checkout_remove_plan_status(
@@ -2423,7 +2542,11 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                     git(root, &["commit", "--allow-empty", "-qm", "later main"]);
                     git(root, &["push", "-q", "origin", "main"]);
                     let result = fixture.execute(fixture.start(&plan, None));
-                    assert!(result.targets[0].fully_removed, "{:?}", result.job);
+                    assert!(
+                        result.targets.iter().all(|target| target.fully_removed),
+                        "{:?}",
+                        result.job
+                    );
                     assert!(root.is_dir());
                     finished = true;
                     break;
@@ -2440,8 +2563,19 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                     .entries_hashed
                     > 0
             {
-                git(root, &["commit", "--allow-empty", "-qm", "unrelated main"]);
-                git(root, &["push", "-q", "origin", "main"]);
+                if scope == "alias" {
+                    git(
+                        root,
+                        &[
+                            "symbolic-ref",
+                            "refs/remotes/origin/HEAD",
+                            "refs/remotes/origin/feature",
+                        ],
+                    );
+                } else {
+                    git(root, &["commit", "--allow-empty", "-qm", "unrelated main"]);
+                    git(root, &["push", "-q", "origin", "main"]);
+                }
                 if changed == Some("checkout_git_head_changed") {
                     git(
                         &fixture.checkout,
@@ -2465,10 +2599,55 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn reviewed_siblings_still_reject_external_membership_branch_and_archive_changes() {
-    for change in ["missing", "extra", "locked", "branch", "archive"] {
+    for change in [
+        "peer_alias_retargeted",
+        "missing",
+        "extra",
+        "locked",
+        "branch",
+        "archive",
+        "peer_locked",
+        "peer_detached",
+        "peer_replaced",
+        "peer_rewind",
+        "peer_switched",
+        "peer_ref_removed",
+        "recovery_lost",
+    ] {
         let fixture = CheckoutFixture::new();
         let second = add_second_checkout(&fixture);
         let root = &fixture.fixture.repository;
+        let peer = add_sibling(&fixture, "ongoing", "ongoing", "ongoing-checkout");
+        let before = git(&peer, &["rev-parse", "HEAD"]);
+        match change {
+            "peer_alias_retargeted" => {
+                git(
+                    &peer,
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/HEAD",
+                        "refs/remotes/origin/main",
+                    ],
+                );
+            }
+            "peer_detached" => {
+                git(&peer, &["switch", "-q", "--detach"]);
+            }
+            "peer_rewind" => {
+                git(&peer, &["commit", "--allow-empty", "-qm", "peer history"]);
+            }
+            "peer_switched" => {
+                git(&peer, &["branch", "other"]);
+            }
+            "recovery_lost" => {
+                git(
+                    &second,
+                    &["commit", "--allow-empty", "-qm", "selected history"],
+                );
+                git(&second, &["push", "-q", "origin", "feature-two"]);
+            }
+            _ => {}
+        }
         let archive = second.join("ignored.bin");
         if change == "archive" {
             fs::write(&archive, "reviewed evidence").unwrap();
@@ -2483,6 +2662,17 @@ fn reviewed_siblings_still_reject_external_membership_branch_and_archive_changes
             None
         };
         match change {
+            "peer_alias_retargeted" => {
+                // Both branches point at the same commit, only the alias changed.
+                git(
+                    &peer,
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/HEAD",
+                        "refs/remotes/origin/ongoing",
+                    ],
+                );
+            }
             "missing" => {
                 git(
                     root,
@@ -2506,6 +2696,35 @@ fn reviewed_siblings_still_reject_external_membership_branch_and_archive_changes
             }
             "branch" => {
                 git(root, &["branch", "unreviewed"]);
+            }
+            "peer_locked" => {
+                git(root, &["worktree", "lock", peer.to_str().unwrap()]);
+            }
+            "peer_detached" => {
+                git(&peer, &["commit", "--allow-empty", "-qm", "detached"]);
+            }
+            "peer_replaced" => {
+                let old = fixture.fixture._temporary.path().join("old-peer");
+                fs::rename(&peer, &old).unwrap();
+                fs::create_dir(&peer).unwrap();
+                fs::copy(old.join(".git"), peer.join(".git")).unwrap();
+                own_fixture_tree(&peer);
+            }
+            "peer_rewind" => {
+                git(root, &["update-ref", "refs/heads/ongoing", &before]);
+            }
+            "peer_switched" => {
+                git(&peer, &["switch", "-q", "other"]);
+            }
+            "peer_ref_removed" => {
+                git(root, &["update-ref", "-d", "refs/remotes/origin/ongoing"]);
+            }
+            "recovery_lost" => {
+                git(&peer, &["commit", "--allow-empty", "-qm", "other progress"]);
+                git(
+                    &fixture.fixture._temporary.path().join("remote.git"),
+                    &["update-ref", "-d", "refs/heads/feature-two"],
+                );
             }
             "archive" => fs::write(&archive, "new evidence").unwrap(),
             _ => unreachable!(),
@@ -3103,19 +3322,31 @@ fn approved_reflog_history_is_the_only_unpreserved_branch_loss_allowed() {
 }
 
 fn queued_review(fixture: &CheckoutFixture, key: &str) -> removal::ReviewJob {
+    queued_review_for_targets(fixture, key, &["feature-checkout"], None)
+}
+
+fn queued_review_for_targets(
+    fixture: &CheckoutFixture,
+    key: &str,
+    ids: &[&str],
+    atomic: Option<bool>,
+) -> removal::ReviewJob {
     own_fixture_tree(fixture.fixture._temporary.path());
     fixture
         .service
         .checkout_remove_plan(
             removal::Plan {
-                atomic: None,
+                atomic,
                 project_id: "product".into(),
                 idempotency_key: key.into(),
                 expected_project_revision: 1,
-                targets: vec![removal::Target {
-                    worktree_id: "feature-checkout".into(),
-                    expected_revision: 1,
-                }],
+                targets: ids
+                    .iter()
+                    .map(|id| removal::Target {
+                        worktree_id: (*id).into(),
+                        expected_revision: 1,
+                    })
+                    .collect(),
                 include_absolute_paths: false,
             },
             &caller(),

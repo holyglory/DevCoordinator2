@@ -118,7 +118,10 @@ Concurrent requests for one unchanged representation can share compression.
 ## Destinations
 
 1. **Deployments** — the selected repository's deployments appear directly,
-   with state, domain, port, generation, and recency. Cross-aspect summaries and
+   with state, domain, port, generation, and recency. **Recorded state** is
+   the last saved result for a managed deployment. Open its details to check
+   the current process or container. Imported containers retain their
+   **observed** label. Cross-aspect summaries and
    another repository list do not precede them. Deployment facts adapt to the
    remaining workspace width and stack on phones without document overflow. An
    **edit** button beside every administrator-visible domain opens the pop-up
@@ -187,7 +190,8 @@ Concurrent requests for one unchanged representation can share compression.
    priority, dependency, or impact days. Selection is local; **Open selected in
    plan** continues to the exact task. The release forecast is a provisional date range paired with
    confidence and a Forecast quality explanation naming missing estimates and
-   the missing target date. Test and token evidence explain their own gaps so
+   the missing target date. On phones the forecast stacks the date, confidence
+   and remaining work so long translations stay readable. Test and token evidence explain their own gaps so
    token coverage is not misrepresented as a forecast input. The forecast
    becomes unavailable when there is no release or measurable completion pace.
    Missing test/token history stays blank rather than becoming zero. Exact
@@ -197,6 +201,13 @@ Concurrent requests for one unchanged representation can share compression.
    and added work and the completed running total. Arrow keys move between
    buckets; Home/End select the first/last, and Escape dismisses the values.
    Test and token points expose only observed data; missing points stay blank.
+   The test summary counts passes across all recorded runs in the selected
+   period. The token total sums the measured intervals. An active refresh
+   and a delay in publishing new measurements have different status text.
+   For a verified single source, **Usage through** gives the measurement
+   cutoff. Changing language keeps the selected period, open table and
+   keyboard position. A background refresh restores the selected point
+   only when its series and UTC interval are still present.
 4. **Decisions** — the per-repository decision history in plain language:
    "The story so far" (latest rolling summary, expandable in place), a full-text search box over
    every decision ever recorded, an aspect filter (server-side), entries
@@ -493,7 +504,10 @@ It opens Progress directly while token data is loading, checks the
 screen reader announcement and waits for the measured values. This
 journey must work before the browser visits Usage.
 On Usage it checks worktree selection, measurement freshness, the first
-and selected model, chart descriptions, time and tool results. The dialog
+and selected model, chart descriptions, time and tool results. Completed,
+failed, blocked, cancelled and incomplete calls retain their distinct counts
+and labels in each language. Reports with older interrupted, rejected and
+unknown results keep those categories. The dialog
 must fit across the transition from phone to tablet width. The activity
 headings must line up with the values even
 when the available width hides the decorative bars. Performance checks
@@ -569,7 +583,7 @@ table horizontally to read the remaining columns.
 
 Review history lists the latest revision of each review, newest first, independently of the overview range. Open a review to switch the charts to its exact window and workstream, with repository totals retained above. The reader shows the full hypothesis, alternatives, decision, rationale, observations, quality evidence and before/after measurements. Revision history opens any immutable prior revision. Return to overview restores the original dates. On narrow screens the reader follows the selected row and receives focus.
 
-A retained change is labelled a verified improvement only when the existing evidence validator accepts the before/after workload and passing quality evidence, complete source coverage exists, and an exact token, active-time or execution-time measure improves. Waiting alone is not an improvement. Partial or incomparable results retain their narrative and explicitly lack a verified-gain claim. Percentages use a nonzero exact baseline and are never combined across experiments.
+A retained agent workflow change earns the verified improvement label when comparable outcomes pass verification and wall time falls, or when wall time is equal and complete official API cost falls. The comparison uses recorded task start and verification events. Price coverage can remain unknown for a faster result. Fewer raw tokens, less active time or a shorter test alone cannot earn the label. Historical comparisons without this evidence remain readable. Percentages use a nonzero exact baseline and are never combined across experiments.
 
 The Console retains no separate accounting database. The lightweight history request is independent of measurement requests, and pagination keeps frozen outcome totals. Refresh discards the bounded display cache.
 

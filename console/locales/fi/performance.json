@@ -148,6 +148,7 @@
   "reviewRevision": "Versio {number}",
   "verifiedDelivery": "Toimitus vahvistettu",
   "verificationPending": "Odottaa vahvistusta",
+  "timeToOutcome": "Aika varmennettuun tulokseen",
   "label_active_agent_time": "Agentin aktiivinen aika",
   "label_elapsed_execution_time": "Kulunut suoritusaika",
   "label_recorded_waiting_time": "Kirjattu odotusaika",

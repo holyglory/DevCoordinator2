@@ -85,6 +85,8 @@ const progressFixture = (scenario, period = 'day') => {
       ? 'unobserved' : ((scenario.partial && index === 2)
         || scenario.progressTokenPartial ? 'partial' : 'complete'),
   }));
+  const testRuns = series.reduce((sum, point) => sum + point.test_runs, 0);
+  const passed = series.reduce((sum, point) => sum + point.tests_passed, 0);
   const currentTotals = {
     tasks_completed: series.reduce((sum, point) => sum + point.tasks_completed, 0),
     tasks_created: series.reduce((sum, point) => sum + point.tasks_created, 0),
@@ -92,9 +94,9 @@ const progressFixture = (scenario, period = 'day') => {
     planned_lines_completed: series.reduce((sum, point) => sum + point.planned_lines_completed, 0),
     planned_lines_added: series.reduce((sum, point) => sum + point.planned_lines_added, 0),
     scope_lines_changed: series.reduce((sum, point) => sum + point.scope_lines_changed, 0),
-    test_runs: series.reduce((sum, point) => sum + point.test_runs, 0),
-    tests_passed: series.reduce((sum, point) => sum + point.tests_passed, 0),
-    test_pass_rate: evidenceMissing ? null : .86,
+    test_runs: testRuns,
+    tests_passed: passed,
+    test_pass_rate: testRuns ? passed / testRuns : null,
     total_tokens: evidenceMissing ? null : series.reduce((sum, point) => sum + (point.total_tokens || 0), 0),
     tokens_per_completed_task: evidenceMissing ? null : 142500,
     tokens_per_planned_line: evidenceMissing ? null : 1220,
@@ -271,8 +273,8 @@ const fixtures = (scenario) => {
     },
     tools: { outcomes: usageHasNoMeasurements ? [] : [
       { outcome: 'completed', count: 176 }, { outcome: 'failed', count: 19 },
-      { outcome: 'interrupted', count: 21 }, { outcome: 'rejected', count: 12 },
-      { outcome: 'unknown', count: 8 }], families: usageHasNoMeasurements ? [] : [
+      { outcome: 'blocked', count: 21 }, { outcome: 'cancelled', count: 12 },
+      { outcome: 'incomplete', count: 8 }], families: usageHasNoMeasurements ? [] : [
       { family: 'execution', count: 150 }, { family: 'coding', count: 64 }] },
     semantics: { tokens: 'provider total_tokens only; cached input and reasoning are subsets', time: 'wall, execution, phase, agent, and tool durations are separate', coverage: 'partial and unavailable collectors never contribute synthetic zeroes' },
   };
@@ -284,7 +286,9 @@ const fixtures = (scenario) => {
     'agent.capabilities.report': { capabilities: { harness: 'codex', models: ['gpt-6-astra'], efforts: ['high'], pairs: [{ model: 'gpt-6-astra', effort: 'high' }], reported_at_ms: Date.now(), expires_at_ms: Date.now() + 86400000, fresh: true } },
     'agent.instruction.current': { repository_id: null, harness: 'codex', current_model: null, current_effort: null, assignments: [], text: 'Follow the configured routing rules.', cache_expires_at_ms: Date.now() + 86400000 },
     'health.incidents': {attention_count:scenario.empty?0:1,dismissed_count:0,total:scenario.empty?0:1,next_before:null,incidents:scenario.empty?[]:[{incident_id:'fixture-web-incident',alert_key:'fixture-web',opened_at:new Date(Date.now()-3600000).toISOString(),last_seen_at:new Date().toISOString(),repository_name:primaryRepositoryName,repository_id:REPO,deployment_id:'d1111111111111111',deployment_name:degraded.name,component:'worker',summary:'Preview is unavailable',what_happened:'The worker exited and the preview is unavailable.',agent_response:'The agent inspected the failed worker.',escalation_reason:'The owner needs to choose which version to restore.',next_step:'Review the deployment and its logs.',status:'escalated',severity:'critical',condition_active:true,revision:1,updated_at:new Date().toISOString()}]},
-    'deployment.list': { deployments: scenario.empty ? [] : [running, degraded, observed], declared: scenario.empty ? [] : [{ name: 'tool', source: 'worktree', deployment_id: 'd2222222222222222' }] },
+    'deployment.list': { deployments: scenario.empty ? [] : [
+      { ...running, state_basis: 'recorded' }, { ...degraded, state_basis: 'recorded' }, { ...observed, state_basis: 'observed' },
+    ], declared: scenario.empty ? [] : [{ name: 'tool', source: 'worktree', deployment_id: 'd2222222222222222' }] },
     'deployment.status': { ...running, previous_generation: 16, route_port: 20002, route_component: 'api', components, log_dir: '/state/logs' },
     'deployment.observed-status': { ...observed, previous_generation: null, components: observedComponents, log_dir: null, native_project: 'existing-compose-stack', observation_source: 'legacy-current-import' },
     'deployment.logs': { component: 'api', tail: 'line 1\nline 2 ' + 'long '.repeat(60) + '\nline 3', truncated_before_tail: true, log_path: '/state/logs/api.log' },
@@ -1144,6 +1148,18 @@ async function startFakeDaemon(dir) {
           Object.assign(result.series[1], {total_tokens:null, coverage:'unobserved', phases:{}});
           Object.assign(result.series[2], {total_tokens:0, phases:{}});
           result.totals.total_tokens = result.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0);
+          // Older reports use different outcomes. Keep their labels distinct
+          // from the five types sent by current usage providers.
+          if (result.range === '7d' && result.tools.outcomes.length) {
+            result.tools.outcomes = [
+              { outcome: 'completed', count: 176 }, { outcome: 'failed', count: 19 },
+              { outcome: 'interrupted', count: 21 }, { outcome: 'rejected', count: 12 },
+              { outcome: 'unknown', count: 8 },
+            ];
+          }
+          // An unfamiliar outcome must still render its original name and count.
+          result.tools.outcomes.find(row => row.outcome === 'completed').count -= 2;
+          result.tools.outcomes.push({outcome:'provider_specific', count:2});
         }
         return reply({ ok: true, data: result });
       }
@@ -1234,16 +1250,58 @@ async function waitForSettledCall(daemon, page, predicateOrCommand) {
   await waitForRenderFrame(page);
 }
 
+// The Health sections finish independently. Successful and failed reads both
+// settle, and the assertions below still check what the user actually sees.
+function matrixViewSettled(view) {
+  if (document.querySelector('.skeleton')) return false;
+  if (view !== '#/health') return true;
+  const root = document.querySelector('main .health-dashboard');
+  return Boolean(root?.querySelector('#hi-incident-panel')
+    && root.querySelector('.hi-repositories[aria-busy="false"]')
+    && root.querySelector('[data-hi-host-slot] > .hi-error, .hi-host[data-state="ready"] #hi-history[aria-busy="false"]'));
+}
+
+function usageRangeRendered(previous) {
+  const dashboard = document.querySelector('main .usage-dashboard');
+  return !previous.isConnected && Boolean(dashboard?.querySelector('[data-codex-range="7d"].active')
+    && dashboard.querySelector('.usage-phase-chart'));
+}
+
+async function waitForReceived(daemon, operation, cursor) {
+  while ((await daemon.waitForReceivedAfter(cursor++)).operation !== operation) {}
+}
+
 async function main() {
   await fs.mkdir(OUT, { recursive: true });
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-verify-'));
+  const cleanup = [];
+  try {
+    await run(tmp, cleanup);
+  } finally {
+    const errors = [];
+    for (const close of cleanup.reverse()) {
+      try { await close(); } catch (error) { errors.push(error); }
+    }
+    await fs.rm(tmp, { recursive: true, force: true });
+    if (errors.length) throw new AggregateError(errors, 'Console fixture shutdown failed');
+  }
+}
+
+async function run(tmp, cleanup) {
   const daemon = await startFakeDaemon(tmp);
+  cleanup.push(() => daemon.close());
   const payload = { generation: 1, published_at: 'x', domain: BASE, routes: [], access: { owners: ['owner@example.test'], grants: [] } };
   await fs.writeFile(path.join(tmp, 'routes.json'), JSON.stringify({ schema: 1, payload_sha256: crypto.createHash('sha256').update(canonicalJson(payload)).digest('hex'), ...payload }));
   const secret = 'console-verify-secret-0123456789';
   const edge = await createEdge({ baseDomain: BASE, consoleHost: HOST, httpPort: 0, httpOnly: true, sessionSecret: secret, oidcIssuer: 'http://127.0.0.1:1/', oidcClientId: '', oidcClientSecret: '', routesFile: path.join(tmp, 'routes.json'), stateDir: path.join(tmp, 'edge-state'), daemonSocket: daemon.socketPath, uiSourceRevision: process.env.CONSOLE_VERIFY_SOURCE_REVISION || '', consoleDir: path.resolve(path.dirname(new URL(import.meta.url).pathname)) }, { log: { info() {}, warn() {}, error: (...a) => console.error('edge', ...a), debug() {} } });
+  cleanup.push(() => edge.close());
   const [port] = await edge.listen();
   const sessions = createSessionManager({ secret, ttlMs: 3600000, cookieName: 'dc2_session', cookieDomain: `.${BASE}`, secure: false });
+  // Keep the browser's own scratch files inside this invocation's cleanup boundary.
+  const launch = () => pw.chromium.launch({
+    args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`],
+    env: { ...process.env, TMPDIR: tmp },
+  });
   const holdFile = process.env.CONSOLE_VERIFY_HOLD_FILE;
   if (holdFile) {
     const scenarioName = process.env.CONSOLE_VERIFY_HOLD_SCENARIO || 'populated';
@@ -1254,7 +1312,8 @@ async function main() {
     const holdView = process.env.CONSOLE_VERIFY_HOLD_VIEW || `#/deployments/${DEP}`;
     const targetUrl = `http://${HOST}:${port}/${holdView}`;
     if (holdView.startsWith('#/tests/')) {
-      const captureBrowser = await pw.chromium.launch({ args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`] });
+      const captureBrowser = await launch();
+      cleanup.push(() => captureBrowser.close());
       const captureContext = await captureBrowser.newContext({ viewport: EVIDENCE_WIDE });
       await captureContext.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: `.${BASE}`, path: '/' }]);
       const capturePage = await captureContext.newPage();
@@ -1266,7 +1325,7 @@ async function main() {
         EVIDENCE_WIDE.width,
         EVIDENCE_WIDE.height,
       );
-      await captureBrowser.close();
+      await cleanup.pop()();
     }
     let previewServer = null;
     let previewUrl = targetUrl;
@@ -1288,6 +1347,7 @@ async function main() {
         });
         request.pipe(upstream);
       });
+      cleanup.push(() => new Promise((resolve) => previewServer.close(resolve)));
       await new Promise((resolve) => previewServer.listen(0, '127.0.0.1', resolve));
       previewUrl = `http://127.0.0.1:${previewServer.address().port}/${holdView}`;
     }
@@ -1303,12 +1363,10 @@ async function main() {
       process.once('SIGINT', resolve);
       process.once('SIGTERM', resolve);
     });
-    if (previewServer) await new Promise((resolve) => previewServer.close(resolve));
-    await edge.close();
-    await daemon.close();
     return;
   }
-  const browser = await pw.chromium.launch({ args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`] });
+  const browser = await launch();
+  cleanup.push(() => browser.close());
   const report = { checks: [], failures: [] };
   const check = (name, ok, detail = '') => { report.checks.push({ name, ok, detail }); appendFileSync(path.join(OUT, 'checks.jsonl'), `${JSON.stringify({ name, ok, detail })}\n`); if (!ok) report.failures.push(`${name}: ${detail}`); };
   const appSource = await fs.readFile(new URL('./app.js', import.meta.url), 'utf8');
@@ -1320,7 +1378,6 @@ async function main() {
     catch (error) { check('ordinary reload acceptance', false, error.message); }
     finally {
       await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
-      await browser.close(); await edge.close(); await daemon.close();
     }
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures }));
     process.exitCode = report.failures.length ? 1 : 0;
@@ -1328,45 +1385,41 @@ async function main() {
   }
 
   if (process.env.CONSOLE_VERIFY_PROGRESS_ONLY) {
+    const context = await browser.newContext({ viewport: VIEWPORTS.wide, hasTouch: true, colorScheme: process.env.CONSOLE_VERIFY_THEME || 'light' });
+    const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
+    await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
     try {
-      const context = await browser.newContext({ viewport: VIEWPORTS.wide, hasTouch: true, colorScheme: process.env.CONSOLE_VERIFY_THEME || 'light' });
-      const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
-      await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
-      const page = await context.newPage();
-      page.setDefaultTimeout(8000);
-      try {
-        await verifyProgressCharts({ page, daemon, check, scenario: SCENARIOS.progressReference,
-          baseUrl: `http://${HOST}:${port}/`, output: OUT,
-          settle: (period) => waitForSettledCall(daemon, page,
-            (call) => call.operation === 'progress.repository' && call.params.period === period) });
-      } catch (error) { check('Progress chart verification', false, error.message); }
-      await context.close();
-      await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
-      console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
-      process.exitCode = report.failures.length ? 1 : 0;
-    } finally { await browser.close(); await edge.close(); await daemon.close(); }
+      await verifyProgressCharts({ page, daemon, check, scenario: SCENARIOS.progressReference,
+        baseUrl: `http://${HOST}:${port}/`, output: OUT,
+        settle: (period) => waitForSettledCall(daemon, page,
+          (call) => call.operation === 'progress.repository' && call.params.period === period) });
+    } catch (error) { check('Progress chart verification', false, error.message); }
+    await context.close();
+    await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
+    process.exitCode = report.failures.length ? 1 : 0;
     return;
   }
 
   if (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY || process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY || process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY || process.env.CONSOLE_VERIFY_TESTS_DESIGN_ONLY || process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY || process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY || process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY || process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY) {
-    try {
-      const translatedViewports = process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? [{ width: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_WIDTH || 1440), height: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_HEIGHT || 900) }] : process.env.CONSOLE_VERIFY_AUDIT ? [{ width: 1487, height: 1058 }] : [...(process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? [{ width: 1810, height: 1226 }, { width: 1523, height: 1033 }, { width: 1001, height: 900 }] : []), { width: 1440, height: 900 }, { width: 1239, height: 843 }, { width: 927, height: 873 }, { width: 390, height: 844 }];
-      for (const viewport of translatedViewports) {
-        for (const theme of process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? ['dark'] : ['light', 'dark']) {
-          const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: theme });
-          const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
-          await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
-          const page = await context.newPage();
-          page.setDefaultTimeout(8000);
-          try { await (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
-          catch (error) { const state=await page.locator('main').innerText().catch(()=> ''); check(`Console journey ${theme} ${viewport.width}`, false, `${error.message} (${new URL(page.url()).hash}) ${state.slice(0,320)}`); }
-          await context.close();
-        }
+    const translatedViewports = process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? [{ width: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_WIDTH || 1440), height: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_HEIGHT || 900) }] : process.env.CONSOLE_VERIFY_AUDIT ? [{ width: 1487, height: 1058 }] : [...(process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? [{ width: 1810, height: 1226 }, { width: 1523, height: 1033 }, { width: 1001, height: 900 }] : []), { width: 1440, height: 900 }, { width: 1239, height: 843 }, { width: 927, height: 873 }, { width: 390, height: 844 }];
+    for (const viewport of translatedViewports) {
+      for (const theme of process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? ['dark'] : ['light', 'dark']) {
+        const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: theme });
+        const { cookie } = sessions.issue({ sub: 'sub', email: 'owner@example.test' });
+        await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
+        const page = await context.newPage();
+        page.setDefaultTimeout(8000);
+        try { await (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
+        catch (error) { const state=await page.locator('main').innerText().catch(()=> ''); check(`Console journey ${theme} ${viewport.width}`, false, `${error.message} (${new URL(page.url()).hash}) ${state.slice(0,320)}`); }
+        await context.close();
       }
-      await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
-      console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
-      process.exitCode = report.failures.length ? 1 : 0;
-    } finally { await browser.close(); await edge.close(); await daemon.close(); }
+    }
+    await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
+    process.exitCode = report.failures.length ? 1 : 0;
     return;
   }
 
@@ -1444,7 +1497,6 @@ async function main() {
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
     process.exitCode = report.failures.length ? 1 : 0;
-    await browser.close(); await edge.close(); await daemon.close();
     return;
   }
 
@@ -1678,7 +1730,6 @@ async function main() {
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
     process.exitCode = report.failures.length ? 1 : 0;
-    await browser.close(); await edge.close(); await daemon.close();
     return;
   }
 
@@ -1718,7 +1769,10 @@ async function main() {
             if (cacheState === 'loading' && route === 'usage/' + REPO) check('cache cold detail shows rebuild progress', await page.locator('.usage-rebuild-progress').count() === 1 && /3,426/.test(await page.locator('.usage-rebuild-progress').innerText()));
             if (cacheState === 'loading' && route === 'progress/' + REPO) check('cache cold Progress leaves token evidence blank', await page.locator('[data-progress-evidence="tokens"] > strong').textContent() === '—');
             const details = route === 'progress/' + REPO ? '.progress-exact' : null;
-            if (cacheState === 'stale' && details) await page.locator(details + ' summary').click();
+            if (cacheState === 'stale' && details) {
+              await page.locator(details + ' summary').click();
+              await page.locator('[data-progress-evidence="tests"] [data-progress-point="2"]').focus();
+            }
             if (waitRequest) {
               const received = await waitRequest;
               if (received.error) throw received.error;
@@ -1733,6 +1787,9 @@ async function main() {
               if (publication) await waitForSettledCall(daemon, page, call => call.operation === renderedOperation && call.params.wait_for_refresh === true);
               else await page.waitForFunction(() => !/Loading (token )?usage|Rebuilding usage cache|Indexing usage cache|Saved usage · updating|Updating saved usage/.test(document.querySelector('main').innerText));
               if (cacheState === 'stale' && details) check('cache ' + route + ': open details survive refresh', await page.locator(details).getAttribute('open') !== null);
+              if (cacheState === 'stale' && details) check('cache ' + route + ': inspecting a test point survives token refresh',
+                await page.locator('[data-progress-evidence="tests"] [data-progress-point="2"]:focus').count() === 1
+                && await page.locator('#progress-point-tooltip:visible dt').count() === 3);
               check('cache ' + route + ': completion uses bounded event wait', daemon.calls.some(call => call.operation === renderedOperation && call.params.wait_for_refresh === true));
             }
             if (publication) {
@@ -1749,8 +1806,19 @@ async function main() {
                 (await page.locator('main').innerText()).includes('Usage through ' + measuredAt));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': publication backlog does not repeat completed reads', continuations() === (cacheState === 'publication_refresh' ? 1 : 0));
               check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': settled publication does not retain page-read status', !/Updating saved usage|Saved usage · updating|Loading token usage/i.test(await page.locator('main').innerText()) && await page.locator('.usage-coverage-indicator.indexing').count() === 0);
-              if (renderedOperation === 'progress.repository') check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads retain measured token evidence', /\d/.test(await page.locator('[data-progress-evidence="tokens"] > strong').innerText()));
-              else check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads clear inline progress', await page.locator('[data-usage-loading]').isHidden());
+              if (renderedOperation === 'progress.repository') {
+                const lane = page.locator('[data-progress-evidence="tokens"]');
+                const prefix = 'cache ' + viewport.width + ' ' + route + ' ' + cacheState;
+                check(prefix + ': completed reads retain measured token evidence', /\d/.test(await lane.locator(':scope > strong').innerText()));
+                check(prefix + ': the live token status announces the source watermark', (await lane.locator('[role="status"][aria-live="polite"]').innerText()).includes('Usage through ' + measuredAt));
+                check(prefix + ': an owned read or unknown source still requires continuation', await page.evaluate(() => {
+                  const pending = window.DevCoordinatorUsageLoading.pending;
+                  const snapshot = { refreshing: true, progress_stage: 'producer_publication' };
+                  return !pending({ snapshot }) && pending({ snapshot, loading: {} })
+                    && pending({ snapshot, unavailable_reasons: { api_refresh_pending: 1 } })
+                    && ['cache_refresh', 'source_read', null].every(progress_stage => pending({ snapshot: { ...snapshot, progress_stage } }));
+                }));
+              } else check('cache ' + viewport.width + ' ' + route + ' ' + cacheState + ': completed reads clear inline progress', await page.locator('[data-usage-loading]').isHidden());
             }
             check('cache ' + viewport.width + ' ' + route + ': no document overflow', await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
             await page.screenshot({ path: path.join(OUT, viewport.width + '-' + route.replaceAll('/', '-') + '-' + cacheState + '-initial.png') });
@@ -1767,7 +1835,7 @@ async function main() {
       await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
       console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures, report: path.join(OUT, 'report.json') }));
       process.exitCode = report.failures.length ? 1 : 0;
-    } finally { daemon.releaseDelayed(); await browser.close(); await edge.close(); await daemon.close(); }
+    } finally { daemon.releaseDelayed(); }
     return;
   }
 
@@ -1787,6 +1855,12 @@ async function main() {
         // Hold collection/detail responses after shell/repository admission.
         // Holding an arbitrary earlier request measured a different loading state.
         if (scenario.delayMs) await isolateScenario(page, daemon, { ...scenario, delayExceptOperations: ['user.whoami'], ...(delayedOperations ? { delayOperations: delayedOperations } : {}) });
+        const heldHealthRead = view === '#/health' && {
+          empty: 'health.repositories', denied: 'health.summary', error: 'health.incidents', populated: 'health.history',
+        }[scenarioName];
+        if (heldHealthRead) {
+          await isolateScenario(page, daemon, { ...scenario, delayMs: true, delayOperations: [heldHealthRead] });
+        }
         const callsBeforeNavigation = daemon.calls.length;
         const scope=matrixScope(view);
         let scopedView = scope ? fixtureProjectHref(scope.view,scope.repository,scope.details) : view === '#/agent-settings' ? '#/admin?settings=agents' : view;
@@ -1806,8 +1880,7 @@ async function main() {
           try {
             const request = await loadingRequest;
             triggerRequest = { operation: new URL(request.url()).pathname.split('/').at(-1), method: request.method(), currentDocument: request.frame() === page.mainFrame() && request.frame().url() === targetUrl };
-            let cursor=callsBeforeNavigation;
-            while ((await daemon.waitForReceivedAfter(cursor++)).operation !== triggerRequest.operation) {}
+            await waitForReceived(daemon, triggerRequest.operation, callsBeforeNavigation);
           } catch (error) {
             throw new Error(`${label}: loading request was not admitted: ${JSON.stringify({ error: error.name, triggerRequest, document: await documentEvidence(page), calls: relevantCalls(daemon.calls.slice(callsBeforeNavigation)) })}`);
           }
@@ -1819,7 +1892,14 @@ async function main() {
         }
         else {
           try {
-            await page.waitForFunction(() => !document.querySelector('.skeleton'), null, { timeout: 15000 });
+            if (heldHealthRead) {
+              try {
+                await waitForReceived(daemon, heldHealthRead, callsBeforeNavigation);
+                await waitForRenderFrame(page);
+                check(`${label}: waits for ${heldHealthRead}`, !await page.evaluate(matrixViewSettled, view));
+              } finally { daemon.releaseDelayed(); }
+            }
+            await page.waitForFunction(matrixViewSettled, view, { timeout: 15000 });
           } catch (error) {
             if (error.name !== 'TimeoutError') throw error;
             // Hash navigation reuses a failed bootstrap. Keep the failing
@@ -1833,10 +1913,7 @@ async function main() {
             continue;
           }
           if (scenarioName === 'populated' && view === '#/health') {
-            // Capacity and incident data load independently. Wait for both
-            // before observing the default disclosure state and their layout.
             await page.locator('.hi-host .hi-capacity-cell').first().waitFor();
-            await page.locator('#hi-incident-panel').waitFor({ state: 'attached' });
           }
           await waitForRenderFrame(page);
         }
@@ -1937,6 +2014,9 @@ async function main() {
         }
         if (scenarioName === 'populated' && ['#/deployments', '#/tests'].includes(view)) check(`${label}: long repository names remain selectable`, /going-and-going/.test(await page.locator('[data-project-list]').textContent()));
         if (scenarioName === 'populated' && view === '#/deployments') {
+          check(`${label}: both managed deployments identify the last recorded state`,
+            await page.locator('.deployment-record-status').evaluateAll(rows => rows.length === 2
+              && rows.every(row => row.textContent.includes('Recorded state') && row.scrollWidth <= row.clientWidth + 1)));
           check(`${label}: deployments stay within the selected repository`,
             await page.locator('.deployment-record').count() === 2
             && await page.locator(`[data-deployment-id="${DEP}"]`).count() === 1
@@ -2008,10 +2088,19 @@ async function main() {
               && labels.every((value) => getComputedStyle(value).paintOrder.startsWith('stroke'));
           }));
           check(`${label}: progress value labels paint above the running line with a readability halo`, labelLayering);
-          check(`${label}: progress labels estimated lines truthfully`,
+          const captions = await page.locator('.progress-bar-line-chart').evaluateAll(charts => charts.map(chart => ({
+            lane: chart.dataset.progressSeries,
+            direction: chart.querySelector('.progress-lane-detail')?.textContent,
+            explanation: chart.querySelector('desc')?.textContent,
+          })));
+          check(`${label}: progress labels estimated lines and both bar directions truthfully`,
             /Planned lines completed and added/.test(metrics.text)
-            && /Completed above · added below/.test(metrics.text)
-            && !/Git lines completed/.test(metrics.text));
+            && !/Git lines completed/.test(metrics.text)
+            && captions.length === 2
+            && captions[0].lane === 'tasks' && captions[0].direction === '↑ finished · ↓ created'
+            && captions[1].lane === 'lines' && captions[1].direction === '↑ completed · ↓ added'
+            && captions.every(row => row.explanation?.includes('Solid bars above the baseline show completed work. Outlined bars below show incoming work.')),
+            JSON.stringify(captions));
         }
         if (scenario.delayMs) {
           await page.goto('about:blank');
@@ -2023,7 +2112,6 @@ async function main() {
   }
 
   if (process.env.CONSOLE_VERIFY_STATES_ONLY) {
-    await browser.close(); await edge.close(); await daemon.close();
     await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ checks: report.checks.length, failures: report.failures }));
     process.exitCode = report.failures.length ? 1 : 0;
@@ -2132,7 +2220,8 @@ async function main() {
     await observedRow.locator('[data-cmd="deployment.restart"]').count() === 1);
   check('observed deployment list row offers no apply',
     await observedRow.locator('[data-cmd="deployment.apply"]').count() === 0);
-  check('observed deployment list row is explicitly labelled', /observed/i.test(await observedRow.innerText()));
+  const observedState = await observedRow.locator('.deployment-record-status').innerText();
+  check('observed deployment list row is explicitly labelled', /observed/i.test(observedState) && !observedState.includes('Recorded state'));
   await page.goto(`http://${HOST}:${port}/#/deployments/${OBS}`);
   await page.waitForSelector('text=exact recorded containers');
   check('observed deployment detail offers lifecycle and log controls but no configuration authority',
@@ -2805,6 +2894,7 @@ async function main() {
   await waitForProjectView(page, 'usage', 'r2');
   check('usage: changing repositories preserves the Usage view', (await page.locator('[data-project-title]').innerText()) === LONG);
   await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
+  await waitForProjectView(page, 'usage', REPO);
   await page.waitForSelector('.usage-phase-chart');
   check('usage: provider total tokens are stacked by the six work phases',
     await page.locator('.usage-phase-chart rect').count() >= 6
@@ -2874,11 +2964,22 @@ async function main() {
   check('interaction: clicking outside dismisses the usage hint',
     await page.locator('.usage-coverage-popover[hidden]').count() === 1
     && await usageHintToggle.getAttribute('aria-expanded') === 'false');
-  daemon.calls.length = 0;
-  await page.click('[data-codex-range="7d"]');
-  await page.waitForSelector('.usage-phase-chart');
-  await waitForSettledCall(daemon, page,
-    (call) => call.operation === 'usage.repository' && call.params.range === '7d');
+  // A range change can leave the old chart on screen until project resolution.
+  // The new chart also needs the worktree list, even after Usage has replied.
+  const previousChart = await page.locator('.usage-phase-chart').elementHandle();
+  daemon.setScenario({ ...SCENARIOS.populated, delayMs: true, delayRepository: REPO, delayOperations: ['repository.list'] });
+  try {
+    try {
+      await page.click('[data-codex-range="7d"]');
+      await waitForSettledCall(daemon, page,
+        call => call.operation === 'usage.repository' && call.params.repository_id === REPO && call.params.range === '7d');
+      await waitForReceived(daemon, 'repository.list', 0);
+      check('usage: the 7d chart waits for its worktree list', !await page.evaluate(usageRangeRendered, previousChart));
+    } finally { daemon.releaseDelayed(); }
+    await page.waitForFunction(usageRangeRendered, previousChart, { timeout: 15000 });
+    await page.waitForSelector('.usage-phase-chart');
+    await waitForRenderFrame(page);
+  } finally { await previousChart.dispose(); }
   check('interaction: the 7d range re-reads the selected repository and restores focus',
     daemon.calls.some((c) => c.operation === 'usage.repository' && c.params.repository_id === REPO && c.params.range === '7d')
     && await page.locator('[data-codex-range="7d"]:focus').count() === 1);
@@ -2997,7 +3098,7 @@ async function main() {
   const tokenCells = await page.locator('.progress-exact tbody tr td:nth-child(8)').allTextContents();
   check('progress: Token use shows the measured period total rather than the final bucket',
     /500K/.test(await tokenLane.innerText())
-    && /Measured total; missing buckets stay blank/.test(await tokenLane.innerText())
+    && /Measured total\. Missing buckets stay blank\./.test(await tokenLane.innerText())
     && await tokenLane.locator(':scope > strong[aria-label="Token use measured in this period: 500K"]').count() === 1,
   await tokenLane.innerText());
   check('progress: token gaps stay blank while a real observed zero remains measurable',
@@ -3622,14 +3723,11 @@ async function main() {
 
   try { await verifyAssetRefresh({ browser, check }); }
   catch (error) { check('ordinary reload acceptance', false, error.message); }
-  await browser.close();
-  await edge.close();
-  await daemon.close();
   report.summary = { checks: report.checks.length, failures: report.failures.length, screenshots: OUT };
   await fs.writeFile(path.join(OUT, 'report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report.summary));
   for (const f of report.failures) console.log('FAIL', f);
-  process.exit(report.failures.length ? 1 : 0);
+  process.exitCode = report.failures.length ? 1 : 0;
 }
 
 main().catch((error) => { console.error(error); process.exit(2); });

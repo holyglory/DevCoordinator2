@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { explorerFormalConfig, projectNavigationFormalConfig } from './project-explorer-formal.mjs';
-import { hasFreshGithubObservation } from './verify-live-projects.mjs';
+import { hasFreshGithubObservation, retainedPrimary } from './verify-live-projects.mjs';
 const execute = promisify(execFile);
 
 const atlas = { project: 'project-atlas', repository: 'r1111111111111111' };
@@ -145,6 +145,9 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     assert.ok(await page.locator('.pe-copy.linked').count()>=1);
     assert.match(await page.locator('[data-pe-inspector]').innerText(),/Dragging preserves connections/);
     assert.equal(await page.locator('.pe-copy').filter({hasText:'Primary'}).count()>=1,true);
+    // Branch inventory is available before Git has inspected each checkout.
+    // Unknown cleanliness during that interval must never be treated as clean.
+    await page.locator('[data-pe-refresh]:enabled').waitFor({timeout:30000});
     const state=await call('project.status',{project_id:id});
     assert.equal(state.checkouts.find(c=>c.worktree_id===fixture.feature_worktree_id).dirty,false);
     assert.ok(state.checkouts.some(c=>c.dirty===true));
@@ -211,7 +214,79 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     await execute('git',['-C',fixture.feature,'add','continued-work.txt']);
     await execute('git',['-C',fixture.feature,'-c','user.name=Explorer fixture','-c','user.email=fixture@example.test','commit','-qm','Continue the selected branch']);
     await execute('git',['-C',fixture.feature,'push','-q','origin','HEAD']);
-    await page.locator('[data-pe-refresh]:not([disabled])').waitFor();await page.locator('[data-pe-refresh]').click();
+  },page);
+  await check('Refresh shows published heads during slow inspections and keeps successful results on a partial finish',async()=>{
+    const refresh=page.locator('[data-pe-refresh]');
+    await page.locator('[data-pe-refresh]:enabled').waitFor({timeout:30000});
+    const head=(await execute('git',['-C',fixture.feature,'rev-parse','HEAD'])).stdout.trim().slice(0,8);
+    const operation='**/api/v3/project.job.status';
+    let jobId, starts=0, reads=0, suspended=false, release;
+    const keys=new Set();
+    const finish=new Promise(resolve=>{ release=resolve; });
+    const observe=request=>{
+      if(request.url().endsWith('/project.refresh')) {
+        starts++;
+        keys.add(request.postDataJSON().idempotency_key);
+      }
+      if(request.url().endsWith('/project.status')) reads++;
+    };
+    // Use real Git, inventory and job reads. Delay only the last progress
+    // notification so the active and partial browser states are deterministic.
+    const pause=async route=>{
+      const response=await route.fetch(), body=await response.json(), job=body.data;
+      if(job?.job_id===jobId && ['succeeded','complete','completed'].includes(job.state)) {
+        const progress={repositories_total:2,inventories_processed:2,checkouts_processed:4,inspection_retries:1,last_progress_at:job.finished_at};
+        if(!suspended) {
+          suspended=true;
+          Object.assign(job,{state:'running',finished_at:null,error:null,refresh_progress:{...progress,phase:'retry',incomplete:false}});
+        } else {
+          await finish;
+          Object.assign(job,{state:'partial',error:'Checkout inspection unavailable',refresh_progress:{...progress,phase:'complete',incomplete:true}});
+        }
+      }
+      await route.fulfill({response,json:body});
+    };
+    const identify=async route=>{
+      const response=await route.fetch(), body=await response.json();
+      jobId=body.data.job_id;
+      await route.fulfill({response,json:body});
+    };
+    page.on('request',observe);
+    await page.route('**/api/v3/project.refresh',identify);
+    await page.route(operation,pause);
+    try {
+      const waiting=page.waitForResponse(async response=>response.url().endsWith('/project.job.status') &&
+        response.request().postDataJSON().job_id===jobId && (await response.json()).data.refresh_progress?.phase==='retry',{timeout:30000});
+      await refresh.click();
+      await waiting;
+      await branch().locator('.pe-node-sha').filter({hasText:head}).waitFor();
+      assert.equal(await refresh.getAttribute('aria-busy'),'true');
+      assert.match(await page.locator('[data-pe-freshness]').innerText(),/Refreshing/);
+      const during=reads;
+      assert.ok(during>0 && during<=2,`unexpected inventory reads: ${during}`);
+      release();
+      await page.locator('[data-pe-refresh]:enabled').waitFor();
+      await page.locator('[data-pe-error]').filter({hasText:'Checkout inspection unavailable'}).waitFor();
+      assert.match(await page.locator('[data-pe-freshness]').innerText(),/Refresh incomplete/);
+      assert.equal(await branch().locator('.pe-node-sha').innerText(),head);
+      assert.equal(starts,1);
+      assert.equal(reads,during+1);
+      const retried=page.waitForRequest(request=>request.url().endsWith('/project.refresh'));
+      await page.unroute(operation,pause);
+      await page.locator('[data-pe-error] button').click();
+      await retried;
+      await page.locator('[data-pe-refresh]:enabled').waitFor({timeout:30000});
+      assert.equal(starts,2);
+      assert.equal(keys.size,2);
+      assert.equal(await page.locator('[data-pe-error]').isVisible(),false);
+      assert.doesNotMatch(await page.locator('[data-pe-freshness]').innerText(),/incomplete/i);
+    } finally {
+      release();
+      await page.locator('[data-pe-refresh]:enabled').waitFor({timeout:30000});
+      await page.unroute(operation,pause);
+      await page.unroute('**/api/v3/project.refresh',identify);
+      page.off('request',observe);
+    }
     await page.locator('.pe-commit').filter({hasText:'Continue the selected branch'}).waitFor({timeout:30000});
   },page);
   await check('A background refresh preserves the active branch and path search',async()=>{
@@ -267,6 +342,19 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   });
   await check('Primary local edits remain protected from removal',async()=>{
     const data=await call('project.status',{project_id:id});const primary=data.checkouts.find(c=>c.role==='primary'&&c.absolute_path===fixture.primary);assert.ok(primary);
+    // Leave the other repository on page one. Resolve this primary from
+    // the real registry, then reject stale or unrelated lookup responses.
+    const firstPage={...data,checkouts:data.checkouts.filter(row=>row.worktree_id!==primary.worktree_id)};
+    const lookup=async read=>retainedPrimary(firstPage,primary.repository_id,read);
+    const resolved=await lookup(async(operation,params)=>{
+      assert.equal(operation,'project.checkout.get');
+      assert.deepEqual(params,{project_id:id,worktree_id:primary.worktree_id});
+      return call(operation,params);
+    });
+    assert.equal(resolved.worktree_id,primary.worktree_id);
+    for(const invalid of [{worktree_id:'other'},{repository_id:'other'},{role:'worktree'},{exists:false},{can_remove:true}]) {
+      await assert.rejects(lookup(async()=>({...resolved,...invalid})),assert.AssertionError);
+    }
     const params={project_id:id,expected_project_revision:data.revision,targets:[{worktree_id:primary.worktree_id,expected_revision:primary.revision}],idempotency_key:'browser-primary-removal-review'};
     const result=await request('project.checkout.remove.plan',params,'operator@example.test');
     if (result.ok) {

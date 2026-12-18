@@ -21,7 +21,7 @@ use devcoordinator2_api::params::{
 };
 use devcoordinator2_api::results::{
     Component, ComponentBinding, ComposeService, DeclaredDeployment, DeploymentList, DeploymentLog,
-    DeploymentOwnedEvent, DeploymentSource, DeploymentStatus, DomainChanged,
+    DeploymentOwnedEvent, DeploymentSource, DeploymentStatus, DomainChanged, RouteWithdrawalReason,
 };
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 use time::{format_description::FormatItem, macros::format_description};
@@ -42,6 +42,7 @@ use crate::docker::{
     managed_volume_name,
 };
 use crate::platform::{Clock, HostClock};
+use crate::ports::ManagedRoute;
 use crate::repository::Registry;
 use crate::repository_config::{
     ComponentKind, ComponentSpec, DeploymentSpec, list_deployment_names, load_deployment_spec,
@@ -798,15 +799,24 @@ impl Deployments {
                         .iter()
                         .any(|blocker| blocker.code == ErrorCode::RouteLeaseConflict)
                 {
-                    // A route can be withdrawn after the applied source has
-                    // already been restored (for example when a shared
-                    // runtime owner disappears). The source comparison is
-                    // still current, so an agent needs a bounded, same-source
-                    // apply action instead of being told to change code or
-                    // configuration. Apply re-allocates any missing stable
-                    // lease, restarts the declared generation, and publishes
-                    // the route only after health succeeds.
-                    readiness.next_actions = vec![devcoordinator2_api::recovery::RecoveryOption {
+                    // A missing lease or changed owner needs convergence. A
+                    // healthy, unchanged Compose runtime can be checked and
+                    // routed through its existing component start operation.
+                    let restore = if readiness.blockers.len() == 1
+                        && readiness.missing_components.is_empty()
+                        && status.route_port.is_none()
+                        && status.state == "degraded"
+                    {
+                        self.compose_route_action(
+                            target,
+                            status.current_generation,
+                            &status.components,
+                            readiness.route_withdrawal_reason,
+                        )?
+                    } else {
+                        None
+                    };
+                    readiness.next_actions = vec![restore.unwrap_or_else(|| devcoordinator2_api::recovery::RecoveryOption {
                         id: "repair-route".into(),
                         action: devcoordinator2_api::recovery::Action::Retry,
                         operation: Some("deployment.apply".into()),
@@ -817,7 +827,7 @@ impl Deployments {
                         prerequisites: vec!["deployment preflight is ready".into()],
                         independent_work_safe: true,
                         user_action_required: false,
-                    }];
+                    })];
                 }
             }
             Err(_) => readiness
@@ -1093,6 +1103,12 @@ impl Deployments {
             let route_healthy = self.validate_or_withdraw_route(&target.deployment_id)?;
             if matches!(status.state.as_str(), "running" | "completed")
                 && (!route_expected || route_healthy)
+                && !status.readiness.as_ref().is_some_and(|readiness| {
+                    readiness
+                        .blockers
+                        .iter()
+                        .any(|blocker| blocker.code == ErrorCode::DeploymentApplyFailed)
+                })
             {
                 self.ensure_project_runtime(&target)?;
                 status.unchanged = Some(true);
@@ -1441,6 +1457,12 @@ impl Deployments {
             return Ok(status);
         }
         let _busy = self.acquire_busy(&target.deployment_id)?;
+        if action != "stop" && self.store.get(&target.deployment_id)?.as_ref() != Some(&row) {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfigurationConflict,
+                "the selected deployment changed before start; inspect its current status",
+            ));
+        }
         if let Some(reference) = component
             && let Some((parent, service)) = reference.split_once('/')
         {
@@ -2246,6 +2268,12 @@ impl Deployments {
                     format!("Compose component {component_name:?} has no managed project"),
                 )
             })?;
+        if !self.managed_compose_binding(&target.deployment_id, component_name, &stored)? {
+            return Err(ProtocolError::new(
+                ErrorCode::ConfigurationConflict,
+                "recorded Compose binding differs from its verified runtime context",
+            ));
+        }
         if matches!(action, "start" | "restart") {
             self.ensure_project_runtime(target)?;
         }
@@ -2486,6 +2514,25 @@ impl Deployments {
             .into_iter()
             .map(|component| (component.name.clone(), component))
             .collect::<BTreeMap<_, _>>();
+        for component in components {
+            if let Some(saved) = stored.get(&component.name)
+                && let Some(identity) = saved.binding_identity.as_deref()
+                && (component.kind == ComponentKind::Compose
+                    || saved.binding_kind.as_deref() == Some("compose"))
+                && (component.kind != ComponentKind::Compose
+                    || saved.binding_kind.as_deref() != Some("compose")
+                    || !self.managed_compose_binding(
+                        &target.deployment_id,
+                        &component.name,
+                        identity,
+                    )?)
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::ConfigurationConflict,
+                    "recorded Compose binding differs from its verified runtime context",
+                ));
+            }
+        }
         for component in components {
             if !DeploymentStore::is_owned(component) {
                 continue;
@@ -4887,6 +4934,28 @@ impl Deployments {
         }
     }
 
+    fn managed_compose_binding(
+        &self,
+        deployment_id: &str,
+        name: &str,
+        identity: &str,
+    ) -> Result<bool, ProtocolError> {
+        if identity == compose_project(deployment_id, name) {
+            return Ok(true);
+        }
+        // A verified source relocation can deliberately rebind a project.
+        self.database
+            .read(|connection| {
+                Ok(crate::repository::relocation::compose_rebind::binding(
+                    connection,
+                    deployment_id,
+                    name,
+                )?
+                .is_some_and(|binding| binding.project == identity))
+            })
+            .map_err(database_error)
+    }
+
     pub fn reconcile_routes(&self) -> Result<(), ProtocolError> {
         let mut cursor = None;
         loop {
@@ -4923,12 +4992,6 @@ impl Deployments {
         let Ok(_busy) = self.acquire_mutation(&id, MutationOwner::Maintenance) else {
             return Ok(next);
         };
-        let repository_id = self.store.get(&id)?.map(|row| row.repository_id);
-        let was_routed=self.database.read({
-            let id=id.clone();
-            move |connection|connection.query_row("SELECT EXISTS(SELECT 1 FROM domain_routes WHERE deployment_id=$1 AND port IS NOT NULL)",
-                [id],|row|row.get::<_,bool>(0)).map_err(DatabaseError::from)
-        }).map_err(database_error)?;
         let recovered = match routing_recovery::restore_route(self, &id) {
             Ok(routing_recovery::Recovery::Restored) => true,
             Ok(routing_recovery::Recovery::Deferred) => return Ok(next),
@@ -4938,132 +5001,133 @@ impl Deployments {
                 return Ok(next);
             }
         };
-        let withdrawn = match self.validate_or_withdraw_route(&id) {
-            Ok(valid) => !valid,
+        match self.validate_or_withdraw_route(&id) {
+            Ok(true) if recovered => {
+                self.routes.publish_current()?;
+                self.publish_route_event(&id, None);
+            }
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(code=%error.code,deployment_id=%id,"route reconciliation failed");
-                false
-            }
-        };
-        if recovered || withdrawn {
-            self.routes.publish_current()?;
-            if recovered || was_routed {
-                let state = match self.store.get(&id) {
-                    Ok(row) => row.map(|row| row.state),
-                    Err(error) => {
-                        tracing::warn!(code=%error.code,"deployment event state unavailable");
-                        None
-                    }
-                };
-                self.publish_event(DeploymentOwnedEvent {
-                    kind: if recovered {
-                        "deployment.recovered"
-                    } else {
-                        "deployment.route_changed"
-                    }
-                    .into(),
-                    repository_id,
-                    deployment_id: id,
-                    component: None,
-                    state,
-                });
             }
         }
         Ok(next)
     }
 
-    fn validate_or_withdraw_route(&self, deployment_id: &str) -> Result<bool, ProtocolError> {
-        let deployment_id_owned = deployment_id.to_owned();
-        let route = self
-            .database
-            .read(move |connection| {
-                connection
-                    .query_row(
-                        "SELECT domain,component,port,generation,lease_id FROM domain_routes WHERE deployment_id=$1",
-                        [&deployment_id_owned],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<u16>>(2)?,
-                                row.get::<_, Option<u32>>(3)?,
-                                row.get::<_, Option<String>>(4)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(DatabaseError::from)
-            })
-            .map_err(database_error)?
-            ;
-        let Some((_, component, Some(port), generation, lease_id)) = route else {
-            return Ok(false);
+    fn publish_route_event(&self, id: &str, withdrawal: Option<(String, RouteWithdrawalReason)>) {
+        let row = match self.store.get(id) {
+            Ok(Some(row)) => row,
+            _ => {
+                tracing::warn!(deployment_id=%id,"deployment event owner unavailable");
+                return;
+            }
         };
-        let component_name = component.clone();
-        let deployment_id_for_lease = deployment_id.to_owned();
-        let valid_lease = self
+        let (component, reason) = withdrawal.unzip();
+        self.publish_event(DeploymentOwnedEvent {
+            kind: if reason.is_some() {
+                "deployment.route_changed"
+            } else {
+                "deployment.recovered"
+            }
+            .into(),
+            repository_id: Some(row.repository_id),
+            deployment_id: id.into(),
+            component,
+            state: Some(row.state),
+            route_withdrawal_reason: reason,
+        });
+    }
+
+    fn validate_or_withdraw_route(&self, deployment_id: &str) -> Result<bool, ProtocolError> {
+        let (route, lease_failure) = self
             .database
-            .read(move |connection| {
-                Ok(connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM port_assignments p JOIN components c ON c.deployment_id=p.deployment_id AND c.name=p.component WHERE p.lease_id=$1 AND p.port=$2 AND p.deployment_id=$3 AND p.component=$4 AND p.generation IN ($5,0) AND c.state='running' AND c.health='healthy')",
-                    crate::database::params![lease_id, port, deployment_id_for_lease, component, generation.unwrap_or(0)],
-                    |row| row.get::<_, i64>(0),
-                )? != 0)
+            .read(|connection| {
+                let route = ManagedRoute::read(connection, deployment_id)?;
+                let failure = match &route {
+                    Some(route) => route.lease_failure(connection, deployment_id)?,
+                    None => None,
+                };
+                Ok((route, failure))
             })
             .map_err(database_error)?;
-        let runtime_matches = self
-            .store
-            .get(deployment_id)?
-            .and_then(|row| {
-                let spec: serde_json::Value = serde_json::from_str(&row.spec_json).ok()?;
-                let component: ComponentSpec = serde_json::from_value(
-                    spec.get("components")?
-                        .as_array()?
-                        .iter()
-                        .find(|v| {
-                            v.get("name").and_then(|v| v.as_str()) == Some(component_name.as_str())
-                        })?
-                        .clone(),
-                )
-                .ok()?;
-                let binding = self
-                    .store
-                    .components(deployment_id)
-                    .ok()?
-                    .into_iter()
-                    .find(|r| r.name == component_name)?;
-                // A Compose stack can contain a stopped independent worker or a
-                // failed finite job while its previously committed endpoint is
-                // still healthy. Prove the serving container, not aggregate health.
-                let runtime_healthy = if component.kind == ComponentKind::Compose {
-                    binding.desired_state != "stopped"
-                } else {
-                    let live = self
-                        .component_status(&row, &binding, Some(&component), Some(port))
-                        .ok()?;
-                    live.state == "running" && live.health == "healthy"
-                };
-                Some(
-                    runtime_healthy
-                        && self.binding_owns_port(
-                            &component,
-                            &(binding.binding_kind?, binding.binding_identity?),
-                            port,
-                        ),
-                )
-            })
-            .unwrap_or(false);
-        if valid_lease && runtime_matches && self.health.tcp_probe("127.0.0.1", port) {
-            return Ok(true);
-        }
-        let id = deployment_id.to_owned();
-        self.database
-            .transaction(move |connection| {
-                crate::ports::withdraw_conflict(connection, &id, &component_name)
+        let Some(route) = route else {
+            return Ok(false);
+        };
+        let Some(port) = route.port else {
+            // Retry publication after an interrupted write without inventing
+            // another withdrawal or changing the original evidence.
+            self.routes.publish_current()?;
+            return Ok(false);
+        };
+        let failure = match lease_failure {
+            Some(reason) => reason,
+            None => match self.route_runtime_failure(deployment_id, &route.component, port)? {
+                Some(reason) => reason,
+                None => return Ok(true),
+            },
+        };
+        let changed = self
+            .database
+            .transaction(|connection| {
+                crate::ports::withdraw_conflict(connection, deployment_id, &route, failure)
             })
             .map_err(database_error)?;
         self.routes.publish_current()?;
+        if changed {
+            self.publish_route_event(deployment_id, Some((route.component, failure)));
+        }
         Ok(false)
+    }
+
+    fn route_runtime_failure(
+        &self,
+        deployment_id: &str,
+        name: &str,
+        port: u16,
+    ) -> Result<Option<RouteWithdrawalReason>, ProtocolError> {
+        use RouteWithdrawalReason::*;
+        let Some(row) = self.store.get(deployment_id)? else {
+            return Ok(Some(GenerationMismatch));
+        };
+        let Ok(specification) = stored_deployment_specification(&row) else {
+            return Ok(Some(BindingMismatch));
+        };
+        let Some(component) = specification
+            .route_component()
+            .filter(|component| component.name == name)
+        else {
+            return Ok(Some(BindingMismatch));
+        };
+        let Ok(bindings) = self.store.components(deployment_id) else {
+            return Ok(Some(RuntimeUnverified));
+        };
+        let Some(binding) = bindings.into_iter().find(|r| r.name == name) else {
+            return Ok(Some(BindingMismatch));
+        };
+        let (Some(kind), Some(identity)) = (&binding.binding_kind, &binding.binding_identity)
+        else {
+            return Ok(Some(BindingMismatch));
+        };
+        // A stopped independent worker or a failed finite job need not take
+        // down a healthy committed endpoint. Prove the serving container.
+        if component.kind == ComponentKind::Compose {
+            if kind != "compose" || !self.managed_compose_binding(deployment_id, name, identity)? {
+                return Ok(Some(BindingMismatch));
+            }
+            if binding.desired_state == "stopped" {
+                return Ok(Some(ComponentUnhealthy));
+            }
+        } else {
+            match self.component_status(&row, &binding, Some(component), Some(port)) {
+                Ok(live) if live.state == "running" && live.health == "healthy" => {}
+                Ok(_) => return Ok(Some(ComponentUnhealthy)),
+                Err(_) => return Ok(Some(RuntimeUnverified)),
+            }
+        }
+        if !self.binding_owns_port(component, &(kind.clone(), identity.clone()), port) {
+            return Ok(Some(PortOwnershipUnverified));
+        }
+        Ok((!self.health.tcp_probe("127.0.0.1", port)).then_some(ListenerUnreachable))
     }
 
     fn origin_target(
@@ -5388,44 +5452,40 @@ impl Deployments {
         {
             state = "degraded".into();
         }
-        let deployment_id = row.deployment_id.clone();
-        let (domain, route_port, route_valid) = self
+        let (route, route_valid, withdrawal) = self
             .database
-            .read(move |connection| {
-                let route = connection
-                    .query_row(
-                        "SELECT domain,component,port,generation,lease_id FROM domain_routes WHERE deployment_id=$1",
-                        [&deployment_id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                            row.get::<_, Option<u16>>(2)?, row.get::<_, Option<u32>>(3)?,
-                            row.get::<_, Option<String>>(4)?)),
-                    )
-                    .optional()?;
-                let Some((domain, component, port, generation, lease)) = route else {
-                    return Ok((String::new(), None, false));
+            .read(|connection| {
+                let route = ManagedRoute::read(connection, &row.deployment_id)?;
+                let (valid, withdrawal) = match &route {
+                    Some(route) => (
+                        route
+                            .lease_failure(connection, &row.deployment_id)?
+                            .is_none(),
+                        route.withdrawal(connection, &row.deployment_id)?,
+                    ),
+                    None => (false, None),
                 };
-                let valid = match (port, lease.as_deref()) {
-                    (Some(port), Some(lease)) => crate::ports::route_lease(connection,
-                        &deployment_id, &component, port, generation, Some(lease))?.is_some(),
-                    _ => false,
-                };
-                Ok((domain, port, valid))
+                Ok((route, valid, withdrawal))
             })
             .map_err(database_error)?;
+        let domain = route
+            .as_ref()
+            .map(|route| route.domain.clone())
+            .unwrap_or_default();
+        let route_port = route.as_ref().and_then(|route| route.port);
         let mut blockers = Vec::new();
         let expected_domain =
             DeploymentStore::effective_domain(Some(row), &resolved.specification, &row.source);
         if expected_domain.is_some()
-            && resolved.specification.route_component().is_some()
-            && (expected_domain.as_deref() != Some(domain.as_str()) || !route_valid)
+            && let Some(component) = resolved.specification.route_component()
+            && (expected_domain.as_deref() != Some(domain.as_str())
+                || !route_valid
+                || route.as_ref().is_none_or(|route| {
+                    route.component != component.name || route.generation != row.current_generation
+                }))
         {
             blockers.push(devcoordinator2_api::results::DeploymentBlocker {
-                component: resolved
-                    .specification
-                    .route_component()
-                    .unwrap()
-                    .name
-                    .clone(),
+                component: component.name.clone(),
                 code: ErrorCode::RouteLeaseConflict,
                 file: None,
                 message: "the declared hostname has no healthy route for the selected generation"
@@ -5435,7 +5495,29 @@ impl Deployments {
                 state = "degraded".into();
             }
         }
-        if matches!(row.state.as_str(), "failed" | "degraded")
+        // A route probe can degrade a successful deployment, and component
+        // control can restore service without fixing a failed update. Check
+        // the latest attempt independently of those runtime transitions.
+        let (repository_name, latest_attempt) = self
+            .database
+            .read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT (SELECT display_name FROM repositories WHERE repository_id=$1),
+                                (SELECT state FROM generations WHERE deployment_id=$2 AND number >= $3 ORDER BY number DESC LIMIT 1)",
+                        crate::database::params![row.repository_id, row.deployment_id, row.current_generation.unwrap_or_default()],
+                        |record| Ok((record.get::<_, Option<String>>(0)?, record.get::<_, Option<String>>(1)?)),
+                    )
+                    .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)?;
+        let unsuccessful_apply = row.state == "failed"
+            || (row.state == "degraded"
+                && (row.current_generation.is_none()
+                    || latest_attempt.as_deref() == Some("candidate")))
+            || (matches!(row.state.as_str(), "running" | "completed" | "degraded")
+                && latest_attempt.as_deref() == Some("failed"));
+        if unsuccessful_apply
             || owned.iter().any(|component| {
                 component.generation.is_some_and(|generation| {
                     generation != 0 && Some(generation) != row.current_generation
@@ -5451,20 +5533,17 @@ impl Deployments {
                         .into(),
             });
         }
-        let repository_id = row.repository_id.clone();
-        let repository_name = self
-            .database
-            .read(move |connection| {
-                connection
-                    .query_row(
-                        "SELECT display_name FROM repositories WHERE repository_id=$1",
-                        [&repository_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()
-                    .map_err(DatabaseError::from)
-            })
-            .map_err(database_error)?;
+        // Keep the existing component signal for clients that only display
+        // last_error. Project it while withdrawn so an earlier runtime error
+        // survives and a successful publication clears the route badge.
+        if let Some(withdrawal) = &withdrawal
+            && let Some(component) = components
+                .iter_mut()
+                .find(|c| c.name == withdrawal.route.component)
+            && component.last_error.is_none()
+        {
+            component.last_error = Some("route_lease_conflict".into());
+        }
         Ok(DeploymentStatus {
             deployment_id: row.deployment_id.clone(),
             repository_id: row.repository_id.clone(),
@@ -5507,6 +5586,7 @@ impl Deployments {
                 missing_components,
                 pending_apply: None,
                 source_state: "unknown".into(),
+                route_withdrawal_reason: withdrawal.map(|receipt| receipt.reason),
                 next_actions: Vec::new(),
                 blockers,
             }),
@@ -8385,6 +8465,8 @@ command=["serve"]
                 .success()
         );
         std::fs::write(worktree.join("compose.yml"), "services: {}\n").unwrap();
+        std::fs::write(worktree.join(".stack.env"), "FIXTURE=ready\n").unwrap();
+        std::fs::write(worktree.join(".gitignore"), ".stack.env\n").unwrap();
         std::fs::write(
             worktree.join(".devcoordinator.toml"),
             r#"
@@ -8396,6 +8478,7 @@ components=["stack"]
 [deployment.web.component.stack]
 type="compose"
 files=["compose.yml"]
+env_file=".stack.env"
 services=["bootstrap","worker"]
 finite_services=["bootstrap"]
 independent_services=["worker"]
@@ -8422,11 +8505,15 @@ route=true
             telegram_api: "https://api.telegram.org".into(),
             bugs_dir: temporary.path().join("bugs"),
             compose_env_allowlist_file: None,
-            compose_env_authorizations: HashSet::new(),
+            compose_env_authorizations: HashSet::from([(
+                crate::ids::repository_id(&worktree.canonicalize().unwrap()).unwrap(),
+                ".stack.env".into(),
+            )]),
             codex_usage_sources_file: None,
             codex_usage_sources: Vec::new(),
         };
         let docker = Arc::new(MutationDocker::new());
+        let host_tcp_ready = Arc::new(AtomicBool::new(true));
         let deployments = Deployments::with_runtime_adapters(
             config.clone(),
             database.clone(),
@@ -8435,7 +8522,9 @@ route=true
             Arc::new(FakeSystemd),
             Arc::new(ReadyNetwork),
             Arc::new(FixtureGit),
-            Arc::new(FixtureHealth),
+            Arc::new(ToggleHealth {
+                host_tcp_ready: host_tcp_ready.clone(),
+            }),
             DeploymentFiles::new(config.deployments_dir(), config.secrets_dir()),
             Arc::new(FixturePorts),
             Arc::new(crate::platform::FixedClock(datetime!(2026-09-04 00:00 UTC))),
@@ -8478,6 +8567,15 @@ route=true
                 .unwrap()
                 .iter()
                 .any(|service| service.name == "worker" && service.independent)
+        );
+
+        route_recovery::exercise_compose_route_recovery(
+            &deployments,
+            &docker,
+            &applied,
+            &caller,
+            &worktree,
+            &host_tcp_ready,
         );
 
         deployments
@@ -8621,6 +8719,61 @@ route=true
                 .unwrap()
                 .contains("failed")
         );
+        // A later withdrawal must preserve the genuinely unsuccessful update
+        // and its original diagnostic even with live runtime proof restored.
+        host_tcp_ready.store(false, Ordering::Release);
+        deployments.reconcile_routes().unwrap();
+        host_tcp_ready.store(true, Ordering::Release);
+        let failed = deployments
+            .status(None, None, Some(&applied.deployment_id), &caller)
+            .unwrap();
+        assert_eq!(failed.components[0].last_error, restored[0].last_error);
+        let readiness = failed.readiness.unwrap();
+        assert_eq!(
+            readiness.route_withdrawal_reason,
+            Some(RouteWithdrawalReason::ListenerUnreachable)
+        );
+        assert!(
+            readiness
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == ErrorCode::DeploymentApplyFailed)
+        );
+        assert!(
+            readiness
+                .next_actions
+                .iter()
+                .all(|action| action.operation.as_deref() != Some("deployment.start"))
+        );
+        let started = deployments
+            .control(
+                "start",
+                None,
+                None,
+                Some(&applied.deployment_id),
+                Some("stack"),
+                &caller,
+            )
+            .unwrap();
+        assert_eq!(started.current_generation, failed.current_generation);
+        assert_eq!(started.route_port, applied.route_port);
+        let current = deployments
+            .status(None, None, Some(&applied.deployment_id), &caller)
+            .unwrap();
+        let readiness = current.readiness.unwrap();
+        assert!(readiness.route_withdrawal_reason.is_none());
+        assert!(
+            readiness
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == ErrorCode::DeploymentApplyFailed)
+        );
+        docker.fail_compose.store(false, Ordering::SeqCst);
+        let reapplied = deployments
+            .apply(None, None, Some(&applied.deployment_id), &caller)
+            .unwrap();
+        assert_ne!(reapplied.current_generation, failed.current_generation);
+        assert!(reapplied.readiness.unwrap().ready);
         deployments
             .remove(None, None, Some(&applied.deployment_id), true, &caller)
             .unwrap();

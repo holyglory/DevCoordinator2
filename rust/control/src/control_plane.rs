@@ -1370,6 +1370,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 let result = self.tests.start(params, caller)?;
                 Ok(result)
             };
+    TestCapacityPreview => self.tests.preview_capacity(params, caller);
     TestContainerCreate => {
                 self.test_containers.create(params, caller)
             };
@@ -2540,6 +2541,7 @@ fn owned_notification(event: &TelegramEvent) -> Option<results::OwnedEvent> {
                 kind: event.kind.clone(),
                 repository_id,
                 deployment_id,
+                route_withdrawal_reason: None,
                 component: event
                     .fields
                     .get("component")

@@ -29,6 +29,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   `install repair-edge-source` to pin it to the installed release first.
   Verify an authenticated test URL and the matching Console assets. Leave
   an existing verified pin in place until the installer switches releases.
+  After a pause, handoff or concurrent installation, repeat the check against
+  the actual running edge before advancing main. Verify both the edge script
+  and Console directory for the installed revision. A previous receipt or
+  a response header alone cannot establish the active source paths.
 - Develop in a separate linked worktree and merge through Git. Never stash,
   reset, clean, rebase, or develop directly in the live checkout.
 - New feature branches have a recorded intent, linked outcome and responsible
@@ -43,12 +47,23 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   project migration and installer workflow.
 - A dirty, stale, non-main, or non-fast-forward live checkout blocks service
   restart and readiness.
+- Follow an active project refresh by job ID. Use the published branch heads
+  as they arrive, verifying the exact repository and commit. Keep unknown
+  checkout and remote details unverified until their inspections succeed.
+  Resolve terminal failures before requesting another observation.
 - For managed cleanup, resolve current IDs and revisions from the registry.
   Use targeted revalidation for supported artifacts. A delay or unrelated
   revision can trigger a fresh review of the same safe action. Keep original
   receipts and deadlines. Never renew expired loss consent. Verify per-item
   results, keeping dependent resources and requested atomic batches together.
+  Confirm each checkout's current `fully_removed` result and `receipt_id`
+  before branch retirement. Preserve partial results for inspection.
   Ordinary authorized source changes and file removal use the normal Git workflow.
+- Obtain or renew protection before using a managed build. During read-only
+  revalidation, keep all current targets protected through at least their
+  existing expiry. For a conflicting claim, use the actual job named in the
+  recovery option. Check the target again after the wait. If the owner
+  cannot be confirmed, inspect the artifact and retain the protection.
 
 ## Shared DevCoordinator2 test surface
 
@@ -157,11 +172,25 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 ## Validation
 
 - Run product lint/tests directly from this repository.
+- Diagnose lost deployment routes in isolated fixtures. Verify the exact
+  withdrawal guard, genuine apply failures, protected refusals and any
+  same-generation recovery advice. Preserve original ports, leases, finite
+  service receipts and evidence. Never exercise route loss on a live service.
 - Exercise test admission and recovery in isolated fixtures. A matching run
   covers the same source, configuration, selection, tier and proof. Preserve
   different requests through contention and require explicit replacement of
   the identified run. Test focused runs with unrelated invalid drafts, stale
   retry evidence and current dependencies. Full release checks still apply.
+- Verify remote admission in a marked, isolated instance with an occupied
+  local slot. Check the non-executing preview, exact policy, waiting time,
+  host and resource conflicts, revocation and administrator limits. Keep
+  local work on ordinary admission. Never send a fixture to a real remote
+  host or change live capacity to simulate a queue.
+- Exercise scans and targeted revalidation with long tests waiting for
+  capacity. Compare progress for both kinds of observation and admission
+  of the next test. Cover a single slot, busy and idle hosts, urgent
+  removals, checkout reviews, pressure, cancellation and shutdown. Preserve
+  the original jobs and verify cleanup evidence independently of progress.
 - Before complete skill validation, run the Rust workspace checks and build the
   release `devcoordinator2`, `devcoordinator2-tooling`,
   `devcoordinator2-executor`, and `devcoordinator2-migrate-authority` binaries, including the tooling self-test fixture

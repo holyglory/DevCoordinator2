@@ -264,6 +264,40 @@ not contradict them.
   preflights and applicable cleanup. Report errors in independent draft
   definitions separately. Reject ambiguity or defects affecting execution.
   Retain strict full-configuration validation.
+- **REQ-TEST-29** (2026-12-18) Within the same admission broker, let
+  reviewed lightweight wrappers run remote work and collect completed
+  results when local build slots are full. Reserve separate bounded local
+  coordination capacity for execution and collection. Give a remote host
+  one owner across both roles. Preserve named resource conflicts, fair
+  turns, the administrator maximum, pressure pauses, ownership checks,
+  drain, cancellation, cleanup, evidence and normal proof requirements.
+  Bind approval to the actual registered non-root caller, checkout, source,
+  configuration, selection, tier and command. Allow inspection before the
+  first run without dispatch or a grant. Recheck at admission. A check name,
+  client declaration or repository setting cannot grant an exception.
+  Ordinary local work keeps its existing limits. Show the location, waiting
+  reason, queue position and live wait separately from process time.
+
+## Project inventory (REQ-PROJECT)
+
+- **REQ-PROJECT-01** (2026-12-18) Publish the branch and worktree inventory
+  of every authorized physical repository before inspecting individual
+  checkouts. Preserve prior successful observations when an inspection fails.
+  Keep incomplete copies protected. A changed branch or commit invalidates
+  the clean result. Indexed storage lookup must validate the full owner and
+  path, include nested local outputs and explicit associations, and reject
+  stale bindings. A prefix match alone grants no authority.
+- **REQ-PROJECT-02** (2026-12-18) Persist bounded progress across restarts
+  and share it with equivalent requests. Yield between projects. Retry a
+  timed-out checkout status once in a fresh turn, then continue independent
+  observations. Advance project freshness only on complete success. Active
+  requests must never instruct a caller to resubmit them. A partial result
+  identifies the failed stage and how to recover.
+- **REQ-PROJECT-03** (2026-12-18) Show newly published heads during a
+  continuing refresh and reload successful results even when a sibling
+  fails. Keep the selection, search, unsaved edits and pending indicator.
+  A partial result remains visibly incomplete. The existing Retry control
+  requests a new observation after a terminal refresh failure.
 
 ## Managed cleanup (REQ-CLEANUP)
 
@@ -287,6 +321,17 @@ not contradict them.
   receipt and path. Recheck the relevant Git registration and path before
   accepting a removal as proof for branch retirement. A recreated directory
   or registration invalidates that target's proof.
+  When a final Git check refuses a checkout before the first unlink, report
+  the item as blocked with the specific reason and no space change. Preserve
+  earlier receipts and distinguish a refused item from an attempted removal
+  that may have left partial changes.
+  For a loss-free, non-atomic local batch of linked checkouts with the same
+  caller, allow verified forward changes to existing branches of retained
+  worktrees and their corresponding Git refs during review and removal.
+  Verify full membership, symbolic destinations, selected contents, status,
+  locks, private history and recovery. Preserve the exact comparison for
+  legacy proofs, independent clones, explicit atomic groups and requests
+  with possible loss. Never count a selected sibling as a recovery source.
 - **REQ-CLEANUP-03** (2026-12-17) A trusted local operator can finish a
   previously interrupted keep-data retirement of a stopped private process
   after verifying its handover. For a detached runtime with a single
@@ -312,6 +357,34 @@ not contradict them.
   is incomplete or contradictory. Offer only an inspection or new review
   for the unresolved work. Preserve every prior result and deadline.
   A new review never renews approval for loss.
+- **REQ-CLEANUP-06** (2026-12-17) Keep cleanup history readable after an
+  artifact leaves the inventory. Return each matching job once with its
+  original receipts. A caller following the returned cursor must be able to
+  read every retained job even when several share a creation millisecond.
+  Bound database waits for the entire page so the normal client can receive
+  a useful diagnostic. When a transient read fails, suggest retrying that
+  page with the same filter. Never repeat a cleanup to recover its receipt.
+- **REQ-CLEANUP-07** (2026-12-17) Stop admitting new removal steps when
+  shutdown is observed. Finish a step that already recorded its intent and
+  save its result. Leave unfinished cleanup resumable under the original job.
+  On restart reconcile unresolved intents first, retain completed receipts
+  and respect cancellation, dependency groups, atomic review and approval
+  deadlines. Never use a restart to extend permission to discard data.
+- **REQ-CLEANUP-08** (2026-12-18) Allow an authorized caller to protect
+  an artifact while a worker is only checking it. Preserve all unexpired
+  coverage during that check. Reject a conflicting change as a whole and
+  name the exact job to wait for when its identity and active claim can be
+  confirmed. Otherwise direct the caller to inspect the artifact. Never
+  overwrite a concurrent pin, accept an observation that missed a new
+  lease or remove a protected alias, parent or child path. Start a grant
+  after row waits and never report a known expired grant as active.
+- **REQ-CLEANUP-09** (2026-12-18) Let scans and targeted revalidation
+  advance under sustained demand for test capacity. Share a bounded turn
+  among ready observations. Keep each job's identity, maintenance limits,
+  pacing, priority, cancellation and durable state. Allow waiting tests
+  to advance and yield to urgent cleanup and overdue checkout reviews.
+  Honor current capacity, pressure, pauses and shutdown. Progress never
+  establishes freshness or permission to remove anything.
 
 ## Event notifications (REQ-EVENT)
 
@@ -373,6 +446,13 @@ not contradict them.
   identity and refuses mismatched, unleased, or unhealthy targets via atomic
   route-document publication. Non-routed blue/green components may remain
   generation-scoped.
+  Report the failed route guard when available. Distinguish a withdrawn
+  route from a failed apply. Keep genuine failed updates visible. Offer a
+  component start on the selected Compose generation only with current
+  proof of source, runtime ownership, health, listener, lease and independent
+  control. Keep route publication and all start checks authoritative.
+  Repeated process reconciliation must retain the rejected binding and
+  original lease checks even after public route fields are cleared.
 - **REQ-DEPLOY-06** (P8, done; amended 2026-08-24): A reviewed migration may
   import exact currently running native identities as a replaceable
   observed-only projection. It exposes attribution, status, health, and
@@ -484,9 +564,12 @@ not contradict them.
   database copies; bound the cache to 128 entries and reuse snapshots for 30
   seconds after a refresh completes. For a list this period starts when the
   last requested row finishes. Preserve the cutoff while a collection is in
-  progress. If a pinned read reports invalid parameters, allow one new view
-  for that collection and recheck all its rows. Never mix publication
-  generations in a completed list. A failed refresh retains prior measured
+  progress. Check identities before opening the source view. If the producer
+  confirms a pinned view has expired, allow one new view for that collection
+  and recheck all its rows. Stop using a repeatedly expired view. Preserve
+  genuine parameter errors on the affected request. Never mix publication
+  generations in a completed list. Count saved and staged rows against the
+  same memory limits. A failed refresh retains prior measured
   values with explicit saved-time/failure status, while an empty cache shows
   loading or unavailable rather than zero. Bounded completion waits update
   active pages without polling or overwriting a different route/range.
@@ -521,6 +604,11 @@ not contradict them.
   daily number at an intersection. Each lane reserves a protected label area
   before the plotted buckets; a first-bucket maximum and its compact value
   label cannot intersect the lane title or supporting label.
+  The selected period's test pass rate divides all passing runs by all
+  recorded runs. A point shows its own pass rate and the two counts with
+  distinct labels. The period token total includes measured buckets only.
+  Preserve the selected series and UTC interval across language changes and
+  background refreshes when the corresponding point still exists.
 - **REQ-PROGRESS-02** (2026-08-30, done): Terminal test summaries are copied
   into a symlink-safe, repository-local metadata history bounded to the latest
   1,000 runs. It contains no output, caller identity, private path, or command;
@@ -531,7 +619,9 @@ not contradict them.
   measurable. The result exposes remaining sized and unsized work, recent
   velocity, test stability, scope movement, assumptions, and the absence of a
   target date. No release or insufficient pace produces an honest unavailable
-  state instead of a guessed date.
+  state instead of a guessed date. Translated date, confidence, remaining
+  work and quality labels must remain readable and separate at all supported
+  widths.
 - **REQ-PROGRESS-04** (2026-08-31, done): Open work for the next release follows
   the same depth-first sibling order as the Plan and uses the owner-facing task
   title, recorded status, estimate, elaboration request, and a simple reopened
@@ -547,6 +637,10 @@ not contradict them.
   update without another API read or page replacement. The named collection
   and selected repository remain primary across loading, empty, partial,
   denied, error, populated, long-content, desktop, 799 px, and narrow states.
+  Progress identifies a verified publication delay separately from active
+  loading. Its compact token response exposes no collector details. When
+  exactly one configured and available source provides a valid measurement
+  cutoff, the status names it. A cache write time cannot serve as that cutoff.
 
 ## Console navigation (REQ-CONSOLE)
 

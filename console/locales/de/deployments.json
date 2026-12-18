@@ -66,5 +66,6 @@
   "refreshAfterApply": "Anwendung läuft; Status vor einer weiteren Aktion aktualisieren",
   "applyRunning": "Anwendung läuft bereits",
   "editDomain": "Domain für {name}@{source} bearbeiten",
-  "repositoryLabel": "Repository"
+  "repositoryLabel": "Repository",
+  "recordedState": "Gespeicherter Status"
 }

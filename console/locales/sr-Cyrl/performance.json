@@ -149,6 +149,7 @@
   "reviewRevision": "Ревизија {number}",
   "verifiedDelivery": "Испорука потврђена",
   "verificationPending": "Чека се провера",
+  "timeToOutcome": "Време до провереног резултата",
   "label_active_agent_time": "Време активног рада агента",
   "label_elapsed_execution_time": "Протекло време извршавања",
   "label_recorded_waiting_time": "Забележено време чекања",

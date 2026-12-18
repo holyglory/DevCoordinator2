@@ -99,18 +99,63 @@ Supply an `idempotency_key` and follow the returned `job_id` through
 `storage.job.status` and `event.wait`. Discovery runs through bounded maintenance
 workers. `storage.inventory` supports project, filesystem, kind, safety and name
 filters with bounded offset pagination. `storage.artifact.get` exposes one
-artifact's safety, ownership, size, last use and dependencies. `storage.history`
-retains per-item results after removal.
+artifact's safety, ownership, size, last use and dependencies.
+
+Use `storage.history` to read the original jobs and their per-item receipts,
+including after removal. Omit `artifact_id` for all jobs. An artifact filter
+matches retained receipts, so the artifact need not be in the current inventory.
+Several matching steps in one job still return one job with all its receipts.
+The newest jobs appear first. The default page contains up to 20 jobs.
+
+To continue, keep the same filter and limit and pass `next_before_ms` back
+as `before_ms`. If the response also includes `next_before_job_id`, pass it
+as `before_job_id` on that next request. This includes jobs created in the
+same millisecond that would otherwise fall between pages. Drop the companion
+when the next response omits it. Stop when `next_before_ms` is null.
+
+History uses a receipt index for one artifact and a chronological index for
+the unfiltered list. A six-second database budget covers connection waits,
+statement preparation and execution. This leaves time to return a diagnostic
+within the ordinary ten-second client timeout. Keep the last complete page
+on a retryable failure. Retry only the same `storage.history` read, with the
+original filter, cursor and limit. A failed read says nothing about whether
+a cleanup succeeded. Never resubmit the cleanup to fetch its result.
+
+Scans and targeted checks share capacity with tests. On a busy host a
+single long test can outlast many short inspection steps. Ready observations
+can share one slot after waiting 15 seconds. The broker grants up to 128
+observations during the same eight-second window (two seconds on a
+single-slot host). These limits govern starting another step. A probe
+already running can take longer. Each step still goes through the maintenance
+scheduler. Delayed retries wait for their saved deadline. Waiting tests get
+a turn before another extended window. Urgent removals, overdue checkout
+reviews and reduced capacity can interrupt the window. Each job keeps
+its ID. No turn extends a plan, a lease or approval for loss.
+
+Use `test.capacity.get` for the current queue and `event.wait` to follow
+the job while other work continues. A long gap between steps can mean the
+worker is waiting for capacity. A targeted check has no scan counters.
+Read its terminal receipts before relying on an observation. Starting
+another scan during that wait adds work to the same queue.
 
 During a running scan, `storage.job.status` includes `scan_progress`.
 Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
 is advancing. A step is one bounded batch. Its size varies with the work.
 `retry_reason` reports ownership contention or a temporary database outage
 until another step succeeds. These counters restart with the worker attempt.
-Keep following the same job ID after a restart. The worker visits source
-checkouts without a completed observation first, then revisits the oldest
-observations. After publishing the result, it records completion before
-reclaiming private checkpoint pages in small batches.
+Keep following the same job ID after a restart. The worker visits untouched
+source checkouts first, then interrupted checkouts starting with the one
+least recently attempted, then the oldest completed observations. Starting
+a checkout leaves a private scheduling hint even before the first page.
+For older scans the first saved page can provide that hint. An interrupted
+checkout still needs a fresh walk. A hint or partial page never counts as
+completed coverage or authorizes cleanup.
+
+The worker groups up to 128 directory stamps in a page, subject to a byte
+limit. Artifact pages keep their separate limit of 32 records. A large
+directory walk can therefore advance farther per step without raising the
+limit on artifact records. After publishing the result, the worker records
+completion before reclaiming private checkpoint pages in small batches.
 
 The worker checks the repository and checkout registration, Git revision,
 index and working state, directory identities and tracked paths before
@@ -137,9 +182,38 @@ Other owners, pins, leases and data protections remain in effect.
 
 `storage.protection.set` changes an explicit pin using `artifact_id`,
 `expected_revision` and `protected`. Removing a pin never overrides current use,
-leases, required backups or missing observations. Use `storage.lease.set` and
-`storage.lease.release`; renew active-use leases while data is needed. Lease
-duration remains bounded to one day per renewal.
+leases, required backups or missing observations.
+
+### Protect a build during use
+
+Use `storage.lease.set` before using a tracked build. Check the returned
+artifact IDs and expiry and renew while the files are needed. Release the
+lease with `storage.lease.release` when you finish. One renewal can cover at
+most a day. Waiting for the artifact and existing lease records does not
+consume the requested duration. A slow commit or delayed reply can still
+outlast a short lease. If the lease has expired or the service reports
+a record or clock conflict, check the selection and current protection
+again before requesting a fresh grant.
+
+A new lease or an extension that keeps all active targets protected through
+at least their current expiry can proceed during a verified read-only
+revalidation. A change that removes coverage, including an early release,
+may have to wait. Cleanup claims still exclude lease changes. A lease
+that takes effect before a cleanup claim keeps the
+artifact and related paths out of cleanup. A concurrent pin stays in force.
+An older read can finish with `artifact_changed` or `active_lease`.
+It cannot establish permission to remove the protected build.
+
+For a busy storage claim, follow the job ID in the wait option for
+`storage.job.status`. It identifies the actual holder, which might be
+checking an alias or a related path. A job that completed nearby in time
+may be unrelated. No lease change was applied. If the response cannot
+confirm a live owner, inspect the artifact and reconcile its recorded
+claim. Do not cancel another job or release protections to get past it.
+After the holder finishes, verify the original selection again. Obtain
+fresh protection for the same resources only if still needed.
+
+### Prepare a cleanup plan
 
 Prepare exact targets with `storage.cleanup.plan` and its `artifact_ids` array.
 Ordinary authorized source edits and file removal use the normal repository
@@ -173,6 +247,16 @@ receipts are saved together, including when a worker starts during cancellation
 or the service restarts. Running discovery checks cancellation before each batch and
 releases its execution slot between batches so queued cleanup can advance during
 a long scan.
+
+A service stop pauses cleanup. The worker checks for shutdown between groups,
+during safety checks and before recording a new removal intent. It discards
+an interrupted safety check. An operation already admitted can finish and
+save its receipt. If a crash left an intent without a receipt, the same job
+keeps its resource claim across another stop until recovery can reconcile it.
+After restart, follow the original job with `storage.job.status`. Completed
+items keep their receipts and an explicit cancellation still applies. Restart
+preserves the original review groups, including an atomic selection. It never
+extends loss consent or reissues a partially executed group.
 
 Temporary contention with another cleanup, revalidation or database operation
 can defer an unstarted group. The same job can finish independent groups,
@@ -211,8 +295,9 @@ public revision did not change. Restarted jobs repeat their probes.
 
 For some failed revalidations, `storage.job.status` also returns `recovery`
 with current guidance for the reported error. A nonretryable result needs a
-fresh check or decision before another request. `storage.history` preserves
-the original job and receipts without attaching current guidance.
+fresh check or decision before another request. A successful `storage.history`
+read preserves the original job and receipts without attaching current
+guidance. Read errors can carry separate guidance for fetching the page.
 
 The same status read can explain a failed checkout review and a failed or
 partially completed cleanup. Read every receipt. The optional guidance
@@ -224,6 +309,12 @@ Keep protected resources in place. If the stored request and plan cannot
 establish which operation was attempted, the original result remains
 available without a suggested action. See [checkout removal](project-explorer.md)
 for changed Git registrations.
+
+Before the first unlink, a checkout can still fail its final Git check.
+The item is then blocked. No filesystem space change is attributed to it,
+even if another process freed space during the check. A failure once removal
+has begun can leave a partial item. Inspect its directory, Git registration
+and receipt before continuing. Successful siblings retain their own results.
 
 Revalidation supports existing directory-backed source worktrees and explicitly
 adopted rebuildable direct children of configured storage roots. For a neutral

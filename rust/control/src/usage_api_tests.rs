@@ -921,6 +921,71 @@ fn api_contract_requires_negotiation_and_complete_consistent_fresh_metadata() {
     mixed["report"]["cost"] = mixed_source_cost;
     let mixed_summary: Summary = serde_json::from_value(mixed).unwrap();
     validate(&mixed_summary, Some(KEY), 10, 20).unwrap();
+    let mut priced = value.clone();
+    priced["report"]["cost"] = source_cost.clone();
+    priced["report"]["cost"]["status"] = json!("complete");
+    priced["report"]["cost"]["unknownObservations"] = json!(0);
+    let complete: Summary = serde_json::from_value(priced.clone()).unwrap();
+    validate(&complete, Some(KEY), 10, 20).unwrap();
+    let standard = complete.report.cost.as_ref().unwrap().usage_cost();
+    // Older reports could have a small rounding difference. Preserve the
+    // report but do not claim a saving using that difference.
+    let mut legacy = priced.clone();
+    legacy["report"]["cost"]["estimatedUsdMicros"] = json!(3);
+    let legacy: Summary = serde_json::from_value(legacy).unwrap();
+    validate(&legacy, Some(KEY), 10, 20).unwrap();
+    let legacy_price = legacy.report.cost.unwrap().usage_cost();
+    assert_eq!(legacy_price.estimated_usd_micros, Some(3));
+    assert_eq!(legacy_price.comparable_api_cost(), None);
+    for tier in ["fast", "flex", "batch", "ultrafast"] {
+        let mut alternate = priced.clone();
+        alternate["report"]["cost"]["processingTier"] = json!(tier);
+        let alternate: Summary = serde_json::from_value(alternate).unwrap();
+        validate(&alternate, Some(KEY), 10, 20).unwrap();
+        let price = alternate.report.cost.unwrap().usage_cost();
+        assert_eq!(price.comparable_api_cost(), Some(2));
+        assert_eq!(
+            merge_costs(std::slice::from_ref(&price), false).processing_tier,
+            tier
+        );
+        assert_eq!(
+            merge_costs(&[price, standard.clone()], false).processing_tier,
+            "mixed"
+        );
+    }
+    let mut missing = priced.clone();
+    missing["report"]["cost"]["cacheWriteUnknownObservations"] = json!(1);
+    missing["report"]["cost"]["unknownTokens"] = json!(25);
+    let missing: Summary = serde_json::from_value(missing).unwrap();
+    validate(&missing, Some(KEY), 10, 20).unwrap();
+    let subtotal = missing.report.cost.unwrap().usage_cost();
+    assert_eq!(subtotal.unknown_tokens, 25);
+    assert_eq!(subtotal.estimated_usd_micros, Some(2));
+    assert_eq!(subtotal.status, "partial");
+    assert_eq!(subtotal.cache_write_tokens, None);
+    assert_eq!(subtotal.uncached_input_tokens, None);
+    assert_eq!(subtotal.comparable_api_cost(), None);
+    for (field, bad) in [
+        ("inputTokens", 134),
+        ("cachedInputTokens", 4),
+        ("cacheWriteTokens", 4),
+        ("outputTokens", 1),
+        ("reasoningTokens", 1),
+    ] {
+        let mut mismatch = priced.clone();
+        mismatch["report"]["cost"][field] = json!(bad);
+        // A self-consistent price with the same provider total still has to
+        // agree with the reported read, write and output quantities.
+        if matches!(field, "cachedInputTokens" | "cacheWriteTokens") {
+            mismatch["report"]["cost"]["uncachedInputTokens"] = json!(131);
+        }
+        let mismatch: Summary = serde_json::from_value(mismatch).unwrap();
+        assert_eq!(
+            validate(&mismatch, Some(KEY), 10, 20).unwrap_err(),
+            "api_contract_unsupported",
+            "{field}"
+        );
+    }
     let empty = crate::usage_api_fixture::empty_response(
         &json!({"repositoryKey":KEY,"fromAt":0,"toAt":20}),
         20,
@@ -1230,6 +1295,10 @@ fn collector_rpc_errors_use_fixed_numeric_categories_without_private_text() {
         (
             json!({"code":-32602,"message":private}),
             "api_params_invalid",
+        ),
+        (
+            json!({"code":-32602,"message":"local usage snapshot changed; restart pagination"}),
+            "api_params_invalid", // an unpinned request cannot lose its pin
         ),
         (
             json!({"code":-32600,"message":private}),
@@ -2756,7 +2825,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
                 1
             );
             assert_eq!(report.totals.cost.cache_write_tokens, None);
-            assert_eq!(report.totals.cost.uncached_input_tokens, Some(20));
+            assert_eq!(report.totals.cost.uncached_input_tokens, None);
             for (name, value) in [
                 ("input_tokens", 100),
                 ("cached_input_tokens", 80),

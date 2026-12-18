@@ -149,6 +149,7 @@
   "reviewRevision": "Sürüm {number}",
   "verifiedDelivery": "Teslimat doğrulandı",
   "verificationPending": "Doğrulama bekleniyor",
+  "timeToOutcome": "Doğrulanmış sonuca kadar geçen süre",
   "label_active_agent_time": "Aracının etkin olduğu süre",
   "label_elapsed_execution_time": "Geçen yürütme süresi",
   "label_recorded_waiting_time": "Kaydedilen bekleme süresi",

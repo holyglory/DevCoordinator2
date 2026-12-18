@@ -43,8 +43,16 @@ fn own_postgres(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     writeln!(output, "ready")?;
     output.flush()?;
 
-    // The browser driver closes this pipe after its last backend process exits.
-    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+    // The parent closes this private pipe after its last backend exits.
+    // Ticket checks stop the backend before restarting the very same database.
+    for line in std::io::stdin().lock().lines() {
+        if line? != "restart" {
+            return Err("unknown fixture database command".into());
+        }
+        cluster.restart()?;
+        writeln!(output, "ready")?;
+        output.flush()?;
+    }
     cluster.stop()?;
     Ok(())
 }
@@ -78,14 +86,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "isolated glossary acceptance fixture",
     )?;
     // Keep ownership out of the database handles held by control-plane services.
-    let (database_config, cluster) =
-        if sketches && std::env::args().nth(3).as_deref() == Some("retained-postgres") {
-            let connection = root.with_file_name(POSTGRES_OWNER).join(CONNECTION_FILE);
-            (DatabaseConfig::from_file(&connection)?, None)
-        } else {
-            let (cluster, config) = start_postgres()?;
-            (config, Some(cluster))
-        };
+    let retained_postgres = (sketches
+        && std::env::args().nth(3).as_deref() == Some("retained-postgres"))
+        || (tickets && std::env::args().nth(4).as_deref() == Some("retained-postgres"));
+    let (database_config, cluster) = if retained_postgres {
+        let connection = root.with_file_name(POSTGRES_OWNER).join(CONNECTION_FILE);
+        (DatabaseConfig::from_file(&connection)?, None)
+    } else {
+        let (cluster, config) = start_postgres()?;
+        (config, Some(cluster))
+    };
     let database = Database::connect(&database_config)?;
     let health = std::env::args().nth(2).as_deref() == Some("health");
     database.transaction(|connection| {

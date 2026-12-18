@@ -74,6 +74,20 @@ devcoordinator2 call test.start --params '{"path":"/absolute/repository","test":
   bearer keys in prompts, repository files, ordinary results, or logs.
 - Use `deployment.list`, `deployment.preflight`, `deployment.apply`, `deployment.status`, `deployment.start`, `deployment.stop`, `deployment.restart`, `deployment.rollback`, `deployment.logs` and `deployment.remove`
   for declared permanent or preview deployments.
+- If `deployment.status` reports `route_lease_conflict`, keep the route
+  withdrawn. Read `route_component`, `readiness.route_withdrawal_reason` when
+  present, the selected generation, source and current blockers. Check the
+  actual update history before diagnosing a failed apply. A past withdrawal
+  reason alone cannot establish the present cause or authorize recovery.
+  For `restore-compose-route` in `readiness.next_actions`, confirm the same
+  managed deployment, component, generation and lease still apply. Recheck
+  preflight, ownership and live health. Within the existing start authority,
+  use `deployment.start` on that exact component. Stop if circumstances have
+  changed and reassess the effects. Verify the resulting route, listener,
+  unchanged generation and intended URL. Do not reapply solely to publish
+  a withdrawn route or reconstruct missing proof by hand. Starting an older
+  healthy component does not resolve a failed update. Verify the newest
+  attempt separately before reporting success.
 - Run `deployment.preflight` before retrying a failed Docker or PostgreSQL
   deployment. A `docker_network_unavailable` blocker identifies a missing
   host bridge or veth and includes the recovery boundary: repair Docker
@@ -167,7 +181,13 @@ the required facts. Follow the returned job to completion. Current deployments
 stay protected even when stopped. For a verified legacy group, bind existing
 disposal authority through `storage.legacy.register`.
 
-Read `storage.job.status` for the terminal result and any recovery guidance.
+Use `event.wait` and `storage.job.status` to follow the same job through
+contention and restarts. On a running scan, `scan_progress` includes the
+phase, `steps_completed`, `last_success_at_ms` and an optional `retry_reason`.
+Counters can restart. A targeted check can run without scan counters.
+Compare slow progress with `test.capacity.get` and continue independent
+work. Do not duplicate the job or change capacity to get another turn.
+Read the terminal result, receipts and any recovery guidance.
 For `artifact_changed`, compare the current revision of the same artifact.
 For `next_build_inputs_changed`, check the output, source and build settings.
 Preserve local edits and scan that repository again with a fresh key. Register
@@ -192,6 +212,30 @@ When the same authorized work can safely continue, request a new review
 with a new key for the unresolved targets. Keep the original grouping and
 options. Never replay a refusal or include completed items again.
 
+Before retiring a branch, read `project.checkout.remove.job` and verify
+`fully_removed` and the matching `receipt_id` for that checkout. A final Git
+refusal before any unlink leaves that item blocked even when a sibling was
+removed. A partial item can have changes on disk. Inspect both the path and
+the Git registration before proceeding. A `space_change` reading measures
+the whole filesystem and cannot prove that a particular copy was removed.
+
+Let the service recheck an ordinary advance on another attached branch
+during a loss-free local batch. Keep the original selection and caller.
+A change to the selected branch, a rewind, a new registration or a
+retargeted symbolic ref requires fresh inspection. Preserve all holds,
+atomic requests and loss approval deadlines.
+
+Follow an active `project.refresh` by project and job ID with
+`project.job.status`. When available, use `refresh_progress` to distinguish
+inventory and inspection. `inventories_processed` counts attempts, including
+failures. `inspection_retries` counts automatic follow-ups. A published head
+can be read while inspections continue. Confirm its exact repository, branch
+and commit. Preserve unknown cleanliness, protection and remote status.
+Do not start a second refresh because the first is slow. After a terminal
+partial result, inspect the affected sources, resolve the reported problem
+within existing authority and request a new refresh with a new key if needed.
+Keep independent work moving. A completed phase alone cannot prove success.
+
 After a delay or an unrelated edit, use the service's new plan only after it
 rechecks the same target, contents, ownership, activity, recoverability,
 dependencies and protections. Preserve earlier plans, receipts and deadlines.
@@ -206,8 +250,25 @@ Treat `masked_tracked_files` as possible loss. Leave Git index flags
 intact and preserve the working files until a fresh review verifies them
 or the owner explicitly approves the specific loss.
 
-Keep active-use leases for tracked artifacts that ongoing work needs. Release
-them when the work ends. Automatic policy defaults are three inactive days for
+Use `storage.lease.set` to protect the exact inventory IDs while you
+use them. A read-only revalidation can accept a new lease or renewal
+that preserves every active target until at least its current expiry. Request
+protection before relying on the files. Confirm the returned selection and
+expiry before use. If a lease expires or its record or clock changes
+during the request, inspect the current protection and identity. Once
+the condition clears, obtain a valid lease for the same needed targets.
+Use `storage.lease.release` when you finish.
+
+For `artifact_cleanup_in_progress`, `artifact_revalidation_in_progress`
+or `artifact_storage_claimed`, follow the named `storage.job.status` target
+in the recovery options when waitable. Keep other work moving. A nearby
+history entry cannot identify the holder. If no active job is confirmed,
+inspect the exact artifact and reconcile the claim before continuing.
+Keep the existing protections in place. After the wait, recheck ownership,
+identity and current use before requesting the same authorized change on
+remaining targets. Never use a removed or replaced target.
+
+Automatic policy defaults are three inactive days for
 build outputs and caches and fourteen for other disposable resources; unknown
 activity starts an observation period. Retained test evidence uses its existing
 retention service and protection records. After starting cleanup, follow its
@@ -315,6 +376,26 @@ adaptive scheduler owns capacity admission; repositories must not encode host
 capacity as fake dependency chains or add their own fixed worker budget. Use
 `test.capacity.get` and `test.capacity.set` (JSON `cap:null` restores Auto) when the owner asks to inspect, cap, or restore
 Auto admission. A lower cap delays new grants and never kills active work.
+
+For a waiting check or case, read its `admission` in `test.status`. Inspect
+`location`, `reason`, `queue_position` and `wait_ms`. Position describes
+arrival order within a queue. Eligibility and fair turns govern dispatch.
+The wait includes time before process start. Keep the existing request,
+continue independent work and wait through the supported completion path.
+Do not raise limits, stop another run or duplicate a collection to skip a wait.
+
+For a reviewed remote wrapper, use `test.capacity.preview` locally as the
+registered execution account before the first run. Give the intended start
+selection and the exact `check` to inspect. This read-only operation returns
+the binding, including `binding_digest`, without launching or approving a
+command. Only the host's private instance policy can grant remote admission.
+Review the command, destination, local cost and ownership within existing
+authority. Follow the [instance procedure](../../docs/instance-configuration.md#remote-test-coordination).
+Never infer a grant from a check name or accept a caller's host or role.
+Preserve the original remote attempt, evidence and cleanup. A local build
+stays in ordinary admission. A full local queue can still admit approved
+remote work within the separate coordination limits, shared administrator
+cap, host and resource locks, and pressure controls.
 
 The process is owned by its systemd unit, not by the agent that started or
 observes it. If an observer exits, query `test.status` or `test.list`, inspect
@@ -585,8 +666,25 @@ leased `review.delivery` route automatically when the policy is used. Other
 clients receive existing agent messages through normal tool responses. Claim and
 acknowledge messages; `alarm_ack` acknowledges native alarm delivery only. Neither
 acknowledgement completes a review. No review worker or runtime work block is
-created. Use bounded usage evidence, `review.prepare` and a reasoned improvement
-decision before `review.record`.
+created.
+
+Review **agent efficiency**. Read every `review.prepare` page, including any
+`pending_follow_up`. Preserve all activity categories and their measured
+time, uncached input, cached input, cache writes, output, official API cost and
+coverage. Count each component once. Follow the universal performance review
+module for the full report. Optimize wall time to a verified outcome first,
+then official API cost at equal time, preserving all required checks.
+
+Write version 2 `review.record` with `efficiency`, a specific agent workflow
+decision, owner and next measurement. An `applied` receipt completes the daily
+review and leaves a pending measurement. Compare the next like-for-like result
+by appending `retained` or `reverted` to that record with its exact
+`efficiency.followUpOf` reference and evidence for both outcomes. If the
+next window arrives first, cite that reference, explain the deferral and
+preserve the action. See `docs/project-automation-api.md` for the wire fields.
+If the installed Coordinator still supports only version 1 during an upgrade,
+follow the universal module's transition instructions and preserve the
+measurement in decision history until version 2 is available.
 
 ### Explicit clock reuse
 

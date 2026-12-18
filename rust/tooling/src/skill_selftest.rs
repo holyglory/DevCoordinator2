@@ -105,6 +105,10 @@ pub fn validate_dev_coordinator_contract(
             "test.stop",
             "test.list",
             "test.capacity.*",
+            "test.capacity.preview",
+            "binding_digest",
+            "queue_position",
+            "wait_ms",
             "test.log.catalog",
             "test.log.tail",
             "test.log.search",
@@ -131,6 +135,10 @@ pub fn validate_dev_coordinator_contract(
             "deployment.apply",
             "deployment.status",
             "deployment.start",
+            "route_lease_conflict",
+            "route_component",
+            "route_withdrawal_reason",
+            "restore-compose-route",
             "deployment.stop",
             "deployment.restart",
             "deployment.rollback",
@@ -141,8 +149,28 @@ pub fn validate_dev_coordinator_contract(
             "config.reload",
             "storage.*",
             "storage.revalidate",
+            "storage.scan",
+            "storage.job.status",
+            "scan_progress",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
+            "storage.lease.set",
+            "storage.lease.release",
+            "artifact_revalidation_in_progress",
+            "artifact_cleanup_in_progress",
+            "artifact_storage_claimed",
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
+            "project.checkout.remove.job",
+            "fully_removed",
+            "receipt_id",
+            "space_change",
+            "project.refresh",
+            "project.job.status",
+            "refresh_progress",
+            "inventories_processed",
+            "inspection_retries",
             "storage.legacy.register",
             "active_revision",
             "pending_apply",
@@ -206,11 +234,6 @@ pub fn validate_dev_coordinator_contract(
 fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
     let expected = devcoordinator2_api::operation_schema(name)
         .ok_or_else(|| format!("unknown recovery operation {name}"))?;
-    if *observed != expected {
-        return Err(format!(
-            "installed recovery schema differs from candidate source for {name}"
-        ));
-    }
     let (inputs, outputs): (&[&str], &[&str]) = match name {
         "test.start" | "test.retry" => (
             &[
@@ -235,8 +258,76 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "config_diagnostics",
             ],
         ),
+        "test.capacity.preview" => (
+            &[
+                "path", "check", "test", "targets", "checks", "cases", "tier",
+            ],
+            &[
+                "uid",
+                "gid",
+                "repository_id",
+                "worktree_id",
+                "test",
+                "check",
+                "requested_tier",
+                "source_digest",
+                "config_digest",
+                "binding_digest",
+            ],
+        ),
+        "test.status" => (&["path"], &["checks", "capacity"]),
+        "deployment.status" => (
+            &["deployment_id"],
+            &[
+                "current_generation",
+                "route_component",
+                "route_port",
+                "readiness",
+            ],
+        ),
+        "deployment.start" => (
+            &["deployment_id", "component"],
+            &[
+                "current_generation",
+                "route_component",
+                "route_port",
+                "readiness",
+            ],
+        ),
+        "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
+        "storage.scan" => (
+            &["idempotency_key", "root", "repository_id"],
+            &["job_id", "state"],
+        ),
+        "storage.revalidate" => (
+            &["artifact_id", "expected_revision", "idempotency_key"],
+            &["job_id", "state"],
+        ),
+        "storage.job.status" => (
+            &["job_id"],
+            &["job_id", "state", "receipts", "scan_progress", "recovery"],
+        ),
+        "storage.lease.set" => (
+            &["artifact_ids", "lease_id", "duration_seconds"],
+            &["lease_id", "artifact_ids", "expires_at_ms"],
+        ),
+        "storage.lease.release" => (
+            &["lease_id"],
+            &["lease_id", "artifact_ids", "expires_at_ms"],
+        ),
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
+        "project.checkout.remove.job" => {
+            (&["project_id", "job_id"], &["job", "targets", "plan_id"])
+        }
+        "project.refresh" => (
+            &["project_id", "include_remote", "idempotency_key"],
+            &["job_id", "state", "error", "refresh_progress"],
+        ),
+        "project.job.status" => (
+            &["project_id", "job_id"],
+            &["job_id", "state", "error", "refresh_progress"],
+        ),
         _ => return Err(format!("unexpected recovery operation {name}")),
     };
     for (schema, fields) in [("inputSchema", inputs), ("outputSchema", outputs)] {
@@ -246,14 +337,130 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             }
         }
     }
+    if name == "project.checkout.remove.job" {
+        let defs = &observed["outputSchema"]["$defs"];
+        for (definition, fields) in [
+            (
+                "CheckoutResult",
+                &["worktree_id", "fully_removed", "receipt_id"][..],
+            ),
+            ("Job", &["receipts", "reclaimed_bytes"][..]),
+            (
+                "ItemReceipt",
+                &["artifact_id", "status", "code", "space_change"][..],
+            ),
+        ] {
+            for field in fields {
+                if defs[definition]["properties"].get(*field).is_none() {
+                    return Err(format!("missing {definition}.{field} in {name}"));
+                }
+            }
+        }
+    }
+    if matches!(name, "project.refresh" | "project.job.status") {
+        let progress = &observed["outputSchema"]["$defs"]["RefreshProgress"]["properties"];
+        for field in [
+            "phase",
+            "repositories_total",
+            "inventories_processed",
+            "checkouts_processed",
+            "inspection_retries",
+            "incomplete",
+            "last_progress_at",
+        ] {
+            if progress.get(field).is_none() {
+                return Err(format!("missing RefreshProgress.{field} in {name}"));
+            }
+        }
+    }
+    if name == "storage.job.status" {
+        let progress = &observed["outputSchema"]["$defs"]["ScanProgress"]["properties"];
+        for field in [
+            "phase",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
+        ] {
+            if progress.get(field).is_none() {
+                return Err(format!("missing ScanProgress.{field} in {name}"));
+            }
+        }
+    }
+    if name == "test.capacity.preview" {
+        let input = &observed["inputSchema"];
+        if input["additionalProperties"] != false
+            || ["host", "role", "uid", "gid", "binding_digest"]
+                .iter()
+                .any(|field| input["properties"].get(*field).is_some())
+        {
+            return Err("capacity preview must not accept caller-supplied authority".into());
+        }
+    }
+    if matches!(name, "deployment.status" | "deployment.start") {
+        let readiness = &observed["outputSchema"]["$defs"]["DeploymentReadiness"]["properties"];
+        for field in [
+            "ready",
+            "source_state",
+            "route_withdrawal_reason",
+            "next_actions",
+            "blockers",
+        ] {
+            if readiness.get(field).is_none() {
+                return Err(format!("missing DeploymentReadiness.{field} in {name}"));
+            }
+        }
+    }
+    if name == "test.status" {
+        let defs = &observed["outputSchema"]["$defs"];
+        for (definition, fields) in [
+            ("CheckProjection", &["admission"][..]),
+            ("CaseProjection", &["admission"][..]),
+            (
+                "CheckAdmission",
+                &[
+                    "location",
+                    "host",
+                    "role",
+                    "reason",
+                    "queue_position",
+                    "wait_ms",
+                ][..],
+            ),
+        ] {
+            for field in fields {
+                if defs[definition]["properties"].get(*field).is_none() {
+                    return Err(format!("missing {definition}.{field} in test.status"));
+                }
+            }
+        }
+    }
+    // Name a missing field before reporting other installed schema differences.
+    if *observed != expected {
+        return Err(format!(
+            "installed recovery schema differs from candidate source for {name}"
+        ));
+    }
     Ok(())
 }
 
 const RECOVERY_OPERATIONS: &[&str] = &[
+    "deployment.status",
+    "deployment.start",
     "test.start",
     "test.retry",
+    "test.capacity.preview",
+    "test.capacity.get",
+    "test.status",
+    "storage.scan",
+    "storage.revalidate",
+    "storage.job.status",
+    "storage.lease.set",
+    "storage.lease.release",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
+    "project.checkout.remove.job",
+    "project.refresh",
+    "project.job.status",
 ];
 
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
@@ -393,15 +600,110 @@ mod tests {
         for name in RECOVERY_OPERATIONS {
             let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
             check_recovery_schema(name, &schema).unwrap();
-            let inputs = schema["inputSchema"]["properties"].as_object_mut().unwrap();
-            inputs
-                .remove(if name.starts_with("test.") {
-                    "replace_run_id"
-                } else {
-                    "atomic"
-                })
+            let (side, field) = match *name {
+                "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "deployment.start" => ("inputSchema", "component"),
+                "deployment.status" => ("outputSchema", "route_component"),
+                "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
+                "storage.job.status" => ("outputSchema", "scan_progress"),
+                "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
+                "test.capacity.preview" => ("outputSchema", "binding_digest"),
+                "test.capacity.get" => ("outputSchema", "remote"),
+                "test.status" => ("outputSchema", "checks"),
+                "project.checkout.remove.job" => ("outputSchema", "targets"),
+                "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
+                _ => ("inputSchema", "atomic"),
+            };
+            schema[side]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
                 .unwrap();
-            assert!(check_recovery_schema(name, &schema).is_err());
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains(field)
+            );
+            let mut other = devcoordinator2_api::operation_schema(name).unwrap();
+            other["description"] = json!("changed description");
+            assert!(
+                check_recovery_schema(name, &other)
+                    .unwrap_err()
+                    .contains("differs")
+            );
+        }
+        for required in [
+            "route_lease_conflict",
+            "route_component",
+            "route_withdrawal_reason",
+            "restore-compose-route",
+            "storage.scan",
+            "storage.revalidate",
+            "storage.job.status",
+            "scan_progress",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
+            "storage.lease.set",
+            "storage.lease.release",
+            "artifact_revalidation_in_progress",
+            "artifact_cleanup_in_progress",
+            "artifact_storage_claimed",
+            "project.refresh",
+            "project.job.status",
+            "refresh_progress",
+            "inventories_processed",
+            "inspection_retries",
+            "test.capacity.preview",
+            "queue_position",
+            "wait_ms",
+            "binding_digest",
+            "project.checkout.remove.job",
+            "fully_removed",
+            "receipt_id",
+            "space_change",
+        ] {
+            std::fs::write(&contract_path, normalized.replace(required, "omitted")).unwrap();
+            assert!(
+                validate_dev_coordinator_contract(temporary.path(), &help)
+                    .unwrap_err()
+                    .contains(required)
+            );
+        }
+        for (name, definition, field) in [
+            (
+                "deployment.status",
+                "DeploymentReadiness",
+                "route_withdrawal_reason",
+            ),
+            (
+                "deployment.start",
+                "DeploymentReadiness",
+                "route_withdrawal_reason",
+            ),
+            ("storage.job.status", "ScanProgress", "phase"),
+            ("storage.job.status", "ScanProgress", "steps_completed"),
+            ("storage.job.status", "ScanProgress", "last_success_at_ms"),
+            ("storage.job.status", "ScanProgress", "retry_reason"),
+            (
+                "project.checkout.remove.job",
+                "CheckoutResult",
+                "fully_removed",
+            ),
+            ("project.checkout.remove.job", "Job", "receipts"),
+            ("project.checkout.remove.job", "ItemReceipt", "space_change"),
+        ] {
+            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
+            schema["outputSchema"]["$defs"][definition]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains(field)
+            );
         }
         for required in WORKFLOW_TERMS {
             let changed = normalized.replace(required, "removed workflow guarantee");

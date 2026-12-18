@@ -146,6 +146,7 @@
   "reviewRevision": "Versioun {number}",
   "verifiedDelivery": "Liwwerung iwwerpréift",
   "verificationPending": "D’Iwwerpréiwung steet nach aus",
+  "timeToOutcome": "Zäit bis zum iwwerpréifte Resultat",
   "label_active_agent_time": "Aktiv Zäit vum Agent",
   "label_elapsed_execution_time": "Vergaangen Ausféierungszäit",
   "label_recorded_waiting_time": "Erfaasste Waardezäit",

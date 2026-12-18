@@ -1,5 +1,5 @@
 use super::Projection;
-use super::collector_api::intervals::CollectionViews;
+use super::collector_api::intervals::{CollectionRow, CollectionViews};
 use devcoordinator2_api::results::{
     UsageCoverage, UsageLoading, UsageRepository, UsageRepositoryRow, UsageSnapshot,
 };
@@ -25,7 +25,16 @@ const ROWS_PER_PAGE: usize = 32;
 const MAX_PENDING: usize = 32;
 const MAX_WAIT: Duration = Duration::from_millis(650);
 
-type Loader = Box<dyn FnOnce() -> Result<(Display, u64), ProtocolError> + Send>;
+pub(super) type Prepare = Box<dyn FnOnce(CollectionRow) + Send>;
+type Load = Box<dyn FnOnce() -> Result<(Display, u64), ProtocolError> + Send>;
+struct Loader {
+    prepare: Option<(Prepare, CollectionRow)>,
+    load: Load,
+}
+enum Step {
+    Prepare(Prepare, CollectionRow),
+    Load(usize, String, Load),
+}
 type Batch = VecDeque<(usize, String, Loader)>;
 
 pub(super) struct Window {
@@ -33,6 +42,7 @@ pub(super) struct Window {
     pub cutoff_ms: u64,
     pub empty: UsageRepository,
     pub projection: Projection,
+    pub prepare: Option<Prepare>,
     pub load: Box<dyn FnOnce(u64, Projection) -> Result<UsageRepository, ProtocolError> + Send>,
 }
 
@@ -71,7 +81,7 @@ impl State {
         previous: &Arc<CollectionViews>,
         retry: &Arc<CollectionViews>,
     ) {
-        let matches = |entry: &Entry| matches!(&entry.projection, Some(Projection::Collection(views)) if Arc::ptr_eq(views, previous));
+        let matches = |entry: &Entry| matches!(&entry.projection, Some(Projection::Collection(row)) if Arc::ptr_eq(&row.views, previous));
         // There is just one worker. Remove its remaining loaders for this
         // exact lease before making the rows eligible for another admission.
         // Other ranges, scopes and detail reads keep their place in the queue.
@@ -81,11 +91,71 @@ impl State {
         });
         for page in self.entries.values_mut() {
             for entry in page.rows.values_mut().filter(|entry| matches(entry)) {
-                entry.projection = Some(Projection::Collection(retry.clone()));
+                if let Some(Projection::Collection(row)) = &mut entry.projection {
+                    row.views = retry.clone();
+                }
+                // Discard only the incomplete publication. The last completed
+                // list remains available throughout a warm restart.
+                match std::mem::replace(&mut entry.cycle, CollectionCycle::Saved) {
+                    CollectionCycle::Ready { bytes, .. } => page.bytes -= bytes,
+                    CollectionCycle::Saved => {}
+                    CollectionCycle::Cold | CollectionCycle::Abandoned => {
+                        entry.cycle = CollectionCycle::Abandoned;
+                        entry.updated_at_ms = None;
+                    }
+                }
+                entry.refresh_failed = false;
                 entry.completed = None;
                 entry.refreshing = false;
             }
         }
+    }
+
+    // Install warm replacements together on the first read after all
+    // requested rows settle. Removed roots cannot delay that handoff.
+    fn collection_needs_refresh(&mut self, scope: &str, windows: &[Window]) -> bool {
+        let mut revalidate = true;
+        let mut ready = Vec::new();
+        for window in windows {
+            let Some(id) = self.find(Some(scope), &window.key) else {
+                continue;
+            };
+            let entry = &self.entries[&id].rows[&window.key];
+            let Some(at) = entry.completed else {
+                return false;
+            };
+            revalidate &= at.elapsed() >= FRESH_FOR;
+            if matches!(entry.cycle, CollectionCycle::Ready { .. }) {
+                ready.push((id, &window.key));
+            }
+        }
+        for (id, key) in ready {
+            let page = self.entries.get_mut(&id).unwrap();
+            let entry = page.rows.get_mut(key).unwrap();
+            if let CollectionCycle::Ready {
+                report,
+                bytes,
+                updated_at_ms,
+            } = std::mem::take(&mut entry.cycle)
+            {
+                if matches!(&entry.projection, Some(Projection::Collection(row)) if row.views.exhausted())
+                    && report.coverage().available_collectors != 0
+                {
+                    // A partial replacement cannot be combined with saved
+                    // values from the previous publication. A newly proven
+                    // absent mapping still supersedes an old measurement.
+                    page.bytes -= bytes;
+                    entry.refresh_failed = true;
+                    entry.failure_events = Box::new([("api_snapshot_expired".into(), 1)]);
+                } else {
+                    page.bytes -= entry.bytes;
+                    entry.report = report;
+                    entry.bytes = bytes;
+                    entry.updated_at_ms = updated_at_ms;
+                }
+            }
+        }
+        revalidate
     }
 
     fn reserve(&mut self, page: Option<usize>, growth: usize) -> bool {
@@ -191,12 +261,29 @@ impl Display {
     }
 }
 
+// A cold list can publish its first observations as they arrive. When
+// revalidating, keep the previous list in place until the new view survives
+// the whole sweep. Both compact projections count against the page budget.
+#[derive(Default)]
+enum CollectionCycle {
+    #[default]
+    Cold,
+    Abandoned,
+    Saved,
+    Ready {
+        report: Display,
+        bytes: usize,
+        updated_at_ms: Option<u64>,
+    },
+}
+
 struct Entry {
     repository_id: String,
     report: Display,
     projection: Option<Projection>,
     cutoff_ms: u64,
     completed: Option<Instant>,
+    cycle: CollectionCycle,
     refreshing: bool,
     refresh_failed: bool,
     failure_events: Box<[(String, u64)]>,
@@ -204,6 +291,31 @@ struct Entry {
     bytes: usize,
 }
 impl UsageCache {
+    pub(super) fn prepared_row(
+        &self,
+        repository: &super::RepositoryRecord,
+    ) -> Option<CollectionRow> {
+        let state = self.0.0.lock().ok()?;
+        state
+            .entries
+            .values()
+            .filter(|page| page.scope.is_some())
+            .flat_map(|page| page.rows.values())
+            .filter(|entry| {
+                entry.repository_id == repository.repository_id
+                    && (entry.refreshing
+                        || entry.completed.is_some_and(|at| at.elapsed() < FRESH_FOR))
+            })
+            .find_map(|entry| match &entry.projection {
+                Some(Projection::Collection(row))
+                    if row.has_confirmation(&repository.root_path) =>
+                {
+                    Some(row.clone())
+                }
+                _ => None,
+            })
+    }
+
     #[cfg(test)]
     pub(crate) fn get(
         &self,
@@ -227,6 +339,7 @@ impl UsageCache {
             cutoff_ms,
             empty,
             projection: Projection::Tokens,
+            prepare: None,
             load: Box::new(move |cutoff, _| load(cutoff)),
         })
     }
@@ -243,13 +356,16 @@ impl UsageCache {
             cutoff_ms,
             empty,
             projection,
+            prepare,
             load,
         } = window;
         let room = state.pending.len() < MAX_PENDING;
         let compact = scope.is_some();
+        let mut empty = Some(empty);
         let id = if let Some(id) = state.find(scope, &key) {
             id
         } else {
+            let empty = empty.take().unwrap();
             let repository_id = empty.repository_id.clone();
             let mut report = Display::new(empty, compact);
             let bytes = report_bytes(&key, &report);
@@ -278,6 +394,7 @@ impl UsageCache {
                     projection: None,
                     cutoff_ms,
                     completed: None,
+                    cycle: CollectionCycle::Cold,
                     refreshing: false,
                     refresh_failed: false,
                     failure_events: Box::default(),
@@ -301,6 +418,9 @@ impl UsageCache {
             if entry.completed.take().is_some() {
                 entry.cutoff_ms = cutoff_ms;
                 entry.projection = None;
+                if compact && entry.updated_at_ms.is_some() {
+                    entry.cycle = CollectionCycle::Saved;
+                }
             }
             entry.refreshing = room;
             entry.refresh_failed = false;
@@ -308,25 +428,38 @@ impl UsageCache {
             if room {
                 let cutoff_ms = entry.cutoff_ms;
                 let projection = projection.clone();
+                let prepare = match (&projection, prepare) {
+                    (Projection::Collection(row), Some(prepare)) => Some((prepare, row.clone())),
+                    _ => None,
+                };
                 batch.push_back((
                     id,
                     key,
-                    Box::new(move || {
-                        let report = load(cutoff_ms, projection)?;
-                        let generated = report.generated_at_ms;
-                        Ok((Display::new(report, compact), generated))
-                    }),
+                    Loader {
+                        prepare,
+                        load: Box::new(move || {
+                            let report = load(cutoff_ms, projection)?;
+                            let generated = report.generated_at_ms;
+                            Ok((Display::new(report, compact), generated))
+                        }),
+                    },
                 ));
             }
         }
-        let mut report = entry.report.clone();
+        let mut report = if matches!(entry.cycle, CollectionCycle::Abandoned) {
+            Display::new(empty.expect("only an existing list row can expire"), true)
+        } else {
+            entry.report.clone()
+        };
         if entry.refresh_failed && !entry.failure_events.is_empty() {
             let events = &mut report.coverage_mut().events;
             events.insert("api_snapshot_stale".into(), 1);
             events.extend(entry.failure_events.iter().cloned());
         }
         let source = report.coverage_mut().snapshot.take();
-        let refreshing = entry.refreshing || (compact && start && !room);
+        let refreshing = entry.refreshing
+            || (compact && start && !room)
+            || matches!(entry.cycle, CollectionCycle::Ready { .. });
         report.coverage_mut().snapshot = Some(UsageSnapshot {
             updated_at_ms: entry.updated_at_ms,
             refreshing: refreshing || source.as_ref().is_some_and(|s| s.refreshing),
@@ -385,14 +518,7 @@ impl UsageCache {
         // Start that interval at completion of the last requested row. A
         // removed repository cannot hold back the remaining rows, and new
         // roots or unfinished rows are always eligible for cold admission.
-        let revalidate = scope.is_none()
-            || windows.iter().all(|window| {
-                state.find(scope, &window.key).is_none_or(|id| {
-                    state.entries[&id].rows[&window.key]
-                        .completed
-                        .is_some_and(|at| at.elapsed() >= FRESH_FOR)
-                })
-            });
+        let revalidate = scope.is_none_or(|scope| state.collection_needs_refresh(scope, &windows));
         let mut batch = Batch::new();
         let mut reports = windows
             .into_iter()
@@ -453,11 +579,21 @@ impl UsageCache {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match state.pending.pop_front() {
                     Some(mut batch) => {
-                        let job = batch.pop_front();
+                        // Resolve the batch's identities before borrowing a
+                        // compact view. Missing roots and slow handshakes
+                        // otherwise let an idle pin expire between rows.
+                        // Every step yields to waiting batches as before.
+                        let (id, key, mut job) = batch.pop_front().unwrap();
+                        let step = if let Some((prepare, row)) = job.prepare.take() {
+                            batch.push_back((id, key, job));
+                            Step::Prepare(prepare, row)
+                        } else {
+                            Step::Load(id, key, job.load)
+                        };
                         if !batch.is_empty() {
                             state.pending.push_back(batch);
                         }
-                        job
+                        Some(step)
                     }
                     None => {
                         state.running = false;
@@ -465,8 +601,15 @@ impl UsageCache {
                     }
                 }
             };
-            let Some((id, key, load)) = next else {
-                return;
+            let (id, key, load) = match next {
+                None => return,
+                Some(Step::Prepare(prepare, row)) => {
+                    // A panic leaves no identity proof. The queued load
+                    // reports that failure without querying the collector.
+                    let _ = catch_unwind(AssertUnwindSafe(|| prepare(row)));
+                    continue;
+                }
+                Some(Step::Load(id, key, load)) => (id, key, load),
             };
             let result = catch_unwind(AssertUnwindSafe(load)).unwrap_or_else(|_| {
                 Err(ProtocolError::new(
@@ -490,10 +633,10 @@ impl UsageCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Refreshing rows pin the page until their loader returns.
         let entry = &state.entries[&id].rows[key];
-        if let Some(Projection::Collection(views)) = &entry.projection
-            && let Some(retry) = views.restart()
+        if let Some(Projection::Collection(row)) = &entry.projection
+            && let Some(retry) = row.views.restart()
         {
-            let previous = views.clone();
+            let previous = row.views.clone();
             state.restart_collection(&previous, &retry);
             changed.notify_all();
             return;
@@ -524,28 +667,53 @@ impl UsageCache {
                     && !coverage
                         .unavailable_reasons
                         .contains_key("source_unavailable")
-                    && coverage.available_collectors
-                        >= entry.report.coverage().available_collectors
+                    && (matches!(entry.cycle, CollectionCycle::Abandoned)
+                        || coverage.available_collectors
+                            >= entry.report.coverage().available_collectors)
                     && (coverage.available_collectors > 0 || coverage.configured_collectors == 0))
         });
+        let retain = matches!(entry.cycle, CollectionCycle::Saved);
         let replace = (usable || entry.updated_at_ms.is_none())
-            && bytes.is_some_and(|bytes| state.reserve(Some(id), bytes.saturating_sub(old_bytes)));
+            && !(retain && pending)
+            && bytes.is_some_and(|bytes| {
+                state.reserve(
+                    Some(id),
+                    if retain {
+                        bytes
+                    } else {
+                        bytes.saturating_sub(old_bytes)
+                    },
+                )
+            });
         let page = state.entries.get_mut(&id).unwrap();
         let entry = page.rows.get_mut(key).unwrap();
         entry.failure_events = Box::default();
         if let Ok((mut report, generated_at_ms)) = result {
             if replace {
-                if usable {
-                    entry.updated_at_ms = report
+                let updated_at_ms = usable.then(|| {
+                    report
                         .coverage()
                         .snapshot
                         .as_ref()
                         .and_then(|s| s.updated_at_ms)
-                        .or(Some(generated_at_ms));
+                        .unwrap_or(generated_at_ms)
+                });
+                let bytes = bytes.unwrap();
+                if retain {
+                    entry.report.coverage_mut().loading = None;
+                    page.bytes += bytes;
+                    entry.cycle = CollectionCycle::Ready {
+                        report,
+                        bytes,
+                        updated_at_ms,
+                    };
+                } else {
+                    entry.updated_at_ms = updated_at_ms;
+                    entry.bytes = bytes;
+                    page.bytes = page.bytes - old_bytes + bytes;
+                    entry.report = report;
+                    entry.cycle = CollectionCycle::Cold;
                 }
-                entry.bytes = bytes.unwrap();
-                page.bytes = page.bytes - old_bytes + entry.bytes;
-                entry.report = report;
             } else {
                 // Preserve the last measured report while replacing its
                 // transient loading state with this attempt's metadata.
@@ -698,6 +866,19 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::mpsc;
 
+    impl crate::usage::UsageService {
+        pub(crate) fn expire_repository_lists(&self) {
+            let mut state = self.usage.cache.0.0.lock().unwrap();
+            for page in state.entries.values_mut().filter(|p| p.scope.is_some()) {
+                for entry in page.rows.values_mut() {
+                    if let Some(at) = &mut entry.completed {
+                        *at = Instant::now() - FRESH_FOR;
+                    }
+                }
+            }
+        }
+    }
+
     fn report(tokens: Option<u64>) -> UsageRepository {
         let mut report = combine(
             &RepositoryRecord {
@@ -744,7 +925,8 @@ mod tests {
             key: format!("list-{index}"),
             cutoff_ms,
             empty: report(None),
-            projection: Projection::Collection(Arc::default()),
+            projection: Projection::Collection(CollectionRow::default()),
+            prepare: None,
             load: Box::new(move |cutoff, _| Ok(report(Some(cutoff + index as u64)))),
         }
     }
@@ -1342,7 +1524,30 @@ mod tests {
                 .all(|row| row.coverage.snapshot.as_ref().unwrap().refreshing)
         );
         finish_refreshes(&cache);
+        let charged = |replacements| {
+            let state = cache.0.0.lock().unwrap();
+            let mut candidates = 0;
+            for page in state.entries.values() {
+                let expected = page
+                    .rows
+                    .values()
+                    .map(|entry| {
+                        if let CollectionCycle::Ready { bytes, .. } = &entry.cycle {
+                            candidates += 1;
+                            entry.bytes + bytes
+                        } else {
+                            entry.bytes
+                        }
+                    })
+                    .sum::<usize>();
+                assert_eq!(page.bytes, expected);
+                assert!(expected <= MAX_ENTRY_BYTES);
+            }
+            assert_eq!(candidates, replacements);
+        };
+        charged(2);
         let next = cache.collection("range", [list_window(0, 600), list_window(1, 600)]);
+        charged(0);
         assert_eq!(next[0].total_tokens, Some(500));
         assert_eq!(next[1].total_tokens, Some(501));
         for i in 0..MAX_PENDING {
