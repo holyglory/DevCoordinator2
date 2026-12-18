@@ -309,7 +309,11 @@ const relative=process.env.CONSOLE_VERIFY_OUT;
 if(base.protocol!=='https:'||base.pathname!=='/'||base.search||base.hash||base.username||base.password)throw new Error('An exact HTTPS Console origin is required');
 if(!/^[a-f0-9]{64}$/.test(source||'')||!process.env.DEVCOORDINATOR_EVIDENCE_DIR)throw new Error('Use the native executor with its accepted source digest');
 if(!/^target\/native-console-[a-zA-Z0-9-]+$/.test(relative||''))throw new Error('Use a new native Console evidence directory');
-const out=path.join(root,relative);await fs.mkdir(out,{recursive:false,mode:0o700});
+// With an external Cargo target the evidence parent may not exist yet.
+// Only the parent can be shared. Each run must still create a fresh directory.
+const out=path.join(root,relative);
+await fs.mkdir(path.dirname(out),{recursive:true,mode:0o700});
+await fs.mkdir(out,{recursive:false,mode:0o700});
 const agent=new https.Agent({keepAlive:true});
 const request=(pathname,body)=>new Promise((resolve,reject)=>{
   const req=https.request({agent,hostname:'127.0.0.1',servername:base.hostname,port:base.port||443,path:pathname,method:body?'POST':'GET',headers:{Host:base.host,...(body?{'Content-Type':'application/json'}:{})}},res=>{
