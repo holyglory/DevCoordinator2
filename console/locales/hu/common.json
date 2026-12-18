@@ -288,6 +288,7 @@
   "agent_administration": "Adminisztráció",
   "agent_settings": "Ügynökbeállítások",
   "agent_configure_routing": "Adja meg, hogyan osztják ki a futtatókörnyezetek a munkát az elindított ügynököknek.",
+  "agent_switch_provider": "Mentés után a Telegram-ügynök a(z) {provider} szolgáltatást használja.",
   "agent_administrator_only": "Csak rendszergazdáknak",
   "agent_scope": "Hatókör",
   "agent_global_defaults": "Globális alapbeállítások",

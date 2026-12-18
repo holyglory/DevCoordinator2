@@ -285,6 +285,7 @@
   "agent_administration": "管理",
   "agent_settings": "代理程式設定",
   "agent_configure_routing": "設定各個執行環境如何將工作指派給啟動的代理程式。",
+  "agent_switch_provider": "儲存後，Telegram 智慧代理將改用 {provider}。",
   "agent_administrator_only": "僅限管理員",
   "agent_scope": "適用範圍",
   "agent_global_defaults": "全域預設值",

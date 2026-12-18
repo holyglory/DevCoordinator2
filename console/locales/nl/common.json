@@ -288,6 +288,7 @@
   "agent_administration": "Beheer",
   "agent_settings": "Agentinstellingen",
   "agent_configure_routing": "Stel per uitvoeromgeving in hoe het werk over nieuw gestarte agenten wordt verdeeld.",
+  "agent_switch_provider": "Na het opslaan gebruikt de Telegram-agent {provider}.",
   "agent_administrator_only": "Alleen voor beheerders",
   "agent_scope": "Bereik",
   "agent_global_defaults": "Algemene standaardwaarden",

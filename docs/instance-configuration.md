@@ -280,8 +280,10 @@ root-owned mode-0600 regular non-symlink JSON file.
 ```
 
 The provider process receives that account's normal supplementary groups and
-can use its existing `sudo` authorization. The global harness selection in
-Console chooses the runtime provider. Codex is the default. The runtime keeps
+can use its existing `sudo` authorization. Saving a different global provider
+in Agent Settings switches the Telegram agent to Codex, Claude or Antigravity.
+The editor names the new provider before saving. Cursor, Other and repository
+overrides change routing rules only. Codex is the default. The runtime keeps
 one provider session, consumes Telegram text, captions, photos, audio, video,
 documents, and voice notes, and resumes its durable inbox after a daemon or
 Console restart. The daemon launches each turn with systemd under that

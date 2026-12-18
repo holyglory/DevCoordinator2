@@ -546,11 +546,15 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       await page.setViewportSize({width:390,height:664});
       for(const theme of ['light','dark']) {
         await page.evaluate(theme=>{document.documentElement.dataset.theme=theme;localStorage.setItem('dc2-theme',theme);},theme);
-        const facts=await page.locator('.pe-storage-table').evaluate(table=>{
+        // A refresh can replace the entire storage table as the phone
+        // media query is applied. Measure a visible caption on a live frame.
+        await page.locator('.pe-storage-table caption').waitFor({state:'visible'});
+        const facts=await page.evaluate(()=>{
+          const table=document.querySelector('.pe-storage-table');
           const caption=table.querySelector('caption'),style=getComputedStyle(caption);
           return {captionHeight:caption.getBoundingClientRect().height,lineHeight:parseFloat(style.lineHeight)||parseFloat(style.fontSize)*1.5,rows:[...table.querySelectorAll('tbody tr')].map(row=>row.innerText)};
         });
-        assert.ok(facts.captionHeight<=facts.lineHeight*2+1&&facts.rows.length>0&&facts.rows.every(row=>/Source\s*(?:[\d.,]+\s*[KMGT]?i?B|Not measured)/.test(row)&&/Builds\s*(?:[\d.,]+\s*[KMGT]?i?B|Not measured)/.test(row)),JSON.stringify({theme,...facts}));
+        assert.ok(facts.captionHeight>0&&facts.captionHeight<=facts.lineHeight*2+1&&facts.rows.length>0&&facts.rows.every(row=>/Source\s*(?:[\d.,]+\s*[KMGT]?i?B|Not measured)/.test(row)&&/Builds\s*(?:[\d.,]+\s*[KMGT]?i?B|Not measured)/.test(row)),JSON.stringify({theme,...facts}));
       }
     } finally {await page.setViewportSize({width:1440,height:900});}
   },page);

@@ -291,6 +291,7 @@
   "agent_administration": "Administració",
   "agent_settings": "Configuració dels agents",
   "agent_configure_routing": "Configura com assigna la feina cada entorn d’execució als agents que inicia.",
+  "agent_switch_provider": "Quan deseu els canvis, l’agent de Telegram farà servir {provider}.",
   "agent_administrator_only": "Només per a administradors",
   "agent_scope": "Àmbit",
   "agent_global_defaults": "Valors globals per defecte",
