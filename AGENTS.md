@@ -58,6 +58,9 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   results, keeping dependent resources and requested atomic batches together.
   Confirm each checkout's current `fully_removed` result and `receipt_id`
   before branch retirement. Preserve partial results for inspection.
+  If disposal registration is unconfirmed, read the current artifact and
+  verify ownership, revision and protections before any new decision. Never
+  replay the registration to discover its outcome.
   Ordinary authorized source changes and file removal use the normal Git workflow.
 - Obtain or renew protection before using a managed build. During read-only
   revalidation, keep all current targets protected through at least their
