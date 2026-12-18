@@ -63,6 +63,7 @@
   "destination_sketches": "Vázlatok",
   "destination_glossary": "Szójegyzék",
   "destination_tests": "Tesztek",
+  "destination_servers": "Kiszolgálók",
   "destination_health": "Állapot",
   "destination_bugs": "Hibák",
   "destination_agent_hub": "Ügynökközpont",

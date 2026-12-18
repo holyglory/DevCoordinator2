@@ -29,6 +29,7 @@ import { verifyLocalization } from './verify-localization.mjs';
 import { currentDocumentRequest, documentEvidence, isolateScenario, relevantCalls, verifyWorkspace, watchStartupAssets } from './verify-workspace.mjs';
 import { verifyAnnotations } from './verify-annotations.mjs';
 import { verifyEvidenceLayout } from './verify-evidence-layout.mjs';
+import { serverInventory, serverDevices, verifyServers } from './verify-servers.mjs';
 import { verifyAssetRefresh } from './verify-asset-refresh.mjs';
 
 const BASE = 'example.test';
@@ -836,6 +837,9 @@ async function startFakeDaemon(dir) {
         return reply({ ok: false, error: { code: 'log_unavailable', message: 'Earlier output is temporarily unavailable.', detail: '' } });
       }
       if (scenario.denied && ADMIN_ONLY.includes(cmd)) return reply({ ok: false, error: { code: 'permission_denied', message: `${cmd} requires administrator`, detail: '' } });
+      if (cmd.startsWith('execution.') && !scenario.admin) return reply({ok:false,error:{code:'permission_denied',message:'Administrator access required'}});
+      if (cmd === 'execution.list') return reply({ok:true,data:serverInventory()});
+      if (cmd === 'execution.tailscale') return reply({ok:true,data:serverDevices()});
       if (cmd.startsWith('performance.') && !scenario.admin) return reply({ ok:false, error:{code:'permission_denied',message:'Administrator access required',detail:''} });
       if (cmd.startsWith('performance.')) {
         if (scenario.performanceDetailsError && cmd === 'performance.overview' && !req.params.totals_only) return reply({ ok: false, error: { code: 'api_source_unavailable', message: 'Detailed measurements are temporarily unavailable.', detail: '' } });
@@ -1421,8 +1425,10 @@ async function run(tmp, cleanup) {
     return;
   }
 
-  if (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY || process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY || process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY || process.env.CONSOLE_VERIFY_TESTS_DESIGN_ONLY || process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY || process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY || process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY || process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY) {
-    const translatedViewports = process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? [{ width: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_WIDTH || 1440), height: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_HEIGHT || 900) }] : process.env.CONSOLE_VERIFY_AUDIT ? [{ width: 1487, height: 1058 }] : [...(process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? [{ width: 1810, height: 1226 }, { width: 1523, height: 1033 }, { width: 1001, height: 900 }] : []), { width: 1440, height: 900 }, { width: 1239, height: 843 }, { width: 927, height: 873 }, { width: 390, height: 844 }];
+  if (process.env.CONSOLE_VERIFY_SERVERS_ONLY || process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY || process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY || process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY || process.env.CONSOLE_VERIFY_TESTS_DESIGN_ONLY || process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY || process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY || process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY || process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY) {
+    const translatedViewports = process.env.CONSOLE_VERIFY_SERVERS_ONLY
+      ? [{width:1511,height:1041}, {width:900,height:1024}, {width:390,height:844}]
+      : process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? [{ width: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_WIDTH || 1440), height: Number(process.env.CONSOLE_VERIFY_CONTEXT_DELAY_HEIGHT || 900) }] : process.env.CONSOLE_VERIFY_AUDIT ? [{ width: 1487, height: 1058 }] : [...(process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? [{ width: 1810, height: 1226 }, { width: 1523, height: 1033 }, { width: 1001, height: 900 }] : []), { width: 1440, height: 900 }, { width: 1239, height: 843 }, { width: 927, height: 873 }, { width: 390, height: 844 }];
     for (const viewport of translatedViewports) {
       for (const theme of process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY ? ['dark'] : ['light', 'dark']) {
         const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: theme });
@@ -1430,7 +1436,7 @@ async function run(tmp, cleanup) {
         await context.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: '.' + BASE, path: '/' }]);
         const page = await context.newPage();
         page.setDefaultTimeout(8000);
-        try { await (process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
+        try { await (process.env.CONSOLE_VERIFY_SERVERS_ONLY ? verifyServers : process.env.CONSOLE_VERIFY_TRANSLATIONS_ONLY ? verifyTranslatedConsole : process.env.CONSOLE_VERIFY_LOCALIZATION_ONLY ? verifyLocalization : process.env.CONSOLE_VERIFY_PERFORMANCE_ONLY ? verifyPerformance : process.env.CONSOLE_VERIFY_EVIDENCE_LAYOUT_ONLY ? verifyEvidenceLayout : process.env.CONSOLE_VERIFY_ANNOTATIONS_ONLY ? verifyAnnotations : (process.env.CONSOLE_VERIFY_WORKSPACE_ONLY || process.env.CONSOLE_VERIFY_CONTEXT_DELAY_ONLY) ? verifyWorkspace : process.env.CONSOLE_VERIFY_ARTIFACTS_ONLY ? verifyTestArtifacts : verifyTestsDesign)({ page, daemon, check, scenario: SCENARIOS.populated, baseUrl: `http://${HOST}:${port}/`, output: OUT, theme, viewport }); }
         catch (error) { const state=await page.locator('main').innerText().catch(()=> ''); check(`Console journey ${theme} ${viewport.width}`, false, `${error.message} (${new URL(page.url()).hash}) ${state.slice(0,320)}`); }
         await context.close();
       }
@@ -3605,8 +3611,8 @@ async function run(tmp, cleanup) {
     if (!available) Object.assign(body.data.capabilities, {
       fresh:false,reported_at_ms:null,expires_at_ms:null,models:[],efforts:[],pairs:[],
     });
-    await route.fulfill({json:body});
     catalogReads++;
+    await route.fulfill({json:body});
   });
   await warming.goto(`http://${HOST}:${port}/#/admin?settings=agents`);
   const editing = warming.locator('[data-agent-role="testing"]');
@@ -3615,14 +3621,17 @@ async function run(tmp, cleanup) {
   try {
     let elapsed = 0;
     for (const delay of [300,600,1100,2100,4100,8100,16000,16000,16000,16000,16000]) {
-      const first = catalogReads;
       elapsed += delay;
       available = elapsed >= 60000;
-      await warming.clock.fastForward(delay);
-      for (let i=0; i<80 && catalogReads===first; i++) await new Promise(resolve=>setTimeout(resolve,25));
-      if (catalogReads===first) break;
-      await warming.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
-      if (available && await warming.locator('.agent-capability .agent-status.ok').isVisible()) break;
+      const [response] = await Promise.all([
+        warming.waitForResponse('**/api/v3/agent.settings.get'),
+        warming.clock.fastForward(delay),
+      ]);
+      await response.finished();
+      if (available) {
+        await warming.locator('.agent-capability .agent-status.ok').waitFor();
+        break;
+      }
     }
     check('agent settings: an open editor gets the second catalog without losing a change',
       available && catalogReads <= 12 && await warming.locator('.agent-capability .agent-status.ok').isVisible() &&

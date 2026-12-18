@@ -284,6 +284,18 @@ not contradict them.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
 
+## Repository messages (REQ-MESSAGE)
+
+- **REQ-MESSAGE-01** (2026-12-18) Let an authorized agent reach every pending
+  repository message, including a review reminder beyond the first full page.
+  Order by creation instant and a unique stable ID. Acknowledge or resolve a
+  page marker without losing its position. Reject foreign and unknown markers.
+  Report another page only if another matching message exists.
+- **REQ-MESSAGE-02** (2026-12-18) Show current claims and allow reclaim at
+  expiry. Acknowledgement requires the live claimant. Hide resolved reminders
+  from polling, claims, acknowledgements and inline delivery. Preserve review
+  history and require a validated review receipt for completion.
+
 ## Agent Settings and assignments (REQ-ROUTING)
 
 - **REQ-ROUTING-01** (2026-12-18) Wake bounded background discovery when
@@ -305,6 +317,17 @@ not contradict them.
   that switch with the observed runtime revision. Choosing a harness without
   saving, editing a repository, or saving Cursor or Other leaves the provider
   unchanged.
+
+## Private project delivery (REQ-LOCAL-PROJECT)
+
+- **REQ-LOCAL-PROJECT-01** (2026-12-18) Let the registered owner verify an
+  authorized in-place save of private non-executable project data. Require
+  a real trusted product to open and cold reopen one changed generation.
+  Recheck the exact user, checkout, release, client, project identity,
+  inventory and complete release proof at delivery. Retain bounded evidence
+  without private data or paths. Reject stale, linked, substituted or
+  unobserved inputs. Preserve the rules for other delivery kinds and record
+  that access stays on the owner's host with the local client.
 
 ## Project inventory (REQ-PROJECT)
 
@@ -418,6 +441,13 @@ not contradict them.
   to advance and yield to urgent cleanup and overdue checkout reviews.
   Honor current capacity, pressure, pauses and shutdown. Progress never
   establishes freshness or permission to remove anything.
+- **REQ-CLEANUP-10** (2026-12-18) Verify the owner of configured generated
+  output in primary and linked checkouts. Match current registration and
+  native Git identity at discovery, revalidation and removal. Preserve source
+  tracked in any enclosing checkout, including staged files and staged
+  deletions. Hold ambiguous or changed owners and legacy plans without proof.
+  Allow a new full check of the same eligible registered artifact. Preserve
+  active use, recoverability, data, evidence and all prior deadlines.
 
 - **REQ-CLEANUP-11** (2026-12-18) Bound disposal registration within the
   ordinary transport window, including queue time, native inspection and

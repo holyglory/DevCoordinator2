@@ -40,6 +40,10 @@ edits, `expected_repository_id` to the profile read. On conflict read again
 before applying any still-authorized edit. Only use fresh reported model and
 effort pairs. A missing or stale catalog can refresh in the background. Reread
 it after a bounded wait. Never fabricate a report or change another profile.
+Routing edits alone omit `expected_runtime_revision`. Only a requested
+global switch to Codex, Claude or Antigravity uses the revision read from
+`agent.runtime.settings.get` to change the Telegram provider with the rules.
+Cursor, Other and repository profiles only affect routing.
 
 ## Choose the product-owned surface
 
@@ -72,10 +76,18 @@ it after a bounded wait. Never fabricate a report or change another profile.
   surface revision from `resolve`; context, generation or review changes make
   stale writes fail without replacing the saved selection. Legacy rows remain
   readable through existing tools but can never become current.
-- Use `agent_message_poll`, `agent_message_claim`, and `agent_message_ack` for
-  repository-scoped sketch decisions and annotation notifications. Leave the
-  linked Plan task as the durable fallback when an agent cannot acknowledge a
-  message.
+  An eligible private Telegram chat receives the three numbered options
+  automatically. A reply there can change the same continuation set.
+  Resolve it again before using the selection. Avoid sending a second album.
+- Use `agent.message.poll`, `agent.message.claim` and `agent.message.ack`
+  (MCP `agent_message_poll`, `agent_message_claim` and `agent_message_ack`)
+  for repository reminders, sketch decisions and annotation notifications.
+  Start each pass with the confirmed `repository_id` and no cursor. While
+  `has_more`, pass the last `message_id` as `after_id` in the same repository.
+  This cursor only positions the current pass. If it becomes invalid, restart
+  once without it and deduplicate by ID. Leave other agents' messages alone.
+  Claim an assigned pending message by ID and acknowledge it under your live
+  claim after handling delivery. Keep the linked Plan task as a durable fallback.
 - Use the Agent hub MCP tools for cross-repository agent communication. Register
   once per stable agent identity with the repository label and current subject,
   and save the returned token privately. The token stays valid until the
@@ -215,6 +227,14 @@ Compare slow progress with `test.capacity.get` and continue independent
 work. Do not duplicate the job or change capacity to get another turn.
 Read the terminal result, receipts and any recovery guidance.
 For `artifact_changed`, compare the current revision of the same artifact.
+For `configured_checkout_revalidation_required`, inspect the held receipt's
+artifact with `storage.artifact.get`. When the same generated directory, owner
+and disposal decision are confirmed, request a full `storage.revalidate` with
+its current revision and a fresh key. Review the result before making a new
+plan. For `git_owner_unknown` or changed membership, check the registered root
+and all enclosing Git checkouts. Observe the confirmed scope again after a
+move. Keep `tracked_source` intact even when another checkout ignores it.
+Never transfer approval or replay a blocked cleanup.
 For `next_build_inputs_changed`, check the output, source and build settings.
 Preserve local edits and scan that repository again with a fresh key. Register
 the current output only if it is proven rebuildable and the existing authority
@@ -409,6 +429,15 @@ arrival order within a queue. Eligibility and fair turns govern dispatch.
 The wait includes time before process start. Keep the existing request,
 continue independent work and wait through the supported completion path.
 Do not raise limits, stop another run or duplicate a collection to skip a wait.
+
+For a directly connected worker, check `execution.list` and the user's
+instructions before choosing a destination. Review inputs and outputs,
+then use `execution.submit` with the registered checkout, a stable request
+key and any resource or quiet requirements. Follow `execution.status` and
+use `execution.commit` for a held reservation. Retrieve the verified archive
+with `execution-download` or `execution.result` and check its exit status.
+The host owns its queue. A lost connection does not authorize duplicate
+work. Follow the [worker guide](../../docs/execution-hosts.md).
 
 For a reviewed remote wrapper, use `test.capacity.preview` locally as the
 registered execution account before the first run. Give the intended start
@@ -624,6 +653,18 @@ already establishes an unfinished outcome. Record it when decided:
   ID, generation, HTTP status, and HTML content type. The returned
   `delivery-*` receipt ID, rather than the release ID, is the value used for
   `release.evidence` and `record_delivery`.
+  For a private non-executable project that must stay on the owner's Linux
+  host, use `local-project` only when a real in-place save is authorized.
+  Use the owner's private target profile and a compatible trusted product.
+  A full fresh release check runs `local-project observe` directly to save,
+  open and cold reopen the same project. Retain only `completion.json`,
+  `project.json` and `delivery.json` in its proof directory. Keep private
+  paths and contents out of the checkout, logs and receipts. As the registered
+  owner use the installed `devcoordinator2 local-project deliver --params-file FILE`
+  for the current-project check and require the qualified receipt. Report
+  owner-only, in-place use, no transfer and the local client requirement.
+  If the adapter is unavailable, preserve the project and explain the gap.
+  See the private project contract in `docs/project-automation-api.md`.
 - Treat every non-empty `elaboration_requests` list in a planning, task,
   release, or decision result as an owner request that must not be silently
   skipped. Read each named task with `task.history`, rewrite its title and/or
@@ -689,10 +730,11 @@ escalation and validated `review.record` receipts. Act on reminders before
 unrelated work; after escalation complete the review or record an explicit user
 override without clearing the obligation. Native alarm capabilities register a
 leased `review.delivery` route automatically when the policy is used. Other
-clients receive existing agent messages through normal tool responses. Claim and
-acknowledge messages; `alarm_ack` acknowledges native alarm delivery only. Neither
-acknowledgement completes a review. No review worker or runtime work block is
-created.
+clients can receive a bounded reminder subset with normal tool responses.
+Check the full pending queue with the paging procedure above. Recheck the
+policy and latest receipt before acting. Acknowledge only your own deliveries.
+Neither message acknowledgement nor native `alarm_ack` completes a review.
+No review worker or runtime work block is created.
 
 Review **agent efficiency**. Read every `review.prepare` page, including any
 `pending_follow_up`. Preserve all activity categories and their measured

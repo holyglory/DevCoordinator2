@@ -1737,3 +1737,97 @@ The tracked Console file manifest has SHA-256
 `ef2ca975f7eb6ef4ca931b456a017f2d9cdf331a71a14c340ea520dfad8ae71f`.
 
 Isolated Product Design comparison final result: passed
+
+## Servers inspector • 2026-12-18
+
+Product Design audit `servers-inspector-20261218-5` passed. Coordinator
+decision `n2ecbbe855e162d46` records this comparison for `pa8e3c3d8572f1b73`.
+The user selected option 2, **Inspect one machine**, in the initial display
+order. I reopened the active source from the continuation set before review.
+The original remains in Coordinator as `s098d5478b6e49bd0` in batch
+`k8f5ca6a58d2dd1a9`, selection `n4b160ab95d9268b0`. Retrieve the immutable
+PNG with `design.sketch.image`. Its SHA-256 is
+`0861fcbc402e342e053334e8a1386e6a177a041adc5416d0d05304ee024fc4c5`.
+
+### Visual comparison and journey
+
+1. **Find a server and inspect its queue.** At 1511 × 1041 in dark mode,
+   the reference and render both show five servers, Forge selected, two
+   active jobs and a quiet benchmark waiting. The inspector starts within
+   two pixels of the target at the top and left. The status text, mint
+   selection stripe, separate headings for running and waiting, resource
+   values and pause explanation all fit above the fold. The dark surface,
+   light type and teal primary action match the intended hierarchy. The
+   Console keeps its own header, font, search and menu icons. No artwork
+   substitutes for a control. The extra menu holds removal. Accurate binary
+   units replace the generic disk and memory labels. The row omits a separate
+   thread count because only the schedulable count is available.
+
+   ![01. Forge selected, two jobs running, one waiting](design-qa/servers/01-servers-forge-dark-1511.png)
+
+2. **Inspect remote projects.** Moving right from Queue with the keyboard
+   moves the focus ring and underline together. Names replace the jobs in
+   place. There is no edit control. Switching to a shorter panel keeps the
+   tab strip still.
+
+   ![02. Read-only projects with keyboard focus](design-qa/servers/02-projects-1511.png)
+
+3. **Check a paused machine.** At 900 × 1024 the light theme keeps the
+   server list beside the meters. The yellow label, availability answer,
+   resume action and existing device reservation tell the same story.
+   Pausing preserves active jobs and reservations.
+
+   ![03. Paused worker with an existing reservation](design-qa/servers/03-paused-900.png)
+
+4. **Identify stale readings.** At 390 × 844 the searchable list is above
+   the inspector. Travel shows the last contact time before any saved
+   measurements. Text identifies the state independently of the indicator
+   color. An unconfirmed change stays pending.
+
+   ![04. Offline machine and last report](design-qa/servers/04-offline-390.png)
+
+5. **Browse devices on request.** The modal names the destination, OS and
+   availability. Retry recovers from a failed lookup. Selecting a device
+   leaves the inventory unchanged until confirmation.
+
+   ![05. Tailscale candidates before enrollment](design-qa/servers/05-browse-900.png)
+
+6. **Confirm or cancel.** The phone dialog shows an editable name, SSH
+   target, back action and explicit submission. Focus starts at the name.
+   Escape restores the opener. Duplicate names stay editable. An unsuccessful
+   write preserves the draft. The viewer path hides the menu entry and
+   makes no inventory request.
+
+   ![06. Review before adding a host](design-qa/servers/06-review-390.png)
+
+### Evidence, iterations and limits
+
+Formal Chromium runs `formal-web-ui-mxtal5u9-e47eeb5d` (dark) and
+`formal-web-ui-mxtandrw-051fb1be` (light) each passed 128 of 128 cells.
+Both manual reviews passed on all paired captures before this audit. The
+first pass found a 105 px shift on phones when switching to Projects. A
+minimum panel height and a regression check now protect that transition.
+Intermediate timing failures remain in the private evidence. The fifth
+candidate passed the original thresholds. Each theme recorded 30 scroll
+warnings. On compact screens the list scrolls within the page to keep
+the inspector reachable. The selected row and panel remained accessible.
+
+The audit compared the original and the rendered desktop at native size,
+then examined list selection, tab focus, meter labels, warning placement
+and dialogs up close. All 93 interaction checks passed. Desktop used
+the authenticated shared Console URL with candidate assets supplied to
+that browser and intercepted execution calls. Tablet and phone used the
+isolated Console. A second run reproduced all 93 checks in isolation.
+The six public captures above are from that isolated run, with synthetic
+data and the identity field masked. Each has a SHA-256 sidecar. Captures
+use one pixel per CSS pixel. Only step 1 has a user-selected image.
+Steps 2–6 check continuity, accessibility and behavior. This is a visual
+and keyboard review, without screen-reader certification or a physical
+device study. Live source and connection checks belong to deployment.
+
+No P0–P2 finding remains. A P3 discoverability risk remains on narrow
+screens where the two buttons use icons with accessible names. Keep the
+visible labels on wider screens and monitor confusion between browsing
+and adding.
+
+Final result: passed

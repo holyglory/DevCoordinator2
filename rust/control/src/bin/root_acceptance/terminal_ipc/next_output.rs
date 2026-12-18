@@ -30,7 +30,7 @@ fn scan(world: &World, repo: &Value, key: &str) -> Result<(), String> {
         "next output scan failed: {}",
         bounded_json(&done)
     );
-    Ok(())
+    super::super::storage_cases::wait_pending_scans(world)
 }
 
 fn artifacts(world: &World, repo: &Value, kind: &str, query: &str) -> Result<Vec<Value>, String> {

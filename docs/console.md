@@ -379,7 +379,24 @@ Non-administrators see only the destinations and data their grants allow;
 server-wide health and the Containers/Tests/Administration views render an
 explicit permission-denied notice instead of partial data.
 
+## Servers
+
+Administrators can open **Servers** to search the local list of machines,
+inspect CPU, memory, disk, running jobs, reservations, waiting reasons and
+last-seen information. **Projects** lists names on a remote Coordinator.
+Use **Add server** for an SSH alias or **Browse Tailscale** to choose a
+device and review its connection. Pausing keeps active jobs running.
+See [Running work on a selected server](execution-hosts.md) for setup.
+
 ## Sketch history and continuation sets
+
+When a new set of three alternatives is published, the bot queues a numbered
+album in each permitted linked private administrator chat. Reply directly
+to any item with `2`, for example, or `1,3` to keep multiple options.
+The Console and the originating agent receive the same decision. A reply
+to an outdated set cannot replace a more recent selection. An ambiguous
+group request can prompt clarification, with no command executed.
+
 
 The Sketches destination groups manifest-complete records by one logical
 surface/window. Each option remains a separate image file with its state,

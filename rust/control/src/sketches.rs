@@ -192,7 +192,10 @@ impl SketchService {
                 }
                 reindex_sketch(tx,&item.id)?;
             }
-            bump_surface(tx,&repo,&surface)?;
+            let revision = bump_surface(tx,&repo,&surface)?;
+            if positions.len() == 3 {
+                crate::telegram::queue_sketch_set(tx, &batch, &surface, revision, &now)?;
+            }
             Ok(batch)
         });
         let committed_batch = match result {
@@ -355,48 +358,12 @@ impl SketchService {
         p: params::SketchActivate,
         caller: &Caller,
     ) -> Result<results::SketchActivationResult, ProtocolError> {
-        text_field("rationale", &p.rationale, 1, 2000)?;
-        if p.sketch_ids.len() > 64
-            || p.sketch_ids.iter().collect::<HashSet<_>>().len() != p.sketch_ids.len()
-        {
-            return Err(invalid(
-                "continuation IDs must be unique and contain at most 64 options",
-            ));
-        }
         let actor = caller.actor();
         let now = self.now()?;
-        let request = p.clone();
-        let actor_tx = actor.clone();
-        let time_tx = now.clone();
-        let revision=self.database.transaction(move |tx|{
-            crate::plan::lock_repository(tx, &request.repository_id)?;
-            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sketch_surfaces WHERE repository_id=$1 AND surface_id=$2)",crate::database::params![request.repository_id,request.surface_id],|r|r.get(0))?;
-            if !exists {return Err(invalid("surface has no manifest-complete mockups").into());}
-            let current=surface_revision(tx,&request.repository_id,&request.surface_id)?;
-            if current!=request.expected_revision {return Err(conflict("mockup history changed; refresh before saving this selection").into());}
-            for id in &request.sketch_ids {
-                validate_id(id,'s')?;
-                let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sketches WHERE repository_id=$1 AND surface_id=$2 AND sketch_id=$3 AND legacy=0)",crate::database::params![request.repository_id,request.surface_id,id],|r|r.get(0))?;
-                if !valid{return Err(invalid("only nonlegacy options from this surface and repository can become current").into());}
-            }
-            let next=bump_surface(tx,&request.repository_id,&request.surface_id)?;
-            tx.execute("INSERT INTO sketch_surface_activations(activation_id,repository_id,surface_id,revision,action,sketch_ids_json,rationale,actor,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",crate::database::params![ids::sketch_activation_id().map_err(id_error)?,request.repository_id,request.surface_id,next,activation_action_text(&request.action),json_text(&request.sketch_ids)?,request.rationale,actor_tx,time_tx])?;
-            for id in &request.sketch_ids {
-                let (revision,decision):(u32,String)=tx.query_row("SELECT decision_revision,decision FROM sketches WHERE sketch_id=$1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                if decision!="keep" {
-                    tx.execute("UPDATE sketches SET decision='keep',decision_revision=$2 WHERE sketch_id=$1",crate::database::params![id,revision+1])?;
-                    tx.execute("INSERT INTO sketch_decision_history VALUES($1,$2,'keep',$3,$4,$5)",crate::database::params![id,revision+1,request.rationale,actor_tx,time_tx])?;
-                }
-                reindex_sketch(tx,id)?;
-            }
-            Ok(next)
-        }).map_err(db_error)?;
-        self.add_message(
-            &p.repository_id,
-            "sketch.activation",
-            &p.surface_id,
-            "The current mockup selection changed",
-        )?;
+        let revision = self
+            .database
+            .transaction(|tx| Self::activate_in_transaction(tx, &p, &actor, &now))
+            .map_err(db_error)?;
         let current = self
             .resolve(params::SketchResolve {
                 repository_id: p.repository_id,
@@ -416,6 +383,99 @@ impl SketchService {
                 created_at: now,
             },
         })
+    }
+
+    // Both the Console and the installation bot change the continuation and
+    // notify the repository's agents in the same revision-checked transaction.
+    pub(crate) fn activate_in_transaction(
+        tx: &crate::database::Transaction<'_>,
+        p: &params::SketchActivate,
+        actor: &str,
+        now: &str,
+    ) -> Result<u32, DatabaseError> {
+        text_field("rationale", &p.rationale, 1, 2000)?;
+        if p.sketch_ids.len() > 64
+            || p.sketch_ids.iter().collect::<HashSet<_>>().len() != p.sketch_ids.len()
+        {
+            return Err(
+                invalid("continuation IDs must be unique and contain at most 64 options").into(),
+            );
+        }
+        crate::plan::lock_repository(tx, &p.repository_id)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sketch_surfaces WHERE repository_id=$1 AND surface_id=$2)",
+            crate::database::params![p.repository_id, p.surface_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(invalid("surface has no manifest-complete mockups").into());
+        }
+        let current = surface_revision(tx, &p.repository_id, &p.surface_id)?;
+        if current != p.expected_revision {
+            return Err(
+                conflict("mockup history changed; refresh before saving this selection").into(),
+            );
+        }
+        for id in &p.sketch_ids {
+            validate_id(id, 's')?;
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sketches
+                 WHERE repository_id=$1 AND surface_id=$2 AND sketch_id=$3 AND legacy=0)",
+                crate::database::params![p.repository_id, p.surface_id, id],
+                |r| r.get(0),
+            )?;
+            if !valid {
+                return Err(invalid(
+                    "only nonlegacy options from this surface and repository can become current",
+                )
+                .into());
+            }
+        }
+        let next = bump_surface(tx, &p.repository_id, &p.surface_id)?;
+        tx.execute(
+            "INSERT INTO sketch_surface_activations(
+                activation_id,repository_id,surface_id,revision,action,
+                sketch_ids_json,rationale,actor,created_at
+             ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            crate::database::params![
+                ids::sketch_activation_id().map_err(id_error)?,
+                p.repository_id,
+                p.surface_id,
+                next,
+                activation_action_text(&p.action),
+                json_text(&p.sketch_ids)?,
+                p.rationale,
+                actor,
+                now,
+            ],
+        )?;
+        for id in &p.sketch_ids {
+            let (revision, decision): (u32, String) = tx.query_row(
+                "SELECT decision_revision,decision FROM sketches WHERE sketch_id=$1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if decision != "keep" {
+                tx.execute(
+                    "UPDATE sketches SET decision='keep',decision_revision=$2 WHERE sketch_id=$1",
+                    crate::database::params![id, revision + 1],
+                )?;
+                tx.execute(
+                    "INSERT INTO sketch_decision_history VALUES($1,$2,'keep',$3,$4,$5)",
+                    crate::database::params![id, revision + 1, p.rationale, actor, now],
+                )?;
+            }
+            reindex_sketch(tx, id)?;
+        }
+        insert_message(
+            tx,
+            &p.repository_id,
+            "sketch.activation",
+            &p.surface_id,
+            "The current mockup selection changed",
+            now,
+        )?;
+        Ok(next)
     }
     pub fn description(
         &self,
@@ -513,13 +573,7 @@ impl SketchService {
             let sql=if record{"SELECT generation_record_path,generation_record_size,generation_record_sha256 FROM sketch_batches JOIN sketches USING(batch_id) WHERE sketches.repository_id=$1 AND sketch_id=$2"}else{"SELECT file_path,byte_size,sha256 FROM sketches WHERE repository_id=$1 AND sketch_id=$2"};
             c.query_row(sql,crate::database::params![repo,id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)? as u64,r.get::<_,String>(2)?))).map_err(DatabaseError::from)
         }}).map_err(db_error)?;
-        let bytes = read_file(&path, MAX_RECORD)?;
-        if bytes.len() as u64 != size || sha(&bytes) != digest {
-            return Err(ProtocolError::new(
-                ErrorCode::TestEvidenceTampered,
-                "sketch file changed",
-            ));
-        }
+        let bytes = verified_file(&path, size, &digest)?;
         let off = offset as usize;
         if off > bytes.len() {
             return Err(invalid("offset is beyond sketch"));
@@ -648,11 +702,65 @@ impl SketchService {
         p: params::AgentMessagePoll,
         kind: Option<&str>,
     ) -> Result<results::AgentMessageList, ProtocolError> {
-        let kind = kind.map(str::to_owned);
-        let repo = p.repository_id;
         let limit = p.limit.clamp(1, 100);
-        self.database.read(move|c|{ let mut st=c.prepare("SELECT message_id,repository_id,kind,subject_id,summary,created_at,claimed_by,acknowledged_at IS NOT NULL FROM agent_messages WHERE repository_id=$1 AND acknowledged_at IS NULL AND ($3::text IS NULL OR kind=$3) AND NOT EXISTS (SELECT 1 FROM review_reminders r JOIN review_policies p USING(repository_id,workstream_key) WHERE r.message_id=agent_messages.message_id AND (r.resolved=1 OR p.active=0)) ORDER BY created_at LIMIT $2")?; let rows=st.query_map(crate::database::params![repo,limit,kind],message_row)?.collect::<Result<Vec<_>,_>>()?; Ok(results::AgentMessageList{has_more:rows.len()==usize::from(limit),messages:rows}) }).map_err(db_error)
+        let now = self.now()?;
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS},
+                    CASE WHEN {expires} > {now} THEN m.claimed_by END,
+                    m.acknowledged_at IS NOT NULL
+               FROM agent_messages m
+              WHERE m.repository_id=$1 AND {PENDING_MESSAGE}
+                AND ($3::text IS NULL OR m.kind=$3)
+                AND ($4::text IS NULL OR ({created}, m.message_id COLLATE \"C\") > ({anchor}, $4))
+              ORDER BY {created}, m.message_id COLLATE \"C\" LIMIT $2",
+            expires = message_instant("m.claimed_until"),
+            now = message_instant("$6::text"),
+            created = message_instant("m.created_at"),
+            anchor = message_instant("$5::text"),
+        );
+        self.database
+            .read(|c| {
+                // The position is immutable. Acknowledging a message or retiring
+                // its review between calls must not erase the previous page's end.
+                let anchor = if let Some(id) = p.after_id.as_deref() {
+                    let bad_cursor = || {
+                        DatabaseError::Domain(invalid(
+                            "after_id must identify a message from this repository",
+                        ))
+                    };
+                    validate_id(id, 'q').map_err(|_| bad_cursor())?;
+                    Some(
+                        c.query_row(
+                            "SELECT created_at FROM agent_messages
+                              WHERE repository_id=$1 AND message_id=$2",
+                            crate::database::params![p.repository_id, id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .ok_or_else(bad_cursor)?,
+                    )
+                } else {
+                    None
+                };
+                let params = crate::database::params![
+                    p.repository_id,
+                    limit + 1,
+                    kind,
+                    p.after_id,
+                    anchor,
+                    now,
+                ];
+                let mut messages = c
+                    .prepare(&sql)?
+                    .query_map(params, message_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let has_more = messages.len() > usize::from(limit);
+                messages.truncate(usize::from(limit));
+                Ok(results::AgentMessageList { has_more, messages })
+            })
+            .map_err(db_error)
     }
+
     fn add_message(
         &self,
         repo: &str,
@@ -660,13 +768,10 @@ impl SketchService {
         subject: &str,
         summary: &str,
     ) -> Result<(), ProtocolError> {
-        let id = ids::agent_message_id().map_err(id_error)?;
         let now = self.now()?;
-        let repo = repo.to_owned();
-        let kind = kind.to_owned();
-        let subject = subject.to_owned();
-        let summary = summary.to_owned();
-        self.database.call(move|c|{c.execute("INSERT INTO agent_messages(message_id,repository_id,kind,subject_id,summary,created_at) VALUES($1,$2,$3,$4,$5,$6)",crate::database::params![id,repo,kind,subject,summary,now])?;Ok(())}).map_err(db_error)
+        self.database
+            .call(|c| insert_message(c, repo, kind, subject, summary, &now))
+            .map_err(db_error)
     }
     pub fn message_claim(
         &self,
@@ -674,20 +779,32 @@ impl SketchService {
         caller: &Caller,
     ) -> Result<results::AgentMessageMutation, ProtocolError> {
         let actor = caller.actor();
-        let now = self.now()?;
-        let until = (self.clock.now_utc() + time::Duration::minutes(10))
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(|e| {
-                ProtocolError::new(ErrorCode::InternalError, "cannot format message lease")
-                    .with_detail(e.to_string())
-            })?;
-        let repo = p.repository_id.clone();
-        let id = p.message_id.clone();
-        let actor2 = actor.clone();
-        let until2 = until.clone();
-        self.database.transaction(move|tx|{ let updated=tx.execute("UPDATE agent_messages SET claimed_by=$1,claimed_until=$2 WHERE repository_id=$3 AND message_id=$4 AND acknowledged_at IS NULL AND (claimed_until IS NULL OR claimed_until <= $5)",crate::database::params![actor2,until2,repo,id,now])?; if updated==0{return Err(DatabaseError::Domain(ProtocolError::new(ErrorCode::ConfigurationConflict,"message is already claimed or acknowledged")))} Ok(()) }).map_err(db_error)?;
-        self.message_by_id(&p.repository_id, &p.message_id)
+        let now = self.clock.now_utc();
+        let until = message_time(now + time::Duration::minutes(10))?;
+        let now = message_time(now)?;
+        let sql = format!(
+            "UPDATE agent_messages m SET claimed_by=$1, claimed_until=$2
+              WHERE m.repository_id=$3 AND m.message_id=$4 AND {PENDING_MESSAGE}
+                AND (m.claimed_until IS NULL OR {expires} <= {now})
+              RETURNING {MESSAGE_COLUMNS}, m.claimed_by, m.acknowledged_at IS NOT NULL",
+            expires = message_instant("m.claimed_until"),
+            now = message_instant("$5::text"),
+        );
+        self.database
+            .transaction(|tx| {
+                let params =
+                    crate::database::params![actor, until, p.repository_id, p.message_id, now];
+                let message = tx
+                    .query_row(&sql, params, message_row)
+                    .optional()?
+                    .ok_or_else(|| {
+                        DatabaseError::Domain(conflict("message is unavailable for claim"))
+                    })?;
+                Ok(results::AgentMessageMutation { message })
+            })
+            .map_err(db_error)
     }
+
     pub fn message_ack(
         &self,
         p: params::AgentMessageAck,
@@ -695,20 +812,55 @@ impl SketchService {
     ) -> Result<results::AgentMessageMutation, ProtocolError> {
         let actor = caller.actor();
         let now = self.now()?;
-        let repo = p.repository_id.clone();
-        let id = p.message_id.clone();
-        self.database.transaction(move|tx|{let updated=tx.execute("UPDATE agent_messages SET acknowledged_at=$4,acknowledged_by=$1 WHERE repository_id=$2 AND message_id=$3 AND acknowledged_at IS NULL AND claimed_by=$1 AND claimed_until>$4",crate::database::params![actor,repo,id,now])?; if updated==0{return Err(DatabaseError::Domain(ProtocolError::new(ErrorCode::PermissionDenied,"message is not claimed by this agent")))} Ok(())}).map_err(db_error)?;
-        self.message_by_id(&p.repository_id, &p.message_id)
+        let sql = format!(
+            "UPDATE agent_messages m SET acknowledged_at=$4, acknowledged_by=$1
+              WHERE m.repository_id=$2 AND m.message_id=$3 AND {PENDING_MESSAGE}
+                AND m.claimed_by=$1 AND {expires} > {now}
+              RETURNING {MESSAGE_COLUMNS}, m.claimed_by, m.acknowledged_at IS NOT NULL",
+            expires = message_instant("m.claimed_until"),
+            now = message_instant("$4::text"),
+        );
+        self.database
+            .transaction(|tx| {
+                let params = crate::database::params![actor, p.repository_id, p.message_id, now];
+                let message = tx
+                    .query_row(&sql, params, message_row)
+                    .optional()?
+                    .ok_or_else(|| {
+                        DatabaseError::Domain(ProtocolError::new(
+                            ErrorCode::PermissionDenied,
+                            "message is not available to this agent",
+                        ))
+                    })?;
+                Ok(results::AgentMessageMutation { message })
+            })
+            .map_err(db_error)
     }
-    fn message_by_id(
-        &self,
-        repo: &str,
-        id: &str,
-    ) -> Result<results::AgentMessageMutation, ProtocolError> {
-        let repo = repo.to_owned();
-        let id = id.to_owned();
-        self.database.read(move|c|{let row=c.query_row("SELECT message_id,repository_id,kind,subject_id,summary,created_at,claimed_by,acknowledged_at IS NOT NULL FROM agent_messages WHERE repository_id=$1 AND message_id=$2",crate::database::params![repo,id],message_row)?;Ok(results::AgentMessageMutation{message:row})}).map_err(db_error)
-    }
+}
+
+const MESSAGE_COLUMNS: &str =
+    "m.message_id,m.repository_id,m.kind,m.subject_id,m.summary,m.created_at";
+const PENDING_MESSAGE: &str = "m.acknowledged_at IS NULL AND NOT EXISTS (
+    SELECT 1 FROM review_reminders r
+    LEFT JOIN review_policies p USING (repository_id,workstream_key)
+    WHERE r.message_id=m.message_id AND
+        (r.repository_id<>m.repository_id OR r.resolved<>0 OR p.active IS DISTINCT FROM 1)
+)";
+
+// Stored RFC3339 timestamps have optional, variable-length fractions. PostgreSQL
+// rounds timestamptz to microseconds. Parse the whole second with its UTC offset
+// and add the exact decimal fraction separately. Only SQL expressions supplied
+// by this module enter the query text. All values remain bound parameters.
+fn message_instant(field: &str) -> String {
+    format!(
+        "(extract(epoch FROM regexp_replace({field}, '[.][0-9]+', '')::timestamptz)
+          + coalesce(substring({field} FROM '[.][0-9]+')::numeric, 0))"
+    )
+}
+
+fn message_time(now: time::OffsetDateTime) -> Result<String, ProtocolError> {
+    now.format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| ProtocolError::new(ErrorCode::InternalError, "cannot format message lease"))
 }
 
 const CONTEXT_COLUMNS: &str =
@@ -1187,6 +1339,30 @@ fn message_row(r: &crate::database::Row<'_>) -> crate::database::Result<results:
         acknowledged: r.get(7)?,
     })
 }
+fn insert_message(
+    c: &crate::database::Connection,
+    repo: &str,
+    kind: &str,
+    subject: &str,
+    summary: &str,
+    now: &str,
+) -> Result<(), DatabaseError> {
+    let id = ids::agent_message_id().map_err(id_error)?;
+    c.execute("INSERT INTO agent_messages(message_id,repository_id,kind,subject_id,summary,created_at) VALUES($1,$2,$3,$4,$5,$6)",crate::database::params![id,repo,kind,subject,summary,now])?;
+    Ok(())
+}
+
+pub(crate) fn verified_file(path: &str, size: u64, digest: &str) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = read_file(path, MAX_RECORD)?;
+    if bytes.len() as u64 != size || sha(&bytes) != digest {
+        return Err(ProtocolError::new(
+            ErrorCode::TestEvidenceTampered,
+            "sketch file changed",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read_file(path: &str, max: u64) -> Result<Vec<u8>, ProtocolError> {
     let p = Path::new(path);
     if !p.is_absolute() {
@@ -1253,12 +1429,12 @@ fn insert_fallback_task(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use devcoordinator2_api::ClientContext;
     use tempfile::tempdir;
 
-    fn config(root: &Path) -> Config {
+    pub(crate) fn config(root: &Path) -> Config {
         Config {
             socket_path: root.join("daemon.sock"),
             sandbox_bridge_dir: root.join("bridge"),
@@ -1279,7 +1455,7 @@ mod tests {
             codex_usage_sources: vec![],
         }
     }
-    fn manifest(description: &str) -> params::SketchManifest {
+    pub(crate) fn manifest(description: &str) -> params::SketchManifest {
         params::SketchManifest {
             surface_id: "controller-device".into(),
             surface_title: "Controller device".into(),

@@ -5568,6 +5568,12 @@ window.addEventListener('resize', () => {
   if (!composer || composer.hidden) return;
   openEvidenceComposer(undefined, false);
 });
+const viewServers = guard(async signal => {
+  const { mountServers } = await import('./servers.js');
+  if (signal.aborted) return;
+  return mountServers(main, { api: apiPage, esc, administrator: state.who?.administrator === true, signal });
+});
+
 const viewAgentHub = guard(async (signal) => {
   await import('./agent-hub.js');
   if (signal.aborted) return;
@@ -5623,6 +5629,7 @@ async function render(event) {
   main.classList.toggle('progress-page', view === 'progress' && !!arg);
   main.classList.toggle('performance-page', view === 'performance');
   main.classList.toggle('health-page', view === 'health');
+  main.classList.toggle('servers-page', view === 'servers');
   main.classList.toggle('storage-page', route.kind === 'global' && view === 'storage');
   main.classList.toggle('project-explorer-page', source);
   main.classList.toggle('tickets-page', view === 'requests');
@@ -5676,6 +5683,7 @@ async function render(event) {
   if (view === 'tests') return viewTests(arg || null);
   if (view === 'sketches') return viewSketches(arg, route.params.get('sketch'), route.params.get('set'));
   if (view === 'health') return viewHealth(arg);
+  if (view === 'servers') return viewServers(signal);
   if (view === 'storage') return storagePage.show(main, state.who?.administrator, signal);
   if (view === 'bugs') return viewBugs();
   if (view === 'requests') return window.DevCoordinatorTickets.mount(main, {api:(operation,params)=>api(operation,params,false),administrator:state.who?.administrator,signal});

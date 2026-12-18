@@ -63,6 +63,7 @@
   "destination_sketches": "Skisser",
   "destination_glossary": "Ordliste",
   "destination_tests": "Tester",
+  "destination_servers": "Servere",
   "destination_health": "Systemtilstand",
   "destination_bugs": "Feil",
   "destination_agent_hub": "Agentsenter",

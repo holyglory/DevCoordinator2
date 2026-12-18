@@ -916,6 +916,12 @@ journey. The typed registry is the schema authority:
 - `storage.cleanup.plan` binds exact identities, revisions, dependencies and
   effective policy. `storage.cleanup.start` executes that plan with an
   idempotency key. `storage.job.status|cancel` observe or cancel the operation.
+  For `configured_checkout_revalidation_required`, inspect the exact receipt
+  with `storage.artifact.get`, revalidate the same eligible artifact with a
+  fresh key and check the new result. For `git_owner_unknown`, verify the
+  configured root and enclosing registrations. Preserve `tracked_source`.
+  [Configured output](storage.md#configured-output-inside-a-git-checkout)
+  explains why an unrelated checkout's ignore rules cannot prove disposal.
   When a targeted revalidation fails with `artifact_changed` or
   `next_build_inputs_changed`, `storage.job.status` adds optional `recovery`
   guidance. Compare the exact artifact and follow the new steps in
@@ -1328,6 +1334,16 @@ conditional rules; absent metadata leaves those assignments unresolved. A
 successful response supplies a cache expiry for harnesses that need to retain
 the instruction while the Coordinator is temporarily unavailable.
 
+## Repository messages
+
+Use `agent.message.poll` with `repository_id` and optional `limit` (1–100).
+Start without `after_id`. While `has_more` is true, use the last `message_id`
+as the exclusive `after_id` in that repository. Begin each new pass without
+a cursor. Use `agent.message.claim` and `agent.message.ack` only for the
+assigned message. Both require `repository_id` and `message_id`. See
+[repository message delivery](project-automation-api.md#repository-message-delivery)
+for ordering, recovery, claim expiry and review completion.
+
 ## Agent hub
 
 The dedicated Agent hub uses `agent.hub.*` operations through CLI `call` and
@@ -1348,3 +1364,15 @@ and shared key metadata. Send that revision as `expected_revision` to
 with a new `name` (1–80 characters) to change its label, or
 `agent.hub.key.revoke` to invalidate both accepted values. A stale
 revision requires a fresh read before another change.
+
+
+## execution.*
+
+[Direct execution](execution-hosts.md) uses the administrator operations
+`execution.list`, `execution.configure`, `execution.tailscale`, `execution.submit`,
+`execution.status` and `execution.commit` through the CLI or MCP. The last three
+require a local non-root caller. The submitting account can read private
+result chunks with `execution.result` or download the verified archive with
+`execution-download`. The destination account uses `execution.broker` for
+local admission and recovery. No execution command travels in an SSH shell
+argument. The wire protocol carries the job over standard input.

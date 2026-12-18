@@ -1,0 +1,614 @@
+//! Exercise the real resident process and its stdio transport. The helper is
+//! another invocation of this test binary, so no shell or test host is needed.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use devcoordinator2_worker::{Demand, Job, Reply, Request, archive, digest_file};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use tempfile::{TempDir, tempdir};
+
+const BIN: &str = env!("CARGO_BIN_EXE_devcoordinator2-worker");
+const DEADLINE: Duration = Duration::from_secs(20);
+
+#[test]
+#[ignore = "launched by the worker inside a disposable test directory"]
+fn job_binary() {
+    let (root, mode): (PathBuf, String) =
+        serde_json::from_slice(&fs::read("tracked.json").unwrap()).unwrap();
+    let mut counter = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("starts"))
+        .unwrap();
+    writeln!(counter, "started").unwrap();
+    assert_eq!(
+        std::env::var_os("WORKER_NATIVE_FIXTURE").is_some(),
+        mode == "native"
+    );
+    if mode == "slow" {
+        let start = Instant::now();
+        while !root.join("ready").exists() {
+            assert!(start.elapsed() < DEADLINE);
+            sleep(Duration::from_millis(20));
+        }
+    }
+    println!("retained standard output");
+    eprintln!("retained standard error");
+    fs::create_dir("artifact").unwrap();
+    let mut data = vec![0; if mode == "slow" { (1 << 20) + 32 } else { 42 }];
+    getrandom::fill(&mut data).unwrap();
+    fs::write("artifact/output", &data).unwrap();
+    fs::write(root.join("expected"), data).unwrap();
+    #[cfg(unix)]
+    if mode == "native" {
+        std::os::unix::fs::symlink(root.join("tracked.json"), "artifact/link").unwrap();
+    }
+    if mode == "nonzero" {
+        std::process::exit(7);
+    }
+}
+
+struct Service(Child);
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+
+struct Session {
+    child: Child,
+    replies: BufReader<ChildStdout>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        self.child.wait().unwrap();
+    }
+}
+
+impl Session {
+    fn open(root: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .args(["rpc", "--root"])
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let replies = BufReader::new(child.stdout.take().unwrap());
+        Self { child, replies }
+    }
+
+    fn send(&mut self, request: Request) -> Reply {
+        let input = self.child.stdin.as_mut().unwrap();
+        serde_json::to_writer(&mut *input, &request).unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+        let mut line = Vec::new();
+        assert_ne!(self.replies.read_until(b'\n', &mut line).unwrap(), 0);
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    fn call(&mut self, request: Request) -> Reply {
+        let response = self.send(request);
+        assert_eq!(response.error, None);
+        response
+    }
+
+    fn await_phase(&mut self, job: &Job, phase: &str) -> Reply {
+        let start = Instant::now();
+        loop {
+            let status = self.call(Request::Status { id: job.id.clone() });
+            if status.phase == phase {
+                return status;
+            }
+            assert!(
+                start.elapsed() < DEADLINE,
+                "expected {phase}, saw {}",
+                status.phase
+            );
+            sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn submit(&mut self, job: &Job, bytes: &[u8]) {
+        self.call(Request::Begin { job: job.clone() });
+        self.call(write_chunk(job, 0, bytes));
+        self.call(Request::Submit { id: job.id.clone() });
+    }
+
+    fn read(&mut self, job: &Job, offset: u64) -> Vec<u8> {
+        let reply = self.call(Request::Read {
+            id: job.id.clone(),
+            offset,
+        });
+        let data = STANDARD.decode(reply.data).unwrap();
+        assert_eq!(reply.offset, offset + data.len() as u64);
+        data
+    }
+}
+
+fn write_chunk(job: &Job, offset: u64, bytes: &[u8]) -> Request {
+    Request::Write {
+        id: job.id.clone(),
+        offset,
+        data: STANDARD.encode(bytes),
+    }
+}
+
+fn start(root: &Path) -> (Service, Session) {
+    let service = Service(
+        Command::new(BIN)
+            .args(["serve", "--root"])
+            .arg(root)
+            .env("WORKER_NATIVE_FIXTURE", "private-test-value")
+            .spawn()
+            .unwrap(),
+    );
+    let mut session = Session::open(root);
+    let at = Instant::now();
+    loop {
+        if session.send(Request::Health).health.is_some() {
+            return (service, session);
+        }
+        assert!(at.elapsed() < DEADLINE, "worker did not start");
+        sleep(Duration::from_millis(25));
+        session = Session::open(root);
+    }
+}
+
+fn fixture(mode: &str) -> (TempDir, Job, Vec<u8>) {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let archive = root.join("source");
+    fs::write(
+        root.join("tracked.json"),
+        serde_json::to_vec(&(root, mode)).unwrap(),
+    )
+    .unwrap();
+    archive::pack(root, &["tracked.json".into()], &archive).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    let job = Job {
+        id: "job-1".into(),
+        origin: "remote-origin".into(),
+        project: "fixture".into(),
+        title: "Test command".into(),
+        command: vec![
+            std::env::current_exe().unwrap().to_str().unwrap().into(),
+            "--ignored".into(),
+            "--exact".into(),
+            "job_binary".into(),
+            "--nocapture".into(),
+        ],
+        native: false,
+        demand: Demand::default(),
+        outputs: vec!["artifact".into()],
+        source_sha256: digest_file(&archive).unwrap(),
+        source_bytes: bytes.len() as u64,
+        reservation_seconds: 0,
+    };
+    (temp, job, bytes)
+}
+
+fn verify(root: &Path, status: &Reply, bytes: &[u8]) -> serde_json::Value {
+    let path = root.join("received");
+    assert_eq!(status.result_bytes, bytes.len() as u64);
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(digest_file(&path).unwrap(), status.result_sha256);
+    let output = root.join("unpacked");
+    archive::unpack(&path, &output).unwrap();
+    if status.phase == "complete" {
+        assert!(
+            fs::read_to_string(output.join("stdout.log"))
+                .unwrap()
+                .contains("retained standard output")
+        );
+        assert!(
+            fs::read_to_string(output.join("stderr.log"))
+                .unwrap()
+                .contains("retained standard error")
+        );
+        assert!(
+            fs::read(output.join("outputs/artifact/output")).unwrap()
+                == fs::read(root.join("expected")).unwrap()
+        );
+    }
+    serde_json::from_slice(&fs::read(output.join("result.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn disconnected_transfers_worker_restart_and_verified_cleanup() {
+    let (temp, job, bytes) = fixture("slow");
+    let root = temp.path();
+    let (server, mut session) = start(root);
+    let identity = session.call(Request::Health).health.unwrap().worker_id;
+    assert!(
+        !Command::new(BIN)
+            .args(["serve", "--root"])
+            .arg(root)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    session.call(Request::Pause { paused: true });
+    session.call(Request::Begin { job: job.clone() });
+    let mut changed = job.clone();
+    changed.title.push('!');
+    assert_eq!(
+        session
+            .send(Request::Begin { job: changed })
+            .error
+            .as_deref(),
+        Some("different_job")
+    );
+    let mut corrupt = bytes.clone();
+    corrupt[0] ^= 1;
+    session.call(write_chunk(&job, 0, &corrupt));
+    assert_eq!(
+        session
+            .send(Request::Submit { id: job.id.clone() })
+            .error
+            .as_deref(),
+        Some("wrong_source_digest")
+    );
+    let prefix = bytes.len() / 2;
+    session.call(write_chunk(&job, 0, &bytes[..prefix]));
+    drop(session);
+    let mut stale = Session::open(root);
+    assert_eq!(
+        stale.call(Request::Begin { job: job.clone() }).offset,
+        prefix as u64
+    );
+    drop(server);
+    let (server, mut session) = start(root);
+    assert_eq!(
+        stale
+            .send(Request::Submit { id: job.id.clone() })
+            .error
+            .as_deref(),
+        Some("worker_restarted")
+    );
+    let health = session.call(Request::Health).health.unwrap();
+    assert_eq!(health.worker_id, identity);
+    assert!(!health.accepting);
+    assert_eq!(
+        session
+            .send(write_chunk(&job, 0, &corrupt))
+            .error
+            .as_deref(),
+        Some("different_chunk")
+    );
+    session.call(write_chunk(&job, prefix as u64, &bytes[prefix..]));
+    assert_eq!(
+        session.call(write_chunk(&job, 0, &bytes)).offset,
+        bytes.len() as u64
+    );
+    let submit = Request::Submit { id: job.id.clone() };
+    session.call(submit.clone());
+    session.call(submit.clone());
+    assert_eq!(
+        session.call(Request::Health).health.unwrap().queue[0].reason,
+        "paused"
+    );
+    session.call(Request::Pause { paused: false });
+    let at = Instant::now();
+    while !root.join("starts").exists() {
+        assert!(at.elapsed() < DEADLINE);
+        sleep(Duration::from_millis(25));
+    }
+    drop(session);
+    drop(server); // the process continues while the scheduler is gone
+    let (server, mut session) = start(root);
+    assert_eq!(session.call(submit.clone()).phase, "running");
+    session.call(Request::Pause { paused: true });
+    drop(session);
+    fs::write(root.join("ready"), b"").unwrap();
+    let mut caller = Session::open(root);
+    let status = caller.await_phase(&job, "complete");
+    assert_eq!(status.exit_code, Some(0));
+    assert!(status.result_bytes > 1 << 20);
+    assert_eq!(
+        caller
+            .send(Request::Ack {
+                id: job.id.clone(),
+                sha256: "wrong".into()
+            })
+            .error
+            .as_deref(),
+        Some("wrong_result_digest")
+    );
+    let mut received = caller.read(&job, 0);
+    assert_eq!(received.len(), 1 << 20);
+    drop(caller);
+    drop(server);
+    let (server, mut resumed) = start(root);
+    assert!(resumed.read(&job, 0) == received);
+    received.extend(resumed.read(&job, received.len() as u64));
+    let report = verify(root, &status, &received);
+    assert_eq!(report["exit_code"], 0);
+    let ack = Request::Ack {
+        id: job.id.clone(),
+        sha256: status.result_sha256,
+    };
+    assert_eq!(resumed.call(ack.clone()).phase, "released");
+    assert_eq!(
+        fs::read_dir(root.join("worker-data/jobs")).unwrap().count(),
+        0
+    );
+    drop(server);
+    let (_server, mut retry) = start(root);
+    assert_eq!(retry.call(ack).phase, "released");
+    assert_eq!(retry.call(submit).phase, "released");
+    assert_eq!(retry.call(Request::Begin { job }).phase, "released");
+    assert_eq!(
+        fs::read_to_string(root.join("starts")).unwrap(),
+        "started\n"
+    );
+    assert!(root.join("tracked.json").exists());
+}
+
+#[test]
+fn device_reservation_local_priority_and_nonzero_process_evidence() {
+    let (temp, mut job, bytes) = fixture("nonzero");
+    let root = temp.path();
+    let (_server, mut session) = start(root);
+    let health = session
+        .call(Request::Pause { paused: true })
+        .health
+        .unwrap();
+    job.origin = health.worker_id;
+    job.demand.exclusive.push("device:phone".into());
+    job.reservation_seconds = 30;
+    session.submit(&job, &bytes);
+    let health = session.call(Request::Health).health.unwrap();
+    assert_eq!(health.queue[0].reason, "device_unavailable");
+    fs::write(
+        root.join("worker-data/devices.json"),
+        r#"["phone","phone"]"#,
+    )
+    .unwrap();
+    session.await_phase(&job, "reserved");
+    let health = session.call(Request::Health).health.unwrap();
+    assert_eq!(health.devices, vec!["phone"]);
+    assert!(!root.join("starts").exists());
+    let commit = Request::Commit { id: job.id.clone() };
+    session.call(commit.clone());
+    session.call(commit);
+    let status = session.await_phase(&job, "complete");
+    let report = verify(root, &status, &session.read(&job, 0));
+    assert_eq!(report["exit_code"], 7);
+    assert_eq!(status.exit_code, Some(7));
+    assert_eq!(
+        fs::read_to_string(root.join("starts")).unwrap(),
+        "started\n"
+    );
+    session.call(Request::Ack {
+        id: job.id.clone(),
+        sha256: status.result_sha256,
+    });
+    job.id = "job-2".into();
+    job.reservation_seconds = 1;
+    session.submit(&job, &bytes);
+    let health = session.call(Request::Health).health.unwrap();
+    assert!(health.queue[0].demand.disk_mb > 0);
+    let expired = session.await_phase(&job, "failed");
+    assert_eq!(
+        session
+            .send(Request::Commit { id: job.id.clone() })
+            .error
+            .as_deref(),
+        Some("reservation_expired")
+    );
+    let other = tempdir().unwrap();
+    let report = verify(other.path(), &expired, &session.read(&job, 0));
+    assert_eq!(report["failure"], "reservation_expired");
+    assert_eq!(
+        fs::read_to_string(root.join("starts")).unwrap(),
+        "started\n"
+    );
+}
+
+fn crafted(path: &str, kind: tar::EntryType) -> Vec<u8> {
+    use flate2::{Compression, write::GzEncoder};
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+    header.set_mode(0o644);
+    header.set_size(0);
+    header.set_entry_type(kind);
+    header.set_cksum();
+    tar.append(&header, std::io::empty()).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[test]
+fn unsafe_sources_cannot_launch_or_write_outside_the_snapshot() {
+    use tar::EntryType;
+    for name in [
+        "../escape",
+        "/absolute",
+        "C:/file",
+        r"..\escape",
+        r"\\server\share",
+        "nested/../escape",
+        "nul.log",
+        "AUX",
+        "path:stream",
+        "path.",
+        "nested/./leaf",
+        "a//b",
+        "trailing ",
+        "COM1.ext",
+    ] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let input = root.join("input");
+        fs::write(&input, crafted(name, EntryType::Regular)).unwrap();
+        assert!(
+            archive::unpack(&input, &root.join("work")).is_err(),
+            "{name}"
+        );
+        assert!(!root.join("escape").exists());
+    }
+    for kind in [
+        EntryType::Symlink,
+        EntryType::Link,
+        EntryType::Fifo,
+        EntryType::Directory,
+    ] {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::write(&input, crafted("file", kind)).unwrap();
+        assert!(archive::unpack(&input, &temp.path().join("work")).is_err());
+    }
+    let (temp, mut job, _) = fixture("never");
+    let root = temp.path();
+    let (_server, mut session) = start(root);
+    let bytes = crafted("link", EntryType::Symlink);
+    fs::write(root.join("source"), &bytes).unwrap();
+    job.source_sha256 = digest_file(&root.join("source")).unwrap();
+    job.source_bytes = bytes.len() as u64;
+    session.submit(&job, &bytes);
+    let status = session.await_phase(&job, "failed");
+    assert_eq!(
+        verify(root, &status, &session.read(&job, 0))["failure"],
+        "invalid_source"
+    );
+    assert!(!root.join("starts").exists());
+    session.call(Request::Ack {
+        id: job.id,
+        sha256: status.result_sha256,
+    });
+}
+
+#[test]
+fn native_profile_and_rejected_outputs_keep_both_logs() {
+    let (temp, mut job, bytes) = fixture("native");
+    let root = temp.path();
+    let (_server, mut session) = start(root);
+    job.native = true;
+    #[cfg(not(unix))]
+    job.outputs.push("missing".into());
+    session.submit(&job, &bytes);
+    let status = session.await_phase(&job, "failed");
+    assert_eq!(status.exit_code, Some(0));
+    let report = verify(root, &status, &session.read(&job, 0));
+    assert_eq!(report["failure"], "output_collection_failed");
+    let unpacked = root.join("unpacked");
+    assert!(!unpacked.join("outputs/artifact/link").exists());
+    assert!(
+        fs::read_to_string(unpacked.join("stdout.log"))
+            .unwrap()
+            .contains("retained standard output")
+    );
+    assert!(
+        fs::read_to_string(unpacked.join("stderr.log"))
+            .unwrap()
+            .contains("retained standard error")
+    );
+}
+
+#[test]
+fn bounded_archive_metadata_and_declared_expansion_allow_normal_long_names() {
+    use flate2::{Compression, write::GzEncoder};
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let long = format!("file-{}", "x".repeat(110));
+    fs::write(root.join(&long), b"ok").unwrap();
+    archive::pack(root, std::slice::from_ref(&long), &root.join("valid")).unwrap();
+    archive::unpack_source(&root.join("valid"), &root.join("work"), 0).unwrap();
+    assert_eq!(fs::read(root.join("work").join(long)).unwrap(), b"ok");
+    for (index, kind) in [tar::EntryType::Regular, tar::EntryType::GNULongName]
+        .into_iter()
+        .enumerate()
+    {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_path("oversize").unwrap();
+        header.set_entry_type(kind);
+        header.set_size(1 << 30);
+        header.set_cksum();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(header.as_bytes()).unwrap();
+        let data = encoder.finish().unwrap();
+        let input = root.join("large");
+        let target = root.join(index.to_string());
+        fs::write(&input, data).unwrap();
+        let failure = archive::unpack_source(&input, &target, 0).unwrap_err();
+        assert_eq!(
+            failure.kind(),
+            if index == 0 {
+                std::io::ErrorKind::FileTooLarge
+            } else {
+                std::io::ErrorKind::InvalidData
+            }
+        );
+        assert!(!target.join("oversize").exists());
+    }
+}
+
+// A deterministic clock keeps the full three-minute policy observable without
+// driving the test host to saturation or waiting three real minutes.
+#[test]
+fn continuous_pressure_backfill_and_measurement_window() {
+    use devcoordinator2_worker::{Metrics, QueueItem, Scheduler};
+    let mut policy = Scheduler::default();
+    let mut sample = Metrics {
+        cores: 8,
+        cpu_percent: 25.,
+        memory_mb: 4096,
+        available_mb: 1024,
+        free_mb: 4096,
+        ..Default::default()
+    };
+    let job = |cores, local| QueueItem {
+        id: format!("job-{cores}"),
+        origin: "A".into(),
+        project: "test".into(),
+        title: "test".into(),
+        phase: "waiting".into(),
+        local,
+        reason: String::new(),
+        since: 0,
+        demand: Demand {
+            cores,
+            memory_mb: 128,
+            ..Default::default()
+        },
+    };
+    let mut rows = [job(4, false), job(7, true), job(2, true), job(2, false)];
+    rows[3].phase = "running".into();
+    rows[3].demand.cores = 4;
+    assert_eq!(policy.choose(5, &sample, &mut rows, true), Some(2));
+    rows[2].demand.memory_mb = 1100;
+    assert_eq!(policy.choose(7, &sample, &mut rows, true), None);
+    assert_eq!(policy.choose(16, &sample, &mut rows, true), Some(0));
+    assert_eq!(policy.choose(17, &sample, &mut rows, false), None);
+    sample.cpu_percent = 100.;
+    for t in (20..200).step_by(5) {
+        assert_eq!(policy.choose(t, &sample, &mut rows, true), Some(0));
+    }
+    assert_eq!(policy.choose(200, &sample, &mut rows, true), None);
+    assert_eq!(rows[0].reason, "sustained_cpu");
+    // A missing interval invalidates the last observed load. The larger
+    // local job can now use the full estimated capacity.
+    assert_eq!(policy.choose(230, &sample, &mut rows, true), Some(1));
+    sample.cpu_percent = 1.;
+    let mut rows = [job(1, false), job(1, true)];
+    rows[1].demand.quiet = true;
+    for t in [231, 244, 260] {
+        assert_eq!(policy.choose(t, &sample, &mut rows, true), None);
+        assert_eq!(rows[0].reason, "quiet_period");
+    }
+    assert_eq!(policy.choose(261, &sample, &mut rows, true), Some(1));
+    rows[1].phase = "reserved".into();
+    assert_eq!(policy.choose(262, &sample, &mut rows, true), None);
+    assert_eq!(rows[0].reason, "exclusive_measurement");
+}

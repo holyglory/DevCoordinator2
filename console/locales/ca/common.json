@@ -63,6 +63,7 @@
   "destination_sketches": "Esbossos",
   "destination_glossary": "Glossari",
   "destination_tests": "Proves",
+  "destination_servers": "Servidors",
   "destination_health": "Estat",
   "destination_bugs": "Errors",
   "destination_agent_hub": "Centre d’agents",

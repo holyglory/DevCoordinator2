@@ -71,6 +71,7 @@ pub struct ControlPlane {
     servers: ServerService,
     events: EventService,
     capacity: CapacityBroker,
+    execution: crate::execution::Execution,
     health: HealthService,
     incidents: crate::incidents::IncidentService,
     usage: UsageService,
@@ -149,6 +150,12 @@ impl ControlPlane {
         let incidents =
             crate::incidents::IncidentService::new(database.clone(), Arc::clone(&clock));
         let capacity = CapacityBroker::new(database.clone(), config.capacity_socket_path())?;
+        let execution = crate::execution::Execution::new(
+            database.clone(),
+            registry.clone(),
+            capacity.clone(),
+            &config.state_dir,
+        );
         let storage = crate::storage::StorageService::new(
             config.clone(),
             database.clone(),
@@ -213,7 +220,8 @@ impl ControlPlane {
             tests.docker_control(),
             Arc::clone(&clock),
         );
-        let telegram = TelegramService::from_config(&config, database.clone());
+        let telegram = TelegramService::from_config(&config, database.clone())
+            .with_sketch_events(events.clone());
         let persistent_agent =
             crate::persistent_agent::PersistentAgentService::new(database.clone())?;
         let agent_routing = crate::agent_routing::AgentRoutingService::new(database.clone())?;
@@ -302,6 +310,7 @@ impl ControlPlane {
             tickets,
             deployments,
             servers,
+            execution,
             events,
             capacity,
             health,
@@ -324,6 +333,10 @@ impl ControlPlane {
 
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    pub fn execution(&self) -> &crate::execution::Execution {
+        &self.execution
     }
 
     pub fn capacity(&self) -> &CapacityBroker {
@@ -1286,6 +1299,14 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     ProjectCheckoutRelocateCommit => self.registry.relocate_commit(params, caller);
     ProjectCheckoutRelocateCancel => self.registry.relocate_cancel(params, caller);
     ServerRegister => self.servers.register(params);
+    ExecutionList => self.execution.list();
+    ExecutionConfigure => self.execution.configure(params,caller);
+    ExecutionTailscale => self.execution.tailscale();
+    ExecutionSubmit => self.execution.submit(params,caller);
+    ExecutionCommit => self.execution.commit(&params.id,caller);
+    ExecutionStatus => self.execution.status(&params.id,caller);
+    ExecutionResult => self.execution.result(params,caller);
+    ExecutionBroker => self.execution.broker(params,caller);
     ServerList => self.servers.list(params);
     ServerStop => self.servers.stop(params);
     DeploymentList => self.deployments.list(params, caller);
@@ -2127,6 +2148,15 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
 }
 
 impl OperationExecutor for ControlPlane {
+    fn with_project_witness(
+        &self,
+        witness: crate::local_project::Witness,
+    ) -> Option<Arc<dyn OperationExecutor>> {
+        let mut request = self.clone();
+        request.deliveries.project_witness = Some(witness);
+        Some(Arc::new(request))
+    }
+
     fn prepare_admission(
         &self,
         operation: &str,
@@ -2167,8 +2197,21 @@ impl OperationExecutor for ControlPlane {
         caller: &Caller,
     ) -> Result<Value, ProtocolError> {
         let authorization = self.access.authorize(operation, &params, caller)?;
-        self.capture_usage_context(&authorization.params, caller);
+        // Usage capture can register a previously unknown path. For a private
+        // project, account only against the verified application's identity
+        // returned by delivery, never the path of a refused request.
+        let private_delivery = operation == "release.deliver_evidence"
+            && authorization.params["kind"] == "local-project";
+        if !private_delivery {
+            self.capture_usage_context(&authorization.params, caller);
+        }
         let result = self.dispatch_authorized(operation, authorization.params.clone(), caller)?;
+        if private_delivery {
+            self.capture_usage_context(
+                &serde_json::json!({"repository_id": result["repository_id"]}),
+                caller,
+            );
+        }
         // Only an actual native capability selects the alarm route; client names do not.
         if !caller.via_edge
             && !operation.starts_with("review.delivery.")
@@ -2622,6 +2665,8 @@ mod tests {
     use std::collections::HashSet;
     use tempfile::tempdir;
     use time::macros::datetime;
+
+    mod messages;
 
     fn config(root: &Path) -> Config {
         Config {

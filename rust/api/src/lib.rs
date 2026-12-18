@@ -14,6 +14,7 @@ pub mod configuration;
 #[doc(hidden)]
 pub mod cost_component;
 pub mod delivery;
+pub mod execution;
 pub mod glossary;
 pub mod incidents;
 pub mod outcomes;
@@ -902,6 +903,14 @@ operation_catalog! {
     ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt, Finite;
+    ExecutionList, "execution.list", "See directly registered destinations, observed capacity, queues and remote project names.", READ_SERVER_ADMIN, Protocol, ["execution_list"], params::Empty, execution::Inventory;
+    ExecutionTailscale, "execution.tailscale", "Browse Tailscale devices on demand without registering them.", READ_SERVER_ADMIN, Protocol, ["execution_tailscale"], params::Empty, execution::Devices;
+    ExecutionConfigure, "execution.configure", "Add or remove one direct SSH destination or pause remote admission without interrupting running work.", REVERSIBLE_SERVER_ADMIN, Protocol, ["execution_configure"], execution::Configure, execution::Inventory;
+    ExecutionSubmit, "execution.submit", "Submit a registered checkout snapshot and an argv to a selected destination. A reservation requires execution.commit.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["execution_submit"], execution::Submit, execution::Status, Finite;
+    ExecutionStatus, "execution.status", "Read the transfer, reservation, queue or completion state of one execution.", READ_SERVER_ADMIN, Protocol, ["execution_status"], execution::Reference, execution::Status;
+    ExecutionCommit, "execution.commit", "Start a held execution reservation before it expires.", REVERSIBLE_SERVER_ADMIN, Protocol, ["execution_commit"], execution::Reference, execution::Status;
+    ExecutionResult, "execution.result", "Read a private verified result archive from the originating account in bounded chunks.", READ_SERVER_ADMIN, Protocol, [], execution::Read, execution::ResultChunk;
+    ExecutionBroker, "execution.broker", "Coordinate incoming execution with local test capacity on the destination.", REVERSIBLE_SERVER_ADMIN, Protocol, [], execution::Broker, execution::Admission;
     ServerRegister, "server.register", "Adopt one systemd-supervised local listener into the server inventory.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, [], params::ServerRegister, results::ServerRow;
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
@@ -1000,7 +1009,7 @@ operation_catalog! {
     ReviewShow, "review.show", "Read bounded immutable review revisions.", READ_REPOSITORY_ADMIN, Protocol, ["review_show"], review::Show, review::Page;
     ReviewReceipt, "review.receipt", "Read one exact immutable structured review revision.", READ_REPOSITORY_ADMIN, Protocol, ["review_receipt"], review::Reference, review::Revision;
     ReleaseEvidence, "release.evidence", "Read an exact delivery receipt; qualification and verification time are server-derived.", READ_REPOSITORY_ADMIN, Protocol, ["release_evidence"], review::Reference, delivery::Receipt;
-    ReleaseDeliverEvidence, "release.deliver_evidence", "Create a server-derived delivery receipt from retained artifact proof; use a qualified receipt ID for the delivery clock.", APPEND_REPOSITORY_ADMIN, Protocol, ["release_deliver_evidence"], delivery::Deliver, delivery::Receipt;
+    ReleaseDeliverEvidence, "release.deliver_evidence", "Create a server-derived delivery receipt from retained artifact proof. Use a qualified receipt ID for the delivery clock. Local projects require the owner's local-project deliver command and a fresh complete release check.", APPEND_REPOSITORY_ADMIN, Protocol, ["release_deliver_evidence"], delivery::Deliver, delivery::Receipt;
     ReleaseEvidenceShow, "release.evidence_show", "Read bounded immutable delivery evidence receipts.", READ_REPOSITORY_ADMIN, Protocol, ["release_evidence_show"], delivery::Show, delivery::Page;
     DecisionSearch, "decision.search", "Search permanent repository decisions.", READ_REPOSITORY_VIEWER, Protocol, ["decision_search"], params::DecisionSearch, results::DecisionSearch;
     DecisionRecord, "decision.record", "Record a permanent repository decision.", APPEND_REPOSITORY_ADMIN, Protocol, ["decision_record"], params::DecisionRecord, results::DecisionRecorded;
@@ -1402,8 +1411,8 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 241);
-        assert_eq!(tools.len(), 211);
+        assert_eq!(OPERATIONS.len(), 249);
+        assert_eq!(tools.len(), 217);
         for (name, policy) in [
             ("test.capacity.preview", READ_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
@@ -1665,6 +1674,47 @@ mod tests {
         });
         let mut job: storage::Job = serde_json::from_value(prior).unwrap();
         check_terminal_cleanup_guidance(job.clone());
+        for reason in [
+            "git_owner_unknown",
+            "worktree_membership_changed",
+            "configured_checkout_revalidation_required",
+            "tracked_source",
+            "configured_root_identity_changed",
+            "revalidation_root_membership_changed",
+        ] {
+            let mut held = job.clone();
+            held.error_code = Some(reason.into());
+            held.receipts[0].code = held.error_code.clone();
+            held.populate_recovery();
+            let advice = held
+                .recovery
+                .as_ref()
+                .expect("specific Git or configured root hold");
+            assert!(!advice.retryable && !advice.waitable && advice.example.is_none());
+            assert_eq!(advice.reason, reason);
+            assert_eq!(
+                advice.options[0].operation.as_deref(),
+                Some("storage.artifact.get")
+            );
+            assert_eq!(advice.options[0].target.as_deref(), Some("sa-test"));
+            let detail = advice.options[0].prerequisites.join(" ");
+            if reason == "configured_checkout_revalidation_required" {
+                assert!(detail.contains("storage.revalidate") && detail.contains("new"));
+            }
+            held.receipts[0].removed_at_ms = Some(15);
+            held.populate_recovery();
+            assert!(
+                held.recovery.is_none(),
+                "must not replay a completed effect"
+            );
+            held.kind = "checkout_review".into();
+            held.receipts.clear();
+            held.populate_recovery();
+            assert!(
+                held.recovery.is_none(),
+                "must not advise storage checks for a checkout review"
+            );
+        }
         assert!(job.recovery.is_none());
         job.populate_recovery();
         let status = serde_json::to_value(&job).unwrap();
@@ -1744,6 +1794,36 @@ mod tests {
         job.plan_id = Some(plan.plan_id.clone());
         job.error_code = Some("cleanup_has_blocked_items".into());
         for (source, reason, operation) in [
+            (
+                Op::StorageCleanupStart,
+                "git_owner_unknown",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "worktree_membership_changed",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "tracked_source",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "configured_checkout_revalidation_required",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "revalidation_root_membership_changed",
+                Op::StorageArtifactGet,
+            ),
+            (
+                Op::StorageCleanupStart,
+                "configured_root_identity_changed",
+                Op::StorageArtifactGet,
+            ),
             (
                 Op::StorageCleanupStart,
                 "plan_expired",

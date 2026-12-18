@@ -24,6 +24,7 @@ window.DevCoordinatorNavigation = (() => {
   const hostDestinations = [
     { view: 'projects', href: '#/projects', label: 'common.projects_04e2a9' },
     { view: 'health', href: '#/health', label: 'common.destination_health' },
+    { view: 'servers', href: '#/servers', label: 'common.destination_servers' },
     { view: 'storage', href: '#/storage', label: 'shell.hostStorage' },
     { view: 'bugs', href: '#/bugs', label: 'common.destination_bugs' },
     { view: 'requests', href: '#/requests', label: 'shell.featureRequests' },
@@ -35,7 +36,7 @@ window.DevCoordinatorNavigation = (() => {
   const knownView = view => Object.hasOwn(labels, view);
   const ownRepository = view => knownView(view) && !sourceViews.has(view);
   const featureRoles = { progress: 'operator', usage: 'operator', performance: 'server-admin', tests: 'server-admin', sketches: 'server-admin' };
-  const adminOnly = view => ['storage', 'admin', 'agent-settings'].includes(view);
+  const adminOnly = view => ['storage', 'servers', 'admin', 'agent-settings'].includes(view);
 
   function visible(view, who, permissions) {
     if (who?.administrator) return true;

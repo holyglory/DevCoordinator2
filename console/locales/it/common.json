@@ -63,6 +63,7 @@
   "destination_sketches": "Bozzetti",
   "destination_glossary": "Glossario",
   "destination_tests": "Test",
+  "destination_servers": "Server",
   "destination_health": "Stato del sistema",
   "destination_bugs": "Errori",
   "destination_agent_hub": "Centro agenti",

@@ -1,0 +1,291 @@
+//! One portable regular-file format in both directions. Never call tar's
+//! general-purpose unpacker: links, special files and ownership have no place
+//! in a source snapshot or an exported result.
+use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use tar::{Archive, Builder, Header};
+
+pub fn valid_relative(path: &str) -> bool {
+    path.split('/').all(|part| {
+        if part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+            || part.chars().any(char::is_control)
+        {
+            return false;
+        }
+        // Device names are reserved even with an extension or an alternate
+        // spelling of the digit. Reject them on the sending side as well.
+        let name = part
+            .split('.')
+            .next()
+            .unwrap()
+            .trim_end()
+            .to_ascii_uppercase();
+        !matches!(
+            name.as_str(),
+            "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+        ) && !name
+            .strip_prefix("COM")
+            .or_else(|| name.strip_prefix("LPT"))
+            .is_some_and(|s| {
+                matches!(
+                    s,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    })
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid regular-file archive")
+}
+
+pub fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions and other reparse points.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+// For reads and writes, walk from the trusted private directory. No path
+// component supplied by an archive or by the task may redirect the walk.
+#[cfg(unix)]
+fn file_at(root: &Path, path: &str, create: Option<bool>) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+    use std::os::unix::fs::MetadataExt;
+    let common = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let directory = common | OFlags::DIRECTORY | OFlags::RDONLY;
+    let mut parent = open(root, directory, Mode::empty())?;
+    let mut parts = path.split('/');
+    let leaf = parts.next_back().ok_or_else(invalid)?;
+    for part in parts {
+        if create.is_some()
+            && let Err(error) = mkdirat(&parent, part, Mode::RWXU)
+            && error != rustix::io::Errno::EXIST
+        {
+            return Err(error.into());
+        }
+        parent = openat(&parent, part, directory, Mode::empty())?;
+    }
+    let (flags, mode) = match create {
+        Some(executable) => (
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            if executable {
+                Mode::RWXU
+            } else {
+                Mode::RUSR | Mode::WUSR
+            },
+        ),
+        None => (OFlags::RDONLY, Mode::empty()),
+    };
+    let file = File::from(openat(parent, leaf, common | flags, mode)?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn file_at(root: &Path, path: &str, create: Option<bool>) -> io::Result<File> {
+    let mut dir = root.to_path_buf();
+    let mut parts = path.split('/');
+    let leaf = parts.next_back().ok_or_else(invalid)?;
+    for part in parts {
+        dir.push(part);
+        if create.is_some()
+            && let Err(error) = fs::create_dir(&dir)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        let meta = dir.symlink_metadata()?;
+        if is_link(&meta) || !meta.is_dir() {
+            return Err(invalid());
+        }
+    }
+    let path = dir.join(leaf);
+    let mut options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options
+        .read(create.is_none())
+        .write(create.is_some())
+        .create_new(create.is_some())
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+/// Creates a fresh directory. On error the caller owns the partial directory
+/// and must not run or acknowledge anything from it.
+pub fn unpack(archive: &Path, destination: &Path) -> io::Result<()> {
+    // Complete logs can compress extremely well. Limit result extraction
+    // by actual storage, without applying the source snapshot ratio to logs.
+    unpack_with_budget(archive, destination, u64::MAX)
+}
+
+pub fn unpack_source(archive: &Path, destination: &Path, disk_mb: u64) -> io::Result<()> {
+    // Allow large ordinary trees and small highly compressible fixtures.
+    // A caller can reserve a larger footprint for unusually dense inputs.
+    let budget = archive
+        .metadata()?
+        .len()
+        .saturating_mul(256)
+        .saturating_add(64 << 20);
+    unpack_with_budget(
+        archive,
+        destination,
+        budget.max(disk_mb.saturating_mul(1 << 20)),
+    )
+}
+
+fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io::Result<()> {
+    let absolute = std::path::absolute(destination)?;
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    if let Some(disk) = disks
+        .list()
+        .iter()
+        .filter(|disk| absolute.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+    {
+        let free = disk.available_space();
+        budget = budget.min(free.saturating_sub((free / 10).min(256 << 20)));
+    }
+    let gzip = GzDecoder::new(BufReader::new(File::open(archive)?));
+    let mut tar = Archive::new(gzip);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(destination)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(destination)?;
+    // The automatic extension parser buffers complete GNU/PAX metadata
+    // records. Our packer uses only GNU long names. Bound them before reads.
+    let mut long_name = None;
+    for entry in tar.entries()?.raw(true) {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_gnu_longname() {
+            if long_name.is_some() || entry.size() > 32768 {
+                return Err(invalid());
+            }
+            let mut raw = Vec::new();
+            entry.read_to_end(&mut raw)?;
+            if raw.pop() != Some(0) {
+                return Err(invalid());
+            }
+            long_name = Some(raw);
+            continue;
+        }
+        let path = long_name
+            .take()
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or_else(|| entry.path_bytes());
+        let name = std::str::from_utf8(&path).map_err(|_| invalid())?;
+        if !kind.is_file() || !valid_relative(name) {
+            return Err(invalid());
+        }
+        // Include directory entries and filesystem block overhead, so an
+        // archive of empty files cannot consume an unlimited number of inodes.
+        let cost = entry.size().saturating_add(4096);
+        budget = budget
+            .checked_sub(cost)
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        let executable = entry.header().mode()? & 0o111 != 0;
+        let mut output = file_at(destination, name, Some(executable))?;
+        let size = entry.size();
+        if io::copy(&mut entry, &mut output)? != size {
+            return Err(invalid());
+        }
+    }
+    if long_name.is_some() {
+        return Err(invalid());
+    }
+    // tar stops at its first zero block. Finish validating gzip's checksum
+    // and the remaining tar padding, rejecting concatenated archives.
+    let mut decoder = tar.into_inner();
+    let mut padding = 0;
+    let mut buf = [0; 8192];
+    loop {
+        let count = decoder.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        if buf[..count].iter().any(|b| *b != 0) {
+            return Err(invalid());
+        }
+        padding += count;
+        if padding > 65536 {
+            return Err(invalid());
+        }
+    }
+    if padding < 512 || padding % 512 != 0 || !decoder.into_inner().fill_buf()?.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub fn append_file<W: Write>(
+    tar: &mut Builder<W>,
+    root: &Path,
+    path: &str,
+    name: &str,
+) -> io::Result<()> {
+    if !valid_relative(path) || !valid_relative(name) || is_link(&root.symlink_metadata()?) {
+        return Err(invalid());
+    }
+    let file = file_at(root, path, None)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    let mut header = Header::new_gnu();
+    header.set_mode(if executable { 0o700 } else { 0o600 });
+    header.set_size(meta.len());
+    header.set_cksum();
+    let mut reader = (&file).take(meta.len());
+    tar.append_data(&mut header, name, &mut reader)?;
+    if reader.limit() != 0 || file.metadata()?.len() != meta.len() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub fn pack(root: &Path, files: &[String], destination: &Path) -> io::Result<()> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.create_new(true).write(true).open(destination)?;
+    pack_to_writer(root, files, &file)?;
+    file.sync_all()
+}
+
+pub fn pack_to_writer<W: Write>(root: &Path, files: &[String], writer: W) -> io::Result<()> {
+    let mut tar = Builder::new(GzEncoder::new(writer, Compression::fast()));
+    for path in files {
+        append_file(&mut tar, root, path, path)?;
+    }
+    tar.into_inner()?.finish()?.flush()
+}

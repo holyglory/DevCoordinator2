@@ -1,4 +1,5 @@
 //! Native storage observation and exact-target mutations; no shell commands.
+mod configured;
 mod discovery;
 mod docker;
 mod docker_engine;
@@ -544,6 +545,8 @@ impl Backend for HostBackend {
                         }
                         baseline = Some(observed);
                     }
+                } else if generated_kind(r.artifact.kind) && r.artifact.group_id.is_some() {
+                    self.require_configured_proof(r, context)?;
                 } else if let Some(git) = git_root {
                     let git = context
                         .repositories
@@ -650,6 +653,42 @@ impl Backend for HostBackend {
         {
             return self.remove_checkout_target(r, target, context, job_id, attempted);
         }
+        #[cfg(target_os = "linux")]
+        if let Locator::Directory {
+            path,
+            device,
+            inode,
+            ..
+        } = &r.locator
+            && generated_kind(r.artifact.kind)
+            && (r.cargo_build.is_some()
+                || r.next_output_baseline.is_some()
+                || revalidate::adopted_generated(r, context)
+                || revalidate::adopted_cargo_target(r)
+                || revalidate::adopted_node_install(r))
+        {
+            return fs::remove_generated_tree(
+                path,
+                (*device, *inode),
+                r.directory_baseline,
+                attempted,
+                |identities| {
+                    #[cfg(test)]
+                    if let Some(change) = GENERATED_FINAL_CHECK.take() {
+                        change();
+                    }
+                    // This walk may take time. A Git add in any enclosing
+                    // checkout need not change a single observed file.
+                    if r.artifact.group_id.is_some() {
+                        self.require_configured_proof(r, context)?;
+                    }
+                    if processes_reference_with_identities(&r.private_aliases, identities)? {
+                        return Err(blocked("active_process"));
+                    }
+                    check_deadline(context)
+                },
+            );
+        }
         *attempted = true;
         match &r.locator {
             Locator::Directory {
@@ -685,28 +724,6 @@ impl Backend for HostBackend {
                         self.native_backup_root_identity(r, root, context)?,
                     )
                 } else {
-                    #[cfg(target_os = "linux")]
-                    if r.cargo_build.is_some()
-                        || r.next_output_baseline.is_some()
-                        || revalidate::adopted_generated(r, context)
-                        || revalidate::adopted_cargo_target(r)
-                        || revalidate::adopted_node_install(r)
-                    {
-                        return fs::remove_generated_tree(
-                            path,
-                            (*device, *inode),
-                            r.directory_baseline,
-                            |identities| {
-                                if processes_reference_with_identities(
-                                    &r.private_aliases,
-                                    identities,
-                                )? {
-                                    return Err(blocked("active_process"));
-                                }
-                                check_deadline(context)
-                            },
-                        );
-                    }
                     fs::remove_tree(
                         path,
                         (*device, *inode),
@@ -984,6 +1001,7 @@ impl HostBackend {
             retention_eligible: false,
             ignored_review: None,
             next_output_baseline: None,
+            configured_checkout: None,
             worktree_baseline: None,
             directory_baseline: None,
             cargo_build: None,
@@ -1069,6 +1087,7 @@ pub(crate) type CheckoutMutation = (&'static str, CheckoutStep, Box<dyn FnOnce()
 thread_local! {
     pub(crate) static WORKTREE_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static CHECKOUT_MUTATION: std::cell::RefCell<Option<CheckoutMutation>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static GENERATED_FINAL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

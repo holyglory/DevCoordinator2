@@ -25,6 +25,7 @@ use crate::platform::{
     Clock, HostClock, HostMonotonicClock, HostRandom, MonotonicClock, RandomSource,
 };
 
+mod incoming;
 mod observation;
 pub(crate) mod remote;
 use remote::{Decision, RemotePeer, Route};
@@ -194,6 +195,7 @@ enum SchedulingTurn {
 
 #[derive(Debug)]
 struct State {
+    incoming: BTreeMap<String, devcoordinator2_worker::QueueItem>,
     learned: u32,
     cap: Option<u32>,
     registered_runs: BTreeMap<String, u32>,
@@ -256,6 +258,7 @@ struct Grant {
 
 #[derive(Clone, Debug)]
 struct ActivePermit {
+    started: f64,
     run_id: String,
     leaf_id: String,
     remote: Option<Route>,
@@ -514,11 +517,13 @@ impl CapacityBroker {
                 "stored test capacity is invalid",
             ));
         }
+        let mut initial_state = State::new(learned, cap, logical_cpus);
+        initial_state.incoming = incoming::restore(&database)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 database,
                 socket_path,
-                state: Mutex::new(State::new(learned, cap, logical_cpus)),
+                state: Mutex::new(initial_state),
                 notify: Notify::new(),
                 clock,
                 monotonic,
@@ -674,7 +679,7 @@ impl CapacityBroker {
                 state.learned,
                 state.effective(),
                 state.cap,
-                saturating_u32(state.active.len()),
+                saturating_u32(state.active.len() + state.incoming.len()),
                 saturating_u32(state.waiting()),
                 state.paused,
                 state.remote_capacity(),
@@ -1162,14 +1167,15 @@ impl CapacityBroker {
         if requested.granted {
             return Ok(true);
         }
-        let conflict = state.reservations.iter().any(|(other_id, other)| {
-            *other_id != id
-                && (other.granted || *other_id < id)
-                && requested
-                    .claims
-                    .iter()
-                    .any(|left| other.claims.iter().any(|right| left.conflicts(right)))
-        });
+        let conflict = incoming::blocked_by_incoming(&state, &requested.claims)
+            || state.reservations.iter().any(|(other_id, other)| {
+                *other_id != id
+                    && (other.granted || *other_id < id)
+                    && requested
+                        .claims
+                        .iter()
+                        .any(|left| other.claims.iter().any(|right| left.conflicts(right)))
+            });
         if !conflict {
             state.reservations.get_mut(&id).unwrap().granted = true;
         }
@@ -1396,6 +1402,7 @@ impl State {
             cap,
             registered_runs: BTreeMap::new(),
             remote: remote::RemoteState::default(),
+            incoming: BTreeMap::new(),
             resources: BTreeMap::new(),
             reservations: BTreeMap::new(),
             queues: BTreeMap::new(),
@@ -1640,7 +1647,10 @@ impl State {
             if self.select_remote() {
                 continue;
             }
-            if self.local_active() >= self.effective() as usize {
+            if self.local_active() >= self.effective() as usize
+                || self.incoming.values().any(|i| i.demand.quiet)
+                || (!self.incoming.is_empty() && self.starting_cores(now) >= self.logical_cpus)
+            {
                 break;
             }
             let Some((run_id, paced_turn)) = self.next_run(now, remaining.take()) else {
@@ -1664,7 +1674,7 @@ impl State {
                 }
                 continue;
             }
-            self.grant(pending_id, paced_turn, random)?;
+            self.grant(pending_id, paced_turn, random, now)?;
         }
         Ok(())
     }
@@ -1674,6 +1684,7 @@ impl State {
         pending_id: u64,
         paced_turn: Option<PacedTurn>,
         random: &dyn RandomSource,
+        now: f64,
     ) -> Result<(), ProtocolError> {
         let permit_id = unique_permit_id(random, &self.active)?;
         let effective_capacity = self.effective();
@@ -1687,6 +1698,7 @@ impl State {
             self.active.insert(
                 permit_id,
                 ActivePermit {
+                    started: now,
                     run_id: pending.run_id.clone(),
                     leaf_id: pending.leaf_id.clone(),
                     remote: pending.remote,

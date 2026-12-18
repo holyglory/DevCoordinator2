@@ -106,6 +106,12 @@ pub fn validate_dev_coordinator_contract(
             "test.list",
             "test.capacity.*",
             "test.capacity.preview",
+            "execution.list",
+            "execution.submit",
+            "execution.status",
+            "execution.commit",
+            "execution.result",
+            "execution-download",
             "binding_digest",
             "queue_position",
             "wait_ms",
@@ -151,6 +157,10 @@ pub fn validate_dev_coordinator_contract(
             "storage.register",
             "inspect-registration",
             "storage.revalidate",
+            "storage.artifact.get",
+            "configured_checkout_revalidation_required",
+            "git_owner_unknown",
+            "tracked_source",
             "storage.scan",
             "storage.job.status",
             "scan_progress",
@@ -177,6 +187,12 @@ pub fn validate_dev_coordinator_contract(
             "active_revision",
             "pending_apply",
             "plan.overview",
+            "agent.message.poll",
+            "agent.message.claim",
+            "agent.message.ack",
+            "after_id",
+            "has_more",
+            "message_id",
             "decision.record",
             "decision.tail",
             "decision.search",
@@ -190,6 +206,9 @@ pub fn validate_dev_coordinator_contract(
             "independent_override",
             "source_repository_id",
             "expected_repository_id",
+            "expected_runtime_revision",
+            "local-project observe",
+            "local-project deliver",
         ],
         "dev-coordinator skill contract",
     )?;
@@ -233,6 +252,16 @@ pub fn validate_dev_coordinator_contract(
         lookup(&["schema"])?,
         &["Usage:", "OPERATION"],
         "schema help",
+    )?;
+    require_tokens(
+        lookup(&["local-project", "observe"])?,
+        &["--target", "--output"],
+        "owner observation help",
+    )?;
+    require_tokens(
+        lookup(&["local-project", "deliver"])?,
+        &["--params-file"],
+        "owner delivery help",
     )?;
     Ok(json!({
         "ok":true,"skill":"dev-coordinator","contract":"skills/dev-coordinator/SKILL.md",
@@ -292,10 +321,25 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "harness",
                 "repository_id",
                 "expected_repository_id",
+                "expected_runtime_revision",
                 "expected_revision",
                 "rules",
             ],
             &["repository_id", "revision", "rules", "capabilities"],
+        ),
+        "release.deliver_evidence" => (
+            &[
+                "kind",
+                "completion_file",
+                "verification_file",
+                "manifest_sha256",
+            ],
+            &[
+                "qualified",
+                "receipt_id",
+                "verification_sha256",
+                "completion_sha256",
+            ],
         ),
         "agent.instruction.current" => (
             &["repository_id"],
@@ -362,6 +406,10 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["artifact_id", "expected_revision", "idempotency_key"],
             &["job_id", "state"],
         ),
+        "storage.artifact.get" => (
+            &["artifact_id"],
+            &["artifact_id", "revision", "safety", "reasons"],
+        ),
         "storage.job.status" => (
             &["job_id"],
             &["job_id", "state", "receipts", "scan_progress", "recovery"],
@@ -374,6 +422,13 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["lease_id"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
         ),
+        "agent.message.poll" => (
+            &["repository_id", "limit", "after_id"],
+            &["messages", "has_more"],
+        ),
+        "agent.message.claim" | "agent.message.ack" => {
+            (&["repository_id", "message_id"], &["message"])
+        }
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.checkout.remove.job" => {
@@ -393,6 +448,33 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if name == "release.deliver_evidence" {
+        for side in ["inputSchema", "outputSchema"] {
+            if !observed[side]["$defs"]["Kind"]["enum"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "local-project"))
+            {
+                return Err(format!("{name} lacks local-project in {side}"));
+            }
+        }
+    }
+    if matches!(
+        name,
+        "agent.message.poll" | "agent.message.claim" | "agent.message.ack"
+    ) {
+        let message = &observed["outputSchema"]["$defs"]["AgentMessage"]["properties"];
+        for field in [
+            "message_id",
+            "repository_id",
+            "kind",
+            "claimed_by",
+            "acknowledged",
+        ] {
+            if message.get(field).is_none() {
+                return Err(format!("missing AgentMessage.{field} in {name}"));
             }
         }
     }
@@ -457,6 +539,19 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         }
     }
     if name == "storage.job.status" {
+        for (def, fields) in [
+            ("ItemReceipt", ["artifact_id", "code", "status"]),
+            ("RecoveryOption", ["operation", "target", "prerequisites"]),
+        ] {
+            for field in fields {
+                if observed["outputSchema"]["$defs"][def]["properties"]
+                    .get(field)
+                    .is_none()
+                {
+                    return Err(format!("missing {def}.{field} in {name}"));
+                }
+            }
+        }
         let progress = &observed["outputSchema"]["$defs"]["ScanProgress"]["properties"];
         for field in [
             "phase",
@@ -537,9 +632,13 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.scan",
     "storage.register",
     "storage.revalidate",
+    "storage.artifact.get",
     "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
+    "agent.message.poll",
+    "agent.message.claim",
+    "agent.message.ack",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
     "project.checkout.remove.job",
@@ -548,10 +647,18 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "agent.settings.get",
     "agent.settings.save",
     "agent.instruction.current",
+    "release.deliver_evidence",
 ];
 
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
-    let paths = [Vec::new(), vec!["call"], vec!["operations"], vec!["schema"]];
+    let paths = [
+        Vec::new(),
+        vec!["call"],
+        vec!["operations"],
+        vec!["schema"],
+        vec!["local-project", "observe"],
+        vec!["local-project", "deliver"],
+    ];
     let help = paths
         .into_iter()
         .map(|arguments| {
@@ -663,10 +770,22 @@ mod tests {
             ),
             (vec!["operations"], "Usage: operations --prefix".to_owned()),
             (vec!["schema"], "Usage: schema OPERATION".to_owned()),
+            (
+                vec!["local-project", "observe"],
+                "--target --output".to_owned(),
+            ),
+            (vec!["local-project", "deliver"], "--params-file".to_owned()),
         ];
         assert_eq!(
             validate_dev_coordinator_contract(root, &help).unwrap()["ok"],
             true
+        );
+        let mut missing = help.clone();
+        missing.pop();
+        assert!(
+            validate_dev_coordinator_contract(root, &missing)
+                .unwrap_err()
+                .contains("local-project deliver")
         );
         let mut missing = help.clone();
         missing
@@ -693,14 +812,18 @@ mod tests {
                 "deployment.status" => ("outputSchema", "route_component"),
                 "storage.register" => ("inputSchema", "expected_revision"),
                 "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
+                "storage.artifact.get" => ("inputSchema", "artifact_id"),
                 "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "agent.settings.get" => ("inputSchema", "include_repositories"),
                 "agent.settings.save" => ("inputSchema", "expected_repository_id"),
+                "release.deliver_evidence" => ("outputSchema", "qualified"),
                 "agent.instruction.current" => ("outputSchema", "assignments"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
+                "agent.message.poll" => ("inputSchema", "after_id"),
+                "agent.message.claim" | "agent.message.ack" => ("inputSchema", "message_id"),
                 "project.checkout.remove.job" => ("outputSchema", "targets"),
                 "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
                 _ => ("inputSchema", "atomic"),
@@ -723,7 +846,26 @@ mod tests {
                     .contains("differs")
             );
         }
+        let name = "release.deliver_evidence";
+        for side in ["inputSchema", "outputSchema"] {
+            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
+            schema[side]["$defs"]["Kind"]["enum"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|k| k != "local-project");
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains("local-project")
+            );
+        }
         for required in [
+            "agent.message.poll",
+            "agent.message.claim",
+            "agent.message.ack",
+            "after_id",
+            "has_more",
+            "message_id",
             "route_lease_conflict",
             "route_component",
             "route_withdrawal_reason",
@@ -732,6 +874,10 @@ mod tests {
             "storage.register",
             "inspect-registration",
             "storage.revalidate",
+            "storage.artifact.get",
+            "configured_checkout_revalidation_required",
+            "git_owner_unknown",
+            "tracked_source",
             "storage.job.status",
             "scan_progress",
             "steps_completed",
@@ -756,6 +902,9 @@ mod tests {
             "independent_override",
             "source_repository_id",
             "expected_repository_id",
+            "expected_runtime_revision",
+            "local-project observe",
+            "local-project deliver",
             "test.capacity.preview",
             "queue_position",
             "wait_ms",
@@ -800,11 +949,16 @@ mod tests {
             ("storage.job.status", "ScanProgress", "steps_completed"),
             ("storage.job.status", "ScanProgress", "last_success_at_ms"),
             ("storage.job.status", "ScanProgress", "retry_reason"),
+            ("storage.job.status", "ItemReceipt", "code"),
+            ("storage.job.status", "RecoveryOption", "target"),
             (
                 "project.checkout.remove.job",
                 "CheckoutResult",
                 "fully_removed",
             ),
+            ("agent.message.poll", "AgentMessage", "message_id"),
+            ("agent.message.claim", "AgentMessage", "claimed_by"),
+            ("agent.message.ack", "AgentMessage", "acknowledged"),
             ("project.checkout.remove.job", "Job", "receipts"),
             ("project.checkout.remove.job", "ItemReceipt", "space_change"),
         ] {

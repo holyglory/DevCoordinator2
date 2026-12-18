@@ -25,6 +25,13 @@ path = "src/bin/migrate_authority.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "devcoordinator2-local-project-fixture"
+path = "tests/fixtures/local_project.rs"
+required-features = ["test-fixtures"]
+test = false
+bench = false
+
 [features]
 test-fixtures = ["devcoordinator2-persistence/test-fixtures"]
 root-acceptance = ["test-fixtures"]
@@ -43,6 +50,7 @@ name = "test_lifecycle"
 required-features = ["test-fixtures"]
 
 [dependencies]
+devcoordinator2-worker = { path = "../worker" }
 base64.workspace = true
 clap.workspace = true
 devcoordinator2-api = { path = "../api" }
