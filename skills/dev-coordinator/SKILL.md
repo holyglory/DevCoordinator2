@@ -181,7 +181,13 @@ the required facts. Follow the returned job to completion. Current deployments
 stay protected even when stopped. For a verified legacy group, bind existing
 disposal authority through `storage.legacy.register`.
 
-Read `storage.job.status` for the terminal result and any recovery guidance.
+Use `event.wait` and `storage.job.status` to follow the same job through
+contention and restarts. On a running scan, `scan_progress` includes the
+phase, `steps_completed`, `last_success_at_ms` and an optional `retry_reason`.
+Counters can restart. A targeted check can run without scan counters.
+Compare slow progress with `test.capacity.get` and continue independent
+work. Do not duplicate the job or change capacity to get another turn.
+Read the terminal result, receipts and any recovery guidance.
 For `artifact_changed`, compare the current revision of the same artifact.
 For `next_build_inputs_changed`, check the output, source and build settings.
 Preserve local edits and scan that repository again with a fresh key. Register

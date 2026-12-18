@@ -149,6 +149,12 @@ pub fn validate_dev_coordinator_contract(
             "config.reload",
             "storage.*",
             "storage.revalidate",
+            "storage.scan",
+            "storage.job.status",
+            "scan_progress",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
             "storage.lease.set",
             "storage.lease.release",
             "artifact_revalidation_in_progress",
@@ -289,6 +295,18 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             ],
         ),
         "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
+        "storage.scan" => (
+            &["idempotency_key", "root", "repository_id"],
+            &["job_id", "state"],
+        ),
+        "storage.revalidate" => (
+            &["artifact_id", "expected_revision", "idempotency_key"],
+            &["job_id", "state"],
+        ),
+        "storage.job.status" => (
+            &["job_id"],
+            &["job_id", "state", "receipts", "scan_progress", "recovery"],
+        ),
         "storage.lease.set" => (
             &["artifact_ids", "lease_id", "duration_seconds"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
@@ -352,6 +370,19 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ] {
             if progress.get(field).is_none() {
                 return Err(format!("missing RefreshProgress.{field} in {name}"));
+            }
+        }
+    }
+    if name == "storage.job.status" {
+        let progress = &observed["outputSchema"]["$defs"]["ScanProgress"]["properties"];
+        for field in [
+            "phase",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
+        ] {
+            if progress.get(field).is_none() {
+                return Err(format!("missing ScanProgress.{field} in {name}"));
             }
         }
     }
@@ -420,6 +451,9 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "test.capacity.preview",
     "test.capacity.get",
     "test.status",
+    "storage.scan",
+    "storage.revalidate",
+    "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
     "storage.cleanup.plan",
@@ -570,6 +604,8 @@ mod tests {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
                 "deployment.start" => ("inputSchema", "component"),
                 "deployment.status" => ("outputSchema", "route_component"),
+                "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
+                "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
@@ -596,24 +632,18 @@ mod tests {
                     .contains("differs")
             );
         }
-        for name in ["deployment.status", "deployment.start"] {
-            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
-            schema["outputSchema"]["$defs"]["DeploymentReadiness"]["properties"]
-                .as_object_mut()
-                .unwrap()
-                .remove("route_withdrawal_reason")
-                .unwrap();
-            assert!(
-                check_recovery_schema(name, &schema)
-                    .unwrap_err()
-                    .contains("route_withdrawal_reason")
-            );
-        }
         for required in [
             "route_lease_conflict",
             "route_component",
             "route_withdrawal_reason",
             "restore-compose-route",
+            "storage.scan",
+            "storage.revalidate",
+            "storage.job.status",
+            "scan_progress",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
             "storage.lease.set",
             "storage.lease.release",
             "artifact_revalidation_in_progress",
@@ -640,12 +670,29 @@ mod tests {
                     .contains(required)
             );
         }
-        for (definition, field) in [
-            ("CheckoutResult", "fully_removed"),
-            ("Job", "receipts"),
-            ("ItemReceipt", "space_change"),
+        for (name, definition, field) in [
+            (
+                "deployment.status",
+                "DeploymentReadiness",
+                "route_withdrawal_reason",
+            ),
+            (
+                "deployment.start",
+                "DeploymentReadiness",
+                "route_withdrawal_reason",
+            ),
+            ("storage.job.status", "ScanProgress", "phase"),
+            ("storage.job.status", "ScanProgress", "steps_completed"),
+            ("storage.job.status", "ScanProgress", "last_success_at_ms"),
+            ("storage.job.status", "ScanProgress", "retry_reason"),
+            (
+                "project.checkout.remove.job",
+                "CheckoutResult",
+                "fully_removed",
+            ),
+            ("project.checkout.remove.job", "Job", "receipts"),
+            ("project.checkout.remove.job", "ItemReceipt", "space_change"),
         ] {
-            let name = "project.checkout.remove.job";
             let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
             schema["outputSchema"]["$defs"][definition]["properties"]
                 .as_object_mut()
