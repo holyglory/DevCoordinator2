@@ -84,7 +84,7 @@ pub(super) fn scan_job_for_test(
 }
 
 // A continuation is paced by the maintenance scheduler. Amortize admission
-// for cached entries without extending the wall-clock slice or holding a slot.
+// for cached entries without extending the wall-clock slice.
 const DISCOVERY_ENTRIES: usize = 4096;
 
 impl crate::maintenance::Job for ScanJob {
@@ -965,6 +965,8 @@ impl StorageService {
         let now = self.now_ms();
         let registration = if job.kind == "checkout_review" {
             self.capacity.register_checkout_review(&run, uid)
+        } else if matches!(job.kind.as_str(), "scan" | "revalidate") {
+            self.capacity.register_observation(&run, uid)
         } else if let Some(deadline) = deadline.filter(|deadline| *deadline > now) {
             self.capacity.register_expiring_cleanup(
                 &run,
@@ -1042,6 +1044,10 @@ impl StorageService {
                                             Err(error) => break Ok(Err(error)),
                                         },
                                     };
+                                    // Admission and shutdown can wake the same waiter.
+                                    if *shutdown.borrow() {
+                                        break Ok(Err(blocked("storage_scan_interrupted")));
+                                    }
                                     retry_events.borrow_and_update();
                                     let budget = if scan.checkout_review {
                                         let review = super::native::CheckoutReviewBudget::default();
@@ -1058,11 +1064,14 @@ impl StorageService {
                                         )
                                     };
                                     let reply = scheduler
-                                        .submit_async(scan.clone(), budget, continuation.clone())
+                                        .submit_paced(scan.clone(), budget, continuation.clone())
                                         .await;
                                     let retry_at = match reply {
-                                        Ok(reply) => match reply.status {
+                                        Ok((reply, due)) => match reply.status {
                                             crate::maintenance::JobStatus::Complete => {
+                                                if !*shutdown.borrow() {
+                                                    step_permit.finish_step();
+                                                }
                                                 break Ok(Ok(()));
                                             }
                                             crate::maintenance::JobStatus::Deferred {
@@ -1070,19 +1079,13 @@ impl StorageService {
                                             } => Some(not_before_ms),
                                             crate::maintenance::JobStatus::Continue { cursor } => {
                                                 continuation = Some(cursor);
-                                                // Keep the original permit only for an
-                                                // overdue review's bounded turn. Every
-                                                // step still goes through maintenance.
-                                                if scan.checkout_review
-                                                    && step_permit
-                                                        .wait_checkout_review_step(&mut shutdown)
-                                                        .await
-                                                {
-                                                    permit = Some(step_permit);
-                                                }
+                                                permit =
+                                                    step_permit.after_step(&mut shutdown).await;
                                                 continue;
                                             }
-                                            crate::maintenance::JobStatus::Retry { .. } => None,
+                                            crate::maintenance::JobStatus::Retry { .. } => {
+                                                Some(due)
+                                            }
                                             crate::maintenance::JobStatus::Failed { reason } => {
                                                 if let Some(error) = scan.take_terminal_error() {
                                                     break Ok(Err(error));
@@ -1946,6 +1949,7 @@ pub(super) fn system_caller() -> Caller {
 
 #[cfg(test)]
 mod tests {
+    mod observation_turns;
     mod scan_restart;
 
     use super::*;
