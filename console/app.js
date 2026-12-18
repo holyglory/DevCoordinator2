@@ -3757,7 +3757,7 @@ function toolOutcomeRows(data) {
     return `<p class="muted">${label}${count}</p>`;
   }
   const total = data.tools.outcomes.reduce((sum, row) => sum + row.count, 0);
-  const order = ['completed', 'failed', 'interrupted', 'rejected', 'unknown'];
+  const order = ['completed', 'failed', 'blocked', 'cancelled', 'incomplete', 'interrupted', 'rejected', 'unknown'];
   const rows = [...data.tools.outcomes].sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
   return `<div class="usage-outcomes">${rows.map((row) => `<div><span><i class="usage-outcome-${esc(row.outcome)}" aria-hidden="true"></i>${order.includes(row.outcome) ? usageMessage('tool_' + row.outcome) : esc(row.outcome)}</span><strong>${window.DevCoordinatorI18n.formatted('number', row.count)}</strong><span>${usageShare(total ? row.count / total * 100 : null)}</span></div>`).join('')}<div class="usage-outcome-total"><span><span data-i18n="usage.total_c9b3c3">Total</span></span><strong>${window.DevCoordinatorI18n.formatted('number', total)}</strong><span>${total ? window.DevCoordinatorI18n.formatted('percent', 1) : '—'}</span></div></div>`;
 }
