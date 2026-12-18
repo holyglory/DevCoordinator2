@@ -30,6 +30,7 @@ fn same_bound(current: &Record, bound: &Record) -> bool {
         && current.artifact.revision == bound.artifact.revision
         && current.update_sequence == bound.update_sequence
         && current.locator == bound.locator
+        && current.configured_checkout == bound.configured_checkout
         && current.fingerprint == bound.fingerprint
         && current.resource_key == bound.resource_key
 }

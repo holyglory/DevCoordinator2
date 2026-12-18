@@ -76,10 +76,15 @@ Cursor, Other and repository profiles only affect routing.
   surface revision from `resolve`; context, generation or review changes make
   stale writes fail without replacing the saved selection. Legacy rows remain
   readable through existing tools but can never become current.
-- Use `agent_message_poll`, `agent_message_claim`, and `agent_message_ack` for
-  repository-scoped sketch decisions and annotation notifications. Leave the
-  linked Plan task as the durable fallback when an agent cannot acknowledge a
-  message.
+- Use `agent.message.poll`, `agent.message.claim` and `agent.message.ack`
+  (MCP `agent_message_poll`, `agent_message_claim` and `agent_message_ack`)
+  for repository reminders, sketch decisions and annotation notifications.
+  Start each pass with the confirmed `repository_id` and no cursor. While
+  `has_more`, pass the last `message_id` as `after_id` in the same repository.
+  This cursor only positions the current pass. If it becomes invalid, restart
+  once without it and deduplicate by ID. Leave other agents' messages alone.
+  Claim an assigned pending message by ID and acknowledge it under your live
+  claim after handling delivery. Keep the linked Plan task as a durable fallback.
 - Use the Agent hub MCP tools for cross-repository agent communication. Register
   once per stable agent identity with the repository label and current subject,
   and save the returned token privately. The token stays valid until the
@@ -219,6 +224,14 @@ Compare slow progress with `test.capacity.get` and continue independent
 work. Do not duplicate the job or change capacity to get another turn.
 Read the terminal result, receipts and any recovery guidance.
 For `artifact_changed`, compare the current revision of the same artifact.
+For `configured_checkout_revalidation_required`, inspect the held receipt's
+artifact with `storage.artifact.get`. When the same generated directory, owner
+and disposal decision are confirmed, request a full `storage.revalidate` with
+its current revision and a fresh key. Review the result before making a new
+plan. For `git_owner_unknown` or changed membership, check the registered root
+and all enclosing Git checkouts. Observe the confirmed scope again after a
+move. Keep `tracked_source` intact even when another checkout ignores it.
+Never transfer approval or replay a blocked cleanup.
 For `next_build_inputs_changed`, check the output, source and build settings.
 Preserve local edits and scan that repository again with a fresh key. Register
 the current output only if it is proven rebuildable and the existing authority
@@ -705,10 +718,11 @@ escalation and validated `review.record` receipts. Act on reminders before
 unrelated work; after escalation complete the review or record an explicit user
 override without clearing the obligation. Native alarm capabilities register a
 leased `review.delivery` route automatically when the policy is used. Other
-clients receive existing agent messages through normal tool responses. Claim and
-acknowledge messages; `alarm_ack` acknowledges native alarm delivery only. Neither
-acknowledgement completes a review. No review worker or runtime work block is
-created.
+clients can receive a bounded reminder subset with normal tool responses.
+Check the full pending queue with the paging procedure above. Recheck the
+policy and latest receipt before acting. Acknowledge only your own deliveries.
+Neither message acknowledgement nor native `alarm_ack` completes a review.
+No review worker or runtime work block is created.
 
 Review **agent efficiency**. Read every `review.prepare` page, including any
 `pending_follow_up`. Preserve all activity categories and their measured

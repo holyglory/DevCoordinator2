@@ -425,23 +425,11 @@ impl HostBackend {
                     .find(|repository| &repository.id == id)
             })
             .ok_or_else(|| blocked("ownership_unknown"))?;
-        if let Some(git) = git {
-            if owner.root != git
-                || !context
-                    .worktrees
-                    .iter()
-                    .any(|(id, checkout)| id == &owner.id && path.starts_with(checkout))
-            {
-                return Err(blocked("git_owner_unknown"));
-            }
-        } else if context
-            .worktrees
-            .iter()
-            .any(|(_, checkout)| path.starts_with(checkout))
-        {
+        let proof = self.configured_proof(record, context)?;
+        if git.is_some_and(|git| git != owner.root || proof.is_none()) {
             return Err(blocked("git_owner_unknown"));
         }
-        Ok(hash(json(configured)?.as_bytes()))
+        Ok(hash(json(&(configured, proof))?.as_bytes()))
     }
 
     pub(super) fn revalidation_membership(
@@ -639,10 +627,23 @@ impl HostBackend {
             candidate.disposal_reason = record.disposal_reason.clone();
             candidate.ignored_review = record.ignored_review.clone();
             candidate.owner_deployment = record.owner_deployment.clone();
+            candidate.configured_checkout = record.configured_checkout.clone();
             if candidate.disposal_approved {
                 candidate
                     .blockers
                     .retain(|b| b != "disposal_not_authorized" && b != "ownership_unknown");
+            }
+            candidate.ancestor_keys = ancestors(&candidate)?;
+            if candidate.configured_checkout.is_none()
+                && adopted_generated(&candidate, &state.context)
+            {
+                candidate.configured_checkout =
+                    self.configured_proof(&candidate, &state.context)?;
+                if candidate.configured_checkout.is_some()
+                    && !record.same_configured_output(&candidate)
+                {
+                    return Err(blocked("activity_changed"));
+                }
             }
             self.validate(&candidate, &state.context, &[])?;
             if let Some(blocker) = candidate
@@ -652,7 +653,6 @@ impl HostBackend {
             {
                 return Err(blocked(blocker));
             }
-            candidate.ancestor_keys = ancestors(&candidate)?;
             state.candidate = Some(candidate);
             state.first = Some(measured);
             // Repeat the bounded walk; activity during observation is a failed

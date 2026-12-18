@@ -961,17 +961,48 @@ fn review_schedule_routes_escalates_and_only_valid_receipts_advance_it() {
             .unwrap()
             .escalated
     );
-    // Transport acknowledgements do not satisfy a review obligation.
-    fixture
-        .database
-        .call(|c| {
-            c.execute(
-                "UPDATE agent_messages SET acknowledged_at='1970-01-03T00:00:00Z'",
-                [],
-            )?;
-            Ok(())
-        })
+    // Transport acknowledgements do not satisfy a review obligation. Leave
+    // the second real reminder pending until a review receipt resolves both.
+    let inbox = crate::sketches::SketchService::with_clock(
+        &fixture.config,
+        fixture.database.clone(),
+        std::sync::Arc::new(crate::automation_test_support::FixtureClock),
+    );
+    let caller =
+        crate::access::Caller::from_client(1, 1000, 1000, Default::default(), None).unwrap();
+    let pending = |after_id| {
+        inbox
+            .message_poll(devcoordinator2_api::params::AgentMessagePoll {
+                repository_id: "project-alpha".into(),
+                after_id,
+                limit: 1,
+            })
+            .unwrap()
+    };
+    let first = pending(None);
+    assert!(first.has_more);
+    let message_id = first.messages[0].message_id.clone();
+    inbox
+        .message_claim(
+            devcoordinator2_api::params::AgentMessageClaim {
+                repository_id: "project-alpha".into(),
+                message_id: message_id.clone(),
+            },
+            &caller,
+        )
         .unwrap();
+    inbox
+        .message_ack(
+            devcoordinator2_api::params::AgentMessageAck {
+                repository_id: "project-alpha".into(),
+                message_id: message_id.clone(),
+            },
+            &caller,
+        )
+        .unwrap();
+    let second = pending(Some(message_id));
+    assert_eq!(second.messages.len(), 1);
+    assert!(!second.has_more);
     assert!(
         fixture
             .service
@@ -993,6 +1024,7 @@ fn review_schedule_routes_escalates_and_only_valid_receipts_advance_it() {
     assert!(!after.due);
     assert_eq!(after.last_completed_receipt, Some(receipt.reference));
     assert_eq!(after.window_start_ms, START + WEEK);
+    assert!(pending(None).messages.is_empty());
     fixture
         .service
         .review_reminders(&events, START + WEEK)
@@ -1020,6 +1052,7 @@ fn review_schedule_routes_escalates_and_only_valid_receipts_advance_it() {
         .review_reminders(&events, START + WEEK)
         .unwrap();
     assert_eq!(remaining(), 0);
+    assert!(pending(Some(second.messages[0].message_id.clone())).has_more);
     let emitted = count();
     fixture
         .service

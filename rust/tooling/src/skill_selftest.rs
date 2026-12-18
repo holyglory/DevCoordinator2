@@ -151,6 +151,10 @@ pub fn validate_dev_coordinator_contract(
             "storage.register",
             "inspect-registration",
             "storage.revalidate",
+            "storage.artifact.get",
+            "configured_checkout_revalidation_required",
+            "git_owner_unknown",
+            "tracked_source",
             "storage.scan",
             "storage.job.status",
             "scan_progress",
@@ -177,6 +181,12 @@ pub fn validate_dev_coordinator_contract(
             "active_revision",
             "pending_apply",
             "plan.overview",
+            "agent.message.poll",
+            "agent.message.claim",
+            "agent.message.ack",
+            "after_id",
+            "has_more",
+            "message_id",
             "decision.record",
             "decision.tail",
             "decision.search",
@@ -390,6 +400,10 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["artifact_id", "expected_revision", "idempotency_key"],
             &["job_id", "state"],
         ),
+        "storage.artifact.get" => (
+            &["artifact_id"],
+            &["artifact_id", "revision", "safety", "reasons"],
+        ),
         "storage.job.status" => (
             &["job_id"],
             &["job_id", "state", "receipts", "scan_progress", "recovery"],
@@ -402,6 +416,13 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["lease_id"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
         ),
+        "agent.message.poll" => (
+            &["repository_id", "limit", "after_id"],
+            &["messages", "has_more"],
+        ),
+        "agent.message.claim" | "agent.message.ack" => {
+            (&["repository_id", "message_id"], &["message"])
+        }
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.checkout.remove.job" => {
@@ -431,6 +452,23 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 .is_some_and(|kinds| kinds.iter().any(|kind| kind == "local-project"))
             {
                 return Err(format!("{name} lacks local-project in {side}"));
+            }
+        }
+    }
+    if matches!(
+        name,
+        "agent.message.poll" | "agent.message.claim" | "agent.message.ack"
+    ) {
+        let message = &observed["outputSchema"]["$defs"]["AgentMessage"]["properties"];
+        for field in [
+            "message_id",
+            "repository_id",
+            "kind",
+            "claimed_by",
+            "acknowledged",
+        ] {
+            if message.get(field).is_none() {
+                return Err(format!("missing AgentMessage.{field} in {name}"));
             }
         }
     }
@@ -495,6 +533,19 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         }
     }
     if name == "storage.job.status" {
+        for (def, fields) in [
+            ("ItemReceipt", ["artifact_id", "code", "status"]),
+            ("RecoveryOption", ["operation", "target", "prerequisites"]),
+        ] {
+            for field in fields {
+                if observed["outputSchema"]["$defs"][def]["properties"]
+                    .get(field)
+                    .is_none()
+                {
+                    return Err(format!("missing {def}.{field} in {name}"));
+                }
+            }
+        }
         let progress = &observed["outputSchema"]["$defs"]["ScanProgress"]["properties"];
         for field in [
             "phase",
@@ -575,9 +626,13 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.scan",
     "storage.register",
     "storage.revalidate",
+    "storage.artifact.get",
     "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
+    "agent.message.poll",
+    "agent.message.claim",
+    "agent.message.ack",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
     "project.checkout.remove.job",
@@ -751,6 +806,7 @@ mod tests {
                 "deployment.status" => ("outputSchema", "route_component"),
                 "storage.register" => ("inputSchema", "expected_revision"),
                 "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
+                "storage.artifact.get" => ("inputSchema", "artifact_id"),
                 "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "agent.settings.get" => ("inputSchema", "include_repositories"),
@@ -760,6 +816,8 @@ mod tests {
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
+                "agent.message.poll" => ("inputSchema", "after_id"),
+                "agent.message.claim" | "agent.message.ack" => ("inputSchema", "message_id"),
                 "project.checkout.remove.job" => ("outputSchema", "targets"),
                 "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
                 _ => ("inputSchema", "atomic"),
@@ -796,6 +854,12 @@ mod tests {
             );
         }
         for required in [
+            "agent.message.poll",
+            "agent.message.claim",
+            "agent.message.ack",
+            "after_id",
+            "has_more",
+            "message_id",
             "route_lease_conflict",
             "route_component",
             "route_withdrawal_reason",
@@ -804,6 +868,10 @@ mod tests {
             "storage.register",
             "inspect-registration",
             "storage.revalidate",
+            "storage.artifact.get",
+            "configured_checkout_revalidation_required",
+            "git_owner_unknown",
+            "tracked_source",
             "storage.job.status",
             "scan_progress",
             "steps_completed",
@@ -875,11 +943,16 @@ mod tests {
             ("storage.job.status", "ScanProgress", "steps_completed"),
             ("storage.job.status", "ScanProgress", "last_success_at_ms"),
             ("storage.job.status", "ScanProgress", "retry_reason"),
+            ("storage.job.status", "ItemReceipt", "code"),
+            ("storage.job.status", "RecoveryOption", "target"),
             (
                 "project.checkout.remove.job",
                 "CheckoutResult",
                 "fully_removed",
             ),
+            ("agent.message.poll", "AgentMessage", "message_id"),
+            ("agent.message.claim", "AgentMessage", "claimed_by"),
+            ("agent.message.ack", "AgentMessage", "acknowledged"),
             ("project.checkout.remove.job", "Job", "receipts"),
             ("project.checkout.remove.job", "ItemReceipt", "space_change"),
         ] {
