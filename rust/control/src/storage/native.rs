@@ -126,6 +126,20 @@ pub trait Backend: Send + Sync {
         selected: &[String],
         job_id: &str,
     ) -> Result<(), ProtocolError>;
+    /// Set `attempted` before an effect can occur. A durable intent does not
+    /// imply that the last native checks allowed the first unlink. Providers
+    /// without a finer boundary retain the conservative original behavior.
+    fn remove_with_progress(
+        &self,
+        record: &Record,
+        context: &Context,
+        selected: &[String],
+        job_id: &str,
+        attempted: &mut bool,
+    ) -> Result<(), ProtocolError> {
+        *attempted = true;
+        self.remove(record, context, selected, job_id)
+    }
     /// Used only after a durable mutation intent exists, including restart.
     fn absent(&self, record: &Record, context: &Context) -> Result<bool, ProtocolError>;
     fn absent_checkouts(
@@ -613,11 +627,30 @@ impl Backend for HostBackend {
         selected: &[String],
         job_id: &str,
     ) -> Result<(), ProtocolError> {
+        let mut attempted = false;
+        self.remove_with_progress(r, context, selected, job_id, &mut attempted)
+    }
+
+    fn remove_with_progress(
+        &self,
+        r: &Record,
+        context: &Context,
+        selected: &[String],
+        job_id: &str,
+        attempted: &mut bool,
+    ) -> Result<(), ProtocolError> {
         if r.cargo_build.as_ref().is_some_and(|b| b.retained()) {
             return Err(blocked("retained_release"));
         }
         self.validate(r, context, selected)?;
         check_deadline(context)?;
+        if matches!(r.locator, Locator::Directory { .. })
+            && r.artifact.kind == api::Kind::Worktree
+            && let Some(target) = context.checkout_removals.get(&r.artifact.artifact_id)
+        {
+            return self.remove_checkout_target(r, target, context, job_id, attempted);
+        }
+        *attempted = true;
         match &r.locator {
             Locator::Directory {
                 path,
@@ -627,9 +660,6 @@ impl Backend for HostBackend {
                 git_root,
             } => {
                 if r.artifact.kind == api::Kind::Worktree {
-                    if let Some(target) = context.checkout_removals.get(&r.artifact.artifact_id) {
-                        return self.remove_checkout_target(r, target, context, job_id);
-                    }
                     let git = git_root
                         .as_deref()
                         .ok_or_else(|| blocked("git_owner_unknown"))?;
@@ -1026,8 +1056,28 @@ pub(super) fn git_bytes_with_stderr(
 }
 
 #[cfg(test)]
+#[derive(PartialEq)]
+pub(crate) enum CheckoutStep {
+    FinalCheck,
+    FilesRemoved,
+}
+
+#[cfg(test)]
+pub(crate) type CheckoutMutation = (&'static str, CheckoutStep, Box<dyn FnOnce()>);
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static WORKTREE_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static CHECKOUT_MUTATION: std::cell::RefCell<Option<CheckoutMutation>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn checkout_step(target: &BoundCheckout, step: CheckoutStep) {
+    if let Some((_, _, change)) = CHECKOUT_MUTATION.with_borrow_mut(|hook| {
+        hook.take_if(|(id, at, _)| *id == target.binding.worktree_id && *at == step)
+    }) {
+        change();
+    }
 }
 
 pub(super) fn git_worktree_bytes(root: &Path, context: &Context) -> Result<Vec<u8>, ProtocolError> {

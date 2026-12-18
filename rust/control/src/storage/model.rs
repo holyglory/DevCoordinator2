@@ -195,6 +195,9 @@ pub struct Context {
     pub(crate) checkout_removals: BTreeMap<String, super::lifecycle::BoundCheckout>,
     /// Reviewed siblings cannot be counted on to retain each other's history.
     pub(crate) checkout_selection: BTreeSet<PathBuf>,
+    /// Only considered for a local, non-atomic linked review. Issuance
+    /// and execution each require a proven safe original selection.
+    pub(crate) checkout_peer_advances: bool,
     /// Earlier exact removals proved by this job's durable item receipts.
     pub(crate) checkout_removed: BTreeSet<String>,
     pub(crate) checkout_sampled_at: Option<std::time::Instant>,
