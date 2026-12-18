@@ -648,11 +648,65 @@ impl SketchService {
         p: params::AgentMessagePoll,
         kind: Option<&str>,
     ) -> Result<results::AgentMessageList, ProtocolError> {
-        let kind = kind.map(str::to_owned);
-        let repo = p.repository_id;
         let limit = p.limit.clamp(1, 100);
-        self.database.read(move|c|{ let mut st=c.prepare("SELECT message_id,repository_id,kind,subject_id,summary,created_at,claimed_by,acknowledged_at IS NOT NULL FROM agent_messages WHERE repository_id=$1 AND acknowledged_at IS NULL AND ($3::text IS NULL OR kind=$3) AND NOT EXISTS (SELECT 1 FROM review_reminders r JOIN review_policies p USING(repository_id,workstream_key) WHERE r.message_id=agent_messages.message_id AND (r.resolved=1 OR p.active=0)) ORDER BY created_at LIMIT $2")?; let rows=st.query_map(crate::database::params![repo,limit,kind],message_row)?.collect::<Result<Vec<_>,_>>()?; Ok(results::AgentMessageList{has_more:rows.len()==usize::from(limit),messages:rows}) }).map_err(db_error)
+        let now = self.now()?;
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS},
+                    CASE WHEN {expires} > {now} THEN m.claimed_by END,
+                    m.acknowledged_at IS NOT NULL
+               FROM agent_messages m
+              WHERE m.repository_id=$1 AND {PENDING_MESSAGE}
+                AND ($3::text IS NULL OR m.kind=$3)
+                AND ($4::text IS NULL OR ({created}, m.message_id COLLATE \"C\") > ({anchor}, $4))
+              ORDER BY {created}, m.message_id COLLATE \"C\" LIMIT $2",
+            expires = message_instant("m.claimed_until"),
+            now = message_instant("$6::text"),
+            created = message_instant("m.created_at"),
+            anchor = message_instant("$5::text"),
+        );
+        self.database
+            .read(|c| {
+                // The position is immutable. Acknowledging a message or retiring
+                // its review between calls must not erase the previous page's end.
+                let anchor = if let Some(id) = p.after_id.as_deref() {
+                    let bad_cursor = || {
+                        DatabaseError::Domain(invalid(
+                            "after_id must identify a message from this repository",
+                        ))
+                    };
+                    validate_id(id, 'q').map_err(|_| bad_cursor())?;
+                    Some(
+                        c.query_row(
+                            "SELECT created_at FROM agent_messages
+                              WHERE repository_id=$1 AND message_id=$2",
+                            crate::database::params![p.repository_id, id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .ok_or_else(bad_cursor)?,
+                    )
+                } else {
+                    None
+                };
+                let params = crate::database::params![
+                    p.repository_id,
+                    limit + 1,
+                    kind,
+                    p.after_id,
+                    anchor,
+                    now,
+                ];
+                let mut messages = c
+                    .prepare(&sql)?
+                    .query_map(params, message_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let has_more = messages.len() > usize::from(limit);
+                messages.truncate(usize::from(limit));
+                Ok(results::AgentMessageList { has_more, messages })
+            })
+            .map_err(db_error)
     }
+
     fn add_message(
         &self,
         repo: &str,
@@ -674,20 +728,32 @@ impl SketchService {
         caller: &Caller,
     ) -> Result<results::AgentMessageMutation, ProtocolError> {
         let actor = caller.actor();
-        let now = self.now()?;
-        let until = (self.clock.now_utc() + time::Duration::minutes(10))
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(|e| {
-                ProtocolError::new(ErrorCode::InternalError, "cannot format message lease")
-                    .with_detail(e.to_string())
-            })?;
-        let repo = p.repository_id.clone();
-        let id = p.message_id.clone();
-        let actor2 = actor.clone();
-        let until2 = until.clone();
-        self.database.transaction(move|tx|{ let updated=tx.execute("UPDATE agent_messages SET claimed_by=$1,claimed_until=$2 WHERE repository_id=$3 AND message_id=$4 AND acknowledged_at IS NULL AND (claimed_until IS NULL OR claimed_until <= $5)",crate::database::params![actor2,until2,repo,id,now])?; if updated==0{return Err(DatabaseError::Domain(ProtocolError::new(ErrorCode::ConfigurationConflict,"message is already claimed or acknowledged")))} Ok(()) }).map_err(db_error)?;
-        self.message_by_id(&p.repository_id, &p.message_id)
+        let now = self.clock.now_utc();
+        let until = message_time(now + time::Duration::minutes(10))?;
+        let now = message_time(now)?;
+        let sql = format!(
+            "UPDATE agent_messages m SET claimed_by=$1, claimed_until=$2
+              WHERE m.repository_id=$3 AND m.message_id=$4 AND {PENDING_MESSAGE}
+                AND (m.claimed_until IS NULL OR {expires} <= {now})
+              RETURNING {MESSAGE_COLUMNS}, m.claimed_by, m.acknowledged_at IS NOT NULL",
+            expires = message_instant("m.claimed_until"),
+            now = message_instant("$5::text"),
+        );
+        self.database
+            .transaction(|tx| {
+                let params =
+                    crate::database::params![actor, until, p.repository_id, p.message_id, now];
+                let message = tx
+                    .query_row(&sql, params, message_row)
+                    .optional()?
+                    .ok_or_else(|| {
+                        DatabaseError::Domain(conflict("message is unavailable for claim"))
+                    })?;
+                Ok(results::AgentMessageMutation { message })
+            })
+            .map_err(db_error)
     }
+
     pub fn message_ack(
         &self,
         p: params::AgentMessageAck,
@@ -695,20 +761,55 @@ impl SketchService {
     ) -> Result<results::AgentMessageMutation, ProtocolError> {
         let actor = caller.actor();
         let now = self.now()?;
-        let repo = p.repository_id.clone();
-        let id = p.message_id.clone();
-        self.database.transaction(move|tx|{let updated=tx.execute("UPDATE agent_messages SET acknowledged_at=$4,acknowledged_by=$1 WHERE repository_id=$2 AND message_id=$3 AND acknowledged_at IS NULL AND claimed_by=$1 AND claimed_until>$4",crate::database::params![actor,repo,id,now])?; if updated==0{return Err(DatabaseError::Domain(ProtocolError::new(ErrorCode::PermissionDenied,"message is not claimed by this agent")))} Ok(())}).map_err(db_error)?;
-        self.message_by_id(&p.repository_id, &p.message_id)
+        let sql = format!(
+            "UPDATE agent_messages m SET acknowledged_at=$4, acknowledged_by=$1
+              WHERE m.repository_id=$2 AND m.message_id=$3 AND {PENDING_MESSAGE}
+                AND m.claimed_by=$1 AND {expires} > {now}
+              RETURNING {MESSAGE_COLUMNS}, m.claimed_by, m.acknowledged_at IS NOT NULL",
+            expires = message_instant("m.claimed_until"),
+            now = message_instant("$4::text"),
+        );
+        self.database
+            .transaction(|tx| {
+                let params = crate::database::params![actor, p.repository_id, p.message_id, now];
+                let message = tx
+                    .query_row(&sql, params, message_row)
+                    .optional()?
+                    .ok_or_else(|| {
+                        DatabaseError::Domain(ProtocolError::new(
+                            ErrorCode::PermissionDenied,
+                            "message is not available to this agent",
+                        ))
+                    })?;
+                Ok(results::AgentMessageMutation { message })
+            })
+            .map_err(db_error)
     }
-    fn message_by_id(
-        &self,
-        repo: &str,
-        id: &str,
-    ) -> Result<results::AgentMessageMutation, ProtocolError> {
-        let repo = repo.to_owned();
-        let id = id.to_owned();
-        self.database.read(move|c|{let row=c.query_row("SELECT message_id,repository_id,kind,subject_id,summary,created_at,claimed_by,acknowledged_at IS NOT NULL FROM agent_messages WHERE repository_id=$1 AND message_id=$2",crate::database::params![repo,id],message_row)?;Ok(results::AgentMessageMutation{message:row})}).map_err(db_error)
-    }
+}
+
+const MESSAGE_COLUMNS: &str =
+    "m.message_id,m.repository_id,m.kind,m.subject_id,m.summary,m.created_at";
+const PENDING_MESSAGE: &str = "m.acknowledged_at IS NULL AND NOT EXISTS (
+    SELECT 1 FROM review_reminders r
+    LEFT JOIN review_policies p USING (repository_id,workstream_key)
+    WHERE r.message_id=m.message_id AND
+        (r.repository_id<>m.repository_id OR r.resolved<>0 OR p.active IS DISTINCT FROM 1)
+)";
+
+// Stored RFC3339 timestamps have optional, variable-length fractions. PostgreSQL
+// rounds timestamptz to microseconds. Parse the whole second with its UTC offset
+// and add the exact decimal fraction separately. Only SQL expressions supplied
+// by this module enter the query text. All values remain bound parameters.
+fn message_instant(field: &str) -> String {
+    format!(
+        "(extract(epoch FROM regexp_replace({field}, '[.][0-9]+', '')::timestamptz)
+          + coalesce(substring({field} FROM '[.][0-9]+')::numeric, 0))"
+    )
+}
+
+fn message_time(now: time::OffsetDateTime) -> Result<String, ProtocolError> {
+    now.format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| ProtocolError::new(ErrorCode::InternalError, "cannot format message lease"))
 }
 
 const CONTEXT_COLUMNS: &str =

@@ -22,14 +22,14 @@ outcome sooner and at lower cost. Product latency alone cannot answer this.
   `reportSections` at their indicated offsets. Never treat a first page as a
   whole report. Retry pending refreshes on the original window and disclose
   remaining gaps. Obtain a validated `review.record` receipt.
-- Acknowledge local alarms with `alarm_ack` and Coordinator messages through
-  their claim/ack operations. These acknowledge delivery only. Neither a reminder,
-  totals, passing tests nor an agent's prose completes the review. Only Coordinator
-  records its completion. An outstanding one-hour escalation requires completing
-  the review or an explicit user override before continuing. Record the override
-  as a decision; it does not clear the review or reset its window. Enforcement is
-  through durable reminders, model-visible instructions and the review ledger,
-  never an additional runtime admission block. Review cadence and delivery alarms
+- Use `alarm_ack` for local alarms. Start each `agent.message.poll` pass
+  without a cursor. While `has_more`, pass the last `message_id` as `after_id`
+  in the same repository. Claim and acknowledge only your messages. These
+  actions confirm delivery only. Only a validated Coordinator receipt completes
+  a review. After one-hour escalation, complete it or record an explicit user
+  override as a decision before continuing. An override preserves the outstanding
+  review and window. Use durable reminders, visible instructions and the review
+  ledger without a runtime admission block. Review cadence and delivery alarms
   are independent, and their receipts never reset one another.
 - Preserve review boundaries across sessions and agents. State the actual UTC
   reporting interval, cover work not yet reported, and identify any inactive

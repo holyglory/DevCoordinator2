@@ -284,6 +284,18 @@ not contradict them.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
 
+## Repository messages (REQ-MESSAGE)
+
+- **REQ-MESSAGE-01** (2026-12-18) Let an authorized agent reach every pending
+  repository message, including a review reminder beyond the first full page.
+  Order by creation instant and a unique stable ID. Acknowledge or resolve a
+  page marker without losing its position. Reject foreign and unknown markers.
+  Report another page only if another matching message exists.
+- **REQ-MESSAGE-02** (2026-12-18) Show current claims and allow reclaim at
+  expiry. Acknowledgement requires the live claimant. Hide resolved reminders
+  from polling, claims, acknowledgements and inline delivery. Preserve review
+  history and require a validated review receipt for completion.
+
 ## Agent Settings and assignments (REQ-ROUTING)
 
 - **REQ-ROUTING-01** (2026-12-18) Wake bounded background discovery when
