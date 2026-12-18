@@ -80,6 +80,10 @@ pub struct Record {
     /// published history. Old observations cannot supply a missing proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_baseline: Option<String>,
+    /// The registered checkout and physical Git owner of a configured
+    /// output. Keep the scope locator stable across upgrades and rescans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) configured_checkout: Option<String>,
     /// Generated directory or generic worktree membership and inode metadata.
     /// A missing historical observation never permits automatic renewal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +112,24 @@ impl Record {
         self.last_activity_signature != observed.last_activity_signature
             || self.directory_baseline.is_some()
                 && self.directory_baseline != observed.directory_baseline
+    }
+
+    /// Older scoped scans recorded the exact directory but no Git owner.
+    /// Only unchanged, fully measured contents can keep a prior decision
+    /// when a new observation first verifies that owner.
+    pub(super) fn same_configured_output(&self, observed: &Self) -> bool {
+        self.configured_checkout.is_none()
+            && observed.configured_checkout.is_some()
+            && self.directory_baseline.is_some()
+            && !self.activity_changed(observed)
+            && !self.last_activity_signature.is_empty()
+            && self.locator == observed.locator
+            && self.private_aliases == observed.private_aliases
+            && self.ancestor_keys == observed.ancestor_keys
+            && self.artifact.kind == observed.artifact.kind
+            && self.artifact.group_id == observed.artifact.group_id
+            && self.artifact.repository_id == observed.artifact.repository_id
+            && self.discovered_effect == observed.discovered_effect
     }
 
     /// Standard Next builds were historically inventoried with an unknown effect.

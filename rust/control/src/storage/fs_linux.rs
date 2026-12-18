@@ -468,7 +468,7 @@ pub(crate) fn remove_checkout_tree(
         true,
         RemovalGuards {
             sources: Some(sources),
-            checkout_attempted: Some(attempted),
+            attempted: Some(attempted),
             ..RemovalGuards::default()
         },
     )
@@ -479,14 +479,14 @@ struct RemovalGuards<'a> {
     native_parent: Option<(u64, u64)>,
     links: Option<&'a mut hardlinks::GeneratedUnlinkGuard>,
     sources: Option<&'a SourceScope>,
-    checkout_attempted: Option<&'a mut bool>,
+    attempted: Option<&'a mut bool>,
 }
 
-impl RemovalGuards<'_> {
-    fn before_unlink(&mut self) {
-        if let Some(attempted) = self.checkout_attempted.take() {
-            *attempted = true;
-        }
+// A pre-unlink refusal is a hold even after an intent was recorded.
+// Mark the first actual attempt, including the first of several hardlinks.
+fn before_unlink(marker: &mut Option<&mut bool>) {
+    if let Some(attempted) = marker.take() {
+        *attempted = true;
     }
 }
 
@@ -650,7 +650,7 @@ fn remove_tree_checked(
         }
     } else {
         if let Some(hardlinks::GeneratedUnlinkGuard::Closed(proof)) = guards.links.as_deref_mut() {
-            proof.remove_shared()?;
+            proof.remove_shared(&mut guards.attempted)?;
         }
         remove_children(
             &child,
@@ -667,7 +667,7 @@ fn remove_tree_checked(
     if (current.st_dev, current.st_ino) != expected {
         return Err(blocked("identity_changed"));
     }
-    guards.before_unlink();
+    before_unlink(&mut guards.attempted);
     unix::unlinkat(&parent, name, AtFlags::REMOVEDIR)
         .map_err(|_| unavailable("directory_remove_failed"))?;
     parent
@@ -823,7 +823,7 @@ fn remove_children(
         } else {
             None
         };
-        guards.before_unlink();
+        before_unlink(&mut guards.attempted);
         unix::unlinkat(dir, &name, flags).map_err(|_| unavailable("directory_remove_failed"))?;
         if let Some(proof) = guards.links.as_deref_mut() {
             proof.after(&fresh, transient.as_ref())?;
@@ -952,7 +952,8 @@ mod cursor_tests {
             .join("dependency-1023/module-23.js")
             .metadata()
             .unwrap();
-        remove_generated_tree(&package, expected, None, |identities| {
+        let mut attempted = false;
+        remove_generated_tree(&package, expected, None, &mut attempted, |identities| {
             assert_eq!(
                 identities.len(),
                 1 + directories * (1 + files_per_directory)
@@ -963,7 +964,7 @@ mod cursor_tests {
             Ok(())
         })
         .unwrap();
-        assert!(absent(&package).unwrap());
+        assert!(attempted && absent(&package).unwrap());
     }
 
     #[test]
@@ -1000,12 +1001,13 @@ mod cursor_tests {
         }
         std::fs::hard_link(deps.join("part-0.o"), deps.join("alias.o")).unwrap();
         let expected = identity(&target).unwrap();
-        remove_generated_tree(&target, expected, None, |identities| {
+        let mut attempted = false;
+        remove_generated_tree(&target, expected, None, &mut attempted, |identities| {
             assert_eq!(identities.len(), count + 5);
             Ok(())
         })
         .unwrap();
-        assert!(absent(&target).unwrap());
+        assert!(attempted && absent(&target).unwrap());
     }
 
     #[test]
@@ -1024,21 +1026,22 @@ mod cursor_tests {
         let expected = identity(&target).unwrap();
         let held = File::open(&alias).unwrap();
         let stat = held.metadata().unwrap();
-        let result = remove_generated_tree(&target, expected, None, |identities| {
+        let mut attempted = false;
+        let result = remove_generated_tree(&target, expected, None, &mut attempted, |identities| {
             assert!(identities.contains(&(stat.dev(), stat.ino())));
             Err(blocked("active_process"))
         });
         assert_eq!(result.unwrap_err().message, "active_process");
         drop(held);
         let external = temp.path().join("outside");
-        let result = remove_generated_tree(&target, expected, None, |_| {
+        let result = remove_generated_tree(&target, expected, None, &mut attempted, |_| {
             std::fs::hard_link(&alias, &external).unwrap();
             Ok(())
         });
         assert_eq!(result.unwrap_err().message, "external_alias");
         assert!(first.exists() && second.exists() && alias.exists() && external.exists());
         std::fs::remove_file(external).unwrap();
-        let result = remove_generated_tree(&target, expected, None, |_| {
+        let result = remove_generated_tree(&target, expected, None, &mut attempted, |_| {
             std::fs::write(&alias, b"new output").unwrap();
             Ok(())
         });
@@ -1047,12 +1050,13 @@ mod cursor_tests {
 
         let protected = deps.join("auth.json");
         File::create(&protected).unwrap();
-        let result = remove_generated_tree(&target, expected, None, |_| Ok(()));
+        let result = remove_generated_tree(&target, expected, None, &mut attempted, |_| Ok(()));
         assert_eq!(
             result.unwrap_err().message,
             "protected_source_or_credentials"
         );
         assert!(first.exists() && second.exists() && alias.exists() && protected.exists());
+        assert!(!attempted);
     }
 
     #[test]

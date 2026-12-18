@@ -637,6 +637,7 @@ mod tests {
             retention_eligible: true,
             ignored_review: None,
             next_output_baseline: None,
+            configured_checkout: None,
             worktree_baseline: None,
             directory_baseline: None,
             cargo_build: None,

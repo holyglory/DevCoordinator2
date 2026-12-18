@@ -68,6 +68,7 @@ struct HostScan {
 struct SourceRoot {
     path: PathBuf,
     git: Option<PathBuf>,
+    checkout: Option<super::configured::Checkout>,
     repository_id: Option<String>,
     repository_name: Option<String>,
     kind: Option<api::Kind>,
@@ -152,6 +153,7 @@ impl SourceCursor {
                 roots.push_back(SourceRoot {
                     path: path.clone(),
                     git: Some(repository.root.clone()),
+                    checkout: None,
                     repository_id: Some(repository.id.clone()),
                     repository_name: Some(repository.name.clone()),
                     kind: None,
@@ -177,6 +179,7 @@ impl SourceCursor {
             roots.push_back(SourceRoot {
                 path: root.path.clone(),
                 git: None,
+                checkout: None,
                 repository_id: root.root.repository_id.clone(),
                 repository_name: context
                     .repositories
@@ -389,6 +392,15 @@ impl SourceCursor {
                                     candidate.root.repository_name.clone();
                                 record.artifact.group_id = candidate.root.group_id.clone();
                                 record.artifact.group_name = candidate.root.group_name.clone();
+                                if let Some(owner) = &candidate.root.checkout {
+                                    // Even a tracked item has a known owner. Do not
+                                    // let a failed index check turn the next scan
+                                    // into a legacy observation with no binding.
+                                    record.configured_checkout = Some(owner.proof.clone());
+                                    if let Err(error) = owner.check(&record, context) {
+                                        record.blockers.push(error.message);
+                                    }
+                                }
                                 if record.artifact.kind == api::Kind::Backup
                                     && backend.observe_backup(&mut record, context).is_err()
                                 {
@@ -426,7 +438,7 @@ impl SourceCursor {
                     self.schedule_sources(backend, context)?;
                     return Ok(false);
                 }
-                let Some(root) = self
+                let Some(mut root) = self
                     .roots
                     .pop_front()
                     .or_else(|| self.deferred.pop_first().map(|(_, root)| root))
@@ -452,10 +464,19 @@ impl SourceCursor {
                     .roots
                     .iter()
                     .find(|r| Some(&r.root.root_id) == root.group_id.as_ref())
-                    && fs::identity(&root.path).ok() != Some((configured.device, configured.inode))
                 {
-                    self.gap(out, "configured_root_identity_changed");
-                    continue;
+                    if fs::identity(&root.path).ok() != Some((configured.device, configured.inode))
+                    {
+                        self.gap(out, "configured_root_identity_changed");
+                        continue;
+                    }
+                    root.checkout = match backend.configured_owner(configured, context) {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            self.gap(out, &error.message);
+                            continue;
+                        }
+                    };
                 }
                 if let Ok(filesystem) = fs::filesystem(
                     &root.path,
@@ -1084,6 +1105,7 @@ mod tests {
         let root = SourceRoot {
             path: repository.clone(),
             git: Some(repository.clone()),
+            checkout: None,
             repository_id: Some("fixture".into()),
             repository_name: Some("Fixture".into()),
             kind: None,
@@ -1112,6 +1134,7 @@ mod tests {
         let linked_root = SourceRoot {
             path: linked.clone(),
             git: Some(repository.clone()),
+            checkout: None,
             repository_id: Some("fixture".into()),
             repository_name: Some("Fixture".into()),
             kind: None,
@@ -1216,5 +1239,151 @@ mod tests {
             assert_eq!(record.artifact.verified_at_ms, Some(cached_at));
             assert!(generated.is_dir());
         }
+        configured_owners(&fixture, &backend, &repository, &linked);
+    }
+
+    fn configured_owners(
+        fixture: &Fixture,
+        backend: &HostBackend,
+        main: &std::path::Path,
+        linked: &std::path::Path,
+    ) {
+        use crate::{repository::Registry, storage::model::RootRecord};
+        let registry = Registry::new(fixture.database.clone());
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let primary = registry.register(main, uid, gid).unwrap();
+        let copy = registry.register(linked, uid, gid).unwrap();
+        let nested = linked.join("enclosed");
+        git(
+            main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                nested.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let inner = registry.register(&nested, uid, gid).unwrap();
+        assert_ne!(inner.worktree_id, copy.worktree_id);
+        let mut context = crate::storage::read_tests::service(fixture)
+            .context()
+            .unwrap();
+        context.discovering = true;
+        context.docker_snapshot = Some(std::sync::Arc::new(Vec::new()));
+        for checkout in [main, nested.as_path(), linked] {
+            let (device, inode) = fs::identity(checkout).unwrap();
+            let scope = RootRecord {
+                path: checkout.to_owned(),
+                device,
+                inode,
+                root: api::Root {
+                    root_id: "configured".into(),
+                    kind: api::Kind::BuildOutput,
+                    repository_id: Some(primary.repository_id.clone()),
+                    revision: 1,
+                    label: "Fixture".into(),
+                },
+            };
+            context.roots = vec![scope.clone()];
+            let owner = backend.configured_owner(&scope, &context).unwrap().unwrap();
+            let observed = |name: &str| {
+                let mut record = backend
+                    .directory_candidate(
+                        &checkout.join(name),
+                        checkout,
+                        None,
+                        api::Kind::BuildOutput,
+                        true,
+                        &context,
+                    )
+                    .unwrap();
+                record.artifact.group_id = Some(scope.root.root_id.clone());
+                record.artifact.repository_id = Some(primary.repository_id.clone());
+                record
+            };
+            assert_eq!(
+                owner
+                    .check(&observed("build"), &context)
+                    .unwrap_err()
+                    .message,
+                "tracked_source"
+            );
+            let output = checkout.join("dist");
+            std::fs::create_dir_all(&output).unwrap();
+            let mut safe = observed("dist");
+            let proof = backend.configured_proof(&safe, &context).unwrap().unwrap();
+            safe.configured_checkout = Some(proof.clone());
+            assert_eq!(
+                backend.configured_proof(&safe, &context).unwrap(),
+                Some(proof)
+            );
+            if checkout == nested {
+                // An outer index can track this exact file independently of
+                // the closer linked checkout. Both must agree it is disposable.
+                std::fs::write(output.join("data"), b"fixture data").unwrap();
+                git(
+                    linked,
+                    &["update-index", "--add", "--", "enclosed/dist/data"],
+                );
+                assert_eq!(
+                    backend
+                        .configured_proof(&safe, &context)
+                        .err()
+                        .map(|e| e.message),
+                    Some("tracked_source".into()),
+                    "the outer checkout tracks this file"
+                );
+                git(
+                    linked,
+                    &["update-index", "--force-remove", "--", "enclosed/dist/data"],
+                );
+            }
+            let mut conflicting = context.clone();
+            conflicting
+                .worktrees
+                .push(("other".into(), checkout.to_owned()));
+            assert_eq!(
+                backend
+                    .configured_proof(&safe, &conflicting)
+                    .unwrap_err()
+                    .message,
+                "git_owner_unknown"
+            );
+            let mut stale = context.clone();
+            stale.registered_worktrees.insert(
+                (primary.repository_id.clone(), checkout.to_owned()),
+                "wrong".into(),
+            );
+            assert_eq!(
+                backend.configured_proof(&safe, &stale).unwrap_err().message,
+                "worktree_membership_changed"
+            );
+            safe.private_aliases.push(checkout.join("build"));
+            assert_eq!(
+                backend
+                    .configured_proof(&safe, &context)
+                    .unwrap_err()
+                    .message,
+                "external_alias"
+            );
+        }
+        assert_ne!(primary.worktree_id, copy.worktree_id);
+        // A stale registration and an old, still-listed Git entry are
+        // insufficient when another repository replaces the checkout.
+        let scope = context.roots[0].clone();
+        let saved = linked.with_file_name("original-linked");
+        std::fs::rename(linked, &saved).unwrap();
+        std::fs::create_dir(linked).unwrap();
+        git(linked, &["init", "--quiet", "--initial-branch=main"]);
+        let (device, inode) = fs::identity(linked).unwrap();
+        let swapped = RootRecord {
+            device,
+            inode,
+            ..scope
+        };
+        assert!(backend.configured_owner(&swapped, &context).is_err());
     }
 }

@@ -803,6 +803,13 @@ fn require_unchanged(bound: &Record, current: &Record) -> Result<(), ProtocolErr
     if bound.worktree_baseline != current.worktree_baseline {
         return Err(blocked("git_baseline_changed"));
     }
+    if bound.configured_checkout != current.configured_checkout {
+        return Err(blocked(if bound.configured_checkout.is_some() {
+            "worktree_membership_changed"
+        } else {
+            "configured_checkout_revalidation_required"
+        }));
+    }
     if bound.activity_changed(current) {
         return Err(blocked("activity_changed"));
     }
