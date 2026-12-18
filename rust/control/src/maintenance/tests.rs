@@ -22,6 +22,7 @@ impl Scheduler {
         .blocking_recv()
         .unwrap()
         .unwrap()
+        .0
     }
 }
 
@@ -287,23 +288,35 @@ fn restart_resumes_saved_cursor_and_retry_does_not_advance_it() {
     );
     fixture.database.transaction(|c|{c.execute("UPDATE coordinator_maintenance SET lease_until_ms=0,due_at_ms=0 WHERE job_key='fixture-cursor'",[])?;Ok(())}).unwrap();
     job.fail.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        scheduler
-            .submit(job.clone(), budget(), None)
-            .unwrap()
-            .status,
-        JobStatus::Retry { .. }
-    ));
-    assert!(
-        matches!(
-            scheduler
-                .submit(job.clone(), budget(), None)
-                .unwrap()
-                .status,
-            JobStatus::Deferred { .. }
-        ),
-        "explicit jobs must honor persisted retry backoff"
-    );
+    let mut retries = scheduler.retry_events();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (retry, due) = runtime
+        .block_on(scheduler.submit_paced(job.clone(), budget(), None))
+        .unwrap();
+    assert!(matches!(retry.status, JobStatus::Retry { .. }));
+    let JobStatus::Deferred { not_before_ms } = scheduler
+        .submit(job.clone(), budget(), None)
+        .unwrap()
+        .status
+    else {
+        panic!("explicit jobs must honor persisted retry backoff")
+    };
+    // The failed step itself published a scheduler event. It cannot
+    // make a future retry due, or keep waking the broker for no work.
+    assert_eq!(not_before_ms, due);
+    runtime.block_on(async {
+        let (stop, mut shutdown) = watch::channel(false);
+        assert!(retries.has_changed().unwrap());
+        let wait = scheduler.wait_retry(&mut retries, Some(not_before_ms), &mut shutdown);
+        tokio::pin!(wait);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx).is_pending()))
+                .await,
+            "a completion event must not skip the durable retry deadline"
+        );
+        stop.send(true).unwrap();
+        assert!(!wait.await);
+    });
     fixture
         .database
         .transaction(|c| {
@@ -350,7 +363,6 @@ fn restart_resumes_saved_cursor_and_retry_does_not_advance_it() {
     let scheduler = Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
     let mut completed = scheduler.retry_events();
     let (stop, receiver) = watch::channel(false);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let worker = scheduler.clone();
         let service = tokio::spawn(async move {
