@@ -38,53 +38,78 @@ impl StorageService {
         caller: &Caller,
     ) -> Result<api::Lease, ProtocolError> {
         let actor = caller.actor();
-        let lease = self
-            .database
-            .transaction(|c| {
-                let previous = lock_lease(c, &id)?;
-                let prior = previous.as_ref().map(|(lease, _)| lease);
-                let now = self.now_ms();
-                let releasing = set.is_none();
-                let lease = match set {
-                    Some((artifact_ids, seconds)) => api::Lease {
-                        lease_id: id,
-                        artifact_ids,
-                        expires_at_ms: now.saturating_add(seconds * 1000),
-                    },
-                    None => {
-                        let mut lease = prior
-                            .cloned()
-                            .ok_or_else(|| DatabaseError::Domain(not_found("lease_not_found")))?;
-                        lease.expires_at_ms = lease.expires_at_ms.min(now);
-                        lease
+        let releasing = set.is_none();
+        let lease =
+            self.database
+                .transaction(|c| {
+                    let previous = lock_lease(c, &id)?;
+                    let prior = previous.as_ref().map(|(lease, _)| lease);
+                    let now = self.now_ms();
+                    let mut lease = match set {
+                        Some((artifact_ids, seconds)) => api::Lease {
+                            lease_id: id,
+                            artifact_ids,
+                            expires_at_ms: now.saturating_add(seconds * 1000),
+                        },
+                        None => {
+                            let mut lease = prior.cloned().ok_or_else(|| {
+                                DatabaseError::Domain(not_found("lease_not_found"))
+                            })?;
+                            lease.expires_at_ms = lease.expires_at_ms.min(now);
+                            lease
+                        }
+                    };
+                    // Admit against the earliest possible expiry. Waiting for
+                    // records must never justify weakening an active protection.
+                    remember_use(c, prior, (!releasing).then_some(&lease), now)?;
+                    if !releasing {
+                        if prior.is_some() {
+                            // Build updates take artifact rows before the lease row.
+                            // Match their order and start the duration after both waits.
+                            c.query_row(
+                                "SELECT 1 FROM storage_leases WHERE lease_id=$1 FOR UPDATE",
+                                [&lease.lease_id],
+                                |r| r.get::<_, i32>(0),
+                            )
+                            .optional()?
+                            .ok_or_else(|| DatabaseError::Domain(conflict("lease_changed")))?;
+                        }
+                        let elapsed = self.now_ms().checked_sub(now).ok_or_else(|| {
+                            DatabaseError::Domain(conflict("lease_clock_changed"))
+                        })?;
+                        lease.expires_at_ms = lease.expires_at_ms.saturating_add(elapsed);
                     }
-                };
-                remember_use(c, prior, (!releasing).then_some(&lease), now)?;
-                // Automatic build leases also use this table. Never replace a
-                // different value committed while acquiring the resource keys.
-                let written = c.execute(
-                    "INSERT INTO storage_leases(lease_id,actor,lease_json,expires_at_ms)
+                    // Automatic build leases also use this table. Never replace a
+                    // different value committed while acquiring the resource keys.
+                    let written = c.execute(
+                        "INSERT INTO storage_leases(lease_id,actor,lease_json,expires_at_ms)
                  VALUES($1,$2,$3,$4) ON CONFLICT(lease_id) DO UPDATE SET
                     lease_json=excluded.lease_json,expires_at_ms=excluded.expires_at_ms
                  WHERE storage_leases.lease_json=$5::jsonb",
-                    params![
-                        lease.lease_id,
-                        actor,
-                        json(&lease).map_err(DatabaseError::Domain)?,
-                        lease.expires_at_ms,
-                        previous.map(|(_, raw)| raw)
-                    ],
-                )?;
-                if written != 1 {
-                    return Err(conflict("lease_changed").into());
-                }
-                if releasing {
-                    change(c, None, "lease_released", &actor, now, "{}")?;
-                }
-                Ok(lease)
-            })
-            .map_err(db_error)?;
+                        params![
+                            lease.lease_id,
+                            actor,
+                            json(&lease).map_err(DatabaseError::Domain)?,
+                            lease.expires_at_ms,
+                            previous.map(|(_, raw)| raw)
+                        ],
+                    )?;
+                    if written != 1 {
+                        return Err(conflict("lease_changed").into());
+                    }
+                    if releasing {
+                        change(c, None, "lease_released", &actor, now, "{}")?;
+                    } else if self.now_ms() >= lease.expires_at_ms {
+                        return Err(conflict("lease_expired").into());
+                    }
+                    Ok(lease)
+                })
+                .map_err(db_error)?;
         self.wake.notify_one();
+        // A slow commit may itself outlast a very short grant.
+        if !releasing && self.now_ms() >= lease.expires_at_ms {
+            return Err(conflict("lease_expired"));
+        }
         Ok(lease)
     }
 }

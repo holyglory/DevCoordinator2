@@ -2250,53 +2250,114 @@ mod tests {
     #[test]
     fn lease_write_cannot_overwrite_a_newer_protection_or_revive_a_removed_target() {
         use super::super::read_tests::{record, save};
+        use std::sync::atomic::AtomicU64;
+
+        struct LeaseClock(AtomicU64);
+        impl crate::platform::Clock for LeaseClock {
+            fn now_utc(&self) -> time::OffsetDateTime {
+                time::OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(self.0.load(Ordering::SeqCst)) * 1_000_000,
+                )
+                .unwrap()
+            }
+        }
+
         let fixture = Fixture::new();
-        let service = scan_service(&fixture, Arc::new(ScanDocker::default()));
+        let mut service = scan_service(&fixture, Arc::new(ScanDocker::default()));
         let caller = system_caller();
         let now = service.now_ms();
-        let item = record("changed", now);
-        save(&service, &item);
+        let clock = Arc::new(LeaseClock(AtomicU64::new(now)));
+        service.clock = clock.clone();
+        for id in ["a-first", "changed"] {
+            save(&service, &record(id, now));
+        }
         let protect = || {
             service.lease(
                 api::LeaseSet {
-                    lease_id: None,
-                    artifact_ids: vec!["changed".into()],
-                    duration_seconds: 600,
+                    lease_id: Some("short".into()),
+                    artifact_ids: vec!["a-first".into(), "changed".into()],
+                    duration_seconds: 1,
                 },
                 &caller,
             )
         };
-        let grant = std::thread::scope(|scope| {
-            let waiting=fixture.database.transaction(|c|{
-                c.query_row("SELECT artifact_id FROM storage_artifacts WHERE artifact_id='changed' FOR UPDATE",[],|row|row.get::<_,String>(0))?;
-                let attempt=scope.spawn(|| crate::database::maintenance_context(protect));
-                let until=std::time::Instant::now()+Duration::from_secs(3);
-                while !c.query_row("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",[],|r|r.get::<_,bool>(0))? {
-                    assert!(std::time::Instant::now()<until,"lease did not reach the locked row");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                c.execute("UPDATE storage_artifacts SET revision=revision+1,
-                      record_json=jsonb_set(jsonb_set(record_json,'{artifact,protected}','true'),'{artifact,revision}',to_jsonb(revision+1))
-                      WHERE artifact_id='changed'",[])?;
-                Ok(attempt)
-            }).unwrap();
-            waiting.join().unwrap()
+        enum WaitFor {
+            LastPin,
+            Renewal,
+            Projection,
+        }
+        let delayed = |target, resume_at| {
+            std::thread::scope(|scope| {
+                let waiting = fixture.database.transaction(|c| {
+                    let lock = match target {
+                        WaitFor::LastPin => "SELECT artifact_id FROM storage_artifacts WHERE artifact_id='changed' FOR UPDATE",
+                        WaitFor::Renewal => "SELECT lease_id FROM storage_leases WHERE lease_id='short' FOR UPDATE",
+                        WaitFor::Projection => "SELECT lease_id FROM dc2_storage_lease_artifacts
+                            WHERE lease_id='short' AND artifact_id='changed' FOR UPDATE",
+                    };
+                    c.query_row(lock, [], |row| row.get::<_, String>(0))?;
+                    let attempt = scope.spawn(|| crate::database::maintenance_context(protect));
+                    let until = std::time::Instant::now() + Duration::from_secs(3);
+                    while !c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        assert!(std::time::Instant::now() < until, "lease did not reach the locked row");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    clock.0.store(resume_at, Ordering::SeqCst);
+                    if matches!(target, WaitFor::LastPin) {
+                        c.execute("UPDATE storage_artifacts SET revision=revision+1,
+                              record_json=jsonb_set(jsonb_set(record_json,'{artifact,protected}','true'),'{artifact,revision}',to_jsonb(revision+1))
+                              WHERE artifact_id='changed'",[])?;
+                    }
+                    Ok(attempt)
+                }).unwrap();
+                waiting.join().unwrap()
+            })
+        };
+        // Spend longer than the requested lifetime on the last pin or
+        // the lease row itself, without a wall-clock delay.
+        let remaining = [WaitFor::LastPin, WaitFor::Renewal].map(|target| {
+            let grant = delayed(target, service.now_ms() + 2000).unwrap();
+            let held = ["a-first", "changed"].map(|id| {
+                let item = service.artifact(id).unwrap();
+                !item.deletable && item.reasons.iter().any(|reason| reason == "active_lease")
+            });
+            (grant.expires_at_ms.saturating_sub(service.now_ms()), held)
         });
+        assert_eq!(remaining, [(1000, [true; 2]); 2], "new lease and renewal");
+        let original_expiry = service.now_ms() + 1000;
+        // A backward clock cannot turn an extension into a shorter lease.
+        let backwards = delayed(WaitFor::Renewal, service.now_ms() - 1).unwrap_err();
+        assert_eq!(backwards.message, "lease_clock_changed");
+        // A stall inside the write must roll back instead of committing
+        // an expired renewal. A later release preserves the actual expiry.
+        clock.0.fetch_add(100, Ordering::SeqCst);
+        let expired = delayed(WaitFor::Projection, service.now_ms() + 2000).unwrap_err();
+        assert_eq!(expired.message, "lease_expired");
+        let released = service
+            .release_lease(
+                api::LeaseRelease {
+                    lease_id: "short".into(),
+                },
+                &caller,
+            )
+            .unwrap();
+        assert_eq!(released.expires_at_ms, original_expiry);
         let mut current = service.record("changed").unwrap();
         assert!(
             current.artifact.protected,
             "a lease must not roll back a newer pin"
         );
-        if let Err(error) = grant {
-            assert_eq!(error.message, "artifact_changed");
-        }
-        current.artifact.removed_at_ms = Some(now);
+        current.artifact.removed_at_ms = Some(service.now_ms());
         save(&service, &current);
         let refused = protect().expect_err("removed records cannot be leased");
         assert_eq!(refused.message, "artifact_changed");
         assert_eq!(
             service.record("changed").unwrap().artifact.removed_at_ms,
-            Some(now)
+            Some(service.now_ms())
         );
     }
 
