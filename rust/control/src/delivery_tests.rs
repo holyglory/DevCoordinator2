@@ -12,6 +12,10 @@ const NATIVE_HTML: &[u8] =
 #[path = "delivery_web_tests.rs"]
 mod web;
 
+#[cfg(target_os = "linux")]
+#[path = "delivery_project_tests.rs"]
+mod local;
+
 fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -217,6 +221,10 @@ fn proof(kind: Kind) -> Verification {
         Kind::LocalExecutable => (
             format!("artifact://w1111111111111111/{RUN}/build/package/cli"),
             VerificationObservation::ExecutableSmokePassed,
+        ),
+        Kind::LocalProject => (
+            "local-project://in-place".into(),
+            VerificationObservation::LocalProjectReopened,
         ),
         Kind::WebDeployment => (
             "http://127.0.0.1:24002/airfoils/ag24".into(),

@@ -63,6 +63,11 @@ pub struct Cli {
 enum Command {
     Daemon,
     Mcp,
+    /// Verify a private project in place without uploading the project.
+    LocalProject {
+        #[command(subcommand)]
+        action: LocalProjectAction,
+    },
     /// Invoke an operation. Use --params-file - for bounded JSON on stdin.
     Call {
         operation: String,
@@ -104,10 +109,30 @@ enum Command {
         destination: PathBuf,
     },
 }
+#[derive(Debug, Subcommand)]
+enum LocalProjectAction {
+    /// Run only inside the declared direct release check as the project owner.
+    Observe {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        output: String,
+    },
+    /// Confirm the original generation and submit release.deliver_evidence.
+    Deliver {
+        #[arg(long)]
+        params_file: PathBuf,
+    },
+}
 #[derive(Debug)]
 pub enum Invocation {
     Daemon,
     Mcp,
+    ObserveProject {
+        target: String,
+        output: String,
+    },
+    DeliverProject(Box<devcoordinator2_api::delivery::Deliver>),
     Remote {
         operation: String,
         params: Value,
@@ -176,6 +201,22 @@ impl Cli {
         Ok(match self.command {
             Command::Daemon => Invocation::Daemon,
             Command::Mcp => Invocation::Mcp,
+            Command::LocalProject { action } => match action {
+                LocalProjectAction::Observe { target, output } => {
+                    Invocation::ObserveProject { target, output }
+                }
+                LocalProjectAction::Deliver { params_file } => {
+                    let value = if params_file == std::path::Path::new("-") {
+                        bounded_input(io::stdin().lock())?
+                    } else {
+                        parameters_file(&params_file)?
+                    };
+                    let params = serde_json::from_value(value)
+                        .map_err(|_| invalid("Invalid private delivery request"))?;
+                    crate::local_project::validate(&params)?;
+                    Invocation::DeliverProject(Box::new(params))
+                }
+            },
             Command::Operations { prefix } => {
                 Invocation::Inspect(devcoordinator2_api::catalog_summary(&prefix))
             }
