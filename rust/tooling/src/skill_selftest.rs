@@ -145,6 +145,11 @@ pub fn validate_dev_coordinator_contract(
             "config.reload",
             "storage.*",
             "storage.revalidate",
+            "storage.lease.set",
+            "storage.lease.release",
+            "artifact_revalidation_in_progress",
+            "artifact_cleanup_in_progress",
+            "artifact_storage_claimed",
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
             "project.refresh",
@@ -263,6 +268,14 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ),
         "test.status" => (&["path"], &["checks", "capacity"]),
         "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
+        "storage.lease.set" => (
+            &["artifact_ids", "lease_id", "duration_seconds"],
+            &["lease_id", "artifact_ids", "expires_at_ms"],
+        ),
+        "storage.lease.release" => (
+            &["lease_id"],
+            &["lease_id", "artifact_ids", "expires_at_ms"],
+        ),
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.refresh" => (
@@ -341,6 +354,8 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "test.capacity.preview",
     "test.capacity.get",
     "test.status",
+    "storage.lease.set",
+    "storage.lease.release",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
     "project.refresh",
@@ -486,6 +501,7 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
@@ -500,6 +516,11 @@ mod tests {
             assert!(check_recovery_schema(name, &schema).is_err());
         }
         for required in [
+            "storage.lease.set",
+            "storage.lease.release",
+            "artifact_revalidation_in_progress",
+            "artifact_cleanup_in_progress",
+            "artifact_storage_claimed",
             "project.refresh",
             "project.job.status",
             "refresh_progress",

@@ -359,6 +359,14 @@ not contradict them.
   On restart reconcile unresolved intents first, retain completed receipts
   and respect cancellation, dependency groups, atomic review and approval
   deadlines. Never use a restart to extend permission to discard data.
+- **REQ-CLEANUP-08** (2026-12-18) Allow an authorized caller to protect
+  an artifact while a worker is only checking it. Preserve all unexpired
+  coverage during that check. Reject a conflicting change as a whole and
+  name the exact job to wait for when its identity and active claim can be
+  confirmed. Otherwise direct the caller to inspect the artifact. Never
+  overwrite a concurrent pin, accept an observation that missed a new
+  lease or remove a protected alias, parent or child path. Start a grant
+  after row waits and never report a known expired grant as active.
 
 ## Event notifications (REQ-EVENT)
 
