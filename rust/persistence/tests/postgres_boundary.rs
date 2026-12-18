@@ -479,6 +479,64 @@ fn retained_history_upgrade_rolls_back_both_indexes_and_preserves_receipts() {
 }
 
 #[test]
+fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
+    let cluster = FixtureCluster::start().unwrap();
+    let database = origin_upgrade_fixture(&cluster, "checkout_paths", 29);
+    database.transaction::<_,Error,_>(|tx| {
+        // A valid long filesystem path can exceed the B-tree key limit.
+        // Include retired and incomplete old records without rewriting them.
+        tx.execute_batch(
+          "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms,removed_at_ms)
+           SELECT 'path-'||n,'origin-b','build_output',1,
+                  jsonb_build_object('artifact', jsonb_build_object('repository_id','origin-a'),
+                    'locator',jsonb_build_object('path','/fixture/'||n||'/'||(
+                       SELECT string_agg(md5(s::text),'/') FROM generate_series(1,108) s))),1,
+                  CASE WHEN n=3 THEN 2 END FROM generate_series(1,3) n;
+           INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+           VALUES ('legacy','origin-a','worktree',1,'{}',1)")?;
+        Ok(())
+    }).unwrap();
+    let snapshot = |db: &Persistence| {
+        db.read::<_,Error,_>(|c|c.query_row(
+        "SELECT (SELECT jsonb_agg(to_jsonb(a) ORDER BY artifact_id) FROM storage_artifacts a),
+                (SELECT jsonb_agg(to_jsonb(m) ORDER BY version) FROM dc2_schema_migrations m WHERE version<=29),
+                (SELECT value FROM meta WHERE key='schema_version')",
+        [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
+    )).unwrap()
+    };
+    let installed = |db: &Persistence| {
+        db.read::<_, Error, _>(|c| {
+            c.query_row(
+                "SELECT (SELECT max(version) FROM dc2_schema_migrations),
+          to_regclass('public.storage_checkout_path_live') IS NOT NULL",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+        })
+        .unwrap()
+    };
+    let before = snapshot(&database);
+    assert_eq!(installed(&database), (29, false));
+    let blocker = database.acquire(Lane::Write).unwrap();
+    let held = blocker.unchecked_transaction().unwrap();
+    held.execute_batch("LOCK TABLE storage_artifacts IN ROW EXCLUSIVE MODE")
+        .unwrap();
+    let result = database.migrate();
+    held.rollback().unwrap();
+    assert!(matches!(result,Err(error) if error.is_timeout()));
+    assert_eq!(installed(&database), (29, false));
+    assert_eq!(snapshot(&database), before);
+    database.migrate().unwrap();
+    let migrated = installed(&database);
+    assert!(migrated.0 >= 30 && migrated.1);
+    assert_eq!(snapshot(&database), before);
+    let restarted = Persistence::connect(database.config()).unwrap();
+    restarted.migrate().unwrap();
+    assert_eq!(installed(&restarted), migrated);
+    assert_eq!(snapshot(&restarted), before);
+}
+
+#[test]
 fn authority_schema_pools_timeouts_rollback_and_restart() {
     let cluster = FixtureCluster::start().expect("real PostgreSQL fixture");
     let mut config = cluster.create_database("boundary").unwrap();

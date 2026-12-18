@@ -27,8 +27,14 @@ fn native_path(record: &Record) -> Result<&Path, ProtocolError> {
     }
 }
 
-pub(super) fn binding_valid(record: &Record, device: &str, inode: &str) -> bool {
-    record.artifact.removed_at_ms.is_none()
+pub(super) fn binding_valid(record: &Record, physical: &str, device: &str, inode: &str) -> bool {
+    use devcoordinator2_api::storage::Kind;
+    record.artifact.repository_id.as_deref() == Some(physical)
+        && matches!(
+            record.artifact.kind,
+            Kind::BuildOutput | Kind::DependencyCache
+        )
+        && record.artifact.removed_at_ms.is_none()
         && identity(record).is_ok_and(|pair| pair.0 == device && pair.1 == inode)
         && native_path(record)
             .and_then(crate::storage::fs::identity)
@@ -42,8 +48,10 @@ pub(crate) fn active_records(
     project_id: &str,
     worktree_id: &str,
 ) -> Result<Vec<Record>, DatabaseError> {
-    let rows = connection.prepare("SELECT artifact_id,bound_device,bound_inode FROM project_checkout_artifacts WHERE project_id=$1 AND worktree_id=$2 AND active ORDER BY association_id LIMIT 4097")?
-        .query_map(params![project_id,worktree_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
+    let rows = connection.prepare("SELECT a.artifact_id,a.bound_device,a.bound_inode,c.physical_repository_id
+        FROM project_checkout_artifacts a JOIN project_checkouts c USING(project_id,worktree_id)
+        WHERE a.project_id=$1 AND a.worktree_id=$2 AND a.active ORDER BY a.association_id LIMIT 4097")?
+        .query_map(params![project_id,worktree_id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)))?
         .collect::<crate::database::Result<Vec<_>>>()?;
     if rows.len() > 4096 {
         return Err(unavailable_artifact(
@@ -51,9 +59,9 @@ pub(crate) fn active_records(
         )
         .into());
     }
-    rows.into_iter().map(|(id,device,inode)| {
+    rows.into_iter().map(|(id,device,inode,physical)| {
         let record = record(connection,&id)?;
-        if !binding_valid(&record,&device,&inode) {
+        if !binding_valid(&record,&physical,&device,&inode) {
             return Err(association_conflict("an associated artifact changed identity or is unavailable; review its ownership before cleanup").into());
         }
         Ok(record)
@@ -120,9 +128,13 @@ fn record(connection: &Connection, artifact_id: &str) -> Result<Record, Database
         )
         .optional()?
         .ok_or_else(not_found_db)?;
-    serde_json::from_str(&raw).map_err(|_| {
+    let record: Record = serde_json::from_str(&raw).map_err(|_| {
         DatabaseError::Domain(unavailable_artifact("stored artifact record is invalid"))
-    })
+    })?;
+    if record.artifact.artifact_id != artifact_id {
+        return Err(unavailable_artifact("stored artifact identity changed").into());
+    }
+    Ok(record)
 }
 
 fn require_artifact_edit(record: &Record, scope: &Scope) -> Result<(), DatabaseError> {
@@ -289,7 +301,7 @@ fn load(
         .map(|(worktree, _)| worktree)
         .collect();
     let has_other_owners = connection.query_row("SELECT EXISTS(SELECT 1 FROM project_checkout_artifacts WHERE active AND association_id<>$1 AND (artifact_id=$2 OR (bound_device=$3 AND bound_inode=$4)))",params![association_id,artifact_id,device,inode],|row| row.get(0))?;
-    let identity_valid = binding_valid(&stored, &device, &inode);
+    let identity_valid = binding_valid(&stored, &physical, &device, &inode);
     let mut location = location(&stored, &roots);
     if !identity_valid {
         location.allocated_bytes = None;
@@ -400,7 +412,7 @@ impl ProjectService {
                 return Err(invalid("only build outputs and dependency caches may be adopted").into());
             }
             let (device, inode) = identity(&stored).map_err(DatabaseError::Domain)?;
-            if !binding_valid(&stored,&device,&inode) {
+            if !binding_valid(&stored,&physical,&device,&inode) {
                 return Err(association_conflict("artifact directory changed identity or is unavailable; revalidate it before adoption").into());
             }
             connection.query_row("SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))",[format!("project-artifact:{device}:{inode}")],|_|Ok(()))?;

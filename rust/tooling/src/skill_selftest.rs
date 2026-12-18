@@ -152,6 +152,11 @@ pub fn validate_dev_coordinator_contract(
             "artifact_storage_claimed",
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
+            "project.refresh",
+            "project.job.status",
+            "refresh_progress",
+            "inventories_processed",
+            "inspection_retries",
             "storage.legacy.register",
             "active_revision",
             "pending_apply",
@@ -273,12 +278,36 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ),
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
+        "project.refresh" => (
+            &["project_id", "include_remote", "idempotency_key"],
+            &["job_id", "state", "error", "refresh_progress"],
+        ),
+        "project.job.status" => (
+            &["project_id", "job_id"],
+            &["job_id", "state", "error", "refresh_progress"],
+        ),
         _ => return Err(format!("unexpected recovery operation {name}")),
     };
     for (schema, fields) in [("inputSchema", inputs), ("outputSchema", outputs)] {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if matches!(name, "project.refresh" | "project.job.status") {
+        let progress = &observed["outputSchema"]["$defs"]["RefreshProgress"]["properties"];
+        for field in [
+            "phase",
+            "repositories_total",
+            "inventories_processed",
+            "checkouts_processed",
+            "inspection_retries",
+            "incomplete",
+            "last_progress_at",
+        ] {
+            if progress.get(field).is_none() {
+                return Err(format!("missing RefreshProgress.{field} in {name}"));
             }
         }
     }
@@ -329,6 +358,8 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.lease.release",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
+    "project.refresh",
+    "project.job.status",
 ];
 
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
@@ -474,6 +505,7 @@ mod tests {
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
+                "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
                 _ => ("inputSchema", "atomic"),
             };
             schema[side]["properties"]
@@ -489,6 +521,11 @@ mod tests {
             "artifact_revalidation_in_progress",
             "artifact_cleanup_in_progress",
             "artifact_storage_claimed",
+            "project.refresh",
+            "project.job.status",
+            "refresh_progress",
+            "inventories_processed",
+            "inspection_retries",
             "test.capacity.preview",
             "queue_position",
             "wait_ms",

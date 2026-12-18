@@ -15790,6 +15790,69 @@
       "name": "project.branch.commits.refresh",
       "outputSchema": {
         "$defs": {
+          "RefreshPhase": {
+            "enum": [
+              "inventory",
+              "checkouts",
+              "retry",
+              "github_branches",
+              "github_pull_requests",
+              "complete"
+            ],
+            "type": "string"
+          },
+          "RefreshProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "checkouts_processed": {
+                "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "incomplete": {
+                "description": "A confirmed failure will make this refresh partial.",
+                "type": "boolean"
+              },
+              "inspection_retries": {
+                "description": "Bounded follow-up inspections scheduled for this request.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inventories_processed": {
+                "description": "Authorized physical repositories attempted, including unavailable inventories.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_progress_at": {
+                "description": "Time of the last saved step, including GitHub pages. Polls do not change it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "phase": {
+                "$ref": "#/$defs/RefreshPhase",
+                "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "repositories_total": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "repositories_total",
+              "inventories_processed",
+              "checkouts_processed",
+              "inspection_retries",
+              "incomplete"
+            ],
+            "type": "object"
+          },
           "RetirementReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -15860,6 +15923,17 @@
           },
           "queued_at": {
             "type": "string"
+          },
+          "refresh_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RefreshProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved work for a project refresh. Absent for other jobs and legacy records."
           },
           "retirement": {
             "anyOf": [
@@ -16417,6 +16491,69 @@
       "name": "project.branch.retire",
       "outputSchema": {
         "$defs": {
+          "RefreshPhase": {
+            "enum": [
+              "inventory",
+              "checkouts",
+              "retry",
+              "github_branches",
+              "github_pull_requests",
+              "complete"
+            ],
+            "type": "string"
+          },
+          "RefreshProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "checkouts_processed": {
+                "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "incomplete": {
+                "description": "A confirmed failure will make this refresh partial.",
+                "type": "boolean"
+              },
+              "inspection_retries": {
+                "description": "Bounded follow-up inspections scheduled for this request.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inventories_processed": {
+                "description": "Authorized physical repositories attempted, including unavailable inventories.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_progress_at": {
+                "description": "Time of the last saved step, including GitHub pages. Polls do not change it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "phase": {
+                "$ref": "#/$defs/RefreshPhase",
+                "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "repositories_total": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "repositories_total",
+              "inventories_processed",
+              "checkouts_processed",
+              "inspection_retries",
+              "incomplete"
+            ],
+            "type": "object"
+          },
           "RetirementReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -16487,6 +16624,17 @@
           },
           "queued_at": {
             "type": "string"
+          },
+          "refresh_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RefreshProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved work for a project refresh. Absent for other jobs and legacy records."
           },
           "retirement": {
             "anyOf": [
@@ -17038,6 +17186,69 @@
       "name": "project.refresh",
       "outputSchema": {
         "$defs": {
+          "RefreshPhase": {
+            "enum": [
+              "inventory",
+              "checkouts",
+              "retry",
+              "github_branches",
+              "github_pull_requests",
+              "complete"
+            ],
+            "type": "string"
+          },
+          "RefreshProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "checkouts_processed": {
+                "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "incomplete": {
+                "description": "A confirmed failure will make this refresh partial.",
+                "type": "boolean"
+              },
+              "inspection_retries": {
+                "description": "Bounded follow-up inspections scheduled for this request.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inventories_processed": {
+                "description": "Authorized physical repositories attempted, including unavailable inventories.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_progress_at": {
+                "description": "Time of the last saved step, including GitHub pages. Polls do not change it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "phase": {
+                "$ref": "#/$defs/RefreshPhase",
+                "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "repositories_total": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "repositories_total",
+              "inventories_processed",
+              "checkouts_processed",
+              "inspection_retries",
+              "incomplete"
+            ],
+            "type": "object"
+          },
           "RetirementReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -17108,6 +17319,17 @@
           },
           "queued_at": {
             "type": "string"
+          },
+          "refresh_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RefreshProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved work for a project refresh. Absent for other jobs and legacy records."
           },
           "retirement": {
             "anyOf": [
@@ -17214,6 +17436,69 @@
       "name": "project.job.status",
       "outputSchema": {
         "$defs": {
+          "RefreshPhase": {
+            "enum": [
+              "inventory",
+              "checkouts",
+              "retry",
+              "github_branches",
+              "github_pull_requests",
+              "complete"
+            ],
+            "type": "string"
+          },
+          "RefreshProgress": {
+            "additionalProperties": false,
+            "properties": {
+              "checkouts_processed": {
+                "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "incomplete": {
+                "description": "A confirmed failure will make this refresh partial.",
+                "type": "boolean"
+              },
+              "inspection_retries": {
+                "description": "Bounded follow-up inspections scheduled for this request.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inventories_processed": {
+                "description": "Authorized physical repositories attempted, including unavailable inventories.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_progress_at": {
+                "description": "Time of the last saved step, including GitHub pages. Polls do not change it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "phase": {
+                "$ref": "#/$defs/RefreshPhase",
+                "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "repositories_total": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "phase",
+              "repositories_total",
+              "inventories_processed",
+              "checkouts_processed",
+              "inspection_retries",
+              "incomplete"
+            ],
+            "type": "object"
+          },
           "RetirementReceipt": {
             "additionalProperties": false,
             "properties": {
@@ -17284,6 +17569,17 @@
           },
           "queued_at": {
             "type": "string"
+          },
+          "refresh_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RefreshProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved work for a project refresh. Absent for other jobs and legacy records."
           },
           "retirement": {
             "anyOf": [

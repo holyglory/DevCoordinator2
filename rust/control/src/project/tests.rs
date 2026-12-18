@@ -356,13 +356,34 @@ fn all_branches(service: &ProjectService, project: &str) -> Vec<api::Branch> {
     panic!("branch fixture pagination exceeded its bound");
 }
 
-#[test]
-fn independent_refreshes_take_turns_across_restarts_without_splitting_a_project() {
+mod refresh_progress;
+
+fn visit_refresh_worker(fixture: &Fixture) {
     use crate::{
         automation_test_support::FixtureClock,
         control_plane::ControlPlane,
         maintenance::{JobStatus, Scheduler, jobs},
     };
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &crate::access::RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let job = jobs::periodic(&plane)
+        .into_iter()
+        .find(|spec| spec.job.key() == "project-refresh")
+        .unwrap();
+    let scheduler = Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
+    let result = scheduler.visit_periodic(&job);
+    scheduler.shutdown_and_join();
+    assert_eq!(result.status, JobStatus::Complete);
+    assert_eq!(result.rows, 1);
+}
+
+#[test]
+fn independent_refreshes_take_turns_across_restarts_without_splitting_a_project() {
     let fixture = Fixture::new();
     let service = ProjectService::new(
         fixture.database.clone(),
@@ -417,24 +438,7 @@ fn independent_refreshes_take_turns_across_restarts_without_splitting_a_project(
     };
     // Recreate both the service and the actual worker. Only PostgreSQL can
     // carry the selection order or the individual scans between visits.
-    let step = || {
-        let plane = ControlPlane::with_adapters(
-            fixture.config.clone(),
-            fixture.database.clone(),
-            Arc::new(|_: &crate::access::RouteAccessSection| Ok(())),
-            Arc::new(FixtureClock),
-        )
-        .unwrap();
-        let job = jobs::periodic(&plane)
-            .into_iter()
-            .find(|spec| spec.job.key() == "project-refresh")
-            .unwrap();
-        let scheduler = Scheduler::new(fixture.database.clone(), 1, 2).unwrap();
-        let result = scheduler.visit_periodic(&job);
-        scheduler.shutdown_and_join();
-        assert_eq!(result.status, JobStatus::Complete);
-        assert_eq!(result.rows, 1);
-    };
+    let step = || visit_refresh_worker(&fixture);
     let first = start(&large, "local", false);
     step();
     let active = start(&large, "alias", false);
@@ -465,6 +469,7 @@ fn independent_refreshes_take_turns_across_restarts_without_splitting_a_project(
             &caller(),
         )
         .unwrap();
+    assert!(commits.refresh_progress.is_none());
     step();
     assert_eq!(status(&commits).state, "succeeded");
     assert_eq!(status(&first).revision, active.revision);
@@ -1024,7 +1029,15 @@ fn remote_pages_persist_and_keep_source_failures_independent() {
     }
     let job = finished.unwrap();
     runtime.block_on(remote.finish());
-    assert_eq!(shared.unwrap().unwrap().job_id, job.job_id);
+    let during_remote = shared.unwrap().unwrap();
+    assert_eq!(during_remote.job_id, job.job_id);
+    assert!(during_remote.error.is_none());
+    let progress = during_remote.refresh_progress.unwrap();
+    assert_eq!(progress.phase, api::RefreshPhase::GithubBranches);
+    assert!(progress.incomplete && progress.last_progress_at.is_some());
+    let done = job.refresh_progress.as_ref().unwrap();
+    assert_eq!(done.phase, api::RefreshPhase::Complete);
+    assert_ne!(done.last_progress_at, progress.last_progress_at);
     assert_eq!(
         service
             .refresh(

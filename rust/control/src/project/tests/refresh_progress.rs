@@ -1,0 +1,658 @@
+use super::*;
+use std::time::Instant;
+
+#[test]
+fn each_checkout_reads_its_own_outputs_without_scanning_the_repository() {
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path().join("alpha");
+    initialize(&root);
+    seed(&fixture, "alpha", &root, "alpha-main");
+    let project = configure(
+        &service,
+        &fixture,
+        "Catalogue",
+        vec![source("alpha", &["alpha"])],
+    )
+    .project
+    .project_id;
+    save_project_artifact(&fixture, &root.join("target"), "nested", "alpha");
+    // Both paths share the entire bounded index key. The full suffix
+    // and separator must decide whether the checkout owns the output.
+    let deep = root.with_file_name("x".repeat(150)).join("y".repeat(130));
+    save_project_artifact(&fixture, &deep.join("target"), "deep", "alpha");
+    fixture.database.transaction(|c| {
+        c.execute(
+            "INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms)
+             SELECT 'other-'||n,repository_id,kind,revision,
+                jsonb_set(jsonb_set(jsonb_set(record_json,
+                  '{artifact,artifact_id}',to_jsonb('other-'||n)),
+                  '{resource_key}',to_jsonb('other-key-'||n)),
+                  '{locator,path}',to_jsonb($1::text||'-sibling/'||n)),1
+             FROM storage_artifacts CROSS JOIN generate_series(1,5073) AS n
+             WHERE artifact_id='nested'",
+            [root.to_str().unwrap()],
+        )?;
+        c.execute_batch("ANALYZE storage_artifacts; ANALYZE project_checkout_artifacts")?;
+        Ok(())
+    }).unwrap();
+    let mut scans = vec![];
+    for (path, expected) in [
+        (&root, 1),
+        (&root.with_file_name("missing"), 0),
+        (&deep, 1),
+        (&deep.with_file_name("y".repeat(129)), 0),
+    ] {
+        let report: serde_json::Value = fixture
+            .database
+            .read(|c| {
+                Ok(c.query_row(
+                    &format!(
+                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+                        refresh::CHECKOUT_STORAGE
+                    ),
+                    params!["alpha", project, "alpha-main", path.to_str().unwrap()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let plan = &report[0]["Plan"];
+        let blocks = plan["Shared Hit Blocks"].as_u64().unwrap()
+            + plan["Shared Read Blocks"].as_u64().unwrap();
+        let text = plan.to_string();
+        let indexed = text.contains("storage_checkout_path_live");
+        eprintln!(
+            "unrelated=5073 matches={expected} blocks={blocks} indexed={indexed} execution_ms={}",
+            report[0]["Execution Time"]
+        );
+        assert_eq!(plan["Actual Rows"], expected);
+        if !indexed || blocks > 128 {
+            scans.push((expected, blocks));
+        }
+    }
+    assert!(
+        scans.is_empty(),
+        "checkout read unrelated storage: {scans:?}"
+    );
+}
+
+#[test]
+fn observed_and_bound_outputs_follow_the_serialized_owner() {
+    use api::artifacts::Adopt;
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path().join("alpha");
+    initialize(&root);
+    seed(&fixture, "alpha", &root, "alpha-main");
+    let project = configure(
+        &service,
+        &fixture,
+        "Outputs",
+        vec![source("alpha", &["alpha"])],
+    )
+    .project
+    .project_id;
+    save_project_artifact(&fixture, &root.join("target"), "nested", "alpha");
+    save_project_artifact(&fixture, &root.join("foreign"), "foreign", "project-alpha");
+    // Older writers could leave the original scalar stale in either direction.
+    fixture.database.transaction(|c| {
+        c.execute_batch("UPDATE storage_artifacts SET repository_id=CASE artifact_id WHEN 'nested' THEN 'project-alpha' ELSE 'alpha' END
+        WHERE artifact_id IN ('nested','foreign')")?;
+        Ok(())
+    }).unwrap();
+    drain(&service, &project, "observe");
+    let checkout = || {
+        service
+            .checkout(
+                api::CheckoutItem {
+                    project_id: project.clone(),
+                    worktree_id: "alpha-main".into(),
+                },
+                &caller(),
+            )
+            .unwrap()
+    };
+    let observed = checkout();
+    assert_eq!(observed.artifact_ids, ["nested"]);
+    save_project_artifact(
+        &fixture,
+        &fixture._temporary.path().join("external"),
+        "external",
+        "alpha",
+    );
+    service
+        .adopt_artifact(
+            Adopt {
+                project_id: project.clone(),
+                worktree_id: observed.worktree_id,
+                artifact_id: "external".into(),
+                expected_checkout_revision: observed.revision,
+                expected_artifact_revision: 1,
+                expected_revision: 0,
+                ownership: "exclusive".into(),
+                idempotency_key: "external".into(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    drain(&service, &project, "linked");
+    assert!(checkout().artifact_ids.iter().any(|id| id == "external"));
+    fixture.database.transaction(|c| {
+        c.execute_batch("UPDATE storage_artifacts SET record_json=jsonb_set(record_json,'{artifact,repository_id}',to_jsonb('project-alpha'::text)) WHERE artifact_id='external'")?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        fixture
+            .database
+            .read(|c| artifacts::active_records(c, &project, "alpha-main"))
+            .is_err()
+    );
+    let partial = drain_refresh(&service, &project, "changed");
+    assert_eq!(partial.state, "partial");
+    let held = checkout();
+    assert!(held.local_bytes.is_none() && !held.can_remove);
+}
+
+fn start(service: &ProjectService, project: &str, key: &str) -> api::Job {
+    service
+        .refresh(
+            api::Refresh {
+                project_id: project.into(),
+                idempotency_key: key.into(),
+                include_remote: false,
+            },
+            &caller(),
+        )
+        .unwrap()
+}
+
+fn read(service: &ProjectService, job: &api::Job) -> api::Job {
+    service
+        .job(
+            api::JobReference {
+                project_id: job.project_id.clone(),
+                job_id: job.job_id.clone(),
+            },
+            &caller(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn every_head_precedes_inspection_of_retained_copies() {
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path();
+    let sources = ["alpha", "bravo", "charlie"];
+    for name in sources {
+        let path = root.join(name);
+        initialize(&path);
+        seed(&fixture, name, &path, &format!("{name}-main"));
+    }
+    // Historical registrations stay inspectable after their directories go away.
+    fixture.database.transaction(|c| {
+        c.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at)
+                   SELECT 'history-'||n,'alpha',$1::text||'/gone-'||n,'t','t'
+                   FROM generate_series(1,96) n", [root.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
+    let project = configure(
+        &service,
+        &fixture,
+        "Heads",
+        sources.iter().map(|name| source(name, &[name])).collect(),
+    )
+    .project
+    .project_id;
+    let began = Instant::now();
+    let baseline = drain_refresh(&service, &project, "old");
+    assert_eq!(baseline.state, "succeeded");
+    eprintln!(
+        "retained copies=96 live=3 turns={} elapsed_ms={}",
+        (baseline.revision - 1) / 2,
+        began.elapsed().as_millis()
+    );
+    let prior = service.status(reference(&project), &caller()).unwrap();
+    let heads = sources.map(|name| {
+        let path = root.join(name);
+        git(
+            &path,
+            &["commit", "-qm", &format!("advance {name}"), "--allow-empty"],
+        );
+        git(&path, &["rev-parse", "HEAD"])
+    });
+    let job = start(&service, &project, "current");
+    let queued = job.refresh_progress.as_ref().unwrap();
+    assert_eq!(queued.phase, api::RefreshPhase::Inventory);
+    assert_eq!(queued.repositories_total, 3);
+    assert!(queued.last_progress_at.is_none());
+    let started = Instant::now();
+    for i in 1..=3 {
+        visit_refresh_worker(&fixture);
+        let progress = read(&service, &job).refresh_progress.unwrap();
+        assert_eq!(progress.inventories_processed, i);
+        assert_eq!(progress.checkouts_processed, 0);
+        assert!(progress.last_progress_at.is_some());
+        assert!(!progress.incomplete);
+    }
+    let active = read(&service, &job);
+    let status = service.status(reference(&project), &caller()).unwrap();
+    assert!(status.refreshing);
+    assert_eq!(status.refreshed_at, prior.refreshed_at);
+    assert_eq!(active.state, "running");
+    assert_eq!(
+        active.refresh_progress.unwrap().phase,
+        api::RefreshPhase::Checkouts
+    );
+    for (name, head) in sources.iter().zip(heads) {
+        let row = service
+            .checkout(
+                api::CheckoutItem {
+                    project_id: project.clone(),
+                    worktree_id: format!("{name}-main"),
+                },
+                &caller(),
+            )
+            .unwrap();
+        assert_eq!(
+            row.head.as_ref(),
+            Some(&head),
+            "publish {name} before any checkout inspection"
+        );
+        assert!(
+            status
+                .branches
+                .iter()
+                .any(|b| b.head.as_ref() == Some(&head) && b.repository_id == *name)
+        );
+        assert!(!row.can_remove && row.dirty.is_none());
+    }
+    eprintln!(
+        "three changed heads visible after 3 visits elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let mut budget = Budget::new(Duration::from_secs(10), 1, 256 * 1024);
+    service.refresh_step(&mut budget);
+    assert_eq!(
+        read(&service, &job)
+            .refresh_progress
+            .unwrap()
+            .checkouts_processed,
+        1,
+        "honor a narrower worker budget"
+    );
+    assert_eq!(budget.rows(), 1);
+    let completed = drain_refresh(&service, &project, "current");
+    assert_eq!(completed.state, "succeeded");
+    let progress = completed.refresh_progress.as_ref().unwrap();
+    assert_eq!(progress.phase, api::RefreshPhase::Complete);
+    assert_eq!(progress.checkouts_processed, 99);
+    assert_eq!(progress.inspection_retries, 0);
+    assert!(!progress.incomplete);
+    assert!(
+        completed.revision < 96,
+        "batch cheap retained rows, revision={}",
+        completed.revision
+    );
+    let gone = service
+        .checkout(
+            api::CheckoutItem {
+                project_id: project.clone(),
+                worktree_id: "history-96".into(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    assert_eq!(gone.exists, Some(false));
+    assert!(!gone.can_remove && gone.dirty.is_none());
+}
+
+#[test]
+fn running_refresh_and_its_alias_wait_for_terminal_retry_advice() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path();
+    for name in ["alpha", "bravo"] {
+        let path = root.join(name);
+        initialize(&path);
+        seed(&fixture, name, &path, &format!("{name}-main"));
+    }
+    let held = root.join("00-private");
+    git(
+        &root.join("alpha"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "unavailable",
+            held.to_str().unwrap(),
+        ],
+    );
+    let project = configure(
+        &service,
+        &fixture,
+        "Unavailable",
+        vec![source("alpha", &["alpha"]), source("bravo", &["bravo"])],
+    )
+    .project
+    .project_id;
+    drain(&service, &project, "prior");
+    let prior = service.status(reference(&project), &caller()).unwrap();
+    let access = fs::metadata(&held).unwrap().permissions();
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o000)).unwrap();
+    let job = start(&service, &project, "active");
+    let mut running_error = false;
+    let mut running_incomplete = false;
+    let mut terminal = None;
+    for _ in 0..14 {
+        visit_refresh_worker(&fixture);
+        let current = read(&service, &job);
+        let replay = start(&service, &project, "active");
+        assert_eq!(replay, current);
+        if current.finished_at.is_some() {
+            terminal = Some(current);
+            break;
+        }
+        let alias = start(&service, &project, "alias");
+        assert_eq!(alias.job_id, job.job_id);
+        assert_eq!(current.refresh_progress, alias.refresh_progress);
+        running_incomplete |= current.refresh_progress.unwrap().incomplete;
+        running_error |= current.error.is_some() || alias.error.is_some();
+    }
+    fs::set_permissions(&held, access).unwrap();
+    let terminal = terminal.unwrap();
+    assert_eq!(terminal.state, "partial");
+    assert!(running_incomplete);
+    let progress = terminal.refresh_progress.as_ref().unwrap();
+    assert!(progress.incomplete);
+    assert_eq!(
+        progress.inspection_retries, 0,
+        "permission failures never auto-retry"
+    );
+    assert_eq!(progress.checkouts_processed, 3);
+    let partial = service.status(reference(&project), &caller()).unwrap();
+    assert_eq!(partial.refreshed_at, prior.refreshed_at);
+    let copy = partial
+        .checkouts
+        .iter()
+        .find(|r| r.absolute_path.as_deref() == held.to_str())
+        .unwrap();
+    assert!(copy.dirty.is_none() && !copy.can_remove && copy.local_bytes.is_none());
+    assert!(
+        partial
+            .repositories
+            .iter()
+            .any(|r| r.repository_id == "alpha" && r.refresh_state == "failed")
+    );
+    assert_eq!(start(&service, &project, "alias"), terminal);
+    let reason = terminal.error.as_deref().unwrap();
+    assert!(
+        reason.contains("checkout")
+            && reason.contains("new request key")
+            && !reason.contains("00-private"),
+        "{reason}"
+    );
+    assert!(
+        !running_error,
+        "an active refresh must not ask for a new request"
+    );
+}
+
+#[test]
+fn status_timeout_recovers_on_a_new_worker_without_a_second_request() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path();
+    let source_path = root.join("alpha");
+    initialize(&source_path);
+    seed(&fixture, "alpha", &source_path, "alpha-main");
+    let linked = root.join("00-linked");
+    git(
+        &source_path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "slow",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let project = configure(
+        &service,
+        &fixture,
+        "Timeout",
+        vec![source("alpha", &["alpha"])],
+    )
+    .project
+    .project_id;
+    drain(&service, &project, "prior");
+    let index = PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let backup = index.with_file_name("original-index");
+    let job = start(&service, &project, "slow");
+    visit_refresh_worker(&fixture);
+    // Block the real git status index read. No timer or mocked command
+    // controls the result. Only the worker's own native deadline releases it.
+    fs::rename(&index, &backup).unwrap();
+    let raw = CString::new(index.as_os_str().as_bytes()).unwrap();
+    // SAFETY: raw is a live NUL-terminated path in this test's linked Git directory.
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    let began = Instant::now();
+    visit_refresh_worker(&fixture);
+    fs::rename(&backup, &index).unwrap();
+    let deferred = read(&service, &job);
+    let awaiting = deferred.refresh_progress.as_ref().unwrap();
+    assert_eq!(awaiting.phase, api::RefreshPhase::Retry);
+    assert_eq!(awaiting.inspection_retries, 1);
+    assert_eq!(awaiting.checkouts_processed, 0);
+    assert!(!awaiting.incomplete && deferred.error.is_none());
+    let state = service.status(reference(&project), &caller()).unwrap();
+    let observed = state
+        .checkouts
+        .iter()
+        .find(|r| r.branch_name.as_deref() == Some("slow"))
+        .unwrap();
+    assert!(observed.dirty.is_none() && !observed.can_remove);
+    eprintln!(
+        "first Git timeout elapsed_ms={}",
+        began.elapsed().as_millis()
+    );
+    for _ in 0..5 {
+        visit_refresh_worker(&fixture);
+        if read(&service, &job).finished_at.is_some() {
+            break;
+        }
+    }
+    let complete = read(&service, &job);
+    assert_eq!(
+        complete.state, "succeeded",
+        "a transient timeout should recover in the admitted job"
+    );
+    assert_eq!(complete.started_at, deferred.started_at);
+    let progress = complete.refresh_progress.as_ref().unwrap();
+    assert_eq!(progress.inspection_retries, 1);
+    assert_eq!(progress.checkouts_processed, 2);
+    assert!(!progress.incomplete);
+    assert_eq!(complete.queued_at, job.queued_at);
+    assert!(complete.error.is_none());
+    assert_eq!(start(&service, &project, "slow"), complete);
+    let recovered = service
+        .checkout(
+            api::CheckoutItem {
+                project_id: project,
+                worktree_id: observed.worktree_id.clone(),
+            },
+            &caller(),
+        )
+        .unwrap();
+    assert_eq!(recovered.dirty, Some(false));
+    // A persistently unavailable index must not monopolize the worker.
+    let stuck = start(&service, &job.project_id, "unreadable");
+    visit_refresh_worker(&fixture);
+    fs::rename(&index, &backup).unwrap();
+    // SAFETY: this is the same unique path restored immediately above.
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    visit_refresh_worker(&fixture);
+    let began = Instant::now();
+    visit_refresh_worker(&fixture);
+    eprintln!(
+        "single retry timeout elapsed_ms={}",
+        began.elapsed().as_millis()
+    );
+    fs::rename(&backup, &index).unwrap();
+    let held = read(&service, &stuck);
+    assert!(held.error.is_none());
+    assert!(held.refresh_progress.as_ref().unwrap().incomplete);
+    let partial = drain_refresh(&service, &job.project_id, "unreadable");
+    assert_eq!(partial.state, "partial");
+    assert_eq!(partial.refresh_progress.unwrap().inspection_retries, 1);
+    assert!(partial.error.unwrap().contains("new request key"));
+}
+
+#[test]
+fn advancing_checkout_after_inventory_cannot_be_reported_clean_at_its_old_head() {
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path();
+    let repo = root.join("alpha");
+    initialize(&repo);
+    seed(&fixture, "alpha", &repo, "alpha-main");
+    let linked = root.join("linked");
+    let switched = root.join("switched");
+    for (name, path) in [("before", &linked), ("same-commit", &switched)] {
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+        );
+    }
+    let project = configure(
+        &service,
+        &fixture,
+        "Late",
+        vec![source("alpha", &["alpha"])],
+    )
+    .project
+    .project_id;
+    let job = start(&service, &project, "before");
+    visit_refresh_worker(&fixture);
+    let prior = git(&linked, &["rev-parse", "HEAD"]);
+    git(
+        &linked,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "advance during inspection",
+        ],
+    );
+    git(&switched, &["switch", "-q", "-c", "another"]);
+    let failed = drain_refresh(&service, &project, "before");
+    assert_eq!(job.job_id, failed.job_id);
+    assert_eq!(
+        failed.state, "partial",
+        "a changed checkout must not inherit the previous head's clean status"
+    );
+    let status = service.status(reference(&project), &caller()).unwrap();
+    for branch in ["before", "same-commit"] {
+        let row = status
+            .checkouts
+            .iter()
+            .find(|r| r.branch_name.as_deref() == Some(branch))
+            .unwrap();
+        assert_eq!(row.head.as_ref(), Some(&prior));
+        assert!(row.dirty.is_none() && !row.can_remove);
+    }
+    drain(&service, &project, "verified");
+    let verified = service.status(reference(&project), &caller()).unwrap();
+    let current = git(&linked, &["rev-parse", "HEAD"]);
+    assert!(
+        verified
+            .checkouts
+            .iter()
+            .any(|r| r.head.as_ref() == Some(&current) && r.dirty == Some(false))
+    );
+    assert!(
+        verified
+            .checkouts
+            .iter()
+            .any(|r| r.branch_name.as_deref() == Some("another") && r.dirty == Some(false))
+    );
+}
+
+#[test]
+fn legacy_status_cursor_resumes_its_saved_path_after_publishing_later_sources() {
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path();
+    for name in ["alpha", "bravo"] {
+        let path = root.join(name);
+        initialize(&path);
+        seed(&fixture, name, &path, &format!("{name}-main"));
+    }
+    let project = configure(
+        &service,
+        &fixture,
+        "Old",
+        vec![source("alpha", &["alpha"]), source("bravo", &["bravo"])],
+    )
+    .project
+    .project_id;
+    let job = start(&service, &project, "old");
+    visit_refresh_worker(&fixture);
+    let active = read(&service, &job);
+    let failure = "alpha checkout alpha-main inspection failed. Check owner access, then retry project.refresh with a new request key";
+    fixture.database.transaction(|c|{
+        c.execute("UPDATE project_jobs SET error=$2,cursor=((cursor::jsonb-'progress'-'failed_inventories'-'retry_checkout') ||
+            jsonb_build_object('physical',0,'stage','status','after',$3::text,'had_error',true,
+                               'failed_sources',jsonb_build_array('alpha'),'first_failure',$2::text,
+                               'failure_details',jsonb_build_object('alpha','inspection failed')))::text
+            WHERE job_id=$1",params![job.job_id,failure,root.join("alpha").to_string_lossy()])?;
+        Ok(())
+    }).unwrap();
+    let legacy = read(&service, &job);
+    assert!(legacy.error.is_none() && legacy.refresh_progress.is_none());
+    assert_eq!(start(&service, &project, "old"), legacy);
+    let alias = start(&service, &project, "resumed");
+    assert!(alias.error.is_none());
+    visit_refresh_worker(&fixture);
+    let progress = read(&service, &job).refresh_progress.unwrap();
+    assert_eq!(progress.inventories_processed, 2);
+    assert_eq!(progress.checkouts_processed, 0);
+    assert!(progress.incomplete);
+    let status = service.status(reference(&project), &caller()).unwrap();
+    assert!(status.branches.iter().any(|r| r.repository_id == "bravo"));
+    let done = drain_refresh(&service, &project, "resumed");
+    assert_eq!(done.job_id, job.job_id);
+    assert_eq!(done.state, "partial");
+    assert_eq!(done.started_at, active.started_at);
+    assert_eq!(done.error.as_deref(), Some(failure));
+    assert_eq!(
+        done.refresh_progress.unwrap().checkouts_processed,
+        1,
+        "do not replay a previously checked path"
+    );
+}

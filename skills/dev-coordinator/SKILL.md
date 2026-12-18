@@ -192,6 +192,17 @@ When the same authorized work can safely continue, request a new review
 with a new key for the unresolved targets. Keep the original grouping and
 options. Never replay a refusal or include completed items again.
 
+Follow an active `project.refresh` by project and job ID with
+`project.job.status`. When available, use `refresh_progress` to distinguish
+inventory and inspection. `inventories_processed` counts attempts, including
+failures. `inspection_retries` counts automatic follow-ups. A published head
+can be read while inspections continue. Confirm its exact repository, branch
+and commit. Preserve unknown cleanliness, protection and remote status.
+Do not start a second refresh because the first is slow. After a terminal
+partial result, inspect the affected sources, resolve the reported problem
+within existing authority and request a new refresh with a new key if needed.
+Keep independent work moving. A completed phase alone cannot prove success.
+
 After a delay or an unrelated edit, use the service's new plan only after it
 rechecks the same target, contents, ownership, activity, recoverability,
 dependencies and protections. Preserve earlier plans, receipts and deadlines.

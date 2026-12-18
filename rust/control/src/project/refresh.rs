@@ -2,17 +2,68 @@
 use super::*;
 use crate::maintenance::{Budget, JobResult, JobStatus};
 use crate::repository::{GIT_AUDIT_OUTPUT_LIMIT, run_git_arguments, run_git_arguments_complete};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REFS: usize = 4096;
 const MAX_CHECKOUTS: usize = 4096;
 const MAX_COMMITS: usize = 200;
+// Amortize admission and source identity checks for short observations.
+// Always yield after a slow row and reserve a full native status budget.
+const CHECKOUT_BATCH: usize = 16;
+const CHECKOUT_SLICE: Duration = Duration::from_millis(500);
+const HEAD_CHANGED: &str = "checkout head changed during inspection";
+const PARTIAL_REFRESH: &str =
+    "Source refresh incomplete. Retry project.refresh with a new request key";
+// The live index only narrows candidates. Recheck the complete owner and
+// locator path, including unbound outputs with no recorded ancestor keys.
+// In byte order '/' precedes '0'. The inclusive upper bound also covers
+// prefixes truncated before the separator. Active links are independent of
+// location and removal, so a stale external binding still gets inspected.
+pub(super) const CHECKOUT_STORAGE: &str = r#"
+    WITH members AS MATERIALIZED (
+        (SELECT artifact_id FROM project_checkout_artifacts
+         WHERE project_id=$2 AND worktree_id=$3 AND active LIMIT 4097)
+        UNION
+        (SELECT artifact_id FROM storage_artifacts
+         WHERE removed_at_ms IS NULL AND kind='worktree'
+           AND left(projection_repository_id,128) COLLATE "C"=left($1::text,128)
+           AND projection_repository_id=$1
+           AND left(COALESCE(record_json#>>'{locator,path}',record_json#>>'{locator,target}'),256) COLLATE "C"=left($4::text,256)
+           AND COALESCE(record_json#>>'{locator,path}',record_json#>>'{locator,target}')=$4
+         LIMIT 4097)
+        UNION
+        (SELECT artifact_id FROM storage_artifacts
+         WHERE removed_at_ms IS NULL AND kind IN ('build_output','dependency_cache')
+           AND left(projection_repository_id,128) COLLATE "C"=left($1::text,128)
+           AND projection_repository_id=$1
+           AND left(COALESCE(record_json#>>'{locator,path}',record_json#>>'{locator,target}'),256) COLLATE "C"
+               BETWEEN left($4::text||'/',256) AND left($4::text||'0',256)
+           AND starts_with(COALESCE(record_json#>>'{locator,path}',record_json#>>'{locator,target}'),$4||'/')
+         LIMIT 4097)
+        LIMIT 4097
+    )
+    SELECT s.artifact_id,s.record_json::text,b.bound_device,b.bound_inode
+    FROM members m JOIN storage_artifacts s USING(artifact_id)
+    LEFT JOIN project_checkout_artifacts b ON b.artifact_id=m.artifact_id
+        AND b.project_id=$2 AND b.worktree_id=$3 AND b.active
+    ORDER BY s.artifact_id"#;
 #[derive(Default, Serialize, Deserialize)]
 struct RefreshCursor {
+    // Keep the original cursor at the first unfinished physical source.
+    // A resumed legacy job can publish later inventories without losing its path.
     physical: usize,
     stage: String,
     after: String,
+    #[serde(default)]
+    progress: api::RefreshProgress,
+    #[serde(default)]
+    failed_inventories: BTreeSet<usize>,
+    #[serde(default)]
+    retry_checkout: Option<String>,
     remote_source: usize,
     remote_cursor: Option<String>,
     remote_after: String,
@@ -27,6 +78,59 @@ struct RefreshCursor {
     remote_branch_observations: BTreeMap<String, RemoteBranchObservation>,
     #[serde(default)]
     observations_initialized: bool,
+}
+
+impl RefreshCursor {
+    fn next_inventory(&mut self, total: usize) -> usize {
+        // Previously a job completed every checkout before moving to the
+        // next inventory. A status cursor has already published this one.
+        let legacy = self
+            .physical
+            .saturating_add(usize::from(self.stage == "status"));
+        let next = (self.progress.inventories_processed as usize)
+            .max(legacy)
+            .min(total);
+        self.progress.repositories_total = total as u32;
+        self.progress.inventories_processed = next as u32;
+        next
+    }
+
+    fn next_checkout_source(&mut self) {
+        while self.failed_inventories.remove(&self.physical) {
+            self.physical += 1;
+        }
+        self.stage = if self.physical < self.progress.inventories_processed as usize {
+            "status".into()
+        } else {
+            String::new()
+        };
+    }
+
+    fn finish_checkout_source(&mut self) {
+        self.physical += 1;
+        self.after.clear();
+        self.retry_checkout = None;
+        self.next_checkout_source();
+    }
+
+    fn checkpoint(&mut self, finished: bool, now: &str) {
+        use api::RefreshPhase;
+        self.progress.phase = if finished {
+            RefreshPhase::Complete
+        } else if self.progress.inventories_processed < self.progress.repositories_total {
+            RefreshPhase::Inventory
+        } else if self.retry_checkout.is_some() {
+            RefreshPhase::Retry
+        } else if self.stage == "status" {
+            RefreshPhase::Checkouts
+        } else if self.stage == "pull_requests" {
+            RefreshPhase::GithubPullRequests
+        } else {
+            RefreshPhase::GithubBranches
+        };
+        self.progress.incomplete = self.had_error;
+        self.progress.last_progress_at = Some(now.into());
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct RemoteBranchObservation {
@@ -50,6 +154,9 @@ impl Pending {
         let recovery = match error.code {
             ErrorCode::PermissionDenied if stage.starts_with("GitHub") => "Check GitHub access",
             ErrorCode::PermissionDenied => "Check owner access",
+            ErrorCode::ConfigurationConflict if error.message == HEAD_CHANGED => {
+                "Check the current branch and commit"
+            }
             ErrorCode::ConfigurationConflict | ErrorCode::RepositoryNotFound => {
                 "Verify repository and checkout registration"
             }
@@ -210,35 +317,26 @@ impl ProjectService {
             }
             p.cursor.observations_initialized = true;
         }
+        // One turn publishes one full, independently verified Git inventory.
+        // Per-copy work starts only after all authorized sources had a turn.
+        let next = p.cursor.next_inventory(p.physical.len());
+        let inventory = next < p.physical.len();
+        let index = if inventory { next } else { p.cursor.physical };
+        let target = p.physical.get(index).cloned();
         let mut stage = "source registration";
         let mut source = None;
-        let attempt = (|| -> Result<(), ProtocolError> {
-            if p.cursor.physical < p.physical.len() {
-                let id = p.physical[p.cursor.physical].clone();
-                let physical = self.physical(&p.project, &id)?;
+        let rows_before = budget.rows();
+        let attempt = (|| -> Result<bool, ProtocolError> {
+            if let Some(id) = &target {
+                let physical = self.physical(&p.project, id)?;
                 source = Some(physical.source.clone());
                 self.verify_physical(&physical)?;
-                match p.cursor.stage.as_str() {
-                    "status" => {
-                        stage = "checkout status and storage";
-                        let after = p.cursor.after.clone();
-                        if let Some(last) =
-                            self.refresh_checkout(&mut p, &physical, &after, budget)?
-                        {
-                            p.cursor.after = last;
-                        } else {
-                            p.cursor.physical += 1;
-                            p.cursor.stage.clear();
-                            p.cursor.after.clear();
-                        }
-                    }
-                    _ => {
-                        stage = "Git branch and checkout inventory";
-                        if self.refresh_inventory(&mut p, &physical, budget)? {
-                            p.cursor.stage = "status".into();
-                            p.cursor.after.clear();
-                        }
-                    }
+                if inventory {
+                    stage = "Git branch and checkout inventory";
+                    self.refresh_inventory(&p, &physical, budget)?;
+                } else {
+                    stage = "checkout status and storage";
+                    return self.refresh_checkouts(&mut p, &physical, budget);
                 }
             } else if p.remote {
                 stage = if p.cursor.stage == "pull_requests" {
@@ -248,15 +346,26 @@ impl ProjectService {
                 };
                 self.refresh_remote(&mut p, budget)?;
             }
-            Ok(())
+            Ok(true)
         })();
+        if matches!(attempt, Ok(false)) {
+            // No inspection began before yielding. Preserve the last durable
+            // progress time and the exact cursor for the next worker visit.
+            self.wake.notify_one();
+            return Ok(0);
+        }
         let sources = self.remote_sources(&p)?;
         if let Err(error) = attempt {
-            if let Some(id) = p.physical.get(p.cursor.physical).cloned() {
+            if let Some(id) = &target {
                 if source.is_none() {
                     source = self.database.read(|c| c.query_row("SELECT repository_id FROM project_repository_memberships WHERE project_id=$1 AND physical_repository_id=$2", params![p.project,id], |r|r.get::<_,String>(0)).optional().map_err(DatabaseError::from)).map_err(database_error)?;
                 }
-                p.fail(source.as_deref(), &id, stage, &error);
+                p.fail(source.as_deref(), id, stage, &error);
+                if inventory {
+                    p.cursor.failed_inventories.insert(index);
+                } else {
+                    p.cursor.finish_checkout_source();
+                }
             } else if let Some((source, url)) = sources.get(p.cursor.remote_source) {
                 p.fail(Some(source), source, stage, &error);
                 if p.cursor.stage != "pull_requests"
@@ -271,43 +380,50 @@ impl ProjectService {
                     }).map_err(database_error)?;
                 }
             }
-            if p.cursor.physical < p.physical.len() {
-                p.cursor.physical += 1;
-                p.cursor.stage.clear();
-                p.cursor.after.clear();
-            } else {
+            if target.is_none() {
                 p.cursor.remote_source += 1;
                 p.cursor.remote_cursor = None;
                 p.cursor.remote_after.clear();
                 p.cursor.stage.clear();
             }
         }
+        if inventory {
+            p.cursor.progress.inventories_processed += 1;
+            p.cursor.next_checkout_source();
+        }
         let finished = p.cursor.physical >= p.physical.len()
             && (!p.remote || p.cursor.remote_source >= sources.len());
         let now = timestamp();
+        p.cursor.checkpoint(finished, &now);
+        let terminal_error = (finished && p.cursor.had_error)
+            .then(|| p.cursor.first_failure.as_deref().unwrap_or(PARTIAL_REFRESH));
         self.database.transaction(|c|{
             // Admission may attach another request while Git/HTTP work is in
             // flight. Preserve those durable aliases from the current row,
             // not the worker's earlier cursor snapshot.
-            c.execute("UPDATE project_jobs SET cursor=jsonb_set($2::jsonb,'{refresh_request_aliases}',coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb))::text,state=$3,finished_at=$4,error=coalesce(error,$5),revision=revision+1 WHERE job_id=$1",params![p.id,json(&p.cursor)?,if finished {if p.cursor.had_error{"partial"}else{"succeeded"}}else{"running"},finished.then_some(now.clone()),p.cursor.first_failure])?;
+            c.execute("UPDATE project_jobs SET cursor=jsonb_set($2::jsonb,'{refresh_request_aliases}',coalesce(cursor::jsonb->'refresh_request_aliases','[]'::jsonb))::text,state=$3,finished_at=$4,error=coalesce(error,$5),revision=revision+1 WHERE job_id=$1",params![p.id,json(&p.cursor)?,if finished {if p.cursor.had_error{"partial"}else{"succeeded"}}else{"running"},finished.then_some(now.clone()),terminal_error])?;
             if finished {
                 for (source,_) in &sources {
                     if p.cursor.failed_sources.contains(source){
                         // Only an attempted remote branch observation may
                         // mark the independently cached GitHub facts failed.
-                        let error=p.cursor.failure_details.get(source).map(String::as_str).unwrap_or("Source refresh incomplete. Retry project.refresh with a new request key");
+                        let error=p.cursor.failure_details.get(source).map(String::as_str).unwrap_or(PARTIAL_REFRESH);
                         c.execute("UPDATE project_sources SET refresh_state='failed',error=$3 WHERE project_id=$1 AND repository_id=$2",params![p.project,source,error])?;
                     }
                     else {c.execute("UPDATE project_sources SET last_success=$3,error=NULL WHERE project_id=$1 AND repository_id=$2",params![p.project,source,now])?;}
                 }
-                c.execute("UPDATE projects SET refreshed_at=$2 WHERE project_id=$1",params![p.project,now])?;
+                if !p.cursor.had_error {
+                    c.execute("UPDATE projects SET refreshed_at=$2 WHERE project_id=$1",params![p.project,now])?;
+                }
                 observed(c,&p.project,&p.actor,&now)?;
                 event(c,&p.project,None,None,None,"project.refreshed",if p.cursor.had_error{"Refresh finished with unavailable source observations"}else{"Project source observations were refreshed"},&p.actor,&now)?;
                 c.execute("DELETE FROM project_remote_observations WHERE job_id=$1",[&p.id])?;
             }
             Ok(())
         }).map_err(database_error)?;
-        budget.consume(1, 0);
+        if budget.rows() == rows_before {
+            budget.consume(1, 0);
+        }
         if !finished {
             self.wake.notify_one();
         } else {
@@ -358,10 +474,10 @@ impl ProjectService {
     }
     fn refresh_inventory(
         &self,
-        p: &mut Pending,
+        p: &Pending,
         physical: &Physical,
         budget: &mut Budget,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<(), ProtocolError> {
         let mut worktrees = parse_worktrees(&git(
             physical,
             &["worktree", "list", "--porcelain", "-z"],
@@ -386,8 +502,7 @@ impl ProjectService {
         }
         let roots = self.root_inputs(&p.project)?;
         let now = timestamp();
-        // Publish the full Git inventory before inspecting any individual
-        // checkout. Each status step verifies and adopts at most one copy.
+        // Never attach an old clean status to a newly published Git head.
         self.database.transaction(|c|{
             let retained_data = crate::deployment_state::retained::paths(c)?;
             let mut branch_ids=BTreeMap::new();
@@ -413,6 +528,8 @@ impl ProjectService {
                 row.relative_path=relative;row.root_kind=kind;row.branch_name=worktree.branch.clone();row.branch_id=worktree.branch.as_ref().and_then(|name|branch_ids.get(name).cloned());row.head=worktree.head.clone();row.revision+=1;
                 row.registration_state=if registered.is_some(){"registered".into()}else{"unregistered".into()};
                 row.protection_reasons.clear();
+                row.dirty=None;
+                row.protection_reasons.push("checkout has not been inspected".into());
                 if worktree.locked{row.protection_reasons.push("Git worktree is locked".into());}
                 if worktree.prunable{row.protection_reasons.push("Git reports a missing or prunable checkout".into());}
                 decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
@@ -446,33 +563,89 @@ impl ProjectService {
             c.execute("UPDATE project_sources SET refresh_state='local' WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source])?;
             observed(c,&p.project,&p.actor,&now)?;Ok(())
         }).map_err(database_error)?;
-        Ok(true)
+        Ok(())
     }
     fn root_inputs(&self, id: &str) -> Result<Vec<api::RootInput>, ProtocolError> {
         self.database
             .read(|c| root_inputs(c, id))
             .map_err(database_error)
     }
+    fn refresh_checkouts(
+        &self,
+        p: &mut Pending,
+        physical: &Physical,
+        budget: &mut Budget,
+    ) -> Result<bool, ProtocolError> {
+        // A checkout's unique path stays stable when its temporary ID is
+        // adopted. Restart an older ID-based cursor at the first path.
+        let after = p.cursor.after.as_str();
+        let after = if after.starts_with('/') { after } else { "" };
+        let paths = self
+            .database
+            .read(|c| {
+                c.prepare(
+                    "SELECT absolute_path FROM project_checkouts
+                       WHERE project_id=$1 AND physical_repository_id=$2 AND absolute_path>$3
+                       ORDER BY absolute_path LIMIT $4",
+                )?
+                .query_map(
+                    params![p.project, physical.id, after, CHECKOUT_BATCH as i64],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<crate::database::Result<Vec<_>>>()
+                .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)?;
+        if paths.is_empty() {
+            p.cursor.finish_checkout_source();
+            return Ok(true);
+        }
+        let began = Instant::now();
+        for (index, path) in paths.into_iter().enumerate() {
+            if budget.exhausted() {
+                return Ok(index > 0);
+            }
+            if index > 0 && (began.elapsed() >= CHECKOUT_SLICE || budget.remaining() < GIT_TIMEOUT)
+            {
+                break;
+            }
+            // Read only the current record immediately before its native
+            // checks. Do not retain a page of stale, potentially large rows.
+            let raw = self.database.read(|c| {
+                c.query_row("SELECT record_json::text FROM project_checkouts
+                             WHERE project_id=$1 AND physical_repository_id=$2 AND absolute_path=$3",
+                    params![p.project,physical.id,path],|r|r.get::<_,String>(0)).map_err(DatabaseError::from)
+            }).map_err(database_error)?;
+            let row: api::Checkout = from_json(&raw).map_err(database_error)?;
+            if row.absolute_path.as_deref() != Some(&path) {
+                return Err(conflict());
+            }
+            self.refresh_checkout(p, physical, row, budget)?;
+            budget.consume(1, raw.len() as u64);
+            if p.cursor.retry_checkout.is_some() {
+                // Leave the path cursor before this row. The next ordinary
+                // turn must repeat all owner, membership and identity checks.
+                break;
+            }
+            p.cursor.after = path;
+            p.cursor.progress.checkouts_processed += 1;
+        }
+        Ok(true)
+    }
+
     fn refresh_checkout(
         &self,
         p: &mut Pending,
         physical: &Physical,
-        after: &str,
-        budget: &mut Budget,
-    ) -> Result<Option<String>, ProtocolError> {
-        // A checkout's unique path stays stable when its temporary ID is
-        // adopted. Restart an older ID-based cursor at the first path.
-        let after = if after.starts_with('/') { after } else { "" };
-        let row=self.database.read(|c|{c.query_row("SELECT record_json::text FROM project_checkouts WHERE project_id=$1 AND physical_repository_id=$2 AND absolute_path>$3 ORDER BY absolute_path LIMIT 1",params![p.project,physical.id,after],|r|r.get::<_,String>(0)).optional().map_err(DatabaseError::from)}).map_err(database_error)?;
-        let Some(raw) = row else {
-            return Ok(None);
-        };
-        let mut row: api::Checkout = from_json(&raw).map_err(database_error)?;
+        mut row: api::Checkout,
+        budget: &Budget,
+    ) -> Result<(), ProtocolError> {
         let path = PathBuf::from(
             row.absolute_path
                 .as_deref()
                 .ok_or_else(|| invalid("checkout path is unavailable"))?,
         );
+        let retrying = p.cursor.retry_checkout.take().as_deref() == Some(&row.worktree_id);
         row.exists = None;
         let inspection = (|| -> Result<Option<bool>, ProtocolError> {
             row.exists = Some(match std::fs::metadata(&path) {
@@ -521,21 +694,32 @@ impl ProjectService {
                     row.worktree_id = registered.worktree_id;
                     row.registration_state = "registered".into();
                 }
-                Ok(Some(
-                    !git(
-                        &current,
-                        &[
-                            "--no-optional-locks",
-                            "status",
-                            "--porcelain=v1",
-                            "-z",
-                            "--untracked-files=all",
-                            "--ignore-submodules=none",
-                        ],
-                        budget,
-                    )?
-                    .is_empty(),
-                ))
+                // The normal three-second probe remains the common case.
+                // A cold index gets one longer read on a new ten-second turn.
+                let status = git_with_limit(
+                    &current,
+                    &[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain=v2",
+                        "--branch",
+                        "--no-ahead-behind",
+                        "-z",
+                        "--untracked-files=all",
+                        "--ignore-submodules=none",
+                    ],
+                    budget,
+                    if retrying {
+                        GIT_TIMEOUT * 2
+                    } else {
+                        GIT_TIMEOUT
+                    },
+                );
+                if !retrying && status.as_ref().is_err_and(|e| e.code == ErrorCode::Busy) {
+                    p.cursor.retry_checkout = Some(row.worktree_id.clone());
+                    p.cursor.progress.inspection_retries += 1;
+                }
+                Ok(Some(checkout_dirty(&row, &status?)?))
             } else {
                 // Immutable generations are measured without executing Git or
                 // registering their source identity.
@@ -545,6 +729,7 @@ impl ProjectService {
         let mut unavailable = inspection.is_err();
         row.dirty = match inspection {
             Ok(dirty) => dirty,
+            Err(_) if p.cursor.retry_checkout.is_some() => None,
             Err(error) => {
                 p.fail(
                     Some(&physical.source),
@@ -613,7 +798,6 @@ impl ProjectService {
                 location.allocated_bytes = None;
             }
         }
-        let checkpoint = row.absolute_path.clone();
         self.database
             .transaction(|c| {
                 if unavailable {
@@ -623,7 +807,7 @@ impl ProjectService {
                 observed(c, &p.project, &p.actor, &now)
             })
             .map_err(database_error)?;
-        Ok(checkpoint)
+        Ok(())
     }
     fn run_commit_job(&self, budget: &mut Budget) -> Result<bool, ProtocolError> {
         let job=self.database.transaction(|c|{
@@ -960,27 +1144,25 @@ impl ProjectService {
         // Bound each checkout's own observations. Other copies and evidence
         // for the same repository cannot consume this copy's page. Explicit
         // bindings still include external and retired outputs for revalidation.
-        let bindings=self.database.read(|c|c.prepare("SELECT artifact_id,bound_device,bound_inode FROM project_checkout_artifacts WHERE project_id=$1 AND worktree_id=$2 AND active ORDER BY artifact_id LIMIT 4097")?.query_map(params![project,row.worktree_id],|r|Ok((r.get::<_,String>(0)?,(r.get::<_,String>(1)?,r.get::<_,String>(2)?))))?.collect::<crate::database::Result<BTreeMap<_,_>>>().map_err(DatabaseError::from)).map_err(database_error)?;
-        if bindings.len() > 4096 {
-            return Err(invalid(
-                "checkout artifact associations exceed their fixed refresh bound",
-            ));
-        }
-        let records = self.database.read(|c| {
-            c.prepare(
-                "SELECT record_json::text FROM storage_artifacts
-                 WHERE repository_id=$1 AND (
-                    artifact_id IN (SELECT artifact_id FROM project_checkout_artifacts
-                                    WHERE project_id=$2 AND worktree_id=$3 AND active)
-                    OR (removed_at_ms IS NULL AND (
-                        (kind='worktree' AND COALESCE(record_json#>>'{locator,path}',record_json#>>'{locator,target}')=$4)
-                        OR (kind IN ('build_output','dependency_cache') AND
-                            starts_with(COALESCE(record_json#>>'{locator,path}',record_json#>>'{locator,target}'),$4||'/'))
-                    )))
-                 ORDER BY artifact_id LIMIT 4097"
-            )?.query_map(params![physical.id, project, row.worktree_id, row.absolute_path], |r| r.get::<_, String>(0))?
-                .collect::<crate::database::Result<Vec<_>>>().map_err(DatabaseError::from)
-        }).map_err(database_error)?;
+        let records = self
+            .database
+            .read(|c| {
+                c.prepare(CHECKOUT_STORAGE)?
+                    .query_map(
+                        params![physical.id, project, row.worktree_id, row.absolute_path],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<String>>(2)?
+                                    .zip(r.get::<_, Option<String>>(3)?),
+                            ))
+                        },
+                    )?
+                    .collect::<crate::database::Result<Vec<_>>>()
+                    .map_err(DatabaseError::from)
+            })
+            .map_err(database_error)?;
         if records.len() > 4096 {
             return Err(invalid(
                 "storage membership exceeds its fixed refresh bound",
@@ -988,20 +1170,30 @@ impl ProjectService {
         }
         let mut candidates = Vec::new();
         let mut root_measurement = None;
-        for raw in records {
+        for (id, raw, binding) in records {
             let mut record: Record = from_json(&raw).map_err(database_error)?;
+            if record.artifact.artifact_id != id
+                || record.artifact.repository_id.as_deref() != Some(&physical.id)
+                || (binding.is_some()
+                    && !matches!(
+                        record.artifact.kind,
+                        Kind::BuildOutput | Kind::DependencyCache
+                    ))
+            {
+                return Err(conflict());
+            }
             if let Locator::Directory { path, .. } | Locator::Mount { target: path, .. } =
                 &record.locator
             {
                 let path = path.clone();
-                let explicit = bindings.get(&record.artifact.artifact_id);
+                let explicit = binding.as_ref();
                 let native = match &record.locator {
                     Locator::Directory { device, inode, .. }
                     | Locator::Mount { device, inode, .. } => (*device, *inode),
                     _ => unreachable!(),
                 };
                 let valid = explicit
-                    .map(|(dev, ino)| artifacts::binding_valid(&record, dev, ino))
+                    .map(|(dev, ino)| artifacts::binding_valid(&record, &physical.id, dev, ino))
                     .unwrap_or_else(|| {
                         record.artifact.removed_at_ms.is_none()
                             && crate::storage::fs::identity(&path).is_ok_and(|pair| pair == native)
@@ -1024,6 +1216,8 @@ impl ProjectService {
                 {
                     candidates.push((path, record));
                 }
+            } else {
+                return Err(conflict());
             }
         }
         // Retain one shallow non-overlapping directory per allocation identity.
@@ -1213,6 +1407,7 @@ pub(super) fn admission_cursor(
     include_remote: bool,
 ) -> Result<String, DatabaseError> {
     let mut cursor = RefreshCursor::default();
+    cursor.progress.repositories_total = physical.len() as u32;
     if include_remote {
         let sources = c.prepare("SELECT s.repository_id,s.github_url FROM project_sources s WHERE s.project_id=$1 AND s.github_url IS NOT NULL AND EXISTS(SELECT 1 FROM project_repository_memberships m WHERE m.project_id=s.project_id AND m.repository_id=s.repository_id AND m.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) ORDER BY s.repository_id LIMIT 129")?.query_map(params![project,json(&physical)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
         if sources.len() > 128 {
@@ -1256,6 +1451,15 @@ fn measurement_time(ms: Option<u64>) -> Option<String> {
 }
 
 fn git(physical: &Physical, args: &[&str], budget: &Budget) -> Result<Vec<u8>, ProtocolError> {
+    git_with_limit(physical, args, budget, GIT_TIMEOUT)
+}
+
+fn git_with_limit(
+    physical: &Physical,
+    args: &[&str],
+    budget: &Budget,
+    limit: Duration,
+) -> Result<Vec<u8>, ProtocolError> {
     if physical.uid == 0 {
         return Err(denied("a registered non-root source owner is required"));
     }
@@ -1268,7 +1472,7 @@ fn git(physical: &Physical, args: &[&str], budget: &Budget) -> Result<Vec<u8>, P
         ));
     }
     let owner = Some((physical.uid, gid));
-    let timeout = GIT_TIMEOUT.min(budget.remaining());
+    let timeout = limit.min(budget.remaining());
     // Inventories and commit pages must be complete before they can
     // replace a previously observed snapshot. A preview can split a row
     // or end exactly at a record boundary and silently omit later refs.
@@ -1299,6 +1503,49 @@ fn git(physical: &Physical, args: &[&str], budget: &Budget) -> Result<Vec<u8>, P
         ));
     }
     Ok(output.stdout)
+}
+
+// Read the identity and status in one command. A clean checkout at a
+// different commit (or on a different branch) is not evidence for the
+// earlier inventory. Only the leading headers are text, paths may be binary.
+fn checkout_dirty(row: &api::Checkout, status: &[u8]) -> Result<bool, ProtocolError> {
+    let mut oid = None;
+    let mut branch = None;
+    let mut dirty = false;
+    for field in status.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        if let Some(value) = field.strip_prefix(b"# branch.oid ") {
+            oid = Some(value);
+        } else if let Some(value) = field.strip_prefix(b"# branch.head ") {
+            branch = Some(value);
+        } else if !field.starts_with(b"# ") {
+            dirty = true;
+            break;
+        }
+    }
+    let expected = row.head.as_deref().map(|head| {
+        if head.bytes().all(|b| b == b'0') {
+            "(initial)"
+        } else {
+            head
+        }
+    });
+    if expected.is_none()
+        || oid != expected.map(str::as_bytes)
+        || branch
+            != Some(
+                row.branch_name
+                    .as_deref()
+                    .unwrap_or("(detached)")
+                    .as_bytes(),
+            )
+        || (!dirty && status.last() != Some(&0))
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::ConfigurationConflict,
+            HEAD_CHANGED,
+        ));
+    }
+    Ok(dirty)
 }
 
 fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
