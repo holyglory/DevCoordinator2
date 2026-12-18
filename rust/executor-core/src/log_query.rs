@@ -6067,6 +6067,7 @@ mod tests {
         }
         assert!(prune_empty_retention_containers(&root).unwrap() >= 1);
         assert!(!root.join(".devcoordinator/test/logs").exists());
+        fs::remove_dir_all(root).expect("empty container fixture cleanup");
 
         let replaced = temporary("replaced-empty-run");
         let (run, _) = create_run(&replaced, 52, "metadata", b"retained\n", epoch_ms(), false);

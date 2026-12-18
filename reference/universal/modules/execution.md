@@ -73,6 +73,9 @@
 - Submit governed dependency-ready work to the configured host-wide
   scheduler. Do not invent local worker limits, fake dependencies, or
   a second capacity controller.
+- Check queue location, reason, position and age. Use read-only preview
+  and approved host policy for remote work. Preserve attempts and limits.
+  Never infer remote access from names or replay work for discovery.
 - Preserve the requested test selection through contention. Attach only
   when the running test covers the same source, configuration, targets,
   checks, cases, tier and proof. Recheck at launch. Otherwise use supported

@@ -803,6 +803,8 @@ pub struct ExecutionProgress {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<CheckAdmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<CasePhaseReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +819,8 @@ pub struct CaseProjection {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<CheckAdmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phase_durations: Vec<PhaseDuration>,
     #[serde(default)]
@@ -1307,6 +1311,79 @@ pub struct Retention {
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TestCapacityBinding {
+    pub uid: u32,
+    pub gid: u32,
+    pub repository_id: String,
+    pub worktree_id: String,
+    pub test: String,
+    pub check: String,
+    pub requested_tier: crate::params::ValidationTier,
+    pub source_digest: String,
+    pub config_digest: String,
+    pub binding_digest: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityLocation {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRole {
+    Execute,
+    Collect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityWaitReason {
+    LocalCapacity,
+    AdministratorCap,
+    RemoteHost,
+    CoordinationCapacity,
+    ResourceConflict,
+    Verifying,
+    MemoryEmergency,
+    SustainedPressure,
+    FairTurn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckAdmission {
+    pub location: CapacityLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RemoteRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CapacityWaitReason>,
+    /// One-based order among requests in this queue. Eligibility and fair
+    /// turns can change the order in which requests receive permits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
+    /// Monotonic time since the oldest currently waiting request was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCapacity {
+    pub execution_limit: u32,
+    pub collection_limit: u32,
+    pub executing: u32,
+    pub collecting: u32,
+    pub waiting_for_execution: u32,
+    pub waiting_for_collection: u32,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapacityAdjustment {
     pub event_id: u64,
     pub at: String,
@@ -1324,6 +1401,9 @@ pub struct CapacityAdjustment {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capacity {
+    /// Coordinated remote work is included in active and waiting totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteCapacity>,
     pub learned_capacity: u32,
     pub effective_capacity: u32,
     pub cap: Option<u32>,
