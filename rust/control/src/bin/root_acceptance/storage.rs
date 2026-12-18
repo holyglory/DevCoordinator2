@@ -1963,6 +1963,31 @@ pub(super) fn set_clock(world: &World, now: u64) -> Result<(), String> {
     fs::rename(path.with_extension("next"), path).map_err(|e| e.to_string())
 }
 
+// A scheduled scan can advance an observation without changing the public
+// revision. Finish already queued scans before reading an approval target.
+pub(super) fn wait_pending_scans(world: &World) -> Result<(), String> {
+    let history = world.call("storage.history", json!({"limit":100}))?;
+    for job in data(&history)?["jobs"]
+        .as_array()
+        .ok_or("missing storage history")?
+    {
+        if job["kind"] == "scan"
+            && matches!(
+                job["state"].as_str(),
+                Some("queued" | "running" | "cancelling")
+            )
+        {
+            wait_job(
+                world,
+                job["job_id"]
+                    .as_str()
+                    .ok_or("missing prior scan identity")?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, String> {
     let scan = world.call(
         "storage.scan",
@@ -3896,25 +3921,7 @@ fn native_backup_retirement(world: &mut World, repo: &str) -> Result<(), String>
         json!({"root_id":registered["root_id"],"expected_revision":registered["revision"]});
     // Registering a root also asks the ordinary scheduler for a scan.
     // Let existing scans finish before taking the independent-source baseline.
-    let history = world.call("storage.history", json!({"limit":100}))?;
-    for job in data(&history)?["jobs"]
-        .as_array()
-        .ok_or("missing storage history")?
-    {
-        if job["kind"] == "scan"
-            && matches!(
-                job["state"].as_str(),
-                Some("queued" | "running" | "cancelling")
-            )
-        {
-            wait_job(
-                world,
-                job["job_id"]
-                    .as_str()
-                    .ok_or("missing prior scan identity")?,
-            )?;
-        }
-    }
+    wait_pending_scans(world)?;
     let before = world.call(
         "storage.inventory",
         json!({"repository_id":repo,"limit":100}),

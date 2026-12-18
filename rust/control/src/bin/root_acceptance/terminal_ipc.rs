@@ -596,6 +596,7 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
                 let job_id = data(&scan)?["job_id"].as_str().ok_or("scan job missing")?;
                 let job = super::storage_cases::wait_job(world, job_id)?;
                 ensure!(job["state"] == "completed", "fixture evidence scan failed");
+                super::storage_cases::wait_pending_scans(world)?;
                 let found = data(&world.call(
                     "storage.inventory",
                     json!({
