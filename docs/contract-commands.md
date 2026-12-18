@@ -1090,6 +1090,34 @@ administrator). `telegram.subscribe {chat_id, scope}` with scope `server`
 (administrators), `deployment:<id>` (viewer or better), or
 `repository:<id>` (a viewable deployment in it); `telegram.unsubscribe`;
 `telegram.list` (own chats for public users; all for administrators).
+
+The installation-owned Telegram agent uses `agent.runtime.settings.get` and
+`agent.runtime.settings.save` for its one provider, same-owner execution
+account, chat allowlist, and event filters. `agent.runtime.status.get` reports
+the durable provider session and cursors. `agent.runtime.telegram.send` is the
+local agent path for sending a bounded message to another Telegram chat. The
+global Agent Settings harness selector saves Codex, Claude, or Antigravity as
+the runtime provider, with Codex as the default. An optional
+`expected_runtime_revision` in a global `agent.settings.save` combines the provider
+switch with the routing change in one transaction. Other clients can omit it
+to edit routing alone.
+
+The agent accepts instructions from private chats linked to administrators.
+An empty `chat_allowlist` permits those private chats only. When set, list each
+authorized private ID and each permitted group ID. Both the sender's private
+ID and the negative group ID must match for group commands. The bot must
+receive the group message from Telegram. Anonymous and bot senders cannot
+issue commands. The existing `/start` and `/stop` commands manage links.
+An administrator may explicitly send text to another bot-accessible chat
+with `agent.runtime.telegram.send` without granting it command privileges.
+
+The agent receives one copy of each notification with a matching subscription.
+List exact event kinds such as `alert.opened` in `event_filters` to suppress
+them for the agent. Direct subscriber delivery continues. Instruct the agent
+which events it may act on and which results to report. After an interrupted
+turn, verify the effects before resending. The daemon never automatically
+repeats an instruction that could already have changed the host.
+
 Events: deployment apply/failure/rollback/start/stop/restart/remove,
 component failure, preview expiry, test failure/timeout/supersession/
 interruption (successful tests are silent), alert open/recover, new

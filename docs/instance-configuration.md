@@ -35,6 +35,7 @@ stripping one pair of surrounding quotes.
 | `DEVCOORDINATOR2_COMPOSE_ENV_ALLOWLIST_FILE` | (unset) | absolute private schema-1 JSON file authorizing exact repository-ID/relative-path Compose interpolation files |
 | `DEVCOORDINATOR2_CODEX_USAGE_SOURCES_FILE` | (unset) | absolute root-only schema-1 JSON file listing the same-owner Codex collectors that may contribute combined repository analytics |
 | `DEVCOORDINATOR2_AGENT_CAPABILITY_SOURCES_FILE` | (unset) | absolute root-only schema-1 JSON file listing same-owner harness executables used for model and effort discovery |
+| `DEVCOORDINATOR2_AGENT_RUNTIME_SOURCES_FILE` | (unset) | absolute root-only schema-1 JSON file binding the Codex, Claude, or Antigravity provider executable and same-owner account used by the persistent Telegram agent; when unset, configured Codex and Antigravity capability sources are reused, followed by the existing private Codex usage-source binding |
 
 Edge configuration lives in `/etc/devcoordinator2/edge.env` (`docs/edge.md`).
 
@@ -241,6 +242,48 @@ never returns source paths, account identities, raw output, or errors.
 Missing sources and failed refreshes preserve the last valid catalog. A first
 read attempts a bounded refresh when no catalog exists; stale data remains
 visible while the daemon's existing maintenance loop retries it.
+
+## Persistent Telegram agent provider sources
+
+The installation has one serialized Telegram agent. Its credentials remain in
+the provider account's home directory. PostgreSQL retains the settings,
+session identity, authorized inbox, routes and pending notifications. Downloads
+use a private directory removed at the end of the turn. The runtime source policy is a
+root-owned mode-0600 regular non-symlink JSON file.
+
+```json
+{
+  "schema": 1,
+  "sources": [
+    {
+      "provider": "codex",
+      "uid": 1000,
+      "executable": "/home/developer/.local/bin/codex",
+      "home": "/home/developer",
+      "codex_home": "/home/developer/.codex"
+    },
+    {
+      "provider": "claude",
+      "uid": 1000,
+      "executable": "/home/developer/.local/bin/claude",
+      "home": "/home/developer"
+    }
+  ]
+}
+```
+
+The provider process receives that account's normal supplementary groups and
+can use its existing `sudo` authorization. The global harness selection in
+Console chooses the runtime provider. Codex is the default. The runtime keeps
+one provider session, consumes Telegram text, captions, photos, audio, video,
+documents, and voice notes, and resumes its durable inbox after a daemon or
+Console restart. The daemon launches each turn with systemd under that
+non-root UID. The account needs a working, authenticated CLI. An explicit
+`DEVCOORDINATOR2_AGENT_RUNTIME_SOURCES_FILE` is authoritative. Otherwise the
+daemon uses existing capability and Codex usage bindings and looks for
+`claude` and `agy` in the same Codex account’s `~/.local/bin`. Configure
+Antigravity with provider `antigravity` and the absolute path to `agy`.
+Use the same account for all providers you want to switch between in Console.
 
 ## Codex usage sources
 

@@ -287,7 +287,7 @@
   "status_elaboration_needed": "elaboration needed",
   "agent_administration": "Administration",
   "agent_settings": "Agent Settings",
-  "agent_configure_routing": "Configure how each harness routes work to spawned agents.",
+  "agent_configure_routing": "Configure how each harness routes work to spawned agents. The global harness selection also chooses the persistent Telegram agent provider.",
   "agent_administrator_only": "Administrator only",
   "agent_scope": "Scope",
   "agent_global_defaults": "Global defaults",

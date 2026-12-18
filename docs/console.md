@@ -600,10 +600,15 @@ and manage the separate public space. See the [Agent hub guide](agent-hub.md).
 Administrators can open **Administration → Agent Settings** from the Console menu. The page
 selects global defaults or one repository override, chooses Codex, Claude,
 Cursor, Antigravity, or Other, shows capability freshness, and edits each work
-role's action, model, effort, inheritance source, and stale-target state. Save
-uses a revision check and rereads the persisted profile. The generated
+role's action, model, effort, inheritance source, and stale-target state. On
+global scope, saving Codex, Claude or Antigravity also selects that CLI for the
+installation’s Telegram agent. Codex is the default. Cursor, Other and
+repository overrides affect routing only. The provider and routing changes
+are checked and saved together. The Console reloads the saved provider.
+A switch to a different CLI starts a new conversation. Restarting the
+Console or daemon resumes the same one. Only one turn can run at a time. The generated
 ownership and spawn instruction is available through the shared protocol for
-harnesses; the Console does not launch agents itself.
+harnesses. The Console does not launch provider turns itself.
 
 Capability availability is shown once for the selected harness. Rows set to
 Never spawn do not repeat an unavailable or stale catalog warning. Model and

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use devcoordinator2_api::ClientKind;
+use devcoordinator2_api::persistent_agent::{Provider, ProviderSource};
 
 const INSTALLED_ENV_PATH: &str = "/etc/devcoordinator2/instance.env";
 const MAX_POLICY_BYTES: u64 = 65_536;
@@ -501,6 +502,170 @@ pub fn read_agent_capability_sources() -> Result<Vec<AgentCapabilitySource>, Con
     Ok(sources)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRuntimePolicy {
+    schema: u32,
+    sources: Vec<AgentRuntimePolicySource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRuntimePolicySource {
+    provider: Provider,
+    uid: u32,
+    executable: String,
+    home: String,
+    #[serde(default)]
+    codex_home: Option<String>,
+}
+
+/// Load the private source bindings used by the installation-owned agent.
+/// Provider credentials remain in each provider's own home and are never
+/// returned through the public protocol.
+pub fn read_agent_runtime_sources() -> Result<Vec<ProviderSource>, ConfigError> {
+    let file_values = instance_file_values();
+    let path = std::env::var("DEVCOORDINATOR2_AGENT_RUNTIME_SOURCES_FILE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            file_values
+                .get("DEVCOORDINATOR2_AGENT_RUNTIME_SOURCES_FILE")
+                .cloned()
+        })
+        .map(PathBuf::from);
+    let Some(path) = path else {
+        // Reuse trusted Codex and Antigravity capability bindings when no
+        // separate runtime policy is installed. Claude is explicit because
+        // it is not currently a capability-discovery source.
+        let capability_sources = read_agent_capability_sources()?;
+        let mut result = capability_sources
+            .into_iter()
+            .filter_map(|source| {
+                let provider = match source.harness {
+                    ClientKind::Codex => Provider::Codex,
+                    ClientKind::Antigravity => Provider::Antigravity,
+                    _ => return None,
+                };
+                let home = source.home.or_else(|| {
+                    source
+                        .codex_home
+                        .as_ref()
+                        .and_then(|path| path.parent().map(Path::to_path_buf))
+                })?;
+                Some(ProviderSource {
+                    provider,
+                    uid: source.uid,
+                    executable: source.executable.to_string_lossy().into_owned(),
+                    home: home.to_string_lossy().into_owned(),
+                    codex_home: source
+                        .codex_home
+                        .map(|path| path.to_string_lossy().into_owned()),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Existing installations already carry a private Codex usage binding.
+        // Reusing that binding keeps the default provider available during a
+        // rolling upgrade before the optional runtime-source policy is added.
+        if !result
+            .iter()
+            .any(|source| source.provider == Provider::Codex)
+            && let Some(usage_path) = std::env::var("DEVCOORDINATOR2_CODEX_USAGE_SOURCES_FILE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    file_values
+                        .get("DEVCOORDINATOR2_CODEX_USAGE_SOURCES_FILE")
+                        .cloned()
+                })
+                .map(PathBuf::from)
+        {
+            result.extend(
+                read_usage_policy(Some(&usage_path))?
+                    .into_iter()
+                    .map(|source| ProviderSource {
+                        provider: Provider::Codex,
+                        uid: source.uid,
+                        executable: source.executable.to_string_lossy().into_owned(),
+                        home: source
+                            .codex_home
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .to_string_lossy()
+                            .into_owned(),
+                        codex_home: Some(source.codex_home.to_string_lossy().into_owned()),
+                    }),
+            );
+        }
+        // Use the trusted account's normal CLI locations only when no
+        // explicit runtime policy was supplied. Never search the daemon PATH.
+        if let Some(owner) = result
+            .iter()
+            .find(|source| source.provider == Provider::Codex)
+            .cloned()
+        {
+            for (provider, program) in
+                [(Provider::Claude, "claude"), (Provider::Antigravity, "agy")]
+            {
+                if result.iter().any(|source| source.provider == provider) {
+                    continue;
+                }
+                let candidate = PathBuf::from(&owner.home).join(".local/bin").join(program);
+                if candidate.is_file() {
+                    result.push(ProviderSource {
+                        provider,
+                        uid: owner.uid,
+                        executable: candidate.to_string_lossy().into_owned(),
+                        home: owner.home.clone(),
+                        codex_home: None,
+                    });
+                }
+            }
+        }
+        return Ok(result);
+    };
+    let policy: AgentRuntimePolicy =
+        read_private_json_mode(&path, "Agent runtime source policy", true)?;
+    if policy.schema != 1 || policy.sources.len() > 3 {
+        return Err(ConfigError::Invalid(
+            "agent runtime source policy must be schema 1 with at most three sources".into(),
+        ));
+    }
+    let mut result = Vec::with_capacity(policy.sources.len());
+    for source in policy.sources {
+        if source.uid == 0
+            || !uid_exists(source.uid)
+            || result
+                .iter()
+                .any(|entry: &ProviderSource| entry.provider == source.provider)
+        {
+            return Err(ConfigError::Invalid(
+                "agent runtime source uid or provider is invalid or duplicated".into(),
+            ));
+        }
+        let executable = validate_runtime_path("executable", source.executable)?;
+        let home = validate_runtime_path("home", source.home)?;
+        let codex_home = source
+            .codex_home
+            .map(|path| validate_runtime_path("codex_home", path))
+            .transpose()?;
+        if source.provider == Provider::Codex && codex_home.is_none() {
+            return Err(ConfigError::Invalid(
+                "Codex runtime sources require codex_home".into(),
+            ));
+        }
+        result.push(ProviderSource {
+            provider: source.provider,
+            uid: source.uid,
+            executable: executable.to_string_lossy().into_owned(),
+            home: home.to_string_lossy().into_owned(),
+            codex_home: codex_home.map(|path| path.to_string_lossy().into_owned()),
+        });
+    }
+    Ok(result)
+}
+
 fn validate_absolute_policy_path(name: &str, value: String) -> Result<PathBuf, ConfigError> {
     if value.is_empty()
         || value.len() > 4096
@@ -509,6 +674,19 @@ fn validate_absolute_policy_path(name: &str, value: String) -> Result<PathBuf, C
     {
         return Err(ConfigError::Invalid(format!(
             "Codex usage source {name} must be a valid absolute path"
+        )));
+    }
+    Ok(value.into())
+}
+
+fn validate_runtime_path(name: &str, value: String) -> Result<PathBuf, ConfigError> {
+    if value.is_empty()
+        || value.len() > 4096
+        || value.chars().any(char::is_control)
+        || !Path::new(&value).is_absolute()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "Agent runtime source {name} must be a valid absolute path"
         )));
     }
     Ok(value.into())

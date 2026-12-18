@@ -78,6 +78,7 @@ pub struct ControlPlane {
     progress: ProgressService,
     project: crate::project::ProjectService,
     telegram: TelegramService,
+    persistent_agent: crate::persistent_agent::PersistentAgentService,
     agent_routing: crate::agent_routing::AgentRoutingService,
     agent_hub: crate::agent_hub::AgentHubService,
     clock: Arc<dyn Clock>,
@@ -213,6 +214,8 @@ impl ControlPlane {
             Arc::clone(&clock),
         );
         let telegram = TelegramService::from_config(&config, database.clone());
+        let persistent_agent =
+            crate::persistent_agent::PersistentAgentService::new(database.clone())?;
         let agent_routing = crate::agent_routing::AgentRoutingService::new(database.clone())?;
         let agent_hub = crate::agent_hub::AgentHubService::new(database.clone())?;
         let alert_telegram = telegram.clone();
@@ -308,6 +311,7 @@ impl ControlPlane {
             progress,
             project,
             telegram,
+            persistent_agent,
             agent_routing,
             agent_hub,
             clock,
@@ -368,6 +372,10 @@ impl ControlPlane {
 
     pub fn telegram(&self) -> &TelegramService {
         &self.telegram
+    }
+
+    pub fn persistent_agent(&self) -> &crate::persistent_agent::PersistentAgentService {
+        &self.persistent_agent
     }
 
     pub fn agent_hub(&self) -> &crate::agent_hub::AgentHubService {
@@ -989,6 +997,28 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.agent_routing
                         .settings(p.scope, p.repository_id, p.harness, now_ms)
             };
+    AgentRuntimeSettingsGet => self.persistent_agent.settings();
+    AgentRuntimeSettingsSave => {
+                let p: devcoordinator2_api::persistent_agent::SettingsSave = params;
+                let settings = devcoordinator2_api::persistent_agent::Settings {
+                    revision: p.expected_revision,
+                    enabled: p.enabled,
+                    provider: p.provider,
+                    execution_uid: p.execution_uid,
+                    working_directory: p.working_directory,
+                    chat_allowlist: p.chat_allowlist,
+                    event_filters: p.event_filters,
+                };
+                self.persistent_agent.save_settings(settings, &actor)
+            };
+    AgentRuntimeStatusGet => self.persistent_agent.session();
+    AgentRuntimeTelegramSend => {
+                if !self.telegram.configured() || params.chat_id == 0 || params.text.trim().is_empty() || params.text.chars().count() > 4000 {
+                    return Err(ProtocolError::new(ErrorCode::ParamsInvalid, "A configured Telegram bot, destination and 1-4000 characters are required."));
+                }
+                self.telegram.enqueue(params.chat_id, &params.text)?;
+                Ok(devcoordinator2_api::EmptyParams {})
+            };
     AgentSettingsSave => {
                 let p: devcoordinator2_api::params::AgentSettingsSave = params;
                 if p.scope == devcoordinator2_api::agent_routing::Scope::Repository {
@@ -1003,6 +1033,17 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     )?;
                 }
                 let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
+                if p.expected_runtime_revision.is_some() {
+                    use devcoordinator2_api::persistent_agent::Provider;
+                    let provider=match p.harness {
+                        devcoordinator2_api::ClientKind::Codex=>Provider::Codex,
+                        devcoordinator2_api::ClientKind::Claude=>Provider::Claude,
+                        devcoordinator2_api::ClientKind::Antigravity=>Provider::Antigravity,
+                        _=>return Err(ProtocolError::new(ErrorCode::ParamsInvalid,"Unsupported Telegram provider.")),
+                    };
+                    let current=self.persistent_agent.settings()?;
+                    self.persistent_agent.launch_spec(provider,current.execution_uid,&current.working_directory,None)?;
+                }
                 self.agent_routing.save_settings(p, &actor, now_ms)
             };
     AgentRolesSave => {

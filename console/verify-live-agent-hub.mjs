@@ -140,3 +140,54 @@ export async function verifyLiveAgentHub({ root, out, base, request, check }) {
     await browser.close();
   }
 }
+
+// This installed-service check is read-only. Switches, interrupted turns and
+// Telegram replies are exercised against the isolated provider and transport.
+export async function verifyLiveTelegramAgent({root, base, check, request}) {
+  const read = async (operation, params = {}) => {
+    const response = await request(`/api/v3/${operation}`, JSON.stringify(params));
+    assert.equal(response.status, 200, operation);
+    const envelope = JSON.parse(response.body);
+    assert.equal(envelope.ok, true, operation);
+    return envelope.data;
+  };
+  const expected = process.env.CONSOLE_VERIFY_SOURCE_COMMIT;
+  const ping = await read('ping');
+  check('The installed daemon matches the candidate', ping.source_commit === expected);
+  const settings = await read('agent.runtime.settings.get');
+  const bot = await read('telegram.list');
+  check('The bot is configured and polling', bot.configured && bot.last_poll_at && !bot.last_error
+    && Date.now() - Date.parse(bot.last_poll_at) < 120000);
+  const users = await read('user.list');
+  check('An administrator chat can issue instructions', bot.chats.some(chat => chat.chat_id > 0
+    && (!settings.chat_allowlist.length || settings.chat_allowlist.includes(chat.chat_id))
+    && users.users.some(user => user.administrator && user.email === chat.email)));
+  const session = await read('agent.runtime.status.get');
+  check('The selected agent is enabled with a non-root identity', settings.enabled && settings.execution_uid > 0
+    && session.provider === settings.provider && session.status !== 'failed');
+  const directory = await read('agent.hub.directory', {space:'private', after:'devcoordinator-telegram-', limit:10});
+  check('The private relay is available for invitations', directory.agents.some(agent =>
+    agent.handle === 'devcoordinator-telegram-agent' && agent.state === 'active' && agent.space === 'private'));
+  const runtime = process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root, 'ci/playwright');
+  const {chromium} = createRequire(path.join(runtime, 'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:900},locale:'en-GB'});
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.name));
+    for (const width of [1440,390]) {
+      await page.setViewportSize({width,height:900});
+      const response = await page.goto(base.href + '#/admin?settings=agents');
+      check('The Console serves the installed release', response?.headers()['x-ui-source-revision'] === `git:${expected}`);
+      await page.locator('.agent-role-table tbody tr').first().waitFor();
+      check('The saved global provider is selected', await page.locator('#agent-harness').inputValue() === settings.provider);
+      check('The Telegram explanation and save button are present', (await page.locator('.agent-settings-heading').innerText()).includes('Telegram')
+        && await page.locator('#agent-save').isVisible());
+      check('The page fits the viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.reload();
+    }
+    const after = await read('agent.runtime.status.get');
+    check('Reload preserves the conversation', !session.provider_session_id || session.provider_session_id === after.provider_session_id);
+    check('The browser raised no exceptions', !errors.length);
+  } finally { await browser.close(); }
+}

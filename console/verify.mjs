@@ -471,7 +471,7 @@ const destinationHref = view => {
   return view;
 };
 const PROJECT_DETAIL_VIEWS = new Set([`#/plan/${REPO}`, `#/progress/${REPO}`, `#/usage/${REPO}`, `#/performance/${REPO}`, `#/decisions/${REPO}`]);
-const ADMIN_ONLY = ['agent.settings.get', 'agent.settings.save', 'agent.roles.save', 'agent.capabilities.report', 'agent.instruction.current', 'health.summary', 'health.incidents', 'health.incident.update', 'health.containers', 'health.container_remove', 'user.list', 'user.invite', 'user.remove', 'grant.set', 'grant.remove', 'test.list', 'test.start', 'test.stop', 'test.history', 'test.artifact.catalog', 'test.artifact.file', 'test.log.catalog', 'test.log.tail', 'test.log.search', 'test.log.range', 'test.log.failure_context', 'test.log.retention.get', 'test.log.retention.set', 'test.evidence.get', 'test.evidence.image', 'test.evidence.feedback.create', 'test.evidence.feedback.reply', 'test.evidence.feedback.edit', 'test.evidence.feedback.state', 'test.evidence.feedback.delete', 'test.capacity.get', 'test.capacity.set', 'deployment.apply', 'deployment.rollback', 'deployment.remove', 'deployment.set_domain', 'task.create', 'task.update', 'release.create', 'release.update', 'release.request', 'release.deliver', 'decision.record', 'decision.summarize'];
+const ADMIN_ONLY = ['agent.runtime.settings.get', 'agent.runtime.settings.save', 'agent.runtime.status.get', 'agent.runtime.telegram.send', 'agent.settings.get', 'agent.settings.save', 'agent.roles.save', 'agent.capabilities.report', 'agent.instruction.current', 'health.summary', 'health.incidents', 'health.incident.update', 'health.containers', 'health.container_remove', 'user.list', 'user.invite', 'user.remove', 'grant.set', 'grant.remove', 'test.list', 'test.start', 'test.stop', 'test.history', 'test.artifact.catalog', 'test.artifact.file', 'test.log.catalog', 'test.log.tail', 'test.log.search', 'test.log.range', 'test.log.failure_context', 'test.log.retention.get', 'test.log.retention.set', 'test.evidence.get', 'test.evidence.image', 'test.evidence.feedback.create', 'test.evidence.feedback.reply', 'test.evidence.feedback.edit', 'test.evidence.feedback.state', 'test.evidence.feedback.delete', 'test.capacity.get', 'test.capacity.set', 'deployment.apply', 'deployment.rollback', 'deployment.remove', 'deployment.set_domain', 'task.create', 'task.update', 'release.create', 'release.update', 'release.request', 'release.deliver', 'decision.record', 'decision.summarize'];
 const OPERATOR_ONLY = ['usage.repositories', 'usage.repository', 'progress.repositories', 'progress.repository'];
 
 // The Console may inspect a plan but this fixture never implements removal.
@@ -599,7 +599,7 @@ async function startFakeDaemon(dir) {
   const connections = new Set(), idleWaiters = new Set();
   let pendingHandlers = 0, draining = false;
   const notifyIdle = () => { if (!connections.size && !pendingHandlers) for (const resolve of [...idleWaiters]) resolve(); };
-  const mutable = { stopped: false, serviceStopped: false, taskUpdates: new Map(), createdTasks: [], previewRequested: false, failNextTaskUpdate: false, failNextLogCatalog: false, failNextLogRead: false, failNextLogPage: false, usageCollectionReads: 0, performancePendingServed: new Set(), capacityCap: 80, logAge: 86400, logDepth: 3, evidenceImage: ONE_PIXEL_PNG, evidenceWidth: 1, evidenceHeight: 1, evidenceFeedback: [], feedbackSequence: 0 };
+  const mutable = { agentProvider: 'codex', agentRevision: 3, stopped: false, serviceStopped: false, taskUpdates: new Map(), createdTasks: [], previewRequested: false, failNextTaskUpdate: false, failNextLogCatalog: false, failNextLogRead: false, failNextLogPage: false, usageCollectionReads: 0, performancePendingServed: new Set(), capacityCap: 80, logAge: 86400, logDepth: 3, evidenceImage: ONE_PIXEL_PNG, evidenceWidth: 1, evidenceHeight: 1, evidenceFeedback: [], feedbackSequence: 0 };
   const evidenceImage = (imageId, kind = 'viewport') => ({
     status: 'available', image_id: imageId, kind, mime: 'image/png',
     size: mutable.evidenceImage.length,
@@ -794,6 +794,11 @@ async function startFakeDaemon(dir) {
         if (repositoryIds.includes(scenario.projectContextErrorRepository)) return reply({ ok: false, error: { code: 'internal_error', message: 'Fixture project membership unavailable', detail: '' } });
       }
       if ((scenario.cacheState || scenario.usageIndexing || scenario.usageReason) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
+      if (cmd === 'agent.runtime.settings.get') return reply({ ok: true, data: { provider: mutable.agentProvider, revision: mutable.agentRevision, enabled: true, execution_uid: 1000, working_directory: '/', chat_allowlist: [], event_filters: [] } });
+      if (cmd === 'agent.settings.save' && req.params.expected_runtime_revision === mutable.agentRevision && req.params.scope === 'global') {
+        mutable.agentProvider = req.params.harness;
+        mutable.agentRevision++;
+      }
       if (cmd === 'user.whoami' && process.env.CONSOLE_VERIFY_RESET_PLAN_ON_SESSION === '1') {
         mutable.taskUpdates.clear();
         mutable.createdTasks.length = 0;
@@ -3577,8 +3582,11 @@ async function run(tmp, cleanup) {
   check('agent settings: the legacy link resolves to the real role matrix inside Admin',
     new URL(page.url()).hash === '#/admin?settings=agents' && /Work role configuration/.test(await page.innerText('main'))
     && await page.locator('.agent-role-table tbody tr').count() === 3);
+  const beforeHarnessChange = await page.locator('.agent-role-table').elementHandle();
   await page.selectOption('#agent-harness', 'claude');
-  await page.waitForSelector('.agent-role-table');
+  await waitForSettledCall(daemon, page, call => call.operation === 'agent.settings.get' && call.params.harness === 'claude');
+  await page.waitForFunction(previous => !previous.isConnected && document.querySelector('#agent-harness')?.value === 'claude' && !!document.querySelector('.agent-role-table'), beforeHarnessChange);
+  await beforeHarnessChange.dispose();
   check('agent settings: changing harness rereads the harness profile', daemon.calls.some((c) => c.operation === 'agent.settings.get' && c.params.harness === 'claude'));
   await page.selectOption('[data-agent-role="backend_implementation"] [data-agent-action]', 'always_spawn');
   await page.selectOption('[data-agent-role="backend_implementation"] [data-agent-model]', 'gpt-6-astra');
@@ -3587,6 +3595,10 @@ async function run(tmp, cleanup) {
   await waitForSettledCall(daemon, page, 'agent.settings.save');
   check('agent settings: saving a role posts the action, model and effort', daemon.calls.some((c) => c.operation === 'agent.settings.save' && c.params.rules.some((rule) => rule.role_id === 'backend_implementation' && rule.action === 'always_spawn')));
   check('agent settings: save rereads the resulting profile', daemon.calls.filter((c) => c.operation === 'agent.settings.get').length >= 2);
+  check('agent settings: global provider switch checks the runtime revision', daemon.calls.some(c => c.operation === 'agent.settings.save' && c.params.harness === 'claude' && c.params.expected_runtime_revision === 3));
+  await page.reload();
+  await page.waitForSelector('.agent-role-table');
+  check('agent settings: reload restores the saved Telegram provider', await page.inputValue('#agent-harness') === 'claude');
   check('administrator actions never open a native confirmation dialog', nativeDialogCount === 0, `${nativeDialogCount} native dialogs`);
   await context.close();
 
