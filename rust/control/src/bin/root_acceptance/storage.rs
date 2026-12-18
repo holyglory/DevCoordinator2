@@ -2003,7 +2003,7 @@ pub(super) fn wait_pending_scans(world: &World) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, String> {
+pub(super) fn complete_scan(world: &World, repo: &str, key: &str) -> Result<(), String> {
     let scan = world.call(
         "storage.scan",
         json!({"repository_id":repo,"idempotency_key":key}),
@@ -2019,6 +2019,15 @@ pub(super) fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, Str
         "controlled-clock scan failed: {}",
         bounded_json(&finished)
     );
+    Ok(())
+}
+
+pub(super) fn scanned(world: &World, repo: &str, key: &str) -> Result<Value, String> {
+    complete_scan(world, repo, key)?;
+    inventory(world, repo)
+}
+
+pub(super) fn inventory(world: &World, repo: &str) -> Result<Value, String> {
     let inventory = world.call(
         "storage.inventory",
         json!({"repository_id":repo,"limit":100}),

@@ -363,11 +363,14 @@ mod hardlinks;
 
 #[path = "directory_revalidation/repository_dependencies.rs"]
 mod repository_dependencies;
-// Wait only in the adoption fixtures. Other scenarios intentionally overlap
-// scheduled and explicit scans to verify ordering and cancellation.
+
+// A scan requested by registration may start during the explicit scan.
+// Take the approval snapshot after both. The ordering scenarios elsewhere
+// intentionally keep their scans concurrent.
 fn adoption_inventory(world: &World, repository: &str, key: &str) -> Result<Value, String> {
+    super::storage_cases::complete_scan(world, repository, key)?;
     super::storage_cases::wait_pending_scans(world)?;
-    super::storage_cases::scanned(world, repository, key)
+    super::storage_cases::inventory(world, repository)
 }
 
 pub(super) fn internal_hardlinks(world: &mut World) -> Result<(), String> {
