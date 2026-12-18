@@ -301,6 +301,17 @@ not contradict them.
   saved. Preserve unchanged inherited rules and omit retired roles from current
   instructions.
 
+## Private project delivery (REQ-LOCAL-PROJECT)
+
+- **REQ-LOCAL-PROJECT-01** (2026-12-18) Let the registered owner verify an
+  authorized in-place save of private non-executable project data. Require
+  a real trusted product to open and cold reopen one changed generation.
+  Recheck the exact user, checkout, release, client, project identity,
+  inventory and complete release proof at delivery. Retain bounded evidence
+  without private data or paths. Reject stale, linked, substituted or
+  unobserved inputs. Preserve the rules for other delivery kinds and record
+  that access stays on the owner's host with the local client.
+
 ## Project inventory (REQ-PROJECT)
 
 - **REQ-PROJECT-01** (2026-12-18) Publish the branch and worktree inventory

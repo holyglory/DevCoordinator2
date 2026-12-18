@@ -40,6 +40,10 @@ edits, `expected_repository_id` to the profile read. On conflict read again
 before applying any still-authorized edit. Only use fresh reported model and
 effort pairs. A missing or stale catalog can refresh in the background. Reread
 it after a bounded wait. Never fabricate a report or change another profile.
+Routing edits alone omit `expected_runtime_revision`. Only a requested
+global switch to Codex, Claude or Antigravity uses the revision read from
+`agent.runtime.settings.get` to change the Telegram provider with the rules.
+Cursor, Other and repository profiles only affect routing.
 
 ## Choose the product-owned surface
 
@@ -624,6 +628,18 @@ already establishes an unfinished outcome. Record it when decided:
   ID, generation, HTTP status, and HTML content type. The returned
   `delivery-*` receipt ID, rather than the release ID, is the value used for
   `release.evidence` and `record_delivery`.
+  For a private non-executable project that must stay on the owner's Linux
+  host, use `local-project` only when a real in-place save is authorized.
+  Use the owner's private target profile and a compatible trusted product.
+  A full fresh release check runs `local-project observe` directly to save,
+  open and cold reopen the same project. Retain only `completion.json`,
+  `project.json` and `delivery.json` in its proof directory. Keep private
+  paths and contents out of the checkout, logs and receipts. As the registered
+  owner use the installed `devcoordinator2 local-project deliver --params-file FILE`
+  for the current-project check and require the qualified receipt. Report
+  owner-only, in-place use, no transfer and the local client requirement.
+  If the adapter is unavailable, preserve the project and explain the gap.
+  See the private project contract in `docs/project-automation-api.md`.
 - Treat every non-empty `elaboration_requests` list in a planning, task,
   release, or decision result as an owner request that must not be silently
   skipped. Read each named task with `task.history`, rewrite its title and/or

@@ -170,6 +170,94 @@ retained file hashes, actual response timestamp, and full verification contract
 remain required. Rendered interaction checks still establish advertised behavior;
 matching the index alone does not prove that buttons work or text is translated.
 
+### Private projects opened in place
+
+Use `kind: "local-project"` for an authorized **save** and two subsequent
+opens of a private, non-executable project on the owner's Linux host. The
+save changes files. Use this only for an intended, authorized change with
+the owner's compatible product or trusted native adapter. A read-only
+inspection cannot qualify. Keep the product data, names and local paths out
+of evidence, logs, the worktree and the repository configuration.
+
+The non-root user who registered the repository creates a mode-0600
+`$HOME/.config/devcoordinator2/local-project/book.json` outside the worktree.
+Here `book` is the target, a lowercase letter followed by up to 63 lowercase
+letters, digits or hyphens. Replace the illustrative paths and release ID.
+
+```json
+{
+  "version": 1,
+  "release_id": "RELEASE_ID",
+  "source_root": "/absolute/registered/worktree",
+  "project": "/absolute/private/project",
+  "client": "/absolute/trusted/product-adapter",
+  "limitations": ["owner-only", "in-place", "no-transfer", "requires-local-client"]
+}
+```
+
+Use absolute paths without symlinks. The project is an owner-only directory
+separate from the checkout, client and profile. It may contain up to 4,096
+regular data files and 1 GiB in total. Hidden entries, links, mount crossings,
+executable files, protected names and foreign ownership are refused. The
+client must be an executable native Linux binary owned by the user or root
+with no set-ID or group/other write bits. Run the check as that same user.
+
+```toml
+schema = 2
+[test.book]
+[[test.book.check]]
+name = "owner-open"
+tier = "release"
+command = ["/absolute/devcoordinator2", "local-project", "observe", "--target", "book", "--output", "public-proof"]
+retained_artifacts = [{ name = "book-proof", path = "public-proof", max_bytes = 65536 }]
+```
+
+Use a full, current release run, with a direct uncached work check at the
+worktree root and no selection, retry or reused evidence. Use the same
+installed binary as the daemon. A preparation step in the same graph can
+create the ignored output directory and its only initial file,
+`completion.json`. Bind the complete inventory to the current source, the
+configuration if supplied, and a product capability with state `real_e2e`
+and evidence reference `run/<current run ID>/owner-open`. The executor
+provides `DEVCOORDINATOR_RUN_ID`. Keep the retained directory separate from
+all private data. Preserve any previous evidence in its original run.
+
+The verifier launches the client with an empty environment, directory
+descriptor 3 for the project and one JSON request on standard input.
+Each of `save`, `open` and `cold_open` uses a new process and challenge.
+The client must perform the product's actual operation, return a single
+JSON object on standard output within 60 seconds and exit successfully.
+The response is limited to 1,024 bytes. The client must stay in the check's
+process group and stop and reap all its helpers before exiting. The observer
+refuses to proceed to the next open if a helper survives. The executor
+terminates the check's group on failure or cancellation.
+Both opens must verify the same saved result without rewriting it.
+
+- Input fields are `version` (1), `phase` and `challenge` (64 lowercase hex
+  characters). Return `version`, `phase`, the client's numeric `pid`,
+  `generation_sha256` and `response_sha256`.
+- Hash the bytes of `devcoordinator2-project-v1` and a NUL, then every
+  regular file in ascending UTF-8 relative-path order. For each file hash
+  its path byte length (u32 big-endian), path bytes, content length
+  (u64 big-endian) and contents. Encode the digest as lowercase hex.
+- Hash `devcoordinator2-open-v1`, NUL, phase, NUL, the challenge and the
+  generation hex as consecutive UTF-8 bytes for the response digest.
+  The verifier independently measures the project, binds the client and
+  file identities and requires a changed generation after save. The client
+  is responsible for the meaning of the product's save and open operations.
+
+On success the output contains only `completion.json`, `project.json` and
+`delivery.json`. The last file binds `local_project_reopened` to the proof
+hash and `local-project://in-place`. Once the complete run passes, use
+`devcoordinator2 local-project deliver --params-file REQUEST` (or `-` for
+standard input) with the normal delivery fields, target `book`, kind
+`local-project`, the release ID in the profile and those exact completion
+and verification filenames. The request's `path` is the registered checkout.
+The CLI answers a fresh challenge over the local Unix socket by rechecking
+the saved project without opening the product again. A plain API call,
+browser, copied proof or stale generation cannot supply this observation.
+Keep the qualified receipt and all four limitations with the outcome.
+
 ## Prepare
 
 ### Clock lifecycle and explicit reuse
@@ -382,7 +470,9 @@ or CLI `call release.deliver_evidence --params-file FILE` with:
 {"release_id":"RELEASE_ID","path":"/absolute/registered/worktree","run_id":"RUN_ID","check":"build","artifact":"package","manifest_sha256":"64-hex-digest","source_sha256":"64-hex-digest","target":"linux-cli","kind":"local-executable","verification_file":"delivery.json","completion_file":"completion.json"}
 ```
 
-Kinds: `artifact | registry-package | local-executable | web-deployment | native-console`.
+Kinds include `artifact`, `registry-package`, `local-executable`, `web-deployment`,
+`native-console` and [`local-project`](#private-projects-opened-in-place).
+The last kind requires the owner's local CLI exchange described above.
 A retained artifact tree is selected through the existing hash-bound artifact service. Repository,
 manifest, source digest, finished passing run, tree and file hashes must match.
 Focused development validation is sufficient for a preliminary delivery; this

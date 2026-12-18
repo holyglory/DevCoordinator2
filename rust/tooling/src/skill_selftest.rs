@@ -190,6 +190,9 @@ pub fn validate_dev_coordinator_contract(
             "independent_override",
             "source_repository_id",
             "expected_repository_id",
+            "expected_runtime_revision",
+            "local-project observe",
+            "local-project deliver",
         ],
         "dev-coordinator skill contract",
     )?;
@@ -233,6 +236,16 @@ pub fn validate_dev_coordinator_contract(
         lookup(&["schema"])?,
         &["Usage:", "OPERATION"],
         "schema help",
+    )?;
+    require_tokens(
+        lookup(&["local-project", "observe"])?,
+        &["--target", "--output"],
+        "owner observation help",
+    )?;
+    require_tokens(
+        lookup(&["local-project", "deliver"])?,
+        &["--params-file"],
+        "owner delivery help",
     )?;
     Ok(json!({
         "ok":true,"skill":"dev-coordinator","contract":"skills/dev-coordinator/SKILL.md",
@@ -292,10 +305,25 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "harness",
                 "repository_id",
                 "expected_repository_id",
+                "expected_runtime_revision",
                 "expected_revision",
                 "rules",
             ],
             &["repository_id", "revision", "rules", "capabilities"],
+        ),
+        "release.deliver_evidence" => (
+            &[
+                "kind",
+                "completion_file",
+                "verification_file",
+                "manifest_sha256",
+            ],
+            &[
+                "qualified",
+                "receipt_id",
+                "verification_sha256",
+                "completion_sha256",
+            ],
         ),
         "agent.instruction.current" => (
             &["repository_id"],
@@ -393,6 +421,16 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if name == "release.deliver_evidence" {
+        for side in ["inputSchema", "outputSchema"] {
+            if !observed[side]["$defs"]["Kind"]["enum"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "local-project"))
+            {
+                return Err(format!("{name} lacks local-project in {side}"));
             }
         }
     }
@@ -548,10 +586,18 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "agent.settings.get",
     "agent.settings.save",
     "agent.instruction.current",
+    "release.deliver_evidence",
 ];
 
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
-    let paths = [Vec::new(), vec!["call"], vec!["operations"], vec!["schema"]];
+    let paths = [
+        Vec::new(),
+        vec!["call"],
+        vec!["operations"],
+        vec!["schema"],
+        vec!["local-project", "observe"],
+        vec!["local-project", "deliver"],
+    ];
     let help = paths
         .into_iter()
         .map(|arguments| {
@@ -663,10 +709,22 @@ mod tests {
             ),
             (vec!["operations"], "Usage: operations --prefix".to_owned()),
             (vec!["schema"], "Usage: schema OPERATION".to_owned()),
+            (
+                vec!["local-project", "observe"],
+                "--target --output".to_owned(),
+            ),
+            (vec!["local-project", "deliver"], "--params-file".to_owned()),
         ];
         assert_eq!(
             validate_dev_coordinator_contract(root, &help).unwrap()["ok"],
             true
+        );
+        let mut missing = help.clone();
+        missing.pop();
+        assert!(
+            validate_dev_coordinator_contract(root, &missing)
+                .unwrap_err()
+                .contains("local-project deliver")
         );
         let mut missing = help.clone();
         missing
@@ -697,6 +755,7 @@ mod tests {
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "agent.settings.get" => ("inputSchema", "include_repositories"),
                 "agent.settings.save" => ("inputSchema", "expected_repository_id"),
+                "release.deliver_evidence" => ("outputSchema", "qualified"),
                 "agent.instruction.current" => ("outputSchema", "assignments"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
@@ -721,6 +780,19 @@ mod tests {
                 check_recovery_schema(name, &other)
                     .unwrap_err()
                     .contains("differs")
+            );
+        }
+        let name = "release.deliver_evidence";
+        for side in ["inputSchema", "outputSchema"] {
+            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
+            schema[side]["$defs"]["Kind"]["enum"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|k| k != "local-project");
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains("local-project")
             );
         }
         for required in [
@@ -756,6 +828,9 @@ mod tests {
             "independent_override",
             "source_repository_id",
             "expected_repository_id",
+            "expected_runtime_revision",
+            "local-project observe",
+            "local-project deliver",
             "test.capacity.preview",
             "queue_position",
             "wait_ms",
