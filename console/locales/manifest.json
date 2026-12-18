@@ -94,6 +94,9 @@
         "projects": [
           "en/projects.json"
         ],
+        "servers": [
+          "en/servers.json"
+        ],
         "agent-hub": [
           "en/agent-hub.json"
         ]
@@ -3180,6 +3183,10 @@
       "status": "source-only"
     },
     "projects": {
+      "sourceLocale": "en",
+      "status": "source-only"
+    },
+    "servers": {
       "sourceLocale": "en",
       "status": "source-only"
     },

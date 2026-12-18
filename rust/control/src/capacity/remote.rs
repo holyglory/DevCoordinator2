@@ -234,7 +234,12 @@ impl CapacityBroker {
                 state.remote.queued.insert(at, id);
             }
             Decision::Approved => {
-                state.grant(id, None, self.inner.random.as_ref())?;
+                state.grant(
+                    id,
+                    None,
+                    self.inner.random.as_ref(),
+                    self.inner.monotonic.seconds(),
+                )?;
                 state
                     .remote
                     .runs
@@ -305,16 +310,17 @@ impl State {
 
     pub(super) fn local_active(&self) -> usize {
         if self.remote.runs.is_empty() {
-            return self.active.len();
+            return self.active.len() + self.incoming.len();
         }
         self.active
             .values()
             .filter(|row| row.remote.is_none())
             .count()
+            + self.incoming.len()
     }
 
     fn used(&self) -> usize {
-        self.active.len() + self.remote.verifying.len()
+        self.active.len() + self.remote.verifying.len() + self.incoming.len()
     }
 
     pub(super) fn within_cap(&self) -> bool {

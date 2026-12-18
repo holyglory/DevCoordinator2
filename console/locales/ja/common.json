@@ -63,6 +63,7 @@
   "destination_sketches": "デザイン案",
   "destination_glossary": "用語集",
   "destination_tests": "テスト",
+  "destination_servers": "サーバー",
   "destination_health": "稼働状況",
   "destination_bugs": "不具合",
   "destination_agent_hub": "エージェントハブ",

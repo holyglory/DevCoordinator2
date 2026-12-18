@@ -25080,6 +25080,1835 @@
         "routes": [
           {
             "dispatch": "protocol",
+            "route": "call execution.list"
+          }
+        ]
+      },
+      "description": "See directly registered destinations, observed capacity, queues and remote project names.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "title": "Empty",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "Empty",
+            "type": "object"
+          },
+          "name": "execution_list",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.list",
+      "outputSchema": {
+        "$defs": {
+          "Demand": {
+            "additionalProperties": false,
+            "properties": {
+              "cores": {
+                "default": 0,
+                "description": "Unsupplied estimates use the history for this command and project.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exclusive": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "memory_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "Health": {
+            "properties": {
+              "accepting": {
+                "type": "boolean"
+              },
+              "arch": {
+                "type": "string"
+              },
+              "coordinator": {
+                "type": "boolean"
+              },
+              "devices": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "metrics": {
+                "$ref": "#/$defs/Metrics"
+              },
+              "os": {
+                "type": "string"
+              },
+              "projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "queue": {
+                "items": {
+                  "$ref": "#/$defs/QueueItem"
+                },
+                "type": "array"
+              },
+              "sampled_at": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "worker_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_id",
+              "version",
+              "os",
+              "arch",
+              "coordinator",
+              "accepting",
+              "sampled_at",
+              "metrics",
+              "queue",
+              "projects",
+              "devices"
+            ],
+            "type": "object"
+          },
+          "Host": {
+            "additionalProperties": false,
+            "properties": {
+              "health": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Health"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "last_seen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "online": {
+                "type": "boolean"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "target",
+              "online",
+              "paused"
+            ],
+            "type": "object"
+          },
+          "Metrics": {
+            "properties": {
+              "available_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cpu_percent": {
+                "format": "float",
+                "type": "number"
+              },
+              "disk_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "free_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cores",
+              "cpu_percent",
+              "memory_mb",
+              "available_mb",
+              "disk_mb",
+              "free_mb"
+            ],
+            "type": "object"
+          },
+          "QueueItem": {
+            "properties": {
+              "demand": {
+                "$ref": "#/$defs/Demand"
+              },
+              "id": {
+                "type": "string"
+              },
+              "local": {
+                "type": "boolean"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "since": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "origin",
+              "project",
+              "title",
+              "local",
+              "phase",
+              "reason",
+              "since",
+              "demand"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "hosts": {
+            "items": {
+              "$ref": "#/$defs/Host"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hosts"
+        ],
+        "title": "Inventory",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.tailscale"
+          }
+        ]
+      },
+      "description": "Browse Tailscale devices on demand without registering them.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "title": "Empty",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "Empty",
+            "type": "object"
+          },
+          "name": "execution_tailscale",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.tailscale",
+      "outputSchema": {
+        "$defs": {
+          "Device": {
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "online": {
+                "type": "boolean"
+              },
+              "os": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "os",
+              "target",
+              "online"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/$defs/Device"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "title": "Devices",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.configure"
+          }
+        ]
+      },
+      "description": "Add or remove one direct SSH destination or pause remote admission without interrupting running work.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "add",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "name",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "pause",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "paused": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "action",
+              "name",
+              "paused"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "remove",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "name"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "add",
+              "pause",
+              "remove"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "Configure",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "const": "add",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action",
+                  "name",
+                  "target"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "const": "pause",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "paused": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "action",
+                  "name",
+                  "paused"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "const": "remove",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action",
+                  "name"
+                ],
+                "type": "object"
+              }
+            ],
+            "properties": {
+              "action": {
+                "enum": [
+                  "add",
+                  "pause",
+                  "remove"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "title": "Configure",
+            "type": "object"
+          },
+          "name": "execution_configure",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.configure",
+      "outputSchema": {
+        "$defs": {
+          "Demand": {
+            "additionalProperties": false,
+            "properties": {
+              "cores": {
+                "default": 0,
+                "description": "Unsupplied estimates use the history for this command and project.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exclusive": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "memory_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "Health": {
+            "properties": {
+              "accepting": {
+                "type": "boolean"
+              },
+              "arch": {
+                "type": "string"
+              },
+              "coordinator": {
+                "type": "boolean"
+              },
+              "devices": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "metrics": {
+                "$ref": "#/$defs/Metrics"
+              },
+              "os": {
+                "type": "string"
+              },
+              "projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "queue": {
+                "items": {
+                  "$ref": "#/$defs/QueueItem"
+                },
+                "type": "array"
+              },
+              "sampled_at": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "worker_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_id",
+              "version",
+              "os",
+              "arch",
+              "coordinator",
+              "accepting",
+              "sampled_at",
+              "metrics",
+              "queue",
+              "projects",
+              "devices"
+            ],
+            "type": "object"
+          },
+          "Host": {
+            "additionalProperties": false,
+            "properties": {
+              "health": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Health"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "last_seen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "online": {
+                "type": "boolean"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "target",
+              "online",
+              "paused"
+            ],
+            "type": "object"
+          },
+          "Metrics": {
+            "properties": {
+              "available_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cpu_percent": {
+                "format": "float",
+                "type": "number"
+              },
+              "disk_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "free_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cores",
+              "cpu_percent",
+              "memory_mb",
+              "available_mb",
+              "disk_mb",
+              "free_mb"
+            ],
+            "type": "object"
+          },
+          "QueueItem": {
+            "properties": {
+              "demand": {
+                "$ref": "#/$defs/Demand"
+              },
+              "id": {
+                "type": "string"
+              },
+              "local": {
+                "type": "boolean"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "since": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "origin",
+              "project",
+              "title",
+              "local",
+              "phase",
+              "reason",
+              "since",
+              "demand"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "hosts": {
+            "items": {
+              "$ref": "#/$defs/Host"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hosts"
+        ],
+        "title": "Inventory",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.submit"
+          }
+        ]
+      },
+      "description": "Submit a registered checkout snapshot and an argv to a selected destination. A reservation requires execution.commit.",
+      "inputSchema": {
+        "$defs": {
+          "Demand": {
+            "additionalProperties": false,
+            "properties": {
+              "cores": {
+                "default": 0,
+                "description": "Unsupplied estimates use the history for this command and project.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exclusive": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "memory_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "demand": {
+            "$ref": "#/$defs/Demand",
+            "default": {
+              "cores": 0,
+              "disk_mb": 0,
+              "exclusive": [],
+              "memory_mb": 0,
+              "quiet": false
+            }
+          },
+          "host": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "inputs": {
+            "default": [],
+            "description": "Relative regular files. Omit for all currently present tracked files.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "native": {
+            "default": false,
+            "type": "boolean"
+          },
+          "outputs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "reservation_seconds": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "repository_id",
+          "path",
+          "title",
+          "command",
+          "idempotency_key"
+        ],
+        "title": "Submit",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "Demand": {
+                "additionalProperties": false,
+                "properties": {
+                  "cores": {
+                    "default": 0,
+                    "description": "Unsupplied estimates use the history for this command and project.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "disk_mb": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "exclusive": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "memory_mb": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "quiet": {
+                    "default": false,
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "demand": {
+                "$ref": "#/$defs/Demand",
+                "default": {
+                  "cores": 0,
+                  "disk_mb": 0,
+                  "exclusive": [],
+                  "memory_mb": 0,
+                  "quiet": false
+                }
+              },
+              "host": {
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": "string"
+              },
+              "inputs": {
+                "default": [],
+                "description": "Relative regular files. Omit for all currently present tracked files.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "native": {
+                "default": false,
+                "type": "boolean"
+              },
+              "outputs": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "path": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": "string"
+              },
+              "reservation_seconds": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "host",
+              "repository_id",
+              "path",
+              "title",
+              "command",
+              "idempotency_key"
+            ],
+            "title": "Submit",
+            "type": "object"
+          },
+          "name": "execution_submit",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.submit",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "phase",
+          "attempts"
+        ],
+        "title": "Status",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "append",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": true,
+        "passiveWait": false,
+        "responseTimeoutSeconds": null
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.status"
+          }
+        ]
+      },
+      "description": "Read the transfer, reservation, queue or completion state of one execution.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "Reference",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "title": "Reference",
+            "type": "object"
+          },
+          "name": "execution_status",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.status",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "phase",
+          "attempts"
+        ],
+        "title": "Status",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.commit"
+          }
+        ]
+      },
+      "description": "Start a held execution reservation before it expires.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "Reference",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "title": "Reference",
+            "type": "object"
+          },
+          "name": "execution_commit",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.commit",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "phase",
+          "attempts"
+        ],
+        "title": "Status",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.result"
+          }
+        ]
+      },
+      "description": "Read a private verified result archive from the originating account in bounded chunks.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "Read",
+        "type": "object"
+      },
+      "mcpExcludedReason": "Deliberately not exposed as an MCP tool.",
+      "mcpTools": [],
+      "name": "execution.result",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "data": {
+            "type": "string"
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sha256",
+          "total",
+          "offset",
+          "data"
+        ],
+        "title": "ResultChunk",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.broker"
+          }
+        ]
+      },
+      "description": "Coordinate incoming execution with local test capacity on the destination.",
+      "inputSchema": {
+        "$defs": {
+          "Demand": {
+            "additionalProperties": false,
+            "properties": {
+              "cores": {
+                "default": 0,
+                "description": "Unsupplied estimates use the history for this command and project.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exclusive": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "memory_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "QueueItem": {
+            "properties": {
+              "demand": {
+                "$ref": "#/$defs/Demand"
+              },
+              "id": {
+                "type": "string"
+              },
+              "local": {
+                "type": "boolean"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "since": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "origin",
+              "project",
+              "title",
+              "local",
+              "phase",
+              "reason",
+              "since",
+              "demand"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "sync",
+                "type": "string"
+              },
+              "active": {
+                "items": {
+                  "$ref": "#/$defs/QueueItem"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "action",
+              "active"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "admit",
+                "type": "string"
+              },
+              "item": {
+                "$ref": "#/$defs/QueueItem"
+              }
+            },
+            "required": [
+              "action",
+              "item"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "sync",
+              "admit"
+            ],
+            "type": "string"
+          },
+          "active": {
+            "items": {
+              "$ref": "#/$defs/QueueItem"
+            },
+            "type": "array"
+          },
+          "item": {
+            "$ref": "#/$defs/QueueItem"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "Broker",
+        "type": "object"
+      },
+      "mcpExcludedReason": "Deliberately not exposed as an MCP tool.",
+      "mcpTools": [],
+      "name": "execution.broker",
+      "outputSchema": {
+        "$defs": {
+          "Demand": {
+            "additionalProperties": false,
+            "properties": {
+              "cores": {
+                "default": 0,
+                "description": "Unsupplied estimates use the history for this command and project.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exclusive": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "memory_mb": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "Health": {
+            "properties": {
+              "accepting": {
+                "type": "boolean"
+              },
+              "arch": {
+                "type": "string"
+              },
+              "coordinator": {
+                "type": "boolean"
+              },
+              "devices": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "metrics": {
+                "$ref": "#/$defs/Metrics"
+              },
+              "os": {
+                "type": "string"
+              },
+              "projects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "queue": {
+                "items": {
+                  "$ref": "#/$defs/QueueItem"
+                },
+                "type": "array"
+              },
+              "sampled_at": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "worker_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_id",
+              "version",
+              "os",
+              "arch",
+              "coordinator",
+              "accepting",
+              "sampled_at",
+              "metrics",
+              "queue",
+              "projects",
+              "devices"
+            ],
+            "type": "object"
+          },
+          "Metrics": {
+            "properties": {
+              "available_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cpu_percent": {
+                "format": "float",
+                "type": "number"
+              },
+              "disk_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "free_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cores",
+              "cpu_percent",
+              "memory_mb",
+              "available_mb",
+              "disk_mb",
+              "free_mb"
+            ],
+            "type": "object"
+          },
+          "QueueItem": {
+            "properties": {
+              "demand": {
+                "$ref": "#/$defs/Demand"
+              },
+              "id": {
+                "type": "string"
+              },
+              "local": {
+                "type": "boolean"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "since": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "origin",
+              "project",
+              "title",
+              "local",
+              "phase",
+              "reason",
+              "since",
+              "demand"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "granted": {
+            "type": "boolean"
+          },
+          "health": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Health"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "granted"
+        ],
+        "title": "Admission",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
             "route": "call server.register"
           }
         ]

@@ -214,7 +214,7 @@ pub fn periodic(plane: &ControlPlane) -> Vec<PeriodicJob> {
         (Capabilities, 60, 10),
         (Callbacks, 1, 10),
         (TelegramPoll, 1, 4),
-        (TelegramDeliver, 1, 4),
+        (TelegramDeliver, 1, 60),
     ]
     .into_iter()
     .map(|(kind, interval, seconds)| PeriodicJob {

@@ -152,6 +152,27 @@ untracked `instance/` directory and in the installed instance configuration
   input, path escape, and lost replies are credible operational failures and
   are handled as such, not as security incidents.
 
+## Direct execution and Telegram design choices
+
+The owner confirmed on 2026-12-18 that an explicitly authorized destination
+may use its existing SSH access, including installed programs. The same-owner
+trust boundary above applies. Host selection grants no new account,
+administrative rights, SSH key or public listener. Each origin keeps its
+own direct registrations. People sharing the destination account can see
+its queue, resource estimates, device labels and local project names.
+They can pause incoming work. Use only trusted commands and trusted hosts.
+The disposable profile isolates ordinary files for cleanup. It does not
+confine an untrusted process. The owner prioritizes completing the work and
+retrieving its results before reclaiming remote storage. Keep uncollected
+results and acknowledge the verified digest before cleanup.
+
+The owner also requested sketch selection through each installation's
+Telegram bot. New three-option sets go to linked private administrators
+permitted by that installation's chat settings. In shared groups the owner
+requires clarification for ambiguous instructions. An ambiguous message
+cannot authorize action. Bot identities and private sketch replies never
+grant access to another Coordinator.
+
 ## Public feature requests
 
 - The owner confirmed on 2026-09-29 that feature-request tickets are public

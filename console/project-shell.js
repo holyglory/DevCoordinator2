@@ -81,7 +81,7 @@ window.DevCoordinatorProjectShell = (() => {
       const anchor = document.createElement('a');
       anchor.href = href;
       anchor.dataset.view = view;
-      if (view === 'admin' || view === 'storage') anchor.id = 'nav-' + view;
+      if (nav.adminOnly(view)) anchor.id = 'nav-' + view;
       i18n.text(anchor, label);
       hostNav.append(anchor);
       return anchor;

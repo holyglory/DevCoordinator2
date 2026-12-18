@@ -1,0 +1,10 @@
+{
+  "artifact_type": "test-fixture-snapshot",
+  "fixture_id": "servers-review-390-20261218",
+  "generator": "Console verifyServers and Playwright inspection",
+  "height": 844,
+  "schema_version": 1,
+  "sha256": "497a43af302429e3c757ccb4eca9e71a11ccc82cc33f337f3049cca5d170116a",
+  "source": "isolated-test-fixture",
+  "width": 390
+}

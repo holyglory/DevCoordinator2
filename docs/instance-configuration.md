@@ -61,6 +61,12 @@ bridge does not listen on TCP or change operation authorization. Interrupted
 processing files produce a bounded re-query error rather than replaying a
 mutation.
 
+## Direct execution workers
+
+See [Running work on a selected server](execution-hosts.md) for Linux,
+macOS and Windows setup, account ownership, managed queues, idle measurements
+and collection. Each installation keeps an independent list of SSH targets.
+
 ## Remote test coordination
 
 By default all checks use ordinary local admission. Use this option only

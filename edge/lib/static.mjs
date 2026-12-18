@@ -34,10 +34,10 @@ const MAX_PREPARED_INDEX_BYTES = 64 * 1024;
 const SHELL_ASSETS = new Set([
   'app.js', 'theme.js', 'bootstrap.mjs', 'i18n.mjs', 'i18n-core.mjs', 'navigation.js',
   'glossary.js', 'artifact-content.js', 'artifacts.js', 'tests.js', 'workspace.js',
-  'usage-loading.js', 'performance.js', 'health.js', 'tickets.js', 'sketches.js',
+  'usage-loading.js', 'performance.js', 'health.js', 'tickets.js', 'sketches.js', 'servers.js',
   'storage.js', 'project-explorer.js', 'project-shell.js',
   'app.css', 'design-system.css', 'glossary.css', 'artifacts.css', 'tests.css',
-  'workspace.css', 'i18n.css', 'tickets.css', 'agent-hub.css', 'sketches.css',
+  'workspace.css', 'i18n.css', 'tickets.css', 'agent-hub.css', 'sketches.css', 'servers.css',
   'storage.css', 'project-explorer.css', 'health.css', 'performance.css',
 ]);
 const MAX_SHELL_SOURCE_BYTES = 512 * 1024;

@@ -22,6 +22,16 @@ type JoinedService = Result<ServiceResult, tokio::task::JoinError>;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-execution-snapshot"))
+    {
+        return match devcoordinator2_control::execution::write_snapshot(
+            std::env::args().skip(2).collect(),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     if source_commit_requested() {
         println!("{}", devcoordinator2_control::SOURCE_COMMIT);
         return ExitCode::SUCCESS;
@@ -183,6 +193,16 @@ async fn main() -> ExitCode {
                 &error.to_string(),
                 2,
             ),
+        },
+        Invocation::ExecutionDownload { id, destination } => match Config::load() {
+            Ok(config) => {
+                let rpc = artifact_materialize::ClientV2Call::new(config.socket_path, context);
+                match devcoordinator2_control::execution::download(&rpc, &id, &destination).await {
+                    Ok(response) => render_response(response, format, Some("execution.result")),
+                    Err(error) => local_error(format, error.code, &error.message, &error.detail, 2),
+                }
+            }
+            Err(error) => configuration_error(format, &error.to_string()),
         },
         Invocation::ArtifactMaterialize {
             path,
@@ -497,6 +517,15 @@ async fn run_daemon(config: &Config) -> ExitCode {
         }
         periodic_scheduler.serve(periodic, shutdown).await;
         ("maintenance scheduler", Ok(()))
+    });
+    let execution = plane.execution().clone();
+    let execution_fence = installation_fence.clone();
+    let mut execution_shutdown = shutdown_rx.clone();
+    services.spawn(async move {
+        if wait_for_activation(&execution_fence, &mut execution_shutdown).await {
+            execution.run(execution_shutdown).await;
+        }
+        ("direct execution hosts", Ok(()))
     });
     let agent_runtime = AgentRuntime::new(
         plane.persistent_agent().clone(),

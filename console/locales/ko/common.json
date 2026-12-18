@@ -63,6 +63,7 @@
   "destination_sketches": "디자인 시안",
   "destination_glossary": "용어집",
   "destination_tests": "테스트",
+  "destination_servers": "서버",
   "destination_health": "시스템 상태",
   "destination_bugs": "버그",
   "destination_agent_hub": "에이전트 허브",

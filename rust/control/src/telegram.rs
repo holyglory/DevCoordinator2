@@ -32,6 +32,10 @@ use crate::config::Config;
 use crate::database::{Database, DatabaseError, Row, Transaction};
 use crate::platform::{Clock, HostClock, HostRandom, RandomSource};
 
+mod recipients;
+mod sketches;
+pub(crate) use sketches::queue_sketch_set;
+
 pub const OUTBOX_MAX_ROWS: u32 = 1_000;
 pub const OUTBOX_MAX_ATTEMPTS: u32 = 10;
 pub const OUTBOX_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
@@ -58,6 +62,7 @@ pub type TelegramHttpFuture<'a> =
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TelegramMethod {
+    GetMe,
     GetUpdates,
     SendMessage,
     GetFile,
@@ -66,6 +71,7 @@ pub enum TelegramMethod {
 impl TelegramMethod {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::GetMe => "getMe",
             Self::GetUpdates => "getUpdates",
             Self::SendMessage => "sendMessage",
             Self::GetFile => "getFile",
@@ -94,7 +100,7 @@ impl std::error::Error for TelegramHttpError {}
 
 /// One already-authenticated Telegram transport.
 ///
-/// Implementations receive only the method and bounded JSON payload. The
+/// Implementations receive only the method and bounded payload. The
 /// production implementation privately owns its token-bearing endpoint.
 pub trait TelegramHttp: Send + Sync + 'static {
     fn call<'a>(
@@ -104,6 +110,15 @@ pub trait TelegramHttp: Send + Sync + 'static {
         timeout: StdDuration,
     ) -> TelegramHttpFuture<'a>;
 
+    fn send_media_group(
+        &self,
+        _chat_id: i64,
+        _items: Vec<TelegramSketch>,
+        _timeout: StdDuration,
+    ) -> TelegramHttpFuture<'_> {
+        Box::pin(async { Err(TelegramHttpError::Unavailable) })
+    }
+
     fn download<'a>(
         &'a self,
         _file_path: &'a str,
@@ -111,6 +126,13 @@ pub trait TelegramHttp: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TelegramHttpError>> + Send + 'a>> {
         Box::pin(async { Err(TelegramHttpError::Unavailable) })
     }
+}
+
+pub struct TelegramSketch {
+    pub caption: String,
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
 struct ReqwestTelegramHttp {
@@ -152,6 +174,44 @@ struct TelegramApiEnvelope {
     result: Value,
 }
 
+impl ReqwestTelegramHttp {
+    async fn request(request: reqwest::RequestBuilder) -> Result<Value, TelegramHttpError> {
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| TelegramHttpError::Unavailable)?;
+        if !response.status().is_success() {
+            return Err(TelegramHttpError::Rejected);
+        }
+        if response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|length| length > HTTP_RESPONSE_MAX_BYTES)
+        {
+            return Err(TelegramHttpError::InvalidResponse);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| TelegramHttpError::Unavailable)?
+        {
+            if body.len().saturating_add(chunk.len()) > HTTP_RESPONSE_MAX_BYTES {
+                return Err(TelegramHttpError::InvalidResponse);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let envelope: TelegramApiEnvelope =
+            serde_json::from_slice(&body).map_err(|_| TelegramHttpError::InvalidResponse)?;
+        if !envelope.ok {
+            return Err(TelegramHttpError::Rejected);
+        }
+        Ok(envelope.result)
+    }
+}
+
 impl TelegramHttp for ReqwestTelegramHttp {
     fn call<'a>(
         &'a self,
@@ -159,45 +219,27 @@ impl TelegramHttp for ReqwestTelegramHttp {
         payload: Value,
         timeout: StdDuration,
     ) -> TelegramHttpFuture<'a> {
+        let endpoint = format!("{}/{}", self.authenticated_base, method.as_str());
+        Box::pin(Self::request(
+            self.client.post(endpoint).timeout(timeout).json(&payload),
+        ))
+    }
+
+    fn send_media_group(
+        &self,
+        chat_id: i64,
+        items: Vec<TelegramSketch>,
+        timeout: StdDuration,
+    ) -> TelegramHttpFuture<'_> {
         Box::pin(async move {
-            let endpoint = format!("{}/{}", self.authenticated_base, method.as_str());
-            let mut response = self
-                .client
-                .post(endpoint)
-                .timeout(timeout)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|_| TelegramHttpError::Unavailable)?;
-            if !response.status().is_success() {
-                return Err(TelegramHttpError::Rejected);
-            }
-            if response
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<usize>().ok())
-                .is_some_and(|length| length > HTTP_RESPONSE_MAX_BYTES)
-            {
-                return Err(TelegramHttpError::InvalidResponse);
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| TelegramHttpError::Unavailable)?
-            {
-                if body.len().saturating_add(chunk.len()) > HTTP_RESPONSE_MAX_BYTES {
-                    return Err(TelegramHttpError::InvalidResponse);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            let envelope: TelegramApiEnvelope =
-                serde_json::from_slice(&body).map_err(|_| TelegramHttpError::InvalidResponse)?;
-            if !envelope.ok {
-                return Err(TelegramHttpError::Rejected);
-            }
-            Ok(envelope.result)
+            let endpoint = format!("{}/sendMediaGroup", self.authenticated_base);
+            Self::request(
+                self.client
+                    .post(endpoint)
+                    .timeout(timeout)
+                    .multipart(sketches::album_form(chat_id, items)?),
+            )
+            .await
         })
     }
 
@@ -397,6 +439,7 @@ struct TelegramInner {
 #[derive(Clone)]
 pub struct TelegramService {
     inner: Arc<TelegramInner>,
+    sketch_events: Option<crate::events::EventService>,
 }
 
 impl TelegramService {
@@ -431,6 +474,7 @@ impl TelegramService {
             .flatten()
             .unwrap_or(0);
         Self {
+            sketch_events: None,
             inner: Arc::new(TelegramInner {
                 database,
                 http,
@@ -449,6 +493,11 @@ impl TelegramService {
 
     pub fn configured(&self) -> bool {
         self.inner.http.is_some()
+    }
+
+    pub(crate) fn with_sketch_events(mut self, events: crate::events::EventService) -> Self {
+        self.sketch_events = Some(events);
+        self
     }
 
     pub fn enqueue(&self, chat_id: i64, text: &str) -> Result<(), ProtocolError> {
@@ -750,15 +799,20 @@ impl TelegramService {
         message: &TelegramAgentMessage,
         allowlist: &[i64],
     ) -> Result<bool, ProtocolError> {
+        Ok(recipients::link_command(message).is_none()
+            && self.authorized_sender(message, allowlist)?)
+    }
+
+    fn authorized_sender(
+        &self,
+        message: &TelegramAgentMessage,
+        allowlist: &[i64],
+    ) -> Result<bool, ProtocolError> {
         let Some(sender) = message.sender_id else {
             return Ok(false);
         };
         if message.raw.get("sender_chat").is_some()
             || message.raw.pointer("/from/is_bot").and_then(Value::as_bool) == Some(true)
-            || message
-                .text
-                .as_deref()
-                .is_some_and(|text| text.starts_with("/start") || text.starts_with("/stop"))
         {
             return Ok(false);
         }
@@ -1037,12 +1091,7 @@ impl TelegramService {
                     "timeout": wait_seconds,
                     "limit": 8,
                     "offset": offset,
-                    "allowed_updates": [
-                        "message",
-                        "channel_post",
-                        "edited_message",
-                        "edited_channel_post"
-                    ],
+                    "allowed_updates": ["message"],
                 }),
                 timeout,
             )
@@ -1058,6 +1107,7 @@ impl TelegramService {
             .as_array()
             .ok_or_else(|| telegram_unavailable("Telegram polling returned an invalid result."))?;
         let mut handled = 0u32;
+        let mut bot = None;
         for update in updates.iter().take(8) {
             let Some(update_id) = update
                 .get("update_id")
@@ -1066,14 +1116,9 @@ impl TelegramService {
             else {
                 continue;
             };
-            if let Some(message) = [
-                "message",
-                "channel_post",
-                "edited_message",
-                "edited_channel_post",
-            ]
-            .iter()
-            .find_map(|key| update.get(*key).and_then(Value::as_object))
+            // Edits can still be returned when the previous allowed_updates
+            // filter was broader. Never replay a command or a choice on edit.
+            if let Some(message) = update.get("message").and_then(Value::as_object)
                 && let Some(chat) = message.get("chat").and_then(Value::as_object)
             {
                 let chat_id = chat.get("id").and_then(Value::as_i64).unwrap_or_default();
@@ -1135,23 +1180,7 @@ impl TelegramService {
                         attempts: 0,
                         last_error: None,
                     };
-                    // Never replay an instruction on edit.
-                    if update.get("message").is_some() {
-                        let settings=self.inner.database.read(|db| {
-                            db.query_row("SELECT chat_allowlist::text FROM agent_runtime_settings WHERE singleton=1 AND enabled",[],|row|row.get::<_,String>(0)).optional().map_err(DatabaseError::from)
-                        }).map_err(database_error)?;
-                        if let Some(allowlist) = settings
-                            && let Ok(ids) = serde_json::from_str::<Vec<i64>>(&allowlist)
-                            && self.authorized_message(&agent_message, &ids)?
-                        {
-                            self.ingest_agent_message(&agent_message)?;
-                        }
-                    }
-                    let text = text.unwrap_or_default().to_owned();
-                    self.blocking(direct, move |service| {
-                        service.handle_message(chat_id, &text, &label)
-                    })
-                    .await?;
+                    self.route_message(agent_message, &mut bot, direct).await?;
                     handled = handled.saturating_add(1);
                 }
             }
@@ -1165,7 +1194,7 @@ impl TelegramService {
     }
 
     fn handle_message(&self, chat_id: i64, text: &str, label: &str) -> Result<(), ProtocolError> {
-        if text.starts_with("/start") {
+        if text == "/start" {
             let code = self.issue_link_code(chat_id, label)?;
             self.enqueue(
                 chat_id,
@@ -1173,7 +1202,7 @@ impl TelegramService {
                     "DevCoordinator2: link code {code} (valid 15 minutes). An administrator links it to your account."
                 ),
             )
-        } else if text.starts_with("/stop") {
+        } else if text == "/stop" {
             self.inner
                 .database
                 .transaction(move |transaction| {
@@ -1188,6 +1217,10 @@ impl TelegramService {
                     transaction
                         .execute("DELETE FROM telegram_outbox WHERE chat_id=$1", [chat_id])?;
                     transaction.execute(
+                        "DELETE FROM telegram_sketch_albums WHERE chat_id=$1",
+                        [chat_id],
+                    )?;
+                    transaction.execute(
                         "DELETE FROM telegram_subscriptions WHERE chat_id=$1",
                         [chat_id],
                     )?;
@@ -1198,10 +1231,6 @@ impl TelegramService {
                 .map_err(database_error)?;
             self.enqueue(chat_id, "DevCoordinator2: unlinked; no more notifications.")
         } else {
-            // Ordinary inbound messages belong to the installation-owned
-            // agent.  The runtime consumes the durable inbox and sends the
-            // selected CLI's reply through the normal outbox.
-            let _ = (chat_id, text, label);
             Ok(())
         }
     }
@@ -1237,8 +1266,9 @@ impl TelegramService {
                     .database
                     .read(move |connection| {
                         let mut statement = connection.prepare(
-                            "SELECT message_id,chat_id,text,attempts FROM telegram_outbox \
-                     WHERE next_attempt_at<=$1 ORDER BY message_id LIMIT $2",
+                    "SELECT o.message_id,o.chat_id,o.text,o.attempts,a.pending_outbox_id IS NOT NULL
+                     FROM telegram_outbox o LEFT JOIN telegram_sketch_albums a ON a.pending_outbox_id=o.message_id
+                     WHERE o.next_attempt_at<=$1 ORDER BY o.message_id LIMIT $2",
                         )?;
                         Ok(statement
                             .query_map(crate::database::params![now, limit], |row| {
@@ -1247,6 +1277,7 @@ impl TelegramService {
                                     chat_id: row.get(1)?,
                                     text: row.get(2)?,
                                     attempts: row.get(3)?,
+                                    sketch_album: row.get(4)?,
                                 })
                             })?
                             .collect::<Result<Vec<_>, _>>()?)
@@ -1260,13 +1291,26 @@ impl TelegramService {
         };
         let mut delivered = 0u32;
         for row in rows {
-            let result = http
-                .call(
+            let result = if row.sketch_album {
+                let Some(result) = self
+                    .send_sketch_album(&row, http.as_ref(), timeout, direct)
+                    .await?
+                else {
+                    continue;
+                };
+                result
+            } else {
+                http.call(
                     TelegramMethod::SendMessage,
                     json!({"chat_id": row.chat_id, "text": row.text}),
-                    timeout,
+                    if direct {
+                        timeout.min(StdDuration::from_secs(3))
+                    } else {
+                        timeout
+                    },
                 )
-                .await;
+                .await
+            };
             if let Ok(sent) = result {
                 let telegram_id = sent.get("message_id").and_then(Value::as_i64);
                 let message_id = row.message_id;
@@ -1275,7 +1319,12 @@ impl TelegramService {
                         .inner
                         .database
                         .transaction(move |transaction| {
-                            if let Some(sent_id)=telegram_id {
+                            if row.sketch_album {
+                                transaction.execute(
+                                    "UPDATE telegram_sketch_albums SET pending_outbox_id=NULL, message_ids=$1::jsonb
+                                     WHERE pending_outbox_id=$2",
+                                    crate::database::params![sent.to_string(),message_id])?;
+                            } else if let Some(sent_id)=telegram_id {
                                 transaction.execute("UPDATE telegram_agent_routes SET telegram_message_id=$1 WHERE outbox_id=$2",crate::database::params![sent_id,message_id])?;
                             }
                             transaction.execute(
@@ -1423,8 +1472,12 @@ impl TelegramService {
                     // of the four-second step for the HTTP round trip.
                     self.poll_batch(3, budget, true).await
                 } else {
-                    self.deliver_batch(1, budget.min(StdDuration::from_secs(3)), true)
-                        .await
+                    self.deliver_batch(
+                        1,
+                        budget.saturating_sub(StdDuration::from_millis(250)),
+                        true,
+                    )
+                    .await
                 }
             };
             tokio::time::timeout(budget, work)
@@ -1459,6 +1512,7 @@ struct OutboxRow {
     chat_id: i64,
     text: String,
     attempts: u32,
+    sketch_album: bool,
 }
 
 pub fn route_event(event: &TelegramEvent) -> RoutedTelegramEvent {
@@ -1874,6 +1928,8 @@ mod tests {
     use tempfile::TempDir;
     use time::macros::datetime;
 
+    mod design;
+
     #[derive(Default)]
     struct FakeHttpState {
         updates: Vec<Value>,
@@ -1882,6 +1938,7 @@ mod tests {
         fail_polls: u32,
         poll_offsets: Vec<i64>,
         poll_timeouts: Vec<(u64, StdDuration)>,
+        albums: Vec<(i64, Vec<TelegramSketch>)>,
     }
 
     #[derive(Default)]
@@ -1908,6 +1965,31 @@ mod tests {
     }
 
     impl TelegramHttp for FakeHttp {
+        fn send_media_group(
+            &self,
+            chat_id: i64,
+            items: Vec<TelegramSketch>,
+            _timeout: StdDuration,
+        ) -> TelegramHttpFuture<'_> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                if state.fail_sends > 0 {
+                    state.fail_sends -= 1;
+                    return Err(TelegramHttpError::Rejected);
+                }
+                state.albums.push((chat_id, items));
+                let offset = state.albums.len() * 100;
+                Ok(Value::Array(
+                    (1..=3)
+                        .map(|pos| {
+                            json!({
+                                "message_id":offset+pos,"chat":{"type":"private","id":chat_id}
+                            })
+                        })
+                        .collect(),
+                ))
+            })
+        }
         fn download<'a>(
             &'a self,
             path: &'a str,
@@ -1926,6 +2008,9 @@ mod tests {
             Box::pin(async move {
                 let mut state = self.state.lock().expect("fake HTTP state");
                 match method {
+                    TelegramMethod::GetMe => {
+                        Ok(json!({"id":451,"username":"AlphaBot","is_bot":true}))
+                    }
                     TelegramMethod::GetUpdates => {
                         if state.fail_polls > 0 {
                             state.fail_polls -= 1;
@@ -2086,7 +2171,8 @@ mod tests {
         world.http.push_update(json!({
             "update_id": 7,
             "message": {
-                "chat": {"id": 4242, "first_name": "Dev"},
+                "chat": {"id": 4242, "type":"private", "first_name": "Dev"},
+                "from": {"id": 4242},
                 "text": "/start"
             }
         }));
@@ -2217,7 +2303,7 @@ mod tests {
                 "message_id": 99,
                 "chat": {"id": -4242, "type": "supergroup", "title": "Ops"},
                 "from": {"id": 77, "first_name": "Ada", "username": "ada"},
-                "caption": "inspect this",
+                "caption": "@AlphaBot inspect this",
                 "photo": [
                     {"file_id": "small", "file_unique_id": "u1", "width": 32, "height": 32},
                     {"file_id": "large", "file_unique_id": "u2", "width": 640, "height": 480, "file_size": 1200}
@@ -2231,7 +2317,7 @@ mod tests {
         let message = &messages[0];
         assert_eq!(message.chat_label.as_deref(), Some("Ops"));
         assert_eq!(message.sender_label.as_deref(), Some("Ada ada"));
-        assert_eq!(message.caption.as_deref(), Some("inspect this"));
+        assert_eq!(message.caption.as_deref(), Some("@AlphaBot inspect this"));
         assert_eq!(message.media.len(), 2);
         assert_eq!(message.media[0].file_id, "large");
         assert_eq!(message.media[1].kind, "audio");
@@ -2259,6 +2345,97 @@ mod tests {
         runtime.block_on(world.service.poll_once()).unwrap();
         assert!(world.service.agent_chat_ids(&[]).unwrap().is_empty());
         assert!(world.service.agent_messages(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_groups_act_only_on_authorized_unambiguous_commands_and_replies() {
+        let world = World::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state =
+            crate::persistent_agent::PersistentAgentService::new(world.database.clone()).unwrap();
+        world.link_admin(77);
+        let mut settings = state.settings().unwrap();
+        settings.chat_allowlist = vec![77, -200];
+        state.save_settings(settings, "admin").unwrap();
+        let group = world.service.issue_link_code(-200, "Shared").unwrap();
+        world.service.link(&group, "owner@example.test").unwrap();
+        let deliver = || rt.block_on(world.service.deliver_once()).unwrap();
+        assert_eq!(deliver(), 2);
+        let update = |id: i64, sender: i64, text: &str, reply: Option<i64>| {
+            let mut message = json!({
+                "message_id":id, "chat":{"id":-200,"type":"group"},
+                "from":{"id":sender},"text":text
+            });
+            if let Some(bot) = reply {
+                message["reply_to_message"] =
+                    json!({"message_id":29,"from":{"id":bot,"is_bot":true}});
+            }
+            world
+                .http
+                .push_update(json!({"update_id":id,"message":message}));
+        };
+        update(1, 77, "/stop@BetaBot", None);
+        update(2, 77, "/stop", Some(452));
+        update(3, 77, "/stop", None);
+        update(4, 77, "/stop@AlphaBot", Some(452));
+        update(5, 77, "@AlphaBot and @BetaBot restart the server", None);
+        update(6, 77, "restart the server", None);
+        update(7, 88, "/stop@AlphaBot", None);
+        update(8, 77, "/start@BetaBot", None);
+        assert_eq!(rt.block_on(world.service.poll_once()).unwrap(), 8);
+        assert!(world.service.chat_email(-200).unwrap().is_some());
+        assert!(world.service.agent_messages(10).unwrap().is_empty());
+        assert_eq!(deliver(), 4);
+        assert!(
+            world.http.sent()[2..]
+                .iter()
+                .all(|m| m["text"].as_str().unwrap().contains("Which bot"))
+        );
+        update(9, 77, "@alphabot check status", None);
+        update(10, 77, "check status", Some(451));
+        update(11, 77, "ask @BetaBot", Some(451));
+        update(12, 77, "@AlphaBot", None);
+        update(13, 77, "/help@AlphaBot", None);
+        update(14, 77, "/help@BetaBot", None);
+        world.http.push_update(json!({"update_id":15,"message":{
+            "message_id":15,"chat":{"type":"supergroup","id":-200},"from":{"id":77},
+            "text":"🔍 @AlphaBot status", "entities":[{"type":"mention","offset":3,"length":9}]
+        }}));
+        world
+            .http
+            .push_update(json!({"update_id":16,"edited_message":{
+                "chat":{"type":"supergroup","id":-200},"from":{"id":77},"text":"/stop@AlphaBot"
+            }}));
+        assert_eq!(rt.block_on(world.service.poll_once()).unwrap(), 7);
+        assert!(world.service.chat_email(-200).unwrap().is_some());
+        assert_eq!(
+            world
+                .service
+                .agent_messages(10)
+                .unwrap()
+                .iter()
+                .map(|m| m.update_id)
+                .collect::<Vec<_>>(),
+            vec![9, 10, 13, 15]
+        );
+        assert_eq!(deliver(), 2);
+        for (index, command) in ["/start@BetaBot", "/stop@BetaBot"].into_iter().enumerate() {
+            world.http.push_update(json!({
+                "update_id":17+index,
+                "message":{"chat":{"type":"private","id":77},"from":{"id":77},
+                "text":command,"entities":[{"type":"bot_command","offset":0,"length":command.len()}]}
+            }));
+        }
+        assert_eq!(rt.block_on(world.service.poll_once()).unwrap(), 2);
+        assert_eq!(world.outbox_count(), 0);
+        assert!(world.service.chat_email(77).unwrap().is_some());
+        update(19, 77, "/stop@AlphaBot", None);
+        assert_eq!(rt.block_on(world.service.poll_once()).unwrap(), 1);
+        assert!(world.service.chat_email(-200).unwrap().is_none());
+        assert_eq!(deliver(), 1);
     }
 
     #[test]
@@ -2303,6 +2480,7 @@ echo '{"type":"turn.completed"}'
         let state = new_state();
         let mut settings = state.settings().unwrap();
         settings.execution_uid = account;
+        settings.chat_allowlist = vec![77, -200];
         state.save_settings(settings, "admin").unwrap();
         world.link_admin(77);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2406,6 +2584,25 @@ echo '{"type":"turn.completed"}'
                 .contains("Release chat | project Project")
         );
         inbound(2, "reply to first", Some(3));
+        // Old inbox entries may have been stored before group routing was
+        // enforced. Neither the relay nor the CLI may consume another bot's
+        // instruction after a restart, even from an authorized group owner.
+        let mut old = world.service.agent_messages(1).unwrap().remove(0);
+        old.update_id = 100;
+        old.chat_id = -200;
+        old.chat_type = "supergroup".into();
+        old.raw = json!({"text":"@BetaBot send to room","from":{"id":77}});
+        old.text = Some("@BetaBot send to room".into());
+        db.call(|db| {
+            db.execute("INSERT INTO telegram_agent_routes(outbox_id,chat_id,telegram_message_id,room_id) VALUES(9999,-200,3,$1)",[&first])?;
+            Ok(())
+        }).unwrap();
+        world.service.ingest_agent_message(&old).unwrap();
+        old.update_id = 101;
+        old.reply_to_message_id = None;
+        world.service.ingest_agent_message(&old).unwrap();
+        assert!(step(&runtime));
+        assert!(step(&runtime));
         assert!(step(&runtime));
         inbound(3, "private instruction", None);
         assert!(step(&runtime));

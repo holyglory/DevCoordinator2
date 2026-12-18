@@ -232,12 +232,69 @@ async function verifyLiveCapacity({root, base, check, request}) {
   } finally { await browser.close(); }
 }
 
+// Read-only by design. Inspect the same inventory that supplied the page.
+// Never retain addresses, projects, job titles or account details.
+async function verifyLiveServers({root, base, check, out}) {
+  const runtime = process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root, 'ci/playwright');
+  const {chromium} = createRequire(path.join(runtime, 'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  const required = (process.env.CONSOLE_VERIFY_WORKER_PLATFORMS || '').split(',').filter(Boolean);
+  const errors = [];
+  try {
+    for (const [width, height, colorScheme] of [[1511,1041,'dark'], [390,844,'light']]) {
+      const page = await browser.newPage({locale:'en-GB', colorScheme, viewport:{width,height}});
+      page.on('pageerror', error => errors.push(error.name));
+      const [response, reading] = await Promise.all([
+        page.goto(base.href + '#/servers'),
+        page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v3/execution.list'),
+      ]);
+      check('The installed release serves Servers', response?.headers()['x-ui-source-revision'] === `git:${process.env.CONSOLE_VERIFY_SOURCE_COMMIT}`);
+      const {ok, data} = await reading.json();
+      check('The local worker is connected to its Coordinator', reading.ok() && ok && data.hosts[0].name === 'local'
+        && !data.hosts[0].problem && data.hosts[0].online && data.hosts[0].health.coordinator);
+      await page.locator('[data-server="local"][aria-current="true"]').waitFor();
+      const names = await page.locator('[data-server]').evaluateAll(rows => rows.map(row => row.dataset.server));
+      check('Registration list matches the installation', names.length === data.hosts.length
+        && data.hosts.every(host => names.includes(host.name)));
+      for (const os of required) {
+        check('A requested worker has current resource measurements', data.hosts.some(host =>
+          host.name !== 'local' && host.online && !host.problem && host.health?.os === os
+          && host.health?.metrics.cores > 0 && host.health.metrics.memory_mb > 0 && host.health.metrics.disk_mb > 0));
+      }
+      for (const host of data.hosts.filter(host => host.online && host.health)) {
+        const row = page.locator('[data-server]').nth(names.indexOf(host.name));
+        await row.click();
+        check('Selecting the machine reveals its resource meters', await row.getAttribute('aria-current') === 'true'
+          && await page.locator('.server-meter meter').count() === 3);
+        check('Only Coordinator machines offer read-only projects',
+          !!await page.locator('#server-projects').count() === host.health.coordinator);
+        if (host.health.coordinator) {
+          await page.locator('#server-projects').click();
+          check('Remote project names provide no editing controls', !await page.locator('#server-panel :is(button,input,a)').count());
+          await page.locator('#server-queue').click();
+        }
+      }
+      await page.locator('[data-server="local"]').click();
+      check('Directory and inspector fit the screen', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.screenshot({path:path.join(out,'servers-'+width+'.png'),fullPage:true,animations:'disabled',
+        mask:[page.locator('#who-email, .server-row strong, .server-job, .server-devices, .server-projects, .server-warning')]});
+      await page.locator('#servers-add').click();
+      await page.locator('.server-dialog[open] input[name="target"]').waitFor();
+      await page.locator('.server-dialog [data-cancel]').click();
+      await page.locator('.server-dialog[open]').waitFor({state:'hidden'});
+      await page.close();
+    }
+    check('Servers raised no browser exceptions', !errors.length);
+  } finally { await browser.close(); }
+}
+
 async function main(){
 const nativeJourneys = new Map([
   ['agent-settings', [verifyLiveAgentSettings, 'console-agent-settings']],
   ['projects', [verifyLiveProjects, 'project-explorer']],
   ['agent-hub', [verifyLiveAgentHub, 'agent-hub-console']],
   ['telegram-agent', [verifyLiveTelegramAgent, 'persistent-telegram-agent']],
+  ['execution-hosts', [verifyLiveServers, 'execution-hosts']],
   ['adaptive-capacity', [verifyLiveCapacity, 'adaptive-cpu-capacity']],
   ['project-usage', [verifyLiveProjectUsage, 'console-project-usage']],
   ['console-startup', [verifyLiveStartup, 'console-startup']],
@@ -252,7 +309,11 @@ const relative=process.env.CONSOLE_VERIFY_OUT;
 if(base.protocol!=='https:'||base.pathname!=='/'||base.search||base.hash||base.username||base.password)throw new Error('An exact HTTPS Console origin is required');
 if(!/^[a-f0-9]{64}$/.test(source||'')||!process.env.DEVCOORDINATOR_EVIDENCE_DIR)throw new Error('Use the native executor with its accepted source digest');
 if(!/^target\/native-console-[a-zA-Z0-9-]+$/.test(relative||''))throw new Error('Use a new native Console evidence directory');
-const out=path.join(root,relative);await fs.mkdir(out,{recursive:false,mode:0o700});
+// With an external Cargo target the evidence parent may not exist yet.
+// Only the parent can be shared. Each run must still create a fresh directory.
+const out=path.join(root,relative);
+await fs.mkdir(path.dirname(out),{recursive:true,mode:0o700});
+await fs.mkdir(out,{recursive:false,mode:0o700});
 const agent=new https.Agent({keepAlive:true});
 const request=(pathname,body)=>new Promise((resolve,reject)=>{
   const req=https.request({agent,hostname:'127.0.0.1',servername:base.hostname,port:base.port||443,path:pathname,method:body?'POST':'GET',headers:{Host:base.host,...(body?{'Content-Type':'application/json'}:{})}},res=>{

@@ -29,6 +29,7 @@ pub mod deployment_state;
 pub mod deployments;
 pub mod docker;
 pub mod events;
+pub mod execution;
 pub mod glossary;
 pub mod health;
 pub mod ids;
