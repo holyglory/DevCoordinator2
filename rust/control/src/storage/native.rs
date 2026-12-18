@@ -1076,6 +1076,7 @@ pub(super) fn git_bytes_with_stderr(
 #[cfg(test)]
 #[derive(PartialEq)]
 pub(crate) enum CheckoutStep {
+    BeforeGuard,
     FinalCheck,
     FilesRemoved,
 }
@@ -1091,7 +1092,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn checkout_step(target: &BoundCheckout, step: CheckoutStep) {
+pub(super) fn checkout_step(target: &BoundCheckout, step: CheckoutStep) {
     if let Some((_, _, change)) = CHECKOUT_MUTATION.with_borrow_mut(|hook| {
         hook.take_if(|(id, at, _)| *id == target.binding.worktree_id && *at == step)
     }) {

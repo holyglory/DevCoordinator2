@@ -1517,6 +1517,10 @@ impl StorageService {
                         return Ok(Step::Complete);
                     }
                 }
+                #[cfg(test)]
+                if let Some(target) = context.checkout_removals.get(id) {
+                    super::native::checkout_step(target, super::native::CheckoutStep::BeforeGuard);
+                }
                 self.cleanup_guard(plan, &mut context)?;
                 if plan.public.automatic
                     && !self
