@@ -52,6 +52,8 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   revision can trigger a fresh review of the same safe action. Keep original
   receipts and deadlines. Never renew expired loss consent. Verify per-item
   results, keeping dependent resources and requested atomic batches together.
+  Confirm each checkout's current `fully_removed` result and `receipt_id`
+  before branch retirement. Preserve partial results for inspection.
   Ordinary authorized source changes and file removal use the normal Git workflow.
 
 ## Shared DevCoordinator2 test surface

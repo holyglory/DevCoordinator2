@@ -92,7 +92,26 @@ selected copy and its recovery evidence stay unchanged. The worker checks
 preservation again before removal. A refusal identifies a change to the
 selected head, index, working tree status, worktree membership, history or
 preservation evidence. Inspect that change before requesting a fresh plan.
-Independent clones and batches retain their full inventory checks.
+Independent clones still require an exact inventory match. Batches of
+linked copies also check the full roster and refs. A trusted local caller
+can keep a loss-free, non-atomic batch moving when an existing branch in
+a retained worktree advances. During review and again before removal,
+the worker verifies Git ancestry for each changed branch tip, including
+its corresponding origin and tracking refs. A symbolic ref such as
+`origin/HEAD` must still point to the same branch. The selected checkouts,
+their private history, upstreams and recovery evidence must stay intact.
+
+An added or removed ref, a changed lock, a rewind, a branch switch or a
+different registration cannot use this exception. A plan without the
+necessary proof keeps its exact comparison. The same applies to requests
+involving loss, an atomic selection or a different caller. A refusal
+preserves the original receipts and any existing approval deadline.
+
+New linked batches record the destinations of symbolic refs even when
+the exact comparison applies. Redirecting a ref to another branch at the
+same commit invalidates the review. With more than 256 eligible attached
+branches, the service keeps the exact comparison. More than 32 distinct
+pairs of old and new commits require a fresh inspection.
 
 Reviews share capacity with tests. After a long wait, one review can use a
 bounded turn for several small steps. It gives up the slot when the host pauses
@@ -130,7 +149,14 @@ When a job removes several linked worktrees, none of the selected copies counts
 as a place to recover another copy's history. Before removing the next copy,
 the worker checks the full Git inventory. It accounts for an earlier removal
 only when the same job recorded success and both the directory and its Git
-registration are gone. Any other change to the inventory stops that removal.
+registration are gone. A verified advance of a retained branch follows
+the rule above. Any other inventory change stops that removal.
+
+Read the reason on each item. A final refusal before removal begins
+records a blocked item without a space measurement. A partial item may
+have changed the filesystem. Check the directory and its Git registration
+before taking further action. Free space can also change for unrelated
+reasons, so it cannot establish whether a copy is gone.
 
 The job keeps its original receipts. On each status read, `fully_removed`
 and `receipt_id` also depend on current evidence for that target. The
