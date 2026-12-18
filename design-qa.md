@@ -1660,3 +1660,41 @@ The tracked Console file manifest has SHA-256
 `1da238040a937588436ad3ed9570d341c518815817c153363ffee290cfa4c464`.
 
 Isolated Product Design comparison final result: passed
+
+### Current tool outcomes and primary checkout coverage
+
+The live Usage check exposed missing labels for blocked, cancelled and
+incomplete tool calls. The fixtures had exercised only older outcome names.
+The project check could also finish without finding a primary checkout on
+the first page. The new fixtures cover both failures. The live check now
+requires a protected primary in the selected branch's own repository.
+
+Review `audit-dc2-tool-outcomes-20261218-a1` covered 194 successful runs
+and 1,046 pairs of viewport and full-page captures. Manual review included
+16 additional Storage captures. The initial general run and two Agent Hub
+runs exceeded timing limits. Fresh complete runs passed at the original
+limits. The browser suite for the 47 languages passed 49,507 checks.
+
+The five current targets are unchanged. The table gives SHA-256 prefixes
+for the matching viewports and supporting captures.
+
+| Journey | Captures | Observations |
+| --- | --- | --- |
+| Atlas and Sketches | `32ef2d8a30f5`, `feff32e2f9de`, phone `8163c43719cc` | Search, Details and the empty message follow the directory. Project names and description vary with the fixture. |
+| Clock-divider branch | `81b6b0226b67`, `bd49f448fc79` | The selected branch links to the active copy. Show commits opens three rows. The larger directory puts details below the initial view. |
+| Storage inspection | `b73adeead703` | The inspector explains the focused volume, summarizes the five selections and warns before Delete. The total rounds to 170 GiB. |
+| Seven days of Performance | `bb9b59af716e`, `6625bcfd135c` | Both charts, six activity rows and missing rates fit. Keyboard focus reveals 6,400,000 input tokens and the component values. |
+| Release checks room | `ec840d7e5a1b` | The selected room shows four members, five messages, an acknowledgement, results PDF and an empty composer. |
+
+The two P3 observations above remain. No P0, P1 or P2 finding remains.
+This change translates the existing tool outcomes. The historical design
+for model pricing and refresh controls is outside its scope. The previous
+comparison limits, including privacy masks, synthetic data and language
+coverage, apply. Check the installed version separately against actual data.
+
+The evidence for `pfdc432072d9d03e4` has SHA-256
+`f2c1ca826ad4aa8a7169c419bdd6895c6170ecc01c8658ac6bea5928ddf848a9`.
+The tracked Console file manifest has SHA-256
+`ee0759977df8e1aeab4fa1ffacf2f33f134dd5d49759c20d37968c6993fc6537`.
+
+Isolated Product Design comparison final result: passed
