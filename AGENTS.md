@@ -172,6 +172,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 ## Validation
 
 - Run product lint/tests directly from this repository.
+- Diagnose lost deployment routes in isolated fixtures. Verify the exact
+  withdrawal guard, genuine apply failures, protected refusals and any
+  same-generation recovery advice. Preserve original ports, leases, finite
+  service receipts and evidence. Never exercise route loss on a live service.
 - Exercise test admission and recovery in isolated fixtures. A matching run
   covers the same source, configuration, selection, tier and proof. Preserve
   different requests through contention and require explicit replacement of

@@ -446,6 +446,13 @@ not contradict them.
   identity and refuses mismatched, unleased, or unhealthy targets via atomic
   route-document publication. Non-routed blue/green components may remain
   generation-scoped.
+  Report the failed route guard when available. Distinguish a withdrawn
+  route from a failed apply. Keep genuine failed updates visible. Offer a
+  component start on the selected Compose generation only with current
+  proof of source, runtime ownership, health, listener, lease and independent
+  control. Keep route publication and all start checks authoritative.
+  Repeated process reconciliation must retain the rejected binding and
+  original lease checks even after public route fields are cleared.
 - **REQ-DEPLOY-06** (P8, done; amended 2026-08-24): A reviewed migration may
   import exact currently running native identities as a replaceable
   observed-only projection. It exposes attribution, status, health, and

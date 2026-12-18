@@ -1,5 +1,242 @@
 use super::*;
 
+pub(super) fn exercise_compose_route_recovery(
+    deployments: &Deployments,
+    docker: &MutationDocker,
+    applied: &DeploymentStatus,
+    caller: &Caller,
+    worktree: &Path,
+    host_tcp_ready: &AtomicBool,
+) {
+    let stack = &applied.components[0];
+    let id = &applied.deployment_id;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    deployments.set_event_sink(Arc::new({
+        let events = events.clone();
+        move |event| {
+            events
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(event).unwrap());
+            Ok(())
+        }
+    }));
+    let action_count = docker.actions.lock().unwrap().len();
+    let status = || deployments.status(None, None, Some(id), caller).unwrap();
+    let no_start = || {
+        let readiness = status().readiness.unwrap();
+        assert!(!readiness.ready);
+        assert!(
+            readiness
+                .next_actions
+                .iter()
+                .all(|action| action.operation.as_deref() != Some("deployment.start"))
+        );
+    };
+    docker.compose_missing_port.store(true, Ordering::Release);
+    deployments.reconcile_routes().unwrap();
+    let withdrawn = status();
+    assert_eq!(withdrawn.route_port, None);
+    assert_eq!(withdrawn.state, "degraded");
+    no_start();
+    docker.compose_missing_port.store(false, Ordering::Release);
+    deployments.reconcile_routes().unwrap();
+    let current = status();
+    assert_eq!(current.current_generation, applied.current_generation);
+    assert_eq!(current.route_port, None);
+    assert_eq!(current.components[0].state, "running");
+    assert_eq!(current.components[0].health, "healthy");
+    assert_eq!(
+        current.components[0].last_error.as_deref(),
+        Some("route_lease_conflict")
+    );
+    assert!(
+        deployments.store.components(id).unwrap()[0]
+            .last_error
+            .is_none()
+    );
+    let readiness = current.readiness.unwrap();
+    assert!(!readiness.ready);
+    assert_eq!(readiness.source_state, "current");
+    assert_eq!(
+        readiness
+            .blockers
+            .iter()
+            .map(|b| b.code)
+            .collect::<Vec<_>>(),
+        vec![ErrorCode::RouteLeaseConflict]
+    );
+    let action = &readiness.next_actions[0];
+    assert_eq!(action.id, "restore-compose-route");
+    assert_eq!(action.operation.as_deref(), Some("deployment.start"));
+    assert_eq!(action.target.as_deref(), Some(id.as_str()));
+    assert!(action.effect.contains("stack"));
+    assert_eq!(docker.actions.lock().unwrap().len(), action_count);
+    {
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "deployment.route_changed");
+        assert_eq!(events[0]["component"], "stack");
+        assert_eq!(
+            events[0]["route_withdrawal_reason"],
+            "port_ownership_unverified"
+        );
+        assert_eq!(
+            serde_json::to_value(&readiness).unwrap()["route_withdrawal_reason"],
+            events[0]["route_withdrawal_reason"]
+        );
+    }
+    // Every failed guard must retain the withdrawn route.
+    host_tcp_ready.store(false, Ordering::Release);
+    no_start();
+    host_tcp_ready.store(true, Ordering::Release);
+    let env = worktree.join(".stack.env");
+    let offline = worktree.join(".stack.offline");
+    std::fs::rename(&env, &offline).unwrap();
+    assert!(
+        !deployments
+            .preflight(None, None, Some(id), None, caller)
+            .unwrap()
+            .ready
+    );
+    no_start();
+    std::fs::rename(offline, env).unwrap();
+    let number = applied.current_generation.unwrap();
+    deployments
+        .store
+        .set_generation_state(id, number, "previous")
+        .unwrap();
+    no_start();
+    deployments
+        .store
+        .set_generation_state(id, number, "current")
+        .unwrap();
+    deployments
+        .store
+        .set_compose_service_desired(id, "stack", "worker", "stopped")
+        .unwrap();
+    no_start();
+    deployments
+        .store
+        .set_compose_service_desired(id, "stack", "worker", "running")
+        .unwrap();
+    let change_binding = |identity: &str| {
+        deployments
+            .store
+            .set_component_runtime(
+                id,
+                "stack",
+                ComponentRuntimePatch {
+                    binding_identity: Some(Some(identity.into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    change_binding("dc2-foreign-stack");
+    no_start();
+    for selection in ["stack", "stack/worker"] {
+        let refusal = deployments
+            .control("start", None, None, Some(id), Some(selection), caller)
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::ConfigurationConflict);
+    }
+    change_binding(stack.binding.identity.as_deref().unwrap());
+    {
+        let _guard = deployments.acquire_busy(id).unwrap();
+        no_start();
+    }
+    let declaration = worktree.join(".devcoordinator.toml");
+    let source = std::fs::read_to_string(&declaration).unwrap();
+    std::fs::write(&declaration, format!("{source}\ntimeout_seconds=65\n")).unwrap();
+    assert_eq!(
+        status().readiness.unwrap().source_state,
+        "changed_since_apply"
+    );
+    no_start();
+    std::fs::write(&declaration, "schema = [\n").unwrap();
+    assert_eq!(status().readiness.unwrap().source_state, "unknown");
+    no_start();
+    std::fs::write(&declaration, &source).unwrap();
+    assert_eq!(
+        status().readiness.unwrap().next_actions[0].id,
+        "restore-compose-route"
+    );
+    assert_eq!(docker.actions.lock().unwrap().len(), action_count);
+    let repaired = deployments
+        .control("start", None, None, Some(id), Some("stack"), caller)
+        .unwrap();
+    assert_eq!(repaired.current_generation, applied.current_generation);
+    assert_eq!(repaired.route_port, applied.route_port);
+    assert_eq!(repaired.components[0].lease_id, stack.lease_id);
+    assert_eq!(repaired.components[0].restarts, stack.restarts);
+    assert!(repaired.components[0].last_error.is_none());
+    let ready = status().readiness.unwrap();
+    assert!(ready.ready);
+    assert!(ready.route_withdrawal_reason.is_none());
+    assert_eq!(docker.actions.lock().unwrap().len(), action_count + 1);
+    assert!(
+        docker
+            .actions
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .ends_with(":worker")
+    );
+    // Lease IDs are immutable. Releasing one and allocating the same port
+    // again must require a full apply even if the serving runtime is healthy.
+    host_tcp_ready.store(false, Ordering::Release);
+    deployments.reconcile_routes().unwrap();
+    host_tcp_ready.store(true, Ordering::Release);
+    assert_eq!(
+        status().readiness.unwrap().next_actions[0].id,
+        "restore-compose-route"
+    );
+    crate::ports::release(&deployments.database, id, Some(0), Some("stack")).unwrap();
+    no_start();
+    let port = crate::ports::lease_with_availability(
+        &deployments.database,
+        deployments.config.port_range,
+        id,
+        "stack",
+        0,
+        "replacement",
+        &FixturePorts,
+    )
+    .unwrap();
+    assert_eq!(Some(port), stack.port);
+    let replaced = status();
+    assert_ne!(replaced.components[0].lease_id, stack.lease_id);
+    assert_eq!(
+        replaced.readiness.unwrap().next_actions[0].id,
+        "repair-route"
+    );
+    let reapplied = deployments.apply(None, None, Some(id), caller).unwrap();
+    assert_ne!(reapplied.current_generation, applied.current_generation);
+    assert!(reapplied.readiness.unwrap().ready);
+
+    // Even a healthy current generation cannot offer a component operation
+    // when the declaration requires control of the entire deployment.
+    std::fs::write(
+        &declaration,
+        format!("{source}\nindependent_control=false\n"),
+    )
+    .unwrap();
+    deployments.apply(None, None, Some(id), caller).unwrap();
+    host_tcp_ready.store(false, Ordering::Release);
+    deployments.reconcile_routes().unwrap();
+    host_tcp_ready.store(true, Ordering::Release);
+    assert_eq!(status().readiness.unwrap().source_state, "current");
+    no_start();
+    let refusal = deployments
+        .control("start", None, None, Some(id), Some("stack"), caller)
+        .unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::DeploymentActionFailed);
+    std::fs::write(&declaration, source).unwrap();
+    deployments.apply(None, None, Some(id), caller).unwrap();
+}
+
 #[test]
 fn legacy_explicit_origin_upgrade_preserves_status_rollback_and_native_source_identity() {
     use crate::persistence::{Error as PersistenceError, Persistence, schema::MIGRATIONS};
@@ -1560,6 +1797,20 @@ fn retained_uncommitted_checkout_generation_is_not_reused() {
     assert!(recovered.readiness.unwrap().ready);
 }
 
+fn withdraw_process_route(
+    connection: &crate::database::Connection,
+    id: &str,
+) -> Result<(), DatabaseError> {
+    let route = crate::ports::ManagedRoute::read(connection, id)?.unwrap();
+    assert!(crate::ports::withdraw_conflict(
+        connection,
+        id,
+        &route,
+        RouteWithdrawalReason::ListenerUnreachable
+    )?);
+    Ok(())
+}
+
 #[test]
 fn healthy_process_without_its_route_is_not_ready() {
     let fixture = RouteWorld::new("checkout");
@@ -1568,7 +1819,7 @@ fn healthy_process_without_its_route_is_not_ready() {
     fixture
         .world
         .database
-        .transaction(move |connection| crate::ports::withdraw_conflict(connection, &id, "api"))
+        .transaction(move |connection| withdraw_process_route(connection, &id))
         .unwrap();
     let status = fixture.status(&first.deployment_id);
     assert_eq!(status.components[0].state, "running");
@@ -1585,6 +1836,33 @@ fn healthy_process_without_its_route_is_not_ready() {
     let recovered = fixture.apply().unwrap();
     assert!(recovered.readiness.unwrap().ready);
     assert_eq!(recovered.route_port, first.route_port);
+    // A stale publication is a route defect, even when the generation and
+    // component records still describe a successful apply.
+    fixture
+        .world
+        .database
+        .transaction(|connection| {
+            connection.execute(
+                "UPDATE domain_routes SET generation=generation+1 WHERE deployment_id=$1",
+                [&first.deployment_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.deployments.reconcile_routes().unwrap();
+    let stale = fixture.status(&first.deployment_id);
+    assert!(stale.route_port.is_none());
+    let readiness = stale.readiness.unwrap();
+    assert_eq!(
+        readiness.route_withdrawal_reason,
+        Some(RouteWithdrawalReason::GenerationMismatch)
+    );
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .all(|blocker| blocker.code != ErrorCode::DeploymentApplyFailed)
+    );
 }
 
 #[test]
@@ -1753,7 +2031,7 @@ fn reconcile_recovers_missing_saved_process_on_original_route_lease() {
         .database
         .transaction({
             let id = first.deployment_id.clone();
-            move |connection| crate::ports::withdraw_conflict(connection, &id, "api")
+            move |connection| withdraw_process_route(connection, &id)
         })
         .unwrap();
     let declaration = fixture.world.worktree.join(".devcoordinator.toml");
@@ -1951,7 +2229,7 @@ fn restoring_only_a_route_keeps_the_original_process_log_identity() {
         .database
         .transaction({
             let id = first.deployment_id.clone();
-            move |connection| crate::ports::withdraw_conflict(connection, &id, "api")
+            move |connection| withdraw_process_route(connection, &id)
         })
         .unwrap();
     fixture.deployments.reconcile_routes().unwrap();
@@ -1969,6 +2247,33 @@ fn restoring_only_a_route_keeps_the_original_process_log_identity() {
             .unwrap()
             .ready
     );
+
+    // A new lease on the same host port is not the previous process binding.
+    let id = first.deployment_id.as_str();
+    fixture
+        .world
+        .database
+        .transaction(|connection| withdraw_process_route(connection, id))
+        .unwrap();
+    crate::ports::release(&fixture.world.database, id, Some(0), Some("api")).unwrap();
+    let port = crate::ports::lease_with_availability(
+        &fixture.world.database,
+        fixture.deployments.config.port_range,
+        id,
+        "api",
+        0,
+        "replacement",
+        &FixturePorts,
+    )
+    .unwrap();
+    assert_eq!(Some(port), first.route_port);
+    fixture.reopen().reconcile_routes().unwrap();
+    let replaced = fixture.status(id);
+    assert_ne!(
+        replaced.components[0].lease_id,
+        first.components[0].lease_id
+    );
+    assert!(replaced.route_port.is_none());
 }
 
 #[test]
@@ -2038,6 +2343,16 @@ fn reconcile_does_not_restart_stopped_or_repair_a_mismatched_route_lease() {
         .unwrap()
         .remove(&first.components[0].binding.identity.clone().unwrap());
     fixture.deployments.reconcile_routes().unwrap();
+    let mismatched = fixture.status(&first.deployment_id);
+    assert_eq!(mismatched.route_port, None);
+    assert_eq!(
+        mismatched.readiness.unwrap().route_withdrawal_reason,
+        Some(RouteWithdrawalReason::LeaseMismatch)
+    );
+    // The second pass sees NULL route fields. Clearing the rejected lease
+    // must not turn a mismatch into permission to restart the process.
+    fixture.reopen().reconcile_routes().unwrap();
+    assert_eq!(fixture.status(&first.deployment_id).route_port, None);
     assert_eq!(
         fixture
             .systemd

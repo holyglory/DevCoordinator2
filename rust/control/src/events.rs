@@ -918,6 +918,7 @@ mod tests {
                 deployment_id: DEPLOYMENT_A.to_owned(),
                 component: None,
                 state: Some("running".to_owned()),
+                route_withdrawal_reason: None,
             }),
             dedupe_key: None,
         }

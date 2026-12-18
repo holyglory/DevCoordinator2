@@ -135,6 +135,10 @@ pub fn validate_dev_coordinator_contract(
             "deployment.apply",
             "deployment.status",
             "deployment.start",
+            "route_lease_conflict",
+            "route_component",
+            "route_withdrawal_reason",
+            "restore-compose-route",
             "deployment.stop",
             "deployment.restart",
             "deployment.rollback",
@@ -272,6 +276,24 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             ],
         ),
         "test.status" => (&["path"], &["checks", "capacity"]),
+        "deployment.status" => (
+            &["deployment_id"],
+            &[
+                "current_generation",
+                "route_component",
+                "route_port",
+                "readiness",
+            ],
+        ),
+        "deployment.start" => (
+            &["deployment_id", "component"],
+            &[
+                "current_generation",
+                "route_component",
+                "route_port",
+                "readiness",
+            ],
+        ),
         "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
         "storage.scan" => (
             &["idempotency_key", "root", "repository_id"],
@@ -374,6 +396,20 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             return Err("capacity preview must not accept caller-supplied authority".into());
         }
     }
+    if matches!(name, "deployment.status" | "deployment.start") {
+        let readiness = &observed["outputSchema"]["$defs"]["DeploymentReadiness"]["properties"];
+        for field in [
+            "ready",
+            "source_state",
+            "route_withdrawal_reason",
+            "next_actions",
+            "blockers",
+        ] {
+            if readiness.get(field).is_none() {
+                return Err(format!("missing DeploymentReadiness.{field} in {name}"));
+            }
+        }
+    }
     if name == "test.status" {
         let defs = &observed["outputSchema"]["$defs"];
         for (definition, fields) in [
@@ -408,6 +444,8 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
 }
 
 const RECOVERY_OPERATIONS: &[&str] = &[
+    "deployment.status",
+    "deployment.start",
     "test.start",
     "test.retry",
     "test.capacity.preview",
@@ -564,6 +602,8 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "deployment.start" => ("inputSchema", "component"),
+                "deployment.status" => ("outputSchema", "route_component"),
                 "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
                 "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
@@ -593,6 +633,10 @@ mod tests {
             );
         }
         for required in [
+            "route_lease_conflict",
+            "route_component",
+            "route_withdrawal_reason",
+            "restore-compose-route",
             "storage.scan",
             "storage.revalidate",
             "storage.job.status",
@@ -627,6 +671,16 @@ mod tests {
             );
         }
         for (name, definition, field) in [
+            (
+                "deployment.status",
+                "DeploymentReadiness",
+                "route_withdrawal_reason",
+            ),
+            (
+                "deployment.start",
+                "DeploymentReadiness",
+                "route_withdrawal_reason",
+            ),
             ("storage.job.status", "ScanProgress", "phase"),
             ("storage.job.status", "ScanProgress", "steps_completed"),
             ("storage.job.status", "ScanProgress", "last_success_at_ms"),

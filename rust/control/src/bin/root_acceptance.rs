@@ -5661,6 +5661,127 @@ fn case_finite_only_container_completion_failure_cancellation_and_cleanup(
     Ok(())
 }
 
+fn exercise_compose_route_recovery(
+    world: &World,
+    first: &Value,
+    project: &str,
+    cache: &str,
+) -> Result<(), String> {
+    let id = first["deployment_id"]
+        .as_str()
+        .ok_or("missing Compose deployment")?;
+    let assert_owned = || -> Result<(), String> {
+        let labels = docker_inspect_json(cache, "{{json .Config.Labels}}")?;
+        ensure!(
+            fs::read(world.base.join(OWNERSHIP_MARKER)).is_ok_and(|bytes| bytes == b"schema=1\n")
+                && project == devcoordinator2_control::docker::compose_project(id, "compose")
+                && compose_service_id(project, "cache")? == cache
+                && labels["com.docker.compose.project.working_dir"].as_str() == world.repo.to_str(),
+            "refusing to change an unverified fixture Compose container"
+        );
+        Ok(())
+    };
+    let original = routes(world)?["routes"][0].clone();
+    ensure!(
+        original["deployment_id"] == id
+            && original["component"] == "compose"
+            && original["port"] == first["route_port"]
+            && original["lease_id"].is_string(),
+        "the Compose fixture did not publish its stable managed route"
+    );
+    assert_owned()?;
+    run_status("docker", &["stop", cache])?;
+    // Let the real periodic reconciler observe the absent host publication.
+    // Replay from cursor zero in this isolated deployment to avoid a lost wake.
+    let deadline = (time::OffsetDateTime::now_utc() + time::Duration::seconds(150))
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| error.to_string())?;
+    let changed = world.call(
+        "event.wait",
+        json!({
+            "cursor": 0, "filters": [{"filter_id":"withdrawn","categories":["deployment"],
+                "deployment_ids":[id],"kinds":["deployment.route_changed"],"deadline_at":deadline}]
+        }),
+    )?;
+    let event = data(&changed)?
+        .pointer("/events/0/event/event/data")
+        .ok_or("Compose withdrawal did not emit an event before the deadline")?;
+    ensure!(
+        event["deployment_id"] == id
+            && event["component"] == "compose"
+            && event["state"] == "degraded"
+            && event["route_withdrawal_reason"] == "port_ownership_unverified"
+            && routes(world)?["routes"] == json!([]),
+        "the unavailable Compose route retained a public binding or lost its withdrawal evidence"
+    );
+    let status = || -> Result<Value, String> {
+        Ok(data(&world.call("deployment.status", json!({"deployment_id":id}))?)?.clone())
+    };
+    let unavailable = status()?;
+    ensure!(
+        unavailable["route_port"].is_null()
+            && unavailable["readiness"]["ready"] == false
+            && unavailable["readiness"]["next_actions"][0]["operation"] != "deployment.start",
+        "status recommended restoring an absent serving container"
+    );
+    assert_owned()?;
+    run_status("docker", &["start", cache])?;
+    let current = wait_for_value(
+        "verified Compose route recovery",
+        Duration::from_secs(30),
+        || {
+            let value = status()?;
+            Ok(
+                (value["readiness"]["next_actions"][0]["operation"] == "deployment.start")
+                    .then_some(value),
+            )
+        },
+    )?;
+    let readiness = &current["readiness"];
+    ensure!(
+        current["state"] == "degraded"
+            && component(&current, "compose")?["last_error"] == "route_lease_conflict"
+            && current["route_port"].is_null()
+            && current["route_component"] == "compose"
+            && readiness["ready"] == false
+            && readiness["source_state"] == "current"
+            && readiness["route_withdrawal_reason"] == event["route_withdrawal_reason"]
+            && readiness["blockers"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1 && rows[0]["code"] == "route_lease_conflict")
+            && readiness["next_actions"][0]["target"] == id
+            && routes(world)?["routes"] == json!([]),
+        "status lost the current generation or silently repaired a withdrawn route"
+    );
+    let started_at = docker_inspect_json(cache, "{{json .State.StartedAt}}")?;
+    let worker = compose_service_id(project, "worker")?;
+    let worker_started_at = docker_inspect_json(&worker, "{{json .State.StartedAt}}")?;
+    data(&world.call(
+        "deployment.start",
+        json!({"deployment_id":id,"component":"compose"}),
+    )?)?;
+    let restored = status()?;
+    let route = &routes(world)?["routes"][0];
+    ensure!(
+        restored["readiness"]["ready"] == true
+            && component(&restored, "compose")?["last_error"].is_null()
+            && restored["readiness"]
+                .get("route_withdrawal_reason")
+                .is_none()
+            && restored["current_generation"] == first["current_generation"]
+            && route["lease_id"] == original["lease_id"]
+            && route["port"] == original["port"]
+            && route["generation"] == original["generation"]
+            && compose_service_id(project, "cache")? == cache
+            && compose_service_id(project, "worker")? == worker
+            && docker_inspect_json(cache, "{{json .State.StartedAt}}")? == started_at
+            && docker_inspect_json(&worker, "{{json .State.StartedAt}}")? == worker_started_at
+            && docker_exec(cache, &["cat", "/state/count"])? == "1",
+        "explicit Compose route restoration restarted a service or replaced its original binding"
+    );
+    Ok(())
+}
+
 fn case_native_compose_finite_service_receipt_and_start_semantics(
     world: &mut World,
 ) -> Result<(), String> {
@@ -5726,6 +5847,7 @@ fn case_native_compose_finite_service_receipt_and_start_semantics(
         docker_exec(&cache, &["cat", "/state/count"])? == "1",
         "unchanged apply reran bootstrap"
     );
+    exercise_compose_route_recovery(world, &first, &project, &cache)?;
     let worker_stopped = world.call(
         "deployment.stop",
         json!({
