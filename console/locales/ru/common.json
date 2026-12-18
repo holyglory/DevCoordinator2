@@ -63,6 +63,7 @@
   "destination_sketches": "Эскизы",
   "destination_glossary": "Глоссарий",
   "destination_tests": "Тесты",
+  "destination_servers": "Серверы",
   "destination_health": "Состояние системы",
   "destination_bugs": "Ошибки",
   "destination_agent_hub": "Центр агентов",

@@ -43,6 +43,7 @@ name = "test_lifecycle"
 required-features = ["test-fixtures"]
 
 [dependencies]
+devcoordinator2-worker = { path = "../worker" }
 base64.workspace = true
 clap.workspace = true
 devcoordinator2-api = { path = "../api" }

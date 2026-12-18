@@ -63,6 +63,7 @@
   "destination_sketches": "Sketches",
   "destination_glossary": "Glossary",
   "destination_tests": "Tests",
+  "destination_servers": "Servers",
   "destination_health": "Health",
   "destination_bugs": "Bugs",
   "destination_agent_hub": "Agent hub",

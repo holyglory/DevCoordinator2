@@ -63,6 +63,7 @@
   "destination_sketches": "Skisser",
   "destination_glossary": "Ordlista",
   "destination_tests": "Tester",
+  "destination_servers": "Servrar",
   "destination_health": "Systemstatus",
   "destination_bugs": "Fel",
   "destination_agent_hub": "Agentcenter",

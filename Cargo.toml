@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "rust/api",
+    "rust/worker",
     "rust/control",
     "rust/persistence",
     "rust/tooling",
@@ -31,7 +32,7 @@ globset = "=0.4.20"
 ignore = "=0.4.33"
 libc = "=0.2.189"
 regex = "=1.13.1"
-reqwest = { version = "=0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
+reqwest = { version = "=0.13.4", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
 rmcp = { version = "=3.2.0", default-features = false, features = ["server", "macros", "transport-io"] }
 rusqlite = { version = "=0.40.2", features = ["backup", "bundled", "hooks"] }
 schemars = { version = "=1.2.1", features = ["derive"] }

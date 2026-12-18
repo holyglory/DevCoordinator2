@@ -63,6 +63,7 @@
   "destination_sketches": "Náčrty",
   "destination_glossary": "Slovník",
   "destination_tests": "Testy",
+  "destination_servers": "Servery",
   "destination_health": "Stav systému",
   "destination_bugs": "Chyby",
   "destination_agent_hub": "Centrum agentů",

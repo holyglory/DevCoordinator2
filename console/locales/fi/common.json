@@ -63,6 +63,7 @@
   "destination_sketches": "Luonnokset",
   "destination_glossary": "Sanasto",
   "destination_tests": "Testit",
+  "destination_servers": "Palvelimet",
   "destination_health": "Tila",
   "destination_bugs": "Virheet",
   "destination_agent_hub": "Agenttikeskus",

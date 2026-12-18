@@ -417,3 +417,59 @@ async fn cancellation_or_a_new_cap_while_checking_cannot_commit_a_stale_grant() 
     assert_eq!((state.waiting(), state.active.len()), (0, 0));
     assert!(state.remote.runs.is_empty());
 }
+
+#[test]
+fn destination_holds_survive_restart_and_respect_ready_local_requests() {
+    use devcoordinator2_worker::{Demand, QueueItem};
+    let root = tempdir().unwrap();
+    let database = Database::open(root.path().join("db")).unwrap();
+    let clock = Arc::new(ManualMonotonic::new());
+    let make = || {
+        make_broker(
+            database.clone(),
+            root.path().join("capacity.sock"),
+            clock.clone(),
+        )
+    };
+    let broker = make();
+    let incoming = QueueItem {
+        id: "external".into(),
+        title: "test".into(),
+        project: "shared".into(),
+        origin: "sender".into(),
+        local: false,
+        phase: "waiting".into(),
+        reason: String::new(),
+        since: 0,
+        demand: Demand {
+            cores: 2,
+            ..Default::default()
+        },
+    };
+    broker.set_cap(Some(1), "fixture").unwrap();
+    broker.register_run("local", 1000).unwrap();
+    let active = claim_native(&broker, broker.enqueue("local", "build", 1000).unwrap());
+    assert!(!broker.admit_incoming(incoming.clone()).unwrap());
+    let waiting = broker.enqueue("local", "verify", 1000).unwrap();
+    drop(active);
+    assert!(!broker.admit_incoming(incoming.clone()).unwrap());
+    drop(claim_native(&broker, waiting));
+    assert!(broker.admit_incoming(incoming.clone()).unwrap());
+    drop(broker);
+    let broker = make();
+    assert_eq!(broker.snapshot().unwrap().active, 1);
+    broker.register_run("local", 1000).unwrap();
+    let queued = broker.enqueue("local", "next", 1000).unwrap();
+    assert_eq!(broker.execution_queue().unwrap()[0].phase, "waiting");
+    assert_eq!(broker.snapshot().unwrap().waiting, 1);
+    broker.sync_incoming(vec![]).unwrap();
+    drop(claim_native(&broker, queued));
+    broker.set_cap(Some(8), "fixture").unwrap();
+    let mut quiet = incoming;
+    quiet.demand.quiet = true;
+    assert!(broker.admit_incoming(quiet).unwrap());
+    let queued = broker.enqueue("local", "quiet", 1000).unwrap();
+    assert_eq!(broker.snapshot().unwrap().waiting, 1);
+    broker.sync_incoming(vec![]).unwrap();
+    drop(claim_native(&broker, queued));
+}

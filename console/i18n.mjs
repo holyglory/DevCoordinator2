@@ -258,7 +258,7 @@ const routes = {
   plan: ['plan'], progress: ['progress'], performance: ['performance'], usage: ['usage'],
   deployments: ['deployments'], tests: ['tests', 'evidence', 'artifacts'], sketches: ['sketches', 'evidence'],
   decisions: ['decisions'], glossary: ['glossary'], health: ['health'], bugs: ['bugs'], admin: ['admin'],
-  'agent-hub': ['agent-hub'], storage: ['storage'], requests: ['tickets'],
+  'agent-hub': ['agent-hub'], storage: ['storage'], servers: ['servers'], requests: ['tickets'],
 };
 function routeNamespaces(route) {
   const project = ['project', 'chooser', 'legacy'].includes(route.kind);

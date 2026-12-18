@@ -161,6 +161,16 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "persistent_agent",
         include_str!("../migrations/0031_persistent_agent.sql"),
     ),
+    (
+        32,
+        "telegram_sketches",
+        include_str!("../migrations/0032_telegram_sketches.sql"),
+    ),
+    (
+        33,
+        "execution_hosts",
+        include_str!("../migrations/0033_execution_hosts.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

@@ -14,6 +14,7 @@ pub mod configuration;
 #[doc(hidden)]
 pub mod cost_component;
 pub mod delivery;
+pub mod execution;
 pub mod glossary;
 pub mod incidents;
 pub mod outcomes;
@@ -902,6 +903,14 @@ operation_catalog! {
     ProjectCheckoutRelocateVerify, "project.checkout.relocate.verify", "Verify an exact prepared local move and repaired Git metadata.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_verify"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateCommit, "project.checkout.relocate.commit", "Commit verified current paths while retaining permanent identities and path aliases.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_commit"], project::relocation::Reference, project::relocation::Receipt, Finite;
     ProjectCheckoutRelocateCancel, "project.checkout.relocate.cancel", "Cancel a prepared trusted local relocation after verifying the original source.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_relocate_cancel"], project::relocation::Reference, project::relocation::Receipt, Finite;
+    ExecutionList, "execution.list", "See directly registered destinations, observed capacity, queues and remote project names.", READ_SERVER_ADMIN, Protocol, ["execution_list"], params::Empty, execution::Inventory;
+    ExecutionTailscale, "execution.tailscale", "Browse Tailscale devices on demand without registering them.", READ_SERVER_ADMIN, Protocol, ["execution_tailscale"], params::Empty, execution::Devices;
+    ExecutionConfigure, "execution.configure", "Add or remove one direct SSH destination or pause remote admission without interrupting running work.", REVERSIBLE_SERVER_ADMIN, Protocol, ["execution_configure"], execution::Configure, execution::Inventory;
+    ExecutionSubmit, "execution.submit", "Submit a registered checkout snapshot and an argv to a selected destination. A reservation requires execution.commit.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, ["execution_submit"], execution::Submit, execution::Status, Finite;
+    ExecutionStatus, "execution.status", "Read the transfer, reservation, queue or completion state of one execution.", READ_SERVER_ADMIN, Protocol, ["execution_status"], execution::Reference, execution::Status;
+    ExecutionCommit, "execution.commit", "Start a held execution reservation before it expires.", REVERSIBLE_SERVER_ADMIN, Protocol, ["execution_commit"], execution::Reference, execution::Status;
+    ExecutionResult, "execution.result", "Read a private verified result archive from the originating account in bounded chunks.", READ_SERVER_ADMIN, Protocol, [], execution::Read, execution::ResultChunk;
+    ExecutionBroker, "execution.broker", "Coordinate incoming execution with local test capacity on the destination.", REVERSIBLE_SERVER_ADMIN, Protocol, [], execution::Broker, execution::Admission;
     ServerRegister, "server.register", "Adopt one systemd-supervised local listener into the server inventory.", IDEMPOTENT_APPEND_SERVER_ADMIN, Protocol, [], params::ServerRegister, results::ServerRow;
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
@@ -1402,8 +1411,8 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 241);
-        assert_eq!(tools.len(), 211);
+        assert_eq!(OPERATIONS.len(), 249);
+        assert_eq!(tools.len(), 217);
         for (name, policy) in [
             ("test.capacity.preview", READ_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),

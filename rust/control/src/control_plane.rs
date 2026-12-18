@@ -71,6 +71,7 @@ pub struct ControlPlane {
     servers: ServerService,
     events: EventService,
     capacity: CapacityBroker,
+    execution: crate::execution::Execution,
     health: HealthService,
     incidents: crate::incidents::IncidentService,
     usage: UsageService,
@@ -149,6 +150,12 @@ impl ControlPlane {
         let incidents =
             crate::incidents::IncidentService::new(database.clone(), Arc::clone(&clock));
         let capacity = CapacityBroker::new(database.clone(), config.capacity_socket_path())?;
+        let execution = crate::execution::Execution::new(
+            database.clone(),
+            registry.clone(),
+            capacity.clone(),
+            &config.state_dir,
+        );
         let storage = crate::storage::StorageService::new(
             config.clone(),
             database.clone(),
@@ -213,7 +220,8 @@ impl ControlPlane {
             tests.docker_control(),
             Arc::clone(&clock),
         );
-        let telegram = TelegramService::from_config(&config, database.clone());
+        let telegram = TelegramService::from_config(&config, database.clone())
+            .with_sketch_events(events.clone());
         let persistent_agent =
             crate::persistent_agent::PersistentAgentService::new(database.clone())?;
         let agent_routing = crate::agent_routing::AgentRoutingService::new(database.clone())?;
@@ -302,6 +310,7 @@ impl ControlPlane {
             tickets,
             deployments,
             servers,
+            execution,
             events,
             capacity,
             health,
@@ -324,6 +333,10 @@ impl ControlPlane {
 
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    pub fn execution(&self) -> &crate::execution::Execution {
+        &self.execution
     }
 
     pub fn capacity(&self) -> &CapacityBroker {
@@ -1286,6 +1299,14 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     ProjectCheckoutRelocateCommit => self.registry.relocate_commit(params, caller);
     ProjectCheckoutRelocateCancel => self.registry.relocate_cancel(params, caller);
     ServerRegister => self.servers.register(params);
+    ExecutionList => self.execution.list();
+    ExecutionConfigure => self.execution.configure(params,caller);
+    ExecutionTailscale => self.execution.tailscale();
+    ExecutionSubmit => self.execution.submit(params,caller);
+    ExecutionCommit => self.execution.commit(&params.id,caller);
+    ExecutionStatus => self.execution.status(&params.id,caller);
+    ExecutionResult => self.execution.result(params,caller);
+    ExecutionBroker => self.execution.broker(params,caller);
     ServerList => self.servers.list(params);
     ServerStop => self.servers.stop(params);
     DeploymentList => self.deployments.list(params, caller);

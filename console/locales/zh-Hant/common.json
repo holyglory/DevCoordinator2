@@ -63,6 +63,7 @@
   "destination_sketches": "設計草圖",
   "destination_glossary": "術語表",
   "destination_tests": "測試",
+  "destination_servers": "伺服器",
   "destination_health": "系統狀態",
   "destination_bugs": "缺陷",
   "destination_agent_hub": "代理程式中心",

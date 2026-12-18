@@ -63,6 +63,7 @@
   "destination_sketches": "Skice",
   "destination_glossary": "Pojmovnik",
   "destination_tests": "Testovi",
+  "destination_servers": "Serveri",
   "destination_health": "Stanje sistema",
   "destination_bugs": "Greške",
   "destination_agent_hub": "Centar za agente",

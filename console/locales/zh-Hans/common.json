@@ -63,6 +63,7 @@
   "destination_sketches": "设计草图",
   "destination_glossary": "术语表",
   "destination_tests": "测试",
+  "destination_servers": "服务器",
   "destination_health": "系统状态",
   "destination_bugs": "缺陷",
   "destination_agent_hub": "智能体中心",

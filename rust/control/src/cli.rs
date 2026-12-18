@@ -85,6 +85,12 @@ enum Command {
         #[arg(value_enum)]
         status: TestEventStatus,
     },
+    /// Save a completed execution archive to a new file, verifying its SHA-256.
+    ExecutionDownload {
+        id: String,
+        #[arg(long)]
+        destination: PathBuf,
+    },
     /// Download a retained artifact into a new destination and verify every digest.
     Materialize {
         path: String,
@@ -112,6 +118,10 @@ pub enum Invocation {
     },
     TestEvent {
         status: TestEventStatus,
+    },
+    ExecutionDownload {
+        id: String,
+        destination: PathBuf,
     },
     ArtifactMaterialize {
         path: String,
@@ -174,6 +184,9 @@ impl Cli {
                     .ok_or_else(|| invalid("Unknown operation"))?,
             ),
             Command::EmitEvent { status } => Invocation::TestEvent { status },
+            Command::ExecutionDownload { id, destination } => {
+                Invocation::ExecutionDownload { id, destination }
+            }
             Command::Materialize {
                 path,
                 run_id,

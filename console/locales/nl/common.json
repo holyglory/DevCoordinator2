@@ -63,6 +63,7 @@
   "destination_sketches": "Schetsen",
   "destination_glossary": "Woordenlijst",
   "destination_tests": "Tests",
+  "destination_servers": "Servers",
   "destination_health": "Systeemstatus",
   "destination_bugs": "Fouten",
   "destination_agent_hub": "Agentencentrum",

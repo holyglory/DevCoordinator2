@@ -63,6 +63,7 @@
   "destination_sketches": "Visandid",
   "destination_glossary": "Sõnastik",
   "destination_tests": "Testid",
+  "destination_servers": "Serverid",
   "destination_health": "Seisund",
   "destination_bugs": "Vead",
   "destination_agent_hub": "Agentide keskus",
