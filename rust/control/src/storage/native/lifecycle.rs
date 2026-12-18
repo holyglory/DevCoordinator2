@@ -131,6 +131,7 @@ impl Default for CheckoutReviewBudget {
 #[derive(Default)]
 struct GitProbe {
     results: std::collections::BTreeMap<GitProbeKey, GitProbeResult>,
+    integration_tip_missing: bool,
     source_proofs: committed_sources::Proofs,
     files: std::collections::BTreeMap<PathBuf, fs::CheckoutIndexCursor>,
     file_results: std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -755,9 +756,7 @@ impl HostBackend {
         if fs::identity(&binding.path)? != (target.device, target.inode) {
             return Err(blocked("identity_changed"));
         }
-        let mut state = git_state(binding, target.integration.as_ref(), context)?;
-        #[cfg(test)]
-        checkout_step(target, CheckoutStep::GitObserved);
+        let mut state = git_state(target, context)?;
         self.include_terminal_current(&mut state.source_scope, binding, context)?;
         self.include_reviewed_checkout_data(&mut state.source_scope, binding, context, false)?;
         if state.source_scope.manual_losses.iter().any(|name| {
@@ -998,19 +997,28 @@ fn checkout_uses(
     Ok(uses)
 }
 
-fn git_state(
-    binding: &CheckoutBinding,
-    integration: Option<&IntegrationProof>,
-    context: &Context,
-) -> Result<GitState, ProtocolError> {
+fn git_state(target: &BoundCheckout, context: &Context) -> Result<GitState, ProtocolError> {
     let mut probe = GitProbe::default();
+    let mut resample = context.checkout_peer_advances
+        && target.observed.integration_merge_commit.is_some()
+        && target.member.as_ref().is_some_and(|m| m.batch.is_some());
     loop {
         if let Some(state) = probe.step(
-            binding,
-            integration,
+            &target.binding,
+            target.integration.as_ref(),
             context,
             CheckoutReviewBudget::default(),
         )? {
+            #[cfg(test)]
+            checkout_step(target, CheckoutStep::GitObserved);
+            // A push can be advertised before a concurrent fetch installs
+            // its objects. Discard that entire mixed observation once. No
+            // fetch, new authority, changed comparison or extra lifetime.
+            if resample && probe.integration_tip_missing && !state.dirty && !state.locked {
+                resample = false;
+                probe = GitProbe::default();
+                continue;
+            }
             return Ok(state);
         }
     }
@@ -1492,25 +1500,30 @@ fn git_state_probed(
         if let Some(bytes) = &remote {
             for line in String::from_utf8_lossy(bytes).lines() {
                 let fields = line.split_whitespace().collect::<Vec<_>>();
-                if fields.len() == 2
-                    && fields[1] == expected
-                    && (fields[0] == proof.integration_head
-                        || probe
-                            .optional(
-                                path,
-                                &[
-                                    "merge-base",
-                                    "--is-ancestor",
-                                    &proof.merge_commit,
-                                    fields[0],
-                                ],
-                                context,
-                            )?
-                            .is_some())
-                {
-                    integrated = true;
-                    break;
+                if fields.len() != 2 || fields[1] != expected {
+                    continue;
                 }
+                let tip = fields[0];
+                integrated = tip == proof.integration_head
+                    || probe
+                        .optional(
+                            path,
+                            &[
+                                "--no-replace-objects",
+                                "merge-base",
+                                "--is-ancestor",
+                                &proof.merge_commit,
+                                tip,
+                            ],
+                            context,
+                        )?
+                        .is_some();
+                probe.integration_tip_missing = !integrated
+                    && remote_roots
+                        .commits
+                        .binary_search_by(|oid| oid.as_str().cmp(tip))
+                        .is_err();
+                break;
             }
         }
         if integrated {

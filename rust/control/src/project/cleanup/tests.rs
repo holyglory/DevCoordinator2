@@ -2119,7 +2119,7 @@ fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
     use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
-    for case in ["missing", "rewind", "arriving"] {
+    for case in ["missing", "rewind", "dirty", "arriving"] {
         let fixture = CheckoutFixture::new();
         let second = add_second_checkout(&fixture);
         let root = &fixture.fixture.repository;
@@ -2156,6 +2156,7 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
                     && target.integration_merge_commit.as_ref() == Some(&merge))
         );
         let fetch = root.clone();
+        let selected = second.clone();
         let prior = fixture.checkout.clone();
         CHECKOUT_MUTATION.set(Some((
             "second-checkout",
@@ -2174,7 +2175,7 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
                     );
                     git(&outside, &["push", "-q", "origin", "main"]);
                 }
-                if case == "arriving" {
+                if matches!(case, "arriving" | "dirty") {
                     // Simulate the independent developer's fetch completing
                     // after the worker observed an unavailable remote tip.
                     CHECKOUT_MUTATION.set(Some((
@@ -2182,6 +2183,9 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
                         CheckoutStep::GitObserved,
                         Box::new(move || {
                             git(&fetch, &["fetch", "-q", "origin", "main"]);
+                            if case == "dirty" {
+                                fs::write(selected.join("draft.txt"), "keep this edit\n").unwrap();
+                            }
                         }),
                     )));
                 }
@@ -2200,6 +2204,12 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
         } else {
             assert!(second.join("source.txt").is_file());
             assert!(!result.targets[1].fully_removed && result.targets[1].receipt_id.is_none());
+            if case == "dirty" {
+                assert_eq!(
+                    fs::read_to_string(second.join("draft.txt")).unwrap(),
+                    "keep this edit\n"
+                );
+            }
             assert_eq!(
                 result.job.receipts[1].code.as_deref(),
                 Some("checkout_git_changed")
