@@ -1,0 +1,10 @@
+{
+  "artifact_type": "test-fixture-snapshot",
+  "fixture_id": "console-agent-settings-20261218-cell-0014",
+  "generator": "Console formal Chromium verification formal-web-ui-mxtdbirs-702e24d2",
+  "height": 1024,
+  "schema_version": 1,
+  "sha256": "47a9b49bc6f29c2605d39a68e779f074986f0fda1f40e918110550fa2feabbd6",
+  "source": "isolated-test-fixture",
+  "width": 1440
+}
