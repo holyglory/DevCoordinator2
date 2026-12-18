@@ -3611,8 +3611,8 @@ async function run(tmp, cleanup) {
     if (!available) Object.assign(body.data.capabilities, {
       fresh:false,reported_at_ms:null,expires_at_ms:null,models:[],efforts:[],pairs:[],
     });
-    await route.fulfill({json:body});
     catalogReads++;
+    await route.fulfill({json:body});
   });
   await warming.goto(`http://${HOST}:${port}/#/admin?settings=agents`);
   const editing = warming.locator('[data-agent-role="testing"]');
@@ -3621,14 +3621,17 @@ async function run(tmp, cleanup) {
   try {
     let elapsed = 0;
     for (const delay of [300,600,1100,2100,4100,8100,16000,16000,16000,16000,16000]) {
-      const first = catalogReads;
       elapsed += delay;
       available = elapsed >= 60000;
-      await warming.clock.fastForward(delay);
-      for (let i=0; i<80 && catalogReads===first; i++) await new Promise(resolve=>setTimeout(resolve,25));
-      if (catalogReads===first) break;
-      await warming.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
-      if (available && await warming.locator('.agent-capability .agent-status.ok').isVisible()) break;
+      const [response] = await Promise.all([
+        warming.waitForResponse('**/api/v3/agent.settings.get'),
+        warming.clock.fastForward(delay),
+      ]);
+      await response.finished();
+      if (available) {
+        await warming.locator('.agent-capability .agent-status.ok').waitFor();
+        break;
+      }
     }
     check('agent settings: an open editor gets the second catalog without losing a change',
       available && catalogReads <= 12 && await warming.locator('.agent-capability .agent-status.ok').isVisible() &&
