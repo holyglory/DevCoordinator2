@@ -504,7 +504,10 @@ It opens Progress directly while token data is loading, checks the
 screen reader announcement and waits for the measured values. This
 journey must work before the browser visits Usage.
 On Usage it checks worktree selection, measurement freshness, the first
-and selected model, chart descriptions, time and tool results. The dialog
+and selected model, chart descriptions, time and tool results. Completed,
+failed, blocked, cancelled and incomplete calls retain their distinct counts
+and labels in each language. Reports with older interrupted, rejected and
+unknown results keep those categories. The dialog
 must fit across the transition from phone to tablet width. The activity
 headings must line up with the values even
 when the available width hides the decorative bars. Performance checks

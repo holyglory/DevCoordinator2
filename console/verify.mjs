@@ -273,8 +273,8 @@ const fixtures = (scenario) => {
     },
     tools: { outcomes: usageHasNoMeasurements ? [] : [
       { outcome: 'completed', count: 176 }, { outcome: 'failed', count: 19 },
-      { outcome: 'interrupted', count: 21 }, { outcome: 'rejected', count: 12 },
-      { outcome: 'unknown', count: 8 }], families: usageHasNoMeasurements ? [] : [
+      { outcome: 'blocked', count: 21 }, { outcome: 'cancelled', count: 12 },
+      { outcome: 'incomplete', count: 8 }], families: usageHasNoMeasurements ? [] : [
       { family: 'execution', count: 150 }, { family: 'coding', count: 64 }] },
     semantics: { tokens: 'provider total_tokens only; cached input and reasoning are subsets', time: 'wall, execution, phase, agent, and tool durations are separate', coverage: 'partial and unavailable collectors never contribute synthetic zeroes' },
   };
@@ -1148,9 +1148,18 @@ async function startFakeDaemon(dir) {
           Object.assign(result.series[1], {total_tokens:null, coverage:'unobserved', phases:{}});
           Object.assign(result.series[2], {total_tokens:0, phases:{}});
           result.totals.total_tokens = result.series.reduce((sum, point) => sum + (point.total_tokens ?? 0), 0);
-          // A real provider can return an outcome outside the translated set.
-          result.tools.outcomes.find(row => row.outcome === 'unknown').count -= 2;
-          result.tools.outcomes.push({outcome:'blocked', count:2});
+          // Older reports use different outcomes. Keep their labels distinct
+          // from the five types sent by current usage providers.
+          if (result.range === '7d' && result.tools.outcomes.length) {
+            result.tools.outcomes = [
+              { outcome: 'completed', count: 176 }, { outcome: 'failed', count: 19 },
+              { outcome: 'interrupted', count: 21 }, { outcome: 'rejected', count: 12 },
+              { outcome: 'unknown', count: 8 },
+            ];
+          }
+          // An unfamiliar outcome must still render its original name and count.
+          result.tools.outcomes.find(row => row.outcome === 'completed').count -= 2;
+          result.tools.outcomes.push({outcome:'provider_specific', count:2});
         }
         return reply({ ok: true, data: result });
       }
