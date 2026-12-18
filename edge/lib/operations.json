@@ -360,6 +360,46 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "agent.runtime.settings.get": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "agent.runtime.settings.save": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "agent.runtime.status.get": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "agent.runtime.telegram.send": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "append",
+        "idempotent": false,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "agent.settings.get": {
       "passiveWait": false,
       "policy": {

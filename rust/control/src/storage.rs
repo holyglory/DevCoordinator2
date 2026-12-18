@@ -27,6 +27,7 @@ pub mod native;
 #[cfg(test)]
 mod read_tests;
 mod reconcile;
+pub(crate) mod registration;
 mod revalidate;
 mod scan_pages;
 mod worker;
@@ -392,7 +393,7 @@ impl StorageService {
             .unwrap_or_else(|poison| poison.into_inner()) = scheduler;
     }
 
-    #[cfg(feature = "test-fixtures")]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_fixture_backend(mut self, backend: Arc<dyn native::Backend>) -> Self {
         self.backend = backend;
         self
@@ -519,27 +520,31 @@ impl StorageService {
 
     pub fn artifact(&self, id: &str) -> Result<api::Artifact, ProtocolError> {
         let now = self.now_ms();
+        let row = self
+            .database
+            .read(|c| Self::artifact_row(c, id, now))
+            .map_err(db_error)?;
+        self.project_read_artifact(row, now, &mut BTreeMap::new())
+    }
+
+    fn artifact_row(
+        c: &crate::database::Connection,
+        id: &str,
+        now: u64,
+    ) -> Result<ProjectedStorageRow, DatabaseError> {
         let query = format!(
             "{} SELECT {} FROM projected p WHERE p.artifact_id=$2",
             storage_read_projection(),
             storage_read_columns("p.safety")
         );
-        let row = self
-            .database
-            .read(|connection| {
-                connection
-                    .query_row(
-                        &query,
-                        crate::database::params![now, id],
-                        projected_storage_row,
-                    )
-                    .optional()
-                    .map(Option::flatten)
-                    .map_err(DatabaseError::from)
-            })
-            .map_err(db_error)?
-            .ok_or_else(|| not_found("artifact_not_found"))?;
-        self.project_read_artifact(row, now, &mut BTreeMap::new())
+        c.query_row(
+            &query,
+            crate::database::params![now, id],
+            projected_storage_row,
+        )
+        .optional()?
+        .flatten()
+        .ok_or_else(|| not_found("artifact_not_found").into())
     }
 
     fn project_read_artifact(
@@ -558,6 +563,16 @@ impl StorageService {
             policies.insert(repository.clone(), policy.clone());
             policy
         };
+        self.project_with_policy(row, now, policy)
+    }
+
+    fn project_with_policy(
+        &self,
+        row: ProjectedStorageRow,
+        now: u64,
+        policy: api::Policy,
+    ) -> Result<api::Artifact, ProtocolError> {
+        let repository = row.record.artifact.repository_id.clone();
         let mut projection = Projection {
             policies: BTreeMap::from([(repository.unwrap_or_default(), policy)]),
             active_leases: BTreeSet::new(),
@@ -650,24 +665,28 @@ impl StorageService {
     }
 
     pub fn policy(&self, scope: api::Scope) -> Result<api::Policy, ProtocolError> {
+        self.database
+            .read(|c| Self::policy_in(c, scope))
+            .map_err(db_error)
+    }
+
+    fn policy_in(
+        c: &crate::database::Connection,
+        scope: api::Scope,
+    ) -> Result<api::Policy, DatabaseError> {
         let key = scope.repository_id.clone().unwrap_or_default();
-        let found = self
-            .database
-            .read(move |c| {
-                c.query_row(
-                    "SELECT policy_json FROM storage_policies WHERE scope=$1",
-                    [key],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(DatabaseError::from)
-            })
-            .map_err(db_error)?;
+        let found = c
+            .query_row(
+                "SELECT policy_json FROM storage_policies WHERE scope=$1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
         if let Some(value) = found {
-            return parse(&value);
+            return Ok(parse(&value)?);
         }
         if scope.repository_id.is_some() {
-            let mut inherited = self.policy(api::Scope::default())?;
+            let mut inherited = Self::policy_in(c, api::Scope::default())?;
             inherited.repository_id = scope.repository_id;
             inherited.inherited = true;
             inherited.revision = 0;
@@ -764,107 +783,6 @@ impl StorageService {
         };
         r.artifact.protected = p.protected;
         self.save_changed(r, p.expected_revision, "protection", &caller.actor())?;
-        self.request_discovery();
-        self.artifact(&p.artifact_id)
-    }
-
-    pub fn register(
-        &self,
-        p: api::Register,
-        caller: &Caller,
-    ) -> Result<api::Artifact, ProtocolError> {
-        text(&p.reason, 2000)?;
-        let mut r = self.record(&p.artifact_id)?;
-        if r.artifact.revision != p.expected_revision {
-            return Err(conflict("artifact_changed"));
-        }
-        if r.artifact.removed_at_ms.is_some() {
-            return Err(blocked("already_removed"));
-        }
-        if r.cargo_build.is_some() {
-            return Err(blocked("build_already_managed"));
-        }
-        if p.effect == api::Effect::Unknown {
-            return Err(invalid("disposal_effect_required"));
-        }
-        if r.next_output_baseline.is_some()
-            && (p.effect != api::Effect::Rebuildable
-                || p.repository_id.is_none()
-                || p.repository_id != r.artifact.repository_id)
-        {
-            return Err(blocked("next_build_inputs_unverified"));
-        }
-        let bounded_worktree = r.artifact.kind == api::Kind::Worktree
-            && (r.artifact.ownership == "recognized"
-                || (r.artifact.ownership == "cleanup_owned"
-                    && r.disposal_approved
-                    && r.artifact.effect == api::Effect::SourceWorktree))
-            && r.discovered_effect == api::Effect::SourceWorktree
-            && p.effect == api::Effect::SourceWorktree
-            && p.repository_id.is_some()
-            && r.artifact.repository_id == p.repository_id;
-        if p.reviewed_ignored_files.is_some() && !bounded_worktree {
-            return Err(blocked("ignored_review_requires_recognized_worktree"));
-        }
-        if bounded_worktree {
-            // This fast path can approve ignored files without a native scan.
-            if r.contains_retained_data(
-                &self
-                    .database
-                    .read(|c| crate::deployment_state::retained::paths(c))
-                    .map_err(db_error)?,
-            ) {
-                return Err(blocked("retained_process_data"));
-            }
-            let repository_id = p
-                .repository_id
-                .as_deref()
-                .expect("bounded worktree registration has a repository");
-            let (repository_name, ignored_review) = self.backend.validate_disposal_intent(
-                &r,
-                repository_id,
-                self.now_ms(),
-                p.reviewed_ignored_files.as_deref(),
-            )?;
-            r.artifact.repository_name = Some(repository_name);
-            if p.reviewed_ignored_files.is_some() {
-                r.ignored_review = ignored_review;
-                r.artifact.verified_at_ms = None;
-                if !r
-                    .blockers
-                    .iter()
-                    .any(|blocker| blocker == "ignored_review_pending")
-                {
-                    r.blockers.push("ignored_review_pending".into());
-                }
-            }
-        } else {
-            let context = self.context()?;
-            self.backend.validate(&r, &context, &[])?;
-            if let Some(repo) = p.repository_id {
-                let owner = context
-                    .repositories
-                    .iter()
-                    .find(|x| x.id == repo)
-                    .ok_or_else(|| invalid("repository_not_registered"))?;
-                if r.artifact
-                    .repository_id
-                    .as_ref()
-                    .is_some_and(|id| id != &repo)
-                {
-                    return Err(blocked("ownership_conflict"));
-                }
-                r.artifact.repository_id = Some(repo);
-                r.artifact.repository_name = Some(owner.name.clone());
-            }
-        }
-        r.disposal_approved = true;
-        r.disposal_reason = Some(p.reason);
-        r.artifact.effect = p.effect;
-        r.artifact.ownership = "cleanup_owned".into();
-        r.blockers
-            .retain(|s| s != "ownership_unknown" && s != "disposal_not_authorized");
-        self.save_changed(r, p.expected_revision, "disposal", &caller.actor())?;
         self.request_discovery();
         self.artifact(&p.artifact_id)
     }

@@ -5,8 +5,8 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { explorerFormalConfig, projectNavigationFormalConfig } from './project-explorer-formal.mjs';
-import { hasFreshGithubObservation, retainedPrimary } from './verify-live-projects.mjs';
+import { agentSettingsFormalConfig, explorerFormalConfig, projectNavigationFormalConfig } from './project-explorer-formal.mjs';
+import { hasFreshGithubObservation, retainedPrimary, verifyAgentSettingsJourney } from './verify-live-projects.mjs';
 const execute = promisify(execFile);
 
 const atlas = { project: 'project-atlas', repository: 'r1111111111111111' };
@@ -116,6 +116,215 @@ async function verifyProjectNavigation({page,browser,base,cookieFor,check}) {
   });
 }
 
+async function verifyAgentProfiles({page, base, call, check, fixture, temporary}) {
+  const rootId = fixture.repository_id;
+  const harness = 'other';
+  const role = 'backend_implementation';
+  const row = page.locator('[data-agent-role="' + role + '"]');
+  const picker = page.locator('#agent-repository');
+  const options = () => picker.locator('option').evaluateAll(nodes => nodes.map(o => ({id:o.value, name:o.textContent})));
+  const profile = id => call('agent.settings.get', {scope:'repository', repository_id:id, harness}, null);
+  const assignment = async id => (await call('agent.instruction.current', {repository_id:id}, null))
+    .assignments.find(a => a.role_id === role);
+  const clone = async name => {
+    const directory = path.join(temporary, name);
+    await execute('git', ['clone', '--quiet', '--no-hardlinks', fixture.primary, directory]);
+    const registered = await call('repository.register', {path:directory}, null);
+    assert.notEqual(registered.repository_id, rootId);
+    return {directory, id:registered.repository_id};
+  };
+  const open = async () => {
+    await page.goto(base + '#/admin?settings=agents');
+    await page.locator('main:not([aria-busy]) #agent-harness').waitFor();
+    await page.selectOption('#agent-harness', harness);
+    await row.locator('[data-agent-model] option[value="fixture-small"]').waitFor({state:'attached'});
+    await page.locator('[data-agent-scope="repository"]').click();
+    await picker.waitFor();
+  };
+  const select = async id => {
+    if (await picker.inputValue() === id) return;
+    const before = await picker.elementHandle();
+    await picker.selectOption(id);
+    await page.waitForFunction(old => !old.isConnected, before);
+    await before.dispose();
+    await picker.waitFor();
+    assert.equal(await picker.inputValue(), id);
+  };
+
+  if (process.env.CONSOLE_VERIFY_CODEX_CLI) await check('Agent Settings discovers actual CLI choices on first read and persists a supported pair', async () => {
+    const browserReads = [];
+    const capture = request => {
+      if (request.url().endsWith('/agent.settings.get')) browserReads.push(request.postDataJSON());
+    };
+    page.on('request', capture);
+    try {
+      await page.goto(base + '#/admin?settings=agents');
+      await page.locator('#agent-harness').waitFor();
+      assert.equal(await page.locator('#agent-harness').inputValue(), 'codex');
+      assert.equal(await page.locator('[data-agent-role]').count(), 13);
+      assert.equal(await page.locator('.agent-row-status.warn').count(), 0);
+      assert.equal(browserReads[0].scope, 'global');
+      assert.equal(browserReads[0].harness, 'codex');
+      // Exercise the bounded second discovery when the provider was busy.
+      await page.locator('.agent-capability .agent-status.ok').waitFor({timeout:105000});
+      const read = () => call('agent.settings.get', {scope:'global',harness:'codex'}, null);
+      const current = await read();
+      assert.equal(current.capabilities.fresh, true);
+      assert.ok(current.capabilities.expires_at_ms > Date.now());
+      const models = row.locator('[data-agent-model]'), efforts = row.locator('[data-agent-effort]');
+      const pairs = current.capabilities.pairs;
+      assert.ok(pairs.length > 0);
+      const values = select => select.locator('option:not(:disabled)').evaluateAll(options => options.map(o => o.value).filter(Boolean).sort());
+      assert.deepEqual(await values(models), [...current.capabilities.models].sort());
+      await row.locator('[data-agent-action]').selectOption('always_spawn');
+      for (const model of current.capabilities.models) {
+        await models.selectOption(model);
+        assert.deepEqual(await values(efforts), pairs.filter(pair => pair.model === model).map(pair => pair.effort).sort());
+      }
+      const pair = pairs.at(-1);
+      await models.selectOption(pair.model);
+      await efforts.selectOption(pair.effort);
+      const saved = page.waitForResponse(response => response.url().endsWith('/agent.settings.save'));
+      await page.locator('#agent-save').click();
+      const result = await (await saved).json();
+      assert.equal(result.ok, true);
+      assert.equal(result.data.revision, current.revision + 1);
+      await page.reload();
+      await page.locator('.agent-capability .agent-status.ok').waitFor();
+      assert.equal(await models.inputValue(), pair.model);
+      assert.equal(await efforts.inputValue(), pair.effort);
+      const stored = (await read()).rules.find(rule => rule.role_id === role);
+      assert.equal(stored.model, pair.model);
+      assert.equal(stored.effort, pair.effort);
+      assert.equal(stored.inherited || stored.stale, false);
+      console.log(JSON.stringify({cliCatalog:true, models:current.capabilities.models.length, pairs:pairs.length,
+        initialReads:browserReads.length, revision:result.data.revision}));
+    } finally { page.off('request', capture); }
+  }, page);
+  if (process.env.CONSOLE_VERIFY_CODEX_CLI) await check('Installed profile inspection checks every model and repository without a write',async()=>{
+    await page.reload();
+    await verifyAgentSettingsJourney({page,base,repository:rootId,
+      read:params=>call('agent.settings.get',params,null),check:(name,passed)=>assert.ok(passed,name)});
+    await page.reload();
+  },page);
+  let derived;
+  await check('Agent Settings lists a verified source once and keeps unrelated repositories', async () => {
+    await call('agent.capabilities.report', {
+      harness, models:['fixture-small','fixture-large'], efforts:['medium','high'],
+      pairs:[{model:'fixture-small',effort:'medium'},{model:'fixture-large',effort:'high'}],
+    }, null);
+    derived = await clone('temporary-agent-copy');
+    await page.setViewportSize({width:1487,height:1058});
+    await open();
+    const entries = await options();
+    assert.equal(entries.filter(r => r.id === rootId && r.name.trim()).length, 1);
+    assert.equal(entries.some(r => r.id === derived.id), false);
+    assert.ok(entries.some(r => r.id === beacon.repository));
+  }, page);
+  await check('Agent Settings saves an allowed pair and applies it to linked and derived copies after reload', async () => {
+    await select(rootId);
+    await row.locator('[data-agent-action]').selectOption('always_spawn');
+    await row.locator('[data-agent-model]').selectOption('fixture-small');
+    assert.equal(await row.locator('[data-agent-effort] option[value="high"]').isDisabled(), true);
+    await row.locator('[data-agent-effort]').selectOption('medium');
+    const saved = page.waitForResponse(response => response.url().endsWith('/agent.settings.save'));
+    await page.locator('#agent-save').click();
+    const result = await (await saved).json();
+    assert.equal(result.ok, true);
+    assert.equal(result.data.repository_id, rootId);
+    assert.equal(result.data.revision, 1);
+    await page.reload();
+    await open();
+    await select(rootId);
+    assert.equal(await row.locator('[data-agent-action]').inputValue(), 'always_spawn');
+    assert.equal(await row.locator('[data-agent-model]').inputValue(), 'fixture-small');
+    assert.equal(await row.locator('[data-agent-effort]').inputValue(), 'medium');
+    const linked = await call('repository.register', {path:fixture.feature}, null);
+    assert.equal(linked.repository_id, rootId);
+    for (const id of [rootId,linked.repository_id,derived.id]) {
+      const current = await profile(id), instruction = await assignment(id);
+      assert.equal(current.repository_id, rootId);
+      assert.equal(current.revision, 1);
+      assert.equal(instruction.action, 'always_spawn');
+      assert.equal(instruction.model, 'fixture-small');
+      assert.equal(instruction.effort, 'medium');
+    }
+    assert.equal((await assignment(beacon.repository)).action, 'never_spawn');
+  }, page);
+  await check('Agent Settings only pins edited roles and follows later global changes', async () => {
+    const untouched = current => current.rules.find(rule => rule.role_id === 'testing');
+    assert.equal(untouched(await profile(rootId)).inherited, true);
+    const global = await call('agent.settings.save', {
+      scope:'global', harness, expected_revision:0,
+      rules:[{role_id:'testing',action:'always_spawn',model:'fixture-large',effort:'high'}],
+    }, null);
+    assert.equal(untouched(global).inherited, false);
+    for (const id of [rootId, derived.id]) {
+      const rule = untouched(await profile(id));
+      assert.equal(rule.inherited, true);
+      assert.equal(rule.model, 'fixture-large');
+    }
+    await page.reload();
+    await open();
+    await select(rootId);
+    assert.equal(await page.locator('[data-agent-role="testing"] [data-agent-model]').inputValue(), 'fixture-large');
+  }, page);
+  await check('Agent Settings clears an incompatible effort when the model changes', async () => {
+    await select(rootId);
+    await row.locator('[data-agent-model]').selectOption('fixture-large');
+    assert.equal(await row.locator('[data-agent-effort]').inputValue(), '');
+    assert.equal(await row.locator('[data-agent-effort] option[value="medium"]').isDisabled(), true);
+    await row.locator('[data-agent-effort]').selectOption('high');
+    await row.locator('[data-agent-model]').selectOption('fixture-small');
+    assert.equal(await row.locator('[data-agent-effort]').inputValue(), '');
+  }, page);
+  await check('Agent Settings retains distinct names and a per-copy exception until an explicit reset is saved', async () => {
+    const register = async directory => (await call('repository.register', {path:directory}, null)).repository_id;
+    const init = async name => {
+      const directory = path.join(temporary, name, 'same-name');
+      await fs.mkdir(directory, {recursive:true});
+      await execute('git', ['init','--quiet',directory]);
+      await execute('git', ['-C',directory,'-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-q','--allow-empty','-m',name]);
+      return directory;
+    };
+    const parent = await init('first'), other = await init('second');
+    const copy = path.join(temporary, 'older-copy');
+    await execute('git', ['clone','--quiet','--no-hardlinks',parent,copy]);
+    const copyId = await register(copy);
+    const save = (id, model, effort) => call('agent.settings.save', {
+      scope:'repository', repository_id:id, harness, expected_revision:0,
+      rules:[{role_id:role,action:'always_spawn',model,effort}],
+    }, null);
+    await save(copyId, 'fixture-small', 'medium');
+    const parentId = await register(parent), otherId = await register(other);
+    assert.notEqual(parentId, otherId);
+    await save(parentId, 'fixture-large', 'high');
+    await page.reload();
+    await open();
+    const entries = await options();
+    const label = id => entries.find(r => r.id === id)?.name;
+    assert.ok(label(parentId) && label(otherId) && label(parentId) !== label(otherId));
+    assert.match(label(copyId), /Repository override/);
+    await select(copyId);
+    assert.equal(await row.locator('[data-agent-model]').inputValue(), 'fixture-small');
+    await page.locator('#agent-reset').click();
+    await row.locator('[data-agent-model] option[value="fixture-large"]:checked').waitFor({state:'attached'});
+    assert.equal((await assignment(copyId)).model, 'fixture-small', 'reset only stages an edit');
+    const saved = page.waitForResponse(response => response.url().endsWith('/agent.settings.save'));
+    await page.locator('#agent-save').click();
+    const response = await saved;
+    assert.deepEqual(response.request().postDataJSON().rules, []);
+    assert.equal(response.request().postDataJSON().repository_id, copyId);
+    assert.equal((await response.json()).data.repository_id, parentId);
+    await picker.locator('option[value="' + parentId + '"]:checked').waitFor({state:'attached'});
+    assert.equal((await options()).some(r => r.id === copyId), false);
+    assert.equal((await profile(copyId)).repository_id, parentId);
+    assert.equal((await profile(parentId)).revision, 1);
+    assert.equal((await assignment(copyId)).model, 'fixture-large');
+    assert.equal((await assignment(otherId)).action, 'never_spawn');
+  }, page);
+}
+
 export async function verifyProjects({page,browser,base,call,request,check,cookieFor,out,root,temporary}) {
   page.setDefaultTimeout(8000);
   const fixture=await call('fixture.projects.context');
@@ -223,6 +432,8 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     let jobId, starts=0, reads=0, suspended=false, release;
     const keys=new Set();
     const finish=new Promise(resolve=>{ release=resolve; });
+    let publish;
+    const publishReady=new Promise(resolve=>{publish=resolve;});
     const observe=request=>{
       if(request.url().endsWith('/project.refresh')) {
         starts++;
@@ -249,6 +460,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     const identify=async route=>{
       const response=await route.fetch(), body=await response.json();
       jobId=body.data.job_id;
+      await publishReady;
       await route.fulfill({response,json:body});
     };
     page.on('request',observe);
@@ -258,8 +470,31 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       const waiting=page.waitForResponse(async response=>response.url().endsWith('/project.job.status') &&
         response.request().postDataJSON().job_id===jobId && (await response.json()).data.refresh_progress?.phase==='retry',{timeout:30000});
       await refresh.click();
+      const pane=page.locator('.pe-local [role=tree]');
+      const rows=pane.getByRole('treeitem');
+      await rows.first().focus();
+      await page.keyboard.press('End');
+      const old=await pane.elementHandle();
+      const focused=await rows.last().getAttribute('data-node');
+      assert.equal(await page.evaluate(()=>document.activeElement?.dataset.node),focused);
+      publish();
       await waiting;
       await branch().locator('.pe-node-sha').filter({hasText:head}).waitFor();
+      // The new head replaces both trees while the last copy has focus.
+      // Read the live tree and active row in one frame, never a detached pane.
+      assert.equal(await old.evaluate(el=>el.isConnected),false);
+      await old.dispose();
+      const kept=await page.evaluate(()=>{
+        const tree=document.querySelector('.pe-local [role=tree]');
+        const node=document.activeElement;
+        if(!tree.contains(node))return null;
+        const row=node.getBoundingClientRect(),box=tree.getBoundingClientRect();
+        return {key:node.dataset.node,tabstop:node.tabIndex,stops:tree.querySelectorAll('[role=treeitem][tabindex="0"]').length,
+          visible:row.top>=box.top-1&&row.bottom<=box.bottom+1};
+      });
+      assert.deepEqual(kept,{key:focused,tabstop:0,stops:1,visible:true});
+      await page.keyboard.press('Home');
+      assert.equal(await page.evaluate(()=>document.activeElement?.dataset.node),await rows.first().getAttribute('data-node'));
       assert.equal(await refresh.getAttribute('aria-busy'),'true');
       assert.match(await page.locator('[data-pe-freshness]').innerText(),/Refreshing/);
       const during=reads;
@@ -281,6 +516,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       assert.equal(await page.locator('[data-pe-error]').isVisible(),false);
       assert.doesNotMatch(await page.locator('[data-pe-freshness]').innerText(),/incomplete/i);
     } finally {
+      publish();
       release();
       await page.locator('[data-pe-refresh]:enabled').waitFor({timeout:30000});
       await page.unroute(operation,pause);
@@ -543,10 +779,11 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       for(const [key, index] of [['ArrowDown',1],['End',count-1],['Home',0]]) {
         const expected = await nodes.nth(index).getAttribute('data-node');
         await page.keyboard.press(key);
-        const bounds = await tree.evaluate(tree => {
+        const bounds = await page.evaluate(selector => {
+          const tree = document.querySelector(selector + ' [role=tree]');
           const node = document.activeElement;
-          return tree.contains(node) ? { focused:node.dataset.node, row:node.getBoundingClientRect().toJSON(), pane:tree.getBoundingClientRect().toJSON() } : null;
-        });
+          return tree?.contains(node) ? { focused:node.dataset.node, row:node.getBoundingClientRect().toJSON(), pane:tree.getBoundingClientRect().toJSON() } : null;
+        },selector);
         assert.equal(bounds?.focused,expected,`${key} should focus ${expected}`);
         assert.ok(bounds.row.top>=bounds.pane.top-1&&bounds.row.bottom<=bounds.pane.bottom+1,JSON.stringify({selector,key,...bounds}));
       }
@@ -567,7 +804,9 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     await page.locator('[data-pe-inspector]').getByText('Phone editor verification',{exact:true}).waitFor();
     assert.equal(await page.locator('[data-pe-inspector]').getByText('Discard this phone draft',{exact:true}).count(),0);
   },page);
+  await verifyAgentProfiles({page, base, call, check, fixture, temporary});
   const suites = [
+    { name:'settings',binary:process.env.AGENT_SETTINGS_FORMAL_BINARY,build:agentSettingsFormalConfig },
     { name:'explorer',binary:process.env.PROJECT_EXPLORER_FORMAL_BINARY,build:explorerFormalConfig,projectId:id },
     { name:'navigation',binary:process.env.PROJECT_SHELL_FORMAL_BINARY,build:projectNavigationFormalConfig,projectId:atlas.project,repositoryId:atlas.repository },
   ];
@@ -593,7 +832,7 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
       }
       await fs.writeFile(path.join(out,`served-ui-inputs-${suite.name}-${theme}.json`),JSON.stringify({sourceBinding,files:observed},null,2));
       const configFile=path.join(temporary,`projects-formal-${suite.name}-${theme}.json`);await fs.writeFile(configFile,JSON.stringify(config),{mode:0o600});
-      const dir=path.join(out,suite.name==='explorer'?`formal-${theme}`:`formal-navigation-${theme}`);await fs.mkdir(dir,{recursive:true});
+      const dir=path.join(out,suite.name==='explorer'?`formal-${theme}`:`formal-${suite.name}-${theme}`);await fs.mkdir(dir,{recursive:true});
       let result;try{result=await execute(binary,['formal-ui','verify','--config',configFile,'--json-out',path.join(dir,'report.json'),'--markdown-out',path.join(dir,'report.md'),'--screenshot-dir',path.join(dir,'screenshots')],{cwd:root,maxBuffer:1024*1024});}catch(error){await fs.writeFile(path.join(dir,'receipt.json'),error.stdout||'');await fs.writeFile(path.join(dir,'failure.log'),error.stderr||error.message);failures.push(theme);continue;}
       await fs.writeFile(path.join(dir,'receipt.json'),result.stdout);const receipt=JSON.parse(result.stdout);if(receipt.formal?.result!=='passed')failures.push(theme);
     }

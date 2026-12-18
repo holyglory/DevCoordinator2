@@ -22,6 +22,23 @@ pub async fn call(
     client: ClientContext,
 ) -> Result<ResponseEnvelope, ProtocolError> {
     let operation = operation.into();
+    if operation == "storage.register" {
+        let target = crate::storage::registration::target(&params);
+        return call_once(socket_path, operation, params, client)
+            .await
+            .map_err(|error| {
+                if matches!(
+                    error.code,
+                    ErrorCode::DaemonUnavailable
+                        | ErrorCode::ProtocolInvalid
+                        | ErrorCode::ProtocolUnsupported
+                ) {
+                    crate::storage::registration::inspect(error, target)
+                } else {
+                    error
+                }
+            });
+    }
     if matches!(operation.as_str(), "test.start" | "test.retry") {
         if params["wait_for_slot"] == false {
             return call_once(socket_path, operation, params, client)
@@ -714,6 +731,30 @@ mod tests {
         };
         server.await.unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn lost_registration_reply_offers_only_inspection_without_private_inputs() {
+        let id = "sa0123456789abcdef01234567";
+        for target in [id, "/private/output"] {
+            let error = delayed_reply(
+                "storage.register",
+                serde_json::json!({"artifact_id":target,"expected_revision":1,
+                    "effect":"rebuildable","reason":"private-decision"}),
+                11,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+            assert!(!format!("{error:?}").contains("private"));
+            let guidance = error.recovery.unwrap();
+            assert!(!guidance.retryable && !guidance.waitable);
+            assert_eq!(guidance.options.len(), 1);
+            let action = &guidance.options[0];
+            assert_eq!(action.operation.as_deref(), Some("storage.artifact.get"));
+            assert_eq!(action.target.as_deref(), (target == id).then_some(id));
+        }
     }
 
     #[tokio::test]

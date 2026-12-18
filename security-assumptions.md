@@ -64,6 +64,13 @@ untracked `instance/` directory and in the installed instance configuration
   secret disclosure, or destructive persistent-data operations. Mandatory host
   and tool approvals remain binding. Re-review when ownership, environment, or
   these boundaries change (DC2-2026-09-07-TRUSTED-AGENT-REPAIR-AUTHORITY).
+- The owner explicitly authorizes one installation-owned Telegram agent to run
+  the selected Codex, Claude, or Antigravity CLI under the configured trusted
+  local account with that account's full host access, supplementary groups,
+  network access, and existing `sudo` authorization. This is a same-owner
+  execution path, not a sandbox or tenant boundary. The daemon keeps the bot
+  token, downloaded media, and provider session metadata private, and accepts
+  provider changes only through the authenticated administrator path.
 - Public Console users and Internet clients are untrusted until
   authenticated at the edge and granted access to specific deployments.
 - The owner confirmed direct host loopback access to the Console is trusted

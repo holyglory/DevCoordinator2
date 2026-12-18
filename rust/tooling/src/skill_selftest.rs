@@ -148,6 +148,8 @@ pub fn validate_dev_coordinator_contract(
             "config.env.set",
             "config.reload",
             "storage.*",
+            "storage.register",
+            "inspect-registration",
             "storage.revalidate",
             "storage.scan",
             "storage.job.status",
@@ -179,6 +181,15 @@ pub fn validate_dev_coordinator_contract(
             "decision.tail",
             "decision.search",
             "decision.summarize",
+            "agent.settings.get",
+            "agent.settings.save",
+            "agent.instruction.current",
+            "include_repositories",
+            "after_repository_id",
+            "next_repository_id",
+            "independent_override",
+            "source_repository_id",
+            "expected_repository_id",
         ],
         "dev-coordinator skill contract",
     )?;
@@ -258,6 +269,43 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "config_diagnostics",
             ],
         ),
+        "agent.settings.get" => (
+            &[
+                "scope",
+                "harness",
+                "repository_id",
+                "include_repositories",
+                "after_repository_id",
+            ],
+            &[
+                "repository_id",
+                "revision",
+                "rules",
+                "capabilities",
+                "repositories",
+                "next_repository_id",
+            ],
+        ),
+        "agent.settings.save" => (
+            &[
+                "scope",
+                "harness",
+                "repository_id",
+                "expected_repository_id",
+                "expected_revision",
+                "rules",
+            ],
+            &["repository_id", "revision", "rules", "capabilities"],
+        ),
+        "agent.instruction.current" => (
+            &["repository_id"],
+            &[
+                "repository_id",
+                "harness",
+                "assignments",
+                "cache_expires_at_ms",
+            ],
+        ),
         "test.capacity.preview" => (
             &[
                 "path", "check", "test", "targets", "checks", "cases", "tier",
@@ -298,6 +346,17 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         "storage.scan" => (
             &["idempotency_key", "root", "repository_id"],
             &["job_id", "state"],
+        ),
+        "storage.register" => (
+            &[
+                "artifact_id",
+                "expected_revision",
+                "effect",
+                "reason",
+                "repository_id",
+                "reviewed_ignored_files",
+            ],
+            &["artifact_id", "revision", "ownership", "safety", "reasons"],
         ),
         "storage.revalidate" => (
             &["artifact_id", "expected_revision", "idempotency_key"],
@@ -352,6 +411,30 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ] {
             for field in fields {
                 if defs[definition]["properties"].get(*field).is_none() {
+                    return Err(format!("missing {definition}.{field} in {name}"));
+                }
+            }
+        }
+    }
+    if name == "agent.settings.get" {
+        for (definition, fields) in [
+            (
+                "RepositoryChoice",
+                &[
+                    "repository_id",
+                    "display_name",
+                    "independent_override",
+                    "source_repository_id",
+                ][..],
+            ),
+            ("Rule", &["role_id", "inherited", "stale"][..]),
+            ("Capabilities", &["models", "efforts", "pairs", "fresh"][..]),
+        ] {
+            for field in fields {
+                if observed["outputSchema"]["$defs"][definition]["properties"]
+                    .get(*field)
+                    .is_none()
+                {
                     return Err(format!("missing {definition}.{field} in {name}"));
                 }
             }
@@ -452,6 +535,7 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "test.capacity.get",
     "test.status",
     "storage.scan",
+    "storage.register",
     "storage.revalidate",
     "storage.job.status",
     "storage.lease.set",
@@ -461,6 +545,9 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "project.checkout.remove.job",
     "project.refresh",
     "project.job.status",
+    "agent.settings.get",
+    "agent.settings.save",
+    "agent.instruction.current",
 ];
 
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
@@ -604,9 +691,13 @@ mod tests {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
                 "deployment.start" => ("inputSchema", "component"),
                 "deployment.status" => ("outputSchema", "route_component"),
+                "storage.register" => ("inputSchema", "expected_revision"),
                 "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
                 "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
+                "agent.settings.get" => ("inputSchema", "include_repositories"),
+                "agent.settings.save" => ("inputSchema", "expected_repository_id"),
+                "agent.instruction.current" => ("outputSchema", "assignments"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
@@ -638,6 +729,8 @@ mod tests {
             "route_withdrawal_reason",
             "restore-compose-route",
             "storage.scan",
+            "storage.register",
+            "inspect-registration",
             "storage.revalidate",
             "storage.job.status",
             "scan_progress",
@@ -654,6 +747,15 @@ mod tests {
             "refresh_progress",
             "inventories_processed",
             "inspection_retries",
+            "agent.settings.get",
+            "agent.settings.save",
+            "agent.instruction.current",
+            "include_repositories",
+            "after_repository_id",
+            "next_repository_id",
+            "independent_override",
+            "source_repository_id",
+            "expected_repository_id",
             "test.capacity.preview",
             "queue_position",
             "wait_ms",
@@ -681,6 +783,19 @@ mod tests {
                 "DeploymentReadiness",
                 "route_withdrawal_reason",
             ),
+            (
+                "agent.settings.get",
+                "RepositoryChoice",
+                "independent_override",
+            ),
+            (
+                "agent.settings.get",
+                "RepositoryChoice",
+                "source_repository_id",
+            ),
+            ("agent.settings.get", "Rule", "inherited"),
+            ("agent.settings.get", "Capabilities", "pairs"),
+            ("agent.settings.get", "Capabilities", "fresh"),
             ("storage.job.status", "ScanProgress", "phase"),
             ("storage.job.status", "ScanProgress", "steps_completed"),
             ("storage.job.status", "ScanProgress", "last_success_at_ms"),

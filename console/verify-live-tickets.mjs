@@ -16,8 +16,8 @@ import {createRequire} from 'node:module';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {constants} from 'node:fs';
-import {verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
-import {verifyLiveAgentHub} from './verify-live-agent-hub.mjs';
+import {verifyLiveAgentSettings,verifyLiveProjects,verifyLiveProjectUsage} from './verify-live-projects.mjs';
+import {verifyLiveAgentHub, verifyLiveTelegramAgent} from './verify-live-agent-hub.mjs';
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
 import {verifyLiveStartup} from './verify-localization.mjs';
 import {verifyLiveHealth} from './verify-health.mjs';
@@ -183,7 +183,7 @@ async function verifyV3({root,out,source,base,request,check}){
 async function observeNative({root,out,source,base,request,check,target,expectedCommit}){
   const html=await request('/'),pingReply=await request('/api/v3/ping','{}'),ping=JSON.parse(pingReply.body);
   check('native Console HTML is available',html.status===200&&html.type?.startsWith('text/html'));
-  if(['console-project-shell','console-startup','console-health'].includes(target))check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
+  if(['console-project-shell','console-startup','console-health','console-agent-settings'].includes(target))check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
   check('installed daemon commit is identified',ping.ok&&/^[a-f0-9]{40}$/.test(ping.data.source_commit)&&(!expectedCommit||ping.data.source_commit===expectedCommit));
   const paths=execFileSync('git',['ls-files','-z','--','console'],{cwd:root,maxBuffer:1048576}).toString().split('\0').filter(file=>file&&!path.basename(file).startsWith('.')&&/\.(html|css|js|mjs|svg|woff2|ttf|pfb|bcmap|wasm|png|ico|json|txt)$/i.test(file)).sort();
   const assets=createHash('sha256').update('devcoordinator2-console-assets-v1\0');
@@ -192,10 +192,53 @@ async function observeNative({root,out,source,base,request,check,target,expected
   return {version:1,kind:'native-console',target,source_sha256:source,file:'response.html',observed_sha256:hash(html.body),checked_at_ms:html.checked,access:base.href,observation:'web_route_passed',native_console:{daemon_source_commit:ping.data.source_commit,assets_sha256:assets.digest('hex'),http_status:html.status,content_type:html.type}};
 }
 
+// Read the same response the dialog consumed. A separate API call can see
+// different counts as checks start and finish or Auto changes the limit.
+async function verifyLiveCapacity({root, base, check, request}) {
+  const expected = process.env.CONSOLE_VERIFY_SOURCE_COMMIT;
+  const ping = await request('/api/v3/ping', '{}');
+  check('The installed scheduler matches the candidate', ping.status === 200
+    && JSON.parse(ping.body).data.source_commit === expected);
+  const runtime = process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root, 'ci/playwright');
+  const {chromium} = createRequire(path.join(runtime, 'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  try {
+    const errors = [];
+    for (const width of [1440,390]) {
+      const page = await browser.newPage({locale:'en-GB', viewport:{width,height:900}});
+      page.on('pageerror', error => errors.push(error.name));
+      const [response, reading] = await Promise.all([
+        page.goto(base.href + '#/admin?settings=capacity'),
+        page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v3/test.capacity.get'),
+      ]);
+      check('The Console serves the installed release', response?.headers()['x-ui-source-revision'] === `git:${expected}`);
+      const {ok, data} = await reading.json();
+      check('The broker returned a capacity snapshot', reading.ok() && ok && data.learned_capacity > 0);
+      check('The effective limit respects the administrator maximum',
+        data.effective_capacity === Math.min(data.learned_capacity, data.cap ?? Infinity));
+      const dialog = page.locator('#test-capacity-dialog[open]');
+      await dialog.waitFor();
+      const facts = await dialog.locator('.test-capacity-facts dd').allTextContents();
+      check('The displayed limits match Auto', facts[0] === String(data.learned_capacity)
+        && facts[1] === String(data.effective_capacity)
+        && await dialog.locator('input[name=cap]').inputValue() === String(data.cap ?? ''));
+      check('Active and waiting checks match the same snapshot', facts[3] === String(data.active)
+        && facts[4] === String(data.waiting));
+      await dialog.locator('#test-capacity-cancel').click();
+      await dialog.waitFor({state:'detached'});
+      await page.close();
+    }
+    check('The browser raised no exceptions', !errors.length);
+  } finally { await browser.close(); }
+}
+
 async function main(){
 const nativeJourneys = new Map([
+  ['agent-settings', [verifyLiveAgentSettings, 'console-agent-settings']],
   ['projects', [verifyLiveProjects, 'project-explorer']],
   ['agent-hub', [verifyLiveAgentHub, 'agent-hub-console']],
+  ['telegram-agent', [verifyLiveTelegramAgent, 'persistent-telegram-agent']],
+  ['adaptive-capacity', [verifyLiveCapacity, 'adaptive-cpu-capacity']],
   ['project-usage', [verifyLiveProjectUsage, 'console-project-usage']],
   ['console-startup', [verifyLiveStartup, 'console-startup']],
   ['console-health', [verifyLiveHealth, 'console-health']],

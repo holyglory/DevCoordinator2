@@ -375,6 +375,29 @@ the current `expected_revision`, the matching `repository_id`,
 with the returned revision and a fresh key. Check the receipt and all remaining
 protections before preparing a new cleanup plan.
 
+### When registration is slow or the reply is missing
+
+The service gives `storage.register` seven seconds from dispatch to finish
+its checks, including queue and lock waits. It probes the owner and overlapping
+checkouts, including nested and enclosing repositories. It retains the full
+registry for identity checks. Before commit it checks the exact observation,
+resource, owner, retained paths, leases and other protections under lock.
+Failed checks roll back the registration and its audit entry together.
+
+The service reserves time for the response inside the ordinary ten-second
+transport window. An eight-second response cutoff can leave the result
+unconfirmed, as can a connection failure during commit. Follow
+`inspect-registration` and read `storage.artifact.get` for the same ID.
+Compare ownership, revision and protection reasons with the original request.
+Keep the prior decision. Never replay a registration to discover its result.
+If registration is still needed, verify the current output and authority
+before making a new decision. Continue independent work.
+
+Two equivalent requests from the same actor can see the same approval.
+The service checks the complete normalized request, current authority,
+latest decision, revision and observation sequence before returning it
+without another write. A changed record requires a new inspection.
+
 ## Legacy Docker ownership
 
 Observed deployments remain read-only through ordinary deployment controls.

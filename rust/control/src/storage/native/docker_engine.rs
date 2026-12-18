@@ -29,6 +29,9 @@ impl HostBackend {
                 .push("json");
             let response = client
                 .get(url)
+                .timeout(crate::storage::registration::remaining(
+                    Duration::from_secs(30),
+                )?)
                 .send()
                 .map_err(|_| unavailable("current_image_observation_unavailable"))?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -67,7 +70,9 @@ impl HostBackend {
         };
         reqwest::blocking::Client::builder()
             .unix_socket(socket)
-            .timeout(Duration::from_secs(30))
+            .timeout(crate::storage::registration::remaining(
+                Duration::from_secs(30),
+            )?)
             .build()
             .map_err(|_| unavailable("builder_observation_unavailable"))
     }
