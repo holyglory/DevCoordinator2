@@ -140,7 +140,9 @@ impl StorageService {
                 *cursor = Some(RevalidationCursor {
                     job_id: id.into(),
                     bound: request.bound.clone(),
-                    context: self.context()?,
+                    // This first step and the final pass each obtain one
+                    // fresh context below, never the whole host twice.
+                    context: Context::default(),
                     native: native::ReobserveCursor::default(),
                     _resources: resources,
                 });
@@ -166,7 +168,7 @@ impl StorageService {
                 }
             }
             if state.native.needs_context() {
-                state.context = self.context()?;
+                state.context = self.context_for_artifact(&state.bound, None)?;
             }
             self.backend
                 .reobserve_step(&state.bound, &state.context, &mut state.native, budget)

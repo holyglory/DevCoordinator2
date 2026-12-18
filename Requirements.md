@@ -409,6 +409,13 @@ not contradict them.
   Honor current capacity, pressure, pauses and shutdown. Progress never
   establishes freshness or permission to remove anything.
 
+- **REQ-CLEANUP-11** (2026-12-18) Bound disposal registration within the
+  ordinary transport window, including queue time, native inspection and
+  database contention. Recheck the exact observation and disposal authority
+  before commit. Roll back on failed or overdue checks. Let identical requests
+  read the same current decision once, without another write. After an
+  uncertain reply, direct callers to inspect the artifact before proceeding.
+
 ## Event notifications (REQ-EVENT)
 
 - **REQ-EVENT-01** (2026-09-04, done): `event.wait` is one generated protocol-v2

@@ -200,6 +200,13 @@ the required facts. Follow the returned job to completion. Current deployments
 stay protected even when stopped. For a verified legacy group, bind existing
 disposal authority through `storage.legacy.register`.
 
+Use `storage.register` only with verified disposal authority for the exact
+artifact and current revision. On a conflict or missing reply, follow
+`inspect-registration`. Read `storage.artifact.get` for that ID, then compare
+ownership, revision and protection reasons. Keep the prior decision and
+never replay the registration to find out whether it succeeded. If another
+decision is still needed, verify the current output and authority first.
+
 Use `event.wait` and `storage.job.status` to follow the same job through
 contention and restarts. On a running scan, `scan_progress` includes the
 phase, `steps_completed`, `last_success_at_ms` and an optional `retry_reason`.

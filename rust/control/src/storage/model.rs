@@ -92,6 +92,27 @@ pub struct Record {
 }
 
 impl Record {
+    /// Paths whose own use or enclosing checkout can protect this exact
+    /// object. Include the native locator even for an old row without aliases.
+    pub(super) fn related_paths(&self) -> Vec<&std::path::Path> {
+        let mut paths = self
+            .private_aliases
+            .iter()
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        match &self.locator {
+            Locator::Directory { path, .. } => paths.push(path),
+            Locator::Evidence { worktree, .. } => paths.push(worktree),
+            Locator::Mount { source, target, .. } => {
+                paths.extend([source.as_path(), target.as_path()])
+            }
+            Locator::Docker { .. } => {}
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
     /// Use the same physical scope during review, admission and native checks.
     /// A hold survives even when the file is temporarily absent.
     pub(super) fn contains_retained_data(&self, files: &BTreeSet<PathBuf>) -> bool {

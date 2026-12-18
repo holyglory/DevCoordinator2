@@ -6,6 +6,10 @@ use serde_json::json;
 #[path = "read_tests/relocation_lock_scope.rs"]
 mod relocation_lock_scope;
 
+#[cfg(target_os = "linux")]
+#[path = "read_tests/registration.rs"]
+mod registration;
+
 pub(super) fn record(id: &str, now: u64) -> Record {
     Record {
         update_sequence: 1,

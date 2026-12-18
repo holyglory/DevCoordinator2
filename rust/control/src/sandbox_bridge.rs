@@ -178,7 +178,7 @@ async fn process_claimed(
     app: std::sync::Arc<App>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let (owner, raw) = match read_claimed(processing) {
+    let (owner, raw, submitted) = match read_claimed(processing) {
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_file(processing);
@@ -218,7 +218,12 @@ async fn process_claimed(
                     response = app.dispatch(request, peer) => response,
                 }
             } else {
-                app.dispatch(request, peer).await
+                // Never give an old queued registration a new mutation window.
+                // Missing or future timestamps cannot prove a fresh request.
+                let age = submitted
+                    .and_then(|at| at.elapsed().ok())
+                    .unwrap_or(Duration::MAX);
+                app.dispatch_after(request, peer, age).await
             }
         }
         Ok(_) => ResponseEnvelope::failure(
@@ -252,7 +257,8 @@ async fn process_claimed(
     Ok(())
 }
 
-fn read_claimed(path: &Path) -> io::Result<((u32, u32), Vec<u8>)> {
+type Claim = ((u32, u32), Vec<u8>, Option<SystemTime>);
+fn read_claimed(path: &Path) -> io::Result<Claim> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -267,7 +273,11 @@ fn read_claimed(path: &Path) -> io::Result<((u32, u32), Vec<u8>)> {
     let mut raw = Vec::with_capacity(metadata.len() as usize);
     file.take((MAX_REQUEST_BYTES + 1) as u64)
         .read_to_end(&mut raw)?;
-    Ok(((metadata.uid(), metadata.gid()), raw))
+    Ok((
+        (metadata.uid(), metadata.gid()),
+        raw,
+        metadata.modified().ok(),
+    ))
 }
 
 fn write_response(
@@ -332,7 +342,7 @@ fn recover_processing(directory: &Path) -> io::Result<()> {
             continue;
         }
         let (owner, request) = match read_claimed(&path) {
-            Ok((owner, raw)) => {
+            Ok((owner, raw, _)) => {
                 let request_id = serde_json::from_slice::<Value>(&raw)
                     .ok()
                     .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
@@ -358,6 +368,10 @@ fn recover_processing(directory: &Path) -> io::Result<()> {
                             request,
                             "request was interrupted by daemon restart; reconnect the same wait using its original identity",
                         )
+                    } else if request.operation=="storage.register" {
+                        crate::storage::registration::inspect(
+                            ProtocolError::new(ErrorCode::DaemonUnavailable,"registration_outcome_unconfirmed"),
+                            crate::storage::registration::target(&request.params))
                     } else {
                         ProtocolError::new(
                             ErrorCode::DaemonUnavailable,
@@ -438,6 +452,10 @@ mod tests {
         let params = match operation {
             "event.wait" => json!({"filters":[{"filter_id":"fixture","categories":["health"]}]}),
             "task.create" => json!({"title":"fixture mutation","kind":"improvement"}),
+            "storage.register" => {
+                json!({"artifact_id":"sa0123456789abcdef01234567","expected_revision":1,
+                "effect":"rebuildable","reason":"private-decision"})
+            }
             _ => json!({}),
         };
         fs::write(
@@ -511,6 +529,47 @@ mod tests {
         ) -> Result<Value, ProtocolError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({"committed":true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_interrupted_registration_is_never_dispatched_again() {
+        let temporary = tempdir().unwrap();
+        let directory = temporary.path();
+        let executor = Arc::new(CountingExecutor(std::sync::atomic::AtomicUsize::new(0)));
+        let app = Arc::new(App::with_executor(None, executor.clone()));
+        for (id, interrupted) in [("aabbcc", false), ("aa11bb", true)] {
+            let path = claimed_request(directory, id, "storage.register");
+            if interrupted {
+                recover_processing(directory).unwrap();
+            } else {
+                fs::File::open(&path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(60))
+                    .unwrap();
+                let (_tx, rx) = watch::channel(false);
+                process_claimed(directory, id, &path, app.clone(), rx)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!path.exists());
+            let raw = fs::read(directory.join(format!("{id}.response"))).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("private-decision"));
+            let ResponseEnvelope::Failure { error, .. } = serde_json::from_slice(&raw).unwrap()
+            else {
+                panic!("expired registration accepted");
+            };
+            let guidance = error.recovery.unwrap();
+            assert!(!guidance.retryable && !guidance.waitable);
+            assert_eq!(
+                guidance.options[0].operation.as_deref(),
+                Some("storage.artifact.get")
+            );
+            assert_eq!(
+                guidance.options[0].target.as_deref(),
+                Some("sa0123456789abcdef01234567")
+            );
         }
     }
 

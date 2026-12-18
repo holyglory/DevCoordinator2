@@ -883,6 +883,14 @@ journey. The typed registry is the schema authority:
 - `storage.register`, `storage.protection.set`, `storage.policy.get|set`,
   `storage.roots.list|set`, and `storage.lease.set|release` manage ownership,
   protection, retention settings, declared storage roots and current use.
+  `storage.register` requires `artifact_id`, `expected_revision`, `effect`
+  and `reason`. Include `repository_id` and `reviewed_ignored_files` where
+  required. A matching concurrent request by the same actor can read back
+  the unchanged decision without a second write. The seven-second work
+  budget includes dispatch waits. At the eight-second response cutoff, on
+  conflicts or after an uncertain reply, follow `inspect-registration`.
+  Read `storage.artifact.get` for the original ID and check ownership,
+  revision and protections. Never replay the write to check its outcome.
   `storage.lease.set` takes 1–200 `artifact_ids`, `duration_seconds`
   from 1 to 86,400, and an optional `lease_id`. Reusing a lease ID
   requests a replacement selection and expiry. `storage.lease.release`

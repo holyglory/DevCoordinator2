@@ -133,7 +133,7 @@ impl HeldLane {
         }
     }
 
-    fn locked_transaction(database: Database, query: &'static str, key: String) -> Self {
+    pub(crate) fn locked_transaction(database: Database, query: &'static str, key: String) -> Self {
         let (ready, receiver) = std::sync::mpsc::sync_channel(0);
         let (release, released) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
