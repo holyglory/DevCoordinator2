@@ -756,6 +756,8 @@ impl HostBackend {
             return Err(blocked("identity_changed"));
         }
         let mut state = git_state(binding, target.integration.as_ref(), context)?;
+        #[cfg(test)]
+        checkout_step(target, CheckoutStep::GitObserved);
         self.include_terminal_current(&mut state.source_scope, binding, context)?;
         self.include_reviewed_checkout_data(&mut state.source_scope, binding, context, false)?;
         if state.source_scope.manual_losses.iter().any(|name| {
@@ -1478,14 +1480,6 @@ fn git_state_probed(
     remote_heads.sort_unstable();
     remote_heads.dedup();
     let remote_roots = AncestryRoots::observe(probe, path, &remote_heads, context)?;
-    #[cfg(test)]
-    if let Some(target) = context
-        .checkout_removals
-        .values()
-        .find(|t| t.binding.path == *path)
-    {
-        checkout_step(target, CheckoutStep::GitObserved);
-    }
     let mut merge_commit = None;
     let mut integrated = false;
     if let (Some(proof), Some(url), Some(branch)) =

@@ -2124,12 +2124,37 @@ fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
         let second = add_second_checkout(&fixture);
         let root = &fixture.fixture.repository;
         let outside = fixture.fixture._temporary.path().join("publisher");
-        git(root, &["commit", "-q", "--allow-empty", "-m", "preserved"]);
+        fs::write(second.join("feature.txt"), "preserved\n").unwrap();
+        git(&second, &["add", "feature.txt"]);
+        git(&second, &["commit", "-qm", "feature tip"]);
+        git(&second, &["push", "-q", "origin", "feature-two"]);
+        let original = git(&second, &["rev-parse", "HEAD"]);
+        fixture
+            .fixture
+            .database
+            .call(|c| {
+                c.execute(
+                    "UPDATE project_checkouts SET head=$1 WHERE worktree_id='second-checkout'",
+                    [&original],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        git(root, &["merge", "--squash", "feature-two"]);
+        git(root, &["commit", "-qm", "squash integration"]);
         git(root, &["push", "-q", "origin", "main"]);
+        let merge = git(root, &["rev-parse", "HEAD"]);
+        record_squash_proof(&fixture, "feature-two", &original, &merge);
         let origin = git(root, &["remote", "get-url", "origin"]);
         git(root, &["clone", "-q", &origin, outside.to_str().unwrap()]);
         let plan = review_siblings(&fixture);
         assert!(plan.ready && !plan.requires_approval && !plan.atomic);
+        assert!(
+            plan.targets
+                .iter()
+                .any(|target| target.worktree_id == "second-checkout"
+                    && target.integration_merge_commit.as_ref() == Some(&merge))
+        );
         let fetch = root.clone();
         let prior = fixture.checkout.clone();
         CHECKOUT_MUTATION.set(Some((
@@ -2941,6 +2966,29 @@ fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
     assert!(leased.checkout.exists());
 }
 
+fn record_squash_proof(fixture: &CheckoutFixture, branch: &str, head: &str, merge: &str) {
+    let remote = git(
+        &fixture.fixture.repository,
+        &["remote", "get-url", "origin"],
+    );
+    let proof = IntegrationProof {
+        branch_name: branch.into(),
+        original_head: head.into(),
+        merge_commit: merge.into(),
+        integration_branch: "main".into(),
+        integration_head: merge.into(),
+        remote_identity: crate::storage::hash(format!("{remote}\n").as_bytes()),
+        verified_at_ms: fixture.now.load(Ordering::SeqCst),
+    };
+    let value =
+        serde_json::json!({"repository_id":"project-alpha","branch_name":branch,"proof":proof});
+    fixture.fixture.database.call(|connection| {
+        connection.execute("INSERT INTO storage_changes(kind,actor,created_at_ms,change_json) VALUES('checkout_integration_verified','fixture',$1,$2)",
+            params![fixture.now.load(Ordering::SeqCst) as i64, value.to_string()])?;
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn squash_proof_preserves_original_feature_tip_and_rejects_postmerge_work() {
@@ -2968,28 +3016,7 @@ fn squash_proof_preserves_original_feature_tip_and_rejects_postmerge_work() {
     );
     assert!(fixture.plan().requires_approval);
     let merge = git(&fixture.fixture.repository, &["rev-parse", "HEAD"]);
-    let proof = IntegrationProof {
-        branch_name: "feature".into(),
-        original_head: original.clone(),
-        merge_commit: merge.clone(),
-        integration_branch: "main".into(),
-        integration_head: merge.clone(),
-        remote_identity: crate::storage::hash(
-            format!(
-                "{}\n",
-                git(
-                    &fixture.fixture.repository,
-                    &["remote", "get-url", "origin"]
-                )
-            )
-            .as_bytes(),
-        ),
-        verified_at_ms: fixture.now.load(Ordering::SeqCst),
-    };
-    let value =
-        serde_json::json!({"repository_id":"project-alpha","branch_name":"feature","proof":proof})
-            .to_string();
-    fixture.fixture.database.call(|connection|{connection.execute("INSERT INTO storage_changes(kind,actor,created_at_ms,change_json) VALUES('checkout_integration_verified','fixture',$1,$2)",params![fixture.now.load(Ordering::SeqCst) as i64,value])?;Ok(())}).unwrap();
+    record_squash_proof(&fixture, "feature", &original, &merge);
     let integrated = fixture.plan();
     assert!(integrated.ready, "{:?}", integrated.targets);
     assert_eq!(
