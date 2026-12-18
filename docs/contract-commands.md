@@ -837,8 +837,13 @@ journey. The typed registry is the schema authority:
   `storage.roots.list`, then pass
   `"root": {"root_id": "<id>", "expected_revision": <revision>}` to
   `storage.scan` with an idempotency key. A changed root requires a fresh
-  registration read. Omitting `root` scans the configured scope. Scan progress
-  is saved between discovery batches and resumes after a daemon restart.
+  registration read. Omitting `root` scans the configured scope. Follow
+  the same job ID after a restart. Complete checkpoints can be reused
+  after verification. A running scan reports `scan_progress` with `phase`,
+  `steps_completed`, `last_success_at_ms` and `retry_reason`. These counters
+  describe the current worker attempt. A targeted `storage.revalidate` job
+  does not report scan counters. Use `storage.job.status` for its receipts.
+  A step waiting for capacity can be overdue without a retry error.
 - `storage.register`, `storage.protection.set`, `storage.policy.get|set`,
   `storage.roots.list|set`, and `storage.lease.set|release` manage ownership,
   protection, retention settings, declared storage roots and current use.

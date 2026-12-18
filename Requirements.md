@@ -367,6 +367,13 @@ not contradict them.
   overwrite a concurrent pin, accept an observation that missed a new
   lease or remove a protected alias, parent or child path. Start a grant
   after row waits and never report a known expired grant as active.
+- **REQ-CLEANUP-09** (2026-12-18) Let scans and targeted revalidation
+  advance under sustained demand for test capacity. Share a bounded turn
+  among ready observations. Keep each job's identity, maintenance limits,
+  pacing, priority, cancellation and durable state. Allow waiting tests
+  to advance and yield to urgent cleanup and overdue checkout reviews.
+  Honor current capacity, pressure, pauses and shutdown. Progress never
+  establishes freshness or permission to remove anything.
 
 ## Event notifications (REQ-EVENT)
 

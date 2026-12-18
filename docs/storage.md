@@ -121,6 +121,23 @@ on a retryable failure. Retry only the same `storage.history` read, with the
 original filter, cursor and limit. A failed read says nothing about whether
 a cleanup succeeded. Never resubmit the cleanup to fetch its result.
 
+Scans and targeted checks share capacity with tests. On a busy host a
+single long test can outlast many short inspection steps. Ready observations
+can share one slot after waiting 15 seconds. The broker grants up to 128
+observations during the same eight-second window (two seconds on a
+single-slot host). These limits govern starting another step. A probe
+already running can take longer. Each step still goes through the maintenance
+scheduler. Delayed retries wait for their saved deadline. Waiting tests get
+a turn before another extended window. Urgent removals, overdue checkout
+reviews and reduced capacity can interrupt the window. Each job keeps
+its ID. No turn extends a plan, a lease or approval for loss.
+
+Use `test.capacity.get` for the current queue and `event.wait` to follow
+the job while other work continues. A long gap between steps can mean the
+worker is waiting for capacity. A targeted check has no scan counters.
+Read its terminal receipts before relying on an observation. Starting
+another scan during that wait adds work to the same queue.
+
 During a running scan, `storage.job.status` includes `scan_progress`.
 Check `phase`, `steps_completed` and `last_success_at_ms` to see which work
 is advancing. A step is one bounded batch. Its size varies with the work.

@@ -145,6 +145,12 @@ pub fn validate_dev_coordinator_contract(
             "config.reload",
             "storage.*",
             "storage.revalidate",
+            "storage.scan",
+            "storage.job.status",
+            "scan_progress",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
             "storage.lease.set",
             "storage.lease.release",
             "artifact_revalidation_in_progress",
@@ -268,6 +274,18 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ),
         "test.status" => (&["path"], &["checks", "capacity"]),
         "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
+        "storage.scan" => (
+            &["idempotency_key", "root", "repository_id"],
+            &["job_id", "state"],
+        ),
+        "storage.revalidate" => (
+            &["artifact_id", "expected_revision", "idempotency_key"],
+            &["job_id", "state"],
+        ),
+        "storage.job.status" => (
+            &["job_id"],
+            &["job_id", "state", "receipts", "scan_progress", "recovery"],
+        ),
         "storage.lease.set" => (
             &["artifact_ids", "lease_id", "duration_seconds"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
@@ -308,6 +326,19 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ] {
             if progress.get(field).is_none() {
                 return Err(format!("missing RefreshProgress.{field} in {name}"));
+            }
+        }
+    }
+    if name == "storage.job.status" {
+        let progress = &observed["outputSchema"]["$defs"]["ScanProgress"]["properties"];
+        for field in [
+            "phase",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
+        ] {
+            if progress.get(field).is_none() {
+                return Err(format!("missing ScanProgress.{field} in {name}"));
             }
         }
     }
@@ -354,6 +385,9 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "test.capacity.preview",
     "test.capacity.get",
     "test.status",
+    "storage.scan",
+    "storage.revalidate",
+    "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
     "storage.cleanup.plan",
@@ -501,6 +535,8 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "storage.scan" | "storage.revalidate" => ("inputSchema", "idempotency_key"),
+                "storage.job.status" => ("outputSchema", "scan_progress"),
                 "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
@@ -516,6 +552,13 @@ mod tests {
             assert!(check_recovery_schema(name, &schema).is_err());
         }
         for required in [
+            "storage.scan",
+            "storage.revalidate",
+            "storage.job.status",
+            "scan_progress",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
             "storage.lease.set",
             "storage.lease.release",
             "artifact_revalidation_in_progress",
@@ -537,6 +580,21 @@ mod tests {
                     .unwrap_err()
                     .contains(required)
             );
+        }
+        for field in [
+            "phase",
+            "steps_completed",
+            "last_success_at_ms",
+            "retry_reason",
+        ] {
+            let name = "storage.job.status";
+            let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
+            schema["outputSchema"]["$defs"]["ScanProgress"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            assert!(check_recovery_schema(name, &schema).is_err());
         }
         for required in WORKFLOW_TERMS {
             let changed = normalized.replace(required, "removed workflow guarantee");
