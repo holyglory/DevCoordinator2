@@ -158,6 +158,10 @@ pub fn validate_dev_coordinator_contract(
             "artifact_storage_claimed",
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
+            "project.checkout.remove.job",
+            "fully_removed",
+            "receipt_id",
+            "space_change",
             "project.refresh",
             "project.job.status",
             "refresh_progress",
@@ -226,11 +230,6 @@ pub fn validate_dev_coordinator_contract(
 fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
     let expected = devcoordinator2_api::operation_schema(name)
         .ok_or_else(|| format!("unknown recovery operation {name}"))?;
-    if *observed != expected {
-        return Err(format!(
-            "installed recovery schema differs from candidate source for {name}"
-        ));
-    }
     let (inputs, outputs): (&[&str], &[&str]) = match name {
         "test.start" | "test.retry" => (
             &[
@@ -296,6 +295,9 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ),
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
+        "project.checkout.remove.job" => {
+            (&["project_id", "job_id"], &["job", "targets", "plan_id"])
+        }
         "project.refresh" => (
             &["project_id", "include_remote", "idempotency_key"],
             &["job_id", "state", "error", "refresh_progress"],
@@ -310,6 +312,26 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         for field in fields {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
+            }
+        }
+    }
+    if name == "project.checkout.remove.job" {
+        let defs = &observed["outputSchema"]["$defs"];
+        for (definition, fields) in [
+            (
+                "CheckoutResult",
+                &["worktree_id", "fully_removed", "receipt_id"][..],
+            ),
+            ("Job", &["receipts", "reclaimed_bytes"][..]),
+            (
+                "ItemReceipt",
+                &["artifact_id", "status", "code", "space_change"][..],
+            ),
+        ] {
+            for field in fields {
+                if defs[definition]["properties"].get(*field).is_none() {
+                    return Err(format!("missing {definition}.{field} in {name}"));
+                }
             }
         }
     }
@@ -376,6 +398,12 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             }
         }
     }
+    // Name a missing field before reporting other installed schema differences.
+    if *observed != expected {
+        return Err(format!(
+            "installed recovery schema differs from candidate source for {name}"
+        ));
+    }
     Ok(())
 }
 
@@ -392,6 +420,7 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.lease.release",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
+    "project.checkout.remove.job",
     "project.refresh",
     "project.job.status",
 ];
@@ -541,6 +570,7 @@ mod tests {
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
+                "project.checkout.remove.job" => ("outputSchema", "targets"),
                 "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
                 _ => ("inputSchema", "atomic"),
             };
@@ -549,7 +579,18 @@ mod tests {
                 .unwrap()
                 .remove(field)
                 .unwrap();
-            assert!(check_recovery_schema(name, &schema).is_err());
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains(field)
+            );
+            let mut other = devcoordinator2_api::operation_schema(name).unwrap();
+            other["description"] = json!("changed description");
+            assert!(
+                check_recovery_schema(name, &other)
+                    .unwrap_err()
+                    .contains("differs")
+            );
         }
         for required in [
             "storage.scan",
@@ -573,6 +614,10 @@ mod tests {
             "queue_position",
             "wait_ms",
             "binding_digest",
+            "project.checkout.remove.job",
+            "fully_removed",
+            "receipt_id",
+            "space_change",
         ] {
             std::fs::write(&contract_path, normalized.replace(required, "omitted")).unwrap();
             assert!(
@@ -581,20 +626,30 @@ mod tests {
                     .contains(required)
             );
         }
-        for field in [
-            "phase",
-            "steps_completed",
-            "last_success_at_ms",
-            "retry_reason",
+        for (name, definition, field) in [
+            ("storage.job.status", "ScanProgress", "phase"),
+            ("storage.job.status", "ScanProgress", "steps_completed"),
+            ("storage.job.status", "ScanProgress", "last_success_at_ms"),
+            ("storage.job.status", "ScanProgress", "retry_reason"),
+            (
+                "project.checkout.remove.job",
+                "CheckoutResult",
+                "fully_removed",
+            ),
+            ("project.checkout.remove.job", "Job", "receipts"),
+            ("project.checkout.remove.job", "ItemReceipt", "space_change"),
         ] {
-            let name = "storage.job.status";
             let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
-            schema["outputSchema"]["$defs"]["ScanProgress"]["properties"]
+            schema["outputSchema"]["$defs"][definition]["properties"]
                 .as_object_mut()
                 .unwrap()
                 .remove(field)
                 .unwrap();
-            assert!(check_recovery_schema(name, &schema).is_err());
+            assert!(
+                check_recovery_schema(name, &schema)
+                    .unwrap_err()
+                    .contains(field)
+            );
         }
         for required in WORKFLOW_TERMS {
             let changed = normalized.replace(required, "removed workflow guarantee");

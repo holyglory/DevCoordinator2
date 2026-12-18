@@ -10,6 +10,7 @@ use crate::storage::lifecycle::{
 };
 use devcoordinator2_api::project::cleanup::CheckoutEffect;
 
+mod batch;
 mod committed_sources;
 mod interrupted_logs;
 mod retired_database_descriptor;
@@ -39,13 +40,26 @@ struct GitState {
 }
 
 impl GitState {
+    fn verify_aliases(&self, reviewed: Option<&CheckoutMember>) -> Result<(), ProtocolError> {
+        if let Some(expected) = reviewed.and_then(|member| member.aliases.as_ref())
+            && self
+                .member
+                .as_ref()
+                .and_then(|member| member.aliases.as_ref())
+                != Some(expected)
+        {
+            return Err(blocked("checkout_git_changed"));
+        }
+        Ok(())
+    }
+
     fn verify(
         &self,
         fingerprint: &str,
         proof: Option<&LinkedCheckoutProof>,
     ) -> Result<(), ProtocolError> {
-        // Independent clones, multi-copy removals and plans issued before
-        // scoped proofs were introduced retain their exact comparison.
+        // Independent clones, ordinary batch observations and plans issued
+        // before scoped proofs were introduced retain their exact comparison.
         let Some(expected) = proof else {
             return if self.fingerprint == fingerprint {
                 Ok(())
@@ -199,7 +213,8 @@ impl GitProbe {
                 ]
                 | [
                     "for-each-ref",
-                    "--format=%(refname)%00%(objectname)",
+                    "--format=%(refname)%00%(objectname)"
+                        | "--format=%(refname)%00%(objectname)%00%(symref)",
                     "refs/"
                 ]
                 | ["stash", "list", "--format=%H"]
@@ -449,9 +464,34 @@ impl HostBackend {
         let Some(mut state) = state else {
             return Ok(None);
         };
-        state.source_scope.manual_losses = std::mem::take(&mut cursor.manual_losses);
         let before = cursor.before.as_ref().expect("checkout git observed");
-        state.verify(&before.fingerprint, before.linked_proof.as_ref())?;
+        state.verify_aliases(before.member.as_ref())?;
+        if let Some(expected) = before
+            .member
+            .as_ref()
+            .and_then(|member| member.batch.as_ref())
+        {
+            // Reuse the current slice and its command cache. If ancestry
+            // needs another permit the original content proof stays intact.
+            let member = state
+                .member
+                .as_mut()
+                .ok_or_else(|| blocked("checkout_git_changed"))?;
+            match batch::verify(
+                expected,
+                member.batch.as_ref(),
+                &binding.path,
+                context,
+                Some(&mut cursor.git_after),
+            ) {
+                Err(error) if error.message == GIT_PENDING => return Ok(None),
+                result => result?,
+            }
+            member.advanced_during_review = before.fingerprint != state.fingerprint;
+        } else {
+            state.verify(&before.fingerprint, before.linked_proof.as_ref())?;
+        }
+        state.source_scope.manual_losses = std::mem::take(&mut cursor.manual_losses);
         let snapshot = cursor.content.take().expect("checkout content observed");
         let identity = fs::identity(&binding.path)?;
         if identity != (snapshot.measurement.device, snapshot.measurement.inode) {
@@ -730,7 +770,26 @@ impl HostBackend {
         if state.independent != target.independent {
             return Err(blocked("checkout_git_changed"));
         }
-        state.verify(&target.git_fingerprint, target.linked_proof.as_ref())?;
+        state.verify_aliases(target.member.as_ref())?;
+        if context.checkout_peer_advances
+            && let Some(expected) = target
+                .member
+                .as_ref()
+                .and_then(|member| member.batch.as_ref())
+        {
+            batch::verify(
+                expected,
+                state
+                    .member
+                    .as_ref()
+                    .and_then(|member| member.batch.as_ref()),
+                &binding.path,
+                context,
+                None,
+            )?;
+        } else {
+            state.verify(&target.git_fingerprint, target.linked_proof.as_ref())?;
+        }
         let snapshot =
             fs::checkout_snapshot_with_sources(&binding.path, state.source_scope.clone())?;
         if snapshot.fingerprint != target.observed.content_fingerprint {
@@ -757,10 +816,13 @@ impl HostBackend {
         target: &BoundCheckout,
         context: &Context,
         job_id: &str,
+        attempted: &mut bool,
     ) -> Result<(), ProtocolError> {
         let started = context
             .checkout_sampled_at
             .ok_or_else(|| blocked("plan_expired"))?;
+        #[cfg(test)]
+        checkout_step(target, CheckoutStep::FinalCheck);
         let sources = self.validate_checkout_source_scope(record, target, context)?;
         let running = self
             .database
@@ -791,7 +853,10 @@ impl HostBackend {
             &target.binding.path,
             (target.device, target.inode),
             &sources,
+            attempted,
         )?;
+        #[cfg(test)]
+        checkout_step(target, CheckoutStep::FilesRemoved);
         if !target.independent {
             let path = target
                 .binding
@@ -949,6 +1014,12 @@ fn git_state(
     }
 }
 
+struct ReviewedRoster {
+    exact: Vec<u8>,
+    member: CheckoutMember,
+    batch: Option<batch::Roster>,
+}
+
 /// Bind each NUL-delimited Git worktree record, its observed directory
 /// identity and the order of the records. At execution only a
 /// committed removal in this same job may supply an absent record. Reinserting
@@ -957,11 +1028,15 @@ fn reviewed_roster(
     path: &Path,
     mut listing: &[u8],
     context: &Context,
-) -> Result<(Vec<u8>, CheckoutMember), ProtocolError> {
+) -> Result<ReviewedRoster, ProtocolError> {
     use std::os::unix::ffi::OsStrExt;
     let mut paths = BTreeSet::new();
     let mut rows = Vec::new();
     let mut selected = None;
+    let mut batch = context
+        .checkout_selection
+        .contains(path)
+        .then(batch::Roster::default);
     while !listing.is_empty() {
         let end = listing
             .windows(2)
@@ -981,8 +1056,8 @@ fn reviewed_roster(
         }
         let identity = fs::identity(member).ok();
         // Another checked-out branch may advance during a long review.
-        // Preserve its branch name, locks, path and identity. Detached
-        // siblings and every member of a batch retain their exact HEAD.
+        // Preserve the single-checkout proof and the original exact batch
+        // comparison. The optional batch proof is collected separately.
         let digest = if context.checkout_selection.is_empty()
             && member != path
             && row
@@ -1004,7 +1079,18 @@ fn reviewed_roster(
             selected = Some(CheckoutMember {
                 position: rows.len(),
                 digest: digest.clone(),
+                aliases: None,
+                batch: None,
+                advanced_during_review: false,
             });
+        }
+        if let Some(batch) = &mut batch {
+            batch.push(
+                row,
+                identity,
+                !context.checkout_selection.contains(member),
+                &digest,
+            )?;
         }
         rows.push(digest);
     }
@@ -1030,9 +1116,16 @@ fn reviewed_roster(
             return Err(blocked("checkout_git_changed"));
         }
         rows.insert(position, digest.clone());
+        if let Some(batch) = &mut batch {
+            batch.rows.insert(position, digest.clone());
+        }
     }
     let selected = selected.ok_or_else(|| blocked("worktree_membership_changed"))?;
-    Ok((json(&rows)?.into_bytes(), selected))
+    Ok(ReviewedRoster {
+        exact: json(&rows)?.into_bytes(),
+        member: selected,
+        batch,
+    })
 }
 
 fn git_state_probed(
@@ -1194,16 +1287,17 @@ fn git_state_probed(
         && context.checkout_selection.is_empty()
         && context.checkout_removals.len() <= 1
     {
-        Some(reviewed_roster(path, &membership, context)?.0)
+        Some(reviewed_roster(path, &membership, context)?.exact)
     } else {
         None
     };
-    let (membership, member) = if !independent && context.checkout_selection.contains(path) {
-        let (roster, member) = reviewed_roster(path, &membership, context)?;
-        (roster, Some(member))
-    } else {
-        (membership, None)
-    };
+    let (membership, mut member, mut batch) =
+        if !independent && context.checkout_selection.contains(path) {
+            let roster = reviewed_roster(path, &membership, context)?;
+            (roster.exact, Some(roster.member), roster.batch)
+        } else {
+            (membership, None, None)
+        };
     let status = probe.observed(
         path,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -1275,12 +1369,23 @@ fn git_state_probed(
         path,
         &[
             "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
+            if batch.is_some() {
+                "--format=%(refname)%00%(objectname)%00%(symref)"
+            } else {
+                "--format=%(refname)%00%(objectname)"
+            },
             "refs/",
         ],
         context,
         "checkout_refs_unverified",
     )?;
+    let refs = match batch.as_mut() {
+        Some(batch) => batch.bind_aliases(&refs)?,
+        None => refs,
+    };
+    if let (Some(member), Some(batch)) = (&mut member, &batch) {
+        member.aliases = Some(batch.alias_digest()?);
+    }
     let mut local = Vec::new();
     for row in refs
         .split(|byte| *byte == b'\n')
@@ -1479,7 +1584,7 @@ fn git_state_probed(
         source_scope.manual_losses.insert("masked_tracked_files");
     }
     source_scope.opaque_log_owner = opaque_log_owner;
-    let linked_proof = if let Some(roster) = linked_roster {
+    let private_state = |roster: &[u8]| -> Result<LinkedCheckoutProof, ProtocolError> {
         // Preserve the selected local, tracking and remote refs exactly.
         // Every other tip still participates in the reachability checks
         // above. Losing the last recovery root changes the proof.
@@ -1498,7 +1603,7 @@ fn git_state_probed(
                 })
                 .collect::<Vec<_>>()
         });
-        Some(LinkedCheckoutProof {
+        Ok(LinkedCheckoutProof {
             head: hash(
                 json(&(
                     &branch,
@@ -1528,9 +1633,26 @@ fn git_state_probed(
                 .as_bytes(),
             ),
         })
-    } else {
-        None
     };
+    let linked_proof = linked_roster.as_deref().map(private_state).transpose()?;
+    if let (Some(member), Some(batch)) = (&mut member, batch)
+        && context.checkout_peer_advances
+        && remote_recoverable
+        && !dirty
+        && !locked
+    {
+        member.batch = batch.proof(
+            &local,
+            remote.as_deref(),
+            branch.as_deref(),
+            upstream.as_deref(),
+            |roster| {
+                Ok(hash(
+                    json(&(private_state(roster)?, published, hash(&flags)))?.as_bytes(),
+                ))
+            },
+        )?;
+    }
     let fingerprint = hash(
         json(&(
             branch.clone(),

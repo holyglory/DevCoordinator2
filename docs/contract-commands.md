@@ -885,6 +885,12 @@ journey. The typed registry is the schema authority:
   prerequisites. These terminal replies have `retryable: false` and
   `waitable: false`. They preserve the original error and item results.
   Missing or inconsistent plan references can leave guidance absent.
+  For `project.checkout.remove.job`, match each `targets[].worktree_id` to
+  the reviewed copy. Use that target's current `fully_removed` and
+  `receipt_id` for branch retirement. A final Git refusal before any unlink
+  produces a `blocked` item with its reason and no `space_change`. Earlier
+  removals keep their receipts. Inspect a `partial` item for effects before
+  preparing a new review.
 
 Mutations require the current revision where specified. Plans expire after
 five minutes. Changed identities, active consumers, policy changes, protected

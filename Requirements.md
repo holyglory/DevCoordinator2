@@ -321,6 +321,17 @@ not contradict them.
   receipt and path. Recheck the relevant Git registration and path before
   accepting a removal as proof for branch retirement. A recreated directory
   or registration invalidates that target's proof.
+  When a final Git check refuses a checkout before the first unlink, report
+  the item as blocked with the specific reason and no space change. Preserve
+  earlier receipts and distinguish a refused item from an attempted removal
+  that may have left partial changes.
+  For a loss-free, non-atomic local batch of linked checkouts with the same
+  caller, allow verified forward changes to existing branches of retained
+  worktrees and their corresponding Git refs during review and removal.
+  Verify full membership, symbolic destinations, selected contents, status,
+  locks, private history and recovery. Preserve the exact comparison for
+  legacy proofs, independent clones, explicit atomic groups and requests
+  with possible loss. Never count a selected sibling as a recovery source.
 - **REQ-CLEANUP-03** (2026-12-17) A trusted local operator can finish a
   previously interrupted keep-data retirement of a stopped private process
   after verifying its handover. For a detached runtime with a single
