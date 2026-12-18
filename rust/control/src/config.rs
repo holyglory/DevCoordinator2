@@ -521,7 +521,7 @@ fn read_private_json<T: for<'de> Deserialize<'de>>(
     read_private_json_mode(path, label, false)
 }
 
-fn read_private_json_mode<T: for<'de> Deserialize<'de>>(
+pub(crate) fn read_private_json_mode<T: for<'de> Deserialize<'de>>(
     path: &Path,
     label: &str,
     require_root_private: bool,
@@ -533,7 +533,7 @@ fn read_private_json_mode<T: for<'de> Deserialize<'de>>(
     }
     let descriptor = open(
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(|error| ConfigError::Io {

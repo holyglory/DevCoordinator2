@@ -316,6 +316,26 @@ capacity as fake dependency chains or add their own fixed worker budget. Use
 `test.capacity.get` and `test.capacity.set` (JSON `cap:null` restores Auto) when the owner asks to inspect, cap, or restore
 Auto admission. A lower cap delays new grants and never kills active work.
 
+For a waiting check or case, read its `admission` in `test.status`. Inspect
+`location`, `reason`, `queue_position` and `wait_ms`. Position describes
+arrival order within a queue. Eligibility and fair turns govern dispatch.
+The wait includes time before process start. Keep the existing request,
+continue independent work and wait through the supported completion path.
+Do not raise limits, stop another run or duplicate a collection to skip a wait.
+
+For a reviewed remote wrapper, use `test.capacity.preview` locally as the
+registered execution account before the first run. Give the intended start
+selection and the exact `check` to inspect. This read-only operation returns
+the binding, including `binding_digest`, without launching or approving a
+command. Only the host's private instance policy can grant remote admission.
+Review the command, destination, local cost and ownership within existing
+authority. Follow the [instance procedure](../../docs/instance-configuration.md#remote-test-coordination).
+Never infer a grant from a check name or accept a caller's host or role.
+Preserve the original remote attempt, evidence and cleanup. A local build
+stays in ordinary admission. A full local queue can still admit approved
+remote work within the separate coordination limits, shared administrator
+cap, host and resource locks, and pressure controls.
+
 The process is owned by its systemd unit, not by the agent that started or
 observes it. If an observer exits, query `test.status` or `test.list`, inspect
 `test.log.catalog`, and read one bounded case/stream tail before deciding the

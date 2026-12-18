@@ -105,6 +105,10 @@ pub fn validate_dev_coordinator_contract(
             "test.stop",
             "test.list",
             "test.capacity.*",
+            "test.capacity.preview",
+            "binding_digest",
+            "queue_position",
+            "wait_ms",
             "test.log.catalog",
             "test.log.tail",
             "test.log.search",
@@ -235,6 +239,25 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "config_diagnostics",
             ],
         ),
+        "test.capacity.preview" => (
+            &[
+                "path", "check", "test", "targets", "checks", "cases", "tier",
+            ],
+            &[
+                "uid",
+                "gid",
+                "repository_id",
+                "worktree_id",
+                "test",
+                "check",
+                "requested_tier",
+                "source_digest",
+                "config_digest",
+                "binding_digest",
+            ],
+        ),
+        "test.status" => (&["path"], &["checks", "capacity"]),
+        "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         _ => return Err(format!("unexpected recovery operation {name}")),
@@ -246,12 +269,49 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             }
         }
     }
+    if name == "test.capacity.preview" {
+        let input = &observed["inputSchema"];
+        if input["additionalProperties"] != false
+            || ["host", "role", "uid", "gid", "binding_digest"]
+                .iter()
+                .any(|field| input["properties"].get(*field).is_some())
+        {
+            return Err("capacity preview must not accept caller-supplied authority".into());
+        }
+    }
+    if name == "test.status" {
+        let defs = &observed["outputSchema"]["$defs"];
+        for (definition, fields) in [
+            ("CheckProjection", &["admission"][..]),
+            ("CaseProjection", &["admission"][..]),
+            (
+                "CheckAdmission",
+                &[
+                    "location",
+                    "host",
+                    "role",
+                    "reason",
+                    "queue_position",
+                    "wait_ms",
+                ][..],
+            ),
+        ] {
+            for field in fields {
+                if defs[definition]["properties"].get(*field).is_none() {
+                    return Err(format!("missing {definition}.{field} in test.status"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
 const RECOVERY_OPERATIONS: &[&str] = &[
     "test.start",
     "test.retry",
+    "test.capacity.preview",
+    "test.capacity.get",
+    "test.status",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
 ];
@@ -393,15 +453,32 @@ mod tests {
         for name in RECOVERY_OPERATIONS {
             let mut schema = devcoordinator2_api::operation_schema(name).unwrap();
             check_recovery_schema(name, &schema).unwrap();
-            let inputs = schema["inputSchema"]["properties"].as_object_mut().unwrap();
-            inputs
-                .remove(if name.starts_with("test.") {
-                    "replace_run_id"
-                } else {
-                    "atomic"
-                })
+            let (side, field) = match *name {
+                "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "test.capacity.preview" => ("outputSchema", "binding_digest"),
+                "test.capacity.get" => ("outputSchema", "remote"),
+                "test.status" => ("outputSchema", "checks"),
+                _ => ("inputSchema", "atomic"),
+            };
+            schema[side]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
                 .unwrap();
             assert!(check_recovery_schema(name, &schema).is_err());
+        }
+        for required in [
+            "test.capacity.preview",
+            "queue_position",
+            "wait_ms",
+            "binding_digest",
+        ] {
+            std::fs::write(&contract_path, normalized.replace(required, "omitted")).unwrap();
+            assert!(
+                validate_dev_coordinator_contract(temporary.path(), &help)
+                    .unwrap_err()
+                    .contains(required)
+            );
         }
         for required in WORKFLOW_TERMS {
             let changed = normalized.replace(required, "removed workflow guarantee");

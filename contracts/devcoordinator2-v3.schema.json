@@ -25491,6 +25491,237 @@
         "routes": [
           {
             "dispatch": "protocol",
+            "route": "call test.capacity.preview"
+          }
+        ]
+      },
+      "description": "Compute one local check's exact review binding without launching a test or changing capacity.",
+      "inputSchema": {
+        "$defs": {
+          "ValidationTier": {
+            "enum": [
+              "development",
+              "pre-merge",
+              "release"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Inspect a single check in the proposed start selection. The host chooses\nthe scheduling policy separately. This operation grants no capacity.",
+        "properties": {
+          "cases": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "check": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "checks": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "targets": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "test": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tier": {
+            "$ref": "#/$defs/ValidationTier",
+            "default": "release"
+          }
+        },
+        "required": [
+          "path",
+          "check"
+        ],
+        "title": "PreviewTestCapacity",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "ValidationTier": {
+                "enum": [
+                  "development",
+                  "pre-merge",
+                  "release"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Inspect a single check in the proposed start selection. The host chooses\nthe scheduling policy separately. This operation grants no capacity.",
+            "properties": {
+              "cases": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "check": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "checks": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "targets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "test": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tier": {
+                "$ref": "#/$defs/ValidationTier",
+                "default": "release"
+              }
+            },
+            "required": [
+              "path",
+              "check"
+            ],
+            "title": "PreviewTestCapacity",
+            "type": "object"
+          },
+          "name": "test_capacity_preview",
+          "transform": "identity"
+        }
+      ],
+      "name": "test.capacity.preview",
+      "outputSchema": {
+        "$defs": {
+          "ValidationTier": {
+            "enum": [
+              "development",
+              "pre-merge",
+              "release"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "binding_digest": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "config_digest": {
+            "type": "string"
+          },
+          "gid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "requested_tier": {
+            "$ref": "#/$defs/ValidationTier"
+          },
+          "source_digest": {
+            "type": "string"
+          },
+          "test": {
+            "type": "string"
+          },
+          "uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worktree_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uid",
+          "gid",
+          "repository_id",
+          "worktree_id",
+          "test",
+          "check",
+          "requested_tier",
+          "source_digest",
+          "config_digest",
+          "binding_digest"
+        ],
+        "title": "TestCapacityBinding",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": true,
+        "passiveWait": false,
+        "responseTimeoutSeconds": null
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
             "route": "call test.container.create"
           }
         ]
@@ -28232,6 +28463,17 @@
               "paused": {
                 "type": "boolean"
               },
+              "remote": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemoteCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Coordinated remote work is included in active and waiting totals."
+              },
               "waiting": {
                 "format": "uint32",
                 "minimum": 0,
@@ -28321,6 +28563,27 @@
             ],
             "type": "object"
           },
+          "CapacityLocation": {
+            "enum": [
+              "local",
+              "remote"
+            ],
+            "type": "string"
+          },
+          "CapacityWaitReason": {
+            "enum": [
+              "local_capacity",
+              "administrator_cap",
+              "remote_host",
+              "coordination_capacity",
+              "resource_conflict",
+              "verifying",
+              "memory_emergency",
+              "sustained_pressure",
+              "fair_turn"
+            ],
+            "type": "string"
+          },
           "CasePhaseReport": {
             "additionalProperties": false,
             "properties": {
@@ -28353,6 +28616,16 @@
           "CaseProjection": {
             "additionalProperties": false,
             "properties": {
+              "admission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CheckAdmission"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "duration_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -28399,6 +28672,65 @@
             ],
             "type": "object"
           },
+          "CheckAdmission": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "location": {
+                "$ref": "#/$defs/CapacityLocation"
+              },
+              "queue_position": {
+                "description": "One-based order among requests in this queue. Eligibility and fair\nturns can change the order in which requests receive permits.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CapacityWaitReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemoteRole"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "wait_ms": {
+                "description": "Monotonic time since the oldest currently waiting request was queued.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "location"
+            ],
+            "type": "object"
+          },
           "CheckPhase": {
             "enum": [
               "setup",
@@ -28414,6 +28746,16 @@
           "CheckProjection": {
             "additionalProperties": false,
             "properties": {
+              "admission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CheckAdmission"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "artifacts": {
                 "items": {
                   "$ref": "#/$defs/ArtifactReceipt"
@@ -29124,6 +29466,57 @@
               "complete",
               "selected",
               "retry"
+            ],
+            "type": "string"
+          },
+          "RemoteCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "collecting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "collection_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "executing": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "execution_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_collection": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_execution": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "execution_limit",
+              "collection_limit",
+              "executing",
+              "collecting",
+              "waiting_for_execution",
+              "waiting_for_collection"
+            ],
+            "type": "object"
+          },
+          "RemoteRole": {
+            "enum": [
+              "execute",
+              "collect"
             ],
             "type": "string"
           },
@@ -30140,6 +30533,17 @@
               "paused": {
                 "type": "boolean"
               },
+              "remote": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemoteCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Coordinated remote work is included in active and waiting totals."
+              },
               "waiting": {
                 "format": "uint32",
                 "minimum": 0,
@@ -30229,6 +30633,27 @@
             ],
             "type": "object"
           },
+          "CapacityLocation": {
+            "enum": [
+              "local",
+              "remote"
+            ],
+            "type": "string"
+          },
+          "CapacityWaitReason": {
+            "enum": [
+              "local_capacity",
+              "administrator_cap",
+              "remote_host",
+              "coordination_capacity",
+              "resource_conflict",
+              "verifying",
+              "memory_emergency",
+              "sustained_pressure",
+              "fair_turn"
+            ],
+            "type": "string"
+          },
           "CasePhaseReport": {
             "additionalProperties": false,
             "properties": {
@@ -30261,6 +30686,16 @@
           "CaseProjection": {
             "additionalProperties": false,
             "properties": {
+              "admission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CheckAdmission"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "duration_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -30307,6 +30742,65 @@
             ],
             "type": "object"
           },
+          "CheckAdmission": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "location": {
+                "$ref": "#/$defs/CapacityLocation"
+              },
+              "queue_position": {
+                "description": "One-based order among requests in this queue. Eligibility and fair\nturns can change the order in which requests receive permits.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CapacityWaitReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemoteRole"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "wait_ms": {
+                "description": "Monotonic time since the oldest currently waiting request was queued.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "location"
+            ],
+            "type": "object"
+          },
           "CheckPhase": {
             "enum": [
               "setup",
@@ -30322,6 +30816,16 @@
           "CheckProjection": {
             "additionalProperties": false,
             "properties": {
+              "admission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CheckAdmission"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "artifacts": {
                 "items": {
                   "$ref": "#/$defs/ArtifactReceipt"
@@ -31032,6 +31536,57 @@
               "complete",
               "selected",
               "retry"
+            ],
+            "type": "string"
+          },
+          "RemoteCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "collecting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "collection_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "executing": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "execution_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_collection": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_execution": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "execution_limit",
+              "collection_limit",
+              "executing",
+              "collecting",
+              "waiting_for_execution",
+              "waiting_for_collection"
+            ],
+            "type": "object"
+          },
+          "RemoteRole": {
+            "enum": [
+              "execute",
+              "collect"
             ],
             "type": "string"
           },
@@ -41133,6 +41688,17 @@
               "paused": {
                 "type": "boolean"
               },
+              "remote": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemoteCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Coordinated remote work is included in active and waiting totals."
+              },
               "waiting": {
                 "format": "uint32",
                 "minimum": 0,
@@ -41222,6 +41788,27 @@
             ],
             "type": "object"
           },
+          "CapacityLocation": {
+            "enum": [
+              "local",
+              "remote"
+            ],
+            "type": "string"
+          },
+          "CapacityWaitReason": {
+            "enum": [
+              "local_capacity",
+              "administrator_cap",
+              "remote_host",
+              "coordination_capacity",
+              "resource_conflict",
+              "verifying",
+              "memory_emergency",
+              "sustained_pressure",
+              "fair_turn"
+            ],
+            "type": "string"
+          },
           "CasePhaseReport": {
             "additionalProperties": false,
             "properties": {
@@ -41254,6 +41841,16 @@
           "CaseProjection": {
             "additionalProperties": false,
             "properties": {
+              "admission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CheckAdmission"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "duration_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -41300,6 +41897,65 @@
             ],
             "type": "object"
           },
+          "CheckAdmission": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "location": {
+                "$ref": "#/$defs/CapacityLocation"
+              },
+              "queue_position": {
+                "description": "One-based order among requests in this queue. Eligibility and fair\nturns can change the order in which requests receive permits.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CapacityWaitReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemoteRole"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "wait_ms": {
+                "description": "Monotonic time since the oldest currently waiting request was queued.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "location"
+            ],
+            "type": "object"
+          },
           "CheckPhase": {
             "enum": [
               "setup",
@@ -41315,6 +41971,16 @@
           "CheckProjection": {
             "additionalProperties": false,
             "properties": {
+              "admission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CheckAdmission"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "artifacts": {
                 "items": {
                   "$ref": "#/$defs/ArtifactReceipt"
@@ -42049,6 +42715,57 @@
               "complete",
               "selected",
               "retry"
+            ],
+            "type": "string"
+          },
+          "RemoteCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "collecting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "collection_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "executing": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "execution_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_collection": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_execution": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "execution_limit",
+              "collection_limit",
+              "executing",
+              "collecting",
+              "waiting_for_execution",
+              "waiting_for_collection"
+            ],
+            "type": "object"
+          },
+          "RemoteRole": {
+            "enum": [
+              "execute",
+              "collect"
             ],
             "type": "string"
           },
@@ -42793,6 +43510,50 @@
               "new_capacity"
             ],
             "type": "object"
+          },
+          "RemoteCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "collecting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "collection_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "executing": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "execution_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_collection": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_execution": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "execution_limit",
+              "collection_limit",
+              "executing",
+              "collecting",
+              "waiting_for_execution",
+              "waiting_for_collection"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -42833,6 +43594,17 @@
           },
           "paused": {
             "type": "boolean"
+          },
+          "remote": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RemoteCapacity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coordinated remote work is included in active and waiting totals."
           },
           "waiting": {
             "format": "uint32",
@@ -43024,6 +43796,50 @@
               "new_capacity"
             ],
             "type": "object"
+          },
+          "RemoteCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "collecting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "collection_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "executing": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "execution_limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_collection": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_for_execution": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "execution_limit",
+              "collection_limit",
+              "executing",
+              "collecting",
+              "waiting_for_execution",
+              "waiting_for_collection"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -43064,6 +43880,17 @@
           },
           "paused": {
             "type": "boolean"
+          },
+          "remote": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RemoteCapacity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coordinated remote work is included in active and waiting totals."
           },
           "waiting": {
             "format": "uint32",

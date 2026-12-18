@@ -1,14 +1,16 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use crate::ExecutorError;
+use crate::{ExecutorError, protocol::ExecutionPlan};
 
 const BROKER_SCHEMA: u8 = 1;
 const MAX_BROKER_MESSAGE_BYTES: usize = 8192;
@@ -197,6 +199,7 @@ impl PermitProvider for LocalPermitProvider {
 #[derive(Clone, Debug)]
 pub struct UnixPermitProvider {
     socket: PathBuf,
+    plan_digest: Option<String>,
 }
 
 impl UnixPermitProvider {
@@ -207,7 +210,26 @@ impl UnixPermitProvider {
                 "capacity broker socket must be an absolute path",
             ));
         }
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            plan_digest: None,
+        })
+    }
+
+    /// A consistency check on this private channel, never authority.
+    pub fn with_plan(
+        mut self,
+        plan: &ExecutionPlan,
+        environment: &BTreeMap<String, String>,
+    ) -> Self {
+        self.plan_digest = Some(Self::digest(plan, environment));
+        self
+    }
+
+    pub fn digest(plan: &ExecutionPlan, environment: &BTreeMap<String, String>) -> String {
+        let bytes = serde_json::to_vec(&("governed-executor-v1", plan, environment))
+            .expect("validated executor inputs are serializable");
+        crate::evidence::lower_hex(&Sha256::digest(bytes))
     }
 
     pub fn socket(&self) -> &Path {
@@ -222,6 +244,8 @@ struct AcquireRequest<'a> {
     action: &'static str,
     run_id: &'a str,
     leaf_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_digest: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -286,6 +310,7 @@ impl PermitProvider for UnixPermitProvider {
                 action: "reserve",
                 run_id: run,
                 leaf_id: check,
+                plan_digest: self.plan_digest.as_deref(),
             };
             let mut payload =
                 serde_json::to_vec(&request).map_err(|e| ExecutorError::new(e.to_string()))?;
@@ -319,6 +344,7 @@ impl PermitProvider for UnixPermitProvider {
                 action: "acquire",
                 run_id: &request.run_id,
                 leaf_id: &request.leaf_id,
+                plan_digest: self.plan_digest.as_deref(),
             };
             let mut payload = serde_json::to_vec(&acquire).map_err(|error| {
                 ExecutorError::new(format!("cannot encode capacity request: {error}"))

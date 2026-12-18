@@ -901,6 +901,7 @@ operation_catalog! {
     ServerList, "server.list", "List exact systemd-supervised local listener registrations.", READ_SERVER_ADMIN, Protocol, [], params::ServerList, results::ServerList;
     ServerStop, "server.stop", "Mark one systemd-supervised listener registration as stopping.", REVERSIBLE_SERVER_ADMIN, Protocol, [], params::ServerStop, results::ServerRow;
     TestStart, "test.start", "Start the selected checks or attach to matching active coverage. Replacement requires the exact active run ID.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_start"], params::StartTest, results::TestStarted, Finite;
+    TestCapacityPreview, "test.capacity.preview", "Compute one local check's exact review binding without launching a test or changing capacity.", READ_REPOSITORY_ADMIN, Protocol, ["test_capacity_preview"], params::PreviewTestCapacity, results::TestCapacityBinding, Finite;
     TestContainerCreate, "test.container.create", "Create one daemon-owned temporary container for a running governed check.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_create"], test_containers::ContainerCreate, test_containers::ContainerOperationResult;
     TestContainerStart, "test.container.start", "Start one exact daemon-owned temporary test container.", DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_container_start"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
     TestContainerInspect, "test.container.inspect", "Inspect one exact daemon-owned temporary test container.", READ_REPOSITORY_ADMIN, Protocol, ["test_container_inspect"], test_containers::ContainerReference, test_containers::ContainerOperationResult;
@@ -1396,9 +1397,10 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 236);
-        assert_eq!(tools.len(), 206);
+        assert_eq!(OPERATIONS.len(), 237);
+        assert_eq!(tools.len(), 207);
         for (name, policy) in [
+            ("test.capacity.preview", READ_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
             ("agent.hub.key.revoke", DESTRUCTIVE_SERVER_ADMIN),
         ] {

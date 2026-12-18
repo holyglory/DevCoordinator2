@@ -144,6 +144,8 @@ mod directory_revalidation;
 mod expired_fixture;
 #[path = "root_acceptance/project_runtime.rs"]
 mod project_runtime;
+#[path = "root_acceptance/remote_capacity.rs"]
+mod remote_capacity;
 #[path = "root_acceptance/request_responsiveness.rs"]
 mod request_responsiveness;
 #[path = "root_acceptance/storage.rs"]
@@ -290,6 +292,10 @@ impl World {
             .env("DEVCOORDINATOR2_INSTANCE_ENV", "/nonexistent")
             .env("DEVCOORDINATOR2_PORT_RANGE", &self.harness.port_range)
             .env("DEVCOORDINATOR2_COMPOSE_ENV_ALLOWLIST_FILE", &self.policy);
+        let remote_policy = self.base.join("remote-capacity.json");
+        if remote_policy.is_file() {
+            command.env("DEVCOORDINATOR2_REMOTE_TEST_CAPACITY_FILE", remote_policy);
+        }
         if let Some(temporary) = std::env::var_os("TMPDIR") {
             command.env("TMPDIR", temporary);
         }
@@ -7644,6 +7650,10 @@ fn cases() -> Vec<Case> {
         (
             "composed_runs_respect_resources_without_blocking_independent_targets",
             case_composed_runs_respect_resources_without_blocking_independent_targets,
+        ),
+        (
+            "remote_capacity_keeps_local_limits_and_collects_under_load",
+            remote_capacity::under_load,
         ),
         (
             "deployment_events_follow_successful_owned_mutations",

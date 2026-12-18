@@ -1,0 +1,373 @@
+//! The native systemd scenario proves a real approval. Exercise transitions
+//! that require deterministic pressure samples, a frozen verifier, forged
+//! Unix clients and exact disconnect timing here.
+
+use super::*;
+use crate::capacity::remote::RemoteRun;
+use devcoordinator2_api::results::RemoteRole::{Collect, Execute};
+use std::os::unix::fs::MetadataExt;
+
+struct Client {
+    socket: UnixStream,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Client {
+    async fn submit(broker: &CapacityBroker, check: &str, digest: Option<&str>) -> Self {
+        let (mut socket, peer) = UnixStream::pair().unwrap();
+        let server = broker.clone();
+        let server = tokio::spawn(async move { server.serve_connection(peer).await });
+        let mut json = serde_json::json!({
+            "schema":1,"action":"acquire","run_id":"verified","leaf_id":check,
+        });
+        if let Some(value) = digest {
+            json["plan_digest"] = value.into();
+        }
+        let mut bytes = serde_json::to_vec(&json).unwrap();
+        bytes.push(b'\n');
+        socket.write_all(&bytes).await.unwrap();
+        Self { socket, server }
+    }
+
+    async fn accepted(broker: &CapacityBroker, check: &str) -> Self {
+        Self::submit(broker, check, Some(&"a".repeat(64))).await
+    }
+
+    async fn status(&mut self, expected: &str) {
+        let response = timeout(Duration::from_secs(3), read_line(&mut self.socket))
+            .await
+            .unwrap()
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(result["status"], expected);
+        assert!(result.get("role").is_none() && result.get("host").is_none());
+    }
+
+    async fn disconnect(self) {
+        drop(self.socket);
+        timeout(Duration::from_secs(3), self.server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+async fn wait_for(broker: &CapacityBroker, predicate: impl Fn(&State) -> bool) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let notified = broker.inner.notify.notified();
+            if predicate(&broker.state().unwrap()) {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("expected broker transition");
+}
+
+async fn verification_started(
+    reads: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    check: &str,
+) {
+    let observed = timeout(Duration::from_secs(3), reads.recv()).await.unwrap();
+    assert_eq!(observed.as_deref(), Some(check));
+}
+
+fn register(
+    broker: &CapacityBroker,
+    verify: impl Fn(&str, u32, &AtomicBool) -> Decision + Send + Sync + 'static,
+) {
+    let exe = std::fs::metadata("/proc/self/exe").unwrap();
+    let uid = rustix::process::getuid().as_raw();
+    broker.register_run("verified", uid).unwrap();
+    broker
+        .register_remote_run(
+            "verified",
+            RemoteRun::new(
+                [
+                    ("one", 1, Execute),
+                    ("two", 2, Execute),
+                    ("three", 3, Execute),
+                    ("same-host", 1, Collect),
+                    ("other", 4, Collect),
+                    ("next", 5, Collect),
+                    ("invalid", 6, Collect),
+                    ("withdrawn", 7, Collect),
+                ]
+                .into_iter()
+                .map(|(check, host, role)| (check.to_owned(), Route { host, role }))
+                .collect(),
+                rustix::process::getgid().as_raw(),
+                (exe.dev(), exe.ino()),
+                "a".repeat(64),
+                Arc::new(verify),
+            ),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn separate_coordination_limits_share_the_cap_pressure_ownership_and_fair_turns() {
+    let root = tempdir().unwrap();
+    let clock = Arc::new(ManualMonotonic::new());
+    let broker = make_broker(
+        Database::open(root.path().join("db")).unwrap(),
+        root.path().join("capacity.sock"),
+        clock.clone(),
+    );
+    register(&broker, |check, pid, _| {
+        assert_eq!(pid, std::process::id());
+        match check {
+            "invalid" => Decision::Deny,
+            "withdrawn" => Decision::Ordinary,
+            _ => Decision::Approved,
+        }
+    });
+    let uid = rustix::process::getuid().as_raw();
+    broker.register_run("build", uid).unwrap();
+    let mut builds = (0..8)
+        .map(|_| claim_native(&broker, broker.enqueue("build", "compile", uid).unwrap()))
+        .collect::<Vec<_>>();
+    let local = broker.enqueue("build", "local", uid).unwrap();
+    for digest in [None, Some("b".repeat(64))] {
+        let mut forged = Client::submit(&broker, "one", digest.as_deref()).await;
+        forged.status("denied").await;
+        forged.disconnect().await;
+    }
+    let mut invalid = Client::accepted(&broker, "invalid").await;
+    invalid.status("denied").await;
+    invalid.disconnect().await;
+    broker.set_cap(Some(10), "fixture").unwrap();
+    let mut first = Client::accepted(&broker, "one").await;
+    first.status("granted").await;
+    let mut same = Client::accepted(&broker, "same-host").await;
+    wait_for(&broker, |state| state.waiting() == 2).await;
+    let mut second = Client::accepted(&broker, "two").await;
+    second.status("granted").await;
+    let mut third = Client::accepted(&broker, "three").await;
+    let mut other = Client::accepted(&broker, "other").await;
+    wait_for(&broker, |state| state.waiting() == 4).await;
+    let cap = broker.snapshot().unwrap();
+    assert_eq!(
+        (cap.active, cap.waiting, cap.effective_capacity),
+        (10, 4, 8)
+    );
+    let remote = cap.remote.unwrap();
+    assert_eq!(
+        (
+            remote.executing,
+            remote.waiting_for_execution,
+            remote.waiting_for_collection
+        ),
+        (2, 1, 2)
+    );
+    broker.set_cap(None, "fixture").unwrap();
+    other.status("granted").await;
+    let closed = Client::accepted(&broker, "next").await;
+    wait_for(&broker, |state| state.waiting() == 4).await;
+    closed.disconnect().await;
+    let snapshot = broker.snapshot().unwrap();
+    assert_eq!((snapshot.active, snapshot.waiting), (11, 3));
+    assert_eq!(snapshot.remote.unwrap().collecting, 1);
+    // Saturation on a remote host cannot block a different host's
+    // collection, and accepting it must not admit another local build.
+    assert!(matches!(
+        broker.take_outcome(local).unwrap(),
+        Some(PendingOutcome::Waiting)
+    ));
+    for _ in 0..4 {
+        broker.record_sample(Some(99.), Some(40.));
+    }
+    assert!(broker.snapshot().unwrap().paused);
+    first.disconnect().await;
+    other.disconnect().await;
+    assert_eq!(broker.snapshot().unwrap().active, 9);
+    broker.record_sample(Some(30.), Some(40.));
+    assert!(broker.snapshot().unwrap().paused);
+    broker.record_sample(Some(30.), Some(40.));
+    third.status("granted").await;
+    same.status("granted").await;
+    let mut replay = Client::accepted(&broker, "one").await;
+    replay.status("denied").await;
+    replay.disconnect().await;
+    broker.set_cap(Some(1), "fixture").unwrap();
+    assert_eq!(
+        broker.snapshot().unwrap().active,
+        11,
+        "lowering a cap cannot kill owners"
+    );
+    third.disconnect().await;
+    second.disconnect().await;
+    same.disconnect().await;
+    let mut withdrawn = Client::accepted(&broker, "withdrawn").await;
+    wait_for(&broker, |state| state.waiting() == 2).await;
+    broker.record_sample(Some(25.), Some(91.));
+    broker.set_cap(None, "fixture").unwrap();
+    builds.pop();
+    assert_eq!(broker.snapshot().unwrap().active, 7);
+    broker.record_sample(Some(30.), Some(83.));
+    broker.record_sample(None, Some(83.));
+    broker.record_sample(Some(30.), Some(83.));
+    assert!(broker.snapshot().unwrap().paused);
+    broker.record_sample(Some(30.), Some(83.));
+    // A withdrawn authorization rejoins ordinary work. It cannot consume
+    // the local slot already due to an older contender.
+    wait_for(&broker, |state| {
+        state.local_waiting() == 1 && state.local_active() == 8
+    })
+    .await;
+    let local = claim_native(&broker, local);
+    drop(local);
+    withdrawn.status("granted").await;
+    assert_eq!(broker.snapshot().unwrap().remote.unwrap().collecting, 0);
+    broker.unregister_run("verified").unwrap();
+    withdrawn.disconnect().await;
+    drop(builds);
+    broker.unregister_run("build").unwrap();
+    let status = broker.snapshot().unwrap();
+    assert_eq!((status.active, status.waiting), (0, 0));
+    assert!(status.remote.is_none());
+}
+
+#[tokio::test]
+async fn remote_backlog_does_not_raise_auto_and_all_three_roles_rotate_under_a_cap() {
+    let root = tempdir().unwrap();
+    let clock = Arc::new(ManualMonotonic::new());
+    let broker = make_broker(
+        Database::open(root.path().join("db")).unwrap(),
+        root.path().join("capacity.sock"),
+        clock.clone(),
+    );
+    register(&broker, |_, _, _| Decision::Approved);
+    let mut first = Client::accepted(&broker, "one").await;
+    first.status("granted").await;
+    let mut second = Client::accepted(&broker, "two").await;
+    second.status("granted").await;
+    let mut collection = Client::accepted(&broker, "same-host").await;
+    let mut execution = Client::accepted(&broker, "three").await;
+    wait_for(&broker, |state| state.waiting() == 2).await;
+    for _ in 0..40 {
+        clock.advance(15);
+        broker.record_sample(Some(20.), Some(30.));
+    }
+    assert_eq!(broker.snapshot().unwrap().learned_capacity, 8);
+    let uid = rustix::process::getuid().as_raw();
+    broker.set_cap(Some(1), "fixture").unwrap();
+    broker.register_run("build", uid).unwrap();
+    let a = broker.enqueue("build", "first", uid).unwrap();
+    let b = broker.enqueue("build", "second", uid).unwrap();
+    first.disconnect().await;
+    second.disconnect().await;
+    let turn = claim_native(&broker, a);
+    drop(turn);
+    collection.status("granted").await;
+    assert!(matches!(
+        broker.take_outcome(b).unwrap(),
+        Some(PendingOutcome::Waiting)
+    ));
+    collection.disconnect().await;
+    execution.status("granted").await;
+    assert!(matches!(
+        broker.take_outcome(b).unwrap(),
+        Some(PendingOutcome::Waiting)
+    ));
+    execution.disconnect().await;
+    drop(claim_native(&broker, b));
+    broker.unregister_run("verified").unwrap();
+    broker.unregister_run("build").unwrap();
+    let status = broker.snapshot().unwrap();
+    assert_eq!((status.active, status.waiting), (0, 0));
+}
+
+#[tokio::test]
+async fn cancellation_or_a_new_cap_while_checking_cannot_commit_a_stale_grant() {
+    let root = tempdir().unwrap();
+    let broker = make_broker(
+        Database::open(root.path().join("db")).unwrap(),
+        root.path().join("capacity.sock"),
+        Arc::new(ManualMonotonic::new()),
+    );
+    let (observed, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let (release, latch) = std::sync::mpsc::channel();
+    let latch = Mutex::new(latch);
+    register(&broker, move |check, _, _| {
+        observed.send(check.to_owned()).unwrap();
+        latch
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Decision::Approved
+    });
+    let uid = rustix::process::getuid().as_raw();
+    broker.register_run("build", uid).unwrap();
+    let held = claim_native(&broker, broker.enqueue("build", "compile", uid).unwrap());
+    let mut client = Client::accepted(&broker, "other").await;
+    verification_started(&mut reads, "other").await;
+    // The blocking verifier never holds the state lock.
+    let cap = broker.set_cap(Some(1), "fixture").unwrap();
+    assert_eq!((cap.active, cap.waiting), (1, 1));
+    release.send(()).unwrap();
+    wait_for(&broker, |state| state.remote.queued.len() == 1).await;
+    drop(held);
+    verification_started(&mut reads, "other").await;
+    release.send(()).unwrap();
+    client.status("granted").await;
+    client.disconnect().await;
+
+    let closed = Client::accepted(&broker, "one").await;
+    verification_started(&mut reads, "one").await;
+    closed.disconnect().await;
+    assert_eq!(broker.snapshot().unwrap().waiting, 0);
+    release.send(()).unwrap();
+    let mut cancelled = Client::accepted(&broker, "two").await;
+    verification_started(&mut reads, "two").await;
+    broker.unregister_run("verified").unwrap();
+    cancelled.status("denied").await;
+    cancelled.disconnect().await;
+    release.send(()).unwrap();
+    let snapshot = broker.snapshot().unwrap();
+    assert_eq!((snapshot.waiting, snapshot.active), (0, 0));
+    broker.unregister_run("build").unwrap();
+
+    // An outstanding source check cannot hold an executor open while
+    // shutdown is draining the broker.
+    let (observed, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let (release, latch) = std::sync::mpsc::channel();
+    let latch = Mutex::new(latch);
+    let (observed_cancel, cancellation) = tokio::sync::oneshot::channel();
+    let observed_cancel = Mutex::new(Some(observed_cancel));
+    register(&broker, move |check, _, cancelled| {
+        observed.send(check.to_owned()).unwrap();
+        latch
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        observed_cancel
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(cancelled.load(Ordering::Acquire))
+            .unwrap();
+        Decision::Approved
+    });
+    let mut during_stop = Client::accepted(&broker, "one").await;
+    verification_started(&mut reads, "one").await;
+    broker.stop();
+    during_stop.status("denied").await;
+    during_stop.disconnect().await;
+    release.send(()).unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), cancellation)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let state = broker.state().unwrap();
+    assert_eq!((state.waiting(), state.active.len()), (0, 0));
+    assert!(state.remote.runs.is_empty());
+}
