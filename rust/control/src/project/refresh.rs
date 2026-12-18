@@ -1,5 +1,6 @@
 //! Resumable refresh units run only on the existing Coordinator maintenance lane.
 use super::*;
+mod installer;
 use crate::maintenance::{Budget, JobResult, JobStatus};
 use crate::repository::{GIT_AUDIT_OUTPUT_LIMIT, run_git_arguments, run_git_arguments_complete};
 use std::{
@@ -16,6 +17,7 @@ const MAX_COMMITS: usize = 200;
 const CHECKOUT_BATCH: usize = 16;
 const CHECKOUT_SLICE: Duration = Duration::from_millis(500);
 const HEAD_CHANGED: &str = "checkout head changed during inspection";
+const ABSENT_FROM_GIT: &str = "checkout is absent from Git inventory";
 const PARTIAL_REFRESH: &str =
     "Source refresh incomplete. Retry project.refresh with a new request key";
 // The live index only narrows candidates. Recheck the complete owner and
@@ -152,6 +154,9 @@ impl Pending {
     // Shared logical sources must not disclose a sibling clone's identifiers.
     fn fail(&mut self, source: Option<&str>, target: &str, stage: &str, error: &ProtocolError) {
         let recovery = match error.code {
+            _ if stage == "installer source inspection" => {
+                "Verify the private source with the installer and retain it"
+            }
             ErrorCode::PermissionDenied if stage.starts_with("GitHub") => "Check GitHub access",
             ErrorCode::PermissionDenied => "Check owner access",
             ErrorCode::ConfigurationConflict if error.message == HEAD_CHANGED => {
@@ -535,7 +540,7 @@ impl ProjectService {
                 decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
                 if row.role=="primary"{row.protection_reasons.push("primary checkout".into());}
                 row.can_remove=false;
-                persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
+                self.persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
                 if row.role=="primary"{c.execute("UPDATE project_sources SET primary_checkout_id=$3 WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source,wid])?;}
             }
             // Immutable deployment copies are ordinary directories and may
@@ -554,12 +559,20 @@ impl ProjectService {
                 row.relative_path=relative;row.root_kind=kind;row.head=Some(head);row.revision+=1;
                 decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
                 row.can_remove=false;
-                persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
+                self.persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
                 seen.insert(wid);
             }
             // Preserve registered and metadata-only checkouts missing from Git's list.
             let existing=c.prepare("SELECT worktree_id,record_json::text FROM project_checkouts WHERE project_id=$1 AND physical_repository_id=$2 LIMIT 4097")?.query_map(params![p.project,physical.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
-            for (wid,raw) in existing {if !seen.contains(&wid){let mut row:api::Checkout=from_json(&raw)?;decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;row.protection_reasons.retain(|r|r!="checkout is absent from Git inventory");row.protection_reasons.push("checkout is absent from Git inventory".into());row.can_remove=false;row.revision+=1;persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;}}
+            for (wid,raw) in existing {
+                if seen.contains(&wid) { continue; }
+                let mut row:api::Checkout=from_json(&raw)?;
+                decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
+                row.protection_reasons.push(ABSENT_FROM_GIT.into());
+                row.can_remove=false;
+                row.revision+=1;
+                self.persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
+            }
             c.execute("UPDATE project_sources SET refresh_state='local' WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source])?;
             observed(c,&p.project,&p.actor,&now)?;Ok(())
         }).map_err(database_error)?;
@@ -646,8 +659,19 @@ impl ProjectService {
                 .ok_or_else(|| invalid("checkout path is unavailable"))?,
         );
         let retrying = p.cursor.retry_checkout.take().as_deref() == Some(&row.worktree_id);
+        let installer_source = self.installer_path(&path);
+        let mut historical = false;
         row.exists = None;
         let inspection = (|| -> Result<Option<bool>, ProtocolError> {
+            if installer_source {
+                // Only a no-follow walk can establish the private directory's
+                // presence. Keep existence unknown on an invalid binding.
+                historical = self
+                    .inspect_pin(physical, &row, &path)
+                    .ok_or_else(|| invalid("installer source identity is unavailable"))?;
+                row.exists = Some(true);
+                return Ok(None);
+            }
             row.exists = Some(match std::fs::metadata(&path) {
                 Ok(metadata) => metadata.is_dir(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -734,7 +758,11 @@ impl ProjectService {
                 p.fail(
                     Some(&physical.source),
                     &format!("{} checkout {}", physical.id, row.worktree_id),
-                    "inspection",
+                    if installer_source {
+                        "installer source inspection"
+                    } else {
+                        "inspection"
+                    },
                     &error,
                 );
                 None
@@ -746,12 +774,17 @@ impl ProjectService {
                 && r != "checkout is missing"
                 && r != "checkout inspection unavailable"
                 && r != "checkout storage inspection unavailable"
+                && r != "detached or unresolved checkout"
+                && r != installer::HISTORY
         });
+        if historical {
+            row.protection_reasons.push(installer::HISTORY.into());
+        }
         if unavailable {
             row.protection_reasons
                 .push("checkout inspection unavailable".into());
         }
-        if row.dirty != Some(false) && !row.immutable_generation {
+        if !installer_source && row.dirty != Some(false) && !row.immutable_generation {
             row.protection_reasons.push(
                 if row.exists == Some(false) {
                     "checkout is missing"
@@ -763,7 +796,10 @@ impl ProjectService {
                 .into(),
             );
         }
-        if (row.head.is_none() || row.branch_name.is_none()) && !row.immutable_generation {
+        if !installer_source
+            && (row.head.is_none() || row.branch_name.is_none())
+            && !row.immutable_generation
+        {
             row.protection_reasons
                 .push("detached or unresolved checkout".into());
         }
@@ -776,6 +812,7 @@ impl ProjectService {
         let now = timestamp();
         let roots = self.root_inputs(&p.project)?;
         if !unavailable
+            && !installer_source
             && let Err(error) =
                 self.attach_storage(&p.project, &p.id, physical, &mut row, &roots, &now, budget)
         {
@@ -790,7 +827,8 @@ impl ProjectService {
             row.protection_reasons
                 .push("checkout storage inspection unavailable".into());
         }
-        if unavailable {
+        // Private copies are deliberately not traversed or measured as developer storage.
+        if unavailable || installer_source {
             row.source_bytes = None;
             row.build_bytes = None;
             row.local_bytes = None;
@@ -800,10 +838,10 @@ impl ProjectService {
         }
         self.database
             .transaction(|c| {
-                if unavailable {
+                if unavailable || installer_source {
                     c.execute("UPDATE project_storage SET allocated_bytes=NULL,measured_at=NULL WHERE project_id=$1 AND worktree_id=$2",params![p.project,row.worktree_id])?;
                 }
-                persist_checkout(c, &p.project, &physical.id, &row, &now, &p.actor)?;
+                self.persist_checkout(c, &p.project, &physical.id, &row, &now, &p.actor)?;
                 observed(c, &p.project, &p.actor, &now)
             })
             .map_err(database_error)?;
@@ -1713,44 +1751,65 @@ fn load_checkout(
     let raw=c.query_row("SELECT record_json::text FROM project_checkouts WHERE project_id=$1 AND worktree_id=$2 FOR UPDATE",params![project,id],|r|r.get::<_,String>(0)).optional()?;
     raw.as_deref().map(from_json).transpose()
 }
-pub(super) fn persist_checkout(
-    c: &Connection,
-    project: &str,
-    physical: &str,
-    row: &api::Checkout,
-    now: &str,
-    actor: &str,
-) -> Result<(), DatabaseError> {
-    let mut row = row.clone();
-    if let Some(current) = load_checkout(c, project, &row.worktree_id)? {
-        row.intent = current.intent;
-        row.outcome = current.outcome;
-        row.owner = current.owner;
-        row.next_action = current.next_action;
-        row.task_id = current.task_id;
-        if !row.immutable_generation {
-            row.lifecycle = current.lifecycle.clone();
+impl ProjectService {
+    pub(super) fn persist_checkout(
+        &self,
+        c: &Connection,
+        project: &str,
+        physical: &str,
+        row: &api::Checkout,
+        now: &str,
+        actor: &str,
+    ) -> Result<(), DatabaseError> {
+        let mut row = row.clone();
+        let reserved = row
+            .absolute_path
+            .as_deref()
+            .is_some_and(|p| self.installer_path(Path::new(p)));
+        if reserved {
+            row.can_remove = false;
+            if row.role != "primary" {
+                row.role = "deployment".into();
+            }
+            row.protection_reasons.push(installer::HOLD.into());
         }
-        if current.role == "primary" || (row.role != "deployment" && current.role != "deployment") {
-            row.role = current.role.clone();
+        // Historical rows are carried forward across passes. Drop repeated
+        // reasons from previous scans while preserving every distinct hold.
+        let mut reasons = BTreeSet::new();
+        row.protection_reasons.retain(|r| reasons.insert(r.clone()));
+        if let Some(current) = load_checkout(c, project, &row.worktree_id)? {
+            row.intent = current.intent;
+            row.outcome = current.outcome;
+            row.owner = current.owner;
+            row.next_action = current.next_action;
+            row.task_id = current.task_id;
+            if !row.immutable_generation {
+                row.lifecycle = current.lifecycle.clone();
+            }
+            if current.role == "primary"
+                || (row.role != "deployment" && current.role != "deployment")
+            {
+                row.role = current.role.clone();
+            }
+            row.revision = current.revision.saturating_add(u32::from(
+                row.role != current.role || row.lifecycle != current.lifecycle,
+            ));
         }
-        row.revision = current.revision.saturating_add(u32::from(
-            row.role != current.role || row.lifecycle != current.lifecycle,
-        ));
+        let protected = if row.role == "primary" {
+            Some("primary")
+        } else if reserved
+            || row
+                .deployment_references
+                .iter()
+                .any(|r| r.kind != "historical")
+        {
+            Some("deployment")
+        } else {
+            None
+        };
+        c.execute("INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,protected_role,branch_id,branch_name,head,dirty,exists_on_disk,lifecycle,revision,record_json,observed_at,updated_at,updated_by,registration_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$16,$17,$18) ON CONFLICT(project_id,worktree_id) DO UPDATE SET role=excluded.role,protected_role=excluded.protected_role,branch_id=excluded.branch_id,branch_name=excluded.branch_name,head=excluded.head,dirty=excluded.dirty,exists_on_disk=excluded.exists_on_disk,lifecycle=excluded.lifecycle,revision=excluded.revision,record_json=excluded.record_json,observed_at=excluded.observed_at,updated_at=excluded.updated_at,updated_by=excluded.updated_by,registration_state=excluded.registration_state",params![project,row.worktree_id,row.repository_id,physical,row.absolute_path,row.role,protected,row.branch_id,row.branch_name,row.head,row.dirty,row.exists,row.lifecycle,row.revision,json(&row)?,now,actor,row.registration_state])?;
+        Ok(())
     }
-    let protected = if row.role == "primary" {
-        Some("primary")
-    } else if row
-        .deployment_references
-        .iter()
-        .any(|r| r.kind != "historical")
-    {
-        Some("deployment")
-    } else {
-        None
-    };
-    c.execute("INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,protected_role,branch_id,branch_name,head,dirty,exists_on_disk,lifecycle,revision,record_json,observed_at,updated_at,updated_by,registration_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$16,$17,$18) ON CONFLICT(project_id,worktree_id) DO UPDATE SET role=excluded.role,protected_role=excluded.protected_role,branch_id=excluded.branch_id,branch_name=excluded.branch_name,head=excluded.head,dirty=excluded.dirty,exists_on_disk=excluded.exists_on_disk,lifecycle=excluded.lifecycle,revision=excluded.revision,record_json=excluded.record_json,observed_at=excluded.observed_at,updated_at=excluded.updated_at,updated_by=excluded.updated_by,registration_state=excluded.registration_state",params![project,row.worktree_id,row.repository_id,physical,row.absolute_path,row.role,protected,row.branch_id,row.branch_name,row.head,row.dirty,row.exists,row.lifecycle,row.revision,json(&row)?,now,actor,row.registration_state])?;
-    Ok(())
 }
 fn remote_call<T>(
     runtime: &tokio::runtime::Runtime,
