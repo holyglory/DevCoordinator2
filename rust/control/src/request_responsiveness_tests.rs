@@ -17,6 +17,8 @@ use crate::daemon::{App, DaemonEndpoint};
 use crate::database::{Database, Lane};
 use crate::test_state::{TestRunStore, initial_summary};
 
+mod agent_settings;
+
 const RUN: &str = "t20260904T000000Z-aabbcc";
 const RESPONSE_BOUND: Duration = Duration::from_secs(1);
 

@@ -109,6 +109,50 @@ fn register(
 }
 
 #[tokio::test]
+async fn local_socket_backlog_uses_idle_cores_without_losing_grants_to_a_cpu_spike() {
+    let root = tempdir().unwrap();
+    let clock = Arc::new(ManualMonotonic::new());
+    let db = Database::open(root.path().join("db")).unwrap();
+    let broker = make_broker(db.clone(), root.path().join("capacity.sock"), clock.clone());
+    broker.state().unwrap().learned = 2;
+    broker
+        .register_run("verified", rustix::process::getuid().as_raw())
+        .unwrap();
+    let mut clients = Vec::new();
+    for leaf in ["one", "two", "three", "four", "five"] {
+        clients.push(Client::submit(&broker, leaf, None).await);
+    }
+    wait_for(&broker, |state| state.local_waiting() == 3).await;
+    for _ in 0..2 {
+        clock.advance(15);
+        broker.record_sample(Some(40.), Some(30.));
+    }
+    let snapshot = broker.snapshot().unwrap();
+    assert_eq!((snapshot.active, snapshot.waiting), (4, 1));
+    for _ in 0..12 {
+        clock.advance(15);
+        broker.record_sample(Some(100.), Some(30.));
+        assert!(!broker.snapshot().unwrap().paused);
+    }
+    clock.advance(14);
+    broker.record_sample(Some(100.), Some(30.));
+    assert!(!broker.snapshot().unwrap().paused);
+    for _ in 0..2 {
+        clock.advance(15);
+        broker.record_sample(Some(96.), Some(30.));
+    }
+    let snapshot = broker.snapshot().unwrap();
+    assert_eq!((snapshot.active, snapshot.waiting), (5, 0));
+    for mut client in clients {
+        client.status("granted").await;
+        client.disconnect().await;
+    }
+    broker.unregister_run("verified").unwrap();
+    let restarted = make_broker(db, root.path().join("restart.sock"), clock);
+    assert_eq!(restarted.snapshot().unwrap().learned_capacity, 5);
+}
+
+#[tokio::test]
 async fn separate_coordination_limits_share_the_cap_pressure_ownership_and_fair_turns() {
     let root = tempdir().unwrap();
     let clock = Arc::new(ManualMonotonic::new());
@@ -177,7 +221,9 @@ async fn separate_coordination_limits_share_the_cap_pressure_ownership_and_fair_
         broker.take_outcome(local).unwrap(),
         Some(PendingOutcome::Waiting)
     ));
-    for _ in 0..4 {
+    broker.record_sample(Some(99.), Some(40.));
+    for _ in 0..12 {
+        clock.advance(15);
         broker.record_sample(Some(99.), Some(40.));
     }
     assert!(broker.snapshot().unwrap().paused);

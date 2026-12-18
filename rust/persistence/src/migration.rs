@@ -865,7 +865,12 @@ fn restore_identities(connection: &Connection, source: &SourceReport) -> Result<
 pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceipt> {
     // Durable scan checkpoints first appeared in PostgreSQL schema 42. A frozen
     // SQLite authority has no checkpoint rows to import.
-    const POSTGRES_SCAN_CHECKPOINTS: &[&str] = &[
+    const POSTGRES_ONLY_TABLES: &[&str] = &[
+        "agent_runtime_settings",
+        "agent_runtime_session",
+        "agent_runtime_notifications",
+        "telegram_agent_inbox",
+        "telegram_agent_routes",
         "storage_scan_passes",
         "storage_scan_pages",
         "storage_scan_roots",
@@ -887,7 +892,7 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
         if Instant::now()>=deadline{return Err(Error::Migration("offline migration deadline reached before copy".into()));}
         tx.query_row("SELECT pg_advisory_xact_lock(29162844963183703)",[],|_|Ok(()))?;
         let target_tables=assert_pristine(tx)?;
-        let known=target_tables.iter().map(String::as_str).filter(|table| !POSTGRES_SCAN_CHECKPOINTS.contains(table)).collect::<BTreeSet<_>>();
+        let known=target_tables.iter().map(String::as_str).filter(|table| !POSTGRES_ONLY_TABLES.contains(table)).collect::<BTreeSet<_>>();
         for table in &source_tables{if !known.contains(table.name.as_str()){return Err(Error::Migration(format!("source table {} has no reviewed target; refusing data loss",table.name)));}target_columns(tx,table)?;}
         let source_names=source_tables.iter().map(|t|t.name.as_str()).collect::<BTreeSet<_>>();
         for table in &known{if !matches!(*table,

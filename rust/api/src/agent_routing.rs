@@ -69,27 +69,26 @@ pub struct Settings {
     pub roles: Vec<Role>,
     pub rules: Vec<Rule>,
     pub capabilities: Capabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<Vec<RepositoryChoice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_repository_id: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SettingsGet {
-    pub scope: Scope,
-    #[serde(default)]
-    pub repository_id: Option<String>,
-    pub harness: ClientKind,
+pub struct RepositoryChoice {
+    pub repository_id: String,
+    pub display_name: String,
+    /// An existing profile is kept separate until its exact rules are cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent_override: bool,
+    /// The active source whose rules will apply after clearing this exception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repository_id: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsSave {
-    pub scope: Scope,
-    #[serde(default)]
-    pub repository_id: Option<String>,
-    pub harness: ClientKind,
-    pub expected_revision: u32,
-    pub rules: Vec<RuleInput>,
-}
+pub use crate::params::{AgentSettingsGet as SettingsGet, AgentSettingsSave as SettingsSave};
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

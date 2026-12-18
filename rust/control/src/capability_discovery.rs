@@ -21,12 +21,14 @@ pub(crate) fn discover(
     config: &Config,
     harness: ClientKind,
     now_ms: u64,
+    budget: Duration,
 ) -> Result<Capabilities, String> {
+    let deadline = Instant::now() + budget.min(DISCOVERY_TIMEOUT);
     let source = sources(config, harness)?
         .into_iter()
         .next()
         .ok_or_else(|| "source_unavailable".to_owned())?;
-    let output = run_source(&source, harness)?;
+    let output = run_source(&source, harness, deadline)?;
     if !output.status.success() || output.stdout_truncated {
         return Err("source_unavailable".to_owned());
     }
@@ -75,6 +77,7 @@ fn sources(config: &Config, harness: ClientKind) -> Result<Vec<AgentCapabilitySo
 fn run_source(
     source: &AgentCapabilitySource,
     harness: ClientKind,
+    deadline: Instant,
 ) -> Result<crate::usage::ProbeOutput, String> {
     if !source.executable.is_absolute() || !source.executable.is_file() {
         return Err("source_unavailable".to_owned());
@@ -127,11 +130,10 @@ fn run_source(
     if let (ClientKind::Codex, Some(codex_home)) = (harness, source.codex_home.as_ref()) {
         command.env("CODEX_HOME", codex_home);
     }
-    run_probe_with_limit(
-        command,
-        Instant::now() + DISCOVERY_TIMEOUT,
-        CAPABILITY_OUTPUT_BYTES,
-    )
+    if Instant::now() >= deadline {
+        return Err("source_unavailable".into());
+    }
+    run_probe_with_limit(command, deadline, CAPABILITY_OUTPUT_BYTES)
 }
 
 fn parse_codex(bytes: &[u8]) -> Result<ParsedCapabilities, String> {
@@ -147,7 +149,11 @@ fn parse_codex(bytes: &[u8]) -> Result<ParsedCapabilities, String> {
         if model.get("visibility").and_then(Value::as_str) != Some("list") {
             continue;
         }
-        let Some(slug) = model.get("slug").and_then(Value::as_str) else {
+        let Some(slug) = model
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|s| valid_slug(s))
+        else {
             continue;
         };
         let Some(levels) = model
@@ -159,6 +165,7 @@ fn parse_codex(bytes: &[u8]) -> Result<ParsedCapabilities, String> {
         for effort in levels
             .iter()
             .filter_map(|level| level.get("effort").and_then(Value::as_str))
+            .filter(|s| valid_slug(s) && s.len() <= 80)
         {
             model_ids.push(slug.to_owned());
             efforts.push(effort.to_owned());
@@ -233,6 +240,11 @@ fn normalize(
     if models.is_empty() || efforts.is_empty() || pairs.is_empty() {
         return Err("catalog_empty".to_owned());
     }
+    // Apply the same cardinality limits as agent.capabilities.report. A
+    // provider's larger stdout allowance is not a protocol response budget.
+    if models.len() > 256 || efforts.len() > 64 || pairs.len() > 512 {
+        return Err("catalog_too_large".to_owned());
+    }
     Ok((models, efforts, pairs))
 }
 
@@ -255,6 +267,8 @@ mod tests {
                 {"slug":"hidden","visibility":"hide","supported_reasoning_levels":[{"effort":"max"}]},
                 {"slug":"fixture-model","visibility":"list","supported_reasoning_levels":[{"effort":"high"},{"effort":"high"}]},
                 {"slug":"fixture-model","visibility":"list","supported_reasoning_levels":[{"effort":"max"}]},
+                {"slug":"/not/a/model","visibility":"list","supported_reasoning_levels":[{"effort":"max"}]},
+                {"slug":"fixture-model","visibility":"list","supported_reasoning_levels":[{"effort":"/not/an/effort"}]},
                 {"slug":"invalid","visibility":"list"}
             ]
         }"#;
@@ -273,6 +287,11 @@ mod tests {
             "catalog_empty"
         );
         assert_eq!(parse_codex(b"not json").unwrap_err(), "catalog_invalid");
+        let oversized = serde_json::json!({"models":(0..257).map(|id| serde_json::json!({
+            "slug":format!("model-{id}"),"visibility":"list",
+            "supported_reasoning_levels":[{"effort":"max"}]
+        })).collect::<Vec<_>>()});
+        assert!(parse_codex(&serde_json::to_vec(&oversized).unwrap()).is_err());
     }
 
     #[test]

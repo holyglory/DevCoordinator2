@@ -73,3 +73,48 @@ export function projectNavigationFormalConfig({root,base,projectId,repositoryId,
       layoutEffect:'One selected project and its genuinely empty Sketches collection exercise the selected navigation layout.'})),
     maxPageCount:states.length*viewports.length};
 }
+
+// The same isolated edge, real profile database and administrator session as
+// the project journey. The CLI-backed runner first saves a supported pair.
+export function agentSettingsFormalConfig({root,base,theme,playwrightModuleDir,cookie,sourceBinding}) {
+  const name = `agent-settings-${theme}`;
+  const viewports = [320,390,620,621,900,901,960,961,1050,1200,1201,1440,1487].map(width => ({
+    name:`w${width}`,width,height:width===1487?1058:width<620?844:930,colorScheme:theme,
+  }));
+  const files = ['index.html','bootstrap.mjs','app.js','navigation.js','project-shell.js','workspace.js',
+    'theme.js','i18n.mjs','i18n-core.mjs','locales/manifest.json','locales/en/common.json','locales/en/shell.json'];
+  const matrix = '.agent-role-table';
+  const ready = '.agent-settings-page:has(.agent-capability .agent-status.ok) [data-agent-role="backend_implementation"] [data-agent-model]:enabled';
+  const target = {
+    name,url:base+'#/admin?settings=agents',theme,sourceBinding,
+    journeys:[{id:'profile',name:'Review supported model and effort choices for each role',frequencyPercent:100,risk:'high'}],
+    primaryJourney:'profile',
+    regions:[{name:'Work role configuration',selector:'.agent-matrix',role:'primary-content',journey:'profile'},
+      {name:'Selected scope and harness',selector:'.agent-settings-controls',role:'supporting'}],
+    reviewInputs:[...files.map(file => ({path:`console/${file}`,kind:'ui-code'})),
+      ...['app.css','workspace.css','i18n.css'].map(file => ({path:`console/${file}`,kind:'style'})),
+      {path:'console/design-system.css',kind:'tokens'},{path:'console/icons/tabler',kind:'asset'}],
+    screenshotMasks:[{selector:'#who-email',reason:'The administrator identity is private.'}],
+    waitFor:{selector:ready,renderFrames:2,timeoutMs:10000},
+    geometryAssertions:[
+      {id:'settings-title',kind:'readable-heading',selector:'.agent-settings-heading h1'},
+      {id:'settings-word-wrap',kind:'no-character-wrapping',selector:'.agent-settings-heading h1'},
+      {id:'role-word-wrap',kind:'no-character-wrapping',selector:`${matrix} [data-agent-role="backend_implementation"] strong`},
+      {id:'role-id',kind:'readable-canonical-identifier',selector:`${matrix} [data-agent-role="backend_implementation"] small`},
+      {id:'roles-width',kind:'primary-content-width',selector:'.agent-matrix',minWidth:260},
+      {id:'settings-arrive',kind:'initial-viewport-placement',selector:'.agent-settings-controls'},
+      {id:'harness-clipping',kind:'clipping',selector:'#agent-harness'},
+      {id:'document-width',kind:'document-horizontal-overflow',selector:'html'},
+    ],
+    states:[{name:'repository', actions:[{action:'click',selector:'[data-agent-scope="repository"]'}],
+      waitFor:{selector:'.agent-settings-page:has(#agent-repository option:checked) .agent-capability .agent-status.ok',renderFrames:2,timeoutMs:10000},
+      continuation:{kind:'in-page',anchor:'#agent-repository',focusWithin:'#agent-repository',maxScrollDelta:8}}],
+  };
+  const states=['base','repository'];
+  return {repoRoot:root,playwrightModuleDir,cookies:[cookie],targets:[target],viewports,
+    requiredCoverage:states.flatMap(state=>viewports.map(({name:viewport,width})=>({target:name,state,viewport,width}))),
+    fixtureDataShapes:states.map(state=>({id:`${name}-${state}`,revision:'agent-settings-v1',target:name,route:new URL(base).pathname,state,
+      conditionalDom:[ready, `${matrix} [data-agent-role="small_corrections"]`,'#agent-save',...(state==='repository'?['#agent-repository']:[])],
+      layoutEffect:'All thirteen work roles use the saved global profile and a fresh catalog. The repository view has verified copies, distinct names and inherited rules.'})),
+    maxPageCount:states.length*viewports.length};
+}
