@@ -47,6 +47,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   project migration and installer workflow.
 - A dirty, stale, non-main, or non-fast-forward live checkout blocks service
   restart and readiness.
+- Follow an active project refresh by job ID. Use the published branch heads
+  as they arrive, verifying the exact repository and commit. Keep unknown
+  checkout and remote details unverified until their inspections succeed.
+  Resolve terminal failures before requesting another observation.
 - For managed cleanup, resolve current IDs and revisions from the registry.
   Use targeted revalidation for supported artifacts. A delay or unrelated
   revision can trigger a fresh review of the same safe action. Keep original

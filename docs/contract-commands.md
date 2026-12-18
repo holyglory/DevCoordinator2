@@ -545,6 +545,47 @@ Errors: `test_not_found`, `unit_stop_failed`.
 The reason is stored as `termination_reason` operational metadata and never
 changes cancellation into a test failure.
 
+## project.refresh | project.job.status
+
+Call `project.refresh` with `project_id`, a unique `idempotency_key` and
+optional `include_remote` (defaults to true). Set it to false for local Git
+and checkout observations. Follow the returned `job_id` and `project_id`
+with `project.job.status`. The same key returns the original job for the
+same actor and scope. Equivalent queued or running refreshes can share a job
+when the authorized physical repositories and remote option match. Retain
+that job ID across waits, including during automatic inspection recovery.
+
+Both operations can return `refresh_progress` on a refresh. It may be
+absent on older records and does not apply to commit or retirement jobs.
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | Next stage, one of `inventory`, `checkouts`, `retry`, `github_branches`, `github_pull_requests` or `complete`. Check the job state for success. |
+| `repositories_total` | Number of authorized physical repositories in the request. |
+| `inventories_processed` | Inventories attempted, including unavailable repositories. |
+| `checkouts_processed` | Inspections completed since progress recording began, including held and missing copies. |
+| `inspection_retries` | Deferred follow-up checks scheduled on this job. |
+| `incomplete` | At least one failure has been confirmed. A false value during execution does not guarantee success. |
+| `last_progress_at` | Time of the last saved step, including a GitHub page. Can be null before the first step. Polls do not advance it. |
+
+Local inventory has priority over per-copy inspection. Read the resulting
+heads with `project.status` or the scoped branch operations. Independently
+check the exact head, cleanliness and remote observation needed for your
+operation. An incomplete observation cannot establish cleanup eligibility.
+
+Each inspection batch yields after at most 16 rows, sooner at the worker
+budget or after a row reaches the 500 ms slice. The usual Git status allowance
+is three seconds. A timeout can schedule one further attempt of up to six
+seconds in a later turn, with fresh identity checks. An interrupted older job
+resumes at its saved position. Do not extrapolate a percentage or deadline
+from the counters.
+
+While the refresh runs, `error` stays empty. At a terminal `partial`
+result, read the first failure and the per-source observations. Successful
+sources retain their updates. Only a successful refresh advances the
+project's `refreshed_at`. Address the reported cause and use a new key for
+a new observation. Reusing the previous key retrieves its retained result.
+
 ## repository.register
 
 Args: `path` (required). Registration also happens implicitly on first
