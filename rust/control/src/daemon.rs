@@ -183,6 +183,18 @@ impl App {
         request: RequestEnvelope,
         peer: PeerCredentials,
     ) -> ResponseEnvelope {
+        self.dispatch_after(request, peer, Duration::ZERO).await
+    }
+
+    pub(crate) async fn dispatch_after(
+        &self,
+        request: RequestEnvelope,
+        peer: PeerCredentials,
+        age: Duration,
+    ) -> ResponseEnvelope {
+        use crate::storage::registration;
+        let registration_budget =
+            (request.operation == "storage.register").then(|| registration::Deadline::new(age));
         let id = request.id.clone();
         if self.installation_endpoint.as_ref().is_some_and(|path| {
             // Candidate reads support frozen-source comparisons. A path could
@@ -283,12 +295,36 @@ impl App {
         let params = request.params;
         let executor = Arc::clone(&self.executor);
         let observe_intake = operation == "test.admission.status";
-        let mut result = blocking_operation(move || {
+        let target = registration_budget.and_then(|_| registration::target(&params));
+        let operation_task = blocking_operation(move || {
             let _permit = permit;
             let _admission = admission;
-            executor.execute(&operation, params, &caller)
-        })
-        .await;
+            let execute = || executor.execute(&operation, params, &caller);
+            match registration_budget {
+                Some(deadline) => deadline.run(execute),
+                None => execute(),
+            }
+        });
+        let mut result = if let Some(deadline) = registration_budget {
+            // A blocked syscall may outlive the reply. Its worker keeps the
+            // permit and the earlier, non-renewable write deadline.
+            tokio::time::timeout_at(deadline.response_at(), operation_task)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::storage::unavailable(
+                        "registration_outcome_unconfirmed",
+                    ))
+                })
+                .map_err(|error| {
+                    if error.recovery.is_none() && error.code == ErrorCode::StorageUnavailable {
+                        registration::inspect(error, target)
+                    } else {
+                        error
+                    }
+                })
+        } else {
+            operation_task.await
+        };
         if observe_intake && let Ok(Value::Object(status)) = &mut result {
             status.insert(
                 "start_request_slots_available".into(),
@@ -512,10 +548,11 @@ impl DaemonEndpoint {
                 accepted = accepts.accept(&endpoint.listener) => {
                     let stream = accepted?;
                     if connections.len() >= 256 { drop(stream); continue; }
+                    let accepted_at = std::time::Instant::now();
                     let app = Arc::clone(&app);
                     let interruptions = observer_interrupt.subscribe();
                     connections.spawn(async move {
-                        if let Err(error) = serve_connection(stream, app, interruptions).await {
+                        if let Err(error) = serve_connection(stream, app, interruptions, accepted_at).await {
                             error!(%error, "connection failed");
                         }
                     });
@@ -553,6 +590,7 @@ async fn serve_connection(
     mut stream: UnixStream,
     app: Arc<App>,
     mut interruptions: watch::Receiver<bool>,
+    accepted_at: std::time::Instant,
 ) -> std::io::Result<()> {
     let mut observation = RequestObservation::new();
     let credentials = match stream.peer_cred() {
@@ -638,7 +676,10 @@ async fn serve_connection(
                         };
                         response
                     }
-                    Ok(None) => app.dispatch(request, peer).await,
+                    Ok(None) => {
+                        app.dispatch_after(request, peer, accepted_at.elapsed())
+                            .await
+                    }
                     Err(error) => ResponseEnvelope::failure(id, error),
                 }
             }

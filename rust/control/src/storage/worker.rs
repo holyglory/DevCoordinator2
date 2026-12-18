@@ -547,6 +547,25 @@ impl StorageService {
         repository: Option<&str>,
         shutdown: Shutdown<'_>,
     ) -> Result<Option<Context>, ProtocolError> {
+        self.collect_context(selected, repository, None, shutdown)
+    }
+
+    pub(super) fn context_for_artifact(
+        &self,
+        record: &super::Record,
+        repository: Option<&str>,
+    ) -> Result<Context, ProtocolError> {
+        self.collect_context(None, repository, Some(record), Shutdown::default())?
+            .ok_or_else(|| blocked("storage_worker_interrupted"))
+    }
+
+    fn collect_context(
+        &self,
+        selected: Option<&api::ScanRoot>,
+        repository: Option<&str>,
+        target: Option<&super::Record>,
+        shutdown: Shutdown<'_>,
+    ) -> Result<Option<Context>, ProtocolError> {
         if shutdown.requested() {
             return Ok(None);
         }
@@ -569,8 +588,19 @@ impl StorageService {
                 Ok(registered.path.clone())
             })
             .transpose()?;
-        let overlaps_root =
-            |path: &std::path::Path| root_path.as_ref().is_none_or(|root| root.starts_with(path));
+        // Keep every authority row, including conflicting registrations and
+        // retained holders. Restrict only the native probes. A linked checkout
+        // can be outside its repository's primary directory.
+        let paths = target.map(super::Record::related_paths);
+        let overlaps_root = |path: &std::path::Path| {
+            if let Some(paths) = &paths {
+                paths
+                    .iter()
+                    .any(|p| p.starts_with(path) || path.starts_with(p))
+            } else {
+                root_path.as_ref().is_none_or(|root| root.starts_with(path))
+            }
+        };
         let now = self.now_ms();
         let (repositories,worktrees,deployments,generations,source_origins,components,observed,containers,leases)=self.database.read(move|c|{
             let repositories={let mut q=c.prepare("SELECT repository_id,display_name,root_path,registered_by_uid FROM repositories ORDER BY repository_id")?;q.query_map([],|r|Ok(Repository {id:r.get(0)?,name:r.get(1)?,root:PathBuf::from(r.get::<_,String>(2)?),execution_uid:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?};
@@ -597,10 +627,12 @@ impl StorageService {
         };
         let reviewed = self.database.read(|connection| {
             let mut query = connection.prepare(
-                "SELECT record_json FROM storage_artifacts WHERE kind='worktree' AND removed_at_ms IS NULL AND jsonb_typeof(record_json->'ignored_review')='object' AND ($1::text IS NULL OR record_json#>>'{locator,path}'=$1 OR starts_with(record_json#>>'{locator,path}',$1||'/') OR starts_with($1,(record_json#>>'{locator,path}')||'/')) ORDER BY artifact_id LIMIT 1025",
+                "SELECT record_json FROM storage_artifacts WHERE kind='worktree' AND removed_at_ms IS NULL AND jsonb_typeof(record_json->'ignored_review')='object'
+                 AND ($2::text IS NULL OR projection_resource_key=$2)
+                 AND ($1::text IS NULL OR record_json#>>'{locator,path}'=$1 OR starts_with(record_json#>>'{locator,path}',$1||'/') OR starts_with($1,(record_json#>>'{locator,path}')||'/')) ORDER BY artifact_id LIMIT 1025",
             )?;
             Ok(query
-                .query_map(crate::database::params![root_path.as_ref().and_then(|p|p.to_str())], |row| row.get::<_, String>(0))?
+                .query_map(crate::database::params![root_path.as_ref().and_then(|p|p.to_str()),target.map(|r| r.resource_key.as_str())], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?)
         }).map_err(db_error)?;
         if reviewed.len() > 1024 {
@@ -612,13 +644,45 @@ impl StorageService {
                 context.ignored_reviews.insert(record.resource_key, review);
             }
         }
+        let mut owners = BTreeSet::new();
+        if let Some(target) = target {
+            owners.extend(repository);
+            owners.extend(target.artifact.repository_id.as_deref());
+            owners.extend(
+                context
+                    .registered_worktrees
+                    .keys()
+                    .filter(|(_, path)| overlaps_root(path))
+                    .map(|(id, _)| id.as_str()),
+            );
+            owners.extend(
+                context
+                    .roots
+                    .iter()
+                    .filter(|root| Some(&root.root.root_id) == target.artifact.group_id.as_ref())
+                    .filter_map(|root| root.root.repository_id.as_deref()),
+            );
+            if let super::Locator::Directory {
+                git_root: Some(main),
+                ..
+            } = &target.locator
+            {
+                owners.extend(
+                    context
+                        .repositories
+                        .iter()
+                        .filter(|r| &r.root == main)
+                        .map(|r| r.id.as_str()),
+                );
+            }
+        }
         // Git also knows linked worktrees that have never run a Coordinator
         // command. Inspect it under the registered repository owner's identity.
         for repository in context
             .repositories
             .clone()
             .into_iter()
-            .filter(|r| overlaps_root(&r.root))
+            .filter(|r| overlaps_root(&r.root) || owners.contains(r.id.as_str()))
         {
             if shutdown.requested() {
                 return Ok(None);
@@ -639,6 +703,7 @@ impl StorageService {
             } else {
                 context.git_worktree_gaps.insert(repository.id);
             }
+            super::registration::check_time()?;
         }
         let protected = self.database.read(|connection| {
             let mut query=connection.prepare("SELECT projection_resource_key,projection_ancestors FROM storage_artifacts WHERE removed_at_ms IS NULL AND projection_protected")?;
@@ -653,6 +718,24 @@ impl StorageService {
         let (age,depth)=self.database.read(|c|c.query_row("SELECT max_age_seconds,case_depth FROM test_log_retention_state WHERE singleton=1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).map_err(DatabaseError::from)).map_err(db_error)?;
         context.retention_age_seconds = age.max(1) as u64;
         context.retention_depth = depth.max(1) as u64;
+        // A live run can predate registration of a linked worktree. Check
+        // enclosing directories directly too, even when Git's main checkout
+        // has no known relationship to this target. Ambiguity stays in use.
+        if let Some(paths) = &paths
+            && target.is_some_and(|r| matches!(r.locator, super::Locator::Directory { .. }))
+        {
+            for path in paths
+                .iter()
+                .flat_map(|p| p.ancestors())
+                .collect::<BTreeSet<_>>()
+            {
+                if !context.worktrees.iter().any(|(_, p)| p == path)
+                    && !matches!(crate::test_logs::active_run_id(path), Ok(None))
+                {
+                    context.active_worktrees.push(path.to_owned());
+                }
+            }
+        }
         for (_, path) in context
             .worktrees
             .iter()
@@ -664,16 +747,20 @@ impl StorageService {
             if !matches!(crate::test_logs::active_run_id(path), Ok(None)) {
                 context.active_worktrees.push(path.clone());
             }
+            super::registration::check_time()?;
         }
         for (id, repo, name, source, spec, path, selected) in deployments {
             if shutdown.requested() {
                 return Ok(None);
             }
+            super::registration::check_time()?;
             // Stopped or failed deployments can still own the current and
             // rollback generations even if their source declaration changed.
-            // An unvisited deployment keeps its stored protections without opening its checkout.
+            // Docker image and project references have no directory scope.
+            // Check those declarations even outside this checkout.
+            let global = target.is_some_and(|r| matches!(r.locator, super::Locator::Docker { .. }));
             let current = selected
-                || !overlaps_root(&path)
+                || (!global && !overlaps_root(&path))
                 || crate::repository_config::list_deployment_names(&path)
                     .map(|names| names.contains(&name))
                     .unwrap_or(true);

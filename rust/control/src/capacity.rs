@@ -43,6 +43,9 @@ const SOLE_SLOT_TURN_SECONDS: f64 = 2.0;
 const MAX_OBSERVATION_GRANTS: usize = 128;
 pub const MIN_EPOCH_SECONDS: f64 = 600.0;
 const PRESSURE_PERCENT: f64 = 98.0;
+const CPU_PRESSURE_SECONDS: f64 = 180.0;
+// Allow normal sampling jitter, but never bridge a missed 15-second tick.
+const MAX_SAMPLE_GAP: f64 = SAMPLE_INTERVAL.as_secs_f64() * 1.5;
 const RECOVERY_PERCENT: f64 = 95.0;
 const UNDERUSED_PERCENT: f64 = 90.0;
 pub const MEMORY_EMERGENCY_PERCENT: f64 = 90.0;
@@ -210,7 +213,10 @@ struct State {
     stopping: bool,
     paused: bool,
     memory_emergency: bool,
-    cpu_pressure_streak: u8,
+    logical_cpus: usize,
+    last_sample: Option<f64>,
+    cpu_pressure_since: Option<f64>,
+    spare_cores: Option<u32>,
     memory_pressure_streak: u8,
     recovery_streak: u8,
     pending_decrease: bool,
@@ -512,7 +518,7 @@ impl CapacityBroker {
             inner: Arc::new(Inner {
                 database,
                 socket_path,
-                state: Mutex::new(State::new(learned, cap)),
+                state: Mutex::new(State::new(learned, cap, logical_cpus)),
                 notify: Notify::new(),
                 clock,
                 monotonic,
@@ -650,7 +656,7 @@ impl CapacityBroker {
             state.cleanup_deadlines.remove(run_id);
             state.active.retain(|_, permit| permit.run_id != run_id);
             state.finish_run(run_id, now);
-            let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
+            let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds, 0);
             state.grant_ready(self.inner.random.as_ref(), now)?;
             (adjustment, state.learned, state.cap)
         };
@@ -756,11 +762,12 @@ impl CapacityBroker {
     pub fn record_sample(&self, cpu_percent: Option<f64>, memory_percent: Option<f64>) {
         let now = self.inner.monotonic.seconds();
         let adjustment = if let Ok(mut state) = self.inner.state.lock() {
-            state.record_sample(
+            let growth = state.record_sample(
+                now,
                 bounded_percent(cpu_percent),
                 bounded_percent(memory_percent),
             );
-            let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
+            let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds, growth);
             if !state.paused {
                 let _ = state.grant_ready(self.inner.random.as_ref(), now);
             }
@@ -1273,7 +1280,7 @@ impl CapacityBroker {
         }
         state.finish_run(&pending.run_id, now);
         state.grant_ready(self.inner.random.as_ref(), now)?;
-        let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
+        let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds, 0);
         let learned = state.learned;
         let cap = state.cap;
         drop(state);
@@ -1304,7 +1311,7 @@ impl CapacityBroker {
             });
             state.finish_run(&permit.run_id, now);
             state.grant_available(self.inner.random.as_ref(), now, remaining)?;
-            let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds);
+            let adjustment = state.finish_epoch(now, self.inner.min_epoch_seconds, 0);
             (adjustment, state.learned, state.cap)
         };
         if let Some(adjustment) = adjustment {
@@ -1383,7 +1390,7 @@ impl CapacityBroker {
 }
 
 impl State {
-    fn new(learned: u32, cap: Option<u32>) -> Self {
+    fn new(learned: u32, cap: Option<u32>, logical_cpus: usize) -> Self {
         Self {
             learned,
             cap,
@@ -1404,7 +1411,10 @@ impl State {
             stopping: false,
             paused: false,
             memory_emergency: false,
-            cpu_pressure_streak: 0,
+            logical_cpus,
+            last_sample: None,
+            cpu_pressure_since: None,
+            spare_cores: None,
             memory_pressure_streak: 0,
             recovery_streak: 0,
             pending_decrease: false,
@@ -1688,7 +1698,33 @@ impl State {
         Ok(())
     }
 
-    fn record_sample(&mut self, cpu: Option<f64>, memory: Option<f64>) {
+    // Only expand a binding local limit. Remote verification, resource waits
+    // and paced storage turns cannot demonstrate demand for more local checks.
+    fn backlog_growth(&mut self, cpu: f64) -> u32 {
+        let waiting = self
+            .queues
+            .iter()
+            .filter(|(run, _)| !self.native_runs.contains_key(*run))
+            .map(|(_, queue)| queue.len())
+            .sum::<usize>();
+        if waiting == 0 || !self.has_room() || self.local_active() != self.learned as usize {
+            self.spare_cores = None;
+            return 0;
+        }
+        // Take the smaller estimate over two observations. Probe one more
+        // check near saturation, and at most double after each fresh pair.
+        let spare = ((100.0 - cpu) * self.logical_cpus as f64 / 100.0).floor() as u32;
+        let spare = spare.max(1);
+        self.spare_cores.replace(spare).map_or(0, |previous| {
+            previous
+                .min(spare)
+                .min(self.learned)
+                .min(u32::try_from(waiting).unwrap_or(CAP_MAX))
+                .min(self.cap.unwrap_or(CAP_MAX).saturating_sub(self.learned))
+        })
+    }
+
+    fn record_sample(&mut self, now: f64, cpu: Option<f64>, memory: Option<f64>) -> u32 {
         if memory.is_some_and(|value| value >= MEMORY_EMERGENCY_PERCENT) {
             self.memory_emergency = true;
             self.epoch_memory_emergency = true;
@@ -1696,7 +1732,7 @@ impl State {
             self.pending_decrease = true;
         }
         if self.epoch_started.is_none() && !self.memory_emergency {
-            return;
+            return 0;
         }
         // Waiting for a different host is never evidence that this machine
         // needs additional CPU slots.
@@ -1705,17 +1741,25 @@ impl State {
         if self.epoch_started.is_some() {
             self.samples.push((cpu, memory, saturated));
         }
-        self.cpu_pressure_streak = if cpu.is_some_and(|value| value >= PRESSURE_PERCENT) {
-            self.cpu_pressure_streak.saturating_add(1)
+        let gap = self.last_sample.replace(now).map(|last| now - last);
+        if gap.is_none_or(|elapsed| !(0.0..=MAX_SAMPLE_GAP).contains(&elapsed)) {
+            self.cpu_pressure_since = None;
+        }
+        if cpu.is_some_and(|value| value >= PRESSURE_PERCENT) {
+            self.cpu_pressure_since.get_or_insert(now);
         } else {
-            0
-        };
+            self.cpu_pressure_since = None;
+        }
         self.memory_pressure_streak = if memory.is_some_and(|value| value >= PRESSURE_PERCENT) {
             self.memory_pressure_streak.saturating_add(1)
         } else {
             0
         };
-        if self.cpu_pressure_streak >= 4 || self.memory_pressure_streak >= 4 {
+        if self
+            .cpu_pressure_since
+            .is_some_and(|start| now - start >= CPU_PRESSURE_SECONDS)
+            || self.memory_pressure_streak >= 4
+        {
             self.paused = true;
             self.pending_decrease = true;
         }
@@ -1737,10 +1781,26 @@ impl State {
         if self.paused && self.recovery_streak >= 2 {
             self.paused = false;
             self.memory_emergency = false;
-            self.cpu_pressure_streak = 0;
+            self.cpu_pressure_since = None;
             self.memory_pressure_streak = 0;
             self.recovery_streak = 0;
         }
+        if gap.is_none_or(|elapsed| {
+            !(SAMPLE_INTERVAL.as_secs_f64() / 2.0..=MAX_SAMPLE_GAP).contains(&elapsed)
+        }) {
+            self.spare_cores = None;
+        }
+        if let (Some(cpu), Some(memory)) = (cpu, memory)
+            && cpu < PRESSURE_PERCENT
+            && memory < MEMORY_EMERGENCY_PERCENT
+            && !self.paused
+            && !self.pending_decrease
+            && !self.stopping
+        {
+            return self.backlog_growth(cpu);
+        }
+        self.spare_cores = None;
+        0
     }
 
     fn finish_run(&mut self, run_id: &str, now: f64) {
@@ -1756,7 +1816,7 @@ impl State {
         }
     }
 
-    fn finish_epoch(&mut self, now: f64, minimum: f64) -> Option<Adjustment> {
+    fn finish_epoch(&mut self, now: f64, minimum: f64, growth: u32) -> Option<Adjustment> {
         let started = self.epoch_started?;
         let busy = !self.active.is_empty()
             || self.waiting() > 0
@@ -1770,7 +1830,7 @@ impl State {
         // Otherwise one long, underused permit can strand the queue forever.
         // An idle/registered-only queue is not evidence of executing work.
         let eligible = longest_run >= minimum || (!self.active.is_empty() && duration >= minimum);
-        if busy && !eligible {
+        if busy && !eligible && growth == 0 {
             return None;
         }
         let cpu_values = self
@@ -1787,6 +1847,14 @@ impl State {
             && cpu_values.len() == self.samples.len()
             && memory_values.len() == self.samples.len();
         let cpu = percentile95(&cpu_values);
+        // Report the raw p95, but a brief spike must not penalize the next
+        // learning decision. Confirmed pressure already sets pending_decrease.
+        let baseline = percentile95(
+            &cpu_values
+                .into_iter()
+                .filter(|value| *value < PRESSURE_PERCENT)
+                .collect::<Vec<_>>(),
+        );
         let memory = percentile95(&memory_values);
         let saturation = (!self.samples.is_empty()).then(|| {
             self.samples.iter().filter(|sample| sample.2).count() as f64 / self.samples.len() as f64
@@ -1794,7 +1862,10 @@ impl State {
         let previous = self.learned;
         let mut reason = None;
         let mut new = previous;
-        if eligible {
+        if growth > 0 {
+            new += growth;
+            reason = Some("underused_saturated_epoch");
+        } else if eligible {
             if self.pending_decrease && previous > 1 {
                 new = (previous - 1).min(previous.saturating_mul(3) / 4).max(1);
                 reason = Some(if self.epoch_memory_emergency {
@@ -1807,12 +1878,13 @@ impl State {
                 && complete
                 && self.cap.is_none_or(|cap| cap > previous)
                 && saturation.is_some_and(|value| value >= 0.5)
-                && cpu.is_some_and(|value| value < UNDERUSED_PERCENT)
+                && self.cpu_pressure_since.is_none()
+                && baseline.is_some_and(|value| value < UNDERUSED_PERCENT)
                 && memory.is_some_and(|value| value < UNDERUSED_PERCENT)
             {
                 new = (previous + 1)
                     .max(previous.saturating_mul(5).div_ceil(4))
-                    .min(CAP_MAX);
+                    .min(self.cap.unwrap_or(CAP_MAX));
                 reason = Some("underused_saturated_epoch");
             }
         }
@@ -1844,13 +1916,15 @@ impl State {
             self.run_started.clear();
         }
         self.samples.clear();
+        self.spare_cores = None;
         self.run_durations.clear();
         self.pending_decrease = false;
         self.epoch_memory_emergency = false;
         // A live epoch boundary is not pressure recovery. Keep the pause until
         // its existing two low-utilization samples have actually arrived.
         if !busy {
-            self.cpu_pressure_streak = 0;
+            self.cpu_pressure_since = None;
+            self.last_sample = None;
             self.memory_pressure_streak = 0;
             self.recovery_streak = 0;
             self.paused = self.memory_emergency;
@@ -2214,7 +2288,10 @@ mod tests {
         };
         assert_eq!(third.effective_capacity, 1);
 
-        for _ in 0..4 {
+        broker.record_sample(Some(99.0), Some(20.0));
+        for _ in 0..12 {
+            assert!(!broker.snapshot().unwrap().paused);
+            monotonic.advance(15);
             broker.record_sample(Some(99.0), Some(20.0));
         }
         assert!(broker.snapshot().expect("paused").paused);
@@ -2739,7 +2816,10 @@ mod tests {
             0,
             "CPU saturation alone must not terminate work"
         );
-        assert!(broker.snapshot().unwrap().paused);
+        assert!(
+            !broker.snapshot().unwrap().paused,
+            "repeated readings without elapsed time are not sustained pressure"
+        );
         percent.store(92, Ordering::SeqCst);
         tokio::task::spawn_blocking(move || entry.recv_timeout(Duration::from_secs(5)))
             .await
@@ -2916,7 +2996,7 @@ mod tests {
         let second = broker
             .enqueue("waiting", "short-leaf", 1000)
             .expect("second");
-        for _ in 0..40 {
+        for _ in 0..2 {
             monotonic.advance(15);
             broker.record_sample(Some(40.0), Some(40.0));
         }
@@ -2966,11 +3046,11 @@ mod tests {
     }
 
     #[test]
-    fn live_epochs_preserve_duration_complete_samples_saturation_and_caps() {
+    fn live_epochs_require_fresh_samples_local_demand_and_room_under_the_cap() {
         for (ticks, cpu, memory, cap, saturated, missing_sample) in [
-            (39, 40.0, 40.0, None, true, false),
+            (1, 40.0, 40.0, None, true, false),
             (40, 40.0, 40.0, None, true, true),
-            (40, 95.0, 40.0, None, true, false),
+            (40, 99.0, 40.0, None, true, false),
             (40, 40.0, 99.0, None, true, false),
             (40, 40.0, 40.0, Some(1), true, false),
             (40, 40.0, 40.0, None, false, false),
@@ -3000,7 +3080,7 @@ mod tests {
             }
             for index in 0..ticks {
                 monotonic.advance(15);
-                let observed_cpu = if missing_sample && index == 20 {
+                let observed_cpu = if missing_sample && index % 2 == 0 {
                     None
                 } else {
                     Some(cpu)
@@ -3028,6 +3108,108 @@ mod tests {
                 broker.unregister_run("waiting").expect("cleanup waiting");
             }
         }
+    }
+
+    #[test]
+    fn larger_host_recovers_from_two_checks_and_stops_at_the_admin_limit() {
+        let temporary = tempdir().unwrap();
+        let clock = Arc::new(ManualMonotonic::new());
+        let broker = CapacityBroker::with_adapters(
+            Database::open(temporary.path().join("db")).unwrap(),
+            temporary.path().join("capacity.sock"),
+            48,
+            Arc::new(crate::platform::FixedClock(datetime!(2026-09-03 12:00 UTC))),
+            clock.clone(),
+            Arc::new(SequenceRandom(AtomicU64::new(1))),
+            Box::new(NoMetrics),
+            SAMPLE_INTERVAL,
+            MIN_EPOCH_SECONDS,
+        )
+        .unwrap();
+        assert_eq!(broker.snapshot().unwrap().learned_capacity, 96);
+        broker.state().unwrap().learned = 2;
+        broker.set_cap(Some(13), "admin").unwrap();
+        broker.register_run("parallel", 1000).unwrap();
+        for i in 0..55 {
+            broker
+                .enqueue("parallel", &format!("check-{i}"), 1000)
+                .unwrap();
+        }
+        for expected in [4, 8, 13, 13, 26, 48, 48] {
+            if expected == 26 {
+                broker.set_cap(None, "admin").unwrap();
+            }
+            let active = broker.snapshot().unwrap().active;
+            for _ in 0..2 {
+                clock.advance(15);
+                broker.record_sample(Some(100.0 * f64::from(active) / 48.0), Some(30.));
+            }
+            let snapshot = broker.snapshot().unwrap();
+            assert_eq!(snapshot.active, expected);
+            assert_eq!(snapshot.learned_capacity, expected);
+            assert_eq!(snapshot.waiting, 55 - expected);
+            assert!(!snapshot.paused);
+        }
+        broker.unregister_run("parallel").unwrap();
+    }
+
+    #[test]
+    fn short_cpu_peaks_keep_raw_evidence_without_suppressing_long_term_learning() {
+        let root = tempdir().unwrap();
+        let clock = Arc::new(ManualMonotonic::new());
+        let broker = make_broker(
+            Database::open(root.path().join("db")).unwrap(),
+            root.path().join("capacity.sock"),
+            clock.clone(),
+        );
+        broker.register_run("busy", 1000).unwrap();
+        for i in 0..8 {
+            broker.enqueue("busy", &format!("leaf-{i}"), 1000).unwrap();
+        }
+        for i in 0..40 {
+            clock.advance(15);
+            let cpu = if (10..22).contains(&i) { 100. } else { 35. };
+            broker.record_sample(Some(cpu), Some(20.));
+        }
+        let snapshot = broker.snapshot().unwrap();
+        assert_eq!(snapshot.learned_capacity, 10);
+        assert_eq!(
+            snapshot.last_adjustment.unwrap().p95_cpu_percent,
+            Some(100.)
+        );
+        broker.unregister_run("busy").unwrap();
+    }
+
+    #[test]
+    fn only_continuous_cpu_pressure_counts_across_a_live_epoch_boundary() {
+        let root = tempdir().unwrap();
+        let clock = Arc::new(ManualMonotonic::new());
+        let broker = make_broker(
+            Database::open(root.path().join("db")).unwrap(),
+            root.path().join("capacity.sock"),
+            clock.clone(),
+        );
+        broker.register_run("long", 1000).unwrap();
+        broker.enqueue("long", "check", 1000).unwrap();
+        for _ in 0..12 {
+            clock.advance(15);
+            broker.record_sample(Some(100.), Some(20.));
+        }
+        clock.advance(15);
+        broker.record_sample(None, Some(20.));
+        for _ in 0..12 {
+            clock.advance(15);
+            broker.record_sample(Some(98.), Some(20.));
+        }
+        clock.advance(150);
+        for _ in 0..12 {
+            broker.record_sample(Some(98.), Some(20.));
+            assert!(!broker.snapshot().unwrap().paused);
+            clock.advance(15);
+        }
+        broker.record_sample(Some(98.), Some(20.));
+        assert!(broker.snapshot().unwrap().paused);
+        broker.unregister_run("long").unwrap();
     }
 
     #[test]

@@ -21,6 +21,7 @@ use time::{OffsetDateTime, macros::format_description};
 use crate::database::{Database, DatabaseError};
 use crate::ids;
 
+pub(crate) mod agent_profiles;
 pub(crate) mod relocation;
 pub use relocation::installer::{OfflineSourceProof, OfflineSourceRelocation};
 

@@ -14,6 +14,131 @@ export function hasFreshGithubObservation(repository, now=Date.now()) {
   return Boolean(repository.github_url && ['fresh','refreshing'].includes(observation?.state) && observation.job_id && Number.isFinite(observed) && observed<=now && now-observed<=10*60*1000);
 }
 
+// Exercise the installed page without submitting changes. Only return named
+// checks. Routing rules, catalog entries and repository names stay in memory.
+export async function verifyAgentSettingsJourney({page, base, repository, read, check}) {
+  const ready = page.locator('main:not([aria-busy]) .agent-capability .agent-status.ok');
+  const picker = page.locator('#agent-repository');
+  const editor = page.locator('.agent-settings-page:not([inert])');
+  const values = select => select.locator('option:not(:disabled)').evaluateAll(options =>
+    options.map(option => option.value).filter(Boolean).sort());
+  let writes = 0, errors = 0;
+  const guard = route => {
+    const operation = new URL(route.request().url()).pathname.split('/').pop();
+    if (operation === 'agent.settings.get') return route.continue();
+    writes++;
+    return route.abort();
+  };
+  const failed = () => { errors++; };
+  page.on('pageerror',failed);
+  await page.route('**/api/v3/agent.*',guard);
+  try {
+    await page.goto(new URL('#/admin?settings=agents',base).href);
+    await ready.waitFor({timeout:30000});
+    const global = {scope:'global',harness:'codex'};
+    const current = await read(global);
+    const catalog = current.capabilities;
+    check('Fresh catalog offers current model and effort pairs',
+      catalog.fresh && catalog.expires_at_ms > Date.now() && catalog.models.length > 0 && catalog.pairs.length > 0);
+    const matches = data => editor.evaluate((scope,{roles,rules}) => {
+      const shown = [...scope.querySelectorAll('[data-agent-role]')];
+      const active = roles.filter(role => !role.retired);
+      const text = window.DevCoordinatorI18n.t;
+      return active.length > 0 && active.length === shown.length && active.every(role => {
+        const row = shown.find(node => node.dataset.agentRole === role.role_id);
+        const rule = rules.find(r => r.role_id === role.role_id);
+        if (!row || !rule) return false;
+        return row.querySelector('strong').textContent === role.title &&
+          row.querySelector('[data-agent-action]').value === rule.action &&
+          row.querySelector('[data-agent-model]').value === (rule.model || '') &&
+          row.querySelector('[data-agent-effort]').value === (rule.effort || '') &&
+          row.lastElementChild.textContent === text(rule.inherited ? 'common.agent_global_default' : 'common.agent_this_scope');
+      });
+    }, {roles:data.roles,rules:data.rules});
+    check('Global matrix shows each current role and saved rule',
+      await page.locator('#agent-harness').inputValue() === 'codex' && await matches(current));
+    const first = editor.locator('[data-agent-role]').first();
+    const model = first.locator('[data-agent-model]');
+    const effort = first.locator('[data-agent-effort]');
+    check('Enabled models match the entire current catalog',
+      JSON.stringify(await values(model)) === JSON.stringify([...catalog.models].sort()));
+    let pairsMatch = true;
+    for (const id of catalog.models) {
+      await model.selectOption(id);
+      const expected = catalog.pairs.filter(pair => pair.model === id).map(pair => pair.effort).sort();
+      if (JSON.stringify(await values(effort)) !== JSON.stringify(expected)) pairsMatch = false;
+    }
+    check('Each model enables exactly its supported efforts',pairsMatch);
+    await page.reload();
+    await ready.waitFor({timeout:30000});
+    check('Reload restores the stored choices without saving',await matches(current));
+
+    const choices = [], cursors = new Set();
+    let after;
+    do {
+      const response = await read({...global,include_repositories:true,...(after ? {after_repository_id:after} : {})});
+      choices.push(...response.repositories);
+      after = response.next_repository_id;
+      if (after) {
+        assert.ok(!cursors.has(after) && cursors.size < 1000, 'Repository pagination failed to advance');
+        cursors.add(after);
+      }
+    } while (after);
+    const target = await read({scope:'repository',repository_id:repository,harness:global.harness});
+    await editor.locator('[data-agent-scope="repository"]').click();
+    await picker.waitFor();
+    await ready.waitFor();
+    const options = await picker.locator('option').evaluateAll(nodes => nodes.map(n => [n.value,n.textContent]));
+    const suffix = await page.evaluate(() => window.DevCoordinatorI18n.t('common.agent_repository_override'));
+    check('All repository pages match verified profiles and independent exceptions',
+      options.length === choices.length && new Set(options.map(([id]) => id)).size === options.length &&
+      choices.every((c,i) => options[i][0] === c.repository_id &&
+        options[i][1] === c.display_name + (c.independent_override ? ' — ' + suffix : '')));
+    check('Current source has exactly one effective profile',
+      options.filter(([id]) => id === target.repository_id).length === 1);
+    if (await picker.inputValue() !== target.repository_id) {
+      const previous = await picker.elementHandle();
+      try {
+        await picker.selectOption(target.repository_id);
+        await page.waitForFunction(old => !old.isConnected,previous);
+      } finally { await previous.dispose(); }
+      await ready.waitFor();
+    }
+    check('Selected repository shows the effective rules and inheritance',
+      await picker.inputValue() === target.repository_id && await matches(target));
+    check('The complete settings form fits without horizontal page scroll',
+      await editor.locator('#agent-save').isVisible() && await page.evaluate(() =>
+        document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1));
+    check('Profile inspection leaves routing unchanged',
+      !writes && !errors && (await read(global)).revision === current.revision);
+  } finally {
+    await page.unroute('**/api/v3/agent.*',guard);
+    page.off('pageerror',failed);
+  }
+}
+
+export async function verifyLiveAgentSettings({root,base,request,check}) {
+  const repository = process.env.CONSOLE_VERIFY_REPOSITORY_ID;
+  assert.match(repository || '', /^r[a-f0-9]{16}$/);
+  const read = async params => {
+    const response = await request('/api/v3/agent.settings.get',JSON.stringify(params));
+    const reply = JSON.parse(response.body);
+    assert.ok(response.status === 200 && reply.ok && reply.protocol === 3,'Settings read failed');
+    return reply.data;
+  };
+  const {chromium} = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root,'ci/playwright'),'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  try {
+    for (const [width,height,colorScheme] of [[1440,1024,'dark'],[390,844,'light']]) {
+      const page = await browser.newPage({viewport:{width,height},colorScheme});
+      try {
+        await verifyAgentSettingsJourney({page,base,repository,read,
+          check:(name,passed)=>check(`${width} ${name}`,passed)});
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+}
+
 // Use a real project with recorded activity. A loading screen or a partial
 // token summary is useful during a refresh, but cannot prove a detailed read.
 export async function verifyLiveProjectUsage({root,base,check}) {

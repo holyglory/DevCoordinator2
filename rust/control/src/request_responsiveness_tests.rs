@@ -17,6 +17,8 @@ use crate::daemon::{App, DaemonEndpoint};
 use crate::database::{Database, Lane};
 use crate::test_state::{TestRunStore, initial_summary};
 
+mod agent_settings;
+
 const RUN: &str = "t20260904T000000Z-aabbcc";
 const RESPONSE_BOUND: Duration = Duration::from_secs(1);
 
@@ -131,7 +133,7 @@ impl HeldLane {
         }
     }
 
-    fn locked_transaction(database: Database, query: &'static str, key: String) -> Self {
+    pub(crate) fn locked_transaction(database: Database, query: &'static str, key: String) -> Self {
         let (ready, receiver) = std::sync::mpsc::sync_channel(0);
         let (release, released) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {

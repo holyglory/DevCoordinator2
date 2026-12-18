@@ -1209,9 +1209,10 @@ fn git_bytes_with_stderr_limit(
         }
         "/usr/bin/git"
     };
+    let remaining = super::registration::remaining(PROBE_TIMEOUT)?;
     let output = match output_limit {
-        Some(limit) => run_bounded_with_limit(Path::new(program), &arguments, PROBE_TIMEOUT, limit),
-        None => run_bounded(Path::new(program), &arguments, PROBE_TIMEOUT),
+        Some(limit) => run_bounded_with_limit(Path::new(program), &arguments, remaining, limit),
+        None => run_bounded(Path::new(program), &arguments, remaining),
     }
     .ok_or_else(|| unavailable("git_observation_unavailable"))?;
     if !output.status.success() || output.truncated {
@@ -1257,6 +1258,7 @@ pub(crate) fn processes_reference_observing_cwd(
         std::fs::read_dir("/proc").map_err(|_| unavailable("process_inventory_unavailable"))?;
     let own = std::process::id();
     for entry in entries {
+        super::registration::check_time()?;
         let entry = entry.map_err(|_| unavailable("process_inventory_unavailable"))?;
         let Some(pid) = entry
             .file_name()

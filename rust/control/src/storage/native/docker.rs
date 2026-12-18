@@ -316,7 +316,7 @@ impl HostBackend {
         }
         let request = DockerInvocation::new(
             args.into_iter().map(Into::into).collect(),
-            Duration::from_secs(120),
+            crate::storage::registration::remaining(Duration::from_secs(120))?,
         )
         .map_err(|_| blocked("invalid_native_identity"))?;
         let output = self

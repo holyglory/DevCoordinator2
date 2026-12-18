@@ -61,6 +61,9 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   For configured output check the closest owner and all enclosing Git
   protections. Preserve tracked source and revalidate a legacy observation
   without transferring disposal authority.
+  If disposal registration is unconfirmed, read the current artifact and
+  verify ownership, revision and protections before any new decision. Never
+  replay the registration to discover its outcome.
   Ordinary authorized source changes and file removal use the normal Git workflow.
 - Obtain or renew protection before using a managed build. During read-only
   revalidation, keep all current targets protected through at least their
@@ -179,6 +182,9 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   withdrawal guard, genuine apply failures, protected refusals and any
   same-generation recovery advice. Preserve original ports, leases, finite
   service receipts and evidence. Never exercise route loss on a live service.
+- For agent routing changes, exercise the current instruction and settings
+  through real dispatch. Check automatic catalog discovery, repository copies,
+  saved exceptions and stale selections in isolation. Keep live profiles intact.
 - Exercise test admission and recovery in isolated fixtures. A matching run
   covers the same source, configuration, selection, tier and proof. Preserve
   different requests through contention and require explicit replacement of

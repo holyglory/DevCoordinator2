@@ -175,7 +175,7 @@ try {
   const started=await Promise.allSettled([server('atlas'),server('upstream')]);
   for(const entry of started)if(entry.status==='rejected')throw entry.reason;
   [origin,upstream]=started.map(entry=>entry.value);
-  browser=await chromium.launch();
+  browser=await chromium.launch({env:{...process.env,TMPDIR:temporary}});
   cleanup.push(()=>browser.close());
   const context=await browser.newContext({viewport:{width:1487,height:1058}});const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
   await check('configure the upstream through Console and preserve it on reload',async()=>{

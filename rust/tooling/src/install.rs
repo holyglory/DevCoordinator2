@@ -1543,7 +1543,7 @@ pub fn prepare_instance<R: CommandRunner>(
     let created_instance_env = write_if_absent(
         &instance_env,
         &format!(
-            "DEVCOORDINATOR2_BASE_DOMAIN={}\nDEVCOORDINATOR2_ADMIN_EMAILS={}\nDEVCOORDINATOR2_CLIENT_GROUP={}\nDEVCOORDINATOR2_EDGE_UID={}\nDEVCOORDINATOR2_PORT_RANGE=20000-29999\n# DEVCOORDINATOR2_TELEGRAM_TOKEN_FILE=/etc/devcoordinator2/telegram.token\n",
+            "DEVCOORDINATOR2_BASE_DOMAIN={}\nDEVCOORDINATOR2_ADMIN_EMAILS={}\nDEVCOORDINATOR2_CLIENT_GROUP={}\nDEVCOORDINATOR2_EDGE_UID={}\nDEVCOORDINATOR2_PORT_RANGE=20000-29999\n# DEVCOORDINATOR2_TELEGRAM_TOKEN_FILE=/etc/devcoordinator2/telegram.token\n# DEVCOORDINATOR2_AGENT_RUNTIME_SOURCES_FILE=/etc/devcoordinator2/agent-runtime-sources.json\n",
             request.base_domain,
             request.admin_emails,
             request.identities.client_group,

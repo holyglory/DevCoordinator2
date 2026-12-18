@@ -19,6 +19,7 @@ pub mod incidents;
 pub mod outcomes;
 pub mod params;
 pub mod performance;
+pub mod persistent_agent;
 pub mod project;
 pub mod rate_card;
 pub mod recovery;
@@ -828,6 +829,10 @@ operation_catalog! {
     StorageInventory, "storage.inventory", "List measured artifacts and evidence-backed deletion safety.", READ_SERVER_ADMIN, Protocol, ["storage_inventory"], storage::List, storage::Inventory;
     AgentSettingsGet, "agent.settings.get", "Read the effective harness routing rules and capability freshness.", READ_SERVER_ADMIN, Protocol, ["agent_settings_get"], params::AgentSettingsGet, agent_routing::Settings;
     AgentSettingsSave, "agent.settings.save", "Save global or repository harness routing rules with revision checks.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_settings_save"], params::AgentSettingsSave, agent_routing::Settings;
+    AgentRuntimeSettingsGet, "agent.runtime.settings.get", "Read the installation-owned Telegram agent settings.", READ_SERVER_ADMIN, Protocol, ["agent_runtime_settings_get"], EmptyParams, persistent_agent::Settings;
+    AgentRuntimeSettingsSave, "agent.runtime.settings.save", "Save the installation-owned Telegram agent settings.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_runtime_settings_save"], persistent_agent::SettingsSave, persistent_agent::Settings;
+    AgentRuntimeStatusGet, "agent.runtime.status.get", "Read the installation-owned Telegram agent status.", READ_SERVER_ADMIN, Protocol, ["agent_runtime_status_get"], EmptyParams, persistent_agent::Session;
+    AgentRuntimeTelegramSend, "agent.runtime.telegram.send", "Send a message through the installation-owned Telegram bot.", APPEND_SERVER_ADMIN, Protocol, ["agent_runtime_telegram_send"], persistent_agent::TelegramSend, EmptyParams;
     AgentRolesSave, "agent.roles.save", "Create, rename, reorder, or retire agent work roles.", REVERSIBLE_SERVER_ADMIN, Protocol, ["agent_roles_save"], params::AgentRolesSave, results::AgentRolesSaved;
     AgentCapabilitiesReport, "agent.capabilities.report", "Report the current model and effort capabilities of one harness.", APPEND_SELF, Protocol, ["agent_capabilities_report"], params::AgentCapabilitiesReport, agent_routing::Capabilities;
     AgentInstructionCurrent, "agent.instruction.current", "Return concise current ownership and spawn guidance for this harness.", READ_SERVER_ADMIN, Protocol, ["agent_instruction_current"], params::AgentInstructionCurrent, results::AgentInstruction;
@@ -1397,8 +1402,8 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 237);
-        assert_eq!(tools.len(), 207);
+        assert_eq!(OPERATIONS.len(), 241);
+        assert_eq!(tools.len(), 211);
         for (name, policy) in [
             ("test.capacity.preview", READ_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
