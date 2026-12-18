@@ -293,6 +293,12 @@ establish which operation was attempted, the original result remains
 available without a suggested action. See [checkout removal](project-explorer.md)
 for changed Git registrations.
 
+Before the first unlink, a checkout can still fail its final Git check.
+The item is then blocked. No filesystem space change is attributed to it,
+even if another process freed space during the check. A failure once removal
+has begun can leave a partial item. Inspect its directory, Git registration
+and receipt before continuing. Successful siblings retain their own results.
+
 Revalidation supports existing directory-backed source worktrees and explicitly
 adopted rebuildable direct children of configured storage roots. For a neutral
 root, its `unknown` directory classification stays unchanged: the existing

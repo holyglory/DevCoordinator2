@@ -66,6 +66,7 @@ pub(crate) fn remove_checkout_tree(
     _: &Path,
     _: (u64, u64),
     _: &crate::storage::checkout_sources::SourceScope,
+    _: &mut bool,
 ) -> Result<(), ProtocolError> {
     unsupported()
 }

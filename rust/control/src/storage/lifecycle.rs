@@ -35,12 +35,29 @@ pub struct IntegrationProof {
     pub verified_at_ms: u64,
 }
 
-/// Only the digest and position of this checkout's own Git row are retained.
-/// The ordered roster is bound into the private Git fingerprint as a whole.
+/// Only this exact row can be restored by a removal receipt from the same
+/// job. The ordered roster remains bound into the private Git fingerprint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CheckoutMember {
     pub position: usize,
     pub digest: String,
+    /// Symbolic ref destinations must also stay fixed for atomic and
+    /// loss-approved requests. Older plans have only the resolved values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchGitProof>,
+    #[serde(skip)]
+    pub advanced_during_review: bool,
+}
+
+/// A separate, optional comparison for safe local batches. Every movable
+/// tip has a fixed position and ref name in the digest. Old reviews carry
+/// no tips and can therefore only pass the original exact comparison.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BatchGitProof {
+    pub fingerprint: String,
+    pub tips: Vec<String>,
 }
 
 /// A single linked copy does not own the other branches' tips. Bind the
@@ -80,6 +97,50 @@ pub(crate) struct CheckoutPlanData {
     pub targets: Vec<BoundCheckout>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub witnesses: BTreeMap<String, String>,
+}
+
+impl CheckoutPlanData {
+    // A clean component of a lossy review cannot borrow this rule. Use the
+    // original selection, even when revalidating one independent component.
+    fn allows_peer_advances(&self, plan: &StoredPlan) -> bool {
+        plan.local_uid.is_some()
+            && plan.predecessor_id.is_none()
+            && !plan.public.automatic
+            && !plan.public.atomic
+            && !self.public.atomic
+            && !self.public.requires_approval
+            && self.targets.len() > 1
+            && self.targets.len() == plan.records.len()
+            && self.targets.len() == plan.public.items.len()
+            && self.targets.iter().enumerate().all(|(index, target)| {
+                !target.independent
+                    && target
+                        .member
+                        .as_ref()
+                        .is_some_and(|m| m.batch.is_some() && m.aliases.is_some())
+                    && plan.disposable(&[index])
+            })
+    }
+
+    fn finish_batch_review(plan: &mut StoredPlan) -> Result<(), ProtocolError> {
+        let data = plan.checkout_removal.as_ref().expect("checked review");
+        if !data.allows_peer_advances(plan) {
+            // The final target may have revealed a loss or dependency after
+            // a peer advanced during an earlier target's content walk.
+            let data = plan.checkout_removal.as_mut().expect("checked review");
+            for member in data
+                .targets
+                .iter_mut()
+                .filter_map(|target| target.member.as_mut())
+            {
+                if member.advanced_during_review {
+                    return Err(blocked("checkout_git_changed"));
+                }
+                member.batch = None;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct CheckoutAbsence {
@@ -494,7 +555,7 @@ impl StorageService {
                 ..Default::default()
             };
             self.checkout_save_review_progress(id, &request.progress)?;
-            let context = self.checkout_review_context(&request.bindings)?;
+            let context = self.checkout_review_context(&request)?;
             *cursor = Some(CheckoutReviewCursor {
                 job_id: id.into(),
                 request,
@@ -526,7 +587,7 @@ impl StorageService {
         };
         state.context.now_ms = self.now_ms();
         if state.current.content_ready() && !state.refreshed_after_walk {
-            state.context = self.checkout_review_context(&state.request.bindings)?;
+            state.context = self.checkout_review_context(&state.request)?;
             state.refreshed_after_walk = true;
         }
         let integration = self.checkout_integration(&binding)?;
@@ -898,6 +959,7 @@ impl StorageService {
                 }
                 plan.checkout_removal.as_mut().expect("checked review").witnesses = witnesses;
             }
+            CheckoutPlanData::finish_batch_review(&mut plan).map_err(DatabaseError::Domain)?;
             let value = json(&plan).map_err(DatabaseError::Domain)?;
             for mut record in records {
                 locks::ensure_tree_editable(connection,&record.resource_key,&record.ancestor_keys,None)?;
@@ -1156,9 +1218,13 @@ impl StorageService {
 
     fn checkout_review_context(
         &self,
-        bindings: &[CheckoutBinding],
+        request: &CheckoutReviewRequest,
     ) -> Result<Context, ProtocolError> {
         let mut context = self.context()?;
+        let bindings = &request.bindings;
+        context.checkout_peer_advances = bindings.len() > 1
+            && request.local_witness.is_some()
+            && request.plan.atomic != Some(true);
         for binding in bindings {
             if bindings.len() > 1 {
                 context.checkout_selection.insert(binding.path.clone());
@@ -1388,13 +1454,21 @@ impl StorageService {
         context.checkout_sampled_at = Some(std::time::Instant::now());
         context.now_ms = self.now_ms();
         let job_id = job.job_id.clone();
-        let request = self
+        let (request, uid, local) = self
             .database
             .read(move |connection| {
                 Ok(connection.query_row(
-                    "SELECT request_json - 'local_revalidation' FROM storage_jobs WHERE job_id=$1",
+                    "SELECT request_json - 'local_revalidation', caller_uid,
+                        request_json @> '{\"local_revalidation\":true}'
+                     FROM storage_jobs WHERE job_id=$1",
                     [job_id],
-                    |row| row.get::<_, String>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, u32>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
                 )?)
             })
             .map_err(db_error)?;
@@ -1410,6 +1484,14 @@ impl StorageService {
         // after a crash. Native validation still enforces plan expiry before
         // any new file deletion; only exact absent-path Git repair can resume.
         let approved = self.checkout_approval_for_start(data, &request, true)?;
+        // Check the actual starter as well as the original reviewing caller.
+        context.checkout_peer_advances = local
+            && plan.local_uid == Some(uid)
+            && job.actor == format!("uid:{uid}")
+            && !group.public.atomic
+            && !approved
+            && request.approval_receipt_id.is_none()
+            && data.allows_peer_advances(plan);
         let current = data
             .targets
             .iter()

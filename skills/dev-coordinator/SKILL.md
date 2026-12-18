@@ -192,6 +192,19 @@ When the same authorized work can safely continue, request a new review
 with a new key for the unresolved targets. Keep the original grouping and
 options. Never replay a refusal or include completed items again.
 
+Before retiring a branch, read `project.checkout.remove.job` and verify
+`fully_removed` and the matching `receipt_id` for that checkout. A final Git
+refusal before any unlink leaves that item blocked even when a sibling was
+removed. A partial item can have changes on disk. Inspect both the path and
+the Git registration before proceeding. A `space_change` reading measures
+the whole filesystem and cannot prove that a particular copy was removed.
+
+Let the service recheck an ordinary advance on another attached branch
+during a loss-free local batch. Keep the original selection and caller.
+A change to the selected branch, a rewind, a new registration or a
+retargeted symbolic ref requires fresh inspection. Preserve all holds,
+atomic requests and loss approval deadlines.
+
 Follow an active `project.refresh` by project and job ID with
 `project.job.status`. When available, use `refresh_progress` to distinguish
 inventory and inspection. `inventories_processed` counts attempts, including

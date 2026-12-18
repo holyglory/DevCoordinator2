@@ -459,6 +459,7 @@ pub(crate) fn remove_checkout_tree(
     path: &Path,
     expected: (u64, u64),
     sources: &SourceScope,
+    attempted: &mut bool,
 ) -> Result<(), ProtocolError> {
     remove_tree_checked(
         path,
@@ -467,6 +468,7 @@ pub(crate) fn remove_checkout_tree(
         true,
         RemovalGuards {
             sources: Some(sources),
+            checkout_attempted: Some(attempted),
             ..RemovalGuards::default()
         },
     )
@@ -477,6 +479,15 @@ struct RemovalGuards<'a> {
     native_parent: Option<(u64, u64)>,
     links: Option<&'a mut hardlinks::GeneratedUnlinkGuard>,
     sources: Option<&'a SourceScope>,
+    checkout_attempted: Option<&'a mut bool>,
+}
+
+impl RemovalGuards<'_> {
+    fn before_unlink(&mut self) {
+        if let Some(attempted) = self.checkout_attempted.take() {
+            *attempted = true;
+        }
+    }
 }
 
 pub fn validate_native_snapshot(path: &Path) -> Result<(), ProtocolError> {
@@ -656,6 +667,7 @@ fn remove_tree_checked(
     if (current.st_dev, current.st_ino) != expected {
         return Err(blocked("identity_changed"));
     }
+    guards.before_unlink();
     unix::unlinkat(&parent, name, AtFlags::REMOVEDIR)
         .map_err(|_| unavailable("directory_remove_failed"))?;
     parent
@@ -811,6 +823,7 @@ fn remove_children(
         } else {
             None
         };
+        guards.before_unlink();
         unix::unlinkat(dir, &name, flags).map_err(|_| unavailable("directory_remove_failed"))?;
         if let Some(proof) = guards.links.as_deref_mut() {
             proof.after(&fresh, transient.as_ref())?;

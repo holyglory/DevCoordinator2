@@ -1384,6 +1384,7 @@ impl StorageService {
             }
             let record = self.record(id)?;
             let mut attempted = false;
+            let mut intent_recorded = false;
             let mut shared_removed = false;
             let mut space_before = None;
             let outcome = (|| {
@@ -1452,6 +1453,7 @@ impl StorageService {
                 {
                     return Ok(Step::Paused);
                 }
+                intent_recorded = true;
                 self.backend.save_recovery(&record, &job.job_id)?;
                 // Probe a surviving parent on the resource's actual filesystem.
                 // A bind-backed Docker volume therefore measures the backing
@@ -1469,20 +1471,13 @@ impl StorageService {
                             })
                             .map(|f| (parent.to_path_buf(), f))
                     });
-                attempted = true;
-                if let Err(error) = self
-                    .backend
-                    .remove(&record, &context, &selected, &job.job_id)
-                {
-                    // The last checkout deadline and cancellation checks run after
-                    // the space probe but before the first unlink. Any space freed
-                    // during those checks belongs to other filesystem activity.
-                    if matches!(error.message.as_str(), "plan_expired" | "cleanup_cancelled") {
-                        attempted = false;
-                        space_before = None;
-                    }
-                    return Err(error);
-                }
+                self.backend.remove_with_progress(
+                    &record,
+                    &context,
+                    &selected,
+                    &job.job_id,
+                    &mut attempted,
+                )?;
                 #[cfg(feature = "root-acceptance")]
                 if self
                     .config
@@ -1503,17 +1498,21 @@ impl StorageService {
                 Ok(Step::Complete)
             })();
             let now = self.now_ms();
-            let space_change = space_before.and_then(|(path, before)| {
-                super::fs::filesystem(&path, now, "Storage")
-                    .ok()
-                    .filter(|after| after.filesystem_id == before.filesystem_id)
-                    .map(|after| api::SpaceChange {
-                        filesystem_id: before.filesystem_id,
-                        available_before: before.available_bytes,
-                        available_after: after.available_bytes,
-                        measured_at_ms: now,
-                    })
-            });
+            // A failed final check before the first unlink cannot account
+            // for any change in available space on this shared filesystem.
+            let space_change = space_before
+                .filter(|_| attempted)
+                .and_then(|(path, before)| {
+                    super::fs::filesystem(&path, now, "Storage")
+                        .ok()
+                        .filter(|after| after.filesystem_id == before.filesystem_id)
+                        .map(|after| api::SpaceChange {
+                            filesystem_id: before.filesystem_id,
+                            available_before: before.available_bytes,
+                            available_after: after.available_bytes,
+                            measured_at_ms: now,
+                        })
+                });
             let mut updated = record.clone();
             updated.artifact.revision += 1;
             let receipt = match outcome {
@@ -1531,9 +1530,12 @@ impl StorageService {
                         space_change: space_change.clone(),
                     }
                 }
-                // Only an unattempted effect can wait without a receipt.
-                // A failed native effect always retains its partial result.
-                Err(error) if !attempted && cleanup_groups::transient(&error) => {
+                // A durable intent must get a receipt even if the last
+                // native check refused to proceed. Otherwise a retry sees
+                // an ambiguous interrupted effect and enters recovery.
+                Err(error)
+                    if !intent_recorded && !attempted && cleanup_groups::transient(&error) =>
+                {
                     return Ok(GroupOutcome::Deferred(error));
                 }
                 Err(error)
