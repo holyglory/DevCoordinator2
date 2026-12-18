@@ -157,6 +157,9 @@ fn names(dir: &File) -> Result<Vec<OsString>, ProtocolError> {
     let mut result = Vec::new();
     let mut entries = Dir::read_from(dir).map_err(|_| unavailable("directory_read_failed"))?;
     for entry in &mut entries {
+        if result.len().is_multiple_of(256) {
+            crate::storage::registration::check_time()?;
+        }
         let entry = entry.map_err(|_| unavailable("directory_read_failed"))?;
         let bytes = entry.file_name().to_bytes();
         if bytes == b"." || bytes == b".." {
@@ -252,6 +255,7 @@ impl MeasurementCursor {
         budget: std::time::Duration,
     ) -> Result<Option<Measurement>, ProtocolError> {
         use std::os::unix::ffi::OsStringExt;
+        crate::storage::registration::check_time()?;
         let started = std::time::Instant::now();
         let mut visited = 0;
         while visited < max_entries.max(1) && (visited == 0 || started.elapsed() < budget) {
@@ -373,6 +377,9 @@ fn walk_measure(
         out.bytes = out.bytes.saturating_add(own.blocks().saturating_mul(512));
     }
     for name in names(dir)? {
+        if out.entries.is_multiple_of(256) {
+            crate::storage::registration::check_time()?;
+        }
         out.entries += 1;
         if out.entries > MAX_ENTRIES {
             return Err(blocked("directory_entry_limit"));

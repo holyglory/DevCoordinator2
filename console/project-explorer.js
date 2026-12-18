@@ -153,7 +153,14 @@ window.DevCoordinatorProjectExplorer = (() => {
     function paintBody() {
       if (!alive()) return;
       const body = find('body');
-      const focused = document.activeElement?.dataset?.node;
+      const active = document.activeElement;
+      const previous = ['remote', 'local'].map(kind => {
+        const tree = body.querySelector(`.pe-${kind} [role=tree]`);
+        const rows = tree ? [...tree.querySelectorAll('[role=treeitem]')] : [];
+        const focus = tree?.contains(active) && active.matches('[role=treeitem]');
+        const current = focus ? active : rows.find(item => item.tabIndex === 0);
+        return {kind, focus, key:current?.dataset.node, index:rows.indexOf(current), scroll:tree?.scrollTop || 0};
+      });
       if (!s.data) {
         body.innerHTML = s.error ? '' : `<p class="pe-empty">${h('loadingProjects')}</p>`;
         return;
@@ -169,9 +176,11 @@ window.DevCoordinatorProjectExplorer = (() => {
         <section class="pe-tree-panel pe-local" aria-label="${escape(t('localTree'))}"><header>${icon('database')}<div><h2>${h('onThisServer')}</h2><p>${h('localDescription')}</p></div></header><ul class="pe-tree" role="tree" aria-label="${escape(t('localTree'))}">${localTree()}</ul>${s.data.next_checkout_cursor ? `<button class="pe-more btn btn-small" data-pe-more="checkouts">${h('moreCopies')}</button>` : ''}</section>
         <svg class="pe-links" aria-hidden="true" data-pe-links></svg></div>`;
       if (s.treeMarkup === markup && body.querySelector('[data-pe-trees]')) { connect(); return; }
-      const scroll = ['remote', 'local'].map(kind => body.querySelector(`.pe-${kind} [role=tree]`)?.scrollTop || 0);
       s.treeMarkup = markup; body.innerHTML = markup;
-      ['remote', 'local'].forEach((kind,index) => { const tree=body.querySelector(`.pe-${kind} [role=tree]`); if(tree)tree.scrollTop=scroll[index]; });
+      for (const {kind,scroll} of previous) {
+        const tree = body.querySelector(`.pe-${kind} [role=tree]`);
+        if (tree) tree.scrollTop = scroll;
+      }
       if (matchMedia('(min-width: 1051px)').matches) {
         const reveal = selector => {
           const node=body.querySelector(selector);if(!node)return;
@@ -183,7 +192,24 @@ window.DevCoordinatorProjectExplorer = (() => {
         const copyKey=`${s.checkoutId}:${s.branchId}`;
         if(s.revealedCopy!==copyKey){reveal('.pe-copy.selected, .pe-copy.linked');s.revealedCopy=copyKey;}
       }
-      if (focused) body.querySelector(`[data-node="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+      // Background inventory updates replace both trees. Keep one keyboard
+      // entry per tree and restore focus only if the user was already there.
+      for (const {kind, key, index, focus} of previous) {
+        const tree = body.querySelector(`.pe-${kind} [role=tree]`);
+        if (!tree) continue;
+        const rows = [...tree.querySelectorAll('[role=treeitem]')];
+        const node = rows.find(row => row.dataset.node === key)
+          || (focus && rows[Math.min(index, rows.length - 1)])
+          || rows.find(row => row.getAttribute('aria-selected') === 'true') || rows[0];
+        if (!node) continue;
+        for (const row of rows) row.tabIndex = row === node ? 0 : -1;
+        if (focus) {
+          node.focus({preventScroll:true});
+          const row = node.getBoundingClientRect(), box = tree.getBoundingClientRect();
+          if (row.top < box.top) tree.scrollTop += row.top - box.top;
+          else if (row.bottom > box.bottom) tree.scrollTop += row.bottom - box.bottom;
+        }
+      }
       connect();
     }
     function disclosure(key, label, children, { level = 1, mark = 'folder', trailing = '' } = {}) {

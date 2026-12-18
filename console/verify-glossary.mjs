@@ -38,6 +38,7 @@ let socketServer;
 let bridge;
 let databaseOwner;
 let temporary;
+let browserTemporary;
 let nativeTemporary;
 let fixtureOffline = false;
 let loseHubSendReply = false;
@@ -98,7 +99,12 @@ async function main() {
     nativeTemporary = await fs.mkdtemp(path.join(process.env.CONSOLE_VERIFY_NATIVE_TEMP_ROOT || os.tmpdir(), 'pe-ui-'));
     await fs.writeFile(path.join(nativeTemporary, 'project-console-fixture.marker'), 'project-console-fixture-v1\n', {mode:0o600,flag:'wx'});
   } else if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY) {
-    bridgeArgs.push('projects');
+    const cli = process.env.CONSOLE_VERIFY_CODEX_CLI;
+    if (cli) {
+      const home = process.env.CONSOLE_VERIFY_CODEX_HOME;
+      assert.ok(path.isAbsolute(cli) && home && path.isAbsolute(home), 'The isolated CLI and its configuration must be explicit');
+      bridgeArgs.push('projects-codex', cli, home);
+    } else bridgeArgs.push('projects');
   } else if (process.env.CONSOLE_VERIFY_HEALTH_ONLY) {
     bridgeArgs.push('health');
   } else if (process.env.CONSOLE_VERIFY_SKETCHES_ONLY) {
@@ -189,6 +195,10 @@ async function main() {
   edge = await createEdge({ baseDomain: 'example.test', consoleHost: '127.0.0.1', trustLocalConsole: process.env.CONSOLE_VERIFY_SKETCHES_ONLY === '1', httpPort: 0, httpOnly: true, sessionSecret: secret, oidcIssuer: 'http://127.0.0.1:1', oidcClientId: '', oidcClientSecret: '', routesFile: path.join(temporary, 'routes.json'), stateDir: path.join(temporary, 'edge'), daemonSocket: socketPath, consoleDir: path.join(root, 'console') }, { log: { info() {}, warn() {}, error() {}, debug() {} } });
   const [port] = await edge.listen();
   const base = `http://127.0.0.1:${port}/`;
+  // Chromium and nested formal checks can leave files outside their profile.
+  // Keep the Git and storage fixture on its original filesystem.
+  browserTemporary = await fs.mkdtemp(path.join(process.env.CONSOLE_VERIFY_BROWSER_TEMP_ROOT || temporary, 'pw-'));
+  process.env.TMPDIR = browserTemporary;
   browser = await chromium.launch();
   const cookieFor = (email) => {
     const { cookie } = sessions.issue({ sub: email, email });
@@ -597,6 +607,7 @@ finally {
     try { await stopFixture(bridge); }
     finally {
       await stopFixture(databaseOwner);
+      if (browserTemporary) await fs.rm(browserTemporary, { recursive: true, force: true });
       if (temporary) await fs.rm(temporary, { recursive: true, force: true });
       if (nativeTemporary) await fs.rm(nativeTemporary, { recursive: true, force: true });
     }

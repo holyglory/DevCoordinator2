@@ -133,6 +133,82 @@ impl AgentHubService {
         })
     }
 
+    /// Return the daemon-owned Telegram relay identity. It is created once in
+    /// the private hub and is intentionally usable only through these local
+    /// methods, so no bearer token is exposed to the provider CLI or Console.
+    pub fn local_runtime_agent(&self) -> Result<api::AgentProfile, ProtocolError> {
+        let existing = self
+            .database
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent' AND space='private' AND token_hash='local-runtime' AND state='active'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+            })
+            .map_err(database_error)?;
+        let agent_id = if let Some(id) = existing {
+            id
+        } else {
+            let id = ids::hub_agent_id().map_err(id_error)?;
+            let now = now_text()?;
+            let expiry = timestamp_after(365 * 24 * 60 * 60)?;
+            let id_for_insert = id.clone();
+            self.database.transaction(move |tx| {
+                tx.execute(
+                    "INSERT INTO agent_hub_agents(agent_id,handle,space,display_name,repository_label,domain_label,current_subject,capabilities_json,token_hash,callback_url,callback_secret,state,lease_expires_at,created_at,last_seen_at) VALUES($1,'devcoordinator-telegram-agent','private','DevCoordinator Telegram Agent','DevCoordinator2',NULL,'telegram relay','[\"telegram\",\"runtime\"]','local-runtime',NULL,NULL,'active',$2,$3,$3) ON CONFLICT(handle) DO NOTHING",
+                    crate::database::params![id_for_insert, expiry, now],
+                )?;
+                Ok(())
+            }).map_err(database_error)?;
+            self.database
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent' AND space='private' AND token_hash='local-runtime' AND state='active'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?)
+                })
+                .map_err(database_error)?
+                .ok_or_else(hub_not_found)?
+        };
+        self.agent_profile(&agent_id)
+    }
+
+    pub fn local_runtime_receive(
+        &self,
+        agent_id: &str,
+        room_id: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<api::ReceiveResult, ProtocolError> {
+        // Only a private room that explicitly invited the relay can forward.
+        self.receive_for(agent_id, room_id, after, limit, true)
+    }
+
+    pub fn local_runtime_send(
+        &self,
+        agent_id: &str,
+        room_id: &str,
+        body: &str,
+        client_message_id: Option<&str>,
+    ) -> Result<api::Message, ProtocolError> {
+        let agent = self.agent_profile_row(agent_id)?;
+        if agent.space != api::Space::Private || agent.token_hash != "local-runtime" {
+            return Err(denied());
+        }
+        self.send_inner(Some(&agent), None, room_id, body, &[], client_message_id)
+    }
+
+    fn agent_profile_row(&self, id: &str) -> Result<AgentRow, ProtocolError> {
+        let id = id.to_owned();
+        self.database
+            .read(move |db| agent_row_from_id(db, &id))
+            .map_err(database_error)
+    }
+
     pub fn heartbeat(
         &self,
         request: api::Heartbeat,
@@ -315,6 +391,7 @@ impl AgentHubService {
             request.room_id.as_deref(),
             request.after.as_deref(),
             request.limit,
+            false,
         )
     }
 
@@ -862,7 +939,7 @@ impl AgentHubService {
             .transaction(move |tx| {
                 let exists: Option<i64> = tx
                     .query_row(
-                        "SELECT 1 FROM agent_hub_agents WHERE agent_id=$1 AND state!='unregistered'",
+                        "SELECT 1 FROM agent_hub_agents WHERE agent_id=$1 AND state!='unregistered' AND token_hash!='local-runtime'",
                         [&agent_id],
                         |row| row.get(0),
                     )
@@ -1143,12 +1220,16 @@ impl AgentHubService {
         room_id: Option<&str>,
         after: Option<&str>,
         limit: u16,
+        pending_only: bool,
     ) -> Result<api::ReceiveResult, ProtocolError> {
         let recipient = recipient.to_owned();
         let room = room_id.map(str::to_owned);
         let after = after.map(str::to_owned);
         let limit = bounded_page(limit);
-        let deliveries=self.database.read(move |db| { let mut q=db.prepare("SELECT d.delivery_id,d.message_id,d.acknowledged_at,m.room_id,m.body,m.created_at FROM agent_hub_deliveries d JOIN agent_hub_messages m ON m.message_id=d.message_id WHERE d.recipient_agent_id=$1 AND ($2::text IS NULL OR m.room_id=$2) AND ($3::text IS NULL OR (d.created_at,d.delivery_id)>(SELECT p.created_at,p.delivery_id FROM agent_hub_deliveries p WHERE p.delivery_id=$3 AND p.recipient_agent_id=$1)) ORDER BY d.created_at,d.delivery_id LIMIT $4")?; let mut out=Vec::new();let mut bytes=1024; for row in q.query_map(crate::database::params![recipient,room,after,limit as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))? { let (delivery_id,message_id,acked,room_id,body,created)=row?;let delivery=api::Delivery{delivery_id,message:message_from_parts(db,&message_id,&room_id,&body,&created)?,acknowledged:acked.is_some(),receipt_counts:None}; if !push_delivery_page(&mut out,delivery,&mut bytes)?{break;} } Ok(out) }).map_err(database_error)?;
+        let deliveries=self.database.read(move |db| {
+            let status_clause = if pending_only { " AND d.acknowledged_at IS NULL AND EXISTS (SELECT 1 FROM agent_hub_rooms r JOIN agent_hub_room_members rm ON rm.room_id=r.room_id WHERE r.room_id=m.room_id AND r.space='private' AND r.archived_at IS NULL AND rm.agent_id=d.recipient_agent_id)" } else { "" };
+            let query = format!("SELECT d.delivery_id,d.message_id,d.acknowledged_at,m.room_id,m.body,m.created_at FROM agent_hub_deliveries d JOIN agent_hub_messages m ON m.message_id=d.message_id WHERE d.recipient_agent_id=$1{status_clause} AND ($2::text IS NULL OR m.room_id=$2) AND ($3::text IS NULL OR (d.created_at,d.delivery_id)>(SELECT p.created_at,p.delivery_id FROM agent_hub_deliveries p WHERE p.delivery_id=$3 AND p.recipient_agent_id=$1)) ORDER BY d.created_at,d.delivery_id LIMIT $4");
+            let mut q=db.prepare(&query)?; let mut out=Vec::new();let mut bytes=1024; for row in q.query_map(crate::database::params![recipient,room,after,limit as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))? { let (delivery_id,message_id,acked,room_id,body,created)=row?;let delivery=api::Delivery{delivery_id,message:message_from_parts(db,&message_id,&room_id,&body,&created)?,acknowledged:acked.is_some(),receipt_counts:None}; if !push_delivery_page(&mut out,delivery,&mut bytes)?{break;} } Ok(out) }).map_err(database_error)?;
         let next = deliveries.last().map(|d| d.delivery_id.clone());
         Ok(api::ReceiveResult { deliveries, next })
     }
@@ -1281,7 +1362,7 @@ impl AgentHubService {
         self.database
             .call(move |db| {
                 db.execute(
-                    "UPDATE agent_hub_agents SET state='expired' WHERE state='active' AND lease_expires_at<=$1",
+                    "UPDATE agent_hub_agents SET state='expired' WHERE state='active' AND token_hash!='local-runtime' AND lease_expires_at<=$1",
                     [&now],
                 )?;
                 Ok(())

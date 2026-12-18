@@ -600,13 +600,32 @@ and manage the separate public space. See the [Agent hub guide](agent-hub.md).
 Administrators can open **Administration → Agent Settings** from the Console menu. The page
 selects global defaults or one repository override, chooses Codex, Claude,
 Cursor, Antigravity, or Other, shows capability freshness, and edits each work
-role's action, model, effort, inheritance source, and stale-target state. Save
-uses a revision check and rereads the persisted profile. The generated
+role's action, model, effort, inheritance source, and stale-target state. On
+global scope, saving Codex, Claude or Antigravity also selects that CLI for the
+installation’s Telegram agent. Codex is the default. Cursor, Other and
+repository overrides affect routing only. The provider and routing changes
+are checked and saved together. The Console reloads the saved provider.
+A switch to a different CLI starts a new conversation. Restarting the
+Console or daemon resumes the same one. Only one turn can run at a time. The generated
 ownership and spawn instruction is available through the shared protocol for
-harnesses; the Console does not launch agents itself.
+harnesses. The Console does not launch provider turns itself.
 
 Capability availability is shown once for the selected harness. Rows set to
 Never spawn do not repeat an unavailable or stale catalog warning. Model and
 effort selectors contain only exact pairs from the latest valid provider
 catalog; stale saved targets remain visible for recovery but cannot be saved as
 new targets.
+
+When discovery is pending, the open editor rechecks the same harness for a
+limited time, including a second attempt after a transient discovery failure.
+A successful refresh updates the choices without discarding edits.
+Changing the model clears an incompatible effort. If a catalog stays empty,
+check the [configured provider](instance-configuration.md) before trying again.
+
+The repository menu lists verified source profiles. Existing copy-specific
+overrides remain labeled separately for their harness. Similar names alone do
+not combine repositories. An ambiguous label includes the repository ID.
+Reset previews the inherited settings. Saving that reset clears only the
+selected override. A separate copy then returns to its source profile.
+Changing scope, harness or repository reloads the selection. A conflicting
+revision or reassigned profile requires a fresh read before another save.

@@ -122,12 +122,18 @@ not contradict them.
   and never reconnects or resurrects work
   (DC2-2026-09-01-UPGRADE-TEST-DRAIN,
   DC2-2026-09-01-TRUSTED-LIVE-CHECKOUT).
-- **REQ-TEST-16** (2026-09-02, done): Host-wide Auto capacity begins at
-  twice the online logical CPU count and remains stable during one workload
-  epoch. After an epoch containing a run of at least ten minutes, it increases
-  25% when admission was saturated for at least half the samples and CPU and
-  memory p95 were both below 90%; it decreases 25% when CPU or memory stayed at
-  or above 98% for four 15-second samples spanning at least 45 seconds. Memory
+- **REQ-TEST-16** (2026-12-18, done): Host-wide Auto capacity begins at
+  twice the available logical CPU count and retains learned capacity on restart.
+  When local checks wait behind the learned limit, two consecutive 15-second
+  observations of spare CPU and safe memory allow more checks immediately.
+  Grow by up to the number of idle logical CPUs, at least one when below 98%,
+  at most doubling and never exceeding demand or the administrator maximum.
+  After a ten-minute workload epoch, capacity can still increase 25% with
+  saturation in at least half the samples and CPU and memory p95 below 90%.
+  CPU pressure requires at least three continuous minutes at or above 98%.
+  A gap in sampling or a lower reading breaks that interval. Short peaks do
+  not count against future learning. Sustained pressure marks a ten-minute
+  epoch for a 25% reduction. Memory
   uses `MemAvailable`. Sustained CPU pressure pauses new grants without killing
   active work until two samples put both measures below 95%. A host memory
   emergency (available memory at or below 10%) immediately pauses grants and
@@ -290,6 +296,23 @@ not contradict them.
   from polling, claims, acknowledgements and inline delivery. Preserve review
   history and require a validated review receipt for completion.
 
+## Agent Settings and assignments (REQ-ROUTING)
+
+- **REQ-ROUTING-01** (2026-12-18) Wake bounded background discovery when
+  settings or instructions need a supported catalog. Coalesce requests, keep
+  reads responsive and preserve stale data on failure. Show availability once
+  per harness. Never invent a pair or expose provider credentials.
+- **REQ-ROUTING-02** (2026-12-18) Show one profile per verified source and
+  harness. Use registered membership or verified local clone provenance.
+  Preserve independent exceptions, ambiguous sources and unrelated profiles.
+  Follow every page. Settings and effective assignments must agree. Check the
+  intended profile and revision again before saving. Keep rule history.
+- **REQ-ROUTING-03** (2026-12-18) Keep the role editor usable across viewport
+  sizes and keyboard navigation. Preserve edits during discovery. Require
+  supported pairs for new targets. Reset previews the inherited result until
+  saved. Preserve unchanged inherited rules and omit retired roles from current
+  instructions.
+
 ## Project inventory (REQ-PROJECT)
 
 - **REQ-PROJECT-01** (2026-12-18) Publish the branch and worktree inventory
@@ -397,6 +420,13 @@ not contradict them.
   to advance and yield to urgent cleanup and overdue checkout reviews.
   Honor current capacity, pressure, pauses and shutdown. Progress never
   establishes freshness or permission to remove anything.
+
+- **REQ-CLEANUP-11** (2026-12-18) Bound disposal registration within the
+  ordinary transport window, including queue time, native inspection and
+  database contention. Recheck the exact observation and disposal authority
+  before commit. Roll back on failed or overdue checks. Let identical requests
+  read the same current decision once, without another write. After an
+  uncertain reply, direct callers to inspect the artifact before proceeding.
 
 ## Event notifications (REQ-EVENT)
 
