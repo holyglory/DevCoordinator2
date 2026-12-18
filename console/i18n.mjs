@@ -1,9 +1,18 @@
 import './navigation.js';
 import { createCatalog, negotiateLocale, recentLocales, browserLocales, matchLocale, localeCookie, intlLocales, intlFormatter } from './i18n-core.mjs';
-const read = async file => {
+const download = async file => {
   const response = await fetch(`/locales/${file}`, { cache: 'no-cache' });
   if (!response.ok) throw new Error('Language file unavailable');
   return response.json();
+};
+const read = async file => {
+  try { return await download(file); }
+  catch (error) {
+    // A network change can interrupt either the fetch or its response body.
+    // Retry this static GET once. HTTP errors and invalid JSON stay visible.
+    if (!(error instanceof TypeError)) throw error;
+    return download(file);
+  }
 };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const stored = (key, fallback = null) => { try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; } };
