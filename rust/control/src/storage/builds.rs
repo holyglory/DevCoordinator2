@@ -587,7 +587,7 @@ impl StorageService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         automation_test_support::Fixture,
@@ -622,7 +622,7 @@ mod tests {
         }
     }
 
-    fn setup() -> (Fixture, StorageService, PathBuf) {
+    pub(in crate::storage) fn setup() -> (Fixture, StorageService, PathBuf) {
         let fixture = Fixture::new();
         let mut service = service(&fixture);
         service.backend = Arc::new(native::HostBackend::with_docker(
@@ -643,7 +643,7 @@ mod tests {
         (fixture, service, builds)
     }
 
-    fn begin(path: &Path, purpose: Purpose) -> api::BuildRequest {
+    pub(in crate::storage) fn begin(path: &Path, purpose: Purpose) -> api::BuildRequest {
         api::BuildRequest {
             path: path.to_str().unwrap().into(),
             run_id: "1".repeat(32),
@@ -661,7 +661,7 @@ mod tests {
             .unwrap()
             .jobs
     }
-    fn profile(target: &Path) {
+    pub(in crate::storage) fn profile(target: &Path) {
         let d = target.join("debug");
         for name in ["deps", "build", ".fingerprint"] {
             disk::create_dir_all(d.join(name)).unwrap();

@@ -113,7 +113,7 @@ impl CapacityBroker {
         let mut state = self.state()?;
         if state.stopping
             || !state.registered_runs.contains_key(run)
-            || state.checkout_runs.contains_key(run)
+            || state.native_runs.contains_key(run)
             || state.remote.runs.contains_key(run)
         {
             return Err(unavailable());
@@ -234,7 +234,7 @@ impl CapacityBroker {
                 state.remote.queued.insert(at, id);
             }
             Decision::Approved => {
-                state.grant(id, false, self.inner.random.as_ref(), now)?;
+                state.grant(id, None, self.inner.random.as_ref())?;
                 state
                     .remote
                     .runs
