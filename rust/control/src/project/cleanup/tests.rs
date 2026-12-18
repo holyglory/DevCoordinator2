@@ -4151,7 +4151,7 @@ fn check_cleanup_projection(reconciled: bool) {
                     record_json=jsonb_set(jsonb_set(record_json,'{artifact,removed_at_ms}','1'),'{artifact,revision}',to_jsonb(revision+1))
                     WHERE artifact_id='inside-build'", [])?;
             }
-            crate::project::refresh::persist_checkout(
+            fixture.service.persist_checkout(
                 connection,
                 "product",
                 "project-alpha",

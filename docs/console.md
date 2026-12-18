@@ -544,12 +544,19 @@ draft open, reloads the last choice and switches again with a storage item
 open. It checks the installed files, daemon revision and focus after Escape
 or Cancel. It requires a populated inventory and leaves the draft unsent.
 
-`CONSOLE_VERIFY_LOCALIZATION_ONLY=1` also checks startup recovery after
-interrupting individual and simultaneous downloads. For installed releases,
+The Console retries an interrupted language file download once on the same
+page. A persistent failure of a required file leaves the Reload button
+available. Missing translations still fall back to English. HTTP errors and
+malformed JSON do not trigger the transport retry.
+
+`CONSOLE_VERIFY_LOCALIZATION_ONLY=1` checks startup recovery after
+interrupting individual and simultaneous downloads, including the language
+files and the failure cases above. For installed releases,
 run `console/verify-live-tickets.mjs` through the native self-validation
 executor with `CONSOLE_VERIFY_MODE=console-startup`, the installed commit
 and a reviewed capability inventory. This uses fresh light desktop and dark
-phone sessions. Only those browser tabs drop the selected script requests.
+phone sessions. Only those browser tabs drop the selected script and
+language file requests.
 The check clicks Reload, confirms the original Health address and theme,
 and counts application starts without modifying shared state.
 `CONSOLE_VERIFY_WORKSPACE_ONLY=1` checks shared repository selection, all aspect
