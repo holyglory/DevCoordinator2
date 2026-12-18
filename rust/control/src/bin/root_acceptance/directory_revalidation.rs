@@ -276,30 +276,39 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
     // expired. Exact observation must stamp its final fresh guards instead.
     let started_at = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
     super::storage_cases::set_clock(world, started_at)?;
-    let key = "directory-final-guard-time";
     let barrier = world.state.join("storage-pause-revalidation");
-    fs::write(&barrier, key).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(barrier.with_extension("ready"));
-    let before = current()?;
-    let pending = data(&world.call(
-        "storage.revalidate",
-        json!({
-            "artifact_id":id,"expected_revision":before["revision"],"idempotency_key":key
-        }),
-    )?)?
-    .clone();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !barrier.with_extension("ready").exists() {
-        ensure!(
-            Instant::now() < deadline,
-            "directory final-probe barrier not reached"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    let pause_at_final_probe = |key: &str| -> Result<String, String> {
+        fs::write(&barrier, key).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(barrier.with_extension("ready"));
+        let before = current()?;
+        let pending = data(&world.call(
+            "storage.revalidate",
+            json!({
+                "artifact_id":id,"expected_revision":before["revision"],"idempotency_key":key
+            }),
+        )?)?["job_id"]
+            .as_str()
+            .ok_or("revalidation has no identity")?
+            .to_owned();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fs::read_to_string(barrier.with_extension("ready"))
+            .ok()
+            .as_deref()
+            != Some(&pending)
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "directory final-probe barrier not reached"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(pending)
+    };
+    let pending = pause_at_final_probe("directory-final-guard-time")?;
     let final_time = started_at + 3 * 3_600_000;
     super::storage_cases::set_clock(world, final_time)?;
-    fs::remove_file(barrier).map_err(|e| e.to_string())?;
-    let result = super::storage_cases::wait_job(world, pending["job_id"].as_str().unwrap())?;
+    fs::remove_file(&barrier).map_err(|e| e.to_string())?;
+    let result = super::storage_cases::wait_job(world, &pending)?;
     let final_observation = current()?;
     ensure!(
         result["state"] == "completed"
@@ -309,6 +318,37 @@ pub(super) fn run(world: &mut World) -> Result<(), String> {
         "exact directory observation reused its expired start timestamp: {}",
         bounded_json(&result)
     );
+    // At this point only the last safety observation is left. A new
+    // active-use lease must hold the directory even if the request raced it.
+    let pending = pause_at_final_probe("directory-lease-at-final-probe")?;
+    let response = world.call(
+        "storage.lease.set",
+        json!({"artifact_ids":[id],"duration_seconds":21600}),
+    );
+    fs::remove_file(&barrier).map_err(|e| e.to_string())?;
+    let outcome = super::storage_cases::wait_job(world, &pending)?;
+    let lease = data(&response?)?.clone();
+    let held = current()?;
+    ensure!(
+        outcome["state"] == "failed"
+            && matches!(
+                outcome["error_code"].as_str(),
+                Some("artifact_changed" | "active_lease")
+            )
+            && outcome["receipts"][0]["status"] == "blocked"
+            && outcome["receipts"][0]["artifact_id"] == id
+            && held["deletable"] == false
+            && held["automatic_eligible"] == false
+            && held["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|r| r == "active_lease"))
+            && target.join("derived.bin").is_file(),
+        "concurrent protection was not retained across the final observation"
+    );
+    data(&world.call(
+        "storage.lease.release",
+        json!({"lease_id":lease["lease_id"]}),
+    )?)?;
     world
         .measurements
         .insert("directory_observation_successes".into(), 3);

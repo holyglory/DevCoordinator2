@@ -2117,6 +2117,190 @@ mod tests {
     }
 
     #[test]
+    fn lease_conflicts_name_the_cleanup_claim_and_preserve_every_target() {
+        use super::super::read_tests::{record, save};
+        let fixture = Fixture::new();
+        let service = scan_service(&fixture, Arc::new(ScanDocker::default()));
+        let caller = system_caller();
+        let mut item = record("owned", service.now_ms());
+        let dependency = record("dependency", service.now_ms());
+        item.artifact.dependencies.push("dependency".into());
+        let parent = record("parent", service.now_ms());
+        let safe = record("independent", service.now_ms());
+        let mut alias = record("alias", service.now_ms());
+        let mut child = record("child", service.now_ms());
+        item.ancestor_keys.push(parent.resource_key.clone());
+        alias.resource_key.clone_from(&item.resource_key);
+        child.ancestor_keys.push(item.resource_key.clone());
+        for r in [&item, &parent, &safe, &alias, &child, &dependency] {
+            save(&service, r);
+        }
+        let plan = service
+            .plan(
+                api::PlanRequest {
+                    artifact_ids: vec!["owned".into()],
+                    atomic: None,
+                    automatic: false,
+                    include_persistent_data: false,
+                },
+                &caller,
+            )
+            .unwrap();
+        assert!(plan.ready, "{plan:?}");
+        let selected = service.stored_plan(&plan.plan_id).unwrap().records;
+        assert!(
+            selected
+                .iter()
+                .any(|r| r.artifact.artifact_id == "dependency")
+        );
+        let job = service
+            .start(
+                api::Start {
+                    plan_id: plan.plan_id.clone(),
+                    idempotency_key: "lease-race".into(),
+                },
+                &caller,
+            )
+            .unwrap();
+        assert!(service.begin_job(&job.job_id).unwrap().is_some());
+        let guard = service.lock_resources(&job.job_id, &selected).unwrap();
+        let protect = |id: &str| {
+            service.lease(
+                api::LeaseSet {
+                    lease_id: None,
+                    artifact_ids: vec!["independent".into(), id.into()],
+                    duration_seconds: 600,
+                },
+                &caller,
+            )
+        };
+        for id in ["owned", "parent", "alias", "child", "dependency"] {
+            let err = protect(id).unwrap_err();
+            assert_eq!(err.code, devcoordinator2_api::ErrorCode::Busy);
+            assert_eq!(err.message, "artifact_cleanup_in_progress");
+            let advice = err.recovery.expect("wait on the actual cleanup claim");
+            assert!(advice.waitable && !advice.retryable);
+            assert_eq!(
+                advice.options[0].operation.as_deref(),
+                Some("storage.job.status")
+            );
+            assert_eq!(advice.options[0].target.as_ref(), Some(&job.job_id));
+            assert_eq!(service.record("independent").unwrap().artifact.revision, 1);
+        }
+        let reference = api::JobReference {
+            job_id: job.job_id.clone(),
+        };
+        service.cancel(reference, &caller).unwrap();
+        assert!(
+            protect("owned").is_err(),
+            "an unresolved cancellation retains its claim"
+        );
+        drop(guard);
+        service.execute_job(&job.job_id).unwrap();
+        assert!(matches!(
+            service.job(&job.job_id).unwrap().state,
+            api::JobState::Cancelled
+        ));
+        // An orphaned terminal claim cannot be retried by waiting on a
+        // finished job. It also must not permit an edit.
+        let stale = service.lock_resources(&job.job_id, &selected).unwrap();
+        let held = protect("owned").unwrap_err().recovery.unwrap();
+        assert!(!held.waitable && !held.retryable && held.options[0].target.is_none());
+        drop(stale);
+        // The inverse order must still keep an already admitted group
+        // intact when one dependency acquires a lease before its claim.
+        let admitted = service
+            .start(
+                api::Start {
+                    plan_id: plan.plan_id,
+                    idempotency_key: "leased-dependency".into(),
+                },
+                &caller,
+            )
+            .unwrap();
+        protect("dependency").unwrap();
+        service
+            .execute_queued_job_for_fixture(&admitted.job_id)
+            .unwrap();
+        let result = service.job(&admitted.job_id).unwrap();
+        assert!(matches!(result.state, api::JobState::Failed));
+        assert_eq!(result.receipts.len(), selected.len());
+        assert!(
+            result
+                .receipts
+                .iter()
+                .all(|r| r.status == "blocked" && r.removed_at_ms.is_none())
+        );
+        assert!(
+            result.receipts.iter().any(|r| r.artifact_id == "dependency"
+                && matches!(r.code.as_deref(), Some("active_lease" | "artifact_changed"))),
+            "{:?}",
+            result.receipts
+        );
+        protect("owned").unwrap();
+        for id in ["owned", "parent", "alias", "child", "independent"] {
+            let held = service.artifact(id).unwrap();
+            assert!(
+                !held.deletable && held.reasons.iter().any(|r| r == "active_lease"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn lease_write_cannot_overwrite_a_newer_protection_or_revive_a_removed_target() {
+        use super::super::read_tests::{record, save};
+        let fixture = Fixture::new();
+        let service = scan_service(&fixture, Arc::new(ScanDocker::default()));
+        let caller = system_caller();
+        let now = service.now_ms();
+        let item = record("changed", now);
+        save(&service, &item);
+        let protect = || {
+            service.lease(
+                api::LeaseSet {
+                    lease_id: None,
+                    artifact_ids: vec!["changed".into()],
+                    duration_seconds: 600,
+                },
+                &caller,
+            )
+        };
+        let grant = std::thread::scope(|scope| {
+            let waiting=fixture.database.transaction(|c|{
+                c.query_row("SELECT artifact_id FROM storage_artifacts WHERE artifact_id='changed' FOR UPDATE",[],|row|row.get::<_,String>(0))?;
+                let attempt=scope.spawn(|| crate::database::maintenance_context(protect));
+                let until=std::time::Instant::now()+Duration::from_secs(3);
+                while !c.query_row("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",[],|r|r.get::<_,bool>(0))? {
+                    assert!(std::time::Instant::now()<until,"lease did not reach the locked row");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                c.execute("UPDATE storage_artifacts SET revision=revision+1,
+                      record_json=jsonb_set(jsonb_set(record_json,'{artifact,protected}','true'),'{artifact,revision}',to_jsonb(revision+1))
+                      WHERE artifact_id='changed'",[])?;
+                Ok(attempt)
+            }).unwrap();
+            waiting.join().unwrap()
+        });
+        let mut current = service.record("changed").unwrap();
+        assert!(
+            current.artifact.protected,
+            "a lease must not roll back a newer pin"
+        );
+        if let Err(error) = grant {
+            assert_eq!(error.message, "artifact_changed");
+        }
+        current.artifact.removed_at_ms = Some(now);
+        save(&service, &current);
+        let refused = protect().expect_err("removed records cannot be leased");
+        assert_eq!(refused.message, "artifact_changed");
+        assert_eq!(
+            service.record("changed").unwrap().artifact.removed_at_ms,
+            Some(now)
+        );
+    }
+
+    #[test]
     fn cancelled_storage_scan_stops_before_another_native_step() {
         let fixture = Fixture::new();
         let docker = Arc::new(ScanDocker::default());

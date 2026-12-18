@@ -5,6 +5,7 @@ mod checkout_sources;
 mod cleanup;
 pub(crate) mod evidence;
 pub mod fs;
+mod leases;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) use lifecycle::relocate_source_paths;
@@ -1288,75 +1289,6 @@ impl StorageService {
         })
     }
 
-    pub fn lease(&self, p: api::LeaseSet, caller: &Caller) -> Result<api::Lease, ProtocolError> {
-        if p.artifact_ids.is_empty()
-            || p.artifact_ids.len() > MAX_SELECTION
-            || !(1..=86_400).contains(&p.duration_seconds)
-        {
-            return Err(invalid("invalid_lease"));
-        }
-        let resources = p
-            .artifact_ids
-            .iter()
-            .map(|id| self.record(id).map(|r| (r.resource_key, r.ancestor_keys)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let lease = api::Lease {
-            lease_id: p.lease_id.unwrap_or(new_id("sl")?),
-            artifact_ids: p.artifact_ids,
-            expires_at_ms: self.now_ms().saturating_add(p.duration_seconds * 1000),
-        };
-        let copy = lease.clone();
-        let value = json(&lease)?;
-        let actor = caller.actor();
-        let now = self.now_ms();
-        self.database.transaction(move|c| {
-            for (resource,ancestors) in resources {locks::ensure_tree_editable(c,&resource,&ancestors,None)?;}
-            let old=c.query_row("SELECT lease_json FROM storage_leases WHERE lease_id=$1",[&copy.lease_id],|r|r.get::<_,String>(0)).optional()?;
-            if let Some(old)=old {remember_lease_use(c,&parse::<api::Lease>(&old).map_err(DatabaseError::Domain)?,now)?;}
-            remember_lease_use(c,&copy,now)?;
-            c.execute("INSERT INTO storage_leases VALUES($1,$2,$3,$4) ON CONFLICT(lease_id) DO UPDATE SET lease_json=excluded.lease_json,expires_at_ms=excluded.expires_at_ms",crate::database::params![copy.lease_id,actor,value,copy.expires_at_ms as i64])?;Ok(())
-        }).map_err(db_error)?;
-        self.wake.notify_one();
-        Ok(lease)
-    }
-
-    pub fn release_lease(
-        &self,
-        p: api::LeaseRelease,
-        caller: &Caller,
-    ) -> Result<api::Lease, ProtocolError> {
-        let actor = caller.actor();
-        let now = self.now_ms();
-        let value = self
-            .database
-            .transaction(move |c| {
-                let value = c
-                    .query_row(
-                        "SELECT lease_json FROM storage_leases WHERE lease_id=$1",
-                        [&p.lease_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| DatabaseError::Domain(not_found("lease_not_found")))?;
-                let mut lease: api::Lease = parse(&value).map_err(DatabaseError::Domain)?;
-                remember_lease_use(c, &lease, now)?;
-                lease.expires_at_ms = now;
-                c.execute(
-                    "UPDATE storage_leases SET expires_at_ms=$1,lease_json=$2 WHERE lease_id=$3",
-                    crate::database::params![
-                        now as i64,
-                        json(&lease).map_err(DatabaseError::Domain)?,
-                        p.lease_id
-                    ],
-                )?;
-                change(c, None, "lease_released", &actor, now, "{}")?;
-                Ok(lease)
-            })
-            .map_err(db_error)?;
-        self.wake.notify_one();
-        Ok(value)
-    }
-
     pub(crate) fn queue<T: Serialize>(
         &self,
         kind: &str,
@@ -1821,38 +1753,6 @@ impl StorageService {
         };
         Ok(a)
     }
-}
-
-fn remember_lease_use(
-    c: &crate::database::Transaction<'_>,
-    lease: &api::Lease,
-    now: u64,
-) -> Result<(), DatabaseError> {
-    for id in &lease.artifact_ids {
-        let value = c
-            .query_row(
-                "SELECT record_json FROM storage_artifacts WHERE artifact_id=$1",
-                [id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(value) = value else {
-            continue;
-        };
-        let mut record: Record = parse(&value).map_err(DatabaseError::Domain)?;
-        if record.artifact.removed_at_ms.is_some() {
-            continue;
-        }
-        locks::ensure_tree_editable(c, &record.resource_key, &record.ancestor_keys, None)?;
-        let use_at = lease.expires_at_ms.min(now);
-        if record.artifact.last_used_at_ms.is_none_or(|at| at < use_at) {
-            record.artifact.last_used_at_ms = Some(use_at);
-            record.artifact.revision += 1;
-            record.update_sequence = next_sequence(c)?;
-            c.execute("UPDATE storage_artifacts SET revision=$1,record_json=$2,updated_at_ms=$3 WHERE artifact_id=$4",crate::database::params![record.artifact.revision as i64,json(&record).map_err(DatabaseError::Domain)?,now as i64,id])?;
-        }
-    }
-    Ok(())
 }
 
 fn order_contained_directories(

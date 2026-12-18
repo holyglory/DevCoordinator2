@@ -2,7 +2,7 @@ use super::{
     StorageService, db_error, fs,
     model::{Locator, Record},
 };
-use crate::database::{Database, DatabaseError};
+use crate::database::{Connection, Database, DatabaseError, OptionalExtension, params};
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +28,15 @@ impl Drop for ResourceGuard {
             Ok(())
         });
     }
+}
+
+fn acquire(c: &Connection, key: &str) -> Result<(), DatabaseError> {
+    c.query_row(
+        "SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))",
+        [format!("devcoordinator2.storage-resource:{key}")],
+        |r| r.get::<_, i32>(0),
+    )?;
+    Ok(())
 }
 
 impl StorageService {
@@ -66,7 +75,7 @@ impl StorageService {
         let id = job.to_owned();
         self.database.transaction(move|c|{
             for (key,exclusive) in &claims {
-                c.query_row("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))",[format!("devcoordinator2.storage-resource:{key}")],|r|r.get::<_,i32>(0))?;
+                acquire(c,key)?;
                 let conflict=c.query_row("SELECT EXISTS(SELECT 1 FROM storage_resource_locks WHERE resource_key=$1 AND job_id<>$2 AND (exclusive=1 OR $3=1))",crate::database::params![key,id,*exclusive],|r|r.get::<_,bool>(0))?;
                 if conflict{return Err(DatabaseError::Domain(ProtocolError::new(ErrorCode::Busy,"artifact_cleanup_in_progress")));}
             }
@@ -90,11 +99,7 @@ pub(super) fn ensure_tree_editable(
         .chain(ancestors.iter().map(String::as_str))
         .collect::<BTreeSet<_>>()
     {
-        c.query_row(
-            "SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))",
-            [format!("devcoordinator2.storage-resource:{key}")],
-            |row| row.get::<_, i32>(0),
-        )?;
+        acquire(c, key)?;
     }
     ensure_editable(c, resource, job)?;
     for ancestor in ancestors {
@@ -114,11 +119,7 @@ pub(super) fn ensure_editable(
     resource: &str,
     job: Option<&str>,
 ) -> Result<(), DatabaseError> {
-    c.query_row(
-        "SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))",
-        [format!("devcoordinator2.storage-resource:{resource}")],
-        |row| row.get::<_, i32>(0),
-    )?;
+    acquire(c, resource)?;
     let busy=c.query_row("SELECT EXISTS(SELECT 1 FROM storage_resource_locks WHERE resource_key=$1 AND ($2::text IS NULL OR job_id<>$2))",crate::database::params![resource,job],|r|r.get::<_,bool>(0))?;
     if busy {
         return Err(DatabaseError::Domain(ProtocolError::new(
@@ -127,4 +128,95 @@ pub(super) fn ensure_editable(
         )));
     }
     Ok(())
+}
+
+/// Lease changes serialize with the same tree claims as cleanup. Only a
+/// protection that leaves all active coverage intact can cross a reader.
+/// A claim on an ancestor shared by independent siblings is not a conflict.
+pub(super) fn guard_lease(
+    c: &Connection,
+    keys: &BTreeMap<&str, bool>,
+    protects_only: bool,
+) -> Result<(), DatabaseError> {
+    for key in keys.keys() {
+        acquire(c, key)?;
+    }
+    let conflict = c.query_row(
+        "WITH claims AS (
+            SELECT l.job_id,j.kind,j.state,
+                COALESCE(j.job_json->>'job_id'=l.job_id AND j.job_json->>'kind'=j.kind
+                    AND j.job_json->>'state'=j.state AND j.state IN ('queued','running','cancelling'),false) live,
+                COALESCE(j.kind='revalidate'
+                    AND j.request_json#>>'{input,artifact_id}'=j.request_json#>>'{bound,artifact,artifact_id}'
+                    AND ((l.exclusive=1 AND j.request_json#>>'{bound,resource_key}'=l.resource_key)
+                       OR (l.exclusive=0 AND j.request_json#>'{bound,ancestor_keys}' @> jsonb_build_array(l.resource_key)))
+                    AND NOT EXISTS(SELECT 1 FROM storage_item_intents i WHERE i.job_id=l.job_id),false) reader
+            FROM jsonb_each($1::jsonb) k
+            JOIN storage_resource_locks l ON l.resource_key=k.key
+            LEFT JOIN storage_jobs j USING(job_id)
+            WHERE l.exclusive=1 OR k.value='true'::jsonb
+        )
+        SELECT CASE WHEN live THEN job_id END,
+               CASE WHEN live THEN kind END,CASE WHEN live THEN state END
+        FROM claims WHERE NOT ($2::boolean AND live AND reader)
+        ORDER BY reader,job_id LIMIT 1",
+        params![super::json(keys).map_err(DatabaseError::Domain)?, protects_only],
+        |r| Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        )),
+    ).optional()?;
+    if let Some((id, kind, state)) = conflict {
+        return Err(DatabaseError::Domain(lease_conflict(
+            id,
+            kind.as_deref(),
+            state,
+        )));
+    }
+    Ok(())
+}
+
+fn lease_conflict(job: Option<String>, kind: Option<&str>, state: Option<String>) -> ProtocolError {
+    use devcoordinator2_api::{
+        OperationId,
+        recovery::{Action, Class, Guidance, RecoveryOption},
+    };
+    let reason = match kind {
+        Some("cleanup") => "artifact_cleanup_in_progress",
+        Some("revalidate") => "artifact_revalidation_in_progress",
+        _ => "artifact_storage_claimed",
+    };
+    // Both lease operations and storage.job.status require server admin.
+    // Return only the public status subject, never a resource key or path.
+    let mut guidance = Guidance::transient(reason, "storage_claim");
+    guidance.state = state;
+    let (action, operation, effect) = if job.is_some() {
+        (
+            Action::Wait,
+            OperationId::StorageJobStatus,
+            "Follow the named job to a terminal state. Leave cleanup and all current protections intact.",
+        )
+    } else {
+        guidance.waitable = false;
+        guidance.class = Class::Conflict;
+        (
+            Action::Inspect,
+            OperationId::StorageArtifactGet,
+            "The resource claim has no confirmed active job. Inspect the selected artifacts and resolve the claim with the storage administrator.",
+        )
+    };
+    guidance.options.push(RecoveryOption {
+        id: "inspect-storage-claim".into(),
+        action,
+        operation: Some(operation.name().into()),
+        effect: effect.into(),
+        target: job,
+        cost: None,
+        risk: None,
+        prerequisites: vec!["No lease changes were applied. Check the original selection with storage.artifact.get before requesting protection again. Never use a removed or replaced target.".into()],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    ProtocolError::new(ErrorCode::Busy, reason).with_recovery(guidance)
 }
