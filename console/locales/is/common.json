@@ -288,6 +288,7 @@
   "agent_administration": "Stjórnun",
   "agent_settings": "Stillingar erindreka",
   "agent_configure_routing": "Veldu hvernig hvert keyrsluumhverfi úthlutar verkefnum til erindreka sem það ræsir.",
+  "agent_switch_provider": "Þegar þú vistar mun Telegram-aðstoðarmaðurinn nota {provider}.",
   "agent_administrator_only": "Aðeins fyrir stjórnendur",
   "agent_scope": "Gildissvið",
   "agent_global_defaults": "Almenn sjálfgefin gildi",

@@ -289,6 +289,7 @@
   "agent_administration": "Hallinta",
   "agent_settings": "Agenttien asetukset",
   "agent_configure_routing": "Määritä, miten kukin suoritusympäristö jakaa työt käynnistämilleen agenteille.",
+  "agent_switch_provider": "Tallennuksen jälkeen Telegram-agentti käyttää palvelua {provider}.",
   "agent_administrator_only": "Vain ylläpitäjille",
   "agent_scope": "Kohde",
   "agent_global_defaults": "Yleiset oletusasetukset",

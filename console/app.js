@@ -4452,6 +4452,7 @@ const viewAgentSettings = guard(async () => {
   const signal = viewAbort.signal;
   const scope = state.agentScope === 'repository' ? 'repository' : 'global';
   const runtimeSettings = scope === 'global' ? await api('agent.runtime.settings.get', {}) : null;
+  if (signal.aborted) return;
   if (runtimeSettings) state.agentHarness = state.pendingAgentProvider ?? runtimeSettings.provider;
   const harness = state.agentHarness;
   const loaded = await readAgentSettings(scope, harness, scope === 'repository' ? state.agentRepositoryId : null, signal);
@@ -4472,7 +4473,14 @@ const viewAgentSettings = guard(async () => {
     return `<option value="${esc(repo.repository_id)}"${repo === selected ? ' selected' : ''}>${esc(repo.display_name + suffix)}</option>`;
   }).join('');
   const renderRules = rules => settings.roles.filter((role) => !role.retired).map((role) => { const rule = rules.find((candidate) => candidate.role_id === role.role_id) || { role_id: role.role_id, action: 'never_spawn', model: null, effort: null, inherited: false, stale: false }; const options = agentRuleOptions(rule, settings.capabilities); return `<tr data-agent-role="${esc(role.role_id)}"><td data-label="${agentText('role')}"><strong>${esc(role.title)}</strong><small class="muted mono">${esc(role.role_id)}</small></td><td data-label="${agentText('action')}"><select aria-label="${agentText('action')} — ${esc(role.title)}" data-agent-action>${options.action}</select></td><td data-label="${agentText('model')}"><select aria-label="${agentText('model')} — ${esc(role.title)}" data-agent-model${options.disabled}>${options.models}</select></td><td data-label="${agentText('effort')}"><select aria-label="${agentText('effort')} — ${esc(role.title)}" data-agent-effort${options.disabled}>${options.efforts}</select></td><td data-label="${agentText('capability_status')}" data-agent-status></td><td data-label="${agentText('source')}">${rule.inherited ? `<span class="muted">${agentText('global_default')}</span>` : `<span class="muted">${agentText('this_scope')}</span>`}</td></tr>`; }).join('');
-  main.innerHTML = `<section class="agent-settings-page"><header class="agent-settings-heading"><div><p class="eyebrow">${agentText('administration').toUpperCase()}</p><h1><a class="destination-link" href="#/admin">${agentText('settings')}</a></h1><p class="muted">${agentText('configure_routing')}</p></div><span class="agent-admin-badge">${agentText('administrator_only')}</span></header><section class="agent-settings-controls"><div class="agent-control-group"><span class="agent-control-label">${agentText('scope')}</span><div class="seg" role="tablist"><button type="button" class="${scope === 'global' ? 'active' : ''}" data-agent-scope="global">${agentText('global_defaults')}</button><button type="button" class="${scope === 'repository' ? 'active' : ''}" data-agent-scope="repository">${agentText('repository_override')}</button></div>${scope === 'repository' ? `<select id="agent-repository" aria-label="${agentText('repository')}">${repoOptions}</select>` : `<small class="muted">${agentText('applied_to_all_repositories')}</small>`}</div><div class="agent-control-group"><label class="agent-control-label" for="agent-harness">${agentText('harness')}</label><select id="agent-harness">${AGENT_HARNESSES.map((harness) => `<option value="${harness}"${state.agentHarness === harness ? ' selected' : ''}>${harness[0].toUpperCase() + harness.slice(1)}</option>`).join('')}</select></div><div class="agent-capability"><span class="agent-control-label">${agentText('capabilities_reported')}</span><strong class="agent-status ${freshKind}">${freshText}</strong><small class="muted">${settings.capabilities.reported_at_ms ? agentText('updated', { value: new Date(settings.capabilities.reported_at_ms).toLocaleString() }) : agentText('no_capabilities')}</small></div><button class="btn" type="button" id="agent-manage-roles">${agentText('manage_roles')}</button></section><section class="agent-matrix"><div class="agent-matrix-heading"><div><h2>${agentText('work_role_configuration')}</h2><p class="muted">${agentText('choose_spawn_target')}</p></div><span class="muted">${agentText('revision', { value: settings.revision })}</span></div><div class="tablewrap"><table class="agent-role-table"><thead><tr><th>${agentText('role')}</th><th>${agentText('action')}</th><th>${agentText('model')}</th><th>${agentText('effort')}</th><th>${agentText('capability_status')}</th><th>${agentText('source')}</th></tr></thead><tbody>${renderRules(settings.rules)}</tbody></table></div></section><section class="agent-settings-footer"><p class="muted">${agentText('inheritance_note')}</p><div><button class="btn" type="button" id="agent-reset">${agentText('reset_to_defaults')}</button><button class="btn btn-primary" type="button" id="agent-save">${agentText('save_changes')}</button></div></section></section>`;
+  // Only an explicit change to a supported global provider can switch
+  // Telegram. Use the same condition for the notice and the revision guard.
+  const switchProvider = runtimeSettings && runtimeSettings.provider !== harness
+    && ['codex', 'claude', 'antigravity'].includes(harness);
+  const routingHint = switchProvider
+    ? agentText('switch_provider', {provider:harness[0].toUpperCase() + harness.slice(1)})
+    : agentText('configure_routing');
+  main.innerHTML = `<section class="agent-settings-page"><header class="agent-settings-heading"><div><p class="eyebrow">${agentText('administration').toUpperCase()}</p><h1><a class="destination-link" href="#/admin">${agentText('settings')}</a></h1><p class="muted">${esc(routingHint)}</p></div><span class="agent-admin-badge">${agentText('administrator_only')}</span></header><section class="agent-settings-controls"><div class="agent-control-group"><span class="agent-control-label">${agentText('scope')}</span><div class="seg" role="tablist"><button type="button" class="${scope === 'global' ? 'active' : ''}" data-agent-scope="global">${agentText('global_defaults')}</button><button type="button" class="${scope === 'repository' ? 'active' : ''}" data-agent-scope="repository">${agentText('repository_override')}</button></div>${scope === 'repository' ? `<select id="agent-repository" aria-label="${agentText('repository')}">${repoOptions}</select>` : `<small class="muted">${agentText('applied_to_all_repositories')}</small>`}</div><div class="agent-control-group"><label class="agent-control-label" for="agent-harness">${agentText('harness')}</label><select id="agent-harness">${AGENT_HARNESSES.map((harness) => `<option value="${harness}"${state.agentHarness === harness ? ' selected' : ''}>${harness[0].toUpperCase() + harness.slice(1)}</option>`).join('')}</select></div><div class="agent-capability"><span class="agent-control-label">${agentText('capabilities_reported')}</span><strong class="agent-status ${freshKind}">${freshText}</strong><small class="muted">${settings.capabilities.reported_at_ms ? agentText('updated', { value: new Date(settings.capabilities.reported_at_ms).toLocaleString() }) : agentText('no_capabilities')}</small></div><button class="btn" type="button" id="agent-manage-roles">${agentText('manage_roles')}</button></section><section class="agent-matrix"><div class="agent-matrix-heading"><div><h2>${agentText('work_role_configuration')}</h2><p class="muted">${agentText('choose_spawn_target')}</p></div><span class="muted">${agentText('revision', { value: settings.revision })}</span></div><div class="tablewrap"><table class="agent-role-table"><thead><tr><th>${agentText('role')}</th><th>${agentText('action')}</th><th>${agentText('model')}</th><th>${agentText('effort')}</th><th>${agentText('capability_status')}</th><th>${agentText('source')}</th></tr></thead><tbody>${renderRules(settings.rules)}</tbody></table></div></section><section class="agent-settings-footer"><p class="muted">${agentText('inheritance_note')}</p><div><button class="btn" type="button" id="agent-reset">${agentText('reset_to_defaults')}</button><button class="btn btn-primary" type="button" id="agent-save">${agentText('save_changes')}</button></div></section></section>`;
   // A render can keep the outgoing editor visible while it resolves
   // the next scope. Retire that specific form as soon as its read expires.
   const editor = $('.agent-settings-page', main);
@@ -4485,6 +4493,7 @@ const viewAgentSettings = guard(async () => {
   };
   bindSeg(main, 'agent-scope', next => {
     if (next === scope) return;
+    state.pendingAgentProvider = null;
     state.agentScope = next;
     refreshEditor(next === 'repository' ? '#agent-repository' : '[data-agent-scope="global"]');
   });
@@ -4556,11 +4565,11 @@ const viewAgentSettings = guard(async () => {
       .map(edit => edit.rule);
     const input = {scope, harness, expected_revision:settings.revision, rules};
     if (repositoryId) Object.assign(input, {repository_id:repositoryId, expected_repository_id:repositoryId});
-    if (runtimeSettings && runtimeSettings.provider !== harness) input.expected_runtime_revision = runtimeSettings.revision;
+    if (switchProvider) input.expected_runtime_revision = runtimeSettings.revision;
     await act(save, 'agent.settings.save', input, result => {
       if (signal.aborted) return;
       if (scope === 'repository') state.agentRepositoryId = result.repository_id;
-      if (runtimeSettings) state.pendingAgentProvider = null;
+      if (switchProvider || runtimeSettings?.provider === harness) state.pendingAgentProvider = null;
       return refreshEditor('#agent-save');
     });
   });
@@ -5576,6 +5585,7 @@ async function render(event) {
   const signal = viewAbort.signal;
   const requestedHash = location.hash;
   let parsed = navigation.parse(requestedHash);
+  if (parsed.view !== 'admin' || parsed.params?.get('settings') !== 'agents') state.pendingAgentProvider = null;
   // Host health is administrator-only. Keep the project chooser for other users.
   if (parsed.home && !state.who?.administrator) parsed = navigation.parse('#/projects');
   await languageReady;

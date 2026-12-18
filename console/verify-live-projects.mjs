@@ -25,7 +25,7 @@ export async function verifyAgentSettingsJourney({page, base, repository, read, 
   let writes = 0, errors = 0;
   const guard = route => {
     const operation = new URL(route.request().url()).pathname.split('/').pop();
-    if (operation === 'agent.settings.get') return route.continue();
+    if (operation === 'agent.settings.get' || operation === 'agent.runtime.settings.get') return route.continue();
     writes++;
     return route.abort();
   };
@@ -33,8 +33,19 @@ export async function verifyAgentSettingsJourney({page, base, repository, read, 
   page.on('pageerror',failed);
   await page.route('**/api/v3/agent.*',guard);
   try {
+    // The global selector opens on the saved Telegram provider. Inspect
+    // Codex without ever submitting a provider change, including on reload.
+    const chooseCatalog = async () => {
+      const harness = editor.locator('#agent-harness');
+      if (await harness.inputValue() !== 'codex') {
+        await harness.selectOption('codex');
+        await page.waitForFunction(() => document.activeElement?.id === 'agent-harness'
+          && document.activeElement.value === 'codex');
+      }
+      await ready.waitFor({timeout:105000});
+    };
     await page.goto(new URL('#/admin?settings=agents',base).href);
-    await ready.waitFor({timeout:30000});
+    await chooseCatalog();
     const global = {scope:'global',harness:'codex'};
     const current = await read(global);
     const catalog = current.capabilities;
@@ -70,7 +81,7 @@ export async function verifyAgentSettingsJourney({page, base, repository, read, 
     }
     check('Each model enables exactly its supported efforts',pairsMatch);
     await page.reload();
-    await ready.waitFor({timeout:30000});
+    await chooseCatalog();
     check('Reload restores the stored choices without saving',await matches(current));
 
     const choices = [], cursors = new Set();

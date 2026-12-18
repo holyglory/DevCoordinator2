@@ -288,6 +288,7 @@
   "agent_administration": "Administrimi",
   "agent_settings": "Cilësimet e agjentëve",
   "agent_configure_routing": "Konfiguro si e shpërndan punën çdo mjedis ekzekutimi mes agjentëve që nis.",
+  "agent_switch_provider": "Pas ruajtjes, agjenti i Telegram do të përdorë {provider}.",
   "agent_administrator_only": "Vetëm për administratorët",
   "agent_scope": "Fusha e zbatimit",
   "agent_global_defaults": "Vlerat e parazgjedhura globale",

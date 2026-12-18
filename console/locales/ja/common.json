@@ -285,6 +285,7 @@
   "agent_administration": "管理",
   "agent_settings": "エージェントの設定",
   "agent_configure_routing": "各実行環境で、起動したエージェントに作業を割り当てる方法を設定します。",
+  "agent_switch_provider": "保存すると Telegram エージェントは {provider} に切り替わります。",
   "agent_administrator_only": "管理者のみ",
   "agent_scope": "適用範囲",
   "agent_global_defaults": "全体の既定値",

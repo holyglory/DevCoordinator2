@@ -1059,6 +1059,7 @@ mod tests {
         let change = |expected| devcoordinator2_api::params::AgentSettingsSave {
             scope: Scope::Global,
             repository_id: None,
+            expected_repository_id: None,
             harness: ClientKind::Claude,
             expected_revision: 0,
             expected_runtime_revision: Some(expected),
