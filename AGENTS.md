@@ -166,6 +166,11 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   different requests through contention and require explicit replacement of
   the identified run. Test focused runs with unrelated invalid drafts, stale
   retry evidence and current dependencies. Full release checks still apply.
+- Verify remote admission in a marked, isolated instance with an occupied
+  local slot. Check the non-executing preview, exact policy, waiting time,
+  host and resource conflicts, revocation and administrator limits. Keep
+  local work on ordinary admission. Never send a fixture to a real remote
+  host or change live capacity to simulate a queue.
 - Before complete skill validation, run the Rust workspace checks and build the
   release `devcoordinator2`, `devcoordinator2-tooling`,
   `devcoordinator2-executor`, and `devcoordinator2-migrate-authority` binaries, including the tooling self-test fixture

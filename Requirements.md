@@ -264,6 +264,19 @@ not contradict them.
   preflights and applicable cleanup. Report errors in independent draft
   definitions separately. Reject ambiguity or defects affecting execution.
   Retain strict full-configuration validation.
+- **REQ-TEST-29** (2026-12-18) Within the same admission broker, let
+  reviewed lightweight wrappers run remote work and collect completed
+  results when local build slots are full. Reserve separate bounded local
+  coordination capacity for execution and collection. Give a remote host
+  one owner across both roles. Preserve named resource conflicts, fair
+  turns, the administrator maximum, pressure pauses, ownership checks,
+  drain, cancellation, cleanup, evidence and normal proof requirements.
+  Bind approval to the actual registered non-root caller, checkout, source,
+  configuration, selection, tier and command. Allow inspection before the
+  first run without dispatch or a grant. Recheck at admission. A check name,
+  client declaration or repository setting cannot grant an exception.
+  Ordinary local work keeps its existing limits. Show the location, waiting
+  reason, queue position and live wait separately from process time.
 
 ## Managed cleanup (REQ-CLEANUP)
 

@@ -296,6 +296,22 @@ also includes `phases` for fixture preparation, case execution and cleanup.
 Fixture and cleanup log selectors require both check and case identities.
 Measurements never control success progression.
 
+While a check waits, `checks[].execution.capacity_wait_ms` includes the
+time already spent in the current wait. A queued process has no process
+start time. Use the optional `admission` on a check or one of its cases to
+see what can proceed. It reports `location` (`local` or `remote`), with a
+numeric `host` and `role` (`execute` or `collect`) for approved remote work.
+While waiting, `wait_ms` is the age of the oldest live request, measured
+on the monotonic clock. `queue_position` starts at one and describes arrival
+order within the queue. Fair turns and resource eligibility can change grant
+order. A missing observation gives no position or time estimate.
+
+The waiting `reason` can be `local_capacity`, `administrator_cap`,
+`remote_host`, `coordination_capacity`, `resource_conflict`, `verifying`,
+`memory_emergency`, `sustained_pressure` or `fair_turn`. Keep the admitted
+request and its original deadline. Inspect `test.capacity.get` and wait for
+the tracked run. No status field authorizes a duplicate start or a cap change.
+
 summary.json fields (result schema 2; schema 1 is not read or translated):
 `schema_version`, `run_id`, `test`, `requested_tier`, `readiness_eligible`,
 `proof`, `selection`, `origin_run_id`,
@@ -326,6 +342,27 @@ no failure log. Diagnostic files expire with their owning run's existing
 retention policy; no diagnostic is `log_not_found`, and missing or changed
 retained bytes are `test_log_unavailable`.
 
+## test.capacity.preview
+
+Use the registered non-root execution account locally. Supply `path` and the
+single `check` to inspect. Supply the same optional `test` or `targets`,
+`checks`, `cases` and `tier` as the proposed `test.start`. The singular
+`check` identifies a leaf inside that selection. It does not narrow the
+selection. Omitting `tier` selects release as on start.
+
+The operation validates the inputs and returns `uid`, `gid`, `repository_id`,
+`worktree_id`, `test`, `check`, `requested_tier`, `source_digest`,
+`config_digest` and `binding_digest`. It never launches the test, acquires a
+slot, edits a policy or reserves the result. Do not send an identity, host,
+role or digest as a request field. A remote Console identity cannot perform
+a local preview. Correct an invalid or ineligible selection before previewing
+again. Use an ordinary managed start for local work.
+
+Only the separate [instance policy](instance-configuration.md#remote-test-coordination)
+can authorize that exact binding. A different source, checkout, command,
+selection or effective configuration needs a fresh review. Treat the response
+as private administrative data. Keep it out of repository files and logs.
+
 ## test.capacity.get | test.capacity.set
 
 - `test.capacity.get` takes no arguments.
@@ -339,6 +376,13 @@ reason, previous_capacity, new_capacity, cap, p95_cpu_percent,
 p95_memory_percent, saturation_fraction, epoch_seconds}`. Evidence values may
 be null when unavailable. Use `call test.capacity.get` to read and
 `call test.capacity.set --params '{"cap":null}'` to restore Auto admission.
+
+While a run with approved remote work is registered, the optional `remote`
+object reports `execution_limit` (2), `collection_limit` (1), `executing`,
+`collecting`, `waiting_for_execution` and `waiting_for_collection`. Overall
+`active` and `waiting` include remote work. A full local Auto budget can
+coexist with approved remote work. The administrator maximum and pressure
+pauses apply across all three kinds of work.
 
 ## test.log.catalog
 
