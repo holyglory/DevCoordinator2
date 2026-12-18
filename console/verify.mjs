@@ -1250,6 +1250,27 @@ async function waitForSettledCall(daemon, page, predicateOrCommand) {
   await waitForRenderFrame(page);
 }
 
+// The Health sections finish independently. Successful and failed reads both
+// settle, and the assertions below still check what the user actually sees.
+function matrixViewSettled(view) {
+  if (document.querySelector('.skeleton')) return false;
+  if (view !== '#/health') return true;
+  const root = document.querySelector('main .health-dashboard');
+  return Boolean(root?.querySelector('#hi-incident-panel')
+    && root.querySelector('.hi-repositories[aria-busy="false"]')
+    && root.querySelector('[data-hi-host-slot] > .hi-error, .hi-host[data-state="ready"] #hi-history[aria-busy="false"]'));
+}
+
+function usageRangeRendered(previous) {
+  const dashboard = document.querySelector('main .usage-dashboard');
+  return !previous.isConnected && Boolean(dashboard?.querySelector('[data-codex-range="7d"].active')
+    && dashboard.querySelector('.usage-phase-chart'));
+}
+
+async function waitForReceived(daemon, operation, cursor) {
+  while ((await daemon.waitForReceivedAfter(cursor++)).operation !== operation) {}
+}
+
 async function main() {
   await fs.mkdir(OUT, { recursive: true });
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dc2-verify-'));
@@ -1276,6 +1297,11 @@ async function run(tmp, cleanup) {
   cleanup.push(() => edge.close());
   const [port] = await edge.listen();
   const sessions = createSessionManager({ secret, ttlMs: 3600000, cookieName: 'dc2_session', cookieDomain: `.${BASE}`, secure: false });
+  // Keep the browser's own scratch files inside this invocation's cleanup boundary.
+  const launch = () => pw.chromium.launch({
+    args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`],
+    env: { ...process.env, TMPDIR: tmp },
+  });
   const holdFile = process.env.CONSOLE_VERIFY_HOLD_FILE;
   if (holdFile) {
     const scenarioName = process.env.CONSOLE_VERIFY_HOLD_SCENARIO || 'populated';
@@ -1286,7 +1312,7 @@ async function run(tmp, cleanup) {
     const holdView = process.env.CONSOLE_VERIFY_HOLD_VIEW || `#/deployments/${DEP}`;
     const targetUrl = `http://${HOST}:${port}/${holdView}`;
     if (holdView.startsWith('#/tests/')) {
-      const captureBrowser = await pw.chromium.launch({ args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`] });
+      const captureBrowser = await launch();
       cleanup.push(() => captureBrowser.close());
       const captureContext = await captureBrowser.newContext({ viewport: EVIDENCE_WIDE });
       await captureContext.addCookies([{ name: 'dc2_session', value: cookie.split(';')[0].split('=')[1], domain: `.${BASE}`, path: '/' }]);
@@ -1339,7 +1365,7 @@ async function run(tmp, cleanup) {
     });
     return;
   }
-  const browser = await pw.chromium.launch({ args: [`--host-resolver-rules=MAP *.${BASE} 127.0.0.1`] });
+  const browser = await launch();
   cleanup.push(() => browser.close());
   const report = { checks: [], failures: [] };
   const check = (name, ok, detail = '') => { report.checks.push({ name, ok, detail }); appendFileSync(path.join(OUT, 'checks.jsonl'), `${JSON.stringify({ name, ok, detail })}\n`); if (!ok) report.failures.push(`${name}: ${detail}`); };
@@ -1829,6 +1855,12 @@ async function run(tmp, cleanup) {
         // Hold collection/detail responses after shell/repository admission.
         // Holding an arbitrary earlier request measured a different loading state.
         if (scenario.delayMs) await isolateScenario(page, daemon, { ...scenario, delayExceptOperations: ['user.whoami'], ...(delayedOperations ? { delayOperations: delayedOperations } : {}) });
+        const heldHealthRead = view === '#/health' && {
+          empty: 'health.repositories', denied: 'health.summary', error: 'health.incidents', populated: 'health.history',
+        }[scenarioName];
+        if (heldHealthRead) {
+          await isolateScenario(page, daemon, { ...scenario, delayMs: true, delayOperations: [heldHealthRead] });
+        }
         const callsBeforeNavigation = daemon.calls.length;
         const scope=matrixScope(view);
         let scopedView = scope ? fixtureProjectHref(scope.view,scope.repository,scope.details) : view === '#/agent-settings' ? '#/admin?settings=agents' : view;
@@ -1848,8 +1880,7 @@ async function run(tmp, cleanup) {
           try {
             const request = await loadingRequest;
             triggerRequest = { operation: new URL(request.url()).pathname.split('/').at(-1), method: request.method(), currentDocument: request.frame() === page.mainFrame() && request.frame().url() === targetUrl };
-            let cursor=callsBeforeNavigation;
-            while ((await daemon.waitForReceivedAfter(cursor++)).operation !== triggerRequest.operation) {}
+            await waitForReceived(daemon, triggerRequest.operation, callsBeforeNavigation);
           } catch (error) {
             throw new Error(`${label}: loading request was not admitted: ${JSON.stringify({ error: error.name, triggerRequest, document: await documentEvidence(page), calls: relevantCalls(daemon.calls.slice(callsBeforeNavigation)) })}`);
           }
@@ -1861,7 +1892,14 @@ async function run(tmp, cleanup) {
         }
         else {
           try {
-            await page.waitForFunction(() => !document.querySelector('.skeleton'), null, { timeout: 15000 });
+            if (heldHealthRead) {
+              try {
+                await waitForReceived(daemon, heldHealthRead, callsBeforeNavigation);
+                await waitForRenderFrame(page);
+                check(`${label}: waits for ${heldHealthRead}`, !await page.evaluate(matrixViewSettled, view));
+              } finally { daemon.releaseDelayed(); }
+            }
+            await page.waitForFunction(matrixViewSettled, view, { timeout: 15000 });
           } catch (error) {
             if (error.name !== 'TimeoutError') throw error;
             // Hash navigation reuses a failed bootstrap. Keep the failing
@@ -1875,10 +1913,7 @@ async function run(tmp, cleanup) {
             continue;
           }
           if (scenarioName === 'populated' && view === '#/health') {
-            // Capacity and incident data load independently. Wait for both
-            // before observing the default disclosure state and their layout.
             await page.locator('.hi-host .hi-capacity-cell').first().waitFor();
-            await page.locator('#hi-incident-panel').waitFor({ state: 'attached' });
           }
           await waitForRenderFrame(page);
         }
@@ -2859,6 +2894,7 @@ async function run(tmp, cleanup) {
   await waitForProjectView(page, 'usage', 'r2');
   check('usage: changing repositories preserves the Usage view', (await page.locator('[data-project-title]').innerText()) === LONG);
   await page.goto(`http://${HOST}:${port}/#/usage/${REPO}`);
+  await waitForProjectView(page, 'usage', REPO);
   await page.waitForSelector('.usage-phase-chart');
   check('usage: provider total tokens are stacked by the six work phases',
     await page.locator('.usage-phase-chart rect').count() >= 6
@@ -2928,11 +2964,22 @@ async function run(tmp, cleanup) {
   check('interaction: clicking outside dismisses the usage hint',
     await page.locator('.usage-coverage-popover[hidden]').count() === 1
     && await usageHintToggle.getAttribute('aria-expanded') === 'false');
-  daemon.calls.length = 0;
-  await page.click('[data-codex-range="7d"]');
-  await page.waitForSelector('.usage-phase-chart');
-  await waitForSettledCall(daemon, page,
-    (call) => call.operation === 'usage.repository' && call.params.range === '7d');
+  // A range change can leave the old chart on screen until project resolution.
+  // The new chart also needs the worktree list, even after Usage has replied.
+  const previousChart = await page.locator('.usage-phase-chart').elementHandle();
+  daemon.setScenario({ ...SCENARIOS.populated, delayMs: true, delayRepository: REPO, delayOperations: ['repository.list'] });
+  try {
+    try {
+      await page.click('[data-codex-range="7d"]');
+      await waitForSettledCall(daemon, page,
+        call => call.operation === 'usage.repository' && call.params.repository_id === REPO && call.params.range === '7d');
+      await waitForReceived(daemon, 'repository.list', 0);
+      check('usage: the 7d chart waits for its worktree list', !await page.evaluate(usageRangeRendered, previousChart));
+    } finally { daemon.releaseDelayed(); }
+    await page.waitForFunction(usageRangeRendered, previousChart, { timeout: 15000 });
+    await page.waitForSelector('.usage-phase-chart');
+    await waitForRenderFrame(page);
+  } finally { await previousChart.dispose(); }
   check('interaction: the 7d range re-reads the selected repository and restores focus',
     daemon.calls.some((c) => c.operation === 'usage.repository' && c.params.repository_id === REPO && c.params.range === '7d')
     && await page.locator('[data-codex-range="7d"]:focus').count() === 1);
