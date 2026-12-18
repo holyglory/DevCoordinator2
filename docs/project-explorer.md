@@ -26,6 +26,17 @@ association or changed Git head leaves the affected copy unverified. A slow
 Git status gets one more attempt on a later worker turn. Follow the same
 job while it runs.
 
+The installer's private edge source cache is reserved for deployment and
+rollback. Refresh checks the owner, modes, exact commit and Git pointers
+without running Git in the private copy or registering it as a developer
+checkout. If Git has retired the matching metadata, the private copy stays
+protected as history. Its size and cleanliness remain unknown. Only the
+installer can verify the served contents. An ownership, pointer or commit
+conflict leaves the observation incomplete. Check the source using the
+installer, keep the copy protected and repeat the observation after repair.
+Do not grant extra access, prune private copies or treat a developer's
+inability to read their Git pointers as proof of absence.
+
 Explorer reloads successful observations even when another check fails.
 A partial result keeps the previous project-wide update time. Check the first
 failure in `project.job.status` and the error on each affected source. Resolve

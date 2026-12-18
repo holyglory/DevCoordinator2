@@ -1934,7 +1934,7 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
                 &timestamp(),
                 "delayed-remote-observation",
             )?;
-            super::refresh::persist_checkout(
+            service.persist_checkout(
                 c,
                 &status.project.project_id,
                 "project-alpha",

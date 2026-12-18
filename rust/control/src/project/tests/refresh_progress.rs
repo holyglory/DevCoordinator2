@@ -222,6 +222,25 @@ fn every_head_precedes_inspection_of_retained_copies() {
         began.elapsed().as_millis()
     );
     let prior = service.status(reference(&project), &caller()).unwrap();
+    // Older refreshes appended a warning on every visit to a missing
+    // checkout. Reconcile that history without dropping a distinct hold.
+    fixture
+        .database
+        .transaction(|c| {
+            assert_eq!(
+                c.execute(
+                    r#"UPDATE project_checkouts SET record_json=jsonb_set(
+                       record_json,'{protection_reasons}',record_json->'protection_reasons' ||
+                       '["checkout is absent from Git inventory","Git worktree is locked",
+                         "checkout is absent from Git inventory"]'::jsonb)
+                       WHERE project_id=$1 AND worktree_id='history-96'"#,
+                    params![project],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
     let heads = sources.map(|name| {
         let path = root.join(name);
         git(
@@ -314,6 +333,149 @@ fn every_head_precedes_inspection_of_retained_copies() {
         .unwrap();
     assert_eq!(gone.exists, Some(false));
     assert!(!gone.can_remove && gone.dirty.is_none());
+    for reason in [
+        "checkout is absent from Git inventory",
+        "Git worktree is locked",
+        "checkout is missing",
+    ] {
+        assert_eq!(
+            gone.protection_reasons
+                .iter()
+                .filter(|r| *r == reason)
+                .count(),
+            1,
+            "{reason} in {:?}",
+            gone.protection_reasons
+        );
+    }
+}
+
+#[test]
+fn installer_sources_are_held_without_registering_them_as_developer_worktrees() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = Fixture::new();
+    let mut service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path();
+    let repo = root.join("alpha");
+    initialize(&repo);
+    seed(&fixture, "alpha", &repo, "alpha-main");
+    let cache = root.join("installer");
+    fs::create_dir(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o711)).unwrap();
+    service.installer_fixture = Some((cache.clone(), caller().uid));
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let pin = cache.join(&head);
+    let admin = repo.join(".git/worktrees").join(&head);
+    let pointer = pin.join(".git");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", pin.to_str().unwrap()],
+    );
+    fs::set_permissions(&pin, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
+    let project = configure(
+        &service,
+        &fixture,
+        "Private-pins",
+        vec![source("alpha", &["alpha"])],
+    )
+    .project
+    .project_id;
+    let inspect = |s: &ProjectService, key: &str, state: &str| {
+        let job = drain_refresh(s, &project, key);
+        assert_eq!(job.state, state, "{key} {:?}", job.error);
+        let status = s.status(reference(&project), &caller()).unwrap();
+        let primary = status
+            .checkouts
+            .iter()
+            .find(|r| r.role == "primary")
+            .unwrap();
+        assert_eq!(primary.dirty, Some(false));
+        let row = status
+            .checkouts
+            .iter()
+            .find(|r| r.absolute_path.as_deref() == pin.to_str())
+            .unwrap();
+        assert_eq!(row.registration_state, "unregistered", "{key}");
+        assert_eq!(row.exists, (state == "succeeded").then_some(true), "{key}");
+        assert!(!row.can_remove && row.dirty.is_none() && row.local_bytes.is_none());
+        assert_eq!(row.role, "deployment");
+        assert!(!row.immutable_generation);
+        let protected = fixture
+            .database
+            .read(|c| {
+                c.query_row(
+                    "SELECT protected_role FROM project_checkouts
+                     WHERE project_id=$1 AND worktree_id=$2",
+                    params![project, row.worktree_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .map_err(DatabaseError::from)
+            })
+            .unwrap();
+        assert_eq!(protected.as_deref(), Some("deployment"));
+        let reasons = &row.protection_reasons;
+        assert_eq!(reasons.len(), reasons.iter().collect::<BTreeSet<_>>().len());
+        assert!(reasons.iter().any(|r| r.contains("installer")));
+        assert_eq!(
+            reasons.iter().any(|r| r.contains("inspection unavailable")),
+            state == "partial"
+        );
+        assert_eq!(
+            fs::read_to_string(pin.join("source.txt")).unwrap(),
+            "source\n"
+        );
+    };
+    inspect(&service, "initial", "succeeded");
+    let displaced = root.join("displaced-source");
+    fs::rename(&pin, &displaced).unwrap();
+    symlink(&displaced, &pin).unwrap();
+    inspect(&service, "linked-directory", "partial");
+    fs::remove_file(&pin).unwrap();
+    fs::rename(&displaced, &pin).unwrap();
+    // Migration can leave the private pointer referring to an alias of
+    // the same physical Git directory.
+    let alias = root.join("previous");
+    symlink(&repo, &alias).unwrap();
+    let original = fs::read_to_string(&pointer).unwrap();
+    let aliased = original.replace(repo.to_str().unwrap(), alias.to_str().unwrap());
+    fs::write(&pointer, &aliased).unwrap();
+    inspect(&service, "alias", "succeeded");
+    let previous_head = fs::read(admin.join("HEAD")).unwrap();
+    fs::write(admin.join("HEAD"), format!("{}\n", "1".repeat(40))).unwrap();
+    inspect(&service, "different-commit", "partial");
+    fs::write(admin.join("HEAD"), previous_head).unwrap();
+    fs::rename(&pointer, pin.join("original")).unwrap();
+    symlink("original", &pointer).unwrap();
+    inspect(&service, "symlink", "partial");
+    fs::rename(pin.join("original"), &pointer).unwrap();
+    fs::write(&pointer, "gitdir: /unrelated/.git/worktrees/wrong\n").unwrap();
+    inspect(&service, "wrong-repository", "partial");
+    fs::write(&pointer, &aliased).unwrap();
+    fs::set_permissions(&pointer, fs::Permissions::from_mode(0o644)).unwrap();
+    inspect(&service, "unexpected-mode", "partial");
+    fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut foreign = service.clone();
+    foreign.installer_fixture = Some((cache.clone(), caller().uid + 1));
+    inspect(&foreign, "foreign", "partial");
+    let old = fs::read(admin.join("gitdir")).unwrap();
+    fs::write(admin.join("gitdir"), "wrong\n").unwrap();
+    inspect(&service, "wrong-backlink", "partial");
+    fs::write(admin.join("gitdir"), old).unwrap();
+    fs::rename(&admin, root.join("archived-admin")).unwrap();
+    fs::write(&pointer, aliased.replace(&head, "wrong")).unwrap();
+    inspect(&service, "wrong-history", "partial");
+    fs::write(&pointer, &aliased).unwrap();
+    for key in ["historical", "again", "again-2"] {
+        inspect(&service, key, "succeeded");
+    }
+    // Restore the exact directory and verify normal detached observation.
+    fs::rename(root.join("archived-admin"), &admin).unwrap();
+    inspect(&service, "restored", "succeeded");
+    assert_eq!(fs::read_to_string(pointer).unwrap(), aliased);
 }
 
 #[test]
