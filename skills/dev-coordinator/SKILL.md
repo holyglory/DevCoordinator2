@@ -40,10 +40,10 @@ edits, `expected_repository_id` to the profile read. On conflict read again
 before applying any still-authorized edit. Only use fresh reported model and
 effort pairs. A missing or stale catalog can refresh in the background. Reread
 it after a bounded wait. Never fabricate a report or change another profile.
-Routing edits alone omit `expected_runtime_revision`. Only a requested
-global switch to Codex, Claude or Antigravity uses the revision read from
-`agent.runtime.settings.get` to change the Telegram provider with the rules.
-Cursor, Other and repository profiles only affect routing.
+Omit `expected_runtime_revision` for routing edits. Include the revision
+from `agent.runtime.settings.get` only when the user requests a global
+switch to a supported Telegram provider along with the routing rules.
+Repository profiles and clients without provider support only affect routing.
 
 ## Choose the product-owned surface
 
