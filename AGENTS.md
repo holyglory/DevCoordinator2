@@ -53,6 +53,11 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   receipts and deadlines. Never renew expired loss consent. Verify per-item
   results, keeping dependent resources and requested atomic batches together.
   Ordinary authorized source changes and file removal use the normal Git workflow.
+- Obtain or renew protection before using a managed build. During read-only
+  revalidation, keep all current targets protected through at least their
+  existing expiry. For a conflicting claim, use the actual job named in the
+  recovery option. Check the target again after the wait. If the owner
+  cannot be confirmed, inspect the artifact and retain the protection.
 
 ## Shared DevCoordinator2 test surface
 

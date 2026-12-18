@@ -801,6 +801,28 @@ journey. The typed registry is the schema authority:
 - `storage.register`, `storage.protection.set`, `storage.policy.get|set`,
   `storage.roots.list|set`, and `storage.lease.set|release` manage ownership,
   protection, retention settings, declared storage roots and current use.
+  `storage.lease.set` takes 1–200 `artifact_ids`, `duration_seconds`
+  from 1 to 86,400, and an optional `lease_id`. Reusing a lease ID
+  requests a replacement selection and expiry. `storage.lease.release`
+  takes the exact `lease_id`. Both return `lease_id`, `artifact_ids`
+  and `expires_at_ms`. A new lease or extension can proceed across a
+  confirmed read-only revalidation if it preserves existing active coverage.
+  It cannot override a cleanup claim.
+  The duration starts after waiting for the artifact and existing lease
+  rows. Check the returned expiry before use. A `storage_conflict` with
+  `lease_changed`, `lease_clock_changed` or `lease_expired` cannot confirm
+  active protection. Recheck the selection and current protection before
+  requesting a new grant. A grant can expire while its commit completes.
+- A conflicting storage claim returns `busy` and applies no part of the change.
+  `artifact_cleanup_in_progress` identifies cleanup,
+  `artifact_revalidation_in_progress` identifies a conflicting observation
+  and `artifact_storage_claimed` covers other or unresolved claims.
+  When `recovery.waitable` is true, use the `target` of the
+  `storage.job.status` wait option as the exact `job_id`. If no active
+  owner is confirmed, the inspection option points to
+  `storage.artifact.get` and the response is not waitable.
+  Recheck the requested IDs and their current ownership after a wait.
+  A completed job never guarantees that a build still exists.
 - `storage.cleanup.plan` binds exact identities, revisions, dependencies and
   effective policy. `storage.cleanup.start` executes that plan with an
   idempotency key. `storage.job.status|cancel` observe or cancel the operation.
