@@ -1668,6 +1668,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "expected_runtime_revision": {
+            "description": "Opt in to atomically switching the installation agent with global rules.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "harness": {
             "$ref": "#/$defs/ClientKind"
           },
@@ -1775,6 +1784,15 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "expected_runtime_revision": {
+                "description": "Opt in to atomically switching the installation agent with global rules.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "harness": {
                 "$ref": "#/$defs/ClientKind"
@@ -2072,6 +2090,512 @@
       "policy": {
         "effect": "reversible",
         "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.settings.get"
+          }
+        ]
+      },
+      "description": "Read the installation-owned Telegram agent settings.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "EmptyParams",
+            "type": "object"
+          },
+          "name": "agent_runtime_settings_get",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.settings.get",
+      "outputSchema": {
+        "$defs": {
+          "Provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The installation-wide settings. There is exactly one row per authority.",
+        "properties": {
+          "chat_allowlist": {
+            "default": [],
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          },
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "working_directory": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "enabled",
+          "provider",
+          "execution_uid",
+          "working_directory"
+        ],
+        "title": "Settings",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.settings.save"
+          }
+        ]
+      },
+      "description": "Save the installation-owned Telegram agent settings.",
+      "inputSchema": {
+        "$defs": {
+          "Provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "chat_allowlist": {
+            "default": [],
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          },
+          "working_directory": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "enabled",
+          "provider",
+          "execution_uid",
+          "working_directory"
+        ],
+        "title": "SettingsSave",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "Provider": {
+                "enum": [
+                  "codex",
+                  "claude",
+                  "antigravity"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "chat_allowlist": {
+                "default": [],
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "event_filters": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "execution_uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expected_revision": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "provider": {
+                "$ref": "#/$defs/Provider"
+              },
+              "working_directory": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "expected_revision",
+              "enabled",
+              "provider",
+              "execution_uid",
+              "working_directory"
+            ],
+            "title": "SettingsSave",
+            "type": "object"
+          },
+          "name": "agent_runtime_settings_save",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.settings.save",
+      "outputSchema": {
+        "$defs": {
+          "Provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The installation-wide settings. There is exactly one row per authority.",
+        "properties": {
+          "chat_allowlist": {
+            "default": [],
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          },
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "working_directory": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "enabled",
+          "provider",
+          "execution_uid",
+          "working_directory"
+        ],
+        "title": "Settings",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.status.get"
+          }
+        ]
+      },
+      "description": "Read the installation-owned Telegram agent status.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "EmptyParams",
+            "type": "object"
+          },
+          "name": "agent_runtime_status_get",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.status.get",
+      "outputSchema": {
+        "$defs": {
+          "AgentStatus": {
+            "enum": [
+              "stopped",
+              "starting",
+              "running",
+              "waiting",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "Provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Durable process/session state used to resume the same conversation after a\ndaemon restart. Cursor values are monotonic and are never inferred from\ntransient process output.",
+        "properties": {
+          "active_request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_cursor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          },
+          "provider_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/AgentStatus"
+          },
+          "telegram_update_offset": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "telegram_update_offset",
+          "event_cursor",
+          "status",
+          "updated_at"
+        ],
+        "title": "Session",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.telegram.send"
+          }
+        ]
+      },
+      "description": "Send a message through the installation-owned Telegram bot.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "chat_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_id",
+          "text"
+        ],
+        "title": "TelegramSend",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "chat_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "text": {
+                "maxLength": 4000,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "chat_id",
+              "text"
+            ],
+            "title": "TelegramSend",
+            "type": "object"
+          },
+          "name": "agent_runtime_telegram_send",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.telegram.send",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "append",
+        "idempotent": false,
         "role": "administrator",
         "scope": "server"
       },

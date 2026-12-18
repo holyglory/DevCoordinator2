@@ -371,6 +371,17 @@ impl AgentRoutingService {
         actor: &str,
         now_ms: u64,
     ) -> Result<devcoordinator2_api::agent_routing::Settings, ProtocolError> {
+        if input.expected_runtime_revision.is_some()
+            && (input.scope != Scope::Global
+                || !matches!(
+                    input.harness,
+                    ClientKind::Codex | ClientKind::Claude | ClientKind::Antigravity
+                ))
+        {
+            return Err(invalid(
+                "a Telegram provider requires a supported global harness",
+            ));
+        }
         let repo = normalize_repo(input.scope, input.repository_id)?;
         let harness_text = harness_text(input.harness);
         if input.scope == Scope::Global && input.expected_repository_id.is_some() {
@@ -409,10 +420,19 @@ impl AgentRoutingService {
                 if current.unwrap_or(0) != input.expected_revision {
                     return Err(invalid("agent settings revision conflict").into());
                 }
+                if let Some(expected)=input.expected_runtime_revision {
+                    let changed=tx.execute("UPDATE agent_runtime_settings SET provider=$1,revision=revision+1,updated_at=$2,updated_by=$3 WHERE singleton=1 AND revision=$4",
+                        crate::database::params![harness_text,now,actor,expected])?;
+                    if changed==0 {return Err(invalid("Telegram settings changed, reload before saving").into());}
+                    let changed=tx.execute("UPDATE agent_runtime_session SET provider=$1,provider_session_id=CASE WHEN provider=$1 THEN provider_session_id ELSE NULL END,status='stopped',last_error=NULL,updated_at=$2 WHERE singleton=1 AND active_request_id IS NULL",
+                        crate::database::params![harness_text,now])?;
+                    if changed==0 {return Err(invalid("wait for the active turn before switching provider").into());}
+                }
                 let capability = read_capability(tx, input.harness, now_ms)?;
                 validate_rules(&input.rules, &capability, &read_roles(tx)?)?;
                 let revision = input.expected_revision.checked_add(1)
                     .ok_or_else(|| invalid("agent settings revision limit reached"))?;
+
                 tx.execute(
                     "INSERT INTO agent_routing_settings(scope,repository_id,harness,revision,rules_json,updated_at,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(scope,repository_id,harness) DO UPDATE SET revision=excluded.revision,rules_json=excluded.rules_json,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
                     crate::database::params![scope_text, repo_for_write, harness_text, revision, rules_json, now, actor],
@@ -897,6 +917,7 @@ mod tests {
         let saved = service
             .save_settings(
                 devcoordinator2_api::params::AgentSettingsSave {
+                    expected_runtime_revision: None,
                     scope: Scope::Global,
                     repository_id: None,
                     expected_repository_id: None,
@@ -941,6 +962,7 @@ mod tests {
         let error = service
             .save_settings(
                 devcoordinator2_api::params::AgentSettingsSave {
+                    expected_runtime_revision: None,
                     scope: Scope::Global,
                     repository_id: None,
                     expected_repository_id: None,
@@ -964,6 +986,8 @@ mod tests {
     fn conditional_rules_stay_unresolved_without_current_metadata_and_revisions_conflict() {
         let temp = tempdir().unwrap();
         let database = Database::open(temp.path().join("authority.sqlite3")).unwrap();
+        let runtime =
+            crate::persistent_agent::PersistentAgentService::new(database.clone()).unwrap();
         let service = AgentRoutingService::new(database).unwrap();
         service
             .report_capabilities(
@@ -985,6 +1009,7 @@ mod tests {
         service
             .save_settings(
                 devcoordinator2_api::params::AgentSettingsSave {
+                    expected_runtime_revision: None,
                     scope: Scope::Global,
                     repository_id: None,
                     expected_repository_id: None,
@@ -1019,6 +1044,7 @@ mod tests {
         );
         let conflict = service.save_settings(
             devcoordinator2_api::params::AgentSettingsSave {
+                expected_runtime_revision: None,
                 scope: Scope::Global,
                 repository_id: None,
                 expected_repository_id: None,
@@ -1030,6 +1056,28 @@ mod tests {
             1,
         );
         assert_eq!(conflict.unwrap_err().code, ErrorCode::ConfigurationInvalid);
+        let change = |expected| devcoordinator2_api::params::AgentSettingsSave {
+            scope: Scope::Global,
+            repository_id: None,
+            harness: ClientKind::Claude,
+            expected_revision: 0,
+            expected_runtime_revision: Some(expected),
+            rules: vec![],
+        };
+        assert!(service.save_settings(change(1), "uid:1", 1).is_err());
+        assert_eq!(
+            runtime.settings().unwrap().provider,
+            devcoordinator2_api::persistent_agent::Provider::Codex
+        );
+        let saved = service.save_settings(change(0), "uid:1", 1).unwrap();
+        assert_eq!(saved.revision, 1);
+        let current = runtime.settings().unwrap();
+        assert_eq!(
+            current.provider,
+            devcoordinator2_api::persistent_agent::Provider::Claude
+        );
+        assert_eq!(current.revision, 1);
+        assert_eq!(runtime.session().unwrap().provider, current.provider);
     }
 
     #[test]
@@ -1078,6 +1126,7 @@ mod tests {
         let saved = service
             .save_settings(
                 devcoordinator2_api::params::AgentSettingsSave {
+                    expected_runtime_revision: None,
                     scope: Scope::Global,
                     repository_id: None,
                     expected_repository_id: None,
@@ -1135,6 +1184,7 @@ mod tests {
         service
             .save_settings(
                 devcoordinator2_api::params::AgentSettingsSave {
+                    expected_runtime_revision: None,
                     scope: Scope::Global,
                     repository_id: None,
                     expected_repository_id: None,

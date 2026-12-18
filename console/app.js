@@ -75,6 +75,7 @@ const state = {
   agentScope: 'global',
   agentRepositoryId: null,
   agentHarness: 'codex',
+  pendingAgentProvider: null,
   usageWorktreeSelection: new Map(),
   usageWorktreeAllSelection: new Map(),
 };
@@ -4448,8 +4449,11 @@ async function readAgentSettings(scope, harness, requestedId, signal) {
   return {settings, repositories};
 }
 const viewAgentSettings = guard(async () => {
-  const signal = viewAbort.signal, harness = state.agentHarness;
+  const signal = viewAbort.signal;
   const scope = state.agentScope === 'repository' ? 'repository' : 'global';
+  const runtimeSettings = scope === 'global' ? await api('agent.runtime.settings.get', {}) : null;
+  if (runtimeSettings) state.agentHarness = state.pendingAgentProvider ?? runtimeSettings.provider;
+  const harness = state.agentHarness;
   const loaded = await readAgentSettings(scope, harness, scope === 'repository' ? state.agentRepositoryId : null, signal);
   if (!loaded || signal.aborted) return;
   const {settings, repositories} = loaded;
@@ -4490,6 +4494,7 @@ const viewAgentSettings = guard(async () => {
   });
   $('#agent-harness', main).addEventListener('change', event => {
     state.agentHarness = event.target.value;
+    if (scope === 'global') state.pendingAgentProvider = state.agentHarness;
     refreshEditor('#agent-harness');
   });
   $('#agent-manage-roles', main).addEventListener('click', () => openAgentRolesDialog(settings.roles, settings.roles_revision));
@@ -4551,9 +4556,11 @@ const viewAgentSettings = guard(async () => {
       .map(edit => edit.rule);
     const input = {scope, harness, expected_revision:settings.revision, rules};
     if (repositoryId) Object.assign(input, {repository_id:repositoryId, expected_repository_id:repositoryId});
+    if (runtimeSettings && runtimeSettings.provider !== harness) input.expected_runtime_revision = runtimeSettings.revision;
     await act(save, 'agent.settings.save', input, result => {
       if (signal.aborted) return;
       if (scope === 'repository') state.agentRepositoryId = result.repository_id;
+      if (runtimeSettings) state.pendingAgentProvider = null;
       return refreshEditor('#agent-save');
     });
   });

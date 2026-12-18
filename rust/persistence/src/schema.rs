@@ -156,6 +156,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "checkout_storage_paths",
         include_str!("../migrations/0030_checkout_storage_paths.sql"),
     ),
+    (
+        31,
+        "persistent_agent",
+        include_str!("../migrations/0031_persistent_agent.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {
