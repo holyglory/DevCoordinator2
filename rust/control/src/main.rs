@@ -115,6 +115,25 @@ async fn main() -> ExitCode {
         }
     };
     match invocation {
+        Invocation::ObserveProject { target, output } => {
+            match devcoordinator2_control::local_project::observe(target, output).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => local_error(format, error.code, &error.message, "", 2),
+            }
+        }
+        Invocation::DeliverProject(request) => match Config::load() {
+            Ok(config) => match devcoordinator2_control::local_project::deliver(
+                &config.socket_path,
+                *request,
+                context,
+            )
+            .await
+            {
+                Ok(response) => render_response(response, format, Some("release.deliver_evidence")),
+                Err(error) => local_error(format, error.code, &error.message, "", 2),
+            },
+            Err(_) => configuration_error(format, "Private project verification is unavailable"),
+        },
         Invocation::Inspect(value) => {
             println!("{value}");
             ExitCode::SUCCESS

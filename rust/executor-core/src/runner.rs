@@ -1476,18 +1476,30 @@ async fn execute_check(
             &mut process,
             started_epoch_ms,
         );
+        // A refused local project observation may have found that a
+        // configured input overlaps the declared output. Never snapshot
+        // that directory on failure, even for ordinary diagnostic use.
+        let project_observer = matches!(command.as_slice(),
+            [_, kind, action, ..] if kind == "local-project" && action == "observe");
         let retained_artifacts = if matches!(
             process.status,
             ProcessStatus::Passed | ProcessStatus::Failed
         ) && process.process_started
             && process.exit_code.is_some()
             && process.service.is_none()
+            && (!project_observer
+                || (process.status == ProcessStatus::Passed && process.exit_code == Some(0)))
         {
             let evidence_dir = leaf_log_directory(&log_dir, &selector).join("evidence");
             match retain_artifact_trees(
                 &root,
                 &evidence_dir,
                 &RetainedArtifactIdentity {
+                    exact_files: project_observer.then_some(&[
+                        "completion.json",
+                        "delivery.json",
+                        "project.json",
+                    ]),
                     run_id: &plan.run_id,
                     test: &plan.test,
                     check: &check.name,

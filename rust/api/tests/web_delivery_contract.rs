@@ -111,3 +111,45 @@ fn native_console_evidence_is_additive_and_cannot_claim_qualification() {
     forged["native_console"]["qualified"] = json!(true);
     assert!(serde_json::from_value::<Verification>(forged).is_err());
 }
+
+#[test]
+fn owner_open_uses_the_retained_contract_without_inline_private_inputs() {
+    let request = delivery_request("local-project");
+    let parsed = parse_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+    let tool = mcp_tool("release_deliver_evidence").unwrap();
+    (tool.validate_params)(&parsed.params).unwrap();
+    for schema in [
+        (tool.input_schema)(),
+        (operation("release.evidence").unwrap().output_schema)(),
+    ] {
+        let kinds = schema
+            .pointer("/$defs/Kind/enum")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(kinds.contains(&json!("local-project")));
+    }
+    let proof = json!({
+        "version":1,"kind":"local-project","target":"book",
+        "source_sha256":"a".repeat(64),"file":"project.json",
+        "observed_sha256":"b".repeat(64),"checked_at_ms":1000,
+        "access":"local-project://in-place","observation":"local_project_reopened"
+    });
+    let typed: Verification = serde_json::from_value(proof.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), proof);
+    for field in [
+        "project_path",
+        "client_path",
+        "owner_uid",
+        "challenge",
+        "qualified",
+        "opened",
+    ] {
+        let mut inline = request.clone();
+        inline["params"][field] = json!("private");
+        assert!(parse_request(&serde_json::to_vec(&inline).unwrap()).is_err());
+        let mut forged = proof.clone();
+        forged[field] = json!("private");
+        assert!(serde_json::from_value::<Verification>(forged).is_err());
+    }
+}

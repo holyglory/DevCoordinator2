@@ -29,6 +29,16 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 /// services own their own serialization and may invoke bounded local process
 /// adapters without blocking the async socket reactor.
 pub trait OperationExecutor: Send + Sync + 'static {
+    /// Only the direct owner-verification handshake can mint this value.
+    /// The returned executor belongs to this request alone.
+    #[doc(hidden)]
+    fn with_project_witness(
+        &self,
+        _witness: crate::local_project::Witness,
+    ) -> Option<Arc<dyn OperationExecutor>> {
+        None
+    }
+
     fn execute(
         &self,
         operation: &str,
@@ -121,6 +131,8 @@ impl OperationExecutor for PingExecutor {
 
 #[derive(Clone)]
 pub struct App {
+    #[cfg(feature = "test-fixtures")]
+    fixture_image: Option<(u64, u64)>,
     edge_uid: Option<u32>,
     executor: Arc<dyn OperationExecutor>,
     installation_endpoint: Option<std::path::PathBuf>,
@@ -135,6 +147,8 @@ impl App {
     pub fn new(socket_path: &Path) -> Self {
         let socket_display: Arc<str> = socket_path.display().to_string().into();
         Self {
+            #[cfg(feature = "test-fixtures")]
+            fixture_image: None,
             edge_uid: None,
             executor: Arc::new(PingExecutor { socket_display }),
             installation_endpoint: None,
@@ -148,6 +162,8 @@ impl App {
 
     pub fn with_executor(edge_uid: Option<u32>, executor: Arc<dyn OperationExecutor>) -> Self {
         Self {
+            #[cfg(feature = "test-fixtures")]
+            fixture_image: None,
             edge_uid,
             executor,
             installation_endpoint: None,
@@ -157,6 +173,14 @@ impl App {
             wait_preparations: Arc::new(Semaphore::new(8)),
             admission_handoffs: Arc::new(Semaphore::new(4)),
         }
+    }
+
+    /// Integration tests host the endpoint inside the test runner while the
+    /// actual verifier is the separate Cargo-built CLI. Preserve the inode pin.
+    #[cfg(feature = "test-fixtures")]
+    pub fn with_fixture_verifier(mut self, candidate: &Path) -> Self {
+        self.fixture_image = Some(crate::local_project::transport::test_image(candidate));
+        self
     }
 
     pub fn with_installation_fence(mut self, socket_path: std::path::PathBuf) -> Self {
@@ -606,6 +630,32 @@ async fn serve_connection(
             Ok(request) => {
                 observation.record_request(&request);
                 let id = request.id.clone();
+                let app = if crate::local_project::transport::requested(&request) {
+                    // This is a private continuation of the same accepted
+                    // request. It still enters normal authorization, admission
+                    // and the installer fence below.
+                    let proof = crate::local_project::transport::challenge(
+                        &mut stream,
+                        &request,
+                        peer,
+                        app.edge_uid,
+                        #[cfg(feature = "test-fixtures")]
+                        app.fixture_image,
+                    )
+                    .await;
+                    match proof
+                        .ok()
+                        .and_then(|p| app.executor.with_project_witness(p))
+                    {
+                        Some(executor) => Arc::new(App {
+                            executor,
+                            ..(*app).clone()
+                        }),
+                        None => app,
+                    }
+                } else {
+                    app
+                };
                 let observer = crate::client::is_passive_wait_operation(&request.operation);
                 match app.deferred(&request, peer).await {
                     Ok(Some(deferred)) => {

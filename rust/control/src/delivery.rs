@@ -15,6 +15,8 @@ use crate::review::timestamp;
 use crate::review_validation::{database_error, invalid, page, text};
 use crate::test_artifacts::TestArtifactService;
 
+mod project;
+
 const MAX_COMPLETION_FINDINGS_IN_ERROR: usize = 8;
 const MAX_COMPLETION_FINDING_DETAIL_CHARS: usize = 256;
 
@@ -47,6 +49,7 @@ fn completion_failure_detail(findings: &[devcoordinator2_api::completion::Findin
 
 #[derive(Clone)]
 pub(crate) struct DeliveryService {
+    pub(crate) project_witness: Option<crate::local_project::Witness>,
     database: Database,
     artifacts: TestArtifactService,
     base_domain: String,
@@ -62,6 +65,7 @@ impl DeliveryService {
         deployment_files: crate::deployment_files::DeploymentFiles,
     ) -> Self {
         Self {
+            project_witness: None,
             database,
             artifacts,
             base_domain,
@@ -85,6 +89,9 @@ impl DeliveryService {
         now_ms: u64,
     ) -> Result<Receipt, ProtocolError> {
         text(&params.target, 1, 100)?;
+        if params.kind == Kind::LocalProject {
+            self.authorize_project(&params, caller)?;
+        }
         let release_id = params.release_id.clone();
         let (repository_id, status) = self.database.read(move |connection| {
             Ok(connection.query_row("SELECT releases.repository_id,status FROM releases JOIN repositories USING(repository_id) WHERE release_id=$1 AND archived_at IS NULL", [&release_id],
@@ -143,6 +150,8 @@ impl DeliveryService {
         let completion_manifest: devcoordinator2_api::completion::Manifest =
             serde_json::from_slice(&completion_bytes)
                 .map_err(|_| invalid("Invalid retained capability inventory"))?;
+        let project_manifest =
+            (params.kind == Kind::LocalProject).then(|| completion_manifest.clone());
         let completion = CompletionService::new(self.database.clone()).check_source(
             &repository_id,
             &catalog.source_sha256,
@@ -151,6 +160,11 @@ impl DeliveryService {
             completion_manifest,
         )?;
         if !completion.valid {
+            if project_manifest.is_some() {
+                return Err(invalid(
+                    "The project completion inventory has missing or unverified capabilities",
+                ));
+            }
             return Err(invalid(
                 "Capability inventory does not support the requested delivery claim",
             )
@@ -202,7 +216,7 @@ impl DeliveryService {
                     file: verification.file.clone(),
                     manifest_sha256: params.manifest_sha256.clone(),
                     offset: 0,
-                    max_bytes: 1,
+                    max_bytes: if project_manifest.is_some() { 8192 } else { 1 },
                 },
                 caller,
             )?;
@@ -225,6 +239,18 @@ impl DeliveryService {
             }
             if params.kind == Kind::NativeConsole {
                 self.validate_native_console(&params, &verification)?;
+            }
+            if let Some(manifest) = project_manifest {
+                self.validate_project(project::Evidence {
+                    params: &params,
+                    caller,
+                    catalog: &catalog,
+                    completion: &manifest,
+                    completion_sha256: &completion_chunk.sha256,
+                    verification: &verification,
+                    file: &file,
+                    started_ms,
+                })?;
             }
             if params.kind == Kind::LocalExecutable
                 && verification.access
@@ -270,6 +296,9 @@ impl DeliveryService {
         let actor = actor.to_owned();
         self.database.transaction(move |transaction| {
             crate::plan::lock_repository(transaction, &stored.repository_id)?;
+            if params.kind == Kind::LocalProject {
+                project::registered(transaction, &params, caller.uid)?;
+            }
             let existing = transaction.query_row("SELECT receipt_json FROM release_evidence WHERE receipt_id=$1", [&stored.receipt_id], |row| row.get::<_, String>(0)).optional()?;
             if let Some(existing) = existing {
                 return serde_json::from_str(&existing).map_err(|_| invalid("Stored delivery receipt is invalid").into());
@@ -564,6 +593,10 @@ fn validate_observation(
         }
         (Kind::LocalExecutable, VerificationObservation::ExecutableSmokePassed) => {
             proof.access.starts_with("artifact://") && !proof.access.contains(['?', '#', '@'])
+        }
+        (Kind::LocalProject, VerificationObservation::LocalProjectReopened) => {
+            proof.access == crate::local_project::ACCESS
+                && proof.file == crate::local_project::PROJECT
         }
         (Kind::WebDeployment | Kind::NativeConsole, VerificationObservation::WebRoutePassed) => {
             reqwest::Url::parse(&proof.access).is_ok_and(|url| {
