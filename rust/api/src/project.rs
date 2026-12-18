@@ -215,6 +215,37 @@ pub struct Job {
     pub error: Option<String>,
     pub revision: u32,
     pub retirement: Option<RetirementReceipt>,
+    /// Saved work for a project refresh. Absent for other jobs and legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_progress: Option<RefreshProgress>,
+}
+#[derive(Clone, Copy, Debug, Default, JsonSchema, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshPhase {
+    #[default]
+    Inventory,
+    Checkouts,
+    Retry,
+    GithubBranches,
+    GithubPullRequests,
+    Complete,
+}
+#[derive(Clone, Debug, Default, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshProgress {
+    /// Next work, or complete for a terminal result. Use Job.state to determine success.
+    pub phase: RefreshPhase,
+    pub repositories_total: u32,
+    /// Authorized physical repositories attempted, including unavailable inventories.
+    pub inventories_processed: u32,
+    /// Completed inspections since progress recording began, including missing and held copies.
+    pub checkouts_processed: u32,
+    /// Bounded follow-up inspections scheduled for this request.
+    pub inspection_retries: u32,
+    /// A confirmed failure will make this refresh partial.
+    pub incomplete: bool,
+    /// Time of the last saved step, including GitHub pages. Polls do not change it.
+    pub last_progress_at: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -278,6 +278,27 @@ not contradict them.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
 
+## Project inventory (REQ-PROJECT)
+
+- **REQ-PROJECT-01** (2026-12-18) Publish the branch and worktree inventory
+  of every authorized physical repository before inspecting individual
+  checkouts. Preserve prior successful observations when an inspection fails.
+  Keep incomplete copies protected. A changed branch or commit invalidates
+  the clean result. Indexed storage lookup must validate the full owner and
+  path, include nested local outputs and explicit associations, and reject
+  stale bindings. A prefix match alone grants no authority.
+- **REQ-PROJECT-02** (2026-12-18) Persist bounded progress across restarts
+  and share it with equivalent requests. Yield between projects. Retry a
+  timed-out checkout status once in a fresh turn, then continue independent
+  observations. Advance project freshness only on complete success. Active
+  requests must never instruct a caller to resubmit them. A partial result
+  identifies the failed stage and how to recover.
+- **REQ-PROJECT-03** (2026-12-18) Show newly published heads during a
+  continuing refresh and reload successful results even when a sibling
+  fails. Keep the selection, search, unsaved edits and pending indicator.
+  A partial result remains visibly incomplete. The existing Retry control
+  requests a new observation after a terminal refresh failure.
+
 ## Managed cleanup (REQ-CLEANUP)
 
 - **REQ-CLEANUP-01** (2026-12-16) Prefer targeted revalidation of eligible
@@ -349,6 +370,14 @@ not contradict them.
   On restart reconcile unresolved intents first, retain completed receipts
   and respect cancellation, dependency groups, atomic review and approval
   deadlines. Never use a restart to extend permission to discard data.
+- **REQ-CLEANUP-08** (2026-12-18) Allow an authorized caller to protect
+  an artifact while a worker is only checking it. Preserve all unexpired
+  coverage during that check. Reject a conflicting change as a whole and
+  name the exact job to wait for when its identity and active claim can be
+  confirmed. Otherwise direct the caller to inspect the artifact. Never
+  overwrite a concurrent pin, accept an observation that missed a new
+  lease or remove a protected alias, parent or child path. Start a grant
+  after row waits and never report a known expired grant as active.
 
 ## Event notifications (REQ-EVENT)
 

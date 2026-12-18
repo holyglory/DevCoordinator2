@@ -145,12 +145,22 @@ pub fn validate_dev_coordinator_contract(
             "config.reload",
             "storage.*",
             "storage.revalidate",
+            "storage.lease.set",
+            "storage.lease.release",
+            "artifact_revalidation_in_progress",
+            "artifact_cleanup_in_progress",
+            "artifact_storage_claimed",
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
             "project.checkout.remove.job",
             "fully_removed",
             "receipt_id",
             "space_change",
+            "project.refresh",
+            "project.job.status",
+            "refresh_progress",
+            "inventories_processed",
+            "inspection_retries",
             "storage.legacy.register",
             "active_revision",
             "pending_apply",
@@ -257,11 +267,27 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ),
         "test.status" => (&["path"], &["checks", "capacity"]),
         "test.capacity.get" => (&[], &["active", "waiting", "remote", "cap", "paused"]),
+        "storage.lease.set" => (
+            &["artifact_ids", "lease_id", "duration_seconds"],
+            &["lease_id", "artifact_ids", "expires_at_ms"],
+        ),
+        "storage.lease.release" => (
+            &["lease_id"],
+            &["lease_id", "artifact_ids", "expires_at_ms"],
+        ),
         "storage.cleanup.plan" => (&["artifact_ids", "atomic"], &["atomic", "items", "ready"]),
         "project.checkout.remove.plan" => (&["targets", "atomic"], &["job", "plan"]),
         "project.checkout.remove.job" => {
             (&["project_id", "job_id"], &["job", "targets", "plan_id"])
         }
+        "project.refresh" => (
+            &["project_id", "include_remote", "idempotency_key"],
+            &["job_id", "state", "error", "refresh_progress"],
+        ),
+        "project.job.status" => (
+            &["project_id", "job_id"],
+            &["job_id", "state", "error", "refresh_progress"],
+        ),
         _ => return Err(format!("unexpected recovery operation {name}")),
     };
     for (schema, fields) in [("inputSchema", inputs), ("outputSchema", outputs)] {
@@ -288,6 +314,22 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 if defs[definition]["properties"].get(*field).is_none() {
                     return Err(format!("missing {definition}.{field} in {name}"));
                 }
+            }
+        }
+    }
+    if matches!(name, "project.refresh" | "project.job.status") {
+        let progress = &observed["outputSchema"]["$defs"]["RefreshProgress"]["properties"];
+        for field in [
+            "phase",
+            "repositories_total",
+            "inventories_processed",
+            "checkouts_processed",
+            "inspection_retries",
+            "incomplete",
+            "last_progress_at",
+        ] {
+            if progress.get(field).is_none() {
+                return Err(format!("missing RefreshProgress.{field} in {name}"));
             }
         }
     }
@@ -340,9 +382,13 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "test.capacity.preview",
     "test.capacity.get",
     "test.status",
+    "storage.lease.set",
+    "storage.lease.release",
     "storage.cleanup.plan",
     "project.checkout.remove.plan",
     "project.checkout.remove.job",
+    "project.refresh",
+    "project.job.status",
 ];
 
 pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Value, String> {
@@ -484,10 +530,12 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "storage.lease.set" | "storage.lease.release" => ("outputSchema", "expires_at_ms"),
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
                 "project.checkout.remove.job" => ("outputSchema", "targets"),
+                "project.refresh" | "project.job.status" => ("outputSchema", "refresh_progress"),
                 _ => ("inputSchema", "atomic"),
             };
             schema[side]["properties"]
@@ -509,6 +557,16 @@ mod tests {
             );
         }
         for required in [
+            "storage.lease.set",
+            "storage.lease.release",
+            "artifact_revalidation_in_progress",
+            "artifact_cleanup_in_progress",
+            "artifact_storage_claimed",
+            "project.refresh",
+            "project.job.status",
+            "refresh_progress",
+            "inventories_processed",
+            "inspection_retries",
             "test.capacity.preview",
             "queue_position",
             "wait_ms",

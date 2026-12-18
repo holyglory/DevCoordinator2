@@ -205,6 +205,17 @@ A change to the selected branch, a rewind, a new registration or a
 retargeted symbolic ref requires fresh inspection. Preserve all holds,
 atomic requests and loss approval deadlines.
 
+Follow an active `project.refresh` by project and job ID with
+`project.job.status`. When available, use `refresh_progress` to distinguish
+inventory and inspection. `inventories_processed` counts attempts, including
+failures. `inspection_retries` counts automatic follow-ups. A published head
+can be read while inspections continue. Confirm its exact repository, branch
+and commit. Preserve unknown cleanliness, protection and remote status.
+Do not start a second refresh because the first is slow. After a terminal
+partial result, inspect the affected sources, resolve the reported problem
+within existing authority and request a new refresh with a new key if needed.
+Keep independent work moving. A completed phase alone cannot prove success.
+
 After a delay or an unrelated edit, use the service's new plan only after it
 rechecks the same target, contents, ownership, activity, recoverability,
 dependencies and protections. Preserve earlier plans, receipts and deadlines.
@@ -219,8 +230,25 @@ Treat `masked_tracked_files` as possible loss. Leave Git index flags
 intact and preserve the working files until a fresh review verifies them
 or the owner explicitly approves the specific loss.
 
-Keep active-use leases for tracked artifacts that ongoing work needs. Release
-them when the work ends. Automatic policy defaults are three inactive days for
+Use `storage.lease.set` to protect the exact inventory IDs while you
+use them. A read-only revalidation can accept a new lease or renewal
+that preserves every active target until at least its current expiry. Request
+protection before relying on the files. Confirm the returned selection and
+expiry before use. If a lease expires or its record or clock changes
+during the request, inspect the current protection and identity. Once
+the condition clears, obtain a valid lease for the same needed targets.
+Use `storage.lease.release` when you finish.
+
+For `artifact_cleanup_in_progress`, `artifact_revalidation_in_progress`
+or `artifact_storage_claimed`, follow the named `storage.job.status` target
+in the recovery options when waitable. Keep other work moving. A nearby
+history entry cannot identify the holder. If no active job is confirmed,
+inspect the exact artifact and reconcile the claim before continuing.
+Keep the existing protections in place. After the wait, recheck ownership,
+identity and current use before requesting the same authorized change on
+remaining targets. Never use a removed or replaced target.
+
+Automatic policy defaults are three inactive days for
 build outputs and caches and fourteen for other disposable resources; unknown
 activity starts an observation period. Retained test evidence uses its existing
 retention service and protection records. After starting cleanup, follow its

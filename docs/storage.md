@@ -165,9 +165,38 @@ Other owners, pins, leases and data protections remain in effect.
 
 `storage.protection.set` changes an explicit pin using `artifact_id`,
 `expected_revision` and `protected`. Removing a pin never overrides current use,
-leases, required backups or missing observations. Use `storage.lease.set` and
-`storage.lease.release`; renew active-use leases while data is needed. Lease
-duration remains bounded to one day per renewal.
+leases, required backups or missing observations.
+
+### Protect a build during use
+
+Use `storage.lease.set` before using a tracked build. Check the returned
+artifact IDs and expiry and renew while the files are needed. Release the
+lease with `storage.lease.release` when you finish. One renewal can cover at
+most a day. Waiting for the artifact and existing lease records does not
+consume the requested duration. A slow commit or delayed reply can still
+outlast a short lease. If the lease has expired or the service reports
+a record or clock conflict, check the selection and current protection
+again before requesting a fresh grant.
+
+A new lease or an extension that keeps all active targets protected through
+at least their current expiry can proceed during a verified read-only
+revalidation. A change that removes coverage, including an early release,
+may have to wait. Cleanup claims still exclude lease changes. A lease
+that takes effect before a cleanup claim keeps the
+artifact and related paths out of cleanup. A concurrent pin stays in force.
+An older read can finish with `artifact_changed` or `active_lease`.
+It cannot establish permission to remove the protected build.
+
+For a busy storage claim, follow the job ID in the wait option for
+`storage.job.status`. It identifies the actual holder, which might be
+checking an alias or a related path. A job that completed nearby in time
+may be unrelated. No lease change was applied. If the response cannot
+confirm a live owner, inspect the artifact and reconcile its recorded
+claim. Do not cancel another job or release protections to get past it.
+After the holder finishes, verify the original selection again. Obtain
+fresh protection for the same resources only if still needed.
+
+### Prepare a cleanup plan
 
 Prepare exact targets with `storage.cleanup.plan` and its `artifact_ids` array.
 Ordinary authorized source edits and file removal use the normal repository
