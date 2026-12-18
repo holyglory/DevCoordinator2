@@ -69462,6 +69462,7 @@
               "artifact",
               "registry-package",
               "local-executable",
+              "local-project",
               "web-deployment",
               "native-console"
             ],
@@ -69642,7 +69643,7 @@
           }
         ]
       },
-      "description": "Create a server-derived delivery receipt from retained artifact proof; use a qualified receipt ID for the delivery clock.",
+      "description": "Create a server-derived delivery receipt from retained artifact proof. Use a qualified receipt ID for the delivery clock. Local projects require the owner's local-project deliver command and a fresh complete release check.",
       "inputSchema": {
         "$defs": {
           "Kind": {
@@ -69650,6 +69651,7 @@
               "artifact",
               "registry-package",
               "local-executable",
+              "local-project",
               "web-deployment",
               "native-console"
             ],
@@ -69722,6 +69724,7 @@
                   "artifact",
                   "registry-package",
                   "local-executable",
+                  "local-project",
                   "web-deployment",
                   "native-console"
                 ],
@@ -69803,6 +69806,7 @@
               "artifact",
               "registry-package",
               "local-executable",
+              "local-project",
               "web-deployment",
               "native-console"
             ],
@@ -70062,6 +70066,7 @@
               "artifact",
               "registry-package",
               "local-executable",
+              "local-project",
               "web-deployment",
               "native-console"
             ],

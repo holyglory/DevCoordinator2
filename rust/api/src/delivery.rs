@@ -7,6 +7,8 @@ pub enum Kind {
     Artifact,
     RegistryPackage,
     LocalExecutable,
+    // A private editable generation observed on its owner's machine.
+    LocalProject,
     WebDeployment,
     NativeConsole,
 }
@@ -132,5 +134,6 @@ pub enum VerificationObservation {
     DownloadMatched,
     RegistryDownloadMatched,
     ExecutableSmokePassed,
+    LocalProjectReopened,
     WebRoutePassed,
 }

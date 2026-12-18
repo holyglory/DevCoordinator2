@@ -1497,7 +1497,15 @@ async fn failed_direct_check_retains_diagnostics_without_reusable_build_receipts
     fs::write(repository.root.join(".gitignore"), b"browser-evidence/\n")
         .expect("ignore generated evidence");
     run_git(&repository.root, &["add", ".gitignore"]);
-    let mut check = direct("browser", fixture(&["write-failed-artifact-tree"]));
+    let mut check = direct(
+        "browser",
+        fixture(&[
+            "write-failed-artifact-tree",
+            "--session",
+            "local-project",
+            "observe",
+        ]),
+    );
     check.produces = vec!["browser-evidence/result.json".into()];
     check.retained_artifacts = vec![RetainedArtifactSpec {
         name: "diagnostics".into(),

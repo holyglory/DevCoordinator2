@@ -34,6 +34,7 @@ pub mod health;
 pub mod ids;
 pub mod incidents;
 pub mod inventory;
+pub mod local_project;
 pub mod maintenance;
 pub mod mcp;
 pub mod metrics;

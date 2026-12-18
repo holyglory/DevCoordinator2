@@ -59,6 +59,8 @@ pub struct RetainedArtifactManifest {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RetainedArtifactIdentity<'a> {
+    /// Sensitive checks may publish only their exact regular-file results.
+    pub exact_files: Option<&'a [&'a str]>,
     pub run_id: &'a str,
     pub test: &'a str,
     pub check: &'a str,
@@ -188,6 +190,7 @@ pub fn retain_artifact_trees(
                 spec.max_bytes,
                 &mut size,
                 &mut entries,
+                identity.exact_files,
             )
             .map_err(|error| {
                 ExecutorError::new(format!("retained artifact {:?}: {error}", spec.name))
@@ -268,6 +271,7 @@ fn copy_tree(
     maximum: u64,
     total: &mut u64,
     entries: &mut Vec<RetainedArtifactFile>,
+    exact_files: Option<&[&str]>,
 ) -> Result<(), ExecutorError> {
     let before = source.metadata().map_err(|error| {
         ExecutorError::new(format!(
@@ -275,6 +279,11 @@ fn copy_tree(
         ))
     })?;
     let names = directory_names(source)?;
+    if exact_files.is_some_and(|expected| names.as_slice() != expected) {
+        return Err(ExecutorError::new(
+            "retained results do not match the permitted files",
+        ));
+    }
     for name in &names {
         let relative = if prefix.is_empty() {
             name.clone()
@@ -290,6 +299,9 @@ fn copy_tree(
             ));
         }
         match open_directory_at(source, name) {
+            Ok(_) if exact_files.is_some() => {
+                return Err(ExecutorError::new("retained results must be regular files"));
+            }
             Ok(child) => {
                 let child_destination = destination.join(name);
                 fs::create_dir(&child_destination).map_err(|error| {
@@ -310,6 +322,7 @@ fn copy_tree(
                     maximum,
                     total,
                     entries,
+                    None,
                 )?;
             }
             Err(error) if error == rustix::io::Errno::NOTDIR => {
@@ -319,6 +332,11 @@ fn copy_tree(
                     )));
                 }
                 let file = open_regular_file_at(source, name)?;
+                if exact_files.is_some()
+                    && !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
+                {
+                    return Err(ExecutorError::new("retained results cannot be linked"));
+                }
                 let destination_file = destination.join(name);
                 let (size, sha256) = copy_regular_file(&file, &destination_file, maximum, *total)?;
                 *total = total
@@ -913,6 +931,7 @@ mod tests {
             &root,
             &evidence,
             &RetainedArtifactIdentity {
+                exact_files: None,
                 run_id: "run-1",
                 test: "complete",
                 check: "browser",
@@ -964,6 +983,7 @@ mod tests {
             &root,
             &root.join("run-empty/evidence"),
             &RetainedArtifactIdentity {
+                exact_files: None,
                 run_id: "run-empty",
                 test: "complete",
                 check: "browser",
@@ -986,6 +1006,7 @@ mod tests {
             &root,
             &root.join("run-large/evidence"),
             &RetainedArtifactIdentity {
+                exact_files: None,
                 run_id: "run-large",
                 test: "complete",
                 check: "browser",
@@ -1010,6 +1031,7 @@ mod tests {
             &root,
             &root.join("run-link/evidence"),
             &RetainedArtifactIdentity {
+                exact_files: None,
                 run_id: "run-link",
                 test: "complete",
                 check: "browser",
@@ -1038,6 +1060,7 @@ mod tests {
             &root,
             &root.join("run-special/evidence"),
             &RetainedArtifactIdentity {
+                exact_files: None,
                 run_id: "run-special",
                 test: "complete",
                 check: "browser",

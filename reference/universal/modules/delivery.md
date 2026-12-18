@@ -36,6 +36,13 @@
   file is a separate bounded `Verification` document inside the retained artifact; it carries
   the observed file digest, access URL, checked timestamp, and exact web
   deployment generation when the kind is `web-deployment`.
+- For a private project that must remain in place, use the Coordinator's
+  `local-project` workflow only for an authorized save through the owner's
+  compatible local product. Require the same saved result on first and cold
+  reopen, a full fresh release check and the qualified local receipt. Keep
+  private paths and contents out of evidence. Disclose that access requires
+  the owner and local client and that the project stays in place without
+  transfer. A missing adapter leaves verification outstanding.
 - For each delivery-eligible project/workstream target, resolve the delivery
   interval and overdue hard-stop threshold from applicable project
   instructions and user-confirmed Coordinator decisions. Project-specific

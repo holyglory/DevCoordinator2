@@ -5832,6 +5832,9 @@ include!("test_lifecycle/producer_scratch_retention.rs");
 mod focused_validation;
 #[path = "test_lifecycle/launch_observation.rs"]
 mod launch_observation;
+#[cfg(target_os = "linux")]
+#[path = "test_lifecycle/local_project.rs"]
+mod local_project;
 #[path = "test_lifecycle/remote_capacity.rs"]
 mod remote_capacity;
 #[path = "test_lifecycle/run_selection.rs"]
