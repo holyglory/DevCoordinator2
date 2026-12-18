@@ -289,6 +289,7 @@
   "agent_administration": "Administrasjon",
   "agent_settings": "Agentinnstillingar",
   "agent_configure_routing": "Vel korleis kvart køyremiljø fordeler arbeidet til agentane det startar.",
+  "agent_switch_provider": "Når du lagrar, vil Telegram-agenten bruke {provider}.",
   "agent_administrator_only": "Berre for administratorar",
   "agent_scope": "Omfang",
   "agent_global_defaults": "Globale standardinnstillingar",

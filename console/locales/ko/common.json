@@ -289,6 +289,7 @@
   "agent_administration": "관리",
   "agent_settings": "에이전트 설정",
   "agent_configure_routing": "각 실행 환경에서 새로 시작하는 에이전트에 작업을 배정하는 방식을 설정합니다.",
+  "agent_switch_provider": "저장하면 Telegram 에이전트가 {provider}(으)로 전환됩니다.",
   "agent_administrator_only": "관리자 전용",
   "agent_scope": "적용 범위",
   "agent_global_defaults": "전역 기본값",

@@ -289,6 +289,7 @@
   "agent_administration": "Haldus",
   "agent_settings": "Agentide sätted",
   "agent_configure_routing": "Määra, kuidas iga käituskeskkond jaotab töö käivitatavate agentide vahel.",
+  "agent_switch_provider": "Pärast salvestamist kasutab Telegrami agent teenust {provider}.",
   "agent_administrator_only": "Ainult administraatorile",
   "agent_scope": "Ulatus",
   "agent_global_defaults": "Üldised vaikesätted",

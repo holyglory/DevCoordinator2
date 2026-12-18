@@ -289,6 +289,7 @@
   "agent_administration": "Administraziun",
   "agent_settings": "Parameters dals agents",
   "agent_configure_routing": "Defini co mintga ambient d’execuziun reparta la lavur als agents ch’el aviescha.",
+  "agent_switch_provider": "Suenter memorisar las midadas dovra l’agent da Telegram {provider}.",
   "agent_administrator_only": "Mo per administraturs",
   "agent_scope": "Champ d’applicaziun",
   "agent_global_defaults": "Valurs globalas da standard",

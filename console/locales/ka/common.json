@@ -289,6 +289,7 @@
   "agent_administration": "ადმინისტრირება",
   "agent_settings": "აგენტების პარამეტრები",
   "agent_configure_routing": "განსაზღვრეთ, როგორ გაანაწილოს თითოეულმა გაშვების გარემომ სამუშაო თავის გაშვებულ აგენტებს შორის.",
+  "agent_switch_provider": "შენახვის შემდეგ Telegram-ის აგენტი გამოიყენებს {provider} სერვისს.",
   "agent_administrator_only": "მხოლოდ ადმინისტრატორისთვის",
   "agent_scope": "მოქმედების არე",
   "agent_global_defaults": "საერთო ნაგულისხმევი პარამეტრები",

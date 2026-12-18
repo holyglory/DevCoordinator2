@@ -292,6 +292,7 @@
   "agent_administration": "Administração",
   "agent_settings": "Definições dos agentes",
   "agent_configure_routing": "Configure a forma como cada ambiente de execução distribui o trabalho pelos agentes que inicia.",
+  "agent_switch_provider": "Ao guardar, o agente do Telegram passará a usar {provider}.",
   "agent_administrator_only": "Apenas para administradores",
   "agent_scope": "Âmbito",
   "agent_global_defaults": "Predefinições globais",

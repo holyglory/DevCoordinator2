@@ -292,6 +292,7 @@
   "agent_administration": "Administrare",
   "agent_settings": "Setările agenților",
   "agent_configure_routing": "Configurează modul în care fiecare mediu de execuție repartizează lucrările agenților noi.",
+  "agent_switch_provider": "După salvare, agentul Telegram va folosi {provider}.",
   "agent_administrator_only": "Doar pentru administratori",
   "agent_scope": "Domeniu de aplicare",
   "agent_global_defaults": "Setări implicite globale",

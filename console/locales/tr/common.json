@@ -292,6 +292,7 @@
   "agent_administration": "Yönetim",
   "agent_settings": "Ajan ayarları",
   "agent_configure_routing": "Her çalıştırma ortamının işleri başlattığı ajanlara nasıl yönlendireceğini belirleyin.",
+  "agent_switch_provider": "Kaydettiğinizde Telegram aracısı {provider} kullanacak.",
   "agent_administrator_only": "Yalnızca yönetici",
   "agent_scope": "Kapsam",
   "agent_global_defaults": "Genel varsayılanlar",

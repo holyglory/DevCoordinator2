@@ -286,6 +286,7 @@
   "agent_administration": "管理",
   "agent_settings": "智能体设置",
   "agent_configure_routing": "设置各个运行环境如何将工作分配给它启动的智能体。",
+  "agent_switch_provider": "保存后，Telegram 智能体将改用 {provider}。",
   "agent_administrator_only": "仅限管理员",
   "agent_scope": "适用范围",
   "agent_global_defaults": "全局默认设置",

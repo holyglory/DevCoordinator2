@@ -3662,8 +3662,11 @@ async function run(tmp, cleanup) {
     && !document.querySelector('#agent-save')?.disabled);
   await waitForSettledCall(daemon, page, call => call.operation === 'agent.settings.get' && call.params.harness === 'claude');
 
-  check('agent settings: selecting a profile leaves the runtime unchanged until save',
-    !daemon.calls.some(c => c.operation === 'agent.settings.save'));
+  const routingHint = page.locator('.agent-settings-heading .muted');
+  check('agent settings: an unsaved global switch names the next Telegram provider',
+    /Telegram.*Claude/.test(await routingHint.innerText()));
+  check('agent settings: changing the selection alone does not save a provider',
+    !daemon.calls.some(c => c.operation === 'agent.settings.save' || c.operation === 'agent.runtime.settings.save'));
 
   check('agent settings: changing harness rereads the harness profile', daemon.calls.some((c) => c.operation === 'agent.settings.get' && c.params.harness === 'claude'));
   await page.selectOption('[data-agent-role="backend_implementation"] [data-agent-action]', 'always_spawn');
@@ -3679,14 +3682,27 @@ async function run(tmp, cleanup) {
   await page.click('[data-agent-scope="repository"]');
   await page.waitForFunction(() => document.activeElement?.id === 'agent-repository');
   check('agent settings: follow a page of hidden copies to the selectable source',
-    await page.inputValue('#agent-repository') === REPO &&
+    await page.inputValue('#agent-repository') === REPO && !(await routingHint.innerText()).includes('Telegram') &&
     daemon.calls.some(c => c.operation === 'agent.settings.get' && c.params.harness === 'claude'
       && c.params.include_repositories && c.params.after_repository_id === 'r0000000000000001') &&
     daemon.calls.some(c => c.operation === 'agent.settings.get' && c.params.scope === 'repository'
       && c.params.harness === 'claude' && c.params.repository_id === REPO));
 
-  check('agent settings: save rereads the resulting profile', daemon.calls.filter((c) => c.operation === 'agent.settings.get').length >= 2);
   check('agent settings: global provider switch checks the runtime revision', daemon.calls.some(c => c.operation === 'agent.settings.save' && c.params.harness === 'claude' && c.params.expected_runtime_revision === 3));
+  for (const harness of ['cursor','other']) {
+    await page.click('[data-agent-scope="global"]');
+    await page.locator('main:not([aria-busy]) [data-agent-scope="global"].active').waitFor();
+    await page.selectOption('#agent-harness', harness);
+    await page.waitForFunction(h => document.activeElement?.id === 'agent-harness'
+      && document.activeElement.value === h && !document.querySelector('.agent-settings-page').inert, harness);
+    const saved = page.waitForRequest('**/api/v3/agent.settings.save');
+    await page.click('#agent-save');
+    const input = (await saved).postDataJSON();
+    await page.waitForFunction(() => document.activeElement?.id === 'agent-save' && !document.activeElement.disabled);
+    check(`agent settings: ${harness} saves routing only and stays selected`,
+      input.harness === harness && input.scope === 'global' && !('expected_runtime_revision' in input)
+      && await page.inputValue('#agent-harness') === harness && !(await routingHint.innerText()).includes('Telegram'));
+  }
   await page.reload();
   await page.waitForSelector('.agent-role-table');
   check('agent settings: reload restores the saved Telegram provider', await page.inputValue('#agent-harness') === 'claude');

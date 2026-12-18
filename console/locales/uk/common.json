@@ -295,6 +295,7 @@
   "agent_administration": "Адміністрування",
   "agent_settings": "Налаштування агентів",
   "agent_configure_routing": "Визначте, як кожне середовище передає роботу новим агентам.",
+  "agent_switch_provider": "Після збереження агент у Telegram використовуватиме {provider}.",
   "agent_administrator_only": "Лише для адміністраторів",
   "agent_scope": "Де застосувати",
   "agent_global_defaults": "Загальні налаштування",

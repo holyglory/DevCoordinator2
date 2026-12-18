@@ -292,6 +292,7 @@
   "agent_administration": "İdarəetmə",
   "agent_settings": "Agent parametrləri",
   "agent_configure_routing": "Hər icra mühitinin işi başlatdığı agentlər arasında necə bölüşdürəcəyini təyin edin.",
+  "agent_switch_provider": "Yadda saxladıqda Telegram agenti {provider} xidmətindən istifadə edəcək.",
   "agent_administrator_only": "Yalnız inzibatçı üçün",
   "agent_scope": "Əhatə dairəsi",
   "agent_global_defaults": "Ümumi standart parametrlər",
