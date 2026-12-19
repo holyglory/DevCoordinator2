@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isRetainedLogRead } from './verify-tests-pane.mjs';
 
 const RUN = 't20260101T000100Z-caf123';
 const EARLIER_RUN = 't20260101T000000Z-caf122';
@@ -91,6 +92,15 @@ export async function verifyTestArtifacts({ page, daemon, check, baseUrl, output
   });
   page.on('pageerror', (error) => errors.push(error.message));
   daemon.setScenario({ artifactFiles: true });
+  const origin = new URL(baseUrl).origin;
+  const previewReads = new Map();
+  function observePreview(request) {
+    const url = new URL(request.url());
+    if (['/api/v3/test.artifact.catalog', '/api/v3/test.artifact.file'].includes(url.pathname)) {
+      previewReads.set(url.pathname, isRetainedLogRead(origin, url, request.method()));
+    }
+  }
+  page.on('request', observePreview);
   await page.goto(`${baseUrl}#/tests?repository=native-repository`);
   const scopedRuns = await page.evaluate(async () => {
     const response = await fetch('/api/v3/test.list', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ repository_id: 'native-repository', limit: 20 }) });
@@ -104,6 +114,14 @@ export async function verifyTestArtifacts({ page, daemon, check, baseUrl, output
   if (!await page.locator('[data-test-artifacts]').count()) return;
   verify('absence of a formal bundle is not absence of evidence', !/Evidence not produced|Evidence pending/.test(await page.locator('main').innerText()));
   await page.locator('.test-thumbnail').first().waitFor();
+  page.off('request', observePreview);
+  verify('the installed log check permits the real thumbnail reads on the same page',
+    previewReads.size === 2 && [...previewReads.values()].every(Boolean));
+  verify('the log check rejects writes, other origins and unrecognized API requests',
+    ['test.start', 'test.stop', 'test.log.retention.set', 'project.refresh', 'nested/test.list']
+      .every(op => !isRetainedLogRead(origin, origin + '/api/v3/' + op, 'POST'))
+      && !isRetainedLogRead(origin, 'https://other.invalid/api/v3/test.list', 'POST')
+      && !isRetainedLogRead(origin, origin + '/api/v3/test.artifact.file', 'PUT'));
   verify('native screenshots also have compact inline thumbnails', (await page.locator('.test-thumbnail img').first().boundingBox()).width <= 112);
   await page.locator('.test-thumbnail').first().click();
   await page.locator('.test-image-preview[open]').waitFor();

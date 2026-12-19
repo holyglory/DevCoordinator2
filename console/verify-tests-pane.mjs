@@ -1,5 +1,21 @@
 import path from 'node:path';
 
+// Opening a retained run can also load thumbnails for the other visible runs.
+const logReads = new Set([
+  'user.whoami', 'project.status', 'project.list', 'project.context', 'plan.overview',
+  'test.list', 'test.status', 'test.capacity.get', 'test.log.retention.get',
+  'test.log.catalog', 'test.log.tail', 'test.evidence.lookup', 'test.evidence.get', 'test.evidence.image',
+  'test.artifact.catalog', 'test.artifact.file',
+]);
+
+export function isRetainedLogRead(origin, url, method) {
+  const parsed = new URL(url);
+  if (parsed.origin !== origin) return false;
+  const prefix = '/api/v3/';
+  if (!parsed.pathname.startsWith(prefix)) return method === 'GET';
+  return method === 'POST' && logReads.has(parsed.pathname.slice(prefix.length));
+}
+
 // Exercise the same click and bounded reads in the fixture and on a retained
 // run. Report counts and verdicts only, keeping log text and request bodies private.
 export async function openRetainedLog(page, button, check) {

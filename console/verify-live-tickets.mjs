@@ -21,7 +21,7 @@ import {verifyLiveAgentHub, verifyLiveTelegramAgent} from './verify-live-agent-h
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
 import {verifyLiveStartup} from './verify-localization.mjs';
 import {verifyLiveHealth} from './verify-health.mjs';
-import {openRetainedLog} from './verify-tests-pane.mjs';
+import {isRetainedLogRead, openRetainedLog} from './verify-tests-pane.mjs';
 
 const mode=process.env.CONSOLE_VERIFY_MODE||'tickets';
 // Complete formal reports can include the 60-cell journey evidence and are
@@ -201,13 +201,12 @@ async function verifyLiveTestLogs({root, base, check}) {
   const {chromium} = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root,'ci/playwright'),'package.json'))('playwright');
   const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
   try {
-    const page = await browser.newPage({viewport:{width:1280,height:860}});
+    const page = await browser.newPage({viewport:{width:1280,height:860}, serviceWorkers:'block'});
     let errors = 0, denied = 0;
     page.on('pageerror', () => errors++);
-    await page.route('**/api/v3/test.**', route => {
-      const op = new URL(route.request().url()).pathname.split('/').pop();
-      if (['test.list','test.status','test.capacity.get','test.log.retention.get','test.log.catalog','test.log.tail',
-        'test.evidence.lookup','test.evidence.get','test.evidence.image'].includes(op)) return route.continue();
+    await page.route('**/*', route => {
+      const request = route.request();
+      if (isRetainedLogRead(base.origin, request.url(), request.method())) return route.continue();
       denied++;
       return route.abort();
     });
