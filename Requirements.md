@@ -367,6 +367,10 @@ not contradict them.
   Require independent proof for tracked content hidden from Git status.
   Preserve files with unverified changes through initial and renewed review
   unless the user has given applicable, current consent for that exact loss.
+  Recheck the relevant checkout facts when recording a removal intent.
+  If a revision or a deadline changes during inspection, allow a bounded
+  fresh review of an unstarted, proven-safe group on the same local job.
+  Keep the original plan, earlier receipts and any pending effects intact.
 - **REQ-CLEANUP-02** (2026-12-16) Complete independent safe parts of a local
   cleanup request. Report item receipts and specific reasons for every hold.
   Keep dependent groups and explicitly atomic reviews together. Ordinary
@@ -388,6 +392,9 @@ not contradict them.
   locks, private history and recovery. Preserve the exact comparison for
   legacy proofs, independent clones, explicit atomic groups and requests
   with possible loss. Never count a selected sibling as a recovery source.
+  When a concurrent fetch makes a missing integration commit available,
+  repeat the complete Git observation once. Require the original proof of
+  integration and ancestry. Do not fetch or update refs for cleanup.
 - **REQ-CLEANUP-03** (2026-12-17) A trusted local operator can finish a
   previously interrupted keep-data retirement of a stopped private process
   after verifying its handover. For a detached runtime with a single
