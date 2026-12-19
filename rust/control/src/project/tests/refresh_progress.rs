@@ -444,6 +444,75 @@ fn installer_sources_are_held_without_registering_them_as_developer_worktrees() 
     let aliased = original.replace(repo.to_str().unwrap(), alias.to_str().unwrap());
     fs::write(&pointer, &aliased).unwrap();
     inspect(&service, "alias", "succeeded");
+    // The old rollback repair retained a second name for the new pointer.
+    // Its owner record and the old pointer both refer to the prior alias.
+    let old = cache.join(".metadata-recovery-A1b2c3");
+    fs::create_dir(&old).unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+    let saved = old.join("generated.git");
+    fs::hard_link(&pointer, &saved).unwrap();
+    inspect(&service, "unknown-link", "partial");
+    let fresh = admin.with_file_name("fresh");
+    fs::rename(&admin, &fresh).unwrap();
+    fs::write(
+        fresh.join("locked"),
+        "Installer rollback source; reviewed installation lifecycle\n",
+    )
+    .unwrap();
+    let replacement = aliased.replace(&head, "fresh");
+    fs::write(&pointer, &replacement).unwrap();
+    let marker = old.join("owner.json");
+    let describe = |prior: &str| {
+        fs::write(&marker, serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "purpose": "Exact generated-pointer recovery; assets must not be changed",
+            "helperSha256": "a".repeat(64),
+            "config": {"repository":alias, "cache":pin, "prior":prior, "canonical":"b".repeat(40)}
+        })).unwrap()).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    fs::write(old.join("old.git"), &aliased).unwrap();
+    fs::set_permissions(old.join("old.git"), fs::Permissions::from_mode(0o600)).unwrap();
+    describe(&head);
+    inspect(&service, "recovered-pointer", "succeeded");
+    let lock = fresh.join("locked");
+    let original_lock = fs::read(&lock).unwrap();
+    fs::write(&lock, "different worktree").unwrap();
+    inspect(&service, "other-lock", "partial");
+    fs::write(&lock, original_lock).unwrap();
+    fs::write(old.join("old.git"), "gitdir: /unrelated").unwrap();
+    inspect(&service, "different-old-pointer", "partial");
+    fs::write(old.join("old.git"), &aliased).unwrap();
+    let detached = root.join("saved-admin");
+    fs::rename(&fresh, &detached).unwrap();
+    inspect(&service, "shared-without-admin", "partial");
+    fs::rename(&detached, &fresh).unwrap();
+    fs::write(&marker, "{}").unwrap();
+    inspect(&service, "incomplete-record", "partial");
+    describe(&"c".repeat(40));
+    inspect(&service, "different-recovery", "partial");
+    describe(&head);
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
+    inspect(&service, "shared-recovery", "partial");
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+    let extra = root.join("extra");
+    fs::hard_link(&saved, &extra).unwrap();
+    inspect(&service, "extra-link", "partial");
+    fs::remove_file(&extra).unwrap();
+    fs::rename(&saved, &extra).unwrap();
+    fs::write(&saved, &replacement).unwrap();
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o600)).unwrap();
+    inspect(&service, "copy-with-foreign-link", "partial");
+    fs::remove_file(&saved).unwrap();
+    symlink(&extra, &saved).unwrap();
+    inspect(&service, "linked-recovery", "partial");
+    fs::remove_file(&saved).unwrap();
+    fs::rename(&extra, &saved).unwrap();
+    inspect(&service, "recovered-again", "succeeded");
+    assert_eq!(fs::read_to_string(&saved).unwrap(), replacement);
+    fs::remove_file(&saved).unwrap();
+    fs::remove_file(fresh.join("locked")).unwrap();
+    fs::rename(&fresh, &admin).unwrap();
+    fs::write(&pointer, &aliased).unwrap();
     let previous_head = fs::read(admin.join("HEAD")).unwrap();
     fs::write(admin.join("HEAD"), format!("{}\n", "1".repeat(40))).unwrap();
     inspect(&service, "different-commit", "partial");
