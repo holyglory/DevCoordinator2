@@ -1,3 +1,4 @@
+use super::super::copy_transfer::{safety::ensure_terminal_ipc_mounts, test_fault};
 use super::*;
 
 fn mount_bind(source: &Path, target: &Path) {
@@ -20,6 +21,99 @@ fn detach(target: &Path) {
             .unwrap()
             .success()
     );
+}
+
+// Use only for an exact, private fixture bind. Detaching while the
+// inspector holds the old FD exercises replacement at an identical path.
+fn replace_bind(source: &Path, target: &Path) {
+    let active = std::fs::metadata(target).unwrap();
+    let original = std::fs::metadata(source).unwrap();
+    assert_eq!(
+        (active.dev(), active.ino()),
+        (original.dev(), original.ino())
+    );
+    assert!(
+        Command::new("/usr/bin/umount")
+            .args(["--lazy", "--"])
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    mount_bind(source, target);
+}
+
+fn temporary_parent_alias(source: &Path, target: &Path, after_detach: impl FnOnce() + 'static) {
+    mount_bind(source.parent().unwrap(), target);
+    let bound = target.to_owned();
+    test_fault::on_alias(target, move || {
+        detach(&bound);
+        after_detach();
+    });
+}
+
+fn check_terminal_aliases(source: &Path, alias: &Path) {
+    // Drop a genuine parent bind between namespace observations. A persistent
+    // parent bind, or a new bind of a different extent, must still block.
+    mount_bind(source.parent().unwrap(), alias);
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("alias"), "{held:?}");
+    detach(alias);
+    temporary_parent_alias(source, alias, || {});
+    ensure_terminal_ipc_mounts(source).unwrap();
+    assert!(!alias.join("old").exists());
+    let (src, dst) = (source.to_owned(), alias.to_owned());
+    temporary_parent_alias(source, alias, move || mount_bind(&src, &dst));
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("alias"), "{held:?}");
+    assert!(alias.join("tracked.txt").exists());
+    detach(alias);
+
+    // Even a direct alias removed before the decision blocks this inspection.
+    mount_bind(source, alias);
+    let direct = alias.to_owned();
+    test_fault::on_alias(alias, move || detach(&direct));
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("alias"), "{held:?}");
+    assert!(!alias.join("tracked.txt").exists());
+
+    // Both mounts are in the same captured mount table. The first, wider
+    // alias disappearing must not hide a second one inside the checkout.
+    let nested = tempfile::tempdir().unwrap();
+    let other = nested.path().to_owned();
+    temporary_parent_alias(source, alias, move || detach(&other));
+    mount_bind(&source.join(".git"), nested.path());
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("part of this checkout"), "{held:?}");
+    assert!(!nested.path().join("HEAD").exists());
+    assert!(!alias.join("old").exists());
+
+    let original = source.with_file_name("original");
+    let (src, saved) = (source.to_owned(), original.clone());
+    temporary_parent_alias(source, alias, move || {
+        std::fs::rename(&src, saved).unwrap();
+        std::fs::create_dir(src).unwrap();
+    });
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("source or mount changed"), "{held:?}");
+    std::fs::remove_dir(source).unwrap();
+    std::fs::rename(original, source).unwrap();
+
+    let missing = source.with_file_name("hidden");
+    let (src, saved) = (source.to_owned(), missing.clone());
+    temporary_parent_alias(source, alias, move || std::fs::rename(src, saved).unwrap());
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("source unavailable"), "{held:?}");
+    std::fs::rename(missing, source).unwrap();
+
+    // Keep the terminal source at the same path and on the same inode while
+    // switching the exact mount underneath the namespace inspection.
+    mount_bind(source, source);
+    let active = source.to_owned();
+    temporary_parent_alias(source, alias, move || replace_bind(&active, &active));
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("source or mount changed"), "{held:?}");
+    detach(source);
 }
 
 #[test]
@@ -61,6 +155,8 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
         "private"
     );
     let world = World::new();
+    let extra = tempfile::tempdir().unwrap();
+    check_terminal_aliases(&world.old, extra.path());
     let backing = world.old.with_file_name("mounted-source-data");
     let fstab = world.old.with_file_name("test-fstab");
     let fstab_record = |target: &Path| {
@@ -110,7 +206,31 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
     reader.kill().unwrap();
     reader.wait().unwrap();
     assert_eq!(in_use.unwrap_err().message, "active_process");
+    // Revalidate the actual fstab declaration too, not just the list of aliases.
+    let changed = fstab.clone();
+    temporary_parent_alias(&backing, extra.path(), move || {
+        std::fs::write(changed, "").unwrap()
+    });
+    assert!(
+        world
+            .registry
+            .relocate_prepare(world.request.clone(), &world.caller)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&fstab).unwrap(), "");
+    std::fs::write(&fstab, fstab_record(&world.old)).unwrap();
+    // Replacing the top bind with another of the same directory preserves
+    // all path and inode checks, but changes the mount selected by the FD.
+    let (active, src) = (world.old.clone(), backing.clone());
+    temporary_parent_alias(&backing, extra.path(), move || replace_bind(&src, &active));
+    let changed = world
+        .registry
+        .relocate_prepare(world.request.clone(), &world.caller)
+        .unwrap_err();
+    assert!(changed.message.contains("bind was replaced"), "{changed:?}");
+    temporary_parent_alias(&backing, extra.path(), || {});
     let receipt = world.prepare();
+    assert!(!extra.path().join("mounted-source-data").exists());
     assert_eq!(receipt.method, "retarget_bind_mount");
     let stored = world
         .database

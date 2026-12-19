@@ -663,6 +663,18 @@ same filesystem. The Coordinator verifies the current mount and its single
 root-owned fstab declaration, the physical backing directory, endpoint parents,
 mount options and the absence of active users or other mounted aliases.
 
+A service starting in a separate mount namespace can briefly mount a parent
+of the checkout at another path. For a bind retarget or a move that preserves
+terminal runtime IPC, the Coordinator finishes the first inspection. If that
+parent mount is the only kind of conflict, it verifies the directory and
+mount binding again and checks all namespaces once more. Both checks use
+the original review deadline. A changed binding, missing evidence, a direct
+mount of the checkout or a mount of a file or directory inside it blocks
+the move immediately. A second observation of any extra path also blocks it.
+If the conflict persists, identify the service using the other path and
+let it finish before requesting a fresh inspection. Keep the existing
+mounts, data and relocation receipt intact.
+
 Use a coordinated host maintenance window to retarget that exact existing
 bind from the old path to the new project path. Preserve its source and
 options, take a private copy of its original configuration, and change only

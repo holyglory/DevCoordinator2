@@ -3,6 +3,33 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
+struct AliasChange {
+    target: PathBuf,
+    action: Box<dyn FnOnce()>,
+}
+
+thread_local! {
+    static ALIAS_CHANGE: std::cell::RefCell<Option<AliasChange>> = const { std::cell::RefCell::new(None) };
+}
+
+// Only the matching mount in this test thread's private namespace can trigger the change.
+pub(crate) fn on_alias(target: &Path, action: impl FnOnce() + 'static) {
+    ALIAS_CHANGE.with(|slot| {
+        assert!(slot.borrow().is_none());
+        slot.replace(Some(AliasChange {
+            target: target.to_owned(),
+            action: Box::new(action),
+        }));
+    });
+}
+
+pub(super) fn alias_observed(target: &Path) {
+    let change = ALIAS_CHANGE.with(|slot| slot.borrow_mut().take_if(|item| item.target == target));
+    if let Some(change) = change {
+        (change.action)();
+    }
+}
+
 type Faults = (BTreeSet<(String, String)>, BTreeMap<PathBuf, usize>);
 fn faults() -> &'static Mutex<Faults> {
     static FAULTS: OnceLock<Mutex<Faults>> = OnceLock::new();

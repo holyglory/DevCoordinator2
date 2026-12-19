@@ -15,20 +15,31 @@ pub(super) struct Binding {
     filesystem_root: PathBuf,
 }
 
-// Mount IDs and propagation peer numbers can change when a bind is recreated.
-// Preserve the actual filesystem, directory and effective mount restrictions.
-fn mounted_directory(target: &Path) -> Result<(String, PathBuf, String), ProtocolError> {
+pub(super) fn directory_mount_id(directory: &std::fs::File) -> Result<String, ProtocolError> {
     use std::os::fd::AsRawFd;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))
+        .map_err(|_| blocked("checkout mount identity is unavailable"))?;
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
+        .map(str::to_owned)
+        .ok_or_else(|| blocked("checkout mount identity is unavailable"))
+}
+
+struct MountedDirectory {
+    // The open directory pins this mount ID even after a lazy detach.
+    // Never persist the ID across an authorized retarget.
+    directory: std::fs::File,
+    id: String,
+    topology: (String, PathBuf, String),
+}
+
+fn mounted_directory(target: &Path) -> Result<MountedDirectory, ProtocolError> {
     // A service namespace can have more than one row for this path (e.g. a
     // systemd automount plus its service-specific remount). Match the mount
     // selected by an actual open directory handle, not the first textual row.
     let directory = storage::fs::open_directory(target)?;
-    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))
-        .map_err(|_| blocked("checkout mount identity is unavailable"))?;
-    let mount_id = fdinfo
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
-        .ok_or_else(|| blocked("checkout mount identity is unavailable"))?;
+    let mount_id = directory_mount_id(&directory)?;
     let lines = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|_| blocked("checkout mount topology is unavailable"))?;
     let mut result = None;
@@ -62,7 +73,13 @@ fn mounted_directory(target: &Path) -> Result<(String, PathBuf, String), Protoco
             storage::hash(format!("{}\0{}\0{}", parts[5], fs[0], fs[2]).as_bytes()),
         ));
     }
-    result.ok_or_else(|| blocked("the registered checkout is not mounted at the required endpoint"))
+    Ok(MountedDirectory {
+        directory,
+        id: mount_id,
+        topology: result.ok_or_else(|| {
+            blocked("the registered checkout is not mounted at the required endpoint")
+        })?,
+    })
 }
 
 #[derive(Eq, PartialEq, Serialize)]
@@ -102,7 +119,7 @@ pub(super) fn volume_payload(path: &Path) -> Result<String, ProtocolError> {
             backing: source,
             declaration,
             identity,
-            topology: mounted_directory(path)?,
+            topology: mounted_directory(path)?.topology,
         })
     }
 
@@ -143,7 +160,7 @@ impl Binding {
                 "checkout endpoints overlap the permanent backing directory",
             ));
         }
-        let (device, filesystem_root, mount_policy) = mounted_directory(old)?;
+        let (device, filesystem_root, mount_policy) = mounted_directory(old)?.topology;
         let bound = Self {
             identity: directory_identity(&backing)?,
             backing,
@@ -165,6 +182,29 @@ impl Binding {
         moved: bool,
     ) -> Result<(), ProtocolError> {
         let (active, inactive) = if moved { (new, old) } else { (old, new) };
+        let inspect = || self.validate_binding(old, new, active, inactive);
+        let original = inspect()?;
+        super::copy_transfer::safety::check_checkout_mount_aliases(
+            &self.device,
+            &self.filesystem_root,
+            &self.backing,
+            active,
+            || {
+                if inspect()?.id != original.id {
+                    return Err(blocked("checkout bind was replaced during inspection"));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn validate_binding(
+        &self,
+        old: &Path,
+        new: &Path,
+        active: &Path,
+        inactive: &Path,
+    ) -> Result<MountedDirectory, ProtocolError> {
         if directory_identity(parent(old)?)? != self.old_parent
             || directory_identity(parent(new)?)? != self.new_parent
             || directory_identity(&self.backing)? != self.identity
@@ -180,18 +220,21 @@ impl Binding {
                 "the persistent bind must select only the prepared endpoint with its original policy",
             ));
         }
-        let (device, root, policy) = mounted_directory(active)?;
-        if device != self.device || root != self.filesystem_root || policy != self.mount_policy {
+        let mount = mounted_directory(active)?;
+        let metadata = mount
+            .directory
+            .metadata()
+            .map_err(|_| blocked("checkout bind identity is unavailable"))?;
+        if open_directory_identity(&mount.directory, &metadata)? != self.identity {
+            return Err(blocked("checkout bind parent or backing directory changed"));
+        }
+        let (device, root, policy) = &mount.topology;
+        if device != &self.device || root != &self.filesystem_root || policy != &self.mount_policy {
             return Err(blocked(
                 "checkout bind is using different backing storage or mount options",
             ));
         }
-        super::copy_transfer::safety::check_checkout_mount_aliases(
-            &device,
-            &root,
-            &self.backing,
-            active,
-        )
+        Ok(mount)
     }
 }
 

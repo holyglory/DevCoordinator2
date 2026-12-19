@@ -425,6 +425,12 @@ not contradict them.
   later turn of that job. Preserve the last complete observation and any
   pending comparison across restarts. A second timeout leaves that source
   incomplete. Keep other sources moving.
+- **REQ-PROJECT-06** (2026-12-19) During a bind retarget or a move preserving
+  terminal runtime IPC, a temporary mount of an ancestor may disappear during
+  inspection. After checking all namespaces, verify the same directory and
+  mount binding and perform one fresh inspection. Proceed only if it is clear.
+  Direct or nested aliases, changed bindings, persistent exposure, incomplete
+  evidence and active use still block the move. Keep the original deadline.
 
 ## Managed cleanup (REQ-CLEANUP)
 
