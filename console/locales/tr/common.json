@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "Kayıtlı kullanım güncelleniyor · {time}",
   "usageSavedAt": "Kullanım anlık görüntüsü · {time}",
   "usageTreeUnavailable": "Kopya bazında kullanım verisi yok",
-  "usageDetailsFailed": "Bazı kullanım ayrıntıları yüklenemedi. Tekrar denemek için sayfayı yenileyin."
+  "usageDetailsFailed": "Bazı kullanım ayrıntıları yüklenemedi. Tekrar denemek için sayfayı yenileyin.",
+  "agent_telegram": "Telegram aracısı",
+  "agent_telegram_help": "Bu kurulumun yanıtlarını yönetir ve uyarılarını inceler.",
+  "agent_reasoning_effort": "Akıl yürütme düzeyi",
+  "agent_cli_default": "CLI varsayılanı",
+  "agent_telegram_saved": "Telegram aracısının ayarları kaydedildi."
 }

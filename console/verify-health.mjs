@@ -6,18 +6,44 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
+import {healthFormalConfig} from './health-formal.mjs';
 
 // Deterministic resource samples isolate the incident acceptance from host
 // load. Incident reads/writes/permissions and PostgreSQL are never mocked here.
 export function healthReadFixture(operation) {
-  const host={cpu_percent:28.6,ncpu:32,memory_used:156*2**30,memory_total:252*2**30,fs_used:1.8*2**40,fs_free:.1*2**40,fs_size:1.9*2**40,load_1:8.54,reconciliation:{managed_cpu_percent:20,other_cpu_percent:8.6,managed_memory:80*2**30,other_memory:76*2**30}};
+  const host={cpu_percent:28.6,ncpu:48,memory_used:156*2**30,memory_total:252*2**30,fs_used:1.8*2**40,fs_free:102*2**30,fs_size:1.9*2**40,load_1:8.54,reconciliation:{managed_cpu_percent:20,other_cpu_percent:8.6,managed_memory:80*2**30,other_memory:76*2**30}};
   if(operation==='health.summary')return {host,alerts:[],unhealthy_deployments:[],active_tests:[],container_counts:{}};
   if(operation==='health.history')return {points:[0,1,2,3,4,5].map(i=>({minute:`2026-09-23T17:0${i}:00Z`,avg:20+i,min:19+i,max:22+i}))};
   if(operation==='health.repositories')return {host,repositories:[
     {repository_id:'r1111111111111111',display_name:'Kaizen',root_path:'/fixture/Kaizen',cpu_percent:1,memory_bytes:2**30,storage_bytes:20*2**30,deployments:[{deployment_id:'d1111111111111111',name:'web',source:'worktree',state:'failed'}]},
     ...[0,1].map(i=>({repository_id:`hdlripper-${i}`,display_name:i?'0.1.7-generated-workspace':'hdlripper',root_path:i?'/fixture/hdlripper/.local/workspaces/release':'/fixture/hdlripper',repository_source:{key:'verified-git-hdlripper',name:'hdlripper'},cpu_percent:i+1,memory_bytes:2**30,storage_bytes:(i?2:20)*2**30,deployments:Array.from({length:30},(_,n)=>({deployment_id:`fixture-${i}-${n}`,name:'web-build',source:'worktree',state:'completed'}))}))
   ]};
+  if(operation==='execution.list')return healthExecutionFixture();
   return null;
+}
+
+// The health page reads this same direct-registration inventory as Servers.
+// Keep the fixture deterministic while exercising available, paused, and
+// disconnected hosts. A stale variant below adds an old report without
+// changing the normal mockup-aligned inventory used by formal verification.
+export function healthExecutionFixture({includeStale=false}={}) {
+  const now=Math.floor(Date.now()/1000);
+  const health=(name,os,cores,{coordinator=false,accepting=true,sampledAt=now,queue=[]}={})=>({
+    worker_id:name,version:1,os,arch:'x86_64',coordinator,accepting,sampled_at:sampledAt,
+    metrics:{cores,cpu_percent:38.8,memory_mb:131072,available_mb:88064,disk_mb:2097152,free_mb:1258291,
+      ...({Atlas:{cpu_percent:8,memory_mb:65536,available_mb:56320,free_mb:491520},
+        Studio:{cpu_percent:52,memory_mb:32768,available_mb:13312,free_mb:217088}}[name]||{})},
+    queue,projects:coordinator?['Console']:[],devices:[],
+  });
+  const job=(id,title,phase,local,since)=>({id,title,phase,local,origin:local?'Forge':'Remote project',project:'',since,demand:{cores:4,memory_mb:8192,disk_mb:0,exclusive:[],quiet:false}});
+  return {hosts:[
+    {name:'local',target:'',online:true,paused:false,last_seen:now,problem:null,health:health('local','Linux',12,{coordinator:true,queue:[
+      ...['first','second','third'].map(id=>job(id,'Local build','running',true,now-90)),job('next','Next check','waiting',false,now-20)]})},
+    {name:'Forge',target:'forge.example.test',online:true,paused:false,last_seen:now,problem:null,health:health('Forge','Linux',16,{coordinator:true,queue:[job('build','Build · Release candidate','running',true,now-1620),job('test','Tests','running',true,now-700)]})},
+    {name:'Atlas',target:'atlas.example.test',online:true,paused:true,last_seen:now,problem:null,health:health('Atlas','Windows',32,{accepting:false})},
+    {name:'Studio',target:'studio.example.test',online:true,paused:false,last_seen:includeStale?now-3600:now,problem:includeStale?'last report is stale':null,health:health('Studio','macOS',8,{sampledAt:includeStale?now-3600:now,queue:[job('check','Test','running',true,now-52)]})},
+    {name:'Travel',target:'travel.example.test',online:false,paused:false,last_seen:now-7200,problem:null,health:null},
+  ]};
 }
 
 async function holdHealthReads(page, operations) {
@@ -45,6 +71,29 @@ function healthGeometry(page) {
     incidentHeight: document.querySelector('.hi-incidents').getBoundingClientRect().height,
     hostTop: document.querySelector('.hi-host').getBoundingClientRect().top,
   }));
+}
+
+function healthFleetGeometry(page) {
+  return page.evaluate(() => {
+    const root = document.querySelector('.health-servers');
+    const cells = [...document.querySelectorAll('.health-server-row [data-field]')];
+    const fieldRows = new Map();
+    for (const cell of cells) {
+      const field = cell.dataset.field;
+      const rect = cell.getBoundingClientRect();
+      if (!fieldRows.has(field)) fieldRows.set(field, []);
+      fieldRows.get(field).push(rect.height);
+    }
+    return {
+      state: root?.dataset.state || null,
+      rows: document.querySelectorAll('.health-server-row').length,
+      height: root?.getBoundingClientRect().height || 0,
+      top: root?.getBoundingClientRect().top || 0,
+      fieldHeightSpreads: [...fieldRows.values()].map(heights => Math.max(...heights) - Math.min(...heights)),
+      overflow: document.documentElement.scrollWidth - innerWidth,
+      capacityCards: document.querySelectorAll('.hi-capacity-cell').length,
+    };
+  });
 }
 
 async function verifyIncidentResize(page) {
@@ -89,10 +138,23 @@ export async function verifyLiveHealth({root, base, check}) {
       page.on('request', request => { if (request.url().endsWith('/api/v3/health.incident.update')) writes++; });
       page.on('pageerror', () => errors++);
       try {
-        const response = await page.goto(base.href + '#/health');
+        const [response, inventory] = await Promise.all([
+          page.goto(base.href + '#/health'),
+          page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v3/execution.list'),
+        ]);
         verify('opens the installed revision', response?.status() === 200 &&
           response.headers()['x-ui-source-revision']?.replace(/^git:/, '') === commit);
         await page.locator('.hi-host').waitFor();
+        await page.locator('.health-servers[data-state="ready"]').waitFor();
+        const {hosts,contract} = (await inventory.json()).data;
+        const rows = page.locator('.health-server-row');
+        const names = await rows.locator('[data-field="server"] strong').allTextContents();
+        verify('identifies direct execution boundaries', contract.version === 1 &&
+          contract.demand.legacy_wrappers_coordinate === false && contract.runtime.live_duplex_pipe === false &&
+          contract.outputs.per_job_record_zero_guarantee === false);
+        verify('shows every registered machine in order', hosts[0].name === 'local' &&
+          names.length === hosts.length && hosts.slice(1).every((host,i)=>host.name === names[i+1]));
+        verify('compares server resources and queue counts', await rows.locator('[data-field]').count() === 7 * hosts.length);
         await page.locator('.hi-incidents[aria-busy="true"]').waitFor();
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         const before = await healthGeometry(page);
@@ -128,6 +190,135 @@ export async function verifyLiveHealth({root, base, check}) {
 export async function verifyHealth({ page, browser, base, call, request, check, cookieFor, out, root }) {
   const list = view => call('health.incidents', {view, limit:50});
   const response = {agent_response:'Restarted once; the health check still failed.',escalation_reason:'The agent needs your decision on whether to roll back.',next_step:'Review the previous working version.'};
+  const fleet = healthExecutionFixture();
+  const apiOrigins = [];
+  const recordApiOrigin = request => {
+    if (new URL(request.url()).pathname.startsWith('/api/v3/')) apiOrigins.push(new URL(request.url()).origin);
+  };
+  page.on('request', recordApiOrigin);
+  await check('Health home and destination expose the same registered fleet', async()=>{
+    for (const route of ['#/', '#/health']) {
+      await page.goto(`${base}${route}`);
+      await page.locator('.health-servers[data-state="ready"]').waitFor();
+      const rows = page.locator('.health-server-row');
+      assert.equal(await rows.count(), fleet.hosts.length);
+      const names = await rows.locator('[data-field="server"] strong').allTextContents();
+      assert.equal(names.length, fleet.hosts.length);
+      assert.match(names[0], /local/i);
+      assert.deepEqual(names.slice(1), fleet.hosts.slice(1).map(host=>host.name));
+      assert.equal(await page.locator('.hi-host').count(), 1);
+      assert.match(await rows.first().locator('[data-field="memory"]').innerText(),/156\s*\/\s*252/);
+      assert.equal(await rows.first().locator('[data-field="cpu"] meter').getAttribute('value'),'28.6');
+      assert.match(await rows.first().locator('[data-field="running"]').innerText(),/3/);
+      assert.equal(await page.locator('#hi-incidents-toggle').count(), 1);
+    }
+  },page);
+  await check('Background refresh uses one local sample and preserves the open attribution', async()=>{
+    const sample = healthReadFixture('health.summary');
+    sample.host.cpu_percent = 36.2;
+    const update = route => route.fulfill({ json:{ ok:true, data:sample } });
+    const disclosure = page.locator('.hi-attribution summary');
+    await disclosure.click();
+    await page.route('**/api/v3/health.summary', update);
+    try {
+      await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+      await page.locator('.health-server-row:first-child [data-field="cpu"] meter[value="36.2"]').waitFor();
+      assert.match(await page.locator('.hi-capacity-cell').first().innerText(),/36\.2/);
+      assert.equal(await disclosure.evaluate(el=>el.parentElement.open && el === document.activeElement),true);
+    } finally {
+      await page.unroute('**/api/v3/health.summary', update);
+      await disclosure.click();
+    }
+  },page);
+  await check('Health labels each machine and preserves offline and disconnected reports', async()=>{
+    const fields = ['server','status','cpu','memory','disk','running','waiting'];
+    for (const host of fleet.hosts) {
+      const row = host.name === 'local' ? page.locator('.health-server-row').first()
+        : page.locator('.health-server-row').filter({hasText:host.name}).first();
+      assert.equal(await row.count(), 1, host.name);
+      assert.deepEqual(await row.locator('[data-field]').evaluateAll(nodes=>nodes.map(node=>node.dataset.field)), fields);
+    }
+    assert.equal(await page.locator('.health-server-row[data-status="paused"]').count(), 1);
+    assert.equal(await page.locator('.health-server-row[data-status="offline"]').count(), 1);
+    assert.ok(await page.locator('.health-server-row[data-status="available"], .health-server-row[data-status="online"]').count() >= 2);
+    const forge = page.locator('.health-server-row').filter({hasText:'Forge'});
+    assert.match(await forge.locator('[data-field="running"]').innerText(), /2/);
+    const unknown = page.locator('.health-server-row').filter({hasText:'Travel'});
+    assert.equal(await unknown.locator('[data-field="running"]').innerText(), '—');
+    assert.equal(await unknown.locator('[data-field="waiting"]').innerText(), '—');
+  },page);
+  await check('Health shows the age and unavailable metrics for a stale report', async()=>{
+    const stale = route => route.fulfill({json:{ok:true,data:healthExecutionFixture({includeStale:true})}});
+    await page.route('**/api/v3/execution.list',stale);
+    try {
+      await page.locator('[data-hi-refresh]').click();
+      await page.locator('.health-servers[data-state="ready"]').waitFor();
+      const row = page.locator('.health-server-row').filter({hasText:'Studio'});
+      assert.equal(await row.locator('.health-server-last-seen').count(),1);
+      assert.ok((await row.locator('.health-server-last-seen').innerText()).length>0);
+      assert.equal(await row.getAttribute('data-status'),'unavailable');
+    } finally { await page.unroute('**/api/v3/execution.list',stale); }
+    await page.locator('[data-hi-refresh]').click();
+    await page.locator('.health-servers[data-state="ready"]').waitFor();
+  },page);
+  await check('Health fleet arrival leaves local charts readable and in bounds', async()=>{
+    const release = await holdHealthReads(page,['execution.list']);
+    try {
+      await page.goto('about:blank');
+      await page.goto(`${base}#/health`);
+      await page.locator('.hi-host').waitFor();
+      const before = await healthFleetGeometry(page);
+      assert.equal(before.state,'loading');
+      await release();
+      await page.locator('.health-servers[data-state="ready"]').waitFor();
+      const after = await healthFleetGeometry(page);
+      assert.equal(after.rows, fleet.hosts.length);
+      assert.equal(after.capacityCards, 4);
+      assert.ok(after.fieldHeightSpreads.every(spread=>spread<=1), JSON.stringify({before,after}));
+      assert.ok(after.overflow<=0, JSON.stringify(after));
+      await fs.writeFile(path.join(out,'health-fleet-layout.json'),JSON.stringify({before,after}));
+    } finally { await release(); }
+  },page);
+  await check('Health refresh reports a fleet read failure and recovers', async()=>{
+    const failed = route => route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({ok:false,error:{code:'service_unavailable',message:'Fleet read unavailable'}})});
+    await page.route('**/api/v3/execution.list',failed);
+    try {
+      await page.locator('[data-hi-refresh]').click();
+      await page.locator('.health-servers[data-state="stale"], .health-servers[data-state="failed"]').waitFor();
+      assert.equal(await page.locator('.health-servers-message[role="status"]').count(),1);
+    } finally { await page.unroute('**/api/v3/execution.list',failed); }
+    await page.locator('[data-hi-refresh]').click();
+    await page.locator('.health-servers[data-state="ready"]').waitFor();
+    assert.equal(await page.locator('.health-server-row').count(),fleet.hosts.length);
+  },page);
+  await check('Health locale keeps fleet rows and labeled cells intact', async()=>{
+    await page.evaluate(()=>window.DevCoordinatorI18n.setLocale('de'));
+    await page.locator('html[lang="de"]').waitFor();
+    await page.locator('.health-servers[data-state="ready"]').waitFor();
+    assert.equal(await page.locator('.health-server-row').count(),fleet.hosts.length);
+    assert.equal(await page.locator('.health-server-row [data-field="server"]').count(),fleet.hosts.length);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.evaluate(()=>window.DevCoordinatorI18n.setLocale('en'));
+    await page.locator('html[lang="en"]').waitFor();
+  },page);
+  await check('Viewer cannot read or expose the registered fleet', async()=>{
+    const viewer = await browser.newContext({viewport:{width:760,height:1024},locale:'en-US'});
+    try {
+      await viewer.addCookies([cookieFor('viewer@example.test')]);
+      const viewerPage = await viewer.newPage();
+      await viewerPage.goto(`${base}#/health`);
+      await viewerPage.locator('.hi-repositories, .hi-host, .health-servers').first().waitFor();
+      assert.equal(await viewerPage.locator('.health-server-row').count(),0);
+      assert.equal(await viewerPage.locator('.health-servers a[href="#/servers"]').count(),0);
+      const fleetText = await viewerPage.locator('.health-servers').count()
+        ? await viewerPage.locator('.health-servers').innerText() : '';
+      assert.ok(!fleetText || /administrator|permission|unavailable|not available/i.test(fleetText));
+    } finally { await viewer.close(); }
+  },page);
+  await check('Health fixture API calls stay on the authenticated Console route', async()=>{
+    assert.ok(apiOrigins.length>0);
+    assert.ok(apiOrigins.every(origin=>origin===new URL(base).origin),apiOrigins.join(','));
+  },page);
   let web; let disk;
   for (const width of [390, 1440]) {
     await check(`Health ${width}: ready sections do not wait for unrelated reads`, async () => {
@@ -343,34 +534,18 @@ export async function verifyHealth({ page, browser, base, call, request, check, 
     await page.locator('.hi-attribution summary').click();assert.equal(await page.locator('.hi-storage-breakdown>div').count(),5);
   },page);
   if(process.env.HEALTH_FORMAL === '1') {
-    const geometry=(primary,heading,identifier=heading)=>[
-      {id:'content-width',kind:'primary-content-width',selector:primary,minWidth:280},
-      {id:'heading',kind:'readable-heading',selector:heading},
-      {id:'identifier',kind:'readable-canonical-identifier',selector:identifier},
-      {id:'word-wrapping',kind:'no-character-wrapping',selector:identifier},
-      {id:'page-width',kind:'document-horizontal-overflow',selector:'html'},
-      {id:'content-arrival',kind:'initial-viewport-placement',selector:primary},
-      {id:'content-clipping',kind:'clipping',selector:primary},
-    ];
-    const reviewInputs=['console/health.js','console/health.css','console/app.js','console/app.css','console/bootstrap.mjs','console/index.html','console/design-system.css','console/locales/en/health.json'].map(file=>({path:file,kind:file.endsWith('.css')?'style':'ui-code'}));
     const index=await page.request.get(base);assert.equal(index.status(),200);
     assert.ok((await index.body()).equals(await fs.readFile(path.join(root,'console/index.html'))));
     const sourceBinding={expected:index.headers().etag,responseHeader:'etag',metaName:null};
+    const reviewInputs=healthFormalConfig({root,base,theme:'light',playwrightModuleDir:'',cookie:'',sourceBinding,incidentId:web.incident_id}).targets[0].reviewInputs;
     const observed=[];
     for(const file of reviewInputs){const response=await page.request.get(new URL(file.path.slice('console/'.length),base).href);const bytes=await response.body();assert.equal(response.status(),200);assert.ok(bytes.equals(await fs.readFile(path.join(root,file.path))),file.path);observed.push({path:file.path,sha256:createHash('sha256').update(bytes).digest('hex')});}
     await fs.writeFile(path.join(out,'served-ui-inputs.json'),JSON.stringify({sourceBinding,files:observed},null,2));
     for(const theme of ['light','dark']) await check(`Formal ${theme} incident journeys`,async()=>{
       const formalOut=path.join(out,`formal-${theme}`);await fs.mkdir(formalOut,{recursive:true});
-      const target={name:`health-${theme}`,url:`${base}#/health`,theme,
-        journeys:[{id:'health',name:'Inspect current health',frequencyPercent:80,risk:'normal'},{id:'incident',name:'Understand and act on an escalation',frequencyPercent:20,risk:'normal'}],primaryJourney:'health',
-        regions:[{selector:'.hi-host',role:'primary-content',journey:'health'},{selector:'.hi-incidents',role:'supporting'}],
-        reviewInputs,sourceBinding,geometryAssertions:geometry('.hi-host','.hi-heading h1'),
-        waitFor:{selector:'#hi-history svg',renderFrames:2},
-        states:[{name:'expanded-incident',actions:[{action:'click',selector:'#hi-incidents-toggle'},{action:'click',selector:`[data-hi-select="${web.incident_id}"]`}],primaryJourney:'incident',priorityOverrideReason:'The owner selected an incident',regions:[{selector:'#hi-selected-detail',role:'primary-content',journey:'incident'}],continuation:{kind:'in-page',anchor:'#hi-selected-detail .hi-answer h3',focusWithin:'#hi-selected-detail',maxScrollDelta:8},waitFor:{selector:'#hi-selected-detail .hi-answer',renderFrames:2}}]};
-      target.states[0].geometryAssertions=geometry('#hi-selected-detail','#hi-selected-detail .hi-answer:first-of-type h3','.hi-inbox-row.selected .hi-row-copy strong');
-      const viewports=[{name:'small-phone',width:320,height:844,colorScheme:theme},{name:'phone',width:390,height:844,colorScheme:theme},{name:'compact-boundary',width:400,height:844,colorScheme:theme},{name:'after-compact-boundary',width:401,height:844,colorScheme:theme},{name:'before-inline-boundary',width:759,height:1024,colorScheme:theme},{name:'inline-boundary',width:760,height:1024,colorScheme:theme},{name:'intermediate',width:761,height:1024,colorScheme:theme},{name:'desktop',width:1440,height:1024,colorScheme:theme},{name:'wide',width:1487,height:1058,colorScheme:theme}];
-      const fixtureDataShapes=['base','expanded-incident'].map(state=>({id:`health-${state}`,revision:'health-focus-v1',target:target.name,route:'/',state,conditionalDom:[state==='base'?'.hi-host':'#hi-selected-detail .hi-answer'],layoutEffect:'Real persisted incident responses and repository groups populate the existing responsive Health layout.'}));
-      const config={fixtureDataShapes,repoRoot:root,playwrightModuleDir:process.env.CONSOLE_VERIFY_PLAYWRIGHT?path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT,'node_modules'):'/opt/holyskills-validation-runtime/node_modules',cookies:[`dc2_session=${cookieFor('owner@example.test').value}`],targets:[target],viewports,requiredCoverage:['base','expanded-incident'].flatMap(state=>viewports.map(v=>({target:target.name,state,viewport:v.name,width:v.width}))),maxPageCount:viewports.length*2,performance:{ttfbMs:50,lcpMs:800,ttfbLocalOnly:true},screenshotMasks:[{selector:'#who-email',reason:'Account identity is private'}]};
+      const config=healthFormalConfig({root,base,theme,
+        playwrightModuleDir:process.env.CONSOLE_VERIFY_PLAYWRIGHT?path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT,'node_modules'):'/opt/holyskills-validation-runtime/node_modules',
+        cookie:`dc2_session=${cookieFor('owner@example.test').value}`,sourceBinding,incidentId:web.incident_id});
       const input=path.join(formalOut,'input.private.json');await fs.writeFile(input,JSON.stringify(config),{mode:0o600});
       try {const result=await promisify(execFile)(process.execPath,[path.join(root,'skills/formal-web-ui-verification/scripts/formal_web_ui_verify.mjs'),'--config',input,'--json-out',path.join(formalOut,'report.json'),'--markdown-out',path.join(formalOut,'report.md'),'--screenshot-dir',path.join(formalOut,'screenshots')],{cwd:root,maxBuffer:1024*1024});await fs.writeFile(path.join(formalOut,'receipt.json'),result.stdout);}finally{await fs.rm(input);}
       const report=JSON.parse(await fs.readFile(path.join(formalOut,'report.json'),'utf8'));

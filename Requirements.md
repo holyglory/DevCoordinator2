@@ -733,9 +733,12 @@ not contradict them.
   Progress, Codex Usage, Performance, Deployments, Tests, Sketches, Decisions,
   and Project glossary without a second repository picker. Every feature link
   retains its owning project and exact repository or record parameters.
-- **REQ-CONSOLE-03** (2026-08-30, done): Health leads with one aligned host
-  capacity group and a separate compact operational-status group before
-  incidents, history, and repository attribution. Unhealthy cards keep their
+- **REQ-CONSOLE-03** (updated 2026-12-19) Health starts with collapsed local
+  incidents and, for administrators, a comparison of this server and all
+  directly registered servers. Show current status, CPU, used memory,
+  free disk and queue counts. Distinguish stale or absent measurements from
+  zero. Keep local capacity, history and repository attribution below.
+  Unhealthy cards keep their
   natural height. Repository attribution becomes a labelled stacked layout at
   960 px and below, and every shared-storage category keeps its label and value
   visible without document-level horizontal scrolling.

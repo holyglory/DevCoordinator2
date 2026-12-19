@@ -98,6 +98,8 @@ async function main() {
     assert.ok(process.getuid() > 0, 'The browser must remain under the nonroot execution account');
     nativeTemporary = await fs.mkdtemp(path.join(process.env.CONSOLE_VERIFY_NATIVE_TEMP_ROOT || os.tmpdir(), 'pe-ui-'));
     await fs.writeFile(path.join(nativeTemporary, 'project-console-fixture.marker'), 'project-console-fixture-v1\n', {mode:0o600,flag:'wx'});
+  } else if (process.env.CONSOLE_VERIFY_AGENT_SETTINGS_ONLY) {
+    bridgeArgs.push('projects');
   } else if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY) {
     const cli = process.env.CONSOLE_VERIFY_CODEX_CLI;
     if (cli) {
@@ -214,9 +216,9 @@ async function main() {
     assert.deepEqual(pageErrors, [], 'Agent hub has no browser exceptions');
     await context.close(); return;
   }
-  if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY) {
+  if (process.env.CONSOLE_VERIFY_PROJECTS_ONLY || process.env.CONSOLE_VERIFY_AGENT_SETTINGS_ONLY) {
     await verifyProjects({ page, browser, base, call, request, check, cookieFor, out, root, temporary });
-    await check('Project explorer has no browser exceptions', async () => assert.deepEqual(pageErrors, []), page);
+    await check('Project and settings views have no browser exceptions', async () => assert.deepEqual(pageErrors, []), page);
     await fs.writeFile(path.join(out, 'report.json'), JSON.stringify({ checks, projectDiagnostics }, null, 2));
     const failures = checks.filter(item => item.status === 'failed');
     console.log(JSON.stringify({ passed: checks.length - failures.length, failed: failures.length, failures: failures.map(({ name, evidence }) => ({ name, evidence })), report: path.join(out, 'report.json') }));

@@ -357,5 +357,10 @@
   "usageUpdatingSaved": "Atnaujinami išsaugoti naudojimo duomenys · {time}",
   "usageSavedAt": "Naudojimo suvestinė · {time}",
   "usageTreeUnavailable": "Naudojimas pagal kopiją nepasiekiamas",
-  "usageDetailsFailed": "Nepavyko įkelti dalies vartojimo informacijos. Norėdami bandyti dar kartą, iš naujo įkelkite puslapį."
+  "usageDetailsFailed": "Nepavyko įkelti dalies vartojimo informacijos. Norėdami bandyti dar kartą, iš naujo įkelkite puslapį.",
+  "agent_telegram": "„Telegram“ agentas",
+  "agent_telegram_help": "Tvarko atsakymus ir peržiūri šios sistemos įspėjimus.",
+  "agent_reasoning_effort": "Samprotavimo lygis",
+  "agent_cli_default": "Numatytoji CLI reikšmė",
+  "agent_telegram_saved": "„Telegram“ agento nuostatos įrašytos."
 }

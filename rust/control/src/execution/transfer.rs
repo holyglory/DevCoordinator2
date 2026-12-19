@@ -64,6 +64,7 @@ pub(super) async fn advance(
     dir: &Path,
     commit: bool,
     verified: Option<&str>,
+    release_requested: bool,
 ) -> io::Result<Reply> {
     step(
         rpc::command(dest, dest.windows)?,
@@ -71,7 +72,10 @@ pub(super) async fn advance(
         job,
         dir,
         commit,
-        verified,
+        verified.map(|digest| Collected {
+            digest,
+            release_requested,
+        }),
         STEP_CHUNKS,
     )
     .await
@@ -86,19 +90,51 @@ pub(super) async fn advance(
     })
 }
 
+struct Collected<'a> {
+    digest: &'a str,
+    release_requested: bool,
+}
+
 async fn step(
     command: Command,
     worker: &str,
     job: &Job,
     dir: &Path,
     commit: bool,
-    verified: Option<&str>,
+    verified: Option<Collected<'_>>,
     mut chunks: usize,
 ) -> io::Result<Reply> {
     let (mut session, _) = Session::open(command, Some(worker)).await?;
     let id = || job.id.clone();
-    let mut reply = if let Some(digest) = verified {
-        if let Some(bytes) = files::durable_result(dir, digest, None).await? {
+    let mut reply = if let Some(Collected {
+        digest,
+        release_requested,
+    }) = &verified
+    {
+        let digest = *digest;
+        if let Some((mut file, bytes)) = files::durable_result(dir, digest, None).await? {
+            // Inspect the same verified file before acknowledging even a result
+            // collected by a previous coordinator. Manual release only waives
+            // the output requirement, never the digest or durability checks.
+            if !release_requested && !job.outputs.is_empty() {
+                file.seek(SeekFrom::Start(0)).await?;
+                let file = file.into_std().await;
+                let outputs = job.outputs.clone();
+                let complete = tokio::task::spawn_blocking(move || {
+                    devcoordinator2_worker::archive::outputs_complete(file, &outputs)
+                })
+                .await
+                .map_err(io::Error::other)??;
+                if !complete {
+                    session.close().await?;
+                    return Ok(Reply {
+                        phase: "outputs_incomplete".into(),
+                        result_sha256: digest.into(),
+                        result_bytes: bytes,
+                        ..Default::default()
+                    });
+                }
+            }
             let mut receipt = session
                 .call(Request::Ack {
                     id: id(),

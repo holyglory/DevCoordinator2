@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Salvestatud kasutuse värskendamine · {time}",
   "usageSavedAt": "Kasutuse hetktõmmis · {time}",
   "usageTreeUnavailable": "Kasutus koopiate kaupa pole saadaval",
-  "usageDetailsFailed": "Osa kasutuse üksikasju jäi laadimata. Uuesti proovimiseks laadi leht uuesti."
+  "usageDetailsFailed": "Osa kasutuse üksikasju jäi laadimata. Uuesti proovimiseks laadi leht uuesti.",
+  "agent_telegram": "Telegrami agent",
+  "agent_telegram_help": "Haldab vastuseid ja vaatab üle selle paigalduse hoiatused.",
+  "agent_reasoning_effort": "Arutluse tase",
+  "agent_cli_default": "CLI vaikeväärtus",
+  "agent_telegram_saved": "Telegrami agendi sätted on salvestatud."
 }

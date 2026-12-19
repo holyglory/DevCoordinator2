@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Gespäichert Notzung gëtt aktualiséiert · {time}",
   "usageSavedAt": "Stand vun der Notzung · {time}",
   "usageTreeUnavailable": "Notzung pro Kopie net disponibel",
-  "usageDetailsFailed": "Verschidden Detailer vum Verbrauch konnten net geluede ginn. Luet d’Säit nei fir et nach eng Kéier ze probéieren."
+  "usageDetailsFailed": "Verschidden Detailer vum Verbrauch konnten net geluede ginn. Luet d’Säit nei fir et nach eng Kéier ze probéieren.",
+  "agent_telegram": "Telegram-Agent",
+  "agent_telegram_help": "Veraarbecht Äntwerten a kontrolléiert Warnunge fir dës Installatioun.",
+  "agent_reasoning_effort": "Nodenkniveau",
+  "agent_cli_default": "CLI-Standard",
+  "agent_telegram_saved": "D'Astellunge vum Telegram-Agent goufe gespäichert."
 }

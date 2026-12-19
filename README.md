@@ -177,9 +177,16 @@ all six skill packages. It rejects executable Python and permits only the seven
 explicit inert cross-language audit fixtures.
 
 Linux root acceptance is a separate, feature-gated test binary and never uses
-the installed daemon:
+the installed daemon. Start in a clean checkout of the candidate. The
+legacy recovery checks require the daemon and harness to identify the same
+40-character Git commit. An unstamped build identifies itself as
+`development` and cannot verify that evidence.
 
 ```bash
+changes=$(git status --porcelain) || exit 1
+test -z "$changes" || exit 1
+revision=$(git rev-parse --verify HEAD) || exit 1
+DEVCOORDINATOR2_SOURCE_COMMIT="$revision" \
 cargo build --locked --release \
   --package devcoordinator2-control \
   --features root-acceptance \
@@ -204,9 +211,9 @@ the same output path with a daemon that ignores fixture executor overrides. Keep
 these binaries unchanged while root acceptance runs.
 
 The harness owns a unique socket, database, port range, systemd unit prefix,
-Docker label namespace, and marker-bound filesystem root. It runs all 30
-preserved real-system scenarios with all-settled behavior and never targets the
-live service, socket, containers, or data.
+Docker label namespace, and marker-bound filesystem root. By default it
+runs every enabled scenario and records each result in the report. It never
+targets the live service, socket, containers, or data.
 
 If Docker's default address pools are exhausted, `--compose-subnet` accepts an
 explicit private IPv4 `/24` network for the isolated Compose fixtures. Verify

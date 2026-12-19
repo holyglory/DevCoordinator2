@@ -171,6 +171,21 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "execution_hosts",
         include_str!("../migrations/0033_execution_hosts.sql"),
     ),
+    (
+        34,
+        "sketch_conversations",
+        include_str!("../migrations/0034_sketch_conversations.sql"),
+    ),
+    (
+        35,
+        "telegram_alerts",
+        include_str!("../migrations/0035_telegram_alerts.sql"),
+    ),
+    (
+        36,
+        "telegram_models",
+        include_str!("../migrations/0036_telegram_models.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

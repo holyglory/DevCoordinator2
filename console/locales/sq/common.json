@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Po përditësohet përdorimi i ruajtur · {time}",
   "usageSavedAt": "Pamje e përdorimit · {time}",
   "usageTreeUnavailable": "Përdorimi sipas kopjes nuk është i disponueshëm",
-  "usageDetailsFailed": "Disa hollësi të përdorimit nuk mund të ngarkoheshin. Ringarko faqen për të provuar përsëri."
+  "usageDetailsFailed": "Disa hollësi të përdorimit nuk mund të ngarkoheshin. Ringarko faqen për të provuar përsëri.",
+  "agent_telegram": "Agjenti i Telegramit",
+  "agent_telegram_help": "Trajton përgjigjet dhe shqyrton sinjalizimet për këtë instalim.",
+  "agent_reasoning_effort": "Niveli i arsyetimit",
+  "agent_cli_default": "Parazgjedhja e CLI-së",
+  "agent_telegram_saved": "Cilësimet e agjentit të Telegramit u ruajtën."
 }

@@ -2153,6 +2153,12 @@
             },
             "type": "array"
           },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -2167,6 +2173,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "model": {
+            "description": "Effective Telegram model for this provider. Null uses the CLI default.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider"
@@ -2192,6 +2205,204 @@
       },
       "policy": {
         "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call agent.runtime.model.save"
+          }
+        ]
+      },
+      "description": "Choose the Telegram provider, model and reasoning effort without changing work roles. Codex defaults to GPT-6.3 Astra at Max.",
+      "inputSchema": {
+        "$defs": {
+          "Provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Separate from work-role routing, permissions and event subscriptions.",
+        "properties": {
+          "effort": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "provider"
+        ],
+        "title": "ModelSave",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$defs": {
+              "Provider": {
+                "enum": [
+                  "codex",
+                  "claude",
+                  "antigravity"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Separate from work-role routing, permissions and event subscriptions.",
+            "properties": {
+              "effort": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expected_revision": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "model": {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "$ref": "#/$defs/Provider"
+              }
+            },
+            "required": [
+              "expected_revision",
+              "provider"
+            ],
+            "title": "ModelSave",
+            "type": "object"
+          },
+          "name": "agent_runtime_model_save",
+          "transform": "identity"
+        }
+      ],
+      "name": "agent.runtime.model.save",
+      "outputSchema": {
+        "$defs": {
+          "Provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The installation-wide settings. There is exactly one row per authority.",
+        "properties": {
+          "chat_allowlist": {
+            "default": [],
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_uid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "description": "Effective Telegram model for this provider. Null uses the CLI default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/$defs/Provider"
+          },
+          "revision": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "working_directory": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "enabled",
+          "provider",
+          "execution_uid",
+          "working_directory"
+        ],
+        "title": "Settings",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "reversible",
         "idempotent": true,
         "role": "administrator",
         "scope": "server"
@@ -2362,6 +2573,12 @@
             },
             "type": "array"
           },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -2376,6 +2593,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "model": {
+            "description": "Effective Telegram model for this provider. Null uses the CLI default.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "provider": {
             "$ref": "#/$defs/Provider"
@@ -25084,7 +25308,7 @@
           }
         ]
       },
-      "description": "See directly registered destinations, observed capacity, queues and remote project names.",
+      "description": "Read contract first for exclusive locks, devices, quiet runs, working directory, I/O and cleanup. hosts[].health shows OS, architecture, resources, devices, queue and projects.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -25141,6 +25365,119 @@
                 "type": "boolean"
               }
             },
+            "type": "object"
+          },
+          "DemandContract": {
+            "additionalProperties": false,
+            "properties": {
+              "automatic_physical_device_detection": {
+                "type": "boolean"
+              },
+              "cpu_limit_percent": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "device_label_source": {
+                "type": "string"
+              },
+              "device_match": {
+                "type": "string"
+              },
+              "device_prefix": {
+                "type": "string"
+              },
+              "exclusive_semantics": {
+                "type": "string"
+              },
+              "external_conditions_guaranteed": {
+                "type": "boolean"
+              },
+              "generic_resource_match": {
+                "type": "string"
+              },
+              "gpu_example": {
+                "type": "string"
+              },
+              "legacy_wrappers_coordinate": {
+                "type": "boolean"
+              },
+              "local_resource_constraints": {
+                "type": "string"
+              },
+              "quiet_cpu_percent_max": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet_requires_no_active_jobs": {
+                "type": "boolean"
+              },
+              "quiet_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sustained_cpu_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unadvertised_device": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "exclusive_semantics",
+              "generic_resource_match",
+              "gpu_example",
+              "unadvertised_device",
+              "cpu_limit_percent",
+              "sustained_cpu_seconds",
+              "local_resource_constraints",
+              "device_prefix",
+              "device_label_source",
+              "device_match",
+              "legacy_wrappers_coordinate",
+              "automatic_physical_device_detection",
+              "quiet_cpu_percent_max",
+              "quiet_seconds",
+              "quiet_requires_no_active_jobs",
+              "external_conditions_guaranteed"
+            ],
+            "type": "object"
+          },
+          "ExecutionContract": {
+            "additionalProperties": false,
+            "description": "Versioned, machine-readable behavior shared by every execution host.\n\nThe values are intentionally descriptive rather than inferred from a\nparticular operating system. A caller can use this contract together with\nthe host's advertised platform and devices before submitting a job.",
+            "properties": {
+              "demand": {
+                "$ref": "#/$defs/DemandContract"
+              },
+              "outputs": {
+                "$ref": "#/$defs/OutputContract"
+              },
+              "reservation": {
+                "$ref": "#/$defs/ReservationContract"
+              },
+              "runtime": {
+                "$ref": "#/$defs/RuntimeContract"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "version",
+              "demand",
+              "runtime",
+              "reservation",
+              "outputs"
+            ],
             "type": "object"
           },
           "Health": {
@@ -25297,6 +25634,49 @@
             ],
             "type": "object"
           },
+          "OutputContract": {
+            "additionalProperties": false,
+            "properties": {
+              "declared_output_prefix": {
+                "type": "string"
+              },
+              "incomplete_outputs": {
+                "type": "string"
+              },
+              "logs_preserved_on_collection_failure": {
+                "type": "boolean"
+              },
+              "per_job_record_zero_guarantee": {
+                "type": "boolean"
+              },
+              "release_residue": {
+                "type": "string"
+              },
+              "required_files": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "result_bundle": {
+                "type": "string"
+              },
+              "workspace_cleanup": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "required_files",
+              "declared_output_prefix",
+              "result_bundle",
+              "logs_preserved_on_collection_failure",
+              "incomplete_outputs",
+              "workspace_cleanup",
+              "release_residue",
+              "per_job_record_zero_guarantee"
+            ],
+            "type": "object"
+          },
           "QueueItem": {
             "properties": {
               "demand": {
@@ -25341,10 +25721,88 @@
               "demand"
             ],
             "type": "object"
+          },
+          "ReservationContract": {
+            "additionalProperties": false,
+            "properties": {
+              "max_seconds": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requires_commit": {
+                "type": "boolean"
+              },
+              "timeout_behavior": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "max_seconds",
+              "requires_commit",
+              "timeout_behavior"
+            ],
+            "type": "object"
+          },
+          "RuntimeContract": {
+            "additionalProperties": false,
+            "properties": {
+              "live_duplex_pipe": {
+                "type": "boolean"
+              },
+              "native_profile": {
+                "type": "string"
+              },
+              "native_working_directory": {
+                "type": "string"
+              },
+              "ordinary_profile": {
+                "type": "string"
+              },
+              "ordinary_working_directory": {
+                "type": "string"
+              },
+              "platform_selection": {
+                "type": "string"
+              },
+              "reverse_forwarding": {
+                "type": "boolean"
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "stdin": {
+                "type": "string"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "supervision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ordinary_working_directory",
+              "native_working_directory",
+              "ordinary_profile",
+              "native_profile",
+              "supervision",
+              "platform_selection",
+              "stdin",
+              "stdout",
+              "stderr",
+              "live_duplex_pipe",
+              "reverse_forwarding"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "contract": {
+            "$ref": "#/$defs/ExecutionContract",
+            "description": "Read once per inventory. Combine with each host's health and online state."
+          },
           "hosts": {
             "items": {
               "$ref": "#/$defs/Host"
@@ -25353,6 +25811,7 @@
           }
         },
         "required": [
+          "contract",
           "hosts"
         ],
         "title": "Inventory",
@@ -25689,6 +26148,119 @@
             },
             "type": "object"
           },
+          "DemandContract": {
+            "additionalProperties": false,
+            "properties": {
+              "automatic_physical_device_detection": {
+                "type": "boolean"
+              },
+              "cpu_limit_percent": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "device_label_source": {
+                "type": "string"
+              },
+              "device_match": {
+                "type": "string"
+              },
+              "device_prefix": {
+                "type": "string"
+              },
+              "exclusive_semantics": {
+                "type": "string"
+              },
+              "external_conditions_guaranteed": {
+                "type": "boolean"
+              },
+              "generic_resource_match": {
+                "type": "string"
+              },
+              "gpu_example": {
+                "type": "string"
+              },
+              "legacy_wrappers_coordinate": {
+                "type": "boolean"
+              },
+              "local_resource_constraints": {
+                "type": "string"
+              },
+              "quiet_cpu_percent_max": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet_requires_no_active_jobs": {
+                "type": "boolean"
+              },
+              "quiet_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sustained_cpu_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unadvertised_device": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "exclusive_semantics",
+              "generic_resource_match",
+              "gpu_example",
+              "unadvertised_device",
+              "cpu_limit_percent",
+              "sustained_cpu_seconds",
+              "local_resource_constraints",
+              "device_prefix",
+              "device_label_source",
+              "device_match",
+              "legacy_wrappers_coordinate",
+              "automatic_physical_device_detection",
+              "quiet_cpu_percent_max",
+              "quiet_seconds",
+              "quiet_requires_no_active_jobs",
+              "external_conditions_guaranteed"
+            ],
+            "type": "object"
+          },
+          "ExecutionContract": {
+            "additionalProperties": false,
+            "description": "Versioned, machine-readable behavior shared by every execution host.\n\nThe values are intentionally descriptive rather than inferred from a\nparticular operating system. A caller can use this contract together with\nthe host's advertised platform and devices before submitting a job.",
+            "properties": {
+              "demand": {
+                "$ref": "#/$defs/DemandContract"
+              },
+              "outputs": {
+                "$ref": "#/$defs/OutputContract"
+              },
+              "reservation": {
+                "$ref": "#/$defs/ReservationContract"
+              },
+              "runtime": {
+                "$ref": "#/$defs/RuntimeContract"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "version",
+              "demand",
+              "runtime",
+              "reservation",
+              "outputs"
+            ],
+            "type": "object"
+          },
           "Health": {
             "properties": {
               "accepting": {
@@ -25843,6 +26415,49 @@
             ],
             "type": "object"
           },
+          "OutputContract": {
+            "additionalProperties": false,
+            "properties": {
+              "declared_output_prefix": {
+                "type": "string"
+              },
+              "incomplete_outputs": {
+                "type": "string"
+              },
+              "logs_preserved_on_collection_failure": {
+                "type": "boolean"
+              },
+              "per_job_record_zero_guarantee": {
+                "type": "boolean"
+              },
+              "release_residue": {
+                "type": "string"
+              },
+              "required_files": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "result_bundle": {
+                "type": "string"
+              },
+              "workspace_cleanup": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "required_files",
+              "declared_output_prefix",
+              "result_bundle",
+              "logs_preserved_on_collection_failure",
+              "incomplete_outputs",
+              "workspace_cleanup",
+              "release_residue",
+              "per_job_record_zero_guarantee"
+            ],
+            "type": "object"
+          },
           "QueueItem": {
             "properties": {
               "demand": {
@@ -25887,10 +26502,88 @@
               "demand"
             ],
             "type": "object"
+          },
+          "ReservationContract": {
+            "additionalProperties": false,
+            "properties": {
+              "max_seconds": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requires_commit": {
+                "type": "boolean"
+              },
+              "timeout_behavior": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "max_seconds",
+              "requires_commit",
+              "timeout_behavior"
+            ],
+            "type": "object"
+          },
+          "RuntimeContract": {
+            "additionalProperties": false,
+            "properties": {
+              "live_duplex_pipe": {
+                "type": "boolean"
+              },
+              "native_profile": {
+                "type": "string"
+              },
+              "native_working_directory": {
+                "type": "string"
+              },
+              "ordinary_profile": {
+                "type": "string"
+              },
+              "ordinary_working_directory": {
+                "type": "string"
+              },
+              "platform_selection": {
+                "type": "string"
+              },
+              "reverse_forwarding": {
+                "type": "boolean"
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "stdin": {
+                "type": "string"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "supervision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ordinary_working_directory",
+              "native_working_directory",
+              "ordinary_profile",
+              "native_profile",
+              "supervision",
+              "platform_selection",
+              "stdin",
+              "stdout",
+              "stderr",
+              "live_duplex_pipe",
+              "reverse_forwarding"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "contract": {
+            "$ref": "#/$defs/ExecutionContract",
+            "description": "Read once per inventory. Combine with each host's health and online state."
+          },
           "hosts": {
             "items": {
               "$ref": "#/$defs/Host"
@@ -25899,6 +26592,7 @@
           }
         },
         "required": [
+          "contract",
           "hosts"
         ],
         "title": "Inventory",
@@ -25926,7 +26620,7 @@
           }
         ]
       },
-      "description": "Submit a registered checkout snapshot and an argv to a selected destination. A reservation requires execution.commit.",
+      "description": "Submit a snapshot and argv after checking execution.list. Named locks require all participants. A reservation requires execution.commit.",
       "inputSchema": {
         "$defs": {
           "Demand": {
@@ -25983,7 +26677,8 @@
               "exclusive": [],
               "memory_mb": 0,
               "quiet": false
-            }
+            },
+            "description": "See execution.list contract.demand. Exact locks such as \"gpu\" require\nevery participant to opt in. A \"device:\" label must be advertised."
           },
           "host": {
             "type": "string"
@@ -26001,6 +26696,7 @@
           },
           "native": {
             "default": false,
+            "description": "Use the SSH user's profile. Both modes use a job directory and log\nstdout and stderr. Neither mode supports interactive input or tunnels.",
             "type": "boolean"
           },
           "outputs": {
@@ -26096,7 +26792,8 @@
                   "exclusive": [],
                   "memory_mb": 0,
                   "quiet": false
-                }
+                },
+                "description": "See execution.list contract.demand. Exact locks such as \"gpu\" require\nevery participant to opt in. A \"device:\" label must be advertised."
               },
               "host": {
                 "type": "string"
@@ -26114,6 +26811,7 @@
               },
               "native": {
                 "default": false,
+                "description": "Use the SSH user's profile. Both modes use a job directory and log\nstdout and stderr. Neither mode supports interactive input or tunnels.",
                 "type": "boolean"
               },
               "outputs": {
@@ -26156,6 +26854,32 @@
       ],
       "name": "execution.submit",
       "outputSchema": {
+        "$defs": {
+          "Refusal": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "action",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "attempts": {
@@ -26184,6 +26908,17 @@
               "string",
               "null"
             ]
+          },
+          "refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Refusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "result_sha256": {
             "type": [
@@ -26267,6 +27002,32 @@
       ],
       "name": "execution.status",
       "outputSchema": {
+        "$defs": {
+          "Refusal": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "action",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "attempts": {
@@ -26295,6 +27056,17 @@
               "string",
               "null"
             ]
+          },
+          "refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Refusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "result_sha256": {
             "type": [
@@ -26378,6 +27150,32 @@
       ],
       "name": "execution.commit",
       "outputSchema": {
+        "$defs": {
+          "Refusal": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "action",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "attempts": {
@@ -26407,6 +27205,17 @@
               "null"
             ]
           },
+          "refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Refusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "result_sha256": {
             "type": [
               "string",
@@ -26431,6 +27240,166 @@
       },
       "policy": {
         "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
+            "route": "call execution.release"
+          }
+        ]
+      },
+      "description": "After recovering needed files, explicitly discard the remaining remote workspace of an outputs_incomplete job using its verified result_sha256.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Only after recovering anything needed outside the incomplete archive.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "result_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "result_sha256"
+        ],
+        "title": "Release",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Only after recovering anything needed outside the incomplete archive.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "result_sha256": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "result_sha256"
+            ],
+            "title": "Release",
+            "type": "object"
+          },
+          "name": "execution_release",
+          "transform": "identity"
+        }
+      ],
+      "name": "execution.release",
+      "outputSchema": {
+        "$defs": {
+          "Refusal": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "action",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refusal": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Refusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "result_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "phase",
+          "attempts"
+        ],
+        "title": "Status",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "destructive",
         "idempotent": true,
         "role": "administrator",
         "scope": "server"

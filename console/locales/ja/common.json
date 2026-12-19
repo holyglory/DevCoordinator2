@@ -348,5 +348,10 @@
   "usageUpdatingSaved": "保存済みの使用量を更新中 · {time}",
   "usageSavedAt": "使用量の記録 · {time}",
   "usageTreeUnavailable": "コピーごとの使用量を表示できません",
-  "usageDetailsFailed": "使用量の詳細の一部を読み込めませんでした。ページを再読み込みして、もう一度お試しください。"
+  "usageDetailsFailed": "使用量の詳細の一部を読み込めませんでした。ページを再読み込みして、もう一度お試しください。",
+  "agent_telegram": "Telegram エージェント",
+  "agent_telegram_help": "この環境で返信を処理し、アラートを確認します。",
+  "agent_reasoning_effort": "推論の強度",
+  "agent_cli_default": "CLI の既定値",
+  "agent_telegram_saved": "Telegram エージェントの設定を保存しました。"
 }

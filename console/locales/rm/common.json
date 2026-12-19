@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Actualisaziun da l’utilisaziun memorisada · {time}",
   "usageSavedAt": "Stadi da l’utilisaziun · {time}",
   "usageTreeUnavailable": "Utilisaziun per copia betg disponibla",
-  "usageDetailsFailed": "Intgins detagls da l’utilisaziun n’han betg pudì vegnir chargiads. Chargiai danovamain la pagina per empruvar anc ina giada."
+  "usageDetailsFailed": "Intgins detagls da l’utilisaziun n’han betg pudì vegnir chargiads. Chargiai danovamain la pagina per empruvar anc ina giada.",
+  "agent_telegram": "Agent da Telegram",
+  "agent_telegram_help": "Elavura las respostas ed examinescha ils avis per questa installaziun.",
+  "agent_reasoning_effort": "Nivel da raschunament",
+  "agent_cli_default": "Predefiniziun da la CLI",
+  "agent_telegram_saved": "Las configuraziuns da l'agent da Telegram èn memorisadas."
 }

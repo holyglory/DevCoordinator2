@@ -769,7 +769,7 @@ fn read_rules(
     }
 }
 
-fn read_capability(
+pub(crate) fn read_capability(
     c: &crate::database::Connection,
     harness: ClientKind,
     now_ms: u64,

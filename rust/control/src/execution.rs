@@ -58,6 +58,93 @@ fn storage(_: io::Error) -> ProtocolError {
         "Could not open private execution storage.",
     )
 }
+
+fn execution_contract() -> api::ExecutionContract {
+    api::ExecutionContract::default()
+}
+
+fn refusal_for(problem: Option<&str>, phase: Option<&str>) -> Option<api::Refusal> {
+    let problem = problem?;
+    let (code, message, action, retryable) = match problem {
+        "output_collection_failed" if phase == Some("outputs_incomplete") => (
+            "outputs_incomplete",
+            "Some declared outputs were unavailable, while the logs and result metadata remain available.",
+            "Read execution.result or the execution-download helper, recover needed files over authorized SSH, then release only with the verified result hash.",
+            false,
+        ),
+        "verification_failed" | "wrong_result_digest" | "wrong_source_digest" => (
+            "integrity_verification_failed",
+            "The worker result did not pass integrity verification.",
+            "Inspect the status and worker health, then retry after the source and result digests are consistent.",
+            true,
+        ),
+        "identity_changed" => (
+            "worker_identity_changed",
+            "The selected worker identity changed during execution.",
+            "Inspect execution.list and verify the worker before retrying.",
+            true,
+        ),
+        "unreachable"
+        | "worker_unavailable"
+        | "worker_offline"
+        | "worker_timeout"
+        | "transfer_interrupted" => (
+            "worker_unavailable",
+            "The selected worker could not be reached long enough to advance this execution.",
+            "Inspect execution.list, restore the worker connection, and retry while preserving this status.",
+            true,
+        ),
+        "version_mismatch" => (
+            "worker_version_mismatch",
+            "The selected worker does not speak the required execution protocol.",
+            "Install a matching worker version, then inspect execution.list before retrying.",
+            false,
+        ),
+        "coordinator_required" => (
+            "coordinator_required",
+            "The local destination is not running a coordinator-capable worker.",
+            "Start the coordinator worker and inspect execution.list before retrying.",
+            false,
+        ),
+        "registration_conflict" => (
+            "worker_registration_conflict",
+            "The selected worker registration changed while this execution was advancing.",
+            "Inspect execution.list and submit again only after the destination identity is stable.",
+            true,
+        ),
+        "request_refused" | "invalid_job" | "launch_failed" => (
+            "worker_refused_request",
+            "The worker refused or could not launch this execution request.",
+            "Inspect execution status and the host contract, then correct the command or destination before retrying.",
+            false,
+        ),
+        "worker_restarted" | "supervisor_interrupted" => (
+            "worker_restarted",
+            "The worker supervisor was interrupted before completion was recorded.",
+            "Inspect execution.list and status, then retry after the worker is healthy.",
+            true,
+        ),
+        "output_collection_failed" => (
+            "outputs_incomplete",
+            "The declared output bundle is incomplete, but available logs and result metadata are preserved.",
+            "Read execution.result or the execution-download helper before releasing with the verified result hash.",
+            false,
+        ),
+        _ => (
+            "execution_problem",
+            "The execution has a recorded problem.",
+            "Inspect execution status and execution.list before deciding whether to retry or release.",
+            false,
+        ),
+    };
+    Some(api::Refusal {
+        code: code.into(),
+        message: message.into(),
+        action: action.into(),
+        retryable,
+    })
+}
+
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .mode(0o700)
@@ -244,7 +331,10 @@ impl Execution {
             local.paused = true;
             local.problem = Some("worker_unavailable".into());
         }
-        Ok(api::Inventory { hosts })
+        Ok(api::Inventory {
+            contract: execution_contract(),
+            hosts,
+        })
     }
 
     pub(crate) fn tailscale(&self) -> Result<api::Devices> {
@@ -457,10 +547,23 @@ impl Execution {
 
     pub(crate) fn status(&self, id: &str, caller: &Caller) -> Result<api::Status> {
         require_local(caller)?;
-        self.database.read(|c|Ok(c.query_row(
-            "SELECT id,host,phase,problem,exit_code,result_sha256,job->>'source_sha256',attempts FROM execution_jobs WHERE id=$1 AND owner_uid=$2",
-            params![id,caller.uid],|r|Ok(api::Status{id:r.get(0)?,host:r.get(1)?,phase:r.get(2)?,problem:r.get(3)?,exit_code:r.get(4)?,result_sha256:r.get(5)?,source_sha256:r.get(6)?,attempts:r.get(7)?})).optional()?))
-            .map_err(db)?.ok_or_else(||bad("Execution not found."))
+        self.database
+            .read(|c| {
+                Ok(c.query_row(
+                "SELECT id,host,phase,problem,exit_code,result_sha256,job->>'source_sha256',attempts
+                 FROM execution_jobs WHERE id=$1 AND owner_uid=$2",
+                params![id,caller.uid], |r| {
+                    let phase: String = r.get(2)?;
+                    let problem: Option<String> = r.get(3)?;
+                    Ok(api::Status {
+                        refusal: refusal_for(problem.as_deref(), Some(&phase)),
+                        id:r.get(0)?,host:r.get(1)?,phase,problem,exit_code:r.get(4)?,
+                        result_sha256:r.get(5)?,source_sha256:r.get(6)?,attempts:r.get(7)?,
+                    })
+                }).optional()?)
+            })
+            .map_err(db)?
+            .ok_or_else(|| bad("Execution not found."))
     }
 
     pub(crate) fn commit(&self, id: &str, caller: &Caller) -> Result<api::Status> {
@@ -473,6 +576,21 @@ impl Execution {
         }
         self.signal.notify_one();
         self.status(id, caller)
+    }
+
+    pub(crate) fn release(&self, p: api::Release, caller: &Caller) -> Result<api::Status> {
+        require_local(caller)?;
+        let changed=self.database.call(|c|Ok(c.execute(
+            "UPDATE execution_jobs SET phase='release_requested', retry_at=0 WHERE id=$1 AND owner_uid=$2
+                AND phase='outputs_incomplete' AND result_sha256=$3",
+            params![p.id,caller.uid,p.result_sha256])?)).map_err(db)?;
+        if changed == 0 {
+            return Err(conflict(
+                "Release requires an incomplete job and its exact verified archive digest.",
+            ));
+        }
+        self.signal.notify_one();
+        self.status(&p.id, caller)
     }
 
     pub(crate) fn result(&self, p: api::Read, caller: &Caller) -> Result<api::ResultChunk> {

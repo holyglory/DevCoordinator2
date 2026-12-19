@@ -314,7 +314,12 @@ Concurrent requests for one unchanged representation can share compression.
    explanation beside the inbox; phones expand it beneath the selected row.
    Each explanation names the symptom, recorded agent response, escalation
    reason and next step. Dismiss/Restore persists for the exact occurrence.
-   Resource measurements and compact 24h/7d/30d trends follow. Repository
+   Administrators see a server comparison here and on the home page.
+   The rows cover this server and every direct registration, including
+   paused and offline machines. Compare CPU, memory, free disk space, running
+   work and waiting jobs. A dash means the reading is unknown. Use **Servers**
+   to check the queue or pause a machine. The detailed capacity, incidents,
+   containers, storage review and 24h/7d/30d trends are local. Repository
    families group verified Git origins and summarize repeated deployment
    states; exact checkouts and deployment links are disclosed on demand.
    Host attribution retains CPU, memory, storage categories and load/swap.
@@ -392,9 +397,14 @@ See [Running work on a selected server](execution-hosts.md) for setup.
 
 When a new set of three alternatives is published, the bot queues a numbered
 album in each permitted linked private administrator chat. Reply directly
-to any item with `2`, for example, or `1,3` to keep multiple options.
-The Console and the originating agent receive the same decision. A reply
-to an outdated set cannot replace a more recent selection. An ambiguous
+to any item in your own words. “Use the first one”, “Keep 1 and 3” and
+“What would change on a phone?” all go to the installation agent. The
+agent can ask a follow-up. Reply to that message to keep the context.
+Only a confirmed selection changes the Console. For a set published from
+a connected local Codex chat, the original reply and outcome also reach
+that exact chat, even if it is idle. Earlier sets without a return address
+still update the Console. A reply to an outdated set cannot replace a
+more recent selection. An ambiguous
 group request can prompt clarification, with no command executed.
 
 
@@ -629,6 +639,11 @@ global scope, saving Codex, Claude or Antigravity also selects that CLI for the
 installation’s Telegram agent. Codex is the default. Cursor, Other and
 repository overrides affect routing only. The provider and routing changes
 are checked and saved together. The Console reloads the saved provider.
+Under **Global defaults**, use **Telegram agent** to choose a model and
+reasoning effort for replies and alerts. Codex defaults to **GPT-6.3 Astra**
+at **Max**. The row's **Save** applies to the next turn. It keeps the
+conversation and leaves the work roles alone. Each provider remembers
+its own model. Antigravity encodes reasoning in the model name.
 A switch to a different CLI starts a new conversation. Restarting the
 Console or daemon resumes the same one. Only one turn can run at a time. The generated
 ownership and spawn instruction is available through the shared protocol for

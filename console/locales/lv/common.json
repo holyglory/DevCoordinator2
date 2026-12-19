@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "Atjaunina saglabātos lietojuma datus · {time}",
   "usageSavedAt": "Lietojuma momentuzņēmums · {time}",
   "usageTreeUnavailable": "Lietojums pa kopijām nav pieejams",
-  "usageDetailsFailed": "Neizdevās ielādēt daļu lietojuma informācijas. Lai mēģinātu vēlreiz, pārlādējiet lapu."
+  "usageDetailsFailed": "Neizdevās ielādēt daļu lietojuma informācijas. Lai mēģinātu vēlreiz, pārlādējiet lapu.",
+  "agent_telegram": "Telegram aģents",
+  "agent_telegram_help": "Apstrādā atbildes un pārskata šīs instalācijas brīdinājumus.",
+  "agent_reasoning_effort": "Spriešanas līmenis",
+  "agent_cli_default": "CLI noklusējums",
+  "agent_telegram_saved": "Telegram aģenta iestatījumi saglabāti."
 }

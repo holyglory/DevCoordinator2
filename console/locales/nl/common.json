@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Opgeslagen gebruik wordt bijgewerkt · {time}",
   "usageSavedAt": "Momentopname van gebruik · {time}",
   "usageTreeUnavailable": "Gebruik per werkkopie niet beschikbaar",
-  "usageDetailsFailed": "Sommige gebruiksdetails konden niet worden geladen. Vernieuw de pagina om het opnieuw te proberen."
+  "usageDetailsFailed": "Sommige gebruiksdetails konden niet worden geladen. Vernieuw de pagina om het opnieuw te proberen.",
+  "agent_telegram": "Telegram-agent",
+  "agent_telegram_help": "Beantwoordt berichten en beoordeelt meldingen voor deze installatie.",
+  "agent_reasoning_effort": "Redeneerinspanning",
+  "agent_cli_default": "CLI-standaard",
+  "agent_telegram_saved": "Instellingen van de Telegram-agent opgeslagen."
 }

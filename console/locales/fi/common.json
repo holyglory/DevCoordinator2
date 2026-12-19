@@ -352,5 +352,10 @@
   "usageUpdatingSaved": "Päivitetään tallennettuja käyttötietoja · {time}",
   "usageSavedAt": "Käyttötilanne · {time}",
   "usageTreeUnavailable": "Kopiokohtainen käyttö ei ole saatavilla",
-  "usageDetailsFailed": "Osaa käyttötiedoista ei voitu ladata. Yritä uudelleen lataamalla sivu uudelleen."
+  "usageDetailsFailed": "Osaa käyttötiedoista ei voitu ladata. Yritä uudelleen lataamalla sivu uudelleen.",
+  "agent_telegram": "Telegram-agentti",
+  "agent_telegram_help": "Käsittelee vastaukset ja tarkistaa tämän asennuksen hälytykset.",
+  "agent_reasoning_effort": "Päättelyn taso",
+  "agent_cli_default": "CLI:n oletus",
+  "agent_telegram_saved": "Telegram-agentin asetukset tallennettiin."
 }

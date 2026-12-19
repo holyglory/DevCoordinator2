@@ -360,5 +360,10 @@
   "usageUpdatingSaved": "Qed jiġi aġġornat l-użu ssejvjat · {time}",
   "usageSavedAt": "Ħarsa lejn l-użu · {time}",
   "usageTreeUnavailable": "L-użu għal kull kopja mhux disponibbli",
-  "usageDetailsFailed": "Xi dettalji tal-użu ma setgħux jitgħabbew. Erġa’ għabbi l-paġna biex terġa’ tipprova."
+  "usageDetailsFailed": "Xi dettalji tal-użu ma setgħux jitgħabbew. Erġa’ għabbi l-paġna biex terġa’ tipprova.",
+  "agent_telegram": "Aġent ta’ Telegram",
+  "agent_telegram_help": "Jieħu ħsieb it-tweġibiet u jirrevedi t-twissijiet għal din l-installazzjoni.",
+  "agent_reasoning_effort": "Livell ta’ raġunament",
+  "agent_cli_default": "Għażla standard tas-CLI",
+  "agent_telegram_saved": "Is-settings tal-aġent ta’ Telegram ġew issejvjati."
 }

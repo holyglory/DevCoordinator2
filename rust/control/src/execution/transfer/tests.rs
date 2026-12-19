@@ -109,7 +109,10 @@ async fn restart_resumes_both_directions_and_only_verified_results_are_released(
             &job,
             dir,
             commit,
-            verified,
+            verified.map(|digest| Collected {
+                digest,
+                release_requested: false,
+            }),
             1,
         )
         .await
@@ -270,7 +273,10 @@ async fn failed_launch_also_retains_a_collectible_archive() {
         &job,
         dir,
         false,
-        Some(&collected.result_sha256),
+        Some(Collected {
+            digest: &collected.result_sha256,
+            release_requested: false,
+        }),
         STEP_CHUNKS,
     )
     .await

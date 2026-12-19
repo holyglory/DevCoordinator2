@@ -265,6 +265,34 @@ fn first_and_expired_reads_wake_maintenance_without_probing_inline() {
     assert_eq!(fresh["capabilities"]["fresh"], true);
     assert_eq!(fresh["capabilities"]["models"], json!(["fixture-catalog"]));
     assert_eq!(fs::read(&attempts).unwrap(), b"xx");
+    // Saving a Telegram model must not rewrite this harness's work roles.
+    let runtime = || {
+        endpoint
+            .call("agent.runtime.settings.get", json!({}))
+            .unwrap()
+    };
+    let default = runtime();
+    assert_eq!(default["model"], "gpt-6.3-astra");
+    assert_eq!(default["effort"], "max");
+    let save_model = |revision: &Value, model: &str, effort: &str| {
+        endpoint.call(
+            "agent.runtime.model.save",
+            json!({
+                "expected_revision":revision, "provider":"codex","model":model,"effort":effort
+            }),
+        )
+    };
+    assert!(save_model(&default["revision"], "fixture-catalog", "max").is_err());
+    assert!(save_model(&default["revision"], "--profile", "high").is_err());
+    let choice = save_model(&default["revision"], "fixture-catalog", "high").unwrap();
+    assert_eq!(choice["model"], "fixture-catalog");
+    assert_eq!(choice["effort"], "high");
+    assert_eq!(runtime(), choice);
+    assert_eq!(endpoint.settings(), fresh);
+    assert!(save_model(&default["revision"], "gpt-6.3-astra", "max").is_err());
+    let restored = save_model(&choice["revision"], "gpt-6.3-astra", "max").unwrap();
+    assert_eq!(restored["model"], "gpt-6.3-astra");
+    assert_eq!(restored["effort"], "max");
     let saved = endpoint.call(SAVE, save).unwrap();
     assert_eq!(saved["revision"], 1);
     assert!(

@@ -78,6 +78,24 @@ capacity. The wrapper still owns remote transport, exact ticket and result
 verification, credentials and cleanup. This setting grants no network or data
 access and never changes the execution account.
 
+A wrapper that reads a local build artifact to verify its digest and upload
+it still consumes that artifact, even if the bytes are sealed and the
+destination is fixed. Keep its input declaration and use ordinary
+`test.start` with the reviewed controller. A successful preview only checks
+declared inputs. It cannot detect what an external script reads.
+
+Review a separate collection step on its own merits. It can qualify when it
+only retrieves an existing attempt, verifies the ticket and resumes a partial
+download without consuming a local build artifact. If it needs that artifact,
+can launch new work or reuses a previous check result, keep it under ordinary
+admission. Preserve the original ticket on every recovery attempt.
+
+An SSH registration in **Servers** assigns no numeric wrapper host. Only
+the local administrator's reviewed policy can associate a binding with one.
+Keep the controller's shared lock whenever exclusive access is required.
+Even an approved wrapper and a direct worker request do not share a lock
+automatically. Every participant needs to honor the same lock.
+
 1. Review the wrapper, destination, input handling, dependencies and actual
    local cost under existing development authority. Use the same numeric host
    for every route to the same machine. Choose `execute` for remote work and

@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Oppdaterer lagret bruk · {time}",
   "usageSavedAt": "Øyeblikksbilde av bruk · {time}",
   "usageTreeUnavailable": "Bruk per kopi er ikke tilgjengelig",
-  "usageDetailsFailed": "Noen bruksdetaljer kunne ikke lastes inn. Last inn siden på nytt for å prøve igjen."
+  "usageDetailsFailed": "Noen bruksdetaljer kunne ikke lastes inn. Last inn siden på nytt for å prøve igjen.",
+  "agent_telegram": "Telegram-agent",
+  "agent_telegram_help": "Håndterer svar og gjennomgår varsler for denne installasjonen.",
+  "agent_reasoning_effort": "Resonneringsnivå",
+  "agent_cli_default": "CLI-standard",
+  "agent_telegram_saved": "Innstillingene for Telegram-agenten er lagret."
 }

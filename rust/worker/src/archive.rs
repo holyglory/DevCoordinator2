@@ -165,8 +165,6 @@ fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io
         let free = disk.available_space();
         budget = budget.min(free.saturating_sub((free / 10).min(256 << 20)));
     }
-    let gzip = GzDecoder::new(BufReader::new(File::open(archive)?));
-    let mut tar = Archive::new(gzip);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -174,6 +172,76 @@ fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io
     }
     #[cfg(not(unix))]
     fs::create_dir(destination)?;
+    visit(File::open(archive)?, |name, executable, size, entry| {
+        let cost = size.saturating_add(4096);
+        budget = budget
+            .checked_sub(cost)
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        let mut output = file_at(destination, name, Some(executable))?;
+        if io::copy(entry, &mut output)? != size {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+}
+
+/// Check the declared result without unpacking another copy. Older workers
+/// can return a valid gzip containing only logs on output collection failure.
+pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
+    let mut pending: std::collections::BTreeSet<_> = outputs.iter().map(String::as_str).collect();
+    let mut execution = None;
+    let mut logs = [false; 2];
+    visit(file, |name, _, size, reader| {
+        match name {
+            "stdout.log" if !logs[0] => logs[0] = true,
+            "stderr.log" if !logs[1] => logs[1] = true,
+            "result.json" if execution.is_none() && size <= 4 << 20 => {
+                execution = Some(serde_json::from_reader::<_, serde_json::Value>(reader)?);
+            }
+            _ => {
+                let mut path = name.strip_prefix("outputs/").ok_or_else(invalid)?;
+                loop {
+                    pending.remove(path);
+                    let Some((parent, _)) = path.rsplit_once('/') else {
+                        break;
+                    };
+                    path = parent;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let execution = execution.ok_or_else(invalid)?;
+    if logs != [true, true] || !execution.is_object() {
+        return Err(invalid());
+    }
+    if execution["started_at"].is_null()
+        && matches!(
+            execution["failure"].as_str(),
+            Some(
+                "reservation_expired"
+                    | "launch_failed"
+                    | "invalid_source"
+                    | "source_too_large"
+                    | "supervisor_unavailable"
+            )
+        )
+    {
+        return Ok(true);
+    }
+    Ok(pending.is_empty()
+        && execution["failure"] != "output_collection_failed"
+        && execution["incomplete_outputs"]
+            .as_array()
+            .is_none_or(Vec::is_empty))
+}
+
+fn visit(
+    file: File,
+    mut read: impl FnMut(&str, bool, u64, &mut dyn Read) -> io::Result<()>,
+) -> io::Result<()> {
+    let gzip = GzDecoder::new(BufReader::new(file));
+    let mut tar = Archive::new(gzip);
     // The automatic extension parser buffers complete GNU/PAX metadata
     // records. Our packer uses only GNU long names. Bound them before reads.
     let mut long_name = None;
@@ -196,22 +264,12 @@ fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io
             .take()
             .map(std::borrow::Cow::Owned)
             .unwrap_or_else(|| entry.path_bytes());
-        let name = std::str::from_utf8(&path).map_err(|_| invalid())?;
-        if !kind.is_file() || !valid_relative(name) {
+        let name = String::from_utf8(path.into_owned()).map_err(|_| invalid())?;
+        if !kind.is_file() || !valid_relative(&name) {
             return Err(invalid());
         }
-        // Include directory entries and filesystem block overhead, so an
-        // archive of empty files cannot consume an unlimited number of inodes.
-        let cost = entry.size().saturating_add(4096);
-        budget = budget
-            .checked_sub(cost)
-            .ok_or(io::ErrorKind::FileTooLarge)?;
         let executable = entry.header().mode()? & 0o111 != 0;
-        let mut output = file_at(destination, name, Some(executable))?;
-        let size = entry.size();
-        if io::copy(&mut entry, &mut output)? != size {
-            return Err(invalid());
-        }
+        read(&name, executable, entry.size(), &mut entry)?;
     }
     if long_name.is_some() {
         return Err(invalid());
@@ -238,6 +296,13 @@ fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io
         return Err(invalid());
     }
     Ok(())
+}
+
+pub fn check_file(root: &Path, path: &str) -> io::Result<()> {
+    if !valid_relative(path) || is_link(&root.symlink_metadata()?) {
+        return Err(invalid());
+    }
+    file_at(root, path, None).map(drop)
 }
 
 pub fn append_file<W: Write>(

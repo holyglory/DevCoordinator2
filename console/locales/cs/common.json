@@ -357,5 +357,10 @@
   "usageUpdatingSaved": "Aktualizace uloženého využití · {time}",
   "usageSavedAt": "Snímek využití · {time}",
   "usageTreeUnavailable": "Využití po kopiích není k dispozici",
-  "usageDetailsFailed": "Některé podrobnosti o využití se nepodařilo načíst. Načtěte stránku znovu a opakujte pokus."
+  "usageDetailsFailed": "Některé podrobnosti o využití se nepodařilo načíst. Načtěte stránku znovu a opakujte pokus.",
+  "agent_telegram": "Agent Telegramu",
+  "agent_telegram_help": "Zpracovává odpovědi a kontroluje upozornění pro tuto instalaci.",
+  "agent_reasoning_effort": "Úroveň uvažování",
+  "agent_cli_default": "Výchozí volba CLI",
+  "agent_telegram_saved": "Nastavení agenta Telegramu bylo uloženo."
 }

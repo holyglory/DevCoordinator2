@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn design_return_address_keeps_the_exact_publisher_or_declines_a_conflict() {
+    let mut context = ClientContext::default();
+    bind_publisher(&mut context, Some("publisher"));
+    assert_eq!(context.kind, ClientKind::Codex);
+    assert_eq!(context.session.as_deref(), Some("publisher"));
+    bind_publisher(&mut context, Some("different"));
+    assert_eq!(
+        context.work_diagnostic,
+        Some(WorkDiagnostic::SessionConflict)
+    );
+    let mut other = ClientContext {
+        kind: ClientKind::Claude,
+        ..Default::default()
+    };
+    bind_publisher(&mut other, Some("wrong-runtime"));
+    assert!(other.session.is_none());
+}
+
 const WORK: &str = r#"{"version":1,"native_project_id":"native-clock-hash","thread_id":"thread-1","turn_id":"turn-1","operation_id":"operation-1","workstream_id":"implementation","outcome_id":"outcome-1","experiment_ref":"review-1@2"}"#;
 
 #[test]

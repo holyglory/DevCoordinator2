@@ -1,0 +1,10 @@
+{
+  "artifact_type": "test-fixture-snapshot",
+  "fixture_id": "health-servers-dark-1487-20261219",
+  "generator": "Console verifyHealth and Playwright inspection",
+  "height": 1058,
+  "schema_version": 1,
+  "sha256": "14ffe897bbd63a51d938237d1a778aa1e8275e81fbea0980991e8d5ec1f98cfd",
+  "source": "isolated-test-fixture",
+  "width": 1487
+}

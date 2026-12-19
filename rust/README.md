@@ -92,8 +92,11 @@ port ranges. It does not change the host's ephemeral-port policy or remove
 unrelated Docker networks when their default address pool is exhausted.
 
 Pass the candidate paths explicitly with `--daemon`, `--executor`, and `--fixture`.
-Build the daemon and harness together with the `root-acceptance` feature, then
-copy all three executables into a new candidate directory before running the
-harness. Later Cargo builds can otherwise replace a binary with another feature
-configuration. Run only with `DEVCOORDINATOR2_ROOT_ACCEPTANCE=1` and a new empty
+Build the daemon and harness together with the `root-acceptance` feature and
+set `DEVCOORDINATOR2_SOURCE_COMMIT` to the clean checkout's full Git revision
+for that build. The [build command](../README.md#development-and-validation)
+stamps both executables so legacy recovery can verify their source. Copy the
+daemon, harness, executor and fixture into a new candidate directory before
+running them. A later Cargo build can replace a binary with one built with
+different features. Run only with `DEVCOORDINATOR2_ROOT_ACCEPTANCE=1` and a new empty
 external `--work-root`; the harness never targets the installed service.

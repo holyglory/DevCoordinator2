@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "Se actualizează utilizarea salvată · {time}",
   "usageSavedAt": "Instantaneu al utilizării · {time}",
   "usageTreeUnavailable": "Utilizarea pe copie nu este disponibilă",
-  "usageDetailsFailed": "Unele detalii ale utilizării nu s-au încărcat. Reîncarcă pagina pentru a încerca din nou."
+  "usageDetailsFailed": "Unele detalii ale utilizării nu s-au încărcat. Reîncarcă pagina pentru a încerca din nou.",
+  "agent_telegram": "Agent Telegram",
+  "agent_telegram_help": "Gestionează răspunsurile și verifică alertele pentru această instalare.",
+  "agent_reasoning_effort": "Efort de raționament",
+  "agent_cli_default": "Valoarea implicită din CLI",
+  "agent_telegram_saved": "Setările agentului Telegram au fost salvate."
 }
