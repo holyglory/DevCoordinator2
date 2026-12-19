@@ -178,9 +178,20 @@ return only logs and the report. Recover remaining necessary files via
 authorized SSH before discarding anything. Once recovery is complete, the
 submitting account can call `execution.release` with the job's `id` and
 exact `result_sha256`. That authorizes deletion of the remaining workspace.
-The origin rechecks its durable local copy before acknowledgement. An
-empty directory has no regular files to download. Declare specific files
-when their presence is required.
+The origin rechecks its durable local copy before acknowledgement.
+
+**Check the output contract before submitting.** Each `outputs` entry accepts
+a regular file or a directory tree. An empty directory contributes no files.
+If you declare `evidence/picture.png`, a file at
+`evidence/picture.png/child` can satisfy the declaration. Direct execution
+has no exact-file option or switch to wait for a client's review before
+cleanup. If a particular regular file must be verified before release, keep
+using a workflow that checks that exact file and controls the acknowledgement.
+
+Upgrade each submitting controller first. It decides when to acknowledge a
+download. An older controller can release a result with an unknown start
+time when the archive covers the requested paths, even after the destination
+worker has been upgraded.
 
 The worker keeps a hashed job identity, request hash and result digest
 after release so that retrying a lost acknowledgement is safe. It can
