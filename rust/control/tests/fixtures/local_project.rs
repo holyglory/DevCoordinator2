@@ -9,9 +9,11 @@ const INTERRUPTED: &[u8] = b"dc2 disposable interrupted notebook\n";
 const FAILED: &[u8] = b"dc2 disposable invalid reply notebook\n";
 const LINGERING: &[u8] = b"dc2 disposable lingering notebook\n";
 const VERSIONED: &[u8] = b"dc2 disposable versioned notebook\n";
+const WORKING_SAVE: &[u8] = b"dc2 disposable working save\n";
 const EMPTY_SAVE: &[u8] = b"dc2 disposable empty save\n";
 const IGNORE_SAVE: &[u8] = b"dc2 disposable metadata save\n";
 const CHANGE_WORKSPACE: &[u8] = b"dc2 disposable change workspace\n";
+const REPLACE_REGISTRATION: &[u8] = b"dc2 disposable replace registration\n";
 const CHANGE_BRANCH: &[u8] = b"dc2 disposable change branch\n";
 
 fn git(args: &[&str]) -> Vec<u8> {
@@ -97,7 +99,13 @@ fn main() {
     if version == 2 {
         assert!(matches!(
             marker.as_slice(),
-            VERSIONED | EMPTY_SAVE | IGNORE_SAVE | CHANGE_WORKSPACE | CHANGE_BRANCH
+            VERSIONED
+                | WORKING_SAVE
+                | EMPTY_SAVE
+                | IGNORE_SAVE
+                | CHANGE_WORKSPACE
+                | CHANGE_BRANCH
+                | REPLACE_REGISTRATION
         ));
     }
     if phase == "save" {
@@ -138,7 +146,7 @@ fn main() {
             let mut output = std::fs::File::from(output);
             output.write_all(expected).unwrap();
             output.sync_all().unwrap();
-            if version == 2 {
+            if version == 2 && marker != WORKING_SAVE {
                 git(&["add", "--", "chapter.txt"]);
                 git(&["commit", "-m", "Save synthetic chapter"]);
             }
@@ -161,13 +169,12 @@ fn main() {
     assert_eq!(result, 7 * 7);
     let mut generation = Sha256::new();
     generation.update(b"devcoordinator2-project-v1\0");
-    let mut files = vec![
-        ("chapter.txt".to_owned(), bytes),
-        ("notebook.txt".to_owned(), read()),
-    ];
+    let mut files = Vec::new();
     if version == 2 {
         // Read actual committed data independently in each fresh editor.
-        assert_eq!(git(&["show", "HEAD:chapter.txt"]), expected);
+        if marker != WORKING_SAVE {
+            assert_eq!(git(&["show", "HEAD:chapter.txt"]), expected);
+        }
         if marker == CHANGE_WORKSPACE && phase == "open" {
             std::fs::write(
                 project.join(".git/editor-workspace.json"),
@@ -178,14 +185,12 @@ fn main() {
         if marker == CHANGE_BRANCH && phase == "cold_open" {
             git(&["branch", "-m", "other"]);
         }
-        files = git(&["ls-files", "-z"])
-            .split(|b| *b == 0)
-            .filter(|n| !n.is_empty())
-            .map(|path| {
-                let name = std::str::from_utf8(path).unwrap();
-                (name.to_owned(), std::fs::read(project.join(name)).unwrap())
-            })
-            .collect();
+        if marker == REPLACE_REGISTRATION && phase == "cold_open" {
+            let registration = project.join(".git/editor-workspace.json");
+            let temp = project.join(".git/new");
+            std::fs::copy(&registration, &temp).unwrap();
+            std::fs::rename(temp, registration).unwrap();
+        }
         for dir in [".local", ".cache"] {
             std::fs::create_dir_all(project.join(dir)).unwrap();
         }
@@ -200,12 +205,39 @@ fn main() {
         )
         .unwrap();
     }
-    if marker == LINGERING {
-        files.push(("ready".to_owned(), Vec::new()));
+    fn inventory(
+        root: &std::path::Path,
+        files: &mut Vec<std::path::PathBuf>,
+        dir: &std::path::Path,
+        version: u64,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap();
+            if version == 2
+                && matches!(
+                    relative.to_str(),
+                    Some(".git" | ".local/session.log" | ".cache/layout.bin" | ".session.py")
+                )
+            {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                inventory(root, files, &path, version);
+            } else {
+                assert!(entry.file_type().unwrap().is_file());
+                files.push(relative.to_owned());
+            }
+        }
     }
-    for (name, data) in files {
+    inventory(project, &mut files, project, version);
+    files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    for path in files {
+        let data = std::fs::read(project.join(&path)).unwrap();
+        let name = path.as_os_str().as_encoded_bytes();
         generation.update((name.len() as u32).to_be_bytes());
-        generation.update(name.as_bytes());
+        generation.update(name);
         generation.update((data.len() as u64).to_be_bytes());
         generation.update(data);
     }

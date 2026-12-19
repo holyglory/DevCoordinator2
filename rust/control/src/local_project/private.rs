@@ -4,10 +4,13 @@ use super::{Generation, LIMITS, MAX_BYTES, MAX_FILES, refuse, uid, valid_target}
 use devcoordinator2_api::ProtocolError;
 use rustix::fs::{self, Dir, Mode, OFlags, ResolveFlags};
 use serde::Deserialize;
+use sha1::Digest as _;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,13 +53,11 @@ impl Runtime {
         let mut files = BTreeSet::new();
         let mut dirs = BTreeSet::new();
         for name in names {
-            let mut parts = name.split('/');
-            if !matches!(parts.next(), Some(".local" | ".cache"))
-                || !name.contains('/')
-                || name.contains(['*', '?', '[', ']'])
+            if name.split('/').next() == Some(".git")
+                || name.contains(['*', '?', '[', ']', '\0'])
                 || name.len() > 1024
                 || name.split('/').count() > 32
-                || parts.any(|part| part.is_empty() || !data_name(part, true))
+                || name.split('/').any(|part| matches!(part, "" | "." | ".."))
                 || dirs.contains(&name)
             {
                 return Err(refuse());
@@ -78,8 +79,17 @@ impl Runtime {
         Ok(Self { files, dirs, git })
     }
 
-    fn contains(&self, name: &str) -> bool {
-        self.files.contains(name) || self.dirs.contains(name)
+    fn contains(&self, path: &OsStr, directory: bool) -> Result<bool> {
+        let Some(name) = path.to_str() else {
+            return Ok(false);
+        };
+        let file = self.files.contains(name);
+        let dir = self.dirs.contains(name);
+        // Listing a file never exempts a directory or vice versa.
+        if (directory && file) || (!directory && dir) {
+            return Err(refuse());
+        }
+        Ok(file || dir)
     }
 }
 
@@ -326,7 +336,7 @@ impl PrivateProject {
         let mut entries = BTreeMap::new();
         let owner = uid()?;
         let runtime = self.runtime.as_ref();
-        collect(&self.root, "", owner, &mut entries, runtime)?;
+        collect(&self.root, Path::new(""), owner, &mut entries, runtime)?;
         let mut content = Sha256::new();
         content.update(b"devcoordinator2-project-v1\0");
         // A commit that changes only the ignore rules is a new revision,
@@ -341,25 +351,38 @@ impl PrivateProject {
                 serde_json::to_vec(&(self.profile_stamp, &runtime.files)).map_err(|_| refuse())?,
             );
         }
-        let mut tracked = BTreeMap::new();
+        let mut blobs = BTreeMap::new();
         let (mut files, mut bytes) = (0u32, 0u64);
         let (mut total_files, mut total_bytes) = (0u32, 0u64);
         let mut buffer = [0; 65536];
         for (name, initial) in &entries {
-            let transient = runtime.is_some_and(|r| r.contains(name));
+            let directory = initial.5 & libc::S_IFMT == libc::S_IFDIR;
+            let transient = match runtime {
+                Some(r) => r.contains(name, directory)?,
+                None => false,
+            };
             if !transient {
                 // A save can add a runtime directory and update Git's metadata.
                 // Keep the exact directory identities across all three calls.
-                if runtime.is_some() && (name.is_empty() || name == ".git") {
-                    physical.update(
-                        serde_json::to_vec(&(name, initial.0, initial.1, initial.5))
-                            .map_err(|_| refuse())?,
-                    );
+                if let Some(name) = name.to_str() {
+                    if runtime.is_some() && (name.is_empty() || name == ".git") {
+                        physical.update(
+                            serde_json::to_vec(&(name, initial.0, initial.1, initial.5))
+                                .map_err(|_| refuse())?,
+                        );
+                    } else {
+                        physical
+                            .update(serde_json::to_vec(&(name, initial)).map_err(|_| refuse())?);
+                    }
                 } else {
-                    physical.update(serde_json::to_vec(&(name, initial)).map_err(|_| refuse())?);
+                    // Preserve old proofs for UTF-8 paths, and bind other names
+                    // byte for byte without a lossy string conversion.
+                    physical.update(
+                        serde_json::to_vec(&(name.as_bytes(), initial)).map_err(|_| refuse())?,
+                    );
                 }
             }
-            if initial.5 & libc::S_IFMT == libc::S_IFDIR {
+            if directory {
                 continue;
             }
             total_files += 1;
@@ -371,19 +394,18 @@ impl PrivateProject {
             if stamp(&input)? != *initial || same(&self.client, &input)? {
                 return Err(refuse());
             }
-            let mut blob = (runtime.is_some() && !transient).then(|| {
-                use sha1::Digest;
-                sha1::Sha1::new().chain_update(format!("blob {}\0", initial.2))
-            });
+            if transient {
+                continue;
+            }
+            let mut blob =
+                runtime.map(|_| sha1::Sha1::new().chain_update(format!("blob {}\0", initial.2)));
             let mut material = design.as_mut().filter(|_| name != ".gitignore");
-            if !transient {
-                files += 1;
-                bytes += initial.2;
-                for hash in std::iter::once(&mut content).chain(material.as_deref_mut()) {
-                    hash.update((name.len() as u32).to_be_bytes());
-                    hash.update(name.as_bytes());
-                    hash.update(initial.2.to_be_bytes());
-                }
+            files += 1;
+            bytes += initial.2;
+            for hash in std::iter::once(&mut content).chain(material.as_deref_mut()) {
+                hash.update((name.len() as u32).to_be_bytes());
+                hash.update(name.as_bytes());
+                hash.update(initial.2.to_be_bytes());
             }
             let mut remaining = initial.2;
             while remaining != 0 {
@@ -391,21 +413,12 @@ impl PrivateProject {
                 input
                     .read_exact(&mut buffer[..count])
                     .map_err(|_| refuse())?;
-                if remaining == initial.2
-                    && [b"\x7fELF".as_slice(), b"#!", b"MZ"]
-                        .iter()
-                        .any(|header| buffer[..count].starts_with(header))
-                {
-                    return Err(refuse());
+                content.update(&buffer[..count]);
+                if let Some(hash) = &mut material {
+                    hash.update(&buffer[..count]);
                 }
-                if !transient {
-                    content.update(&buffer[..count]);
-                    if let Some(hash) = &mut material {
-                        hash.update(&buffer[..count]);
-                    }
-                    if let Some(hash) = &mut blob {
-                        sha1::Digest::update(hash, &buffer[..count]);
-                    }
+                if let Some(hash) = &mut blob {
+                    hash.update(&buffer[..count]);
                 }
                 remaining -= count as u64;
             }
@@ -413,7 +426,10 @@ impl PrivateProject {
                 return Err(refuse());
             }
             if let Some(hash) = blob {
-                tracked.insert(name.clone(), sha1::Digest::finalize(hash).into());
+                blobs.insert(
+                    name.clone(),
+                    git::Blob::new(hash.finalize().into(), initial.5),
+                );
             }
         }
         let inventory: [u8; 32] = content.finalize().into();
@@ -422,10 +438,7 @@ impl PrivateProject {
             .unwrap_or(inventory);
         let mut registration = None;
         let generation_sha256 = if runtime.is_some() {
-            if files < 2 {
-                return Err(refuse());
-            }
-            let (revision, binding) = git::revision(&self.root, &tracked)?;
+            let (revision, binding) = git::revision(&self.root, &blobs)?;
             physical.update(binding);
             registration = Some(binding);
             super::digest(
@@ -441,7 +454,7 @@ impl PrivateProject {
             crate::storage::hex(&inventory)
         };
         let mut current = BTreeMap::new();
-        collect(&self.root, "", owner, &mut current, runtime)?;
+        collect(&self.root, Path::new(""), owner, &mut current, runtime)?;
         self.unchanged_bindings()?;
         if current != entries {
             return Err(refuse());
@@ -460,74 +473,27 @@ impl PrivateProject {
     }
 }
 
-fn data_name(name: &str, versioned: bool) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let extension = Path::new(&lower).extension().and_then(|e| e.to_str());
-    if lower.starts_with('.')
-        || lower.contains('\\')
-        || lower.chars().any(char::is_control)
-        || crate::storage::fs::protected_metadata_name(lower.as_ref())
-        || matches!(
-            extension,
-            Some("exe" | "cmd" | "bat" | "com" | "sh" | "ps1" | "pem" | "key" | "p12" | "pfx")
-        )
-    {
-        return false;
-    }
-    !versioned
-        || !matches!(
-            extension,
-            Some(
-                "py" | "pyc"
-                    | "pyw"
-                    | "bash"
-                    | "zsh"
-                    | "ksh"
-                    | "fish"
-                    | "vbs"
-                    | "psm1"
-                    | "ts"
-                    | "tsx"
-                    | "jsx"
-                    | "lua"
-                    | "php"
-                    | "js"
-                    | "cjs"
-                    | "mjs"
-                    | "rb"
-                    | "pl"
-                    | "wasm"
-                    | "dll"
-                    | "so"
-                    | "dylib"
-                    | "jar"
-                    | "rs"
-            )
-        )
-}
-
 fn collect(
     root: &File,
-    prefix: &str,
+    prefix: &Path,
     owner: u32,
-    entries: &mut BTreeMap<String, Stamp>,
+    entries: &mut BTreeMap<OsString, Stamp>,
     runtime: Option<&Runtime>,
 ) -> Result<()> {
     let initial = stamp(root)?;
-    entries.insert(prefix.to_owned(), initial);
+    entries.insert(prefix.as_os_str().to_owned(), initial);
     let mut dir = Dir::read_from(root).map_err(|_| refuse())?;
     for entry in &mut dir {
         let entry = entry.map_err(|_| refuse())?;
-        let name = entry.file_name().to_str().map_err(|_| refuse())?;
-        if matches!(name, "." | "..") {
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == "." || name == ".." {
             continue;
         }
-        let relative = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if relative.len() > 1024 || relative.split('/').count() > 32 || entries.len() > 8192 {
+        let relative = prefix.join(name);
+        if relative.as_os_str().len() > 1024
+            || relative.components().count() > 32
+            || entries.len() > 8192
+        {
             return Err(refuse());
         }
         let child = beneath(root, name.as_ref(), OFlags::PATH)?;
@@ -536,25 +502,13 @@ fn collect(
             return Err(refuse());
         }
         if let Some(runtime) = runtime
-            && relative == ".git"
+            && relative == Path::new(".git")
         {
             if !m.is_dir() || !same(&runtime.git, &child)? {
                 return Err(refuse());
             }
-            entries.insert(relative, identity(&m));
+            entries.insert(relative.into_os_string(), identity(&m));
             continue;
-        }
-        if let Some(runtime) = runtime
-            && relative.starts_with('.')
-        {
-            if !(relative == ".gitignore" && m.is_file()
-                || m.is_file() && runtime.files.contains(&relative)
-                || m.is_dir() && runtime.dirs.contains(&relative))
-            {
-                return Err(refuse());
-            }
-        } else if !data_name(name, runtime.is_some()) {
-            return Err(refuse());
         }
         if m.is_dir() {
             let dir = beneath(root, name.as_ref(), OFlags::DIRECTORY)?;
@@ -562,8 +516,8 @@ fn collect(
                 return Err(refuse());
             }
             collect(&dir, &relative, owner, entries, runtime)?;
-        } else if m.is_file() && m.nlink() == 1 && m.mode() & 0o111 == 0 {
-            entries.insert(relative, identity(&m));
+        } else if m.is_file() && m.nlink() == 1 {
+            entries.insert(relative.into_os_string(), identity(&m));
         } else {
             return Err(refuse());
         }

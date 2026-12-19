@@ -684,16 +684,16 @@ already establishes an unfinished outcome. Record it when decided:
   ID, generation, HTTP status, and HTML content type. The returned
   `delivery-*` receipt ID, rather than the release ID, is the value used for
   `release.evidence` and `record_delivery`.
-  For a private non-executable project that must stay on the owner's Linux
+  For a private project that must stay on the owner's Linux
   host, use `local-project` only when a real in-place save is authorized.
   Use the owner's private target profile and a compatible trusted product.
-  Version 1 checks every data file and refuses hidden entries. For a
-  supported Git design, use a separate version 2 profile. Only the exact
-  untracked transient files named in `runtime_files` under `.local/` or
-  `.cache/` may change between opens. Verify an actual tracked design
-  change and the same saved source, branch and registration on both opens
-  and at delivery. An ignore rule grants no exception. Preserve required
-  product state, protected files and executable exclusions. See
+  Treat project files as opaque inputs, including source, hidden files
+  and executables. Version 1 checks every regular file. Version 2 also
+  checks the committed Git tree and binds untracked and ignored inputs.
+  Only exact transient files named in `runtime_files` may change between
+  opens. Never list required product state there. Verify an actual design
+  change and the same saved project, branch and registration on both opens
+  and at delivery. See
   `docs/project-automation-api.md` for the supported layout and protocol.
   A full fresh release check runs `local-project observe` directly to save,
   open and cold reopen the same project. Retain only `completion.json`,
