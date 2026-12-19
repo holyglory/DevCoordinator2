@@ -1,6 +1,501 @@
 use super::*;
 use std::time::Instant;
 
+fn populate_local_heads(root: &Path, range: std::ops::Range<usize>, head: &str) {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for index in range {
+        writeln!(input, "create refs/heads/feature-{index:05} {head}").unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn registered_copy_survives_a_large_local_branch_inventory() {
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path().join("many");
+    initialize(&root);
+    let primary = service
+        .registry
+        .register(&root, caller().uid, caller().gid)
+        .unwrap();
+    let repo = &primary.repository_id;
+    let project = configure(&service, &fixture, "Many", vec![source(repo, &[repo])])
+        .project
+        .project_id;
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    // Count main as the first branch. Use complete Git input, not seeded projection rows.
+    populate_local_heads(&root, 1..4096, &head);
+    let before = Instant::now();
+    drain(&service, &project, "limit");
+    eprintln!("4096 branches in {} ms", before.elapsed().as_millis());
+    let saved = service
+        .status(reference(&project), &caller())
+        .unwrap()
+        .branches[0]
+        .clone();
+    let changed = service
+        .update_branch(
+            serde_json::from_value(serde_json::json!({
+                "project_id": project, "branch_id": saved.branch_id,
+                "expected_revision": saved.revision, "intent":"Keep this", "owner":"Maintainer",
+                "lifecycle":"paused"
+            }))
+            .unwrap(),
+            &caller(),
+        )
+        .unwrap();
+    let copy = fixture._temporary.path().join("registered");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "registered",
+            copy.to_str().unwrap(),
+        ],
+    );
+    let identity = service
+        .registry
+        .register(&copy, caller().uid, caller().gid)
+        .unwrap();
+    let job = drain_refresh(&service, &project, "beyond-limit");
+    let row = service.checkout(
+        api::CheckoutItem {
+            project_id: project.clone(),
+            worktree_id: identity.worktree_id.clone(),
+        },
+        &caller(),
+    );
+    assert_eq!(
+        job.state,
+        "succeeded",
+        "refresh {job:?}, lookup {:?}",
+        row.as_ref().err()
+    );
+    let row = row.unwrap();
+    assert_eq!(row.worktree_id, identity.worktree_id);
+    assert_eq!(row.registration_state, "registered");
+    assert_eq!(row.head.as_ref(), Some(&head));
+    assert_eq!(row.dirty, Some(false));
+    let all = all_branches(&service, &project);
+    assert_eq!(all.len(), 4097);
+    assert_eq!(
+        all.iter()
+            .map(|b| &b.branch_id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        4097
+    );
+    assert!(
+        all.iter()
+            .all(|b| b.local_present && b.head.as_ref() == Some(&head))
+    );
+    let kept = all
+        .iter()
+        .find(|b| b.branch_id == changed.branch_id)
+        .unwrap();
+    assert_eq!(kept.intent, changed.intent);
+    assert_eq!(kept.lifecycle, "paused");
+    assert_eq!(kept.owner, changed.owner);
+    assert_eq!(kept.revision, changed.revision);
+
+    let saved_head = |name: &str| {
+        let mut query = page(&project, 2);
+        query.query = Some(name.into());
+        let matches = service.branches(query, &caller()).unwrap().branches;
+        assert_eq!(matches.len(), 1);
+        matches.into_iter().next().unwrap()
+    };
+    let moved = "feature-04095";
+    let removed = "feature-04094";
+    let published = service
+        .status(reference(&project), &caller())
+        .unwrap()
+        .refreshed_at;
+    let later = git(
+        &root,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "next"],
+    );
+    git(
+        &root,
+        &["update-ref", &format!("refs/heads/{moved}"), &later],
+    );
+    git(&root, &["branch", "-D", removed]);
+    let interrupted = start(&service, &project, "unreadable-last-page");
+    visit_refresh_worker(&fixture);
+    let waiting = read(&service, &interrupted);
+    assert_eq!(waiting.state, "running");
+    let progress = waiting.refresh_progress.unwrap();
+    assert_eq!(progress.phase, api::RefreshPhase::Inventory);
+    assert_eq!(progress.inventories_processed, 0);
+    assert!(progress.last_progress_at.is_some());
+    assert_eq!(saved_head(moved).head.as_ref(), Some(&head));
+    assert!(saved_head(removed).local_present);
+    // Git warns and returns success while omitting the broken ref.
+    let broken = root.join(".git/refs/heads/feature-00001");
+    fs::write(&broken, "malformed\n").unwrap();
+    visit_refresh_worker(&fixture);
+    let held = read(&service, &interrupted);
+    assert_eq!(held.state, "partial", "{held:?}");
+    assert!(
+        held.error
+            .unwrap()
+            .contains("incomplete branch or worktree")
+    );
+    assert_eq!(saved_head(moved).head.as_ref(), Some(&head));
+    assert!(saved_head(removed).local_present);
+    assert!(saved_head("feature-00001").local_present);
+    assert_eq!(
+        service
+            .status(reference(&project), &caller())
+            .unwrap()
+            .refreshed_at,
+        published
+    );
+    fs::write(&broken, format!("{head}\n")).unwrap();
+    let unstable = start(&service, &project, "unstable");
+    visit_refresh_worker(&fixture);
+    git(&root, &["update-ref", "refs/heads/feature-00004", &later]);
+    visit_refresh_worker(&fixture);
+    git(&root, &["update-ref", "refs/heads/feature-00005", &later]);
+    visit_refresh_worker(&fixture);
+    let partial = read(&service, &unstable);
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    assert!(partial.error.unwrap().contains("changed repeatedly"));
+    assert_eq!(saved_head("feature-00004").head.as_ref(), Some(&head));
+    assert_eq!(saved_head("feature-00005").head.as_ref(), Some(&head));
+    assert!(saved_head(removed).local_present);
+    let changed_again = start(&service, &project, "moving");
+    visit_refresh_worker(&fixture);
+    let alias = start(&service, &project, "moving-alias");
+    assert_eq!(alias.job_id, changed_again.job_id);
+    git(&root, &["update-ref", "refs/heads/feature-00003", &later]);
+    visit_refresh_worker(&fixture);
+    let verifying = read(&service, &changed_again);
+    assert_eq!(verifying.refresh_progress.unwrap().inventories_processed, 0);
+    assert!(saved_head(removed).local_present);
+    let success = drain_refresh(&service, &project, "moving-alias");
+    assert_eq!(success.job_id, alias.job_id);
+    assert_eq!(success.state, "succeeded", "{success:?}");
+    assert_eq!(saved_head(moved).head.as_ref(), Some(&later));
+    assert_eq!(saved_head("feature-00003").head.as_ref(), Some(&later));
+    assert!(!saved_head(removed).local_present);
+
+    // The local ceiling is independent of both worktree and remote limits.
+    // 4,096 current refs plus 12,289 new ones. Never publish a prefix.
+    for first in (4096..16385).step_by(1024) {
+        populate_local_heads(&root, first..(first + 1024).min(16385), &head);
+    }
+    let rejected = drain_refresh(&service, &project, "over-local-limit");
+    assert_eq!(rejected.state, "partial", "{rejected:?}");
+    let reason = rejected.error.unwrap();
+    assert!(reason.contains("16,384 branches"), "{reason}");
+    assert!(reason.contains("new request key"), "{reason}");
+    assert_eq!(saved_head(moved).head.as_ref(), Some(&later));
+    assert!(!saved_head(removed).local_present);
+    let mut last = page(&project, 2);
+    last.query = Some("feature-16384".into());
+    assert!(
+        service
+            .branches(last, &caller())
+            .unwrap()
+            .branches
+            .is_empty()
+    );
+    assert_eq!(
+        service
+            .checkout(
+                api::CheckoutItem {
+                    project_id: project.clone(),
+                    worktree_id: identity.worktree_id,
+                },
+                &caller()
+            )
+            .unwrap()
+            .head
+            .as_ref(),
+        Some(&head)
+    );
+}
+
+#[test]
+fn remote_absence_requires_a_complete_page_and_covers_all_local_branches() {
+    use crate::project::github::tests::{Fixture as HttpFixture, Step};
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path().join("sparse-remote");
+    initialize(&root);
+    let primary = service
+        .registry
+        .register(&root, caller().uid, caller().gid)
+        .unwrap();
+    let repo = &primary.repository_id;
+    let mut origin = source(repo, &[repo]);
+    origin.github_url = Some("https://github.com/fixture-owner/fixture-project".into());
+    let project = configure(&service, &fixture, "Sparse", vec![origin])
+        .project
+        .project_id;
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    populate_local_heads(&root, 1..4328, &head);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let endpoint = "/repos/fixture-owner/fixture-project";
+    let info = json!({"owner":{"login":"fixture-owner"},"name":"fixture-project","default_branch":"main","node_id":"R_fixture"});
+    let first = format!("{endpoint}/branches?per_page=100&page=1");
+    let branch = json!([{"name":"main","commit":{"sha":head},"protected":false}]);
+    let incomplete = runtime.block_on(HttpFixture::start(vec![
+        Step::get(endpoint, info.clone()),
+        Step::get(&first, branch.clone()).header(
+            "Link",
+            "<{origin}/repositories/42/branches?per_page=100&page=2>; rel=\"next\"",
+        ),
+        Step::get(
+            format!("{endpoint}/branches?per_page=100&page=2"),
+            json!({}),
+        ),
+    ]));
+    let partial = drain_refresh_kind(
+        &service.clone().with_github(incomplete.client()),
+        &project,
+        "incomplete",
+        true,
+    );
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    assert!(partial.error.unwrap().contains("GitHub branches"));
+    runtime.block_on(incomplete.finish());
+    let rows = all_branches(&service, &project);
+    assert_eq!(rows.len(), 4328);
+    for row in &rows {
+        assert!(row.local_present && row.head.as_ref() == Some(&head));
+        assert_eq!(
+            row.remote_present,
+            (row.branch_name == "main").then_some(true)
+        );
+    }
+
+    // Only the branch list succeeds. A later PR failure cannot invalidate
+    // it, and local branches beyond the first 4,097 must also be reconciled.
+    let first_name = &rows
+        .iter()
+        .min_by_key(|row| &row.branch_id)
+        .unwrap()
+        .branch_name;
+    let pull = format!(
+        "{endpoint}/pulls?per_page=100&page=1&state=all&head=fixture-owner%3A{first_name}&sort=updated&direction=desc"
+    );
+    let remote = runtime.block_on(HttpFixture::start(vec![
+        Step::get(endpoint, info),
+        Step::get(&first, branch),
+        Step::get(pull, json!({})),
+    ]));
+    let result = drain_refresh_kind(
+        &service.clone().with_github(remote.client()),
+        &project,
+        "complete-branches",
+        true,
+    );
+    assert_eq!(result.state, "partial", "{result:?}");
+    assert!(result.error.unwrap().contains("GitHub pull requests"));
+    runtime.block_on(remote.finish());
+    let current = all_branches(&service, &project);
+    assert_eq!(current.len(), rows.len());
+    for (before, row) in rows.iter().zip(current.iter()) {
+        assert_eq!(row.branch_id, before.branch_id);
+        assert!(row.local_present && row.head.as_ref() == Some(&head));
+        assert_eq!(row.remote_present, Some(row.branch_name == "main"));
+    }
+}
+
+#[test]
+#[ignore = "full local Git inventory with 911 real checkouts and an isolated PostgreSQL authority"]
+fn large_local_inventory_registers_every_copy_across_restarts() {
+    let fixture = Fixture::new();
+    let fresh = || {
+        ProjectService::new(
+            fixture.database.clone(),
+            Registry::new(fixture.database.clone()),
+        )
+    };
+    let service = fresh();
+    let base = fixture._temporary.path();
+    let root = base.join("many");
+    initialize(&root);
+    let primary = service
+        .registry
+        .register(&root, caller().uid, caller().gid)
+        .unwrap();
+    let repo = &primary.repository_id;
+    let project = configure(&service, &fixture, "Local", vec![source(repo, &[repo])])
+        .project
+        .project_id;
+    drain(&service, &project, "prior");
+    let initial = all_branches(&service, &project);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let mut ids = BTreeMap::from([("main".to_string(), primary.worktree_id)]);
+    populate_local_heads(&root, 1..4328, &head);
+    let began = Instant::now();
+    for index in 1..=910 {
+        let branch = format!("feature-{index:05}");
+        let path = base.join(&branch);
+        git(
+            &root,
+            &["worktree", "add", "-q", path.to_str().unwrap(), &branch],
+        );
+        let entry = service
+            .registry
+            .register(&path, caller().uid, caller().gid)
+            .unwrap();
+        assert_eq!(&entry.repository_id, repo);
+        ids.insert(branch, entry.worktree_id);
+    }
+    assert_eq!(ids.len(), 911);
+    eprintln!(
+        "registered {} copies in {} ms",
+        ids.len(),
+        began.elapsed().as_millis()
+    );
+    let job = start(&service, &project, "all-local");
+    let reference = api::CheckoutItem {
+        project_id: project.clone(),
+        worktree_id: ids["feature-00910"].clone(),
+    };
+    assert_eq!(
+        service
+            .checkout(reference.clone(), &caller())
+            .unwrap_err()
+            .code,
+        ErrorCode::RepositoryNotFound
+    );
+    visit_refresh_worker(&fixture);
+    let pending = read(&service, &job);
+    assert_eq!(pending.refresh_progress.unwrap().inventories_processed, 0);
+    assert_eq!(all_branches(&service, &project), initial);
+    let publish = Instant::now();
+    visit_refresh_worker(&fixture);
+    let progress = read(&service, &job);
+    assert_eq!(progress.state, "running", "{progress:?}");
+    let progress = progress.refresh_progress.unwrap();
+    assert_eq!(progress.inventories_processed, 1);
+    assert_eq!(progress.phase, api::RefreshPhase::Checkouts);
+    assert_eq!(progress.checkouts_processed, 0);
+    let row = service.checkout(reference.clone(), &caller()).unwrap();
+    assert_eq!(row.head.as_ref(), Some(&head));
+    assert_eq!(row.dirty, None);
+    assert!(!row.can_remove);
+    eprintln!(
+        "published 4328 heads and 911 copies in {} ms",
+        publish.elapsed().as_millis()
+    );
+    let mut count = 0;
+    let mut finished = false;
+    for turn in 1..=1024 {
+        let resumed = fresh();
+        let mut budget = Budget::new(Duration::from_secs(10), 256, 256 * 1024);
+        let step = resumed.refresh_step(&mut budget);
+        assert!(matches!(
+            step.status,
+            crate::maintenance::JobStatus::Complete
+        ));
+        let current = read(&resumed, &job);
+        let progress = current.refresh_progress.as_ref().unwrap();
+        assert!(
+            progress.checkouts_processed >= count && progress.checkouts_processed <= count + 16
+        );
+        count = progress.checkouts_processed;
+        if turn == 1 {
+            assert!(count > 0 && count < 911);
+            assert_eq!(start(&resumed, &project, "all-alias").job_id, job.job_id);
+        }
+        if current.finished_at.is_some() {
+            assert_eq!(current.state, "succeeded", "{current:?}");
+            assert_eq!(progress.phase, api::RefreshPhase::Complete);
+            assert_eq!(start(&resumed, &project, "all-alias"), current);
+            eprintln!("verified {count} checkouts in {turn} turns");
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished);
+    assert_eq!(count, 911);
+    let result = service.checkout(reference, &caller()).unwrap();
+    assert_eq!(result.dirty, Some(false));
+    assert_eq!(result.worktree_id, ids["feature-00910"]);
+    let mut cached = page(&project, 100);
+    let mut branches = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    loop {
+        let response = service.branches(cached.clone(), &caller()).unwrap();
+        for row in response.branches {
+            assert!(row.local_present && row.head.as_ref() == Some(&head));
+            assert_eq!(row.remote_present, None);
+            assert!(keys.insert(row.branch_id.clone()));
+            assert_eq!(
+                row.worktree_ids.as_slice(),
+                ids.get(&row.branch_name).cloned().as_slice()
+            );
+            assert!(branches.insert(row.branch_name, row.branch_id).is_none());
+        }
+        cached.cursor = response.next_cursor;
+        let Some(token) = cached.cursor.as_ref() else {
+            break;
+        };
+        assert!(seen.insert(token.clone()) && seen.len() < 100);
+    }
+    assert_eq!(branches.len(), 4328);
+    assert_eq!(branches["main"], initial[0].branch_id);
+    assert!((1..4328).all(|n| branches.contains_key(&format!("feature-{n:05}"))));
+    cached = page(&project, 100);
+    let mut checkouts = BTreeMap::new();
+    loop {
+        let response = service.checkouts(cached.clone(), &caller()).unwrap();
+        for row in response.checkouts {
+            let name = row.branch_name.unwrap();
+            assert_eq!(row.branch_id.as_ref(), Some(&branches[&name]));
+            assert_eq!(row.head.as_ref(), Some(&head));
+            assert_eq!(row.registration_state, "registered");
+            assert_eq!(row.dirty, Some(false));
+            assert!(checkouts.insert(name, row.worktree_id).is_none());
+        }
+        cached.cursor = response.next_cursor;
+        let Some(token) = cached.cursor.as_ref() else {
+            break;
+        };
+        assert!(seen.insert(token.clone()) && seen.len() < 150);
+    }
+    assert_eq!(checkouts, ids);
+    eprintln!(
+        "verified {} head IDs and {} checkout IDs across {} cached pages",
+        branches.len(),
+        ids.len(),
+        seen.len() + 2
+    );
+}
+
 #[test]
 fn each_checkout_reads_its_own_outputs_without_scanning_the_repository() {
     let fixture = Fixture::new();

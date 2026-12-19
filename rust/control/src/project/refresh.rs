@@ -1,6 +1,10 @@
 //! Resumable refresh units run only on the existing Coordinator maintenance lane.
 use super::*;
+mod branches;
+mod checkouts;
 mod installer;
+#[cfg(test)]
+mod inventory_tests;
 use crate::maintenance::{Budget, JobResult, JobStatus};
 use crate::repository::{GIT_AUDIT_OUTPUT_LIMIT, run_git_arguments, run_git_arguments_complete};
 use std::{
@@ -8,8 +12,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+const INVENTORY_MOVED: &str = "Local Git inventory changed repeatedly";
+const LOCAL_LIMIT: &str = "Local Git inventory exceeds 16,384 branches";
+const REMOTE_LIMIT: &str = "GitHub inventory exceeds 4,096 branches";
+const WORKTREE_LIMIT: &str = "Local Git inventory exceeds 4,096 worktrees";
+const REF_BYTES_LIMIT: &str = "Local Git branch output exceeds 8 MiB";
+const WORKTREE_BYTES_LIMIT: &str = "Local Git worktree output exceeds 1 MiB";
+const INCOMPLETE_GIT: &str = "Git reported incomplete branch or worktree data";
+const HISTORY_LIMIT: &str = "Local history exceeds 4,096 additional missing checkouts";
+const GENERATIONS_LIMIT: &str = "Deployment inventory exceeds 4,096 generations";
+const INVENTORY_CHECK_THRESHOLD: usize = 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_REFS: usize = 4096;
+const MAX_LOCAL_REFS: usize = 16_384;
+const MAX_REMOTE_REFS: usize = 4096;
 const MAX_CHECKOUTS: usize = 4096;
 const MAX_COMMITS: usize = 200;
 // Amortize admission and source identity checks for short observations.
@@ -53,8 +68,62 @@ pub(super) const CHECKOUT_STORAGE: &str = r#"
     LEFT JOIN project_checkout_artifacts b ON b.artifact_id=m.artifact_id
         AND b.project_id=$2 AND b.worktree_id=$3 AND b.active
     ORDER BY s.artifact_id"#;
+// A large inventory gets a second, independent read on another maintenance
+// turn. Save only its identity, never an unpublished list of names or paths.
+#[derive(Serialize, Deserialize)]
+struct InventoryCheck {
+    physical: String,
+    observation: [u8; 32],
+    changed_once: bool,
+}
+
+impl RefreshCursor {
+    fn verify_inventory(
+        &mut self,
+        physical: &Physical,
+        heads: &[u8],
+        worktrees: &[u8],
+    ) -> Result<bool, ProtocolError> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for bytes in [
+            physical.source.as_bytes(),
+            physical.path.as_os_str().as_encoded_bytes(),
+            heads,
+            worktrees,
+        ] {
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        let observation: [u8; 32] = digest.finalize().into();
+        let prior = self.inventory_check.take();
+        if let Some(ref check) = prior {
+            if check.physical != physical.id {
+                return Err(conflict());
+            }
+            if check.observation == observation {
+                return Ok(true);
+            }
+            if check.changed_once {
+                return Err(ProtocolError::new(
+                    ErrorCode::ConfigurationConflict,
+                    INVENTORY_MOVED,
+                ));
+            }
+        }
+        self.inventory_check = Some(InventoryCheck {
+            physical: physical.id.clone(),
+            observation,
+            changed_once: prior.is_some(),
+        });
+        Ok(false)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct RefreshCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_check: Option<InventoryCheck>,
     // Keep the original cursor at the first unfinished physical source.
     // A resumed legacy job can publish later inventories without losing its path.
     physical: usize,
@@ -153,22 +222,28 @@ impl Pending {
     // Project jobs are scoped to all authorized physical repositories.
     // Shared logical sources must not disclose a sibling clone's identifiers.
     fn fail(&mut self, source: Option<&str>, target: &str, stage: &str, error: &ProtocolError) {
-        let recovery = match error.code {
-            _ if stage == "installer source inspection" => {
-                "Verify the private source with the installer and retain it"
-            }
-            ErrorCode::PermissionDenied if stage.starts_with("GitHub") => "Check GitHub access",
-            ErrorCode::PermissionDenied => "Check owner access",
-            ErrorCode::ConfigurationConflict if error.message == HEAD_CHANGED => {
-                "Check the current branch and commit"
-            }
-            ErrorCode::ConfigurationConflict | ErrorCode::RepositoryNotFound => {
-                "Verify repository and checkout registration"
-            }
-            ErrorCode::Busy | ErrorCode::WorktreeBusy => "Check for contention or timeouts",
-            ErrorCode::ParamsInvalid => "Check the inventory format and size limits",
-            _ if stage.starts_with("GitHub") => "Check GitHub access and availability",
-            _ => "Check local Git and storage availability",
+        let recovery = match error.message.as_str() {
+            // Fixed diagnostics only. Never copy arbitrary Git output into a status.
+            LOCAL_LIMIT | REMOTE_LIMIT | WORKTREE_LIMIT | REF_BYTES_LIMIT
+            | WORKTREE_BYTES_LIMIT | HISTORY_LIMIT | GENERATIONS_LIMIT | INCOMPLETE_GIT
+            | INVENTORY_MOVED => &error.message,
+            _ => match error.code {
+                _ if stage == "installer source inspection" => {
+                    "Verify the private source with the installer and retain it"
+                }
+                ErrorCode::PermissionDenied if stage.starts_with("GitHub") => "Check GitHub access",
+                ErrorCode::PermissionDenied => "Check owner access",
+                ErrorCode::ConfigurationConflict if error.message == HEAD_CHANGED => {
+                    "Check the current branch and commit"
+                }
+                ErrorCode::ConfigurationConflict | ErrorCode::RepositoryNotFound => {
+                    "Verify repository and checkout registration"
+                }
+                ErrorCode::Busy | ErrorCode::WorktreeBusy => "Check for contention or timeouts",
+                ErrorCode::ParamsInvalid => "Check the inventory format and size limits",
+                _ if stage.starts_with("GitHub") => "Check GitHub access and availability",
+                _ => "Check local Git and storage availability",
+            },
         };
         let detail = format!(
             "{stage} failed. {recovery}, then retry project.refresh with a new request key"
@@ -322,7 +397,7 @@ impl ProjectService {
             }
             p.cursor.observations_initialized = true;
         }
-        // One turn publishes one full, independently verified Git inventory.
+        // Publish only complete, independently verified Git inventories.
         // Per-copy work starts only after all authorized sources had a turn.
         let next = p.cursor.next_inventory(p.physical.len());
         let inventory = next < p.physical.len();
@@ -338,7 +413,7 @@ impl ProjectService {
                 self.verify_physical(&physical)?;
                 if inventory {
                     stage = "Git branch and checkout inventory";
-                    self.refresh_inventory(&p, &physical, budget)?;
+                    self.refresh_inventory(&mut p, &physical, budget)?;
                 } else {
                     stage = "checkout status and storage";
                     return self.refresh_checkouts(&mut p, &physical, budget);
@@ -367,6 +442,7 @@ impl ProjectService {
                 }
                 p.fail(source.as_deref(), id, stage, &error);
                 if inventory {
+                    p.cursor.inventory_check = None;
                     p.cursor.failed_inventories.insert(index);
                 } else {
                     p.cursor.finish_checkout_source();
@@ -392,7 +468,7 @@ impl ProjectService {
                 p.cursor.stage.clear();
             }
         }
-        if inventory {
+        if inventory && p.cursor.inventory_check.is_none() {
             p.cursor.progress.inventories_processed += 1;
             p.cursor.next_checkout_source();
         }
@@ -479,21 +555,18 @@ impl ProjectService {
     }
     fn refresh_inventory(
         &self,
-        p: &Pending,
+        p: &mut Pending,
         physical: &Physical,
         budget: &mut Budget,
     ) -> Result<(), ProtocolError> {
-        let mut worktrees = parse_worktrees(&git(
-            physical,
-            &["worktree", "list", "--porcelain", "-z"],
-            budget,
-        )?)?;
+        let checkout_bytes = git(physical, &["worktree", "list", "--porcelain", "-z"], budget)?;
+        let mut worktrees = parse_worktrees(&checkout_bytes)?;
         if let Some(module) = &physical.module {
             for worktree in &mut worktrees {
                 module.canonicalize_main(&mut worktree.path)?;
             }
         }
-        let refs = parse_refs(&git(
+        let branch_bytes = git(
             physical,
             &[
                 "for-each-ref",
@@ -501,53 +574,91 @@ impl ProjectService {
                 "refs/heads/",
             ],
             budget,
-        )?)?;
-        if worktrees.len() > MAX_CHECKOUTS || refs.len() > MAX_REFS {
-            return Err(invalid("source inventory exceeds its fixed refresh bound"));
+        )?;
+        let refs = parse_refs(&branch_bytes)?;
+        // The two commands can straddle a commit. Never publish conflicting
+        // checkout and branch heads, even if a mismatched pair repeats.
+        let consistent = matching_heads(&refs, &worktrees)?;
+        if p.cursor.inventory_check.is_some()
+            || !consistent
+            || refs.len() + worktrees.len() > INVENTORY_CHECK_THRESHOLD
+        {
+            if !p
+                .cursor
+                .verify_inventory(physical, &branch_bytes, &checkout_bytes)?
+            {
+                return Ok(());
+            }
+            if !consistent {
+                return Err(invalid(INCOMPLETE_GIT));
+            }
         }
         let roots = self.root_inputs(&p.project)?;
         let now = timestamp();
         // Never attach an old clean status to a newly published Git head.
         self.database.transaction(|c|{
             let retained_data = crate::deployment_state::retained::paths(c)?;
-            let mut branch_ids=BTreeMap::new();
-            // A complete successful snapshot marks absent refs only for this physical clone.
-            c.execute("UPDATE project_branch_observations SET local_present=false,observed_at=$3 WHERE project_id=$1 AND physical_repository_id=$2",params![p.project,physical.id,now])?;
-            for branch in &refs {
-                let mut row=load_or_create_branch(c,&p.project,&physical.source,&branch.name,&now,&p.actor)?;
-                row.head=Some(branch.head.clone());row.upstream=branch.upstream.clone();row.local_present=true;row.revision+=1;
-                persist_branch(c,&p.project,&row,&now,&p.actor)?;
-                c.execute("INSERT INTO project_branch_observations(project_id,branch_id,physical_repository_id,head,upstream,local_present,observed_at) VALUES($1,$2,$3,$4,$5,true,$6) ON CONFLICT(project_id,branch_id,physical_repository_id) DO UPDATE SET head=excluded.head,upstream=excluded.upstream,local_present=true,observed_at=excluded.observed_at",params![p.project,row.branch_id,physical.id,branch.head,branch.upstream,now])?;
-                branch_ids.insert(branch.name.clone(),row.branch_id);
-            }
+            let branch_ids = branches::publish_local(c, p, physical, &refs, &now)?;
             let mut seen=BTreeSet::new();
+            let mut checkouts = checkouts::Checkouts::new(self, c, &p.project, &physical.id, &now, &p.actor)?;
+            let mut references = c.prepare(DEPLOYMENT_REFERENCES)?;
+            let mut identity = c.prepare(
+                "SELECT (SELECT worktree_id FROM project_checkouts WHERE project_id=$1 AND absolute_path=$2),
+                        (SELECT worktree_id FROM worktrees WHERE worktree_path=$2 AND repository_id=$3)"
+            )?;
             for worktree in &worktrees {
-                if worktree.bare{continue;}
-                let existing=c.query_row("SELECT worktree_id FROM project_checkouts WHERE project_id=$1 AND absolute_path=$2",params![p.project,worktree.path],|r|r.get::<_,String>(0)).optional()?;
-                let registered=c.query_row("SELECT worktree_id FROM worktrees WHERE worktree_path=$1 AND repository_id=$2",params![worktree.path,physical.id],|r|r.get::<_,String>(0)).optional()?;
-                let wid=registered.clone().or(existing.clone()).unwrap_or(new_id("missing").map_err(DatabaseError::Domain)?);
-                if let Some(old)=existing.as_deref() && old!=wid{rekey_project_checkout(c,&p.project,old,&wid,&now,&p.actor)?;}
-                seen.insert(wid.clone());
+                if worktree.bare { continue; }
+                let (existing, registered): (Option<String>, Option<String>) =
+                    identity.query_row(params![p.project,worktree.path,physical.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                let wid = match registered.as_ref().or(existing.as_ref()) {
+                    Some(id) => id.clone(),
+                    None => new_id("missing")?,
+                };
+                if let Some(old) = existing.as_deref() && old != wid {
+                    rekey_project_checkout(c, &p.project, old, &wid, &now, &p.actor)?;
+                }
+                if !seen.insert(wid.clone()) { return Err(conflict().into()); }
                 let (relative,kind)=display_path(&roots,&worktree.path);
-                let mut row=load_checkout(c,&p.project,&wid)?.unwrap_or_else(||empty_checkout(&wid,&physical.source,&worktree.path,relative.clone(),kind.clone(),if Path::new(&worktree.path)==physical.path {if physical.id==physical.source{"primary"}else{"clone"}}else{"worktree"}));
-                row.relative_path=relative;row.root_kind=kind;row.branch_name=worktree.branch.clone();row.branch_id=worktree.branch.as_ref().and_then(|name|branch_ids.get(name).cloned());row.head=worktree.head.clone();row.revision+=1;
-                row.registration_state=if registered.is_some(){"registered".into()}else{"unregistered".into()};
+                let current = checkouts.locked(&wid)?;
+                let mut row = current.clone().unwrap_or_else(|| {
+                    let role = if Path::new(&worktree.path) != physical.path {
+                        "worktree"
+                    } else if physical.id == physical.source {
+                        "primary"
+                    } else {
+                        "clone"
+                    };
+                    empty_checkout(&wid,&physical.source,&worktree.path,relative.clone(),kind.clone(),role)
+                });
+                if row.absolute_path.as_ref() != Some(&worktree.path) || row.repository_id != physical.source {
+                    return Err(conflict().into());
+                }
+                row.relative_path = relative;
+                row.root_kind = kind;
+                row.branch_name.clone_from(&worktree.branch);
+                row.branch_id = worktree.branch.as_ref().and_then(|name| branch_ids.get(name).cloned());
+                row.head.clone_from(&worktree.head);
+                row.revision += 1;
+                row.registration_state = if registered.is_some() { "registered" } else { "unregistered" }.into();
                 row.protection_reasons.clear();
-                row.dirty=None;
+                row.dirty = None;
                 row.protection_reasons.push("checkout has not been inspected".into());
-                if worktree.locked{row.protection_reasons.push("Git worktree is locked".into());}
-                if worktree.prunable{row.protection_reasons.push("Git reports a missing or prunable checkout".into());}
-                decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
-                if row.role=="primary"{row.protection_reasons.push("primary checkout".into());}
-                row.can_remove=false;
-                self.persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
-                if row.role=="primary"{c.execute("UPDATE project_sources SET primary_checkout_id=$3 WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source,wid])?;}
+                if worktree.locked { row.protection_reasons.push("Git worktree is locked".into()); }
+                if worktree.prunable { row.protection_reasons.push("Git reports a missing or prunable checkout".into()); }
+                decorate_deployment_checkout(&mut references, physical, &mut row, &retained_data)?;
+                let primary = row.role == "primary";
+                if primary { row.protection_reasons.push("primary checkout".into()); }
+                row.can_remove = false;
+                checkouts.save(row, current)?;
+                if primary {
+                    c.execute("UPDATE project_sources SET primary_checkout_id=$3 WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source,wid])?;
+                }
             }
             // Immutable deployment copies are ordinary directories and may
             // never appear in Git's worktree list. Their retained exact paths
             // are the authority; no synthetic build directory is inferred.
             let generations=c.prepare("SELECT DISTINCT g.path,g.commit_hash FROM generations g JOIN deployments d USING(deployment_id) WHERE d.repository_id=$1 ORDER BY g.path,g.commit_hash LIMIT 4097")?.query_map([&physical.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
-            if generations.len()>MAX_CHECKOUTS{return Err(invalid("deployment generation inventory exceeds its fixed refresh bound").into());}
+            if generations.len()>MAX_CHECKOUTS{return Err(invalid(GENERATIONS_LIMIT).into());}
             for (path,head) in generations {
                 if !Path::new(&path).is_absolute(){return Err(invalid("stored deployment generation path is not absolute").into());}
                 let prior=c.query_row("SELECT worktree_id,physical_repository_id FROM project_checkouts WHERE project_id=$1 AND absolute_path=$2",params![p.project,path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
@@ -555,23 +666,27 @@ impl ProjectService {
                 let wid=prior.map(|(id,_)|id).unwrap_or(new_id("generation").map_err(DatabaseError::Domain)?);
                 if seen.contains(&wid){continue;}
                 let (relative,kind)=display_path(&roots,&path);
-                let mut row=load_checkout(c,&p.project,&wid)?.unwrap_or_else(||empty_checkout(&wid,&physical.source,&path,relative.clone(),kind.clone(),"deployment"));
+                let current=checkouts.locked(&wid)?;
+                let mut row=current.clone().unwrap_or_else(||empty_checkout(&wid,&physical.source,&path,relative.clone(),kind.clone(),"deployment"));
                 row.relative_path=relative;row.root_kind=kind;row.head=Some(head);row.revision+=1;
-                decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
+                decorate_deployment_checkout(&mut references,physical,&mut row,&retained_data)?;
                 row.can_remove=false;
-                self.persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
+                checkouts.save(row, current)?;
                 seen.insert(wid);
             }
             // Preserve registered and metadata-only checkouts missing from Git's list.
-            let existing=c.prepare("SELECT worktree_id,record_json::text FROM project_checkouts WHERE project_id=$1 AND physical_repository_id=$2 LIMIT 4097")?.query_map(params![p.project,physical.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
-            for (wid,raw) in existing {
-                if seen.contains(&wid) { continue; }
-                let mut row:api::Checkout=from_json(&raw)?;
-                decorate_deployment_checkout(c,physical,&mut row,&retained_data)?;
+            let existing=c.prepare("SELECT worktree_id,record_json::text FROM project_checkouts WHERE project_id=$1 AND physical_repository_id=$2 AND NOT (worktree_id IN (SELECT jsonb_array_elements_text($3::jsonb))) ORDER BY worktree_id LIMIT 4097 FOR UPDATE")?.query_map(params![p.project,physical.id,json(&seen)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
+            if existing.len()>MAX_CHECKOUTS{return Err(invalid(HISTORY_LIMIT).into());}
+            for (id,raw) in existing {
+                let original:api::Checkout=from_json(&raw)?;
+                if original.worktree_id != id || original.repository_id != physical.source {return Err(conflict().into());}
+                let mut row = original.clone();
+                let current = Some(original);
+                decorate_deployment_checkout(&mut references,physical,&mut row,&retained_data)?;
                 row.protection_reasons.push(ABSENT_FROM_GIT.into());
                 row.can_remove=false;
                 row.revision+=1;
-                self.persist_checkout(c,&p.project,&physical.id,&row,&now,&p.actor)?;
+                checkouts.save(row, current)?;
             }
             c.execute("UPDATE project_sources SET refresh_state='local' WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source])?;
             observed(c,&p.project,&p.actor,&now)?;Ok(())
@@ -1093,15 +1208,14 @@ impl ProjectService {
             let now = timestamp();
             self.database.transaction(|c|{
                 let previous:u32=c.query_row("SELECT count(*) FROM project_remote_observations WHERE job_id=$1 AND repository_id=$2",params![p.id,source],|r|r.get(0))?;
-                if previous as usize+page.items.len()>MAX_REFS{return Err(invalid("remote branch inventory exceeds its fixed refresh bound").into());}
+                if previous as usize+page.items.len()>MAX_REMOTE_REFS{return Err(invalid(REMOTE_LIMIT).into());}
                 for item in &page.items {
                     let mut row=load_or_create_branch(c,&p.project,source,&item.name,&now,&p.actor)?;row.remote_present=Some(true);if !row.local_present{row.head=Some(item.head_sha.clone());}row.revision+=1;persist_branch(c,&p.project,&row,&now,&p.actor)?;
                     c.execute("UPDATE project_branches SET remote_head=$3 WHERE project_id=$1 AND branch_id=$2",params![p.project,row.branch_id,item.head_sha])?;
                     c.execute("INSERT INTO project_remote_observations(job_id,repository_id,branch_name,head,record_json) VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(job_id,repository_id,branch_name) DO UPDATE SET head=excluded.head,record_json=excluded.record_json",params![p.id,source,item.name,item.head_sha,json(&row)?])?;
                 }
                 if page.complete {
-                    let absent=c.prepare("SELECT record_json::text FROM project_branches b WHERE project_id=$1 AND repository_id=$2 AND NOT EXISTS(SELECT 1 FROM project_remote_observations o WHERE o.job_id=$3 AND o.repository_id=b.repository_id AND o.branch_name=b.branch_name) LIMIT 4097")?.query_map(params![p.project,source,p.id],|r|r.get::<_,String>(0))?.collect::<crate::database::Result<Vec<_>>>()?;
-                    for raw in absent{let mut row:api::Branch=from_json(&raw)?;row.remote_present=Some(false);row.revision+=1;persist_branch(c,&p.project,&row,&now,&p.actor)?;}
+                    branches::mark_remote_absent(c, p, source, &now)?;
                     c.execute("UPDATE project_sources SET refresh_state='fresh',github_observation_job_id=$3,github_observation_state='fresh',github_observation_last_success=$4,github_observation_url=$5 WHERE project_id=$1 AND repository_id=$2",params![p.project,source,p.id,now,url])?;
                 }
                 observed(c,&p.project,&p.actor,&now)
@@ -1524,7 +1638,11 @@ fn git_with_limit(
         std::io::ErrorKind::TimedOut => {
             ProtocolError::new(ErrorCode::Busy, "Git observation timed out")
         }
-        std::io::ErrorKind::InvalidData => invalid("Git observation exceeds its output limit"),
+        std::io::ErrorKind::InvalidData => invalid(match args.first().copied() {
+            Some("worktree") => WORKTREE_BYTES_LIMIT,
+            Some("for-each-ref") => REF_BYTES_LIMIT,
+            _ => "Git observation exceeds its output limit",
+        }),
         _ => ProtocolError::new(ErrorCode::InternalError, "Git observation unavailable"),
     })?;
     if !output.status.success() {
@@ -1539,6 +1657,12 @@ fn git_with_limit(
             ErrorCode::InternalError,
             "Git observation failed; previous snapshot retained",
         ));
+    }
+    // Git can skip a broken reference, warn on stderr and still exit zero.
+    if matches!(args.first().copied(), Some("for-each-ref" | "worktree"))
+        && !output.stderr.is_empty()
+    {
+        return Err(invalid(INCOMPLETE_GIT));
     }
     Ok(output.stdout)
 }
@@ -1586,12 +1710,51 @@ fn checkout_dirty(row: &api::Checkout, status: &[u8]) -> Result<bool, ProtocolEr
     Ok(dirty)
 }
 
+// Worktree and branch listings come from distinct commands. An unborn
+// branch has a zero HEAD and no ref. Detached copies have no local branch.
+fn matching_heads(refs: &[LocalBranch], worktrees: &[Worktree]) -> Result<bool, ProtocolError> {
+    let heads: BTreeMap<_, _> = refs
+        .iter()
+        .map(|b| (b.name.as_str(), b.head.as_str()))
+        .collect();
+    if heads.len() != refs.len() {
+        return Err(invalid(INCOMPLETE_GIT));
+    }
+    Ok(worktrees.iter().all(|worktree| {
+        let Some(name) = worktree.branch.as_deref() else {
+            return true;
+        };
+        let Some(head) = worktree.head.as_deref() else {
+            return false;
+        };
+        match heads.get(name) {
+            Some(observed) => *observed == head,
+            None => head.bytes().all(|b| b == b'0'),
+        }
+    }))
+}
+
 fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
+    if !bytes.ends_with(&[0, 0]) {
+        return Err(invalid(INCOMPLETE_GIT));
+    }
     let mut rows = Vec::new();
     let mut current = Worktree::default();
+    let mut detached = false;
     for field in bytes.split(|b| *b == 0) {
         if field.is_empty() {
             if !current.path.is_empty() {
+                if current.bare {
+                    if current.head.is_some() || current.branch.is_some() || detached {
+                        return Err(invalid(INCOMPLETE_GIT));
+                    }
+                } else if current.head.is_none() || current.branch.is_some() == detached {
+                    return Err(invalid(INCOMPLETE_GIT));
+                }
+                detached = false;
+                if rows.len() == MAX_CHECKOUTS {
+                    return Err(invalid(WORKTREE_LIMIT));
+                }
                 rows.push(std::mem::take(&mut current));
             }
             continue;
@@ -1600,18 +1763,29 @@ fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
             .map_err(|_| invalid("Git checkout paths must be valid UTF-8"))?;
         if let Some(path) = field.strip_prefix("worktree ") {
             if !current.path.is_empty() {
-                rows.push(std::mem::take(&mut current));
+                return Err(invalid(INCOMPLETE_GIT));
             }
             if !Path::new(path).is_absolute() || path.len() > 4096 {
                 return Err(invalid("Git checkout path is invalid"));
             }
             current.path = path.into();
+        } else if current.path.is_empty() {
+            return Err(invalid(INCOMPLETE_GIT));
         } else if let Some(head) = field.strip_prefix("HEAD ") {
-            if valid_sha(head) {
-                current.head = Some(head.into());
+            if !valid_sha(head) || current.head.is_some() {
+                return Err(invalid(INCOMPLETE_GIT));
             }
+            current.head = Some(head.into());
         } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+            if branch.is_empty() || current.branch.is_some() {
+                return Err(invalid(INCOMPLETE_GIT));
+            }
             current.branch = Some(branch.into());
+        } else if field == "detached" {
+            if detached {
+                return Err(invalid(INCOMPLETE_GIT));
+            }
+            detached = true;
         } else if field == "locked" || field.starts_with("locked ") {
             current.locked = true;
         } else if field == "prunable" || field.starts_with("prunable ") {
@@ -1620,8 +1794,8 @@ fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
             current.bare = true;
         }
     }
-    if !current.path.is_empty() {
-        rows.push(current);
+    if rows.iter().map(|w| &w.path).collect::<BTreeSet<_>>().len() != rows.len() {
+        return Err(invalid(INCOMPLETE_GIT));
     }
     if rows.is_empty() {
         return Err(invalid("Git returned no complete checkout inventory"));
@@ -1629,15 +1803,21 @@ fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
     Ok(rows)
 }
 fn parse_refs(bytes: &[u8]) -> Result<Vec<LocalBranch>, ProtocolError> {
+    if !bytes.is_empty() && !bytes.ends_with(&[0, b'\n']) {
+        return Err(invalid(INCOMPLETE_GIT));
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("Git refs are not valid UTF-8"))?;
     let mut result = Vec::new();
-    for line in text.split('\n').filter(|l| !l.is_empty()) {
+    for line in text.split_terminator('\n') {
         let fields = line.split('\0').collect::<Vec<_>>();
         if fields.len() != 4 || !fields[3].is_empty() {
             return Err(invalid("Git branch observation is malformed"));
         }
+        if result.len() == MAX_LOCAL_REFS {
+            return Err(invalid(LOCAL_LIMIT));
+        }
         let Some(name) = fields[0].strip_prefix("refs/heads/") else {
-            continue;
+            return Err(invalid(INCOMPLETE_GIT));
         };
         if name.is_empty() || name.len() > 512 || !valid_sha(fields[1]) {
             return Err(invalid("Git branch observation is invalid"));
@@ -1720,96 +1900,12 @@ pub(super) fn persist_branch(
         if row.merge_proof.as_ref().is_none_or(|proof|Some(&proof.head_sha)!=row.head.as_ref()){row.lifecycle=current.lifecycle.clone();}
         previous=Some((current.revision,current.lifecycle));
     }
-    if row
-        .merge_proof
-        .as_ref()
-        .is_some_and(|proof| Some(&proof.head_sha) != row.head.as_ref())
-    {
-        row.merge_proof = None;
-        if matches!(row.lifecycle.as_str(), "merged" | "retired") {
-            row.lifecycle = "unreviewed".into();
-        }
-    }
-    if row
-        .pr
-        .as_ref()
-        .is_some_and(|pr| Some(&pr.head_sha) != row.head.as_ref())
-    {
-        row.pr = None;
-    }
+    branches::reconcile_head(&mut row);
     if let Some((revision, lifecycle)) = previous {
         row.revision = revision.saturating_add(u32::from(row.lifecycle != lifecycle));
     }
     c.execute("UPDATE project_branches SET head=$3,local_present=$4,remote_present=$5,lifecycle=$6,revision=$7,record_json=$8::jsonb,observed_at=$9,updated_at=$9,updated_by=$10 WHERE project_id=$1 AND branch_id=$2",params![project,row.branch_id,row.head,row.local_present,row.remote_present,row.lifecycle,row.revision,json(&row)?,now,actor])?;
     Ok(())
-}
-fn load_checkout(
-    c: &Connection,
-    project: &str,
-    id: &str,
-) -> Result<Option<api::Checkout>, DatabaseError> {
-    let raw=c.query_row("SELECT record_json::text FROM project_checkouts WHERE project_id=$1 AND worktree_id=$2 FOR UPDATE",params![project,id],|r|r.get::<_,String>(0)).optional()?;
-    raw.as_deref().map(from_json).transpose()
-}
-impl ProjectService {
-    pub(super) fn persist_checkout(
-        &self,
-        c: &Connection,
-        project: &str,
-        physical: &str,
-        row: &api::Checkout,
-        now: &str,
-        actor: &str,
-    ) -> Result<(), DatabaseError> {
-        let mut row = row.clone();
-        let reserved = row
-            .absolute_path
-            .as_deref()
-            .is_some_and(|p| self.installer_path(Path::new(p)));
-        if reserved {
-            row.can_remove = false;
-            if row.role != "primary" {
-                row.role = "deployment".into();
-            }
-            row.protection_reasons.push(installer::HOLD.into());
-        }
-        // Historical rows are carried forward across passes. Drop repeated
-        // reasons from previous scans while preserving every distinct hold.
-        let mut reasons = BTreeSet::new();
-        row.protection_reasons.retain(|r| reasons.insert(r.clone()));
-        if let Some(current) = load_checkout(c, project, &row.worktree_id)? {
-            row.intent = current.intent;
-            row.outcome = current.outcome;
-            row.owner = current.owner;
-            row.next_action = current.next_action;
-            row.task_id = current.task_id;
-            if !row.immutable_generation {
-                row.lifecycle = current.lifecycle.clone();
-            }
-            if current.role == "primary"
-                || (row.role != "deployment" && current.role != "deployment")
-            {
-                row.role = current.role.clone();
-            }
-            row.revision = current.revision.saturating_add(u32::from(
-                row.role != current.role || row.lifecycle != current.lifecycle,
-            ));
-        }
-        let protected = if row.role == "primary" {
-            Some("primary")
-        } else if reserved
-            || row
-                .deployment_references
-                .iter()
-                .any(|r| r.kind != "historical")
-        {
-            Some("deployment")
-        } else {
-            None
-        };
-        c.execute("INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,protected_role,branch_id,branch_name,head,dirty,exists_on_disk,lifecycle,revision,record_json,observed_at,updated_at,updated_by,registration_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$16,$17,$18) ON CONFLICT(project_id,worktree_id) DO UPDATE SET role=excluded.role,protected_role=excluded.protected_role,branch_id=excluded.branch_id,branch_name=excluded.branch_name,head=excluded.head,dirty=excluded.dirty,exists_on_disk=excluded.exists_on_disk,lifecycle=excluded.lifecycle,revision=excluded.revision,record_json=excluded.record_json,observed_at=excluded.observed_at,updated_at=excluded.updated_at,updated_by=excluded.updated_by,registration_state=excluded.registration_state",params![project,row.worktree_id,row.repository_id,physical,row.absolute_path,row.role,protected,row.branch_id,row.branch_name,row.head,row.dirty,row.exists,row.lifecycle,row.revision,json(&row)?,now,actor,row.registration_state])?;
-        Ok(())
-    }
 }
 fn remote_call<T>(
     runtime: &tokio::runtime::Runtime,
@@ -1872,15 +1968,21 @@ fn verify_checkout_common(
     }
     Ok(())
 }
-pub(crate) fn checkout_deployment_references(
-    c: &Connection,
-    physical: &str,
-    path: &str,
-) -> Result<Vec<api::DeploymentReference>, DatabaseError> {
-    c.prepare("SELECT deployment_id,name,number,kind,state FROM (SELECT d.deployment_id,d.name,NULL::bigint AS number,'source'::text AS kind,d.state FROM deployments d JOIN worktrees w ON w.worktree_id=d.worktree_id WHERE d.repository_id=$1 AND w.worktree_path=$2 AND d.state NOT IN('removed','retired') UNION ALL SELECT d.deployment_id,d.name,g.number,CASE WHEN g.number=d.current_generation THEN 'current' WHEN g.number=d.previous_generation THEN 'rollback' ELSE 'historical' END,g.state FROM generations g JOIN deployments d USING(deployment_id) WHERE d.repository_id=$1 AND g.path=$2 UNION ALL SELECT d.deployment_id,d.name,o.number,CASE WHEN o.number=d.current_generation THEN 'current_source' ELSE 'rollback_source' END,d.state FROM generation_source_origins o JOIN deployments d USING(deployment_id) WHERE d.repository_id=$1 AND o.path=$2 AND o.number IN(d.current_generation,d.previous_generation) AND d.state NOT IN('removed','retired')) refs ORDER BY CASE kind WHEN 'current' THEN 0 WHEN 'rollback' THEN 1 WHEN 'source' THEN 2 WHEN 'current_source' THEN 3 WHEN 'rollback_source' THEN 4 ELSE 5 END,deployment_id,number LIMIT 65")?.query_map(params![physical,path],|r|Ok(api::DeploymentReference{deployment_id:r.get(0)?,name:r.get(1)?,generation:r.get(2)?,kind:r.get(3)?,state:r.get(4)?}))?.collect::<crate::database::Result<Vec<_>>>().map_err(DatabaseError::from)
-}
+const DEPLOYMENT_REFERENCES: &str = r#"
+    SELECT deployment_id,name,number,kind,state FROM (SELECT d.deployment_id,d.name,NULL::bigint AS number,'source'::text AS kind,d.state FROM deployments d JOIN worktrees w ON w.worktree_id=d.worktree_id
+    WHERE d.repository_id=$1 AND w.worktree_path=$2 AND d.state NOT IN('removed','retired')
+    UNION ALL
+    SELECT d.deployment_id,d.name,g.number,
+        CASE WHEN g.number=d.current_generation THEN 'current' WHEN g.number=d.previous_generation THEN 'rollback' ELSE 'historical' END,g.state FROM generations g JOIN deployments d USING(deployment_id)
+    WHERE d.repository_id=$1 AND g.path=$2
+    UNION ALL
+    SELECT d.deployment_id,d.name,o.number,
+        CASE WHEN o.number=d.current_generation THEN 'current_source' ELSE 'rollback_source' END,d.state FROM generation_source_origins o JOIN deployments d USING(deployment_id)
+    WHERE d.repository_id=$1 AND o.path=$2 AND o.number IN(d.current_generation,d.previous_generation) AND d.state NOT IN('removed','retired')) refs
+    ORDER BY CASE kind WHEN 'current' THEN 0 WHEN 'rollback' THEN 1 WHEN 'source' THEN 2 WHEN 'current_source' THEN 3 WHEN 'rollback_source' THEN 4 ELSE 5 END,deployment_id,number LIMIT 65"#;
+
 fn decorate_deployment_checkout(
-    c: &Connection,
+    references: &mut crate::database::Statement<'_>,
     physical: &Physical,
     row: &mut api::Checkout,
     retained_data: &BTreeSet<PathBuf>,
@@ -1889,7 +1991,17 @@ fn decorate_deployment_checkout(
         .absolute_path
         .as_deref()
         .ok_or_else(|| DatabaseError::Domain(invalid("checkout path is unavailable")))?;
-    let mut refs = checkout_deployment_references(c, &physical.id, path)?;
+    let mut refs = references
+        .query_map(params![physical.id, path], |r| {
+            Ok(api::DeploymentReference {
+                deployment_id: r.get(0)?,
+                name: r.get(1)?,
+                generation: r.get(2)?,
+                kind: r.get(3)?,
+                state: r.get(4)?,
+            })
+        })?
+        .collect::<crate::database::Result<Vec<_>>>()?;
     row.immutable_generation = row.role != "primary"
         && !refs.iter().any(|r| r.kind == "source")
         && refs
