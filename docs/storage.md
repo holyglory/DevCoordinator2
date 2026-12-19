@@ -521,6 +521,15 @@ Storage protection and active leases, required release/review evidence and open
 feedback references prevent expiry. Manual evidence removal uses that same
 retention engine and leaves a compact cleanup receipt.
 
+For a checkout with declared test output, keep the controller's recorded
+start and finish for age and history checks. Verify that execution falls
+within that interval and check times fall within execution. The same
+distinction applies to separately reviewed scratch directories and expired
+database descriptors. Only the existing interrupted database cleanup case
+can use an unfinished snapshot here. It still needs its exact independent
+review, proof of absence and explicit loss approval. A timing match alone
+never authorizes removal.
+
 Receipts distinguish removed, blocked and partly removed items. A persisted
 intent allows the daemon to reconcile exact absence after a restart without
 deleting a replacement. Space readings report what was actually observed on

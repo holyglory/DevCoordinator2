@@ -247,6 +247,9 @@ replacement also apply. A retry alone cannot replace active work.
 
 Both successful paths keep the old evidence and return diagnostic results.
 Release readiness requires a fresh complete passing release graph.
+A duplicate record for the requested run makes its origin ambiguous. The
+service refuses the retry before replacing an active run. An unrelated old
+receipt cannot supply the origin or hide the selected record.
 Missing or corrupt evidence cannot establish a valid selection. Inspect
 `test.history` for `retry_origin_invalid` or `retry_selection_invalid` and
 compare the original request with the current configuration. A failed
@@ -321,6 +324,13 @@ summary.json fields (result schema 2; schema 1 is not read or translated):
 `stderr_bytes_observed`, `caller_uid`, `client`, `check_report_ref`, and
 `log_catalog_ref`. Retained-byte and truncation compatibility fields are not
 accepted; complete per-leaf metadata lives in the log catalogue.
+
+The summary and its history row record the controller's admission and
+finalization times. The executor timestamps in `check-report.json` describe
+the work inside that interval. The two starts or finishes can fall in
+different seconds. A retained report must agree with the plan and the
+controller on the run, test, selection, proof and tier. Keep each original
+timestamp when reviewing evidence.
 When a check declares `coordinator-json`, the summary also carries
 `failed_diagnostics`, native execution state, and cleanup status. A nonzero
 diagnostic count is terminal failure even if the reporting command exits zero.

@@ -4659,8 +4659,8 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     terminal_status(
         &mut summary,
         TestStatus::Passed,
-        "2026-09-01T00:00:01Z".into(),
-        1.0,
+        "2026-09-01T00:00:05Z".into(),
+        5.0,
         Some(0),
         None,
     );
@@ -4701,14 +4701,14 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     let report = serde_json::json!({
         "schema":2, "run_id":summary.run_id, "test":summary.test, "proof":"complete",
         "requested_tier":"release", "readiness_eligible":true, "selection":[], "status":"passed",
-        "started_at":summary.started_at, "finished_at":summary.finished_at, "duration_seconds":1.0,
+        "started_at":"2026-09-01T00:00:02Z", "finished_at":"2026-09-01T00:00:03Z", "duration_seconds":1.0,
         "source_digest":declared_plan.source_digest, "config_digest":declared_plan.config_digest,
         "source_changed":false,"capacity":devcoordinator2_executor_protocol::CapacityReport::default(),
         "counts":{"pending":0,"running":0,"reused":0,"passed":1,"failed":0,"timed_out":0,
                   "invalidated":0,"not_meaningful":0,"cancelled":0,"unsafe":0},
         "failure_index":[], "failure_index_truncated":false,
         "checks":[{"name":"live-summary","tier":"release","role":"work","status":"passed",
-          "started_at":summary.started_at,"finished_at":summary.finished_at,"duration_seconds":1.0,
+          "started_at":"2026-09-01T00:00:02Z","finished_at":"2026-09-01T00:00:03Z","duration_seconds":1.0,
           "exit":{"code":0,"signal":null},"artifacts":[{"path":".devcoordinator/test/current/artifacts/output.txt",
           "size":payload.len(),"sha256":crate::storage::hash(payload)}],
           "retained_artifacts":[],"streams":[],"case_count":0,"cases":[],"cases_truncated":false}]
@@ -4750,6 +4750,53 @@ fn aged_terminal_current_directories_are_retired_with_their_checkout() {
     store
         .write_summary(&held, &summary, actor.uid, actor.gid)
         .unwrap();
+
+    // A legacy run may lack retry evidence. When present it must agree
+    // with this exact run, including an interrupted executor snapshot.
+    let actual = store.read_report(&held).unwrap().unwrap();
+    store
+        .record_evidence(
+            worktree,
+            &actual,
+            &summary.status,
+            None,
+            actor.uid,
+            actor.gid,
+        )
+        .unwrap();
+    let receipt_file = current.parent().unwrap().join("evidence.json");
+    let exact = fs::read(&receipt_file).unwrap();
+    let mut receipts: serde_json::Value = serde_json::from_slice(&exact).unwrap();
+    let rows = receipts["runs"].as_array_mut().unwrap();
+    assert_eq!(rows.len(), 1);
+    rows.push(rows[0].clone());
+    fs::write(&receipt_file, serde_json::to_vec(&receipts).unwrap()).unwrap();
+    assert_protected("ambiguous retry receipt");
+    receipts["runs"].as_array_mut().unwrap().pop();
+    receipts["runs"][0]["case_selection"] = serde_json::json!({"different": ["case"]});
+    fs::write(&receipt_file, serde_json::to_vec(&receipts).unwrap()).unwrap();
+    assert_protected("different case selection");
+    fs::write(&receipt_file, exact).unwrap();
+
+    let report_file = current.join("check-report.json");
+    for (key, value) in [
+        ("/started_at", "2026-09-01T00:00:04Z"),
+        ("/finished_at", "2026-09-01T00:00:06Z"),
+        ("/checks/0/started_at", "2026-09-01T00:00:01Z"),
+        ("/checks/0/finished_at", "2026-09-01T00:00:04Z"),
+        ("/checks/0/started_at", "2026-09-01T00:00:03Z"),
+        ("/checks/0/finished_at", "2026-09-01T00:00:03+00:00"),
+        ("/checks/0/name", "unknown"),
+    ] {
+        let mut changed = report.clone();
+        *changed.pointer_mut(key).unwrap() = value.into();
+        if key == "/checks/0/started_at" && value.ends_with("03Z") {
+            changed["checks"][0]["finished_at"] = "2026-09-01T00:00:02Z".into();
+        }
+        fs::write(&report_file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert_protected("mismatched check or time");
+    }
+    fs::write(&report_file, serde_json::to_vec(&report).unwrap()).unwrap();
 
     // A previous test's plan in another checkout is not this checkout's run.
     let mut wrong = declared_plan.clone();

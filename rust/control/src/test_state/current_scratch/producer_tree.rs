@@ -158,12 +158,7 @@ fn source_matches(
                 .join(".devcoordinator/test/logs/runs")
                 .join(&review.run_id)
         || report.source_changed
-        || report.run_id != plan.run_id
-        || report.test != plan.test
-        || report.source_digest != plan.source_digest
-        || report.config_digest != plan.config_digest
-        || report.started_at != summary.started_at
-        || report.finished_at != summary.finished_at
+        || !crate::test_state::terminal_report::matches(&plan, summary, &report)
         || !matches!(
             (&report.status, &summary.status),
             (RunStatus::Passed, TestStatus::Passed) | (RunStatus::Failed, TestStatus::Failed)

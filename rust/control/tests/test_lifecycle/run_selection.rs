@@ -511,10 +511,13 @@ fn corrupt_retry_receipts_cannot_authorize_fresh_execution_or_replacement() {
     let original = std::fs::read(&path).unwrap();
     let baseline: Value = serde_json::from_slice(&original).unwrap();
     assert_eq!(baseline["runs"][0]["run_id"], origin.run_id);
-    for field in ["source_digest", "config_digest", "checks"] {
+    for field in ["source_digest", "config_digest", "checks", "duplicate-run"] {
         let mut damaged = baseline.clone();
         let receipt = &mut damaged["runs"][0];
-        if field == "checks" {
+        if field == "duplicate-run" {
+            let duplicate = receipt.clone();
+            damaged["runs"].as_array_mut().unwrap().push(duplicate);
+        } else if field == "checks" {
             let duplicate = receipt["checks"][0].clone();
             receipt["checks"].as_array_mut().unwrap().push(duplicate);
         } else {

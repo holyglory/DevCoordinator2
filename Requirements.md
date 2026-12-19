@@ -288,6 +288,14 @@ not contradict them.
   client declaration or repository setting cannot grant an exception.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
+- **REQ-TEST-30** (2026-12-19) Keep controller admission and finalization
+  separate from executor start and finish. When verifying retained runs for
+  relocation or cleanup, require matching identities and an ordered execution
+  interval inside the recorded controller interval. Check times must agree
+  with that execution. A reviewed interrupted run may retain an unfinished
+  report only under its existing specific exception. Reject ambiguous records
+  before using one run as evidence for recovery, replacement or removal.
+  Preserve independent ownership, live use, retention and loss checks.
 
 ## Direct execution (REQ-EXECUTION)
 

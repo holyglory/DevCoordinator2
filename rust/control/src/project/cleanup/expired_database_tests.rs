@@ -199,8 +199,8 @@ fn exercise_disposal(interrupted: bool) {
         } else {
             TestStatus::Passed
         },
-        "2026-09-01T00:00:02Z".into(),
-        2.0,
+        "2026-09-01T00:00:05Z".into(),
+        5.0,
         Some(0),
         None,
     );
@@ -235,8 +235,8 @@ fn exercise_disposal(interrupted: bool) {
         json!({
             "name":name, "tier":"release", "role":"work", "fingerprint":"f".repeat(64),
             "cache_inputs":[], "status":if running {"running"}else{"passed"},
-            "failed_diagnostics":0, "started_at":summary.started_at,
-            "finished_at":if running {None}else{summary.finished_at.as_ref()},
+            "failed_diagnostics":0, "started_at":"2026-09-01T00:00:01Z",
+            "finished_at":if running {None}else{Some("2026-09-01T00:00:03Z")},
             "duration_seconds":1.0, "exit":{"code":if running {None}else{Some(0)},"signal":null},
             "artifacts":[], "retained_artifacts":[], "streams":[], "case_count":0,
             "cases":[], "cases_truncated":false
@@ -246,7 +246,7 @@ fn exercise_disposal(interrupted: bool) {
     let report = json!({
         "schema":2, "run_id":run, "test":"all", "proof":"complete", "requested_tier":"release",
         "readiness_eligible":true, "selection":[], "status":if interrupted {"running"}else{"passed"},
-        "started_at":summary.started_at, "finished_at":if interrupted {None}else{summary.finished_at.as_ref()},
+        "started_at":"2026-09-01T00:00:01Z", "finished_at":if interrupted {None}else{Some("2026-09-01T00:00:03Z")},
         "duration_seconds":2.0,"source_digest":plan.source_digest,"config_digest":plan.config_digest,
         "source_changed":false,"capacity":devcoordinator2_executor_protocol::CapacityReport::default(),
         "counts":{"pending":0, "running":count_running, "reused":0, "passed":2-count_running,
@@ -391,6 +391,46 @@ fn exercise_disposal(interrupted: bool) {
         witness["reviewed_v8_cache"] = cache.witness();
         record(&witness);
     }
+    let report_file = base.join("check-report.json");
+    let original = fs::read(&report_file).unwrap();
+    let mut changed = report.clone();
+    changed["started_at"] = "2026-08-31T23:59:59Z".into();
+    fs::write(&report_file, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let mut other = witness.clone();
+    other["terminal_report_sha256"] = hash_file("check-report.json").into();
+    record(&other);
+    assert!(
+        protected(&review()),
+        "even a reviewed executor cannot predate its controller"
+    );
+    fs::write(&report_file, original).unwrap();
+    record(&witness);
+    // A legacy run may lack retry evidence. When present it must agree
+    // with this exact run, including an interrupted executor snapshot.
+    let actual = store.read_report(&opened).unwrap().unwrap();
+    store
+        .record_evidence(
+            worktree,
+            &actual,
+            &summary.status,
+            None,
+            actor.uid,
+            actor.gid,
+        )
+        .unwrap();
+    let receipt_file = base.parent().unwrap().join("evidence.json");
+    let exact = fs::read(&receipt_file).unwrap();
+    let mut receipts: serde_json::Value = serde_json::from_slice(&exact).unwrap();
+    let rows = receipts["runs"].as_array_mut().unwrap();
+    assert_eq!(rows.len(), 1);
+    rows.push(rows[0].clone());
+    fs::write(&receipt_file, serde_json::to_vec(&receipts).unwrap()).unwrap();
+    assert!(protected(&review()), "ambiguous retry receipt");
+    receipts["runs"].as_array_mut().unwrap().pop();
+    receipts["runs"][0]["case_selection"] = serde_json::json!({"different": ["case"]});
+    fs::write(&receipt_file, serde_json::to_vec(&receipts).unwrap()).unwrap();
+    assert!(protected(&review()), "different case selection");
+    fs::write(&receipt_file, exact).unwrap();
     let qualified = review();
     assert!(qualified.blockers.is_empty(), "{:?}", qualified.blockers);
     assert!(qualified.requires_approval && !qualified.ready);

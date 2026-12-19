@@ -132,12 +132,8 @@ impl HostBackend {
         // Both the producer's declaration and its matching run receipt are required;
         // the descriptor-bound filesystem walk checks the actual bytes and owner.
         if let Ok(Some(report)) = store.read_report(&current)
-            && report.run_id == summary.run_id
-            && report.test == summary.test
-            && report.source_digest == plan.source_digest
-            && report.config_digest == plan.config_digest
-            && report.started_at == summary.started_at
-            && report.finished_at == summary.finished_at
+            && crate::test_state::terminal_report::matches(&plan, &summary, &report)
+            && crate::test_state::terminal_report::receipts_consistent(&retries, &summary, &report)
             && matches!(
                 (&report.status, &summary.status),
                 (

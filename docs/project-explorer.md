@@ -535,7 +535,13 @@ unresolved private Git administration. The move preserves its original ID,
 uninspected status, complete bytes, modes and inodes, and records its path alias
 in the same transaction as the parent. It does not turn that record into a
 current Git checkout. Live readers, sockets, pipes, links, mounts, changed data
-and ambiguous or missing receipts remain protected. This narrow classification
+and ambiguous or missing receipts remain protected. The controller history
+must match its summary exactly on start and finish. The executor can start
+later and finish earlier. Its report and checks must fit those boundaries,
+identify the planned work and agree with the retained result. Keep the
+original data if either order or identity cannot be verified.
+
+This narrow classification
 supports up to 64 MiB and 16,384 ordinary entries; larger data remains intact
 and refused. It applies only to an inode-preserving parent rename, with no new
 cross-device retirement or bind-retarget permission. Existing receipts cannot

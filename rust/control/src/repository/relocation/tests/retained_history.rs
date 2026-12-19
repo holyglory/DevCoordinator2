@@ -6,6 +6,14 @@ use crate::systemd::SystemdControl;
 
 /// Submit only an isolated test-world declaration and wait for its native run and log finalization.
 pub(super) fn run_fixture_test(world: &World, nested: &Path) {
+    run_with_clock(
+        world,
+        nested,
+        std::sync::Arc::new(crate::platform::HostClock),
+    );
+}
+
+fn run_with_clock(world: &World, nested: &Path, clock: std::sync::Arc<dyn crate::platform::Clock>) {
     let configuration = super::deployment_journey::config(world);
     let capacity = crate::capacity::CapacityBroker::new(
         world.database.clone(),
@@ -22,7 +30,7 @@ pub(super) fn run_fixture_test(world: &World, nested: &Path) {
         world.registry.clone(),
         capacity,
         crate::test_logs::TestLogService::new(world.database.clone(), world.registry.clone()),
-        std::sync::Arc::new(crate::platform::HostClock),
+        clock,
     )
     .unwrap();
     struct Cleanup {
@@ -106,7 +114,28 @@ fn retain_terminal_run(world: &World, nested: &Path) -> RegisteredRepository {
         nested.join(".devcoordinator.toml"),
         "schema=2\n[[test.quick.check]]\nname='proof'\ntier='development'\ncommand=['/usr/bin/true']\n",
     );
-    run_fixture_test(world, nested);
+    // Real admission precedes execution and finalization follows it. Force
+    // both boundaries across a second without sleeping or editing receipts.
+    struct ControllerClock(PathBuf);
+    impl crate::platform::Clock for ControllerClock {
+        fn now_utc(&self) -> time::OffsetDateTime {
+            let offset = if self.0.exists() { 2 } else { -2 };
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(offset)
+        }
+    }
+    let report_path = nested.join(".devcoordinator/test/current/check-report.json");
+    run_with_clock(
+        world,
+        nested,
+        std::sync::Arc::new(ControllerClock(report_path)),
+    );
+    let store = crate::test_state::TestRunStore;
+    let summary = store.read_current_summary(nested).unwrap().unwrap();
+    let current = store.open_current(nested).unwrap().unwrap();
+    let report = store.read_report(&current).unwrap().unwrap();
+    assert!(summary.started_at < report.started_at);
+    assert!(report.finished_at.is_some() && report.finished_at < summary.finished_at);
+    drop(current);
     let retained = world._temporary.path().join("saved-terminal-data");
     std::fs::create_dir(&retained).unwrap();
     own(&retained);
@@ -252,6 +281,68 @@ fn real_parent_move_preserves_uninspected_terminal_history_without_inventing_a_c
     write_owned(&summary_file, serde_json::to_vec(&running).unwrap());
     refuse("active test summary");
     write_owned(&summary_file, &original_summary);
+    let report_path = current.join("check-report.json");
+    let bytes = std::fs::read(&report_path).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (key, value, reason) in [
+        (
+            "/started_at",
+            "1970-01-01T00:00:00Z",
+            "executor before admission",
+        ),
+        (
+            "/finished_at",
+            "9999-12-31T23:59:59Z",
+            "executor after finalization",
+        ),
+        ("/started_at", "not a time", "unparseable executor time"),
+        (
+            "/finished_at",
+            "2026-02-29T00:00:00Z",
+            "impossible executor date",
+        ),
+        ("/test", "wrong", "report for another test"),
+        ("/checks/0/name", "foreign", "substituted check"),
+        (
+            "/checks/0/started_at",
+            "1970-01-01T00:00:00Z",
+            "check before execution",
+        ),
+        (
+            "/checks/0/finished_at",
+            "9999-12-31T23:59:59Z",
+            "check after execution",
+        ),
+    ] {
+        let mut changed = report.clone();
+        *changed.pointer_mut(key).unwrap() = value.into();
+        write_owned(&report_path, serde_json::to_vec(&changed).unwrap());
+        refuse(reason);
+    }
+    write_owned(&report_path, bytes);
+    for name in ["history.json", "evidence.json"] {
+        let path = current.parent().unwrap().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut duplicate = original.clone();
+        let rows = duplicate["runs"].as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        write_owned(&path, serde_json::to_vec(&duplicate).unwrap());
+        refuse("ambiguous receipt");
+        let mut changed = original;
+        if name == "history.json" {
+            changed["runs"][0]["started_at"] = report["started_at"].clone();
+        } else {
+            let mut mismatched = changed.clone();
+            mismatched["runs"][0]["source_changed"] = true.into();
+            write_owned(&path, serde_json::to_vec(&mismatched).unwrap());
+            refuse("different source change flag");
+            changed["runs"][0]["checks"][0]["name"] = "foreign".into();
+        }
+        write_owned(&path, serde_json::to_vec(&changed).unwrap());
+        refuse("receipt does not match the controller and executor");
+        write_owned(&path, bytes);
+    }
     let plan_file = current.join("check-plan.json");
     let original_plan = std::fs::read(&plan_file).unwrap();
     let mut forged: serde_json::Value = serde_json::from_slice(&original_plan).unwrap();

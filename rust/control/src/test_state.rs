@@ -13,14 +13,15 @@ use devcoordinator2_api::results::{
 };
 use devcoordinator2_api::test_containers::TestContainerRecord;
 use devcoordinator2_executor_protocol::{
-    ArtifactReceipt, CheckReport, DiagnosticExit, ExecutionPlan, ExecutionReport, LogStreamSummary,
-    ProofKind, RunStatus, Schema2, ValidationTier,
+    ArtifactReceipt, CheckReport, DiagnosticExit, ExecutionPlan, ExecutionReport, LeafStatus,
+    LogStreamSummary, ProofKind, RunStatus, Schema2, ValidationTier,
 };
 use rustix::fs::{self as unix_fs, AtFlags, Dir, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub(crate) mod current_scratch;
+pub(crate) mod terminal_report;
 
 pub const PLAN_FILE: &str = "check-plan.json";
 pub const REPORT_FILE: &str = "check-report.json";
@@ -125,7 +126,7 @@ impl TestHistoryEntry {
 #[serde(deny_unknown_fields)]
 pub struct RetryCheckEvidence {
     pub name: String,
-    pub status: devcoordinator2_executor_protocol::LeafStatus,
+    pub status: LeafStatus,
     pub duration_seconds: Option<f64>,
     pub exit: DiagnosticExit,
     pub artifacts: Vec<ArtifactReceipt>,
@@ -1240,13 +1241,7 @@ impl TestRunStore {
                 "test evidence runs must be an array".into(),
             ));
         };
-        for value in runs.iter().rev() {
-            let Some(candidate_id) = value.get("run_id").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            if candidate_id != run_id {
-                continue;
-            }
+        if let Some(value) = selected_run(runs, run_id)? {
             let mut candidate = value.clone();
             if let Some(checks) = candidate
                 .get_mut("checks")
@@ -1311,10 +1306,7 @@ impl TestRunStore {
                 "test history runs must be an array".into(),
             ));
         };
-        for value in runs.iter().rev() {
-            if value.get("run_id").and_then(serde_json::Value::as_str) != Some(run_id) {
-                continue;
-            }
+        if let Some(value) = selected_run(runs, run_id)? {
             let run: TestHistoryEntry = serde_json::from_value(value.clone()).map_err(|error| {
                 TestStateError::Json(format!("history for run {run_id} is invalid: {error}"))
             })?;
@@ -1342,9 +1334,6 @@ impl TestRunStore {
                 "cannot retain retry evidence for an active run".into(),
             ));
         }
-        // The outer unit may end before its executor can publish a final report.
-        // Retain a derived diagnostic receipt while preserving the original bytes.
-        let interrupted = report.status == RunStatus::Running;
         let test = self
             .open_test(worktree)?
             .ok_or_else(|| TestStateError::Invalid("test state directory is unavailable".into()))?;
@@ -1367,12 +1356,7 @@ impl TestRunStore {
             run_id: report.run_id.clone(),
             test: report.test.clone(),
             proof: report.proof,
-            status: if *terminal_status == TestStatus::Passed && report.status == RunStatus::Passed
-            {
-                RunStatus::Passed
-            } else {
-                RunStatus::Failed
-            },
+            status: retry_status(report.status, terminal_status),
             source_digest: report.source_digest.clone(),
             source_changed: report.source_changed,
             config_digest: report.config_digest.clone(),
@@ -1382,26 +1366,7 @@ impl TestRunStore {
             checks: report
                 .checks
                 .iter()
-                .map(|check| {
-                    let mut evidence = retry_check(check);
-                    if interrupted
-                        && matches!(
-                            evidence.status,
-                            devcoordinator2_executor_protocol::LeafStatus::Pending
-                                | devcoordinator2_executor_protocol::LeafStatus::Running
-                        )
-                    {
-                        evidence.status = if evidence.status
-                            == devcoordinator2_executor_protocol::LeafStatus::Running
-                            && *terminal_status == TestStatus::TimedOut
-                        {
-                            devcoordinator2_executor_protocol::LeafStatus::TimedOut
-                        } else {
-                            devcoordinator2_executor_protocol::LeafStatus::Cancelled
-                        };
-                    }
-                    evidence
-                })
+                .map(|check| retry_check(check, report.status, terminal_status))
                 .collect(),
         });
         if runs.len() > EVIDENCE_CAP {
@@ -1425,6 +1390,24 @@ impl TestRunStore {
         let root = open_worktree(worktree)?;
         open_chain(&root, &[".devcoordinator", "test"])
     }
+}
+
+/// Older rows may use obsolete fields. Inspect the selected run alone,
+/// and refuse ambiguity before using it as authority for another action.
+fn selected_run<'a>(
+    rows: &'a [serde_json::Value],
+    run_id: &str,
+) -> Result<Option<&'a serde_json::Value>, TestStateError> {
+    let mut matching = rows
+        .iter()
+        .filter(|row| row.get("run_id").and_then(serde_json::Value::as_str) == Some(run_id));
+    let selected = matching.next();
+    if matching.next().is_some() {
+        return Err(TestStateError::Invalid(format!(
+            "multiple retained records for run {run_id}"
+        )));
+    }
+    Ok(selected)
 }
 
 /// Decode retained retry evidence written by pre-schema-2 executors.
@@ -1552,10 +1535,32 @@ pub fn terminal_status(
     summary.termination_reason = termination_reason;
 }
 
-fn retry_check(check: &CheckReport) -> RetryCheckEvidence {
+fn retry_status(report: RunStatus, terminal: &TestStatus) -> RunStatus {
+    if *terminal == TestStatus::Passed && report == RunStatus::Passed {
+        RunStatus::Passed
+    } else {
+        RunStatus::Failed
+    }
+}
+
+fn retry_check_status(status: LeafStatus, report: RunStatus, terminal: &TestStatus) -> LeafStatus {
+    // When the unit ends before the executor publishes its final report
+    // retain a diagnostic receipt without rewriting the original snapshot.
+    match (report, status, terminal) {
+        (RunStatus::Running, LeafStatus::Running, TestStatus::TimedOut) => LeafStatus::TimedOut,
+        (RunStatus::Running, LeafStatus::Pending | LeafStatus::Running, _) => LeafStatus::Cancelled,
+        _ => status,
+    }
+}
+
+fn retry_check(
+    check: &CheckReport,
+    report: RunStatus,
+    terminal: &TestStatus,
+) -> RetryCheckEvidence {
     RetryCheckEvidence {
         name: check.name.clone(),
-        status: check.status,
+        status: retry_check_status(check.status, report, terminal),
         duration_seconds: check.duration_seconds,
         exit: check.exit,
         artifacts: check.artifacts.clone(),
@@ -2227,6 +2232,22 @@ mod tests {
         store.record_history(&root, &terminal, uid, gid).unwrap();
         store.record_history(&root, &terminal, uid, gid).unwrap();
         assert_eq!(store.read_history(&root).unwrap().len(), 1);
+        let history_path = root.join(".devcoordinator/test/history.json");
+        let mut history: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
+        let rows = history["runs"].as_array_mut().unwrap();
+        rows.push(serde_json::json!({"run_id":"unrelated", "legacy":true}));
+        std::fs::write(&history_path, serde_json::to_vec(&history).unwrap()).unwrap();
+        assert!(
+            store
+                .find_history(&root, &terminal.run_id)
+                .unwrap()
+                .is_some()
+        );
+        let duplicate = history["runs"][0].clone();
+        history["runs"].as_array_mut().unwrap().push(duplicate);
+        std::fs::write(&history_path, serde_json::to_vec(&history).unwrap()).unwrap();
+        assert!(store.find_history(&root, &terminal.run_id).is_err());
     }
 
     #[test]
@@ -2272,6 +2293,24 @@ mod tests {
         assert_eq!(evidence[0].checks[0].exit.code, Some(17));
         assert_eq!(evidence[0].checks[0].exit.signal, None);
         assert_eq!(evidence[0].checks[0].stderr_bytes_observed, Some(23));
+        let path = root.join(".devcoordinator/test/evidence.json");
+        let mut rows = payload;
+        rows["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"run_id":"unrelated","legacy":true}));
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        assert_eq!(
+            store
+                .find_evidence(&root, &evidence[0].run_id)
+                .unwrap()
+                .as_ref(),
+            Some(&evidence[0])
+        );
+        let duplicate = rows["runs"][0].clone();
+        rows["runs"].as_array_mut().unwrap().push(duplicate);
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        assert!(store.find_evidence(&root, &evidence[0].run_id).is_err());
     }
 
     #[test]
