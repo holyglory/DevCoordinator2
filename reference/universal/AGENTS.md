@@ -109,26 +109,22 @@ earlier model messages or reload unchanged instructions.
   reviews apply, delivery obligations and alarms do not.
   Only an authorized transition to implementation with a real delivery target
   starts that target's delivery baseline; earlier discussion time is excluded.
-- For delivery-eligible work, set one runtime delivery alarm per target when
-  authorized implementation starts. Independent defaults are 24 hours
-  for the alarm/request and 36 hours for the hard-stop threshold. The alarm is
-  a planning signal, not a per-batch deployment command: when it fires, request
-  one delivery concurrently and plan the next convenient coherent result while
-  ordinary implementation continues. Honor confirmed overrides; explicit
-  postponements retain deadline revision history and real timestamps and
-  immediately reevaluate obsolete wakes. A completed review and a qualified
-  delivery are separate receipts. A release metadata row or healthy deployment
-  is not a qualified delivery: require a `release.deliver_evidence` receipt
-  with `qualified: true`, then retain that receipt ID with the matching
-  Coordinator delivery outcome and schedule its next alarm from the actual delivery time.
-- At or beyond the hard-stop threshold without a qualified receipt, block the
-  affected scope from starting another implementation batch. A bounded
-  work item already underway may be finalized when directly needed to make
-  that delivery usable, including its required checks, packaging and
-  publication; deliver immediately afterward. This finishing allowance keeps
-  the overdue state visible, adds no new grace-period clock, and does not
-  permit new scope or indefinite continuation. Mandatory host/tool controls
-  still apply.
+- Publish each runnable change to an authorized Coordinator-managed test
+  site immediately. The agreed cadence (default 24 hours) is the deadline
+  for actual availability. Track the requested change through integration
+  to the version the user can reach. Apply the feedback site rules in
+  `modules/delivery.md`. Keep access, data, rollback and mandatory controls.
+  Report known limits. Run verification in parallel or after publication.
+  Pending or failed certification never delays this or the next preview.
+- Keep qualification separate. Only `release.deliver_evidence` with
+  `qualified: true` qualifies a delivery. Record its ID on the matching
+  Coordinator outcome. Reviews require their own receipts. For other
+  delivery targets keep one alarm per target from implementation start
+  and then from each actual qualified delivery. Request delivery at 24
+  hours and stop new work in the affected scope at 36 hours by default.
+  Finish only bounded work needed for delivery and publish immediately.
+  Honor confirmed overrides, preserve deadline history and retire obsolete
+  wakes. Production authority is unchanged.
 - Review how the agent works daily and on deduplicated evidenced bottlenecks.
   Optimize design time first (wall time to a verified outcome), then token
   cost at official API rates. Preserve scope, correctness and required checks.
@@ -185,24 +181,25 @@ earlier model messages or reload unchanged instructions.
   provides, present them in actual display order, and pause implementation
   until the user selects one unless the user explicitly authorizes autonomous
   selection. Retain the options and selection in Coordinator sketch/evidence
-  and decision records. For every shipped web UI implementation, follow the
-  fail-closed UI handoff pipeline in order: formal browser verification,
-  manual screenshot receipt, `$product-design:audit` when a confirmed visual
-  target exists, live deployment/source-identity verification, then a qualified
-  delivery receipt. A formal receipt is machine-readable and
-  has `formal.result` equal to exactly one of `passed`, `failed`, `blocked`, or
+  and decision records.
+  For final handoff of any web UI, require formal browser verification,
+  a manual screenshot receipt,
+  `$product-design:audit` for a confirmed visual target, live source and
+  deployment verification, then a qualified receipt, in that order. This
+  sequence never delays authorized feedback site updates. A machine-readable
+  formal receipt has `formal.result` equal to `passed`, `failed`, `blocked`, or
   `incomplete`; only a fresh complete all-cell run with readiness-eligible
   evidence may be `passed`. Manual review and Product Design audit are invalid
-  unless `formal.result == passed`, and deployment evidence is invalid unless
-  every upstream receipt passed. Preserve failed formal artifacts as diagnostic
+  unless `formal.result == passed`. Only after all upstream passes may a
+  deployment observation count for qualification. Keep failures as diagnostic
   evidence, repair the product, and rerun the complete formal candidate before
   resuming downstream review. Missing authentication, screenshots, audit
   tooling, Coordinator evidence, or source identity keeps the result blocked or
   preliminary. HTTP success, health, matching assets, or a deployment command
   never proves UI completion. P0-P2 findings or missing comparison evidence
-  block handoff until the implementation is fixed and the applicable gates
-  pass; retain the report and iteration evidence. Record confirmed repeatable
-  mistakes as durable corrections.
+  block final handoff until repaired and rechecked. Retain the report and
+  iteration evidence. Record confirmed repeatable mistakes as durable
+  corrections.
   For every generated mockup, retain one immutable image file for exactly one
   surface/window, state, theme, and viewport. The file may show multiple named
   controls belonging to that one window, but it must not combine windows,

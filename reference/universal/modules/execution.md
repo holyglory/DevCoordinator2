@@ -39,9 +39,9 @@
 - A missing or blocked `$product-design:audit`, unavailable comparison
   evidence, or any unresolved P0-P2 finding keeps the UI incomplete. Fix the
   affected surface and repeat the audit under the same comparison conditions.
-- A preliminary preview may remain available for inspection while this gate is
-  open, but it must be described as preliminary and must not be presented as
-  final visual approval.
+- Publish authorized feedback previews while this completion gate is open.
+  Label them preliminary and keep verification active. All design admission
+  and final acceptance requirements continue to apply.
 - This gate supplements the rendered interaction and end-to-end evidence; a
   screenshot comparison cannot prove that enabled controls, persistence,
   recovery, or downstream integrations work.

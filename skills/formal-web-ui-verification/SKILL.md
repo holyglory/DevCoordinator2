@@ -262,6 +262,10 @@ present, but these fields and values are required):
   evidence was used. A `development-passed` status is therefore incomplete,
   never readiness `passed`.
 
+This sequence governs qualification and final handoff. Publish authorized
+test previews independently. Operational checks of the served version
+cannot substitute for the final source and rendered journey evidence.
+
 The handoff state machine is ordered and fail-closed:
 
 ```text

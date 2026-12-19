@@ -13,7 +13,7 @@ decisions, and execution evidence remain in their authoritative services.
 | 3 (107–189) | `modules/approval-security.md` | Every questions/approval rule; proportional security-assumptions gate; actual authority; concise material questions; no blanket hardening or scope expansion |
 | 4 (190–230) | `modules/ledger-decisions.md` | Database authority; decisions/options/cost/risk/supersession; rolling summaries; unfinished outcomes versus executions; diagnosed tasks; readable outcomes; evidence and readiness |
 | 5 (231–276) | `modules/execution.md` | Dependency concurrency; asynchronous ownership and completion waits; delegation interfaces and limits; host capacity; failure dependencies; confirmed events, cursors, provider blocking waits, bounded fallback watcher, verified wake permission, availability waits, and observed completion |
-| 6 (277–426) | `modules/delivery.md` | Eligible clocks and defaults; accessible web previews; every desktop target and real updater; concurrent incremental publication; original verification/access boundaries; recovery-only hard stop |
+| 6 (277–426) | `modules/delivery.md` | Managed preview freshness, separate qualification, other delivery clocks, desktop updater and recovery |
 | 7 (427–469) | `modules/verification.md` | Manual prose review only; end-to-end-first test selection; existing-test extension before new unit coverage; focused versus stable/full validation; frozen candidates; safe sealed runs; isolated repairs; one suite owner; realistic journeys, recall, and precision |
 | 8 (470–496) | `modules/truthful-results.md` | Real facts/data/persistence/errors; rendered evidence for enabled controls; unavailable controls linked to open outcomes; truthful prototypes/disabled future UI; complete end-to-end results |
 | 9 (497–699) | `modules/ui-design-gate.md`, `modules/user-interface.md` | Journey-led destinations; exactly three design alternatives; approval/autonomy; mockup-backed fidelity audit; compact contextual controls; row preservation; no engineering commentary; purposeful text; minimal surfaces; all rendered interactions; glossary and content-first states |
@@ -42,17 +42,14 @@ decisions, and execution evidence remain in their authoritative services.
   deadlines, and launch-command alarms are not completion evidence. Automatic
   background continuation requires an authorized handoff, a verified wake
   route, and any required permission. Mandatory gates remain in force.
-- Section 6 follows `APP-WIDE-TWO-STAGE-DELIVERY-OVERRIDES` and
-  `APP-WIDE-PROJECT-DELIVERY-DEADLINES`: performance-only work has no delivery
-  alarms; an authorized implementation target establishes one runtime alarm;
-  at 24 hours one request runs concurrently and the agent plans a convenient
-  coherent delivery; only at 36 hours does the affected scope stop starting new
-  batches. The bounded work item already underway may be finalized, including
-  its required edits, checks and packaging, with delivery immediately after.
-  This adds no third deadline and never permits expanding the item or treating
-  every small batch as a delivery trigger. Explicit user revisions preserve
-  actual times, retire obsolete wakes, and reevaluate blocks. Targets remain
-  independent. See `APP-WIDE-DELIVERY-CADENCE-FINISH-CURRENT-20260926`.
+- Managed feedback sites publish runnable changes immediately. The agreed
+  interval is a deadline for actual availability. Verify in parallel and
+  track qualification separately. Failures keep final approval open.
+  Performance-only work creates no delivery alarm. Other targets retain
+  the 24-hour request and 36-hour hard stop, bounded finishing and explicit
+  overrides under APP-WIDE-TWO-STAGE-DELIVERY-OVERRIDES,
+  APP-WIDE-PROJECT-DELIVERY-DEADLINES and
+  APP-WIDE-DELIVERY-CADENCE-FINISH-CURRENT-20260926.
 - Persistent clocks/wakes/admission belong to the agent runtime. Coordinator
   retains outcomes, evidence, decisions, and execution capacity. Review and
   delivery receipts remain separate. No API or scheduler backend is added here.
@@ -83,12 +80,10 @@ decisions, and execution evidence remain in their authoritative services.
   need fresh implementation captures. `FORMAL-UI-REVIEW-TRIGGER` remains in
   force: affected UI inputs, intent, targets, or route/state/theme/viewport
   changes trigger review; dynamic pixels and unrelated backend work do not.
-  The gate supplements interaction and formal-browser evidence and permits
-  clearly incomplete preliminary previews.
-- All web/desktop delivery, updater, security, UI, preservation, and verification
-  requirements remain conditional on their original relevant work. The new
-  performance-only gate supersedes the former all-project delivery trigger,
-  not those delivery acceptance criteria.
+  The gate supplements interaction and formal-browser evidence. Authorized
+  feedback sites keep publishing clearly marked preliminary updates.
+- Desktop delivery, updater, production, security and preservation retain
+  their scopes. Preview availability does not satisfy acceptance criteria.
 
 Manual review follows `APP-WIDE-AGENTS-PROSE-NO-TEST-RUNS`: no tests or automated
 policy-validation suite are used to validate this wording. Executable loader
