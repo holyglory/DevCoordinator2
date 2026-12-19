@@ -467,6 +467,7 @@ struct TelegramInner {
     update_offset: AtomicI64,
     status: Mutex<RuntimeStatus>,
     delivery_wake: Arc<Notify>,
+    sketch_wake: Arc<Notify>,
     agent_wake: Arc<Notify>,
 }
 
@@ -520,6 +521,7 @@ impl TelegramService {
                     last_error: None,
                 }),
                 delivery_wake: Arc::new(Notify::new()),
+                sketch_wake: Arc::new(Notify::new()),
                 agent_wake: Arc::new(Notify::new()),
             }),
         }
@@ -784,6 +786,10 @@ impl TelegramService {
 
     pub fn agent_wake(&self) -> Arc<Notify> {
         self.inner.agent_wake.clone()
+    }
+
+    pub fn sketch_signal(&self) -> Arc<Notify> {
+        self.inner.sketch_wake.clone()
     }
 
     pub fn agent_messages(&self, limit: u16) -> Result<Vec<TelegramAgentMessage>, ProtocolError> {

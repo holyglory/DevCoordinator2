@@ -2152,3 +2152,50 @@ A second selectable model allowed the full keyboard check. The audit
 found no P0, P1 or P2 issues. The small vertical spacing difference is P3.
 
 final result: passed
+
+## All servers on Health • 2026-12-19
+
+Product Design audit `audit-health-servers-20261219-1` and Coordinator
+decision `n7a8a9df0592ae12e` cover option 1, **Compare by server**.
+The confirmed source is `s5a60964dcd84e69d` from batch `k2f98438073769f56`,
+available through `design.sketch.image`. The original dark 1487 × 1058
+image has SHA-256
+`6d16a6f4263978382da8c557cba2f94405483f20ca3af21826cc1514ced908d8`.
+The matching render has SHA-256
+`14ffe897bbd63a51d938237d1a778aa1e8275e81fbea0980991e8d5ec1f98cfd`.
+
+1. Open Health. The collapsed incident strip sits above the comparison.
+   Both source and render show the same five machines, states, queue counts
+   and disk readings. The status text accompanies the colored dots. The
+   offline Windows machine shows its last contact and dashes for live
+   readings. The table starts six pixels higher and has the Console's
+   usual 1320-pixel maximum width. At 320 pixels the labelled metrics
+   stack inside each server row. The Servers link remains reachable.
+2. Refresh, open an incident and change the viewport. The incident keeps
+   its selected action. Background readings preserve an open attribution
+   panel and its keyboard focus. Earlier review caught different timestamps
+   for the local row and local capacity. The current view reads one host
+   sample for both. The chart retains its own historic measurements and
+   scale. Local capacity and 24-hour trends sit side by side below the
+   fleet as in the selected option.
+3. Check storage and the repository list. The local controls remain
+   separate from the remote readings. The viewer test prevents exposure of
+   administrator-only hosts. The shared Console preview used candidate
+   assets and synthetic data for this matched capture. A second read-only
+   visit compared the rendered names with all six live registrations.
+
+![Five servers and the local capacity and trend panels](design-qa/health-servers/01-health-servers-dark-1487.png)
+
+Both full formal runs, `formal-web-ui-mxtov1aj-c98a904f` and
+`formal-web-ui-mxtoumq6-0b5ff230`, passed for source
+`b4ea2fbf149d4b6865946b44a86ae774d515a0467ff75a5dc8ee807a3be11ff9`.
+Earlier attempts exceeding the rendering limit remain diagnostic only.
+The complete rerun measured at most 256 ms against an 800 ms limit.
+All 36 viewport and full-page screenshot pairs passed manual review.
+The manual receipt hashes are
+`30d16e130387a6d561441e4b7f51f2fd5b99f85b1763f996dd97c9d881824504` and
+`f748065333431402c0fd43a8c0e989417a263980d7e1ca873597a0b18878b3f7`.
+The audit found no P0, P1 or P2 issues. The slightly narrower table and
+extra historic scale labels are P3 differences.
+
+final result: passed

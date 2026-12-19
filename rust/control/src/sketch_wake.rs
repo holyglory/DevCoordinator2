@@ -258,6 +258,7 @@ fn step(db: &Database, sources: &[CodexUsageSource]) -> Result<bool, DatabaseErr
 pub async fn run(
     db: Database,
     sources: Vec<CodexUsageSource>,
+    signal: std::sync::Arc<tokio::sync::Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let sources = std::sync::Arc::new(sources);
@@ -270,7 +271,9 @@ pub async fn run(
             _ => tracing::warn!("Could not check pending design replies"),
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            // Committed replies wake the publisher immediately. Recheck the
+            // durable queue for failed attempts and cross-process recovery.
+            _ = tokio::time::timeout(Duration::from_secs(10), signal.notified()) => {},
             _ = shutdown.wait_for(|v| *v) => break,
         }
     }

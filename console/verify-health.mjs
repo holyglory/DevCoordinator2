@@ -138,10 +138,23 @@ export async function verifyLiveHealth({root, base, check}) {
       page.on('request', request => { if (request.url().endsWith('/api/v3/health.incident.update')) writes++; });
       page.on('pageerror', () => errors++);
       try {
-        const response = await page.goto(base.href + '#/health');
+        const [response, inventory] = await Promise.all([
+          page.goto(base.href + '#/health'),
+          page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/v3/execution.list'),
+        ]);
         verify('opens the installed revision', response?.status() === 200 &&
           response.headers()['x-ui-source-revision']?.replace(/^git:/, '') === commit);
         await page.locator('.hi-host').waitFor();
+        await page.locator('.health-servers[data-state="ready"]').waitFor();
+        const {hosts,contract} = (await inventory.json()).data;
+        const rows = page.locator('.health-server-row');
+        const names = await rows.locator('[data-field="server"] strong').allTextContents();
+        verify('identifies direct execution boundaries', contract.version === 1 &&
+          contract.demand.legacy_wrappers_coordinate === false && contract.runtime.live_duplex_pipe === false &&
+          contract.outputs.per_job_record_zero_guarantee === false);
+        verify('shows every registered machine in order', hosts[0].name === 'local' &&
+          names.length === hosts.length && hosts.slice(1).every((host,i)=>host.name === names[i+1]));
+        verify('compares server resources and queue counts', await rows.locator('[data-field]').count() === 7 * hosts.length);
         await page.locator('.hi-incidents[aria-busy="true"]').waitFor();
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         const before = await healthGeometry(page);

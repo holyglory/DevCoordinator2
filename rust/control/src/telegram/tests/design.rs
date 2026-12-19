@@ -119,14 +119,19 @@ echo '{"type":"turn.completed"}'
     )
     .unwrap();
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let sketch_signal = std::cell::RefCell::new(None);
     let step = || {
+        let service = restart();
+        let signal = service.sketch_signal();
         let runtime = AgentRuntime::new(
             state.clone(),
-            restart(),
+            service,
             AgentHubService::new(world.database.clone()).unwrap(),
             Path::new("/tmp/fake-coordinator.sock"),
         );
-        rt.block_on(runtime.step(shutdown.clone())).unwrap()
+        let result = rt.block_on(runtime.step(shutdown.clone())).unwrap();
+        sketch_signal.replace(Some(signal));
+        result
     };
     let answer = |response: Value| {
         let event = json!({"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":response.to_string()}});
@@ -380,6 +385,12 @@ echo '{"type":"turn.completed"}'
     assert!(handoff(10).is_none());
     let prompt = select(vec![1]);
     assert!(prompt.contains("  Use 1st one  "));
+    assert!(rt.block_on(async {
+        let signal = sketch_signal.take().unwrap();
+        tokio::time::timeout(std::time::Duration::ZERO, signal.notified())
+            .await
+            .is_ok()
+    }));
     assert!(prompt.contains("\"reply_to_position\":2"));
     assert_eq!(current().current[0].sketch_id, fourth.sketches[0].sketch_id);
     let body = handoff(10).unwrap();

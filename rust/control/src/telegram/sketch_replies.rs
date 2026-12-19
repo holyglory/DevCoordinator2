@@ -448,6 +448,7 @@ impl TelegramService {
             Ok(activation)
         }).map_err(database_error)?;
         self.inner.delivery_wake.notify_one();
+        self.inner.sketch_wake.notify_one();
         if let (Some(events), Some(event)) = (&self.sketch_events, activation) {
             let _ = events.publish(NewEvent {
                 occurred_at: now,
