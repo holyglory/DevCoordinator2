@@ -19,20 +19,36 @@ visible while the worker inspects individual copies and contacts GitHub.
 You can read a new branch head during inspection. A missing cleanliness or
 remote observation is still unknown.
 
-Local copies can appear even when there are more than 4,096 branches.
-The worker supports up to 16,384 local branches per clone within 8 MiB of
-Git output. Each clone can list up to 4,096 worktrees within 1 MiB. GitHub
-has a separate limit of 4,096 branches per source. Only a complete remote
-list can mark other branches absent on GitHub, including local branches
-beyond the first 4,096.
+You can keep large branch and worktree collections. Each clone has separate
+Git output limits of 8 MiB for branches and 1 MiB for worktrees. Local branch
+updates use pages of 256 and publish together for that clone. GitHub has
+its own 8 MiB budget for branch names and heads. For a remote listing with
+multiple pages the worker checks the whole list again, including order and
+commit IDs, before publishing it. A missing page or changed head leaves the
+previous list intact. Only a complete list can establish absence.
+
+Use the `inventory_revision` from `project.status`, `project.branch.list` or
+`project.checkout.list` to group pages. Pass the next cursor with the same
+filters. If the inventory or your access changes, restart the list without
+a cursor. Continue using the separate project and item revisions for edits.
+When a job reports `partial`, read `refresh_progress.failures` to identify
+the affected sources and copies. Other sources can still publish their
+results. A failed local listing leaves its copies visible and prevents
+their removal until a successful refresh.
 
 When the local branch and worktree counts together exceed 1,024, the worker
 compares two complete reads before publishing. It keeps the original job
-through a restart and allows one more read if the inventory changes. A
-repeated change, incomplete listing or exceeded limit leaves that clone's
-last verified inventory in place. Check the source error and use Retry
-once the cause is resolved. No branch or checkout needs to be removed to
-retry a transient failure.
+through a restart and allows one more read if the inventory changes.
+
+If Git times out while listing local branches or copies, the worker checks
+the source again and repeats both reads once on the same job. You can keep
+the page open. The previous inventory stays visible throughout. A timeout
+cannot count as a matching read or reset the comparison after a change.
+
+A second timeout, repeated change, incomplete listing or exceeded limit
+leaves that clone's last verified inventory in place. Check the source
+error after the job finishes and use Retry once the cause is resolved.
+No branch or checkout needs to be removed to retry a transient failure.
 
 Each copy's storage limit applies to its own files and associated outputs.
 The worker checks the full owner, path and identity of the selected outputs.
@@ -170,6 +186,12 @@ continue to receive turns even when many reviews are waiting.
 Read the current project and checkout revisions with `project.status` and
 `project.checkout.get`. Submit the exact targets to
 `project.checkout.remove.plan` and follow `project.checkout.remove.plan.status`.
+The response shows the current `progress.phase` and last saved step time
+in `progress.last_progress_at_ms`. During a pause, `progress.wait` explains
+the cause, the time spent in the current wait and what will let the review
+resume. A review can yield and wait again between steps. Keep following the
+same job. See [checkout review waits](storage.md#checkout-review-waits).
+
 For trusted local requests, an unrelated edit or a delayed job can trigger
 automatic revalidation. The service must verify the same caller, project
 settings, memberships, copies, branches, contents, current use, recovery

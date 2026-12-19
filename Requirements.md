@@ -234,7 +234,7 @@ not contradict them.
   Plan task, and the original task/event history is never erased.
 - **REQ-TEST-26** (2026-09-03, amended 2026-09-05): A settled direct process check may
   declare up to eight required non-secret evidence directories, each with a
-  caller-selected byte ceiling no greater than 1 GiB and no more than 4,096
+  caller-selected byte ceiling no greater than 2 GiB and no more than 4,096
   regular files; the combined declared ceiling is at most 2 GiB. The executor
   copies the trees without following links into that exact check leaf, records
   sorted per-file size/SHA-256 plus one domain-separated tree digest, and binds
@@ -275,6 +275,14 @@ not contradict them.
   preflights and applicable cleanup. Report errors in independent draft
   definitions separately. Reject ambiguity or defects affecting execution.
   Retain strict full-configuration validation.
+- **REQ-TEST-28a** (2026-12-19) Use the same 64-character grammar for test,
+  check and evidence names through admission, collection and retrieval.
+  Allocate empty run-specific evidence directories by default. When an
+  existing tool needs a fixed directory, omit unchanged files and require
+  fresh results for success. Save the original plan, terminal summary and
+  report with the retained run. Verify its identities and evidence even if
+  another test has since started. Let an authorized caller protect failed
+  diagnostics against replacement or cleanup for up to 24 hours per request.
 - **REQ-TEST-29** (2026-12-18) Within the same admission broker, let
   reviewed lightweight wrappers run remote work and collect completed
   results when local build slots are full. Reserve separate bounded local
@@ -288,6 +296,10 @@ not contradict them.
   client declaration or repository setting cannot grant an exception.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
+  Allow a separately reviewed transport to bind its exact executable,
+  dependencies, inputs and destination without reapproving unrelated
+  source edits. Coordinate its claim with that destination's own queue.
+  Keep a complete source and configuration identity for test evidence.
 - **REQ-TEST-30** (2026-12-19) Keep controller admission and finalization
   separate from executor start and finish. When verifying retained runs for
   relocation or cleanup, require matching identities and an ordered execution
@@ -367,6 +379,13 @@ not contradict them.
   client. Preserve containment and never execute a file based on its name,
   permissions or contents.
 
+- **REQ-LOCAL-PROJECT-04** (2026-12-19) Offer an owner-side preflight,
+  adjustable measurement and time budgets, and safe explanations by phase.
+  Read ordinary packed repositories and signed commits without invoking Git
+  hooks. For linked designs bind the pinned product, committed source, saved
+  working files and explicitly authorized child directories independently.
+  Never infer access to another directory from the contents of a project.
+
 ## Project inventory (REQ-PROJECT)
 
 - **REQ-PROJECT-01** (2026-12-18) Publish the branch and worktree inventory
@@ -395,12 +414,13 @@ not contradict them.
   For a repaired rollback pointer, require the matching locked Git record
   and both names of the exact private recovery file. Preserve every hold.
 - **REQ-PROJECT-05** (2026-12-19) Show registered local copies even when
-  their source has more than 4,096 branches. Support up to 16,384 local
-  branches within the complete Git read limit. Verify large inventories
-  across worker visits on the original job. Publish each source atomically,
-  retaining IDs, intent, holds and the last verified data on failure. Report
-  the specific limit reached. Only a complete listing can establish absence
-  in that clone or on its remote. Keep independent GitHub and worktree limits.
+  their source has more than 4,096 branches. Page the complete reference
+  listing within 8 MiB per clone and the worktree listing within 1 MiB.
+  Give GitHub names and heads their own 8 MiB budget. Report failures per
+  source. Verify large inventories across visits on the original job. Publish
+  each source atomically, retaining IDs, intent, holds and last verified data
+  on failure. Bind paging cursors to the published revision. Only a complete
+  listing can establish absence in that clone or on its remote.
 
 ## Managed cleanup (REQ-CLEANUP)
 
@@ -494,7 +514,8 @@ not contradict them.
   pacing, priority, cancellation and durable state. Allow waiting tests
   to advance and yield to urgent cleanup and overdue checkout reviews.
   Honor current capacity, pressure, pauses and shutdown. Progress never
-  establishes freshness or permission to remove anything.
+  establishes freshness or permission to remove anything. Scope probes to
+  the affected resources and show the actual cause and duration of waits.
 - **REQ-CLEANUP-10** (2026-12-18) Verify the owner of configured generated
   output in primary and linked checkouts. Match current registration and
   native Git identity at discovery, revalidation and removal. Preserve source

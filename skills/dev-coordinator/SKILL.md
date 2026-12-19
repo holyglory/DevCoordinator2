@@ -678,6 +678,14 @@ already establishes an unfinished outcome. Record it when decided:
   }
   ```
 
+  For ordinary checks omit `path` in a retained artifact declaration and
+  write to `DEVCOORDINATOR_OUTPUT_DIR` or named trees under
+  `DEVCOORDINATOR_OUTPUT_ROOT`. Fixed paths exclude unchanged files. Check
+  embedded producer identity and run verdict before accepting results.
+  Use `test.scratch.hold` with checkout path, failed run ID and `until_ms`
+  within 24 hours to keep diagnostics across cleanup. While held, do new
+  work in another checkout. Release that exact run with `until_ms: 0`.
+
   `delivery.json` is a separate small file inside the retained artifact. It
   must match the `Verification` contract: source and observed file digests,
   checked timestamp, access URL, `web_route_passed`, and the exact deployment
@@ -690,6 +698,10 @@ already establishes an unfinished outcome. Record it when decided:
   Treat project files as opaque inputs, including source, hidden files
   and executables. Version 1 checks every regular file. Version 2 also
   checks the committed Git tree and binds untracked and ignored inputs.
+  Version 3 pins the client and binds committed source, working state and
+  explicitly authorized child projects separately. Never infer additional
+  locations from project data. Use `local-project preflight --target NAME`
+  to check the profile, layout and budgets before an authorized save.
   Only exact transient files named in `runtime_files` may change between
   opens. Never list required product state there. Verify an actual design
   change and the same saved project, branch and registration on both opens

@@ -368,15 +368,19 @@ role or digest as a request field. A remote Console identity cannot perform
 a local preview. Correct an invalid or ineligible selection before previewing
 again. Use an ordinary managed start for local work.
 
-An input in `consumes` rules out remote wrapper admission. A sealed artifact
-read just for hashing and transmission still belongs in ordinary
-`test.start`. Keep the dependency declared. A separate retrieval-only check
-can be reviewed independently. A server in `execution.list` supplies neither
-an approval nor a numeric wrapper host.
+An input in `consumes` rules out legacy wrapper admission. Keep the dependency
+declared, even when only hashing or transmitting a sealed packet. A dedicated
+[pinned transport](instance-configuration.md#pinned-transports) may consume
+declared inputs. Its preview also returns `transport` with the role, local
+estimates, input and dependency counts, quiet flag and count of exclusive
+resources. Its source and configuration digests cover the program,
+dependencies and transport permissions. Unrelated source edits do not
+invalidate this approval. A server in `execution.list` supplies neither an
+approval nor a numeric wrapper host.
 
 Only the separate [instance policy](instance-configuration.md#remote-test-coordination)
-can authorize that exact binding. A different source, checkout, command,
-selection or effective configuration needs a fresh review. Treat the response
+can authorize that exact binding. For legacy wrappers a different source,
+checkout, command, selection or effective configuration needs a fresh review. Treat the response
 as private administrative data. Keep it out of repository files and logs.
 
 ## test.capacity.get | test.capacity.set
@@ -409,7 +413,9 @@ after two readings below 95% for both CPU and memory.
 
 While a run with approved remote work is registered, the optional `remote`
 object reports `execution_limit` (2), `collection_limit` (1), `executing`,
-`collecting`, `waiting_for_execution` and `waiting_for_collection`. Overall
+`collecting`, `waiting_for_execution` and `waiting_for_collection` for legacy
+wrappers. Its optional `transports` field reports `active`, `waiting`,
+`local_millicores` and `local_memory_mb` for pinned transports. Overall
 `active` and `waiting` include remote work. A full local Auto budget can
 coexist with approved remote work. The administrator maximum and pressure
 pauses apply across all three kinds of work.
@@ -445,6 +451,16 @@ Every content row carries one-based line numbers and zero-based byte offsets.
 `next_cursor` continues without rereading; a changed or expired target returns
 `cursor_stale` or `log_expired`. Returned text is explicitly untrusted test
 output.
+
+## test.scratch.hold
+
+Pass a registered checkout's absolute `path`, its exact terminal `run_id` and
+`until_ms` in Unix milliseconds within the next 24 hours. A failed, timed-out,
+cancelled or interrupted current run can be protected while investigating.
+New tests in that checkout must wait or use another checkout. The response
+reports `held` and the deadline. To release early, send the same path and
+run with `until_ms: 0`. Releasing permits normal cleanup and leaves the files
+in place. A different run cannot inherit the hold.
 
 ## test.scratch.retention.retire_aged
 
@@ -518,16 +534,13 @@ pages with `manifest_sha256`. Results contain only declared artifact names and
 relative file names, sizes, counts, and SHA-256 values—never a private source or
 storage path.
 
-Read `run_complete` and `run_status` with the selected check's verdict. The
-run and check on the manifest identify the snapshot. Its fixed directory may
-include unchanged files from an earlier run. An ordinary failure can preserve
-diagnostics without providing reusable outputs. A zero exit can leave all
-the old bytes in place. To verify who wrote a file, use a run-specific child.
-For example, have the producer write `run_id` from `DEVCOORDINATOR_RUN_ID`
-and `check` from `DEVCOORDINATOR_CHECK_NAME` into its receipt. Compare those
-values with the requested IDs. Reject missing or mismatched producer evidence
-and retain the original run verdict. Check the required source, tier and proof
-independently before giving release credit.
+Verify `run_complete`, `run_status` and the selected check's verdict. An
+ordinary failure can preserve diagnostics. For fresh evidence omit `path`
+and write to `DEVCOORDINATOR_OUTPUT_DIR` or to the named directories under
+`DEVCOORDINATOR_OUTPUT_ROOT`. Fixed paths exclude unchanged files. Historical
+snapshots may still contain older files. Verify the producer's embedded
+`DEVCOORDINATOR_RUN_ID` and `DEVCOORDINATOR_CHECK_NAME` plus source, tier and
+proof before relying on a receipt.
 
 `file` additionally requires `artifact`, relative `file`, and
 `manifest_sha256`; `offset` and `max_bytes` select at most 180 KiB. The daemon
@@ -603,7 +616,10 @@ absent on older records and does not apply to commit or retirement jobs.
 | --- | --- |
 | `phase` | Next stage, one of `inventory`, `checkouts`, `retry`, `github_branches`, `github_pull_requests` or `complete`. Check the job state for success. |
 | `repositories_total` | Number of authorized physical repositories in the request. |
-| `inventories_processed` | Inventories attempted, including unavailable repositories. |
+| `inventories_processed` | Sources with a completed inventory attempt, including unavailable repositories. Excludes a pending comparison or retry. |
+| `local_branch_pages` | Published pages of up to 256 local branches, counted once per successful inventory. |
+| `remote_branch_pages` | Accepted GitHub pages, including pages read again for consistency. |
+| `failures`, `further_failures` | Up to 32 failures with stage, safe reason and applicable repository, physical clone and worktree IDs, plus the number omitted. |
 | `checkouts_processed` | Inspections completed since progress recording began, including held and missing copies. |
 | `inspection_retries` | Deferred follow-up checks scheduled on this job. |
 | `incomplete` | At least one failure has been confirmed. A false value during execution does not guarantee success. |
@@ -618,11 +634,29 @@ Large local inventories can remain in `inventory` across worker visits and
 restarts. Follow `last_progress_at` on the original job. The worker compares
 complete reads before advancing `inventories_processed` and retries one change
 automatically. Use `project.checkout.get` with the registered worktree ID
-after publication. Per clone the limits are 16,384 local branches within
-8 MiB and 4,096 worktrees within 1 MiB. Separate bounds apply to 4,096
-additional historical copies missing from Git and 4,096 deployment
-generations. The GitHub branch limit remains 4,096 per source. An incomplete
-list cannot mark unseen entries absent.
+after publication. Per clone the Git output limits are 8 MiB of branches and
+1 MiB of worktrees, with separate bounds of 4,096 additional historical
+copies missing from Git and 4,096 deployment generations. GitHub branch
+names and heads have an independent 8 MiB budget per pass. The worker
+requests up to 100 names at a time and verifies multi-page inventories
+again before publishing. Failed listings cannot establish absence.
+
+Match `inventory_revision` across `project.status`, `project.branch.list`
+and `project.checkout.list`. Follow a page's `next_cursor` in the same list
+and preserve the filters. On `configuration_conflict` discard collected
+pages and restart without a cursor. Edit requests still use `revision`.
+Inspect `refresh_progress.failures` before using partial results. A failed
+local listing preserves the previous data and holds removal on that clone
+until the worker obtains a complete listing.
+
+A local branch or worktree listing timeout defers one check per clone on
+the same job. `phase` becomes `retry` and `inspection_retries` increases by
+one. The worker verifies source identity again and rereads both lists.
+Each command has up to six seconds on this turn, within the existing worker
+budget. A saved comparison survives the timeout and a worker restart.
+Another timeout on that clone leaves the inventory incomplete. A malformed
+listing, a permission failure or an exceeded size limit cannot trigger
+this retry.
 
 Each inspection batch yields after at most 16 rows, sooner at the worker
 budget or after a row reaches the 500 ms slice. The usual Git status allowance

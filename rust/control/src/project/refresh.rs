@@ -13,9 +13,9 @@ use std::{
 };
 
 const INVENTORY_MOVED: &str = "Local Git inventory changed repeatedly";
-const LOCAL_LIMIT: &str = "Local Git inventory exceeds 16,384 branches";
-const REMOTE_LIMIT: &str = "GitHub inventory exceeds 4,096 branches";
-const WORKTREE_LIMIT: &str = "Local Git inventory exceeds 4,096 worktrees";
+const REMOTE_LIMIT: &str = "GitHub branch inventory exceeds its 8 MiB metadata budget";
+const REMOTE_MOVED: &str = "GitHub branch pages changed during inspection";
+const MAX_FAILURES: usize = 32;
 const REF_BYTES_LIMIT: &str = "Local Git branch output exceeds 8 MiB";
 const WORKTREE_BYTES_LIMIT: &str = "Local Git worktree output exceeds 1 MiB";
 const INCOMPLETE_GIT: &str = "Git reported incomplete branch or worktree data";
@@ -23,8 +23,8 @@ const HISTORY_LIMIT: &str = "Local history exceeds 4,096 additional missing chec
 const GENERATIONS_LIMIT: &str = "Deployment inventory exceeds 4,096 generations";
 const INVENTORY_CHECK_THRESHOLD: usize = 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_LOCAL_REFS: usize = 16_384;
-const MAX_REMOTE_REFS: usize = 4096;
+const GIT_TIMED_OUT: &str = "Git observation timed out";
+const GIT_BUDGET_EXHAUSTED: &str = "refresh step reached its time budget";
 const MAX_CHECKOUTS: usize = 4096;
 const MAX_COMMITS: usize = 200;
 // Amortize admission and source identity checks for short observations.
@@ -77,6 +77,16 @@ struct InventoryCheck {
     changed_once: bool,
 }
 
+// A timeout does not count as a complete read. Keep its allowance separate
+// from the digest, which may change between successful reads of one clone.
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+enum InventoryRetry {
+    #[default]
+    Available,
+    Pending,
+    Used,
+}
+
 impl RefreshCursor {
     fn verify_inventory(
         &mut self,
@@ -124,6 +134,8 @@ impl RefreshCursor {
 struct RefreshCursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inventory_check: Option<InventoryCheck>,
+    #[serde(default)]
+    inventory_retry: InventoryRetry,
     // Keep the original cursor at the first unfinished physical source.
     // A resumed legacy job can publish later inventories without losing its path.
     physical: usize,
@@ -137,6 +149,8 @@ struct RefreshCursor {
     retry_checkout: Option<String>,
     remote_source: usize,
     remote_cursor: Option<String>,
+    #[serde(default)]
+    remote_pages: Option<branches::RemotePages>,
     remote_after: String,
     had_error: bool,
     #[serde(default)]
@@ -188,6 +202,8 @@ impl RefreshCursor {
         use api::RefreshPhase;
         self.progress.phase = if finished {
             RefreshPhase::Complete
+        } else if self.inventory_retry == InventoryRetry::Pending {
+            RefreshPhase::Retry
         } else if self.progress.inventories_processed < self.progress.repositories_total {
             RefreshPhase::Inventory
         } else if self.retry_checkout.is_some() {
@@ -221,12 +237,20 @@ struct Pending {
 impl Pending {
     // Project jobs are scoped to all authorized physical repositories.
     // Shared logical sources must not disclose a sibling clone's identifiers.
-    fn fail(&mut self, source: Option<&str>, target: &str, stage: &str, error: &ProtocolError) {
+    fn fail(
+        &mut self,
+        source: Option<&str>,
+        target: &str,
+        checkout: Option<&str>,
+        stage: &str,
+        error: &ProtocolError,
+    ) {
         let recovery = match error.message.as_str() {
             // Fixed diagnostics only. Never copy arbitrary Git output into a status.
-            LOCAL_LIMIT | REMOTE_LIMIT | WORKTREE_LIMIT | REF_BYTES_LIMIT
-            | WORKTREE_BYTES_LIMIT | HISTORY_LIMIT | GENERATIONS_LIMIT | INCOMPLETE_GIT
-            | INVENTORY_MOVED => &error.message,
+            REMOTE_MOVED | REMOTE_LIMIT | REF_BYTES_LIMIT | WORKTREE_BYTES_LIMIT
+            | HISTORY_LIMIT | GENERATIONS_LIMIT | INCOMPLETE_GIT | INVENTORY_MOVED => {
+                &error.message
+            }
             _ => match error.code {
                 _ if stage == "installer source inspection" => {
                     "Verify the private source with the installer and retain it"
@@ -248,6 +272,20 @@ impl Pending {
         let detail = format!(
             "{stage} failed. {recovery}, then retry project.refresh with a new request key"
         );
+        let progress = &mut self.cursor.progress;
+        if progress.failures.len() < MAX_FAILURES {
+            progress.failures.push(api::RefreshFailure {
+                repository_id: source.map(str::to_owned),
+                physical_repository_id: (!stage.starts_with("GitHub")).then(|| target.into()),
+                worktree_id: checkout.map(str::to_owned),
+                stage: stage.into(),
+                reason: recovery.to_owned(),
+            });
+        } else {
+            progress.further_failures = progress.further_failures.saturating_add(1);
+        }
+        let target =
+            checkout.map_or_else(|| target.to_owned(), |id| format!("{target} checkout {id}"));
         self.cursor.had_error = true;
         self.cursor
             .first_failure
@@ -435,20 +473,25 @@ impl ProjectService {
             return Ok(0);
         }
         let sources = self.remote_sources(&p)?;
+        // A failed identity check can end a pending retry before Git runs.
+        let inventory_done = inventory
+            && (attempt.is_err()
+                || (p.cursor.inventory_check.is_none()
+                    && p.cursor.inventory_retry != InventoryRetry::Pending));
+        let failed_listing = inventory && attempt.is_err();
         if let Err(error) = attempt {
             if let Some(id) = &target {
                 if source.is_none() {
                     source = self.database.read(|c| c.query_row("SELECT repository_id FROM project_repository_memberships WHERE project_id=$1 AND physical_repository_id=$2", params![p.project,id], |r|r.get::<_,String>(0)).optional().map_err(DatabaseError::from)).map_err(database_error)?;
                 }
-                p.fail(source.as_deref(), id, stage, &error);
+                p.fail(source.as_deref(), id, None, stage, &error);
                 if inventory {
-                    p.cursor.inventory_check = None;
                     p.cursor.failed_inventories.insert(index);
                 } else {
                     p.cursor.finish_checkout_source();
                 }
             } else if let Some((source, url)) = sources.get(p.cursor.remote_source) {
-                p.fail(Some(source), source, stage, &error);
+                p.fail(Some(source), source, None, stage, &error);
                 if p.cursor.stage != "pull_requests"
                     && let Some(url) = url
                 {
@@ -463,12 +506,15 @@ impl ProjectService {
             }
             if target.is_none() {
                 p.cursor.remote_source += 1;
+                p.cursor.remote_pages = None;
                 p.cursor.remote_cursor = None;
                 p.cursor.remote_after.clear();
                 p.cursor.stage.clear();
             }
         }
-        if inventory && p.cursor.inventory_check.is_none() {
+        if inventory_done {
+            p.cursor.inventory_check = None;
+            p.cursor.inventory_retry = InventoryRetry::Available;
             p.cursor.progress.inventories_processed += 1;
             p.cursor.next_checkout_source();
         }
@@ -479,6 +525,22 @@ impl ProjectService {
         let terminal_error = (finished && p.cursor.had_error)
             .then(|| p.cursor.first_failure.as_deref().unwrap_or(PARTIAL_REFRESH));
         self.database.transaction(|c|{
+            // Retain every observation, including the last known head, while
+            // withdrawing removal eligibility only for this failed clone.
+            // A complete listing rebuilds its live rows and their holds.
+            if failed_listing && let Some(id) = &target {
+                c.execute(
+                    "UPDATE project_checkouts SET record_json=record_json || jsonb_build_object(
+                       'can_remove',false,'protection_reasons',
+                       (record_json->'protection_reasons') || jsonb_build_array($3::text))
+                     WHERE project_id=$1 AND physical_repository_id=$2
+                       AND lifecycle <> 'retired'
+                       AND jsonb_typeof(record_json->'protection_reasons')='array'
+                       AND NOT (record_json->'protection_reasons') @> jsonb_build_array($3::text)",
+                    params![p.project,id,super::INCOMPLETE_INVENTORY],
+                )?;
+                observed(c,&p.project,&p.actor,&now)?;
+            }
             // Admission may attach another request while Git/HTTP work is in
             // flight. Preserve those durable aliases from the current row,
             // not the worker's earlier cursor snapshot.
@@ -559,22 +621,43 @@ impl ProjectService {
         physical: &Physical,
         budget: &mut Budget,
     ) -> Result<(), ProtocolError> {
-        let checkout_bytes = git(physical, &["worktree", "list", "--porcelain", "-z"], budget)?;
+        let limit = if p.cursor.inventory_retry == InventoryRetry::Pending {
+            p.cursor.inventory_retry = InventoryRetry::Used;
+            GIT_TIMEOUT * 2
+        } else {
+            GIT_TIMEOUT
+        };
+        // Retry only the two Git reads. A later turn starts from registration
+        // and repeats both commands without persisting an incomplete listing.
+        let mut read = |args: &[&str]| match git_with_limit(physical, args, budget, limit) {
+            Err(error)
+                if p.cursor.inventory_retry == InventoryRetry::Available
+                    && error.code == ErrorCode::Busy
+                    && matches!(error.message.as_str(), GIT_TIMED_OUT | GIT_BUDGET_EXHAUSTED) =>
+            {
+                p.cursor.inventory_retry = InventoryRetry::Pending;
+                p.cursor.progress.inspection_retries += 1;
+                Ok(None)
+            }
+            result => result.map(Some),
+        };
+        let Some(checkout_bytes) = read(&["worktree", "list", "--porcelain", "-z"])? else {
+            return Ok(());
+        };
         let mut worktrees = parse_worktrees(&checkout_bytes)?;
         if let Some(module) = &physical.module {
             for worktree in &mut worktrees {
                 module.canonicalize_main(&mut worktree.path)?;
             }
         }
-        let branch_bytes = git(
-            physical,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)%00%(upstream:short)%00",
-                "refs/heads/",
-            ],
-            budget,
-        )?;
+        let Some(branch_bytes) = read(&[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(upstream:short)%00",
+            "refs/heads/",
+        ])?
+        else {
+            return Ok(());
+        };
         let refs = parse_refs(&branch_bytes)?;
         // The two commands can straddle a commit. Never publish conflicting
         // checkout and branch heads, even if a mismatched pair repeats.
@@ -691,6 +774,11 @@ impl ProjectService {
             c.execute("UPDATE project_sources SET refresh_state='local' WHERE project_id=$1 AND repository_id=$2",params![p.project,physical.source])?;
             observed(c,&p.project,&p.actor,&now)?;Ok(())
         }).map_err(database_error)?;
+        p.cursor.progress.local_branch_pages = p
+            .cursor
+            .progress
+            .local_branch_pages
+            .saturating_add(refs.len().div_ceil(branches::BATCH) as u32);
         Ok(())
     }
     fn root_inputs(&self, id: &str) -> Result<Vec<api::RootInput>, ProtocolError> {
@@ -872,7 +960,8 @@ impl ProjectService {
             Err(error) => {
                 p.fail(
                     Some(&physical.source),
-                    &format!("{} checkout {}", physical.id, row.worktree_id),
+                    &physical.id,
+                    Some(&row.worktree_id),
                     if installer_source {
                         "installer source inspection"
                     } else {
@@ -933,7 +1022,8 @@ impl ProjectService {
         {
             p.fail(
                 Some(&physical.source),
-                &format!("{} checkout {}", physical.id, row.worktree_id),
+                &physical.id,
+                Some(&row.worktree_id),
                 "storage inspection",
                 &error,
             );
@@ -1105,6 +1195,8 @@ impl ProjectService {
             return Ok(());
         };
         let Some(url) = url else {
+            p.cursor.remote_pages = None;
+            p.cursor.remote_cursor = None;
             p.cursor.remote_source += 1;
             p.cursor.stage.clear();
             return Ok(());
@@ -1196,32 +1288,39 @@ impl ProjectService {
                 .map_err(database_error)?;
             p.cursor.remote_after = branch.branch_id;
         } else {
-            if p.cursor.remote_cursor.is_none() {
-                let info = remote_call(&runtime, budget, github.repository(&remote))?;
-                self.database.transaction(|c|{c.execute("UPDATE project_sources SET default_branch=$3,refresh_state='remote' WHERE project_id=$1 AND repository_id=$2",params![p.project,source,info.default_branch])?;Ok(())}).map_err(database_error)?;
-            }
+            // Legacy cursors may carry a prefix without ordinal proofs.
+            // Re-read that one source before establishing any absences.
+            let mut pages = match p.cursor.remote_pages.take() {
+                Some(pages) if pages.url == *url => pages,
+                Some(_) => return Err(invalid(REMOTE_MOVED)),
+                None => {
+                    let info = remote_call(&runtime, budget, github.repository(&remote))?;
+                    p.cursor.remote_cursor = None;
+                    branches::RemotePages {
+                        url: url.clone(),
+                        default_branch: info.default_branch,
+                        verifying: false,
+                        rows: 0,
+                        bytes: 0,
+                    }
+                }
+            };
             let page = remote_call(
                 &runtime,
                 budget,
                 github.list_branches(&remote, p.cursor.remote_cursor.as_deref(), 100),
             )?;
             let now = timestamp();
-            self.database.transaction(|c|{
-                let previous:u32=c.query_row("SELECT count(*) FROM project_remote_observations WHERE job_id=$1 AND repository_id=$2",params![p.id,source],|r|r.get(0))?;
-                if previous as usize+page.items.len()>MAX_REMOTE_REFS{return Err(invalid(REMOTE_LIMIT).into());}
-                for item in &page.items {
-                    let mut row=load_or_create_branch(c,&p.project,source,&item.name,&now,&p.actor)?;row.remote_present=Some(true);if !row.local_present{row.head=Some(item.head_sha.clone());}row.revision+=1;persist_branch(c,&p.project,&row,&now,&p.actor)?;
-                    c.execute("UPDATE project_branches SET remote_head=$3 WHERE project_id=$1 AND branch_id=$2",params![p.project,row.branch_id,item.head_sha])?;
-                    c.execute("INSERT INTO project_remote_observations(job_id,repository_id,branch_name,head,record_json) VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(job_id,repository_id,branch_name) DO UPDATE SET head=excluded.head,record_json=excluded.record_json",params![p.id,source,item.name,item.head_sha,json(&row)?])?;
-                }
-                if page.complete {
-                    branches::mark_remote_absent(c, p, source, &now)?;
-                    c.execute("UPDATE project_sources SET refresh_state='fresh',github_observation_job_id=$3,github_observation_state='fresh',github_observation_last_success=$4,github_observation_url=$5 WHERE project_id=$1 AND repository_id=$2",params![p.project,source,p.id,now,url])?;
-                }
-                observed(c,&p.project,&p.actor,&now)
-            }).map_err(database_error)?;
+            let published = self
+                .database
+                .transaction(|c| pages.stage(c, p, source, &page, &now))
+                .map_err(database_error)?;
+            p.cursor.progress.remote_branch_pages =
+                p.cursor.progress.remote_branch_pages.saturating_add(1);
             p.cursor.remote_cursor = page.next_cursor;
-            if page.complete {
+            if !published {
+                p.cursor.remote_pages = Some(pages);
+            } else {
                 p.cursor.remote_branch_observations.insert(
                     source.clone(),
                     RemoteBranchObservation {
@@ -1618,10 +1717,7 @@ fn git_with_limit(
     let gid = crate::systemd::primary_gid(physical.uid)
         .map_err(|_| denied("registered source owner is unavailable"))?;
     if budget.remaining() < Duration::from_millis(50) {
-        return Err(ProtocolError::new(
-            ErrorCode::Busy,
-            "refresh step reached its time budget",
-        ));
+        return Err(ProtocolError::new(ErrorCode::Busy, GIT_BUDGET_EXHAUSTED));
     }
     let owner = Some((physical.uid, gid));
     let timeout = limit.min(budget.remaining());
@@ -1635,9 +1731,7 @@ fn git_with_limit(
     }
     .map_err(|error| match error.kind() {
         std::io::ErrorKind::PermissionDenied => denied("source owner unavailable"),
-        std::io::ErrorKind::TimedOut => {
-            ProtocolError::new(ErrorCode::Busy, "Git observation timed out")
-        }
+        std::io::ErrorKind::TimedOut => ProtocolError::new(ErrorCode::Busy, GIT_TIMED_OUT),
         std::io::ErrorKind::InvalidData => invalid(match args.first().copied() {
             Some("worktree") => WORKTREE_BYTES_LIMIT,
             Some("for-each-ref") => REF_BYTES_LIMIT,
@@ -1735,6 +1829,9 @@ fn matching_heads(refs: &[LocalBranch], worktrees: &[Worktree]) -> Result<bool, 
 }
 
 fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
+    if bytes.len() > crate::repository::WORKTREE_LIST_OUTPUT_LIMIT {
+        return Err(invalid(WORKTREE_BYTES_LIMIT));
+    }
     if !bytes.ends_with(&[0, 0]) {
         return Err(invalid(INCOMPLETE_GIT));
     }
@@ -1752,9 +1849,6 @@ fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
                     return Err(invalid(INCOMPLETE_GIT));
                 }
                 detached = false;
-                if rows.len() == MAX_CHECKOUTS {
-                    return Err(invalid(WORKTREE_LIMIT));
-                }
                 rows.push(std::mem::take(&mut current));
             }
             continue;
@@ -1803,6 +1897,9 @@ fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {
     Ok(rows)
 }
 fn parse_refs(bytes: &[u8]) -> Result<Vec<LocalBranch>, ProtocolError> {
+    if bytes.len() > GIT_AUDIT_OUTPUT_LIMIT {
+        return Err(invalid(REF_BYTES_LIMIT));
+    }
     if !bytes.is_empty() && !bytes.ends_with(&[0, b'\n']) {
         return Err(invalid(INCOMPLETE_GIT));
     }
@@ -1812,9 +1909,6 @@ fn parse_refs(bytes: &[u8]) -> Result<Vec<LocalBranch>, ProtocolError> {
         let fields = line.split('\0').collect::<Vec<_>>();
         if fields.len() != 4 || !fields[3].is_empty() {
             return Err(invalid("Git branch observation is malformed"));
-        }
-        if result.len() == MAX_LOCAL_REFS {
-            return Err(invalid(LOCAL_LIMIT));
         }
         let Some(name) = fields[0].strip_prefix("refs/heads/") else {
             return Err(invalid(INCOMPLETE_GIT));
@@ -1867,23 +1961,6 @@ fn parse_commits(bytes: &[u8]) -> Result<Vec<api::Commit>, ProtocolError> {
 }
 fn valid_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
-}
-fn load_or_create_branch(
-    c: &Connection,
-    project: &str,
-    source: &str,
-    name: &str,
-    now: &str,
-    actor: &str,
-) -> Result<api::Branch, DatabaseError> {
-    if let Some(raw)=c.query_row("SELECT record_json::text FROM project_branches WHERE project_id=$1 AND repository_id=$2 AND branch_name=$3",params![project,source,name],|r|r.get::<_,String>(0)).optional()?{return from_json(&raw);}
-    let row = empty_branch(
-        &new_id("branch").map_err(DatabaseError::Domain)?,
-        source,
-        name,
-    );
-    c.execute("INSERT INTO project_branches(project_id,branch_id,repository_id,branch_name,record_json,updated_at,updated_by) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7)",params![project,row.branch_id,source,name,json(&row)?,now,actor])?;
-    Ok(row)
 }
 pub(super) fn persist_branch(
     c: &Connection,
