@@ -33,12 +33,27 @@ pub struct Settings {
     pub revision: u32,
     pub enabled: bool,
     pub provider: Provider,
+    /// Effective Telegram model for this provider. Null uses the CLI default.
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub execution_uid: u32,
     pub working_directory: String,
     #[serde(default)]
     pub chat_allowlist: Vec<i64>,
     #[serde(default)]
     pub event_filters: Vec<String>,
+}
+
+/// Separate from work-role routing, permissions and event subscriptions.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSave {
+    pub expected_revision: u32,
+    pub provider: Provider,
+    #[schemars(length(min = 1, max = 160))]
+    pub model: Option<String>,
+    #[schemars(length(min = 1, max = 80))]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]

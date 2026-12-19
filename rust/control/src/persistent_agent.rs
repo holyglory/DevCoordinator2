@@ -21,6 +21,8 @@ const MAX_FILTERS: usize = 64;
 const MAX_ALLOWLIST: usize = 256;
 const MAX_SESSION_ID_BYTES: usize = 512;
 const MAX_ERROR_BYTES: usize = 4096;
+const DEFAULT_CODEX_MODEL: &str = "gpt-6.3-astra";
+const DEFAULT_CODEX_EFFORT: &str = "max";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
@@ -96,7 +98,8 @@ impl PersistentAgentService {
             .read(|connection| {
                 connection
                     .query_row(
-                        "SELECT revision,enabled,provider,execution_uid,working_directory,chat_allowlist::text,event_filters::text FROM agent_runtime_settings WHERE singleton=1",
+                        "SELECT revision,enabled,provider,execution_uid,working_directory,chat_allowlist::text,event_filters::text,m.model,m.effort
+                         FROM agent_runtime_settings LEFT JOIN agent_runtime_models m USING(provider) WHERE singleton=1",
                         [],
                         |row| {
                             Ok((
@@ -107,6 +110,8 @@ impl PersistentAgentService {
                                 row.get::<_, String>(4)?,
                                 row.get::<_, String>(5)?,
                                 row.get::<_, String>(6)?,
+                                row.get::<_, Option<String>>(7)?,
+                                row.get::<_, Option<String>>(8)?,
                             ))
                         },
                     )
@@ -115,17 +120,76 @@ impl PersistentAgentService {
             })
             .map_err(database_error)?
             .ok_or_else(|| invalid("persistent agent settings are unavailable"))?;
-        let (revision, enabled, provider, execution_uid, working_directory, allowlist, filters) =
-            row;
+        let (
+            revision,
+            enabled,
+            provider,
+            execution_uid,
+            working_directory,
+            allowlist,
+            filters,
+            mut model,
+            mut effort,
+        ) = row;
+        let provider = parse_provider(&provider)?;
+        if provider == api::Provider::Codex && model.is_none() {
+            model = Some(DEFAULT_CODEX_MODEL.into());
+            effort = Some(DEFAULT_CODEX_EFFORT.into());
+        }
         Ok(api::Settings {
             revision: checked_u32(revision, "settings revision")?,
             enabled,
-            provider: parse_provider(&provider)?,
+            provider,
+            model,
+            effort,
             execution_uid: checked_u32(execution_uid, "execution uid")?,
             working_directory,
             chat_allowlist: parse_json(&allowlist, "chat allowlist")?,
             event_filters: parse_json(&filters, "event filters")?,
         })
+    }
+
+    pub fn save_model(
+        &self,
+        input: api::ModelSave,
+        actor: &str,
+        now_ms: u64,
+    ) -> Result<api::Settings, ProtocolError> {
+        let current = self.settings()?;
+        if current.revision != input.expected_revision {
+            return Err(invalid("Telegram settings changed, reload before saving"));
+        }
+        if current.provider != input.provider {
+            self.launch_spec(
+                input.provider,
+                current.execution_uid,
+                &current.working_directory,
+                None,
+            )?;
+        }
+        let provider = provider_text(input.provider);
+        let now = now_text();
+        let actor = bounded_text(actor, MAX_ERROR_BYTES);
+        self.database.transaction(|tx|{
+            validate_model(tx, &input, now_ms)?;
+            let changed=tx.execute("UPDATE agent_runtime_settings SET provider=$1,revision=revision+1,updated_at=$2,updated_by=$3 WHERE singleton=1 AND revision=$4",
+                crate::database::params![provider,now,actor,input.expected_revision])?;
+            if changed==0 {return Err(invalid("Telegram settings changed, reload before saving").into());}
+            if current.provider != input.provider {
+                let changed=tx.execute("UPDATE agent_runtime_session SET provider=$1,provider_session_id=NULL,status='stopped',last_error=NULL,updated_at=$2 WHERE singleton=1 AND active_request_id IS NULL",
+                    crate::database::params![provider,now])?;
+                if changed==0 {return Err(invalid("Wait for the active turn before switching provider").into());}
+            }
+            if let Some(model)=&input.model {
+                tx.execute("INSERT INTO agent_runtime_models(provider,model,effort) VALUES($1,$2,$3)
+                            ON CONFLICT(provider) DO UPDATE SET model=excluded.model,effort=excluded.effort",
+                    crate::database::params![provider,model,input.effort])?;
+            } else {
+                tx.execute("DELETE FROM agent_runtime_models WHERE provider=$1",[provider])?;
+            }
+            Ok(())
+        }).map_err(database_error)?;
+        self.settings()
     }
 
     pub fn save_settings(
@@ -359,6 +423,96 @@ impl PersistentAgentService {
             arguments,
             environment,
         })
+    }
+}
+
+fn validate_model(
+    connection: &crate::database::Connection,
+    input: &api::ModelSave,
+    now_ms: u64,
+) -> Result<(), DatabaseError> {
+    use api::Provider::*;
+    use devcoordinator2_api::ClientKind;
+    let (model, effort) = (input.model.as_deref(), input.effort.as_deref());
+    validate_model_arguments(input.provider, model, effort)?;
+    if model.is_none()
+        || (input.provider == Codex
+            && model == Some(DEFAULT_CODEX_MODEL)
+            && effort == Some(DEFAULT_CODEX_EFFORT))
+    {
+        return Ok(());
+    }
+    let harness = match input.provider {
+        Codex => ClientKind::Codex,
+        Claude => ClientKind::Claude,
+        Antigravity => ClientKind::Antigravity,
+    };
+    let catalog = crate::agent_routing::read_capability(connection, harness, now_ms)?;
+    if !catalog.fresh
+        || !catalog.models.iter().any(|m| Some(m.as_str()) == model)
+        || effort.is_some_and(|e| {
+            !catalog.efforts.iter().any(|v| v == e)
+                || (!catalog.pairs.is_empty()
+                    && !catalog
+                        .pairs
+                        .iter()
+                        .any(|p| Some(p.model.as_str()) == model && p.effort == e))
+        })
+    {
+        return Err(invalid("Choose an available Telegram model and reasoning effort from the current provider catalog").into());
+    }
+    Ok(())
+}
+
+fn validate_model_arguments(
+    provider: api::Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), ProtocolError> {
+    let slug = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let pair = match provider {
+        api::Provider::Codex => model.is_some() && effort.is_some(),
+        api::Provider::Claude => model.is_some() == effort.is_some(),
+        api::Provider::Antigravity => effort.is_none(),
+    };
+    if !pair
+        || model.is_some_and(|v| v.len() > 160 || !slug(v))
+        || effort.is_some_and(|v| v.len() > 80 || !slug(v))
+    {
+        return Err(invalid(
+            "Invalid Telegram model or reasoning effort for this provider",
+        ));
+    }
+    Ok(())
+}
+
+impl LaunchSpec {
+    pub(crate) fn apply_model(&mut self, settings: &api::Settings) -> Result<(), ProtocolError> {
+        if settings.provider != self.provider {
+            return Err(invalid("Telegram provider changed"));
+        }
+        let (model, effort) = (settings.model.as_deref(), settings.effort.as_deref());
+        validate_model_arguments(self.provider, model, effort)?;
+        let Some(model) = model else { return Ok(()) };
+        let mut args = vec![OsString::from("--model"), OsString::from(model)];
+        if let Some(effort) = effort {
+            if self.provider == api::Provider::Codex {
+                args.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort=\"{effort}\"").into(),
+                ]);
+            } else {
+                args.extend(["--effort".into(), effort.into()]);
+            }
+        }
+        // Codex reads its prompt from the final positional '-'.
+        let index = self.arguments.len() - usize::from(self.provider == api::Provider::Codex);
+        self.arguments.splice(index..index, args);
+        Ok(())
     }
 }
 
@@ -618,6 +772,8 @@ mod tests {
             provider: api::Provider::Codex,
             execution_uid: 1000,
             working_directory: "relative".into(),
+            model: None,
+            effort: None,
             chat_allowlist: vec![0],
             event_filters: vec![],
         };
@@ -643,6 +799,8 @@ mod tests {
                     provider: api::Provider::Codex,
                     execution_uid: 1000,
                     working_directory: "/srv/devcoordinator".into(),
+                    model: None,
+                    effort: None,
                     chat_allowlist: vec![],
                     event_filters: vec!["storage.deficit".into()],
                 },
@@ -658,6 +816,8 @@ mod tests {
                 provider: api::Provider::Codex,
                 execution_uid: 1000,
                 working_directory: "/srv/devcoordinator".into(),
+                model: None,
+                effort: None,
                 chat_allowlist: vec![],
                 event_filters: vec![],
             },

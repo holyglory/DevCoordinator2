@@ -527,6 +527,16 @@ async fn run_daemon(config: &Config) -> ExitCode {
         }
         ("direct execution hosts", Ok(()))
     });
+    let wake_db = plane.database().clone();
+    let wake_sources = config.codex_usage_sources.clone();
+    let wake_fence = installation_fence.clone();
+    let mut wake_shutdown = shutdown_rx.clone();
+    services.spawn(async move {
+        if wait_for_activation(&wake_fence, &mut wake_shutdown).await {
+            devcoordinator2_control::sketch_wake::run(wake_db, wake_sources, wake_shutdown).await;
+        }
+        ("design reply delivery", Ok(()))
+    });
     let agent_runtime = AgentRuntime::new(
         plane.persistent_agent().clone(),
         plane.telegram().clone(),

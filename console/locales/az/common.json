@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "Saxlanmış istifadə yenilənir · {time}",
   "usageSavedAt": "İstifadə qeydi · {time}",
   "usageTreeUnavailable": "Nüsxələr üzrə istifadə mövcud deyil",
-  "usageDetailsFailed": "Bəzi istifadə təfərrüatları yüklənmədi. Yenidən cəhd etmək üçün səhifəni təzələyin."
+  "usageDetailsFailed": "Bəzi istifadə təfərrüatları yüklənmədi. Yenidən cəhd etmək üçün səhifəni təzələyin.",
+  "agent_telegram": "Telegram agenti",
+  "agent_telegram_help": "Cavabları idarə edir və bu quraşdırma üçün xəbərdarlıqları nəzərdən keçirir.",
+  "agent_reasoning_effort": "Düşünmə səviyyəsi",
+  "agent_cli_default": "Standart CLI seçimi",
+  "agent_telegram_saved": "Telegram agentinin parametrləri saxlanıldı."
 }

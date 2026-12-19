@@ -37,6 +37,83 @@
 .hi-recovered{margin-top:12px;color:var(--ok)}.hi-action-result:not(:empty){margin-top:12px;color:var(--bad);overflow-wrap:anywhere}
 .hi-inbox-empty,.hi-select-prompt,.hi-empty{padding:20px;color:var(--muted);line-height:1.5}.hi-load-more{margin:12px 16px}
 .hi-error{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px;padding:12px;border:1px solid var(--bad);border-radius:6px;overflow-wrap:anywhere}.hi-error span{min-width:0}.hi-error button{flex-shrink:0}
+.health-servers {
+  margin-bottom: 16px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.health-servers-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 6px;
+}
+.health-servers-heading h2 { margin: 0; font-size: 21px; }
+.health-servers-heading a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  font-weight: 600;
+}
+.health-servers-heading a:hover, .health-servers-heading a:focus-visible { text-decoration: underline; }
+.health-servers-heading .ti { flex: 0 0 16px; }
+.health-servers-message { margin: 8px 6px 12px; color: var(--muted); }
+.health-servers:is([data-state="failed"], [data-state="stale"]) .health-servers-message { color: var(--warn); }
+.health-servers table { min-width: 0; table-layout: fixed; }
+.health-servers :is(th,td) {
+  padding: 8px;
+  vertical-align: middle;
+  text-align: start;
+  white-space: normal;
+  line-height: 1.4;
+  background: transparent;
+}
+.health-servers thead th { font-size: 13px; padding-block: 10px; }
+.health-servers thead th:nth-child(1) { width: 20%; }
+.health-servers thead th:nth-child(2) { width: 13.5%; }
+.health-servers thead th:nth-child(3) { width: 17%; }
+.health-servers thead th:nth-child(4) { width: 18%; }
+.health-servers thead th:nth-child(5) { width: 13.5%; }
+.health-server-row :is(th,td) { height: 58px; font-size: 15px; }
+.health-server-row th { font-size: 16px; color: var(--fg); }
+.health-server-row strong { font-weight: 650; }
+.health-server-row:last-child > * { border-bottom: 0; }
+.health-server-row small { display: block; color: var(--muted); font-weight: 400; font-size: 13px; }
+.health-server-row .server-status { max-width: 100%; font-size: 14px; }
+.health-server-row .server-status::before { flex-shrink: 0; }
+.health-server-row .health-server-last-seen { padding-inline-start: 18px; }
+.health-server-row .server-meter { display: block; width: 90%; }
+.health-server-row meter { display: block; height: 7px; }
+.health-server-label { display: none; }
+@container (max-width: 900px) {
+  .health-servers table, .health-servers tbody { display: block; }
+  .health-servers thead { display: none; }
+  .health-server-row {
+    display: grid;
+    grid-template-columns: repeat(6,minmax(0,1fr));
+    gap: 10px 12px;
+    padding: 12px 4px;
+    border-top: 1px solid var(--line);
+  }
+  .health-server-row :is(th,td) { grid-column: span 3; min-width: 0; height: auto; padding: 0; border: 0; }
+  .health-server-row td:nth-last-child(-n+3) { grid-column: span 2; }
+  .health-server-row .server-meter { width: 100%; font-size: inherit; }
+  .health-server-row meter { margin-top: 4px; }
+  .health-server-row td:not([data-field="status"]) .health-server-label { display: block; color: var(--muted); font-size: 12px; }
+}
+@container (max-width: 450px) {
+  .health-servers { padding-inline: 8px; }
+  .health-servers-heading h2 { font-size: 17px; }
+  .health-server-row { column-gap: 8px; }
+  .health-server-row :is(th,td) { font-size: 14px; }
+  .health-server-row small { font-size: 12px; }
+  .hi-trends-heading h2 { min-width: 0; overflow-wrap: anywhere; }
+}
 .hi-host,.hi-host-pending{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:16px;margin-bottom:20px}
 .hi-capacity,.hi-trends{min-width:0;padding:16px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
 .hi-capacity h2,.hi-trends h2{margin:0 0 12px}.hi-capacity>div{display:grid;grid-template-columns:1fr 1fr;gap:14px}

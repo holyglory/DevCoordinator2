@@ -1,5 +1,5 @@
-//! The app-server attaches connected clients to newly created threads. Usage
-//! only needs RPC replies. Opting out of the "error" notification still lets
+//! The app-server attaches connected clients to newly created threads. Local
+//! RPC clients only need replies. Opting out of the "error" notification still lets
 //! the server return errors for our own requests.
 //!
 //! Refresh from CodexMulti's `codex-rs/app-server-protocol/src/protocol/common.rs`.

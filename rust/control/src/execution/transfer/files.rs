@@ -56,7 +56,7 @@ pub(super) async fn durable_result(
     dir: &Path,
     digest: &str,
     size: Option<u64>,
-) -> io::Result<Option<u64>> {
+) -> io::Result<Option<(File, u64)>> {
     let mut file = match open(&dir.join("result.tar.gz"), false).await {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         result => result?,
@@ -71,7 +71,7 @@ pub(super) async fn durable_result(
     // A previous directory sync may have failed after the rename succeeded.
     file.sync_all().await?;
     sync_directory(dir).await?;
-    Ok(Some(bytes))
+    Ok(Some((file, bytes)))
 }
 
 pub(super) async fn publish(dir: &Path, mut file: File, digest: &str, size: u64) -> io::Result<()> {

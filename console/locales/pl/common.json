@@ -357,5 +357,10 @@
   "usageUpdatingSaved": "Aktualizowanie zapisanego użycia · {time}",
   "usageSavedAt": "Migawka użycia · {time}",
   "usageTreeUnavailable": "Brak danych o użyciu poszczególnych kopii",
-  "usageDetailsFailed": "Nie udało się wczytać części szczegółów użycia. Odśwież stronę, aby spróbować ponownie."
+  "usageDetailsFailed": "Nie udało się wczytać części szczegółów użycia. Odśwież stronę, aby spróbować ponownie.",
+  "agent_telegram": "Agent Telegrama",
+  "agent_telegram_help": "Odpowiada na wiadomości i sprawdza alerty dla tej instalacji.",
+  "agent_reasoning_effort": "Poziom rozumowania",
+  "agent_cli_default": "Domyślne ustawienie CLI",
+  "agent_telegram_saved": "Zapisano ustawienia agenta Telegrama."
 }

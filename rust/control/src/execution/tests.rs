@@ -92,6 +92,27 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
     let (stop, running) = start(service.clone());
     let host = || service.list().unwrap().hosts.remove(1);
     until(|| host().online).await;
+    let inventory = serde_json::to_value(service.list().unwrap()).unwrap();
+    let contract = &inventory["contract"];
+    assert_eq!(contract["version"], 1);
+    let demand = &contract["demand"];
+    assert_eq!(demand["exclusive_semantics"], "exact_named_worker_lock");
+    assert_eq!(demand["device_prefix"], "device:");
+    assert_eq!(demand["quiet_cpu_percent_max"], 5);
+    assert_eq!(demand["quiet_seconds"], 30);
+    assert_eq!(demand["sustained_cpu_seconds"], 180);
+    assert_eq!(demand["legacy_wrappers_coordinate"], false);
+    assert_eq!(demand["automatic_physical_device_detection"], false);
+    assert_eq!(demand["external_conditions_guaranteed"], false);
+    assert!(inventory["hosts"][1]["health"]["queue"].is_array());
+    assert!(inventory["hosts"][1]["health"]["devices"].is_array());
+    let runtime = &contract["runtime"];
+    assert_eq!(runtime["stdin"], "null");
+    assert_eq!(runtime["stdout"], "stdout.log");
+    assert_eq!(runtime["stderr"], "stderr.log");
+    assert_eq!(runtime["live_duplex_pipe"], false);
+    assert_eq!(runtime["reverse_forwarding"], false);
+    assert_eq!(contract["outputs"]["per_job_record_zero_guarantee"], false);
     service
         .configure(
             api::Configure::Pause {
@@ -130,7 +151,7 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
             .submit(
                 api::Submit {
                     title: "Different".into(),
-                    ..request
+                    ..request.clone()
                 },
                 &caller
             )
@@ -179,6 +200,58 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
     assert!(download(&rpc, &id, &dest).await.is_err());
     assert_eq!(fs::read(dest).unwrap(), archive);
     assert!(!recovered.root.join(&id).join("source.tar.gz").exists());
+    assert_eq!(
+        fs::read_dir(serving.join("worker-data/jobs"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // A verified archive by itself must never authorize the loss of a
+    // requested output. Keep the remote workspace across reconnects.
+    let incomplete = recovered
+        .submit(
+            api::Submit {
+                command: vec!["/bin/cp".into(), "source".into(), "valid".into()],
+                outputs: vec!["valid".into(), "missing".into()],
+                idempotency_key: "two".into(),
+                reservation_seconds: 0,
+                ..request
+            },
+            &caller,
+        )
+        .unwrap();
+    let partial = || recovered.status(&incomplete.id, &caller).unwrap();
+    until(|| partial().phase == "outputs_incomplete").await;
+    let state = partial();
+    assert_eq!(state.problem.as_deref(), Some("output_collection_failed"));
+    let advice = state.refusal.as_ref().unwrap();
+    assert_eq!(advice.code, "outputs_incomplete");
+    assert!(!advice.retryable);
+    assert!(advice.action.contains("execution.result"));
+    assert!(advice.action.contains("release"));
+    let file = path.join("partial.tar.gz");
+    download(&rpc, &incomplete.id, &file).await.unwrap();
+    let outputs = path.join("recovered");
+    devcoordinator2_worker::archive::unpack(&file, &outputs).unwrap();
+    assert_eq!(fs::read(outputs.join("outputs/valid")).unwrap(), b"later");
+    assert!(
+        fs::read_dir(serving.join("worker-data/jobs"))
+            .unwrap()
+            .any(|e| e.unwrap().path().join("work/valid").exists())
+    );
+    let release = |digest: String| {
+        recovered.release(
+            api::Release {
+                id: incomplete.id.clone(),
+                result_sha256: digest,
+            },
+            &caller,
+        )
+    };
+    assert!(release("0".repeat(64)).is_err());
+    assert_eq!(partial().phase, "outputs_incomplete");
+    release(state.result_sha256.unwrap()).unwrap();
+    until(|| partial().phase == "released").await;
     assert_eq!(
         fs::read_dir(serving.join("worker-data/jobs"))
             .unwrap()

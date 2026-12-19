@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Updating saved usage · {time}",
   "usageSavedAt": "Usage snapshot · {time}",
   "usageTreeUnavailable": "Worktree-specific usage unavailable",
-  "usageDetailsFailed": "Some usage details couldn’t load. Reload the page to try again."
+  "usageDetailsFailed": "Some usage details couldn’t load. Reload the page to try again.",
+  "agent_telegram": "Telegram agent",
+  "agent_telegram_help": "Handles replies and reviews alerts for this installation.",
+  "agent_reasoning_effort": "Reasoning effort",
+  "agent_cli_default": "CLI default",
+  "agent_telegram_saved": "Telegram agent settings saved."
 }

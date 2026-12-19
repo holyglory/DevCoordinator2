@@ -22,6 +22,11 @@ impl BotIdentity {
 }
 
 pub(super) fn link_command(message: &TelegramAgentMessage) -> Option<&'static str> {
+    // In a private reply the whole message belongs to the conversation.
+    // Standalone /start and /stop still manage the account link.
+    if message.chat_type == "private" && message.reply_to_message_id.is_some() {
+        return None;
+    }
     let mut words = message.text.as_deref()?.split_whitespace();
     let first = words.next()?;
     let token = if first.starts_with('@') && message.chat_id < 0 {
@@ -153,10 +158,7 @@ impl TelegramService {
                     message.chat_label.as_deref().unwrap_or_default(),
                 );
             }
-            if !service.sketch_reply(&message)? {
-                service.ingest_agent_message(&message)?;
-            }
-            Ok(())
+            service.ingest_agent_message(&message)
         })
         .await
     }

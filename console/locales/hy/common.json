@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "Պահված տվյալները թարմացվում են · {time}",
   "usageSavedAt": "Օգտագործման պատկերը · {time}",
   "usageTreeUnavailable": "Ըստ պատճենի օգտագործումը հասանելի չէ",
-  "usageDetailsFailed": "Օգտագործման որոշ մանրամասներ չբեռնվեցին։ Կրկին փորձելու համար վերաբեռնեք էջը։"
+  "usageDetailsFailed": "Օգտագործման որոշ մանրամասներ չբեռնվեցին։ Կրկին փորձելու համար վերաբեռնեք էջը։",
+  "agent_telegram": "Telegram-ի գործակալ",
+  "agent_telegram_help": "Մշակում է պատասխանները և ստուգում այս տեղադրման ահազանգերը։",
+  "agent_reasoning_effort": "Դատողության մակարդակ",
+  "agent_cli_default": "CLI-ի լռելյայն արժեքը",
+  "agent_telegram_saved": "Telegram-ի գործակալի կարգավորումները պահպանվել են։"
 }

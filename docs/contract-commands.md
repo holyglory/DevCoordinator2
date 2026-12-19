@@ -1130,6 +1130,15 @@ the runtime provider, with Codex as the default. An optional
 switch with the routing change in one transaction. Other clients can omit it
 to edit routing alone.
 
+For Telegram alone, read the runtime settings and call
+`agent.runtime.model.save` with `expected_revision`, `provider`, `model`
+and `effort`. The Codex default is `gpt-6.3-astra` and `max`. The global
+`agent.settings.get` catalog supplies the supported pairs. Claude can
+also use its default with both fields null. Antigravity uses a model slug
+and null effort, or both null for its CLI default. Credentials, account,
+event filters and routing rules stay intact. A model change on the same
+provider retains the session and takes effect on its next turn.
+
 The agent accepts instructions from private chats linked to administrators.
 An empty `chat_allowlist` permits those private chats only. When set, list each
 authorized private ID and each permitted group ID. Both the sender's private
@@ -1139,9 +1148,13 @@ issue commands. The existing `/start` and `/stop` commands manage links.
 An administrator may explicitly send text to another bot-accessible chat
 with `agent.runtime.telegram.send` without granting it command privileges.
 
-The agent receives one copy of each notification with a matching subscription.
-List exact event kinds such as `alert.opened` in `event_filters` to suppress
-them for the agent. Direct subscriber delivery continues. Instruct the agent
+The agent reviews subscribed events before delivery. Repeated test failures
+can share one explanation. The agent can keep routine checks quiet. Full
+release or pre-merge failures and important operational notices still
+reach subscribers. A plain-language fallback covers an unavailable agent.
+Recipient permissions are checked again before sending. List exact event
+kinds such as `alert.opened` in `event_filters` to skip agent review for
+those kinds while retaining subscriber notices. Instruct the agent
 which events it may act on and which results to report. After an interrupted
 turn, verify the effects before resending. The daemon never automatically
 repeats an instruction that could already have changed the host.
@@ -1370,9 +1383,18 @@ revision requires a fresh read before another change.
 
 [Direct execution](execution-hosts.md) uses the administrator operations
 `execution.list`, `execution.configure`, `execution.tailscale`, `execution.submit`,
-`execution.status` and `execution.commit` through the CLI or MCP. The last three
-require a local non-root caller. The submitting account can read private
-result chunks with `execution.result` or download the verified archive with
-`execution-download`. The destination account uses `execution.broker` for
-local admission and recovery. No execution command travels in an SSH shell
-argument. The wire protocol carries the job over standard input.
+`execution.status` and `execution.commit` through the CLI or MCP. Check
+`execution.list` before submitting. Its `contract` describes exact resource
+locks, the quiet window, the process environment, reservations, required
+outputs and cleanup limits. Each host's `health` supplies its platform,
+metrics, devices, open reservations and running or waiting jobs. Treat
+offline readings as historical. The local non-root submitting account can
+check `execution.status` for recovery advice in `refusal`, read private
+chunks with `execution.result` or download the verified archive with
+`execution-download`. If a required output is missing, recover any remaining
+data before using the destructive `execution.release` with that job's ID and
+verified result digest. Ordinary complete results need no manual release.
+The destination uses `execution.broker` for local admission and recovery.
+The SSH transport carries the request on its own standard input. The job
+receives closed input and writes to logs. Use an existing reviewed transport
+for an interactive control pipe or reverse forwarding.

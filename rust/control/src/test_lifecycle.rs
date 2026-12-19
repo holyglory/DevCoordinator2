@@ -130,6 +130,10 @@ pub struct TestLifecycleEvent {
     pub duration_seconds: Option<f64>,
     pub caller_uid: u32,
     pub client: String,
+    pub requested_tier: Option<devcoordinator2_api::params::ValidationTier>,
+    pub proof: Option<ApiProofKind>,
+    pub cleanup_failed: bool,
+    pub termination_reason: Option<devcoordinator2_api::results::RunTerminationReason>,
 }
 
 pub trait TestEventSink: Send + Sync + 'static {
@@ -680,6 +684,11 @@ impl TestLifecycle {
             duration_seconds: summary.duration_seconds,
             caller_uid: summary.caller_uid,
             client: summary.client,
+            requested_tier: Some(summary.requested_tier),
+            proof: Some(summary.proof),
+            cleanup_failed: summary.container_cleanup_status
+                == Some(devcoordinator2_api::test_containers::ContainerCleanupStatus::Failed),
+            termination_reason: summary.termination_reason,
         });
         Ok(())
     }
@@ -1324,6 +1333,10 @@ impl TestLifecycle {
                     duration_seconds: None,
                     caller_uid: requester_uid,
                     client: client_name(caller),
+                    requested_tier: None,
+                    proof: None,
+                    cleanup_failed: false,
+                    termination_reason: None,
                 });
                 Ok(started)
             }
@@ -2899,6 +2912,10 @@ impl TestLifecycle {
             duration_seconds: summary.duration_seconds,
             caller_uid: handle.requester_uid,
             client: handle.client.clone(),
+            requested_tier: Some(summary.requested_tier),
+            proof: Some(summary.proof),
+            cleanup_failed: !creation_sealed || !fixtures_cleaned || !container_cleanup_complete,
+            termination_reason: summary.termination_reason,
         });
         let mut state = handle
             .state

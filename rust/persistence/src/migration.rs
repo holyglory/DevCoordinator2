@@ -867,11 +867,15 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
     // SQLite authority has no checkpoint rows to import.
     const POSTGRES_ONLY_TABLES: &[&str] = &[
         "agent_runtime_settings",
+        "agent_runtime_models",
         "agent_runtime_session",
         "agent_runtime_notifications",
         "telegram_agent_inbox",
         "telegram_agent_routes",
         "telegram_sketch_albums",
+        "telegram_sketch_reply_routes",
+        "sketch_conversations",
+        "sketch_conversation_deliveries",
         "execution_hosts",
         "execution_jobs",
         "execution_admissions",

@@ -472,7 +472,7 @@ const destinationHref = view => {
   return view;
 };
 const PROJECT_DETAIL_VIEWS = new Set([`#/plan/${REPO}`, `#/progress/${REPO}`, `#/usage/${REPO}`, `#/performance/${REPO}`, `#/decisions/${REPO}`]);
-const ADMIN_ONLY = ['agent.runtime.settings.get', 'agent.runtime.settings.save', 'agent.runtime.status.get', 'agent.runtime.telegram.send', 'agent.settings.get', 'agent.settings.save', 'agent.roles.save', 'agent.capabilities.report', 'agent.instruction.current', 'health.summary', 'health.incidents', 'health.incident.update', 'health.containers', 'health.container_remove', 'user.list', 'user.invite', 'user.remove', 'grant.set', 'grant.remove', 'test.list', 'test.start', 'test.stop', 'test.history', 'test.artifact.catalog', 'test.artifact.file', 'test.log.catalog', 'test.log.tail', 'test.log.search', 'test.log.range', 'test.log.failure_context', 'test.log.retention.get', 'test.log.retention.set', 'test.evidence.get', 'test.evidence.image', 'test.evidence.feedback.create', 'test.evidence.feedback.reply', 'test.evidence.feedback.edit', 'test.evidence.feedback.state', 'test.evidence.feedback.delete', 'test.capacity.get', 'test.capacity.set', 'deployment.apply', 'deployment.rollback', 'deployment.remove', 'deployment.set_domain', 'task.create', 'task.update', 'release.create', 'release.update', 'release.request', 'release.deliver', 'decision.record', 'decision.summarize'];
+const ADMIN_ONLY = ['execution.list', 'agent.runtime.model.save', 'agent.runtime.settings.get', 'agent.runtime.settings.save', 'agent.runtime.status.get', 'agent.runtime.telegram.send', 'agent.settings.get', 'agent.settings.save', 'agent.roles.save', 'agent.capabilities.report', 'agent.instruction.current', 'health.summary', 'health.incidents', 'health.incident.update', 'health.containers', 'health.container_remove', 'user.list', 'user.invite', 'user.remove', 'grant.set', 'grant.remove', 'test.list', 'test.start', 'test.stop', 'test.history', 'test.artifact.catalog', 'test.artifact.file', 'test.log.catalog', 'test.log.tail', 'test.log.search', 'test.log.range', 'test.log.failure_context', 'test.log.retention.get', 'test.log.retention.set', 'test.evidence.get', 'test.evidence.image', 'test.evidence.feedback.create', 'test.evidence.feedback.reply', 'test.evidence.feedback.edit', 'test.evidence.feedback.state', 'test.evidence.feedback.delete', 'test.capacity.get', 'test.capacity.set', 'deployment.apply', 'deployment.rollback', 'deployment.remove', 'deployment.set_domain', 'task.create', 'task.update', 'release.create', 'release.update', 'release.request', 'release.deliver', 'decision.record', 'decision.summarize'];
 const OPERATOR_ONLY = ['usage.repositories', 'usage.repository', 'progress.repositories', 'progress.repository'];
 
 // The Console may inspect a plan but this fixture never implements removal.
@@ -789,13 +789,14 @@ async function startFakeDaemon(dir) {
         && (!scenario.delayOperations || scenario.delayOperations.includes(req.operation))
         && !scenario.delayExceptOperations?.includes(req.operation)) await new Promise((resolve) => delayedReplies.add(resolve));
       const cmd = req.operation;
+      if (scenario.denied && ADMIN_ONLY.includes(cmd)) return reply({ ok: false, error: { code: 'permission_denied', message: `${cmd} requires administrator`, detail: '' } });
       if (cmd === 'project.context' && scenario.projectContextFixture) {
         if (scenario.projectContextHold && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
         const repositoryIds = Array.isArray(req.params.repository_ids) ? req.params.repository_ids : [];
         if (repositoryIds.includes(scenario.projectContextErrorRepository)) return reply({ ok: false, error: { code: 'internal_error', message: 'Fixture project membership unavailable', detail: '' } });
       }
       if ((scenario.cacheState || scenario.usageIndexing || scenario.usageReason) && req.params.wait_for_refresh && !mutable.cacheReleased) await new Promise((resolve) => delayedReplies.add(resolve));
-      if (cmd === 'agent.runtime.settings.get') return reply({ ok: true, data: { provider: mutable.agentProvider, revision: mutable.agentRevision, enabled: true, execution_uid: 1000, working_directory: '/', chat_allowlist: [], event_filters: [] } });
+      if (cmd === 'agent.runtime.settings.get') return reply({ ok: true, data: { provider: mutable.agentProvider, revision: mutable.agentRevision, enabled: true, execution_uid: 1000, working_directory: '/', chat_allowlist: [], event_filters: [], model:mutable.agentProvider === 'codex' ? 'gpt-6.3-astra' : null, effort:mutable.agentProvider === 'codex' ? 'max' : null } });
       if (cmd === 'agent.settings.save' && req.params.expected_runtime_revision === mutable.agentRevision && req.params.scope === 'global') {
         mutable.agentProvider = req.params.harness;
         mutable.agentRevision++;
@@ -836,7 +837,6 @@ async function startFakeDaemon(dir) {
         mutable.failNextLogPage = false;
         return reply({ ok: false, error: { code: 'log_unavailable', message: 'Earlier output is temporarily unavailable.', detail: '' } });
       }
-      if (scenario.denied && ADMIN_ONLY.includes(cmd)) return reply({ ok: false, error: { code: 'permission_denied', message: `${cmd} requires administrator`, detail: '' } });
       if (cmd.startsWith('execution.') && !scenario.admin) return reply({ok:false,error:{code:'permission_denied',message:'Administrator access required'}});
       if (cmd === 'execution.list') return reply({ok:true,data:serverInventory()});
       if (cmd === 'execution.tailscale') return reply({ok:true,data:serverDevices()});
@@ -1278,6 +1278,8 @@ function matrixViewSettled(view) {
   if (document.querySelector('.skeleton')) return false;
   if (view !== '#/health') return true;
   const root = document.querySelector('main .health-dashboard');
+  const fleet = root?.querySelector('.health-servers');
+  if (fleet && fleet.dataset.state === 'loading') return false;
   return Boolean(root?.querySelector('#hi-incident-panel')
     && root.querySelector('.hi-repositories[aria-busy="false"]')
     && root.querySelector('[data-hi-host-slot] > .hi-error, .hi-host[data-state="ready"] #hi-history[aria-busy="false"]'));
@@ -1959,6 +1961,8 @@ async function run(tmp, cleanup) {
           });
           const headerRect = header.getBoundingClientRect();
           const healthSummary = document.querySelector('.hi-host');
+          const healthFleet = document.querySelector('.health-servers');
+          const healthFleetRows = [...document.querySelectorAll('.health-server-row')];
           const healthStorageItems = [...document.querySelectorAll('.hi-storage-breakdown > div')];
           const healthCapacityRects = [...document.querySelectorAll('.hi-capacity-cell')].map((element) => element.getBoundingClientRect());
           const healthCapacityRows = new Map();
@@ -1988,6 +1992,8 @@ async function run(tmp, cleanup) {
             projectPickerCount: document.querySelectorAll('[data-project-picker]').length,
             projectNativeSelectCount: document.querySelectorAll('[data-project-picker] select').length,
             sharedProjectCount: document.querySelectorAll('[data-project-list]').length,
+            healthServerRows: healthFleetRows.length,
+            healthServerLinks: document.querySelectorAll('.health-servers a[href="#/servers"]').length,
             health: healthSummary ? {
               capacityCards: healthCapacityRects.length,
               statusItems: document.querySelectorAll('.health-status-item').length,
@@ -1996,6 +2002,13 @@ async function run(tmp, cleanup) {
               incidentsInInitialViewport: healthIncidentDisclosureRect?.top >= 0 && healthIncidentDisclosureRect?.bottom <= window.innerHeight,
               incidentsBeforePrimary: healthIncidentDisclosure?.getBoundingClientRect().bottom <= healthSummaryRect.top + 1,
               incidentsCollapsed: document.querySelector('#hi-incident-panel')?.hidden === true,
+              fleet: healthFleet ? {
+                state: healthFleet.dataset.state || '',
+                rows: healthFleetRows.length,
+                statuses: healthFleetRows.map(row => row.dataset.status || ''),
+                labeledRows: healthFleetRows.every(row => ['server','status','cpu','memory','disk','running','waiting'].every(field => row.querySelector(`[data-field="${field}"]`))),
+                overflow: healthFleet.scrollWidth > healthFleet.clientWidth + 1,
+              } : null,
               storageItems: healthStorageItems.map((element) => ({
                 text: element.innerText,
                 clipped: element.scrollWidth > element.clientWidth + 1 || element.scrollHeight > element.clientHeight + 1,
@@ -2060,7 +2073,14 @@ async function run(tmp, cleanup) {
             && metrics.health?.incidentsCollapsed,
             JSON.stringify(metrics.health));
           check(`${label}: storage attribution stays available on demand`, metrics.health?.storageItems.length === 5);
+          check(`${label}: registered machines render as labeled Health rows`, metrics.health?.fleet?.state === 'ready'
+            && metrics.health.fleet.rows >= 5 && metrics.health.fleet.labeledRows && !metrics.health.fleet.overflow,
+            JSON.stringify(metrics.health?.fleet));
 
+        }
+        if (scenarioName === 'denied' && view === '#/health') {
+          check(`${label}: viewers do not receive or link to registered machines`, metrics.healthServerRows === 0
+            && metrics.healthServerLinks === 0, JSON.stringify(metrics.health?.fleet));
         }
         if (scenarioName === 'populated' && view === `#/plan/${REPO}`) {
           check(`${label}: plan shows owner controls for the administrator`, metrics.planControls >= 3, `${metrics.planControls} controls`);
@@ -3601,6 +3621,9 @@ async function run(tmp, cleanup) {
   check('agent settings: the legacy link resolves to the real role matrix inside Admin',
     new URL(page.url()).hash === '#/admin?settings=agents' && /Work role configuration/.test(await page.innerText('main'))
     && await page.locator('.agent-role-table tbody tr').count() === 3);
+  check('agent settings: Codex keeps the Telegram default even when the catalog omits it',
+    await page.inputValue('#telegram-model') === 'gpt-6.3-astra' && await page.inputValue('#telegram-effort') === 'max'
+    && await page.locator('#telegram-save').isDisabled());
   // A failed discovery has a one minute retry delay. Keep this editor open
   // through that boundary, including the operator's unsaved selection.
   const warming = await context.newPage();
@@ -3667,7 +3690,7 @@ async function run(tmp, cleanup) {
 
   const routingHint = page.locator('.agent-settings-heading .muted');
   check('agent settings: an unsaved global switch names the next Telegram provider',
-    /Telegram.*Claude/.test(await routingHint.innerText()));
+    /Telegram.*Claude/.test(await routingHint.innerText()) && await page.locator('.agent-telegram').count() === 0);
   check('agent settings: changing the selection alone does not save a provider',
     !daemon.calls.some(c => c.operation === 'agent.settings.save' || c.operation === 'agent.runtime.settings.save'));
 
@@ -3686,6 +3709,7 @@ async function run(tmp, cleanup) {
   await page.waitForFunction(() => document.activeElement?.id === 'agent-repository');
   check('agent settings: follow a page of hidden copies to the selectable source',
     await page.inputValue('#agent-repository') === REPO && !(await routingHint.innerText()).includes('Telegram') &&
+    await page.locator('.agent-telegram').count() === 0 &&
     daemon.calls.some(c => c.operation === 'agent.settings.get' && c.params.harness === 'claude'
       && c.params.include_repositories && c.params.after_repository_id === 'r0000000000000001') &&
     daemon.calls.some(c => c.operation === 'agent.settings.get' && c.params.scope === 'repository'
@@ -3704,7 +3728,8 @@ async function run(tmp, cleanup) {
     await page.waitForFunction(() => document.activeElement?.id === 'agent-save' && !document.activeElement.disabled);
     check(`agent settings: ${harness} saves routing only and stays selected`,
       input.harness === harness && input.scope === 'global' && !('expected_runtime_revision' in input)
-      && await page.inputValue('#agent-harness') === harness && !(await routingHint.innerText()).includes('Telegram'));
+      && await page.inputValue('#agent-harness') === harness && !(await routingHint.innerText()).includes('Telegram')
+      && await page.locator('.agent-telegram').count() === 0);
   }
   await page.reload();
   await page.waitForSelector('.agent-role-table');

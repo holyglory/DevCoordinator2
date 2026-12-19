@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { agentSettingsFormalConfig, explorerFormalConfig, projectNavigationFormalConfig } from './project-explorer-formal.mjs';
 import { hasFreshGithubObservation, retainedPrimary, verifyAgentSettingsJourney } from './verify-live-projects.mjs';
+import { verifyTelegramSettings } from './verify-telegram-settings.mjs';
 const execute = promisify(execFile);
 
 const atlas = { project: 'project-atlas', repository: 'r1111111111111111' };
@@ -329,6 +330,10 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
   page.setDefaultTimeout(8000);
   const fixture=await call('fixture.projects.context');
   const id=fixture.project_id, route=`${base}#/projects/${encodeURIComponent(id)}`;
+  if (process.env.CONSOLE_VERIFY_AGENT_SETTINGS_ONLY) {
+    await verifyTelegramSettings({page, base, call, request, check});
+    return verifyProjectFormals({page,base,call,check,cookieFor,out,root,temporary,id});
+  }
   await verifyProjectNavigation({page,browser,base,cookieFor,check});
   const branch=()=>page.locator('[data-pe-branch]').filter({hasText:'codex/clock-divider-drag'});
   await check('Live handoff requires a recent complete GitHub observation independent of local availability',async()=>{
@@ -809,12 +814,16 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     assert.equal(await page.locator('[data-pe-inspector]').getByText('Discard this phone draft',{exact:true}).count(),0);
   },page);
   await verifyAgentProfiles({page, base, call, check, fixture, temporary});
+  await verifyProjectFormals({page,base,call,check,cookieFor,out,root,temporary,id});
+}
+
+async function verifyProjectFormals({page,base,call,check,cookieFor,out,root,temporary,id}) {
   const suites = [
     { name:'settings',binary:process.env.AGENT_SETTINGS_FORMAL_BINARY,build:agentSettingsFormalConfig },
     { name:'explorer',binary:process.env.PROJECT_EXPLORER_FORMAL_BINARY,build:explorerFormalConfig,projectId:id },
     { name:'navigation',binary:process.env.PROJECT_SHELL_FORMAL_BINARY,build:projectNavigationFormalConfig,projectId:atlas.project,repositoryId:atlas.repository },
   ];
-  for (const suite of suites.filter(entry=>entry.binary)) await check(`Project ${suite.name} fresh formal light and dark coverage`,async()=>{
+  for (const suite of suites.filter(entry=>entry.binary && (!process.env.CONSOLE_VERIFY_AGENT_SETTINGS_ONLY || entry.name==='settings'))) await check(`Project ${suite.name} fresh formal light and dark coverage`,async()=>{
     const binary=suite.binary;const pw=process.env.CONSOLE_VERIFY_PLAYWRIGHT||'/opt/holyskills-validation-runtime';
     const status=await call('project.status',{project_id:id});const branchId=status.branches.find(b=>b.branch_name==='codex/clock-divider-drag').branch_id;
     const index=await page.request.get(base);assert.equal(index.status(),200);

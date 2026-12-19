@@ -357,5 +357,10 @@
   "usageUpdatingSaved": "Ažuriranje sačuvane upotrebe · {time}",
   "usageSavedAt": "Snimak upotrebe · {time}",
   "usageTreeUnavailable": "Upotreba po kopiji nije dostupna",
-  "usageDetailsFailed": "Neke detalje o upotrebi nije bilo moguće učitati. Ponovo učitajte stranicu da pokušate još jednom."
+  "usageDetailsFailed": "Neke detalje o upotrebi nije bilo moguće učitati. Ponovo učitajte stranicu da pokušate još jednom.",
+  "agent_telegram": "Agent za Telegram",
+  "agent_telegram_help": "Obrađuje odgovore i pregledava upozorenja za ovu instalaciju.",
+  "agent_reasoning_effort": "Nivo zaključivanja",
+  "agent_cli_default": "Zadano u CLI-ju",
+  "agent_telegram_saved": "Postavke agenta za Telegram su sačuvane."
 }

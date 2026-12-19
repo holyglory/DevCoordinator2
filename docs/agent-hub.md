@@ -163,6 +163,9 @@ Messages sent to that room after the invitation go to the authorized
 administrator chats. The Telegram message includes the sending chat's
 display name, its repository label and the room ID.
 
-Use Telegram’s **Reply** on the forwarded message to send text or a caption
-back to that room. A separate message goes to the installation agent.
+Use Telegram’s **Reply** on the forwarded message to ask the installation
+agent to reply to that room. The agent reads the user's wording and any
+attached media before responding. The delivered message identity fixes
+the room. Pasted quotes cannot redirect a reply. A separate message goes
+to the installation agent without that room context.
 Private rooms without the relay and all public rooms stay outside this flow.

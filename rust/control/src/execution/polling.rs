@@ -11,6 +11,7 @@ struct Progress {
     dest: Destination,
     job: Job,
     commit: bool,
+    release_requested: bool,
     verified: Option<String>,
     attempts: u32,
 }
@@ -63,12 +64,12 @@ impl Execution {
 
     fn jobs(&self) -> Result<Vec<Progress>> {
         self.database.read(|c|{
-            let mut q=c.prepare("SELECT h.target,h.owner_uid,h.windows,h.worker_id,j.job::text,j.commit_requested,j.result_sha256,j.attempts FROM execution_jobs j JOIN execution_hosts h ON j.host=h.name WHERE j.phase NOT IN ('released','rejected') AND j.retry_at<=$1 AND h.problem IS NULL AND h.worker_id IS NOT NULL AND h.sampled_at>=$2 ORDER BY j.retry_at,j.created_at")?;
-            let rows=q.query_map(params![now(),now().saturating_sub(45)],|r|Ok((Destination{target:r.get(0)?,uid:r.get(1)?,windows:r.get(2)?,worker_id:r.get(3)?},r.get::<_,String>(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?;
+            let mut q=c.prepare("SELECT h.target,h.owner_uid,h.windows,h.worker_id,j.job::text,j.commit_requested,j.result_sha256,j.attempts,j.phase='release_requested' FROM execution_jobs j JOIN execution_hosts h ON j.host=h.name WHERE j.phase NOT IN ('released','rejected','outputs_incomplete') AND j.retry_at<=$1 AND h.problem IS NULL AND h.worker_id IS NOT NULL AND h.sampled_at>=$2 ORDER BY j.retry_at,j.created_at")?;
+            let rows=q.query_map(params![now(),now().saturating_sub(45)],|r|Ok((Destination{target:r.get(0)?,uid:r.get(1)?,windows:r.get(2)?,worker_id:r.get(3)?},r.get::<_,String>(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?;
             let mut work=Vec::new();
             for row in rows{
-                let (dest,raw,commit,verified,attempts)=row?;
-                work.push(Progress{dest,job:serde_json::from_str(&raw).map_err(|_|bad("Invalid saved execution."))?,commit,verified,attempts});
+                let (dest,raw,commit,verified,attempts,release_requested)=row?;
+                work.push(Progress{dest,job:serde_json::from_str(&raw).map_err(|_|bad("Invalid saved execution."))?,commit,verified,attempts,release_requested});
             }
             Ok(work)
         }).map_err(db)
@@ -76,12 +77,20 @@ impl Execution {
 
     async fn advance(&self, p: Progress) -> Result<()> {
         let dir = self.root.join(&p.job.id);
-        let reply = transfer::advance(&p.dest, &p.job, &dir, p.commit, p.verified.as_deref()).await;
+        let reply = transfer::advance(
+            &p.dest,
+            &p.job,
+            &dir,
+            p.commit,
+            p.verified.as_deref(),
+            p.release_requested,
+        )
+        .await;
         let id = p.job.id;
         match reply {
             Ok(reply) => {
                 let phase = reply.phase;
-                let sha = if phase == "collected" {
+                let sha = if matches!(phase.as_str(), "collected" | "outputs_incomplete") {
                     Some(reply.result_sha256)
                 } else {
                     None
@@ -92,7 +101,8 @@ impl Execution {
                     0
                 };
                 self.database.call(|c|{
-                    c.execute("UPDATE execution_jobs SET phase=$2,exit_code=COALESCE($3,exit_code),result_sha256=COALESCE($4,result_sha256),retry_at=$5,problem=NULL WHERE id=$1",params![id,phase,reply.exit_code,sha,now()+delay])?;
+                    c.execute("UPDATE execution_jobs SET phase=$2,exit_code=COALESCE($3,exit_code),result_sha256=COALESCE($4,result_sha256),retry_at=$5,
+                        problem=CASE WHEN $2='outputs_incomplete' THEN 'output_collection_failed' ELSE NULL END WHERE id=$1",params![id,phase,reply.exit_code,sha,now()+delay])?;
                     Ok(())
                 }).map_err(db)?;
                 if phase == "released" {

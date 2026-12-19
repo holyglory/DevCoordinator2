@@ -89,11 +89,11 @@
 .server-row small, .server-job small { display: block; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
 .server-row small { grid-column: 2 / -1; }
 .server-row, .server-status { --status: var(--ok); }
-.servers-page [data-status="offline"], .servers-page [data-status="unavailable"] { --status: var(--muted); }
-.servers-page [data-status="paused"], .servers-page [data-status="pending"] { --status: var(--warn); }
+:is(.servers-page,.health-servers) :is([data-status="offline"], [data-status="unavailable"]) { --status: var(--muted); }
+:is(.servers-page,.health-servers) :is([data-status="paused"], [data-status="pending"]) { --status: var(--warn); }
 .server-status { display: inline-flex; gap: 8px; align-items: center; color: var(--status); font-size: 13.5px; font-weight: 600; }
 .server-row .server-status { --status: inherit; }
-.server-row::before, .server-identity .server-status::before {
+.server-row::before, :is(.server-identity,.health-server-row) .server-status::before {
   content: "";
   display: block;
   width: 10px;

@@ -430,12 +430,21 @@ The wait includes time before process start. Keep the existing request,
 continue independent work and wait through the supported completion path.
 Do not raise limits, stop another run or duplicate a collection to skip a wait.
 
-For a directly connected worker, check `execution.list` and the user's
-instructions before choosing a destination. Review inputs and outputs,
+For a directly connected worker, read the `contract` in `execution.list`
+and the user's instructions before choosing a destination. Compare live
+capacity, queues and devices in each host's `health`. An exclusive name
+such as `gpu` coordinates workers' jobs that request that exact name.
+Check physical hardware separately. A `device:` lock requires an advertised
+label. Existing wrappers, supervisor leases, interactive pipes and reverse
+forwarding can require a different approved route. Review inputs and outputs,
 then use `execution.submit` with the registered checkout, a stable request
 key and any resource or quiet requirements. Follow `execution.status` and
 use `execution.commit` for a held reservation. Retrieve the verified archive
 with `execution-download` or `execution.result` and check its exit status.
+If status reports `outputs_incomplete`, read the recovery advice and recover
+needed data before any authorized `execution.release`. Cleanup retains a
+small hashed receipt for safe retries. Use a reviewed alternative if even
+that residue is forbidden.
 The host owns its queue. A lost connection does not authorize duplicate
 work. Follow the [worker guide](../../docs/execution-hosts.md).
 

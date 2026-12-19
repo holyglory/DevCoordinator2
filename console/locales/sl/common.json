@@ -357,5 +357,10 @@
   "usageUpdatingSaved": "Posodabljanje shranjene uporabe · {time}",
   "usageSavedAt": "Posnetek uporabe · {time}",
   "usageTreeUnavailable": "Uporaba po kopijah ni na voljo",
-  "usageDetailsFailed": "Nekaterih podrobnosti o porabi ni bilo mogoče naložiti. Za ponovni poskus znova naložite stran."
+  "usageDetailsFailed": "Nekaterih podrobnosti o porabi ni bilo mogoče naložiti. Za ponovni poskus znova naložite stran.",
+  "agent_telegram": "Agent za Telegram",
+  "agent_telegram_help": "Obravnava odgovore in pregleduje opozorila za to namestitev.",
+  "agent_reasoning_effort": "Raven sklepanja",
+  "agent_cli_default": "Privzeto v CLI",
+  "agent_telegram_saved": "Nastavitve agenta za Telegram so shranjene."
 }

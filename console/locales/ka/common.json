@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "შენახული მონაცემები ახლდება · {time}",
   "usageSavedAt": "გამოყენების ჩანაწერი · {time}",
   "usageTreeUnavailable": "ასლების მიხედვით გამოყენება მიუწვდომელია",
-  "usageDetailsFailed": "გამოყენების ზოგი დეტალი ვერ ჩაიტვირთა. ხელახლა საცდელად განაახლეთ გვერდი."
+  "usageDetailsFailed": "გამოყენების ზოგი დეტალი ვერ ჩაიტვირთა. ხელახლა საცდელად განაახლეთ გვერდი.",
+  "agent_telegram": "Telegram-ის აგენტი",
+  "agent_telegram_help": "ამუშავებს პასუხებს და ამოწმებს ამ სისტემის გაფრთხილებებს.",
+  "agent_reasoning_effort": "მსჯელობის დონე",
+  "agent_cli_default": "CLI-ის ნაგულისხმევი მნიშვნელობა",
+  "agent_telegram_saved": "Telegram-ის აგენტის პარამეტრები შენახულია."
 }
