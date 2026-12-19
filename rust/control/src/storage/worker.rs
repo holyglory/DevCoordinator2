@@ -449,7 +449,7 @@ impl StorageService {
                     return Ok(Step::Paused);
                 }
                 let now = self.now_ms();
-                if now > plan.public.expires_at_ms {
+                if now >= plan.public.expires_at_ms {
                     return Err(DatabaseError::Domain(blocked("plan_expired")));
                 }
                 c.execute(
@@ -1638,9 +1638,8 @@ impl StorageService {
                         space_change: space_change.clone(),
                     }
                 }
-                // A durable intent must get a receipt even if the last
-                // native check refused to proceed. Otherwise a retry sees
-                // an ambiguous interrupted effect and enters recovery.
+                // Recheck only before this group's first intent. A durable
+                // intent must get a receipt even after a native refusal.
                 Err(error)
                     if can_recheck
                         && index == 0

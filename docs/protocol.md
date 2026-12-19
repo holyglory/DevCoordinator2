@@ -128,8 +128,11 @@ typed description of the current state and safe choices: `class`,
 `retryable`, `waitable`, `safe_to_continue`, related identities, and ordered
 `options` with an action, operation, effect, cost, risk and prerequisites.
 The daemon leaves refused operations intact. A recovery option can name a new
-operation even when `retryable` is false. For an expired cleanup plan, request
-the matching storage or checkout review with the same selection and grouping.
+operation even when `retryable` is false. Follow an admitted cleanup job
+through queue delays and late revision checks. Its original `plan_id` and
+any `refreshed_plan_ids` describe one job. After a terminal refusal for an
+expired plan, request a new review of the unresolved items with the original
+grouping. Preserve every completed receipt and inspect partial effects.
 For a changed revision, read the current record and compare the intended effect.
 Never transfer an expired approval to a new plan. For stale retry evidence, run
 the same valid diagnostic selection afresh. A fresh request never overwrites the

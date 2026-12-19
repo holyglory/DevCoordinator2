@@ -1215,6 +1215,31 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
     );
     assert!(expired.checkout.exists());
 
+    // A real approval expiring inside the final check cannot take the
+    // local operator's safe-plan revalidation path, even on the first item.
+    {
+        use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+        let fixture = CheckoutFixture::new();
+        let draft = fixture.checkout.join("draft");
+        fs::write(&draft, "unfinished").unwrap();
+        let plan = fixture.plan();
+        let approval = fixture.approve(&plan);
+        let clock = fixture.now.clone();
+        let deadline = approval.expires_at_ms;
+        CHECKOUT_MUTATION.set(Some((
+            "feature-checkout",
+            CheckoutStep::BeforeIntent,
+            Box::new(move || clock.store(deadline, Ordering::SeqCst)),
+        )));
+        let result = fixture.execute(fixture.start(&plan, Some(approval.receipt_id)));
+        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_eq!(deadline, plan.expires_at_ms);
+        assert!(result.job.refreshed_plan_ids.is_empty());
+        assert_eq!(result.job.receipts[0].code.as_deref(), Some("plan_expired"));
+        assert!(!result.targets[0].fully_removed && result.targets[0].receipt_id.is_none());
+        assert_eq!(fs::read_to_string(draft).unwrap(), "unfinished");
+    }
+
     // Queue admission does not freeze the expiry. The last instant of validity
     // also cannot authorize deletion after the native probes consume it.
     // The third case reproduces a measured delay after successful admission.
