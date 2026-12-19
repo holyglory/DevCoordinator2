@@ -271,6 +271,10 @@ pub fn validate_dev_coordinator_contract(
         &["--params-file"],
         "owner delivery help",
     )?;
+    let policy = source_root.join("reference/universal/AGENTS.md");
+    if let Some(reason) = crate::repository_checks::audit_app_wide_policy(&policy).first() {
+        return Err(format!("shared agent policy: {reason}"));
+    }
     Ok(json!({
         "ok":true,"skill":"dev-coordinator","contract":"skills/dev-coordinator/SKILL.md",
         "help_surfaces":help.len(),
@@ -1026,6 +1030,31 @@ mod tests {
                 "accepted {retired}"
             );
         }
+
+        // A valid skill can ship with a policy that no runtime can load.
+        std::fs::write(&contract_path, &contract).unwrap();
+        let policy = temporary.path().join("reference/universal");
+        std::fs::create_dir_all(policy.join("modules")).unwrap();
+        std::fs::write(
+            policy.join("AGENTS.md"),
+            "<!-- codex:focused-policy:v1 -->\n# Universal Agent Instructions — Mandatory Core\n",
+        )
+        .unwrap();
+        let modules = ["one", "two", "three", "four"].map(|id| {
+            let path = format!("modules/{id}.md");
+            std::fs::write(policy.join(&path), "x".repeat(32 * 1024)).unwrap();
+            json!({"id": id, "relativePath": path, "applicability": ["always"]})
+        });
+        std::fs::write(
+            policy.join("modules.json"),
+            json!({"version": 1, "modules": modules}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            validate_dev_coordinator_contract(temporary.path(), &help)
+                .unwrap_err()
+                .contains("focused policy bundle exceeds its byte limit")
+        );
     }
 
     #[test]

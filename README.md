@@ -163,6 +163,16 @@ node --test edge/test/edge.test.mjs
 node console/verify.mjs
 ```
 
+For code changes involving the Coordinator skill or shared instructions, the
+focused test checks the command contract and loads the entire policy in manifest
+order. Run it on the combined source before integration. If the policy exceeds
+120 KiB, remove repeated wording while keeping the rules and size limit intact.
+
+```bash
+target/release/devcoordinator2-tooling skills self-test dev-coordinator \
+  --source-root "$PWD" --control-binary "$PWD/target/release/devcoordinator2"
+```
+
 Complete agent-skill and policy gate:
 
 ```bash
