@@ -40,61 +40,42 @@
   tracked source and registration. Never exclude required product state,
   executable content or protected files to obtain a receipt. Without an
   adapter or a supported project layout, verification remains outstanding.
-- For each delivery-eligible project/workstream target, resolve the delivery
-  interval and overdue hard-stop threshold from applicable project
-  instructions and user-confirmed Coordinator decisions. Project-specific
-  values take precedence. Resolve each setting independently: when absent,
+- For each eligible target, use project instructions and user-confirmed
+  Coordinator decisions. Apply project overrides independently. Otherwise
   the delivery interval defaults to 24 hours and the hard-stop threshold
-  defaults to 36 hours. These are fallback defaults, not fixed mandates.
-- Both intervals must be positive, and the hard-stop threshold must not be
-  shorter than the delivery interval. Resolve conflicting or incompatible
-  declarations with the user rather than silently choosing a more permissive
-  value. Never extend an interval for agent convenience. Explicit user
-  postponement, pause, or threshold changes revise the applicable obligation,
-  retaining the prior revision, reason, confirmation, and actual timestamps.
-  Invalidate obsolete timer wakes and immediately reevaluate existing blocks;
-  a superseded deadline cannot keep work blocked. Silence or a failed build is
-  not a postponement. Review timing is unchanged unless revised separately.
-- At the effective delivery interval, the runtime alarm requests one delivery
-  concurrently. Plan the first qualifying result at the next convenient,
-  meaningful point; the alarm is not a per-batch deployment command. Measure
-  the first alarm from the delivery-eligible implementation start and later
-  alarms from the last qualified delivery receipt. Use elapsed UTC time, not
-  accumulated agent working hours. The qualifying result must be published
-  before the hard-stop threshold unless the bounded-operation allowance below
-  applies. Short tasks still finish under their normal acceptance criteria;
-  do not prolong them to reach an alarm.
+  defaults to 36 hours. Both must be positive, with the hard stop at or
+  after the delivery interval. Ask the user about conflicts. Never extend
+  either for convenience.
+- Explicit user postponement, pause, or threshold changes revise the applicable
+  obligation, retaining the prior revision, reason, confirmation, and actual
+  timestamps. Invalidate obsolete timer wakes and immediately reevaluate
+  existing blocks. Silence and failed builds grant no extension. Review
+  timing changes only by separate agreement. Superseded deadlines cannot
+  keep work blocked.
 - Register the alarm and later hard-stop threshold once per target and baseline
-  through the runtime's existing scheduler. At the alarm, identify the coherent
-  result to deliver, its remaining work, and a convenient delivery point before
-  the later deadline. The first alarm never blocks ordinary implementation or
-  demands immediate deployment. Start or attach to one delivery request for
-  that target and deadline revision; unchanged wakes do not create duplicates.
-  After qualified delivery, schedule the next alarm from its actual delivery
-  time. Do not create a separate scheduler or grant background wake permission
-  merely by registering a clock.
-- Preserve actual work-start and implementation-transition times, effective
-  intervals, deadline revisions, and wake identities with the Coordinator outcome and generic alarm state;
-  reference authoritative Coordinator delivery evidence, decisions, and reports.
-  Qualified deliveries and completed reviews are separate receipts and cannot
-  reset one another. Read delivery times from actual delivery evidence, not the
-  time a status message was posted. Do not invent tool fields or ledger copies.
-- Starting a new session, changing agents, creating subtasks, or handing off
-  work does not reset a project deadline. Check the shared deadlines before
-  starting or resuming implementation and before each new work batch. When
-  the user changes an interval, retain actual timestamps and apply the newly
-  agreed interval; do not fabricate a new start or delivery event.
-- An explicit user pause does not require continued execution. Keep the
-  existing preview available unless the user asks otherwise, and check its
-  actual age on resumption. Work already beyond its effective hard-stop
-  threshold resumes with delivery recovery, including only the bounded
-  unfinished work allowed below. Resuming does not authorize a fresh batch or
-  reset the deadline.
-- Use available scheduling and event mechanisms to observe deadlines during
-  work, without adding a competing scheduler or agent status-polling loop.
-  Record actual operation identities; an instruction or promised schedule is
-  not proof of a running watchdog. Report missing required capabilities
-  explicitly instead of claiming unattended enforcement exists.
+  in the runtime scheduler. Measure elapsed UTC time from the authorized
+  implementation start, then from each actual qualified delivery. Do not
+  prolong short tasks or create a competing scheduler or polling loop.
+  Alarm registration alone grants no background wake permission.
+- The first alarm never blocks ordinary implementation or demands immediate
+  deployment. At the alarm, continue implementation concurrently.
+  Start or attach to one delivery request for that target and
+  deadline revision. Unchanged wakes do not create duplicates. Identify the
+  remaining work and plan a coherent release at the next convenient point.
+  Publish before the hard stop except for the bounded allowance below.
+- Record work start, implementation transition, effective intervals, revisions,
+  alarms and operation IDs with the Coordinator outcome and runtime alarm.
+  Use delivery times from qualified evidence, never message timestamps.
+  Link the authoritative decisions and reports.
+  Never invent fields or copy the ledger. Qualified deliveries and completed
+  reviews are separate receipts and cannot reset each other. Report missing
+  capabilities. A schedule alone cannot prove unattended enforcement.
+- Check deadlines on start, resume and before each batch. New sessions,
+  subtasks, handoffs and agent changes never reset them. Apply revised
+  intervals to the original events. Stop work on explicit pause and keep the
+  preview available unless instructed otherwise. On resume check the preview's
+  age. Past the hard stop, resume only delivery recovery and the bounded
+  work allowed below.
 
 ### Keep web applications available
 

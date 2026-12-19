@@ -296,12 +296,22 @@ fn manifest_document_and_aggregate_limits_fail_without_truncation() {
         )
         .unwrap();
     }
-    assert_eq!(
-        read_policy_bundle(&root.join("AGENTS.md"))
-            .unwrap_err()
-            .kind,
-        CheckErrorKind::InvalidInput
-    );
+    let core = root.join("AGENTS.md");
+    let oversized = read_policy_bundle(&core).unwrap_err();
+    assert_eq!(oversized.kind, CheckErrorKind::InvalidInput);
+
+    // Include the two separator bytes per module. The exact limit must fit.
+    let used = fs::read(&core).unwrap().len() + 3 * MAX_DOCUMENT_BYTES as usize + 4 * 2;
+    let last = root.join("modules/four.md");
+    let remaining = MAX_BUNDLE_BYTES - used;
+    fs::write(&last, "x".repeat(remaining)).unwrap();
+    assert_eq!(read_policy_bundle(&core).unwrap().sources.len(), 5);
+    fs::write(&last, "x".repeat(remaining + 1)).unwrap();
+    let excess = read_policy_bundle(&core).unwrap_err();
+    assert_eq!(excess.kind, CheckErrorKind::InvalidInput);
+    assert!(excess.message.contains(&(MAX_BUNDLE_BYTES + 1).to_string()));
+    assert!(excess.message.contains(&MAX_BUNDLE_BYTES.to_string()));
+    assert!(!excess.message.contains("xxxx"));
     fs::write(
         root.join("modules.json"),
         " ".repeat(MAX_MANIFEST_BYTES as usize + 1),

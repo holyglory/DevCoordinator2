@@ -106,7 +106,12 @@ pub(super) fn read_policy_bundle(path: &Path) -> Result<PolicyBundle, CheckError
         }
         total_bytes += text.len() + 2;
         if total_bytes > MAX_BUNDLE_BYTES {
-            return Err(invalid("focused policy bundle exceeds its byte limit"));
+            return Err(CheckError::new(
+                CheckErrorKind::InvalidInput,
+                format!(
+                    "focused policy bundle exceeds its byte limit ({total_bytes} bytes so far, maximum {MAX_BUNDLE_BYTES}). Shorten repeated guidance and recheck all modules."
+                ),
+            ));
         }
         bundle.contract_text.push_str("\n\n");
         bundle.contract_text.push_str(&text);
