@@ -68,6 +68,12 @@ pub(crate) struct LinkedCheckoutProof {
     pub index: String,
     pub status: String,
     pub membership: String,
+    /// Only a new loss-free local review can ignore disjoint attached
+    /// peers. Keep the original roster too for all other callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_membership: Option<String>,
+    #[serde(skip)]
+    pub roster_changed_during_review: bool,
     pub history: String,
     pub preservation: String,
 }
@@ -109,15 +115,22 @@ impl CheckoutPlanData {
             && !plan.public.atomic
             && !self.public.atomic
             && !self.public.requires_approval
-            && self.targets.len() > 1
+            && !self.targets.is_empty()
             && self.targets.len() == plan.records.len()
             && self.targets.len() == plan.public.items.len()
             && self.targets.iter().enumerate().all(|(index, target)| {
                 !target.independent
-                    && target
-                        .member
-                        .as_ref()
-                        .is_some_and(|m| m.batch.is_some() && m.aliases.is_some())
+                    && if self.targets.len() == 1 {
+                        target
+                            .linked_proof
+                            .as_ref()
+                            .is_some_and(|p| p.target_membership.is_some())
+                    } else {
+                        target
+                            .member
+                            .as_ref()
+                            .is_some_and(|m| m.batch.is_some() && m.aliases.is_some())
+                    }
                     && plan.disposable(&[index])
             })
     }
@@ -128,6 +141,16 @@ impl CheckoutPlanData {
             // The final target may have revealed a loss or dependency after
             // a peer advanced during an earlier target's content walk.
             let data = plan.checkout_removal.as_mut().expect("checked review");
+            for proof in data
+                .targets
+                .iter_mut()
+                .filter_map(|t| t.linked_proof.as_mut())
+            {
+                if proof.roster_changed_during_review {
+                    return Err(blocked("checkout_git_membership_changed"));
+                }
+                proof.target_membership = None;
+            }
             for member in data
                 .targets
                 .iter_mut()
@@ -1231,9 +1254,8 @@ impl StorageService {
     ) -> Result<Context, ProtocolError> {
         let bindings = &request.bindings;
         let mut context = self.context_for_checkouts(bindings)?;
-        context.checkout_peer_advances = bindings.len() > 1
-            && request.local_witness.is_some()
-            && request.plan.atomic != Some(true);
+        context.checkout_peer_advances =
+            request.local_witness.is_some() && request.plan.atomic != Some(true);
         for binding in bindings {
             if bindings.len() > 1 {
                 context.checkout_selection.insert(binding.path.clone());

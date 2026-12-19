@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 // Keep review storage bounded even for repositories with a very large ref
 // set. Outside these bounds retain the original exact comparison.
-const MAX_BRANCHES: usize = 256;
+// At 200 targets the old proof budget was 200 * 256 attached branches.
+// Share it across the selection, up to 4096 for smaller groups.
+const MAX_BRANCHES: usize = 4096;
+const MAX_PLAN_BRANCHES: usize = 200 * 256;
 const MAX_ADVANCES: usize = 32;
 
 #[derive(Default)]
@@ -15,9 +18,17 @@ pub(super) struct Roster {
     branches: BTreeMap<String, String>,
     aliases: BTreeMap<String, String>,
     ambiguous: bool,
+    capacity: usize,
 }
 
 impl Roster {
+    pub fn for_selection(count: usize) -> Self {
+        Self {
+            capacity: MAX_BRANCHES.min(MAX_PLAN_BRANCHES / count.max(1)),
+            ..Self::default()
+        }
+    }
+
     pub fn push(
         &mut self,
         row: &[u8],
@@ -38,7 +49,7 @@ impl Roster {
             && let Ok(tip) = std::str::from_utf8(tip)
             && oid(tip)
         {
-            if self.branches.len() >= MAX_BRANCHES
+            if self.branches.len() >= self.capacity
                 || self
                     .branches
                     .insert(name.to_owned(), tip.to_owned())
@@ -146,7 +157,7 @@ impl Roster {
                 remote_refs.push((name, fixed));
             }
         }
-        if tips.len() > MAX_BRANCHES * 3 + 1 {
+        if tips.len() > self.capacity * 3 + 1 {
             return Ok(None);
         }
         let scope = hash(json(&(self.rows, local_refs, remote.is_some(), remote_refs))?.as_bytes());

@@ -146,11 +146,26 @@ modified, linked or unverified file invalidates the proof. Other `auth.json`
 files remain protected even when committed. This exception only applies to
 reviewed checkout removal. It grants no automatic cleanup permission.
 
-When reviewing one linked checkout, another branch can advance while the
-selected copy and its recovery evidence stay unchanged. The worker checks
-preservation again before removal. A refusal identifies a change to the
-selected head, index, working tree status, worktree membership, history or
-preservation evidence. Inspect that change before requesting a fresh plan.
+When an unrelated branch advances during review, you can still remove a
+single linked checkout. Submit just its registered worktree ID and revision
+to `project.checkout.remove.plan` from the local account that will start
+the removal. Leave `atomic` unset or set it to `false`. A clean checkout
+with verified recovery and no blockers can also survive another developer
+adding or removing a separate worktree attached to a different branch.
+This applies during review and at the final check before removal.
+
+The worker still reads the complete bounded Git inventory. It verifies
+the selected registration, directory and ancestors, private Git directory
+and pointers, branch, upstream, index, files, reflog, recovery and symbolic
+refs. It counts every available history root again. Losing the last copy
+of a needed commit stops removal. An enclosing or nested registration,
+the primary checkout, a detached, locked, missing or ambiguous worktree
+and the selected branch remain part of the membership comparison.
+Atomic requests, loss approvals, caller changes and older plans keep
+their original roster checks. Inspect the reported change before
+requesting another review. No call to prune or pause other branches is
+necessary.
+
 Independent clones still require an exact inventory match. Batches of
 linked copies also check the full roster and refs. A trusted local caller
 can keep a loss-free, non-atomic batch moving when an existing branch in
@@ -174,9 +189,11 @@ fetches or updates refs. If evidence remains missing, preserve the checkout.
 
 New linked batches record the destinations of symbolic refs even when
 the exact comparison applies. Redirecting a ref to another branch at the
-same commit invalidates the review. With more than 256 eligible attached
-branches, the service keeps the exact comparison. More than 32 distinct
-pairs of old and new commits require a fresh inspection.
+same commit invalidates the review. Batch reviews can track up to 4096
+eligible attached branches, with a total budget of 51,200 branch entries
+divided across all selected checkouts. Above that bound the worker uses
+the exact comparison. More than 32 distinct pairs of old and new commits
+require a fresh inspection.
 
 Reviews share capacity with tests. After a long wait, one review can use a
 bounded turn for several small steps. It gives up the slot when the host pauses
