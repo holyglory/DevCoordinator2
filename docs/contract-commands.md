@@ -1323,25 +1323,38 @@ agent-facing field and never substitutes for them (the daemon cannot detect
 jargon — the register rule lives in the agent instructions).
 
 - `plan.overview {}` (no repo) → `{repositories: [{repository_id,
-  display_name, open_tasks, loc_done, loc_total, current_release: {name,
-  kind, status} | null, preview_requested, elaboration_request_count}]}` — the plan picker; for public
-  identities filtered to repositories with a viewable deployment.
+  display_name, root_path, repository_source?, presentation?, open_tasks,
+  loc_done, loc_total, current_release: {name,
+  kind, status} | null, preview_requested, elaboration_request_count}],
+  next_repository_id?}`. Public identities see only repositories with a
+  viewable deployment. Pass `next_repository_id` as
+  `after_repository_id` until the cursor disappears. The optional
+  `headers_only: true` returns `headers` without aggregates for collection
+  requests. Both collection and detail pages accept `limit` from 1 to 200
+  (default 100).
 - `plan.overview {path | repository_id}` → `{repository_id, display_name,
-  archived, merged_into_repository_id,
+  repository_source?, presentation?, archived, merged_into_repository_id,
   releases: [{release_id, name, kind (preview|release), status
   (planned|requested|delivered|dropped), seq, note, requested_at,
   delivered_at, url, port, tasks_total, tasks_done, loc_total, loc_done}],
   tasks: [{task_id, parent_task_id, release_id, seq, position, title,
   impact (bounded excerpt), status, kind, estimated_loc,
-  elaboration_needed}], tasks_truncated, elaboration_requests: [{task_id,
+  elaboration_needed}], tasks_truncated, next_sequence?, next_release_sequence?,
+  elaboration_requests: [{task_id,
   title, outcome (bounded excerpt), status, kind, requested_at}],
   preview_requested: [{release_id, name, requested_at, note}], decisions:
-  {unsummarized_count, summary_due}}`. One bounded call for the Console
-  Gantt and agents; dropped tasks/releases are excluded (full row via
-  `task.history`); aggregates count leaf tasks (a parent is a summary row);
-  when the cap (500) cuts, every unfinished task is kept and
-  `tasks_truncated` is true. `elaboration_requests` is independent of that
-  cap, so a completed task's request cannot disappear with older chart rows.
+  {unsummarized_count, summary_due}}`. Each page excludes dropped tasks and
+  releases. Aggregates count leaf tasks. Use `task.history` for one task's
+  full record.
+  - Tasks and releases advance separately in sequence order. Send
+    `next_sequence` as `after_sequence` and `next_release_sequence` as
+    `after_release_sequence`. When one list ends first, keep sending its
+    last returned `seq` (initially 0) while advancing the other list.
+    Stop when both continuation fields are absent.
+  - An unfinished task can appear on any page. `tasks_truncated` only
+    describes the task list. A short page can still have a continuation
+    because the response has a byte limit. Collect `elaboration_requests`
+    with their tasks and `preview_requested` with their releases on every page.
 - `task.create {path|repository_id, title, kind
   (goal|stub|improvement|user_feedback), outcome?, parent_task_id?,
   release_id?, estimated_loc?, impact?, unblock_condition?, verification?,
