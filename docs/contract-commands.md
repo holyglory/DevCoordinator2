@@ -603,7 +603,7 @@ absent on older records and does not apply to commit or retirement jobs.
 | --- | --- |
 | `phase` | Next stage, one of `inventory`, `checkouts`, `retry`, `github_branches`, `github_pull_requests` or `complete`. Check the job state for success. |
 | `repositories_total` | Number of authorized physical repositories in the request. |
-| `inventories_processed` | Inventories attempted, including unavailable repositories. |
+| `inventories_processed` | Sources with a completed inventory attempt, including unavailable repositories. Excludes a pending comparison or retry. |
 | `checkouts_processed` | Inspections completed since progress recording began, including held and missing copies. |
 | `inspection_retries` | Deferred follow-up checks scheduled on this job. |
 | `incomplete` | At least one failure has been confirmed. A false value during execution does not guarantee success. |
@@ -623,6 +623,15 @@ after publication. Per clone the limits are 16,384 local branches within
 additional historical copies missing from Git and 4,096 deployment
 generations. The GitHub branch limit remains 4,096 per source. An incomplete
 list cannot mark unseen entries absent.
+
+A local branch or worktree listing timeout defers one check per clone on
+the same job. `phase` becomes `retry` and `inspection_retries` increases by
+one. The worker verifies source identity again and rereads both lists.
+Each command has up to six seconds on this turn, within the existing worker
+budget. A saved comparison survives the timeout and a worker restart.
+Another timeout on that clone leaves the inventory incomplete. A malformed
+listing, a permission failure or an exceeded size limit cannot trigger
+this retry.
 
 Each inspection batch yields after at most 16 rows, sooner at the worker
 budget or after a row reaches the 500 ms slice. The usual Git status allowance

@@ -23,6 +23,8 @@ const HISTORY_LIMIT: &str = "Local history exceeds 4,096 additional missing chec
 const GENERATIONS_LIMIT: &str = "Deployment inventory exceeds 4,096 generations";
 const INVENTORY_CHECK_THRESHOLD: usize = 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
+const GIT_TIMED_OUT: &str = "Git observation timed out";
+const GIT_BUDGET_EXHAUSTED: &str = "refresh step reached its time budget";
 const MAX_LOCAL_REFS: usize = 16_384;
 const MAX_REMOTE_REFS: usize = 4096;
 const MAX_CHECKOUTS: usize = 4096;
@@ -77,6 +79,16 @@ struct InventoryCheck {
     changed_once: bool,
 }
 
+// A timeout does not count as a complete read. Keep its allowance separate
+// from the digest, which may change between successful reads of one clone.
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+enum InventoryRetry {
+    #[default]
+    Available,
+    Pending,
+    Used,
+}
+
 impl RefreshCursor {
     fn verify_inventory(
         &mut self,
@@ -124,6 +136,8 @@ impl RefreshCursor {
 struct RefreshCursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inventory_check: Option<InventoryCheck>,
+    #[serde(default)]
+    inventory_retry: InventoryRetry,
     // Keep the original cursor at the first unfinished physical source.
     // A resumed legacy job can publish later inventories without losing its path.
     physical: usize,
@@ -188,6 +202,8 @@ impl RefreshCursor {
         use api::RefreshPhase;
         self.progress.phase = if finished {
             RefreshPhase::Complete
+        } else if self.inventory_retry == InventoryRetry::Pending {
+            RefreshPhase::Retry
         } else if self.progress.inventories_processed < self.progress.repositories_total {
             RefreshPhase::Inventory
         } else if self.retry_checkout.is_some() {
@@ -435,6 +451,11 @@ impl ProjectService {
             return Ok(0);
         }
         let sources = self.remote_sources(&p)?;
+        // A failed identity check can end a pending retry before Git runs.
+        let inventory_done = inventory
+            && (attempt.is_err()
+                || (p.cursor.inventory_check.is_none()
+                    && p.cursor.inventory_retry != InventoryRetry::Pending));
         if let Err(error) = attempt {
             if let Some(id) = &target {
                 if source.is_none() {
@@ -442,7 +463,6 @@ impl ProjectService {
                 }
                 p.fail(source.as_deref(), id, stage, &error);
                 if inventory {
-                    p.cursor.inventory_check = None;
                     p.cursor.failed_inventories.insert(index);
                 } else {
                     p.cursor.finish_checkout_source();
@@ -468,7 +488,9 @@ impl ProjectService {
                 p.cursor.stage.clear();
             }
         }
-        if inventory && p.cursor.inventory_check.is_none() {
+        if inventory_done {
+            p.cursor.inventory_check = None;
+            p.cursor.inventory_retry = InventoryRetry::Available;
             p.cursor.progress.inventories_processed += 1;
             p.cursor.next_checkout_source();
         }
@@ -559,22 +581,43 @@ impl ProjectService {
         physical: &Physical,
         budget: &mut Budget,
     ) -> Result<(), ProtocolError> {
-        let checkout_bytes = git(physical, &["worktree", "list", "--porcelain", "-z"], budget)?;
+        let limit = if p.cursor.inventory_retry == InventoryRetry::Pending {
+            p.cursor.inventory_retry = InventoryRetry::Used;
+            GIT_TIMEOUT * 2
+        } else {
+            GIT_TIMEOUT
+        };
+        // Retry only the two Git reads. A later turn starts from registration
+        // and repeats both commands without persisting an incomplete listing.
+        let mut read = |args: &[&str]| match git_with_limit(physical, args, budget, limit) {
+            Err(error)
+                if p.cursor.inventory_retry == InventoryRetry::Available
+                    && error.code == ErrorCode::Busy
+                    && matches!(error.message.as_str(), GIT_TIMED_OUT | GIT_BUDGET_EXHAUSTED) =>
+            {
+                p.cursor.inventory_retry = InventoryRetry::Pending;
+                p.cursor.progress.inspection_retries += 1;
+                Ok(None)
+            }
+            result => result.map(Some),
+        };
+        let Some(checkout_bytes) = read(&["worktree", "list", "--porcelain", "-z"])? else {
+            return Ok(());
+        };
         let mut worktrees = parse_worktrees(&checkout_bytes)?;
         if let Some(module) = &physical.module {
             for worktree in &mut worktrees {
                 module.canonicalize_main(&mut worktree.path)?;
             }
         }
-        let branch_bytes = git(
-            physical,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)%00%(upstream:short)%00",
-                "refs/heads/",
-            ],
-            budget,
-        )?;
+        let Some(branch_bytes) = read(&[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(upstream:short)%00",
+            "refs/heads/",
+        ])?
+        else {
+            return Ok(());
+        };
         let refs = parse_refs(&branch_bytes)?;
         // The two commands can straddle a commit. Never publish conflicting
         // checkout and branch heads, even if a mismatched pair repeats.
@@ -1618,10 +1661,7 @@ fn git_with_limit(
     let gid = crate::systemd::primary_gid(physical.uid)
         .map_err(|_| denied("registered source owner is unavailable"))?;
     if budget.remaining() < Duration::from_millis(50) {
-        return Err(ProtocolError::new(
-            ErrorCode::Busy,
-            "refresh step reached its time budget",
-        ));
+        return Err(ProtocolError::new(ErrorCode::Busy, GIT_BUDGET_EXHAUSTED));
     }
     let owner = Some((physical.uid, gid));
     let timeout = limit.min(budget.remaining());
@@ -1635,9 +1675,7 @@ fn git_with_limit(
     }
     .map_err(|error| match error.kind() {
         std::io::ErrorKind::PermissionDenied => denied("source owner unavailable"),
-        std::io::ErrorKind::TimedOut => {
-            ProtocolError::new(ErrorCode::Busy, "Git observation timed out")
-        }
+        std::io::ErrorKind::TimedOut => ProtocolError::new(ErrorCode::Busy, GIT_TIMED_OUT),
         std::io::ErrorKind::InvalidData => invalid(match args.first().copied() {
             Some("worktree") => WORKTREE_BYTES_LIMIT,
             Some("for-each-ref") => REF_BYTES_LIMIT,
