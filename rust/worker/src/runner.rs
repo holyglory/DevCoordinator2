@@ -79,12 +79,24 @@ impl Supervisors {
                     self.0.insert(job.id, child);
                 }
                 Err(_) => {
-                    // Failure to start our own helper must also be collectible.
                     if let Some(_lock) = claim(&dir)? {
+                        if dir.join(RECEIPT).try_exists()? {
+                            store.finish(&job.id, store::load(&dir.join(RECEIPT))?)?;
+                            continue;
+                        }
+                        // Recheck after reacquiring the lock. The helper may
+                        // have written its launch marker while this spawn was
+                        // in flight, in which case publishing a receipt here
+                        // could race a command that still needs to be reaped.
+                        if dir.join("started").try_exists()? {
+                            continue;
+                        }
+                        // No helper reached the launch boundary, so this is a
+                        // certain pre-spawn failure.
                         finish(
                             &dir,
                             &store.jobs[&job.id],
-                            Execution::failure("supervisor_unavailable"),
+                            Execution::failure("spawn_failed"),
                         )?;
                     }
                 }
@@ -137,12 +149,16 @@ pub fn supervise(dir: &Path) -> io::Result<()> {
     } else if record.expired {
         Execution::failure("reservation_expired")
     } else if started.try_exists()? {
-        wait_for_orphan(dir)?;
-        Execution::failure("supervisor_interrupted")
+        Execution {
+            started_at: wait_for_orphan(dir)?,
+            ..Execution::failure("supervisor_interrupted")
+        }
     } else {
         store::save(&started, &now())?;
-        let result =
-            launch(dir, &record.job).unwrap_or_else(|_| Execution::failure("launch_failed"));
+        let result = match launch(dir, &record.job) {
+            Ok((child, started)) => monitor(dir, child, started)?,
+            Err(reason) => Execution::failure(reason),
+        };
         store::save(&report, &result)?;
         result
     };
@@ -151,45 +167,60 @@ pub fn supervise(dir: &Path) -> io::Result<()> {
 
 // If just the supervisor died, an existing command may still be producing
 // logs. Keep its capacity and defer recovery until it exits.
-fn wait_for_orphan(dir: &Path) -> io::Result<()> {
+fn wait_for_orphan(dir: &Path) -> io::Result<Option<u64>> {
     let path = dir.join("pid.json");
-    if path.try_exists()? {
-        let (pid, at): (u32, u64) = store::load(&path)?;
-        let pid = Pid::from_u32(pid);
-        let mut system = System::new();
-        loop {
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing(),
-            );
-            if !system.process(pid).is_some_and(|p| {
-                p.start_time() <= at.saturating_add(1)
-                    && p.status() != sysinfo::ProcessStatus::Zombie
-            }) {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
+    if !path.try_exists()? {
+        return Ok(None);
     }
-    Ok(())
+    let (raw_pid, at): (u32, u64) = store::load(&path)?;
+    if raw_pid == 0 {
+        return Err(store::reject("invalid_process_metadata"));
+    }
+    let pid = Pid::from_u32(raw_pid);
+    let mut system = System::new();
+    loop {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        if !system.process(pid).is_some_and(|p| {
+            p.start_time() <= at.saturating_add(1) && p.status() != sysinfo::ProcessStatus::Zombie
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // The durable pid record proves that a child was spawned even when it has
+    // already exited or its pid has since been reused.
+    Ok(Some(at))
 }
 
-fn launch(dir: &Path, job: &Job) -> io::Result<Execution> {
+// An error from this function is proof that no command started. Keep all
+// fallible work after spawn in monitor, including recording the PID.
+fn launch(dir: &Path, job: &Job) -> Result<(Child, u64), &'static str> {
     let source = dir.join(SOURCE);
     let work = dir.join("work");
-    if !digest_file(&source)?.eq_ignore_ascii_case(&job.source_sha256) {
-        return Ok(Execution::failure("invalid_source"));
+    if !digest_file(&source)
+        .map_err(|_| "invalid_source")?
+        .eq_ignore_ascii_case(&job.source_sha256)
+    {
+        return Err("invalid_source");
     }
     if let Err(error) = archive::unpack_source(&source, &work, job.demand.disk_mb) {
-        return Ok(Execution::failure(
-            if error.kind() == io::ErrorKind::FileTooLarge {
-                "source_too_large"
-            } else {
-                "invalid_source"
-            },
-        ));
+        return Err(if error.kind() == io::ErrorKind::FileTooLarge {
+            "source_too_large"
+        } else {
+            "invalid_source"
+        });
     }
+    let mut command = command(dir, &work, job).map_err(|_| "spawn_failed")?;
+    let started = now();
+    let child = command.spawn().map_err(|_| "spawn_failed")?;
+    Ok((child, started))
+}
+
+fn command(dir: &Path, work: &Path, job: &Job) -> io::Result<Command> {
     // Windows resolves a relative executable before changing the child's
     // directory. Explicit paths in a snapshot must always use the snapshot.
     let program = Path::new(&job.command[0]);
@@ -200,7 +231,7 @@ fn launch(dir: &Path, job: &Job) -> io::Result<Execution> {
     };
     command
         .args(&job.command[1..])
-        .current_dir(&work)
+        .current_dir(work)
         .stdin(Stdio::null())
         .stdout(log(dir, LOGS[0])?)
         .stderr(log(dir, LOGS[1])?);
@@ -234,16 +265,27 @@ fn launch(dir: &Path, job: &Job) -> io::Result<Execution> {
         }
         command.env("XDG_CACHE_HOME", home.join(".cache"));
     }
-    let started = now();
-    let mut child = command.spawn()?;
+    Ok(command)
+}
+
+fn monitor(dir: &Path, mut child: Child, started: u64) -> io::Result<Execution> {
     // Always reap the child, including if saving diagnostic information fails.
-    let saved = store::save(&dir.join("pid.json"), &(child.id(), started));
-    let (exit, mut measured) = measure(&mut child)?;
-    saved?;
+    let mut metadata_failed = store::save(&dir.join("pid.json"), &(child.id(), started)).is_err();
+    let (exit, mut measured) = match measure(&mut child) {
+        Ok(result) => result,
+        Err(_) => {
+            // If waiting also fails, publish no receipt. Recovery will see the
+            // durable marker and must never run the command again.
+            metadata_failed = true;
+            (child.wait()?, Demand::default())
+        }
+    };
     measured.disk_mb = tree_size(dir).div_ceil(1 << 20);
     Ok(Execution {
         exit_code: exit.code(),
-        failure: exit.code().is_none().then(|| "command_interrupted".into()),
+        failure: metadata_failed
+            .then(|| "process_metadata_failed".into())
+            .or_else(|| exit.code().is_none().then(|| "command_interrupted".into())),
         incomplete_outputs: Vec::new(),
         measured,
         started_at: Some(started),
@@ -398,10 +440,12 @@ fn finish(dir: &Path, record: &Record, mut execution: Execution) -> io::Result<(
     for name in LOGS {
         log(dir, name)?.sync_all()?;
     }
-    let names = if execution.started_at.is_some() {
-        record.job.outputs.as_slice()
+    let names = if execution.started_at.is_none()
+        && archive::confirmed_non_start(execution.failure.as_deref())
+    {
+        &[][..]
     } else {
-        &[]
+        record.job.outputs.as_slice()
     };
     // A write failure or a mid-pack change must retry packaging the saved
     // execution on reconciliation, never replace it with a logs-only success.

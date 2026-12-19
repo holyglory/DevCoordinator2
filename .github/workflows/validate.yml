@@ -83,6 +83,11 @@ jobs:
         run: target/release/devcoordinator2-tooling check pre-commit --root . --tree HEAD
       - name: Test Rust workspace
         run: cargo test --locked --workspace --no-fail-fast --features devcoordinator2-tooling/selftest-fixtures -- --test-threads=1
+      - name: Verify result collection and release with a disposable worker
+        run: |
+          cargo build --locked --package devcoordinator2-worker
+          DEVCOORDINATOR2_TEST_WORKER="$GITHUB_WORKSPACE/target/debug/devcoordinator2-worker" \
+            cargo test --locked --package devcoordinator2-control --lib execution::transfer::tests -- --include-ignored --test-threads=1
       - name: Build Linux root-acceptance fixtures
         run: cargo build --locked --release --package devcoordinator2-control --features root-acceptance --bin devcoordinator2 --bin devcoordinator2-root-acceptance --package devcoordinator2-executor-core --bin devcoordinator2-executor-test-fixture
       - name: Test Linux acceptance input and ownership guards

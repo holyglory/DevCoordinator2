@@ -90,18 +90,13 @@ fn daemon_pid(world: &World) -> Result<u32, String> {
 // reconstructs that legacy disk boundary; it does not claim to run the old
 // daemon or possess its deleted unit body. Only this fixture's journal is read.
 fn detach(world: &World, rt: &Runtime) -> Result<(String, String, String), String> {
-    rt.check_mount()?;
     let recipe = format!(
         "[Unit]\nDescription=DevCoordinator deployment storage\nRequiresMountsFor={}\n[Mount]\nWhat={}\nWhere={}\nType=none\nOptions=bind,nosuid\n[Install]\nWantedBy=local-fs.target\n",
         rt.backing.display(),
         rt.backing.display(),
         rt.native.display()
     );
-    run_status("systemctl", &["disable", "--now", &rt.unit])?;
-    ensure!(
-        !rt.mounted()? && rt.links().iter().all(|p| absent(p)),
-        "fixture mount still active"
-    );
+    rt.interrupt(&world.base, None)?;
     ensure!(
         rt.fragment.canonicalize().is_ok_and(|p| p == rt.fragment)
             && fs::symlink_metadata(&rt.fragment).is_ok_and(|s| s.is_file() && s.uid() == 0),

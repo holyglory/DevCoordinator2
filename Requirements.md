@@ -362,6 +362,8 @@ not contradict them.
   worktrees. Check ownership and exact detached Git metadata, preserve
   historical copies and distinguish them from current ones. Report incomplete
   observations when the evidence conflicts. Keep one copy of each hold.
+  For a repaired rollback pointer, require the matching locked Git record
+  and both names of the exact private recovery file. Preserve every hold.
 
 ## Managed cleanup (REQ-CLEANUP)
 

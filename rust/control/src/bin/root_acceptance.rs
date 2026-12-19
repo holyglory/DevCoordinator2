@@ -7908,6 +7908,10 @@ fn cases() -> Vec<Case> {
             project_runtime::managed_deployment_runtime_cross_mount,
         ),
         (
+            "managed_deployment_runtime_busy_mount",
+            project_runtime::managed_deployment_runtime_busy_mount,
+        ),
+        (
             "legacy_first_apply_preservation",
             project_runtime::legacy_first_apply_preservation,
         ),
