@@ -226,6 +226,12 @@ executable files, protected names and foreign ownership are refused. The
 client must be an executable native Linux binary owned by the user or root
 with no set-ID or group/other write bits. Run the check as that same user.
 
+This verifier cannot qualify a project that requires `.git`, a tracked
+`.gitignore` or runtime files that change inside the design directory on
+open. It checks every entry, including files that version control ignores.
+Both opens must leave the saved contents unchanged. Do not remove required
+metadata, substitute an export or omit changed files to obtain a receipt.
+
 ```toml
 schema = 2
 [test.book]

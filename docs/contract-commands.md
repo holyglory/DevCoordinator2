@@ -358,6 +358,12 @@ role or digest as a request field. A remote Console identity cannot perform
 a local preview. Correct an invalid or ineligible selection before previewing
 again. Use an ordinary managed start for local work.
 
+An input in `consumes` rules out remote wrapper admission. A sealed artifact
+read just for hashing and transmission still belongs in ordinary
+`test.start`. Keep the dependency declared. A separate retrieval-only check
+can be reviewed independently. A server in `execution.list` supplies neither
+an approval nor a numeric wrapper host.
+
 Only the separate [instance policy](instance-configuration.md#remote-test-coordination)
 can authorize that exact binding. A different source, checkout, command,
 selection or effective configuration needs a fresh review. Treat the response
