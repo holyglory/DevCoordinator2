@@ -184,8 +184,16 @@ export async function verifyLiveTelegramAgent({root, base, check, request}) {
       check('The Console serves the installed release', response?.headers()['x-ui-source-revision'] === `git:${expected}`);
       await page.locator('.agent-role-table tbody tr').first().waitFor();
       check('The saved global provider is selected', await page.locator('#agent-harness').inputValue() === settings.provider);
-      check('The Telegram explanation and save button are present', (await page.locator('.agent-settings-heading').innerText()).includes('Telegram')
-        && await page.locator('#agent-save').isVisible());
+      const telegram = page.locator('.agent-telegram');
+      await telegram.locator('#telegram-model').waitFor();
+      check('Telegram explains its role in the dedicated settings row',
+        (await telegram.locator('#telegram-agent-heading').innerText()).includes('Telegram')
+        && (await telegram.locator('.agent-telegram-intro .muted').innerText()).trim().length > 0);
+      check('The saved Telegram model and its own Save button are visible',
+        await telegram.locator('#telegram-model').inputValue() === (settings.model || '')
+        && await telegram.locator('#telegram-save').isVisible()
+        && await telegram.locator('#telegram-save').isDisabled());
+      check('The work roles keep a separate Save button', await page.locator('#agent-save').isVisible());
       check('The page fits the viewport', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
     const after = await read('agent.runtime.status.get');
