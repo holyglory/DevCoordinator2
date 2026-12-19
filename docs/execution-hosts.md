@@ -53,9 +53,13 @@ managed through another installation's **Servers** page.
 
 ## Submit work
 
-Read `devcoordinator2 call execution.list`. Choose a compatible reachable
-machine using the user's directions, installed programs, queue and available
-resources. A Coordinator never moves work to another machine on its own.
+Read `devcoordinator2 call execution.list`. Its top-level `contract` describes
+`demand`, `runtime`, `reservation` and `outputs` once for all destinations.
+First check `online`, `paused` and `health.accepting`. Compare `health.os`,
+`health.arch`, `health.metrics`, `health.devices` and `health.queue`. The
+queue includes reservations and explains waits in each item's `reason`.
+Choose a compatible reachable machine using the user's directions and
+installed programs. A Coordinator never moves work to another machine on its own.
 Direct destinations are independent of the legacy wrapper policy described
 in [Remote test coordination](instance-configuration.md#remote-test-coordination).
 Remote compilation does not occupy a local test slot.
@@ -88,7 +92,14 @@ For a build whose sources are tracked, an example request is
   directory. Set `native: true` when software requires the destination user's
   real profile. Both profiles have the account's OS access. Neither protects
   against untrusted code. A native application may leave files outside the
-  job directory, which the worker does not delete.
+  job directory, which the worker does not delete. Both modes start in
+  the job's `work` directory. A native run does not enter an existing case,
+  acquire a supervisor lease, set solver limits or attach to a desktop.
+  Keep using registered dispatch when a program requires that supervision.
+- Both modes run a batch command with closed standard input and separate
+  stdout and stderr logs. The worker provides neither a live bidirectional
+  pipe nor reverse loopback forwarding. Keep an approved interactive
+  browser controller on its existing transport when it needs these features.
 - Specify relative `outputs` to collect additional evidence. The result also
   contains `stdout.log`, `stderr.log` and `result.json`. Commands that fail
   still produce evidence. Retrying the same key returns the existing job
@@ -121,6 +132,17 @@ available and locks it for the job. The host command drives the device using
 the installed platform tools. No mobile daemon or automatic device scan
 is involved.
 
+For example, to serialize GPU measurements on a single destination, use
+`"demand":{"exclusive":["gpu"],"quiet":true}`. Every participant must
+ask that worker for the same key. The key `gpu` requires no advertisement.
+`device:gpu` is a separate key and requires `gpu` in `health.devices`.
+An empty device list means no labels were advertised. It says nothing about
+the physical graphics card. Check its identity and utilization separately.
+External SSH commands, old wrappers and supervisors do not automatically
+share these locks. Continue using their common lock if they need exclusion.
+Read `execution.list` for current capacity, advertised devices, reservations
+and guarantees before deciding where to submit.
+
 ## Recover and collect
 
 Read `execution.status` with the job ID. Upload, queue, reservation, running,
@@ -135,6 +157,24 @@ to write a new checksum-verified file. The equivalent protocol operation
 `execution.result` supplies bounded base64 chunks by offset. Inspect
 `exit_code` and `result.json` before claiming the test succeeded.
 `released` describes storage cleanup. The origin retains its private result.
+
+If `execution.status` shows `outputs_incomplete`, automatic cleanup has
+stopped. Use `execution-download` to retrieve the verified partial bundle.
+Inspect `result.json` and `outputs/`. Updated workers include safe siblings
+and list affected declarations in `incomplete_outputs`. Older workers can
+return only logs and the report. Recover remaining necessary files via
+authorized SSH before discarding anything. Once recovery is complete, the
+submitting account can call `execution.release` with the job's `id` and
+exact `result_sha256`. That authorizes deletion of the remaining workspace.
+The origin rechecks its durable local copy before acknowledgement. An
+empty directory has no regular files to download. Declare specific files
+when their presence is required.
+
+The worker keeps a hashed job identity, request hash and result digest
+after release so that retrying a lost acknowledgement is safe. It can
+also retain resource measurements. This route cannot certify zero per-job
+residue. Keep a separately reviewed transport for tests requiring proof
+that every record has been erased.
 
 If an origin cannot reconnect, restore SSH access to the original worker
 and its data directory. Leave unacknowledged files in place. Removing a

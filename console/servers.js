@@ -18,11 +18,11 @@ function status(host) {
   return host.health.coordinator ? 'online' : 'available';
 }
 
-function size(mib, scale = mib, precise = false) {
+function size(mib, scale = mib, precise = false, includeUnit = true) {
   const unit = scale >= 1024 ** 2 ? 2 : scale >= 1024 ? 1 : 0;
   const digits = precise ? unit : 0;
   return i18n.number(mib / 1024 ** unit, { minimumFractionDigits: digits, maximumFractionDigits: precise ? digits : 2 })
-    + ' ' + ['MiB', 'GiB', 'TiB'][unit];
+    + (includeUnit ? ' ' + ['MiB', 'GiB', 'TiB'][unit] : '');
 }
 
 function elapsed(since, until = Date.now() / 1000) {
@@ -36,6 +36,47 @@ function duration(since) {
   const { unit, count } = elapsed(since);
   return i18n.number(count, { style:'unit', unit, unitDisplay:'narrow' });
 }
+
+// Keep only Health's comparison fields, never connection details, project names
+// or job contents. The authority marks old reports offline but retains them.
+export function serverReading(host) {
+  const { health, name, online } = host;
+  const lastSeen = host.last_seen || health?.sampled_at;
+  const reading = {
+    name, os: osName(health?.os),
+    lastSeen: Number.isSafeInteger(lastSeen) && lastSeen > 0 ? lastSeen : null,
+    // A local Coordinator can still sample itself while its worker is paused.
+    status: online && (!health || name !== 'local' && host.problem) ? 'unavailable' : status(host),
+  };
+  if (!online || reading.status === 'unavailable') return reading;
+  const metrics = health.metrics || {};
+  const valid = (value, total) => Number.isSafeInteger(total) && total > 0
+    && Number.isSafeInteger(value) && value >= 0 && value <= total;
+  const { cores, cpu_percent, available_mb, memory_mb, free_mb, disk_mb } = metrics;
+  if (Number.isSafeInteger(cores) && cores > 0) reading.cores = cores;
+  if (Number.isFinite(cpu_percent) && cpu_percent >= 0 && cpu_percent <= 100) reading.cpu = cpu_percent;
+  if (valid(available_mb, memory_mb)) {
+    reading.used = memory_mb - available_mb;
+    reading.total = memory_mb;
+  }
+  if (valid(free_mb, disk_mb)) reading.free = free_mb;
+  if (Array.isArray(health.queue) && health.queue.every(job => ['running', 'waiting', 'reserved'].includes(job?.phase))) {
+    reading.running = health.queue.filter(job => job.phase === 'running').length;
+    reading.waiting = health.queue.filter(job => job.phase === 'waiting').length;
+  }
+  return reading;
+}
+
+export function serverMemory(used, total) {
+  return size(used, total, false, false) + ' / ' + size(total);
+}
+
+export function serverLastSeen(since) {
+  const { count, unit } = elapsed(since);
+  return i18n.relative(-count, unit);
+}
+
+export { size as serverSize };
 
 function demands(demand) {
   return [
@@ -162,8 +203,7 @@ export async function mountServers(root, { api, esc, administrator, signal }) {
     const lastSeen = host.last_seen || health?.sampled_at;
     let message = '';
     if (!host.online || !health) {
-      const { count, unit } = elapsed(lastSeen || 0);
-      message = lastSeen && health ? h('lastSeen',{ when:i18n.relative(-count, unit) }) : h('neverSeen');
+      message = lastSeen && health ? h('lastSeen',{ when:serverLastSeen(lastSeen) }) : h('neverSeen');
     }
     const tabButton = id => `<button type="button" role="tab" data-ui-continuation-anchor id="server-${id}" aria-selected="${tab === id}" tabindex="${tab === id ? '0' : '-1'}" aria-controls="server-panel">${h(id)}</button>`;
     return `<div class="server-heading">

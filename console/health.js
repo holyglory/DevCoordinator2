@@ -11,7 +11,7 @@
     const main = () => document.querySelector('#main');
     const phone = matchMedia('(max-width: 760px)');
     const ranges = { '24h': [1440, 288], '7d': [10080, 336], '30d': [43200, 360] };
-    let summaryResult, repositoryError, repositoriesReady = false;
+    let summaryResult, repositoryError, repositoriesReady = false, servers;
     const history = new Map();
     const date = (v) => v && !Number.isNaN(Date.parse(v))
       ? (window.DevCoordinatorI18n?.date ? window.DevCoordinatorI18n.date(v) : new Date(v).toLocaleString())
@@ -203,6 +203,143 @@
       root.querySelectorAll('[data-hi-repo]').forEach(d=>d.ontoggle=()=>d.open?s.expandedRepos.add(d.dataset.hiRepo):s.expandedRepos.delete(d.dataset.hiRepo));
       main().querySelectorAll('[data-hi-sort]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.hiSort===s.sort)));
     }
+    function serverPanel() {
+      if (!servers) return '';
+      return `<section class="health-servers" aria-labelledby="health-server-heading">
+        <div class="health-servers-heading">
+          <h2 id="health-server-heading">${safe('server_health', 'Server health')}</h2>
+          <a data-hi-servers href="#/servers">${esc(window.DevCoordinatorI18n.t('common.destination_servers'))} ${icon('arrow-right')}</a>
+        </div>
+        <div class="health-server-content"></div>
+      </section>`;
+    }
+
+    function serverTable({ readings, state, format }) {
+      const { number, percent } = window.DevCoordinatorI18n;
+      const columns = {
+        server: safe('server', 'Server'), status: safe('server_status', 'Status'),
+        cpu: safe('cpu_db9a4c', 'CPU'), memory: safe('memory_used', 'Memory used'),
+        disk: safe('free_disk', 'Free disk'), running: safe('jobs_running', 'Running'), waiting: safe('jobs_waiting', 'Waiting'),
+      };
+      const cell = (field, value) => `<td data-field="${field}"><span class="health-server-label">${columns[field]}</span>${value}</td>`;
+      const meter = (field, text, value, max) => `<div class="server-meter">${esc(text)}
+        <meter aria-label="${columns[field]}" value="${value}" max="${max}"></meter></div>`;
+      const row = reading => {
+        const status = state === 'stale' ? 'unavailable' : reading.status;
+        const live = status !== 'offline' && status !== 'unavailable';
+        const local = reading.name === 'local';
+        const name = local ? safe('this_server', 'This server (Local)') : esc(reading.name);
+        // The worker and Coordinator have different sampling intervals and
+        // may even monitor different filesystems. Use a single local sample
+        // in both parts of Health while keeping the worker queue and status.
+        const host = local && summaryResult?.value?.host;
+        if (host) reading = {
+          ...reading, cpu: host.cpu_percent, cores: host.ncpu,
+          used: host.memory_used / 2**20, total: host.memory_total / 2**20,
+          free: host.fs_free == null ? null : host.fs_free / 2**20,
+        };
+        const cores = reading.cores;
+        const specs = [reading.os, live && cores && tr('value1_cores_cfde1b', `${cores} cores`, { value1:cores })].filter(Boolean).join(' · ');
+        const lastSeen = !live && reading.lastSeen
+          ? `<small class="health-server-last-seen">${safe('server_last_seen', 'Last seen', { when: format.serverLastSeen(reading.lastSeen) })}</small>` : '';
+        const badge = `<span class="server-status" data-status="${status}">${safe(status === 'unavailable' ? status : 'server_' + status, status)}</span>${lastSeen}`;
+        const cpu = live && reading.cpu != null ? meter('cpu', percent(reading.cpu / 100), reading.cpu, 100) : '—';
+        const memory = live && reading.total
+          ? meter('memory', format.serverMemory(reading.used, reading.total), reading.used, reading.total) : '—';
+        return `<tr class="health-server-row" data-status="${status}">
+          <th scope="row" data-field="server"><strong>${name}</strong>${specs ? `<small>${esc(specs)}</small>` : ''}</th>
+          ${cell('status', badge)}${cell('cpu', cpu)}${cell('memory', memory)}
+          ${cell('disk', live && reading.free != null ? esc(format.serverSize(reading.free)) : '—')}
+          ${cell('running', live ? esc(number(reading.running)) : '—')}
+          ${cell('waiting', live ? esc(number(reading.waiting)) : '—')}
+        </tr>`;
+      };
+      return `<table aria-labelledby="health-server-heading">
+        <thead><tr>${Object.values(columns).map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead>
+        <tbody>${readings.map(row).join('')}</tbody></table>`;
+    }
+
+    function drawServers() {
+      const panel = main()?.querySelector('.health-servers');
+      if (!panel || !servers) return;
+      const { state, readings } = servers;
+      const messages = {
+        loading: safe('loading_health', 'Loading Health…'),
+        failed: safe('servers_failed', 'Could not load servers.'),
+        stale: safe('servers_stale', 'Could not refresh servers. Current readings are unavailable.'),
+        empty: safe('servers_empty', 'No servers connected.'),
+      };
+      panel.dataset.state = state;
+      panel.setAttribute('aria-busy', String(state === 'loading' || state === 'refreshing'));
+      const message = messages[state] ? `<p class="health-servers-message" role="status">${messages[state]}</p>` : '';
+      const content = message + (readings.length ? serverTable(servers) : '');
+      const root = panel.querySelector('.health-server-content');
+      if (content !== servers.rendered || !root.hasChildNodes()) root.innerHTML = content;
+      servers.rendered = content;
+    }
+
+    function watchServers(signal) {
+      let timer, revision = 0;
+      const current = () => !signal.aborted && !!servers && !!main()?.querySelector('.health-servers');
+      const refresh = async (background = true) => {
+        clearTimeout(timer);
+        if (!current()) return;
+        const read = ++revision;
+        if (background) {
+          api('health.summary',{}).then(value => {
+            if (!current() || read !== revision) return;
+            summaryResult = { status:'fulfilled', value };
+            const cells = main().querySelector('.hi-host .hi-capacity > div');
+            if (cells) {
+              const template = document.createElement('template');
+              template.innerHTML = hostMarkup(value.host);
+              cells.replaceChildren(...template.content.querySelector('.hi-capacity > div').childNodes);
+              // Keep the disclosure and its focused summary in place on refresh.
+              const details = main().querySelector('.hi-attribution');
+              if (details) {
+                template.innerHTML = attribution(value);
+                for (const child of [...details.children]) if (child.tagName !== 'SUMMARY') child.remove();
+                details.append(...template.content.querySelectorAll('.hi-attribution > :not(summary)'));
+              }
+            } else drawHost();
+            drawServers();
+          }).catch(() => {
+            if (!current() || read !== revision) return;
+            summaryResult = { status:'rejected', reason:{code:'service_unavailable', message:tr('unavailable','Unavailable')} };
+            drawHost();
+            drawServers();
+          });
+        }
+        if (servers.state === 'ready') {
+          servers.state = 'refreshing';
+          drawServers();
+        }
+        try {
+          const [format, inventory] = await Promise.all([import('./servers.js'), api('execution.list', {})]);
+          if (!current() || read !== revision) return;
+          servers.format = format;
+          servers.readings = inventory.hosts.map(format.serverReading);
+          servers.state = servers.readings.length ? 'ready' : 'empty';
+        } catch (error) {
+          if (!current() || read !== revision) return;
+          if (error.code === 'permission_denied' || error.code === 'unauthenticated') {
+            main().querySelector('.health-servers').remove();
+            servers = null;
+            return;
+          }
+          servers.state = servers.readings.length ? 'stale' : 'failed';
+        }
+        drawServers();
+        if (!document.hidden) timer = setTimeout(refresh, 15000);
+      };
+      document.addEventListener('visibilitychange', () => {
+        clearTimeout(timer);
+        if (!document.hidden) refresh();
+      }, { signal });
+      signal.addEventListener('abort', () => { clearTimeout(timer); servers = null; }, { once:true });
+      return { refresh, state:'loading', readings:[] };
+    }
+
     function historyPlaceholder() {
       return [tr('cpu_db9a4c','CPU'),tr('memory_c3963a','Memory'),tr('storage_a69c4d','Storage')].map((label,index)=>`<div class="chartbox" aria-busy="true"><div class="chartmeta"><span>${esc(label)}</span><span aria-hidden="true">—</span></div><div class="hi-history-placeholder">${index ? '' : `<p role="status">${safe('loading_history','Loading history…')}</p>`}</div><div class="chartaxis" aria-hidden="true"><span>&nbsp;</span></div></div>`).join('');
     }
@@ -216,7 +353,7 @@
       };
       const metric=(title,value,note)=>`<div class="hi-capacity-cell"><span>${esc(title)}</span><strong>${value}</strong><small>${note}</small></div>`;
       const cores = observed ? tr('value1_cores_cfde1b', `${h.ncpu} cores`, { value1: h.ncpu }) : tr('loading_health','Loading Health…');
-      return `<div class="${observed ? 'hi-host' : 'hi-host-pending'}" data-state="${observed ? 'ready' : 'loading'}" data-ui-region="health-primary" aria-busy="${!observed}"><section class="hi-capacity"><h2>${safe('host_capacity_c36874','Host capacity')}</h2><div>${metric(labels.cpu,pct(h.cpu_percent),esc(cores))}${metric(labels.memory,bytes(h.memory_used),`${safe('of','of')} ${bytes(h.memory_total)}`)}${metric(labels.storage,bytes(h.fs_used),`${bytes(h.fs_free)} ${safe('free','free')}`)}${metric(labels.load,String(h.load_1 ?? '—'),safe('one_minute_average','1-minute average'))}</div></section><section class="hi-trends"><div class="hi-trends-heading"><h2>${safe('system_trends_eeef72','System trends')}</h2><div role="group" aria-label="${esc(tr('history_range','History range'))}">${Object.keys(ranges).map(r=>`<button class="btn" type="button" data-hi-range="${r}" aria-pressed="${s.range===r}"${observed ? '' : ' disabled'}>${r}</button>`).join('')}</div></div><div id="hi-history" data-state="loading" aria-busy="true" aria-live="polite">${historyPlaceholder()}</div></section></div>`;
+      return `<div class="${observed ? 'hi-host' : 'hi-host-pending'}" data-state="${observed ? 'ready' : 'loading'}" data-ui-region="health-primary" aria-busy="${!observed}"><section class="hi-capacity"><h2>${safe('host_capacity_c36874','Local capacity')}</h2><div>${metric(labels.cpu,pct(h.cpu_percent),esc(cores))}${metric(labels.memory,bytes(h.memory_used),`${safe('of','of')} ${bytes(h.memory_total)}`)}${metric(labels.storage,bytes(h.fs_used),`${bytes(h.fs_free)} ${safe('free','free')}`)}${metric(labels.load,String(h.load_1 ?? '—'),safe('one_minute_average','1-minute average'))}</div></section><section class="hi-trends"><div class="hi-trends-heading"><h2>${safe('system_trends_eeef72','Local system trends')}</h2><div role="group" aria-label="${esc(tr('history_range','History range'))}">${Object.keys(ranges).map(r=>`<button class="btn" type="button" data-hi-range="${r}" aria-pressed="${s.range===r}"${observed ? '' : ' disabled'}>${r}</button>`).join('')}</div></div><div id="hi-history" data-state="loading" aria-busy="true" aria-live="polite">${historyPlaceholder()}</div></section></div>`;
     }
     async function loadHistory() {
       const epoch = s.epoch;
@@ -244,8 +381,12 @@
       const labels={docker_shared:'Docker shared',docker_images:'Docker images',docker_build_cache:'Docker build cache',docker_shared_volumes:'Docker shared volumes',other:'Other'};
       return `<details class="hi-attribution"><summary>${safe('host_attribution','Host attribution')}</summary><p>${safe('managed_cpu','Managed CPU')} ${pct(r.managed_cpu_percent)} · ${safe('devcoordinator_b19f38','DevCoordinator')} ${pct(r.daemon_cpu_percent)} · ${safe('shared_unattributed_aa4d5b','Shared / unattributed')} ${pct(r.other_cpu_percent)}</p><p>${safe('managed_memory','Managed memory')} ${bytes(r.managed_memory)} · ${safe('devcoordinator_b19f38','DevCoordinator')} ${bytes(r.daemon_memory)} · ${safe('shared_unattributed_aa4d5b','Shared / unattributed')} ${bytes(r.other_memory)}</p><p>${safe('load_range','Load (1 / 5 / 15 minutes)')}: ${esc(h.load_1)} / ${esc(h.load_5)} / ${esc(h.load_15)} · ${safe('swap','Swap')} ${bytes(h.swap_used)}</p><dl class="hi-storage-breakdown">${Object.entries(labels).map(([k,label])=>`<div><dt>${safe(`label_storage_${k}`,label)}</dt><dd>${bytes(data.storage?.[k])}</dd></div>`).join('')}</dl></details>`;
     }
-    function bindRetries(root) { root.querySelectorAll('[data-hi-retry]').forEach(b=>b.onclick=()=>b.dataset.hiRetry==='incidents'?loadIncidents():b.dataset.hiRetry==='history'?loadHistory():show()); }
-    async function show() {
+    function bindRetries(root) { root.querySelectorAll('[data-hi-retry]').forEach(b=>b.onclick=()=>b.dataset.hiRetry==='incidents'?loadIncidents():b.dataset.hiRetry==='history'?loadHistory():refreshDashboard()); }
+    function show({ signal, administrator }) {
+      servers = administrator ? watchServers(signal) : null;
+      return refreshDashboard();
+    }
+    async function refreshDashboard() {
       const epoch=++s.epoch;
       summaryResult=null;
       repositoriesReady=false; repositoryError=null; s.repos=[]; s.reports=null; s.reportError=null;
@@ -256,7 +397,8 @@
         return apply(result);
       });
       await Promise.all([
-        settle(api('health.summary',{}),summary=>{summaryResult=summary;drawHost();}),
+        servers?.refresh(false),
+        settle(api('health.summary',{}),summary=>{summaryResult=summary;drawHost();drawServers();}),
         loadHistory(),
         settle(api('health.repositories',{}),repos=>{repositoriesReady=true;s.repos=repos.status==='fulfilled'?repos.value.repositories:[];repositoryError=repos.status==='rejected'?repos.reason:null;drawRepositorySection();}),
         loadIncidents(),
@@ -284,9 +426,9 @@
       bindRetries(root);
     }
     function drawDashboard() {
-      main().innerHTML=`<div class="health-dashboard">${heading()}<section class="hi-incidents" aria-busy="true"><p role="status">${safe('loading_health','Loading Health…')}</p></section><div data-hi-host-slot></div><section class="hi-repositories" data-ui-region="health-repositories"></section><div data-hi-attribution-slot></div></div>`;
-      main().querySelector('[data-hi-refresh]').onclick=show;
-      drawHost();drawRepositorySection();
+      main().innerHTML=`<div class="health-dashboard">${heading()}<section class="hi-incidents" aria-busy="true"><p role="status">${safe('loading_health','Loading Health…')}</p></section>${serverPanel()}<div data-hi-host-slot></div><section class="hi-repositories" data-ui-region="health-repositories"></section><div data-hi-attribution-slot></div></div>`;
+      main().querySelector('[data-hi-refresh]').onclick=refreshDashboard;
+      drawServers();drawHost();drawRepositorySection();
       if(s.reports||s.reportError)drawIncidents();
     }
     document.addEventListener('dc2:localechange', () => {

@@ -98,6 +98,8 @@ impl Supervisors {
 struct Execution {
     exit_code: Option<i32>,
     failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    incomplete_outputs: Vec<String>,
     measured: Demand,
     started_at: Option<u64>,
     finished_at: u64,
@@ -242,6 +244,7 @@ fn launch(dir: &Path, job: &Job) -> io::Result<Execution> {
     Ok(Execution {
         exit_code: exit.code(),
         failure: exit.code().is_none().then(|| "command_interrupted".into()),
+        incomplete_outputs: Vec::new(),
         measured,
         started_at: Some(started),
         finished_at: now(),
@@ -317,41 +320,60 @@ fn tree_size(dir: &Path) -> u64 {
     size
 }
 
-fn outputs(root: &Path, names: &[String]) -> io::Result<BTreeSet<String>> {
+fn outputs(root: &Path, names: &[String], incomplete: &mut Vec<String>) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
-    let mut remaining = names.to_vec();
-    while let Some(name) = remaining.pop() {
-        if !archive::valid_relative(&name) || archive::is_link(&root.symlink_metadata()?) {
-            return Err(store::reject("invalid_output"));
+    let mut visited = HashSet::new();
+    let mut remaining = names
+        .iter()
+        .map(|name| (name.clone(), name))
+        .collect::<Vec<_>>();
+    while let Some((name, declared)) = remaining.pop() {
+        if !visited.insert((declared, name.clone())) {
+            continue;
         }
-        let mut path = root.to_path_buf();
-        for part in name.split('/') {
-            path.push(part);
-            if archive::is_link(&path.symlink_metadata()?) {
-                return Err(store::reject("linked_output"));
+        let collect = || -> io::Result<()> {
+            if !archive::valid_relative(&name) || archive::is_link(&root.symlink_metadata()?) {
+                return Err(store::reject("invalid_output"));
             }
-        }
-        let meta = path.symlink_metadata()?;
-        if meta.is_file() {
-            files.insert(name);
-        } else if meta.is_dir() {
-            for entry in fs::read_dir(path)? {
-                let file = entry?
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| store::reject("invalid_output"))?;
-                remaining.push(format!("{name}/{file}"));
+            let mut path = root.to_path_buf();
+            for part in name.split('/') {
+                path.push(part);
+                if archive::is_link(&path.symlink_metadata()?) {
+                    return Err(store::reject("linked_output"));
+                }
             }
-        } else {
-            return Err(store::reject("special_output"));
+            let meta = path.symlink_metadata()?;
+            if meta.is_file() {
+                // Check for inaccessible files and hard links before writing a
+                // tar header. Reopen safely at pack time in case of replacement.
+                archive::check_file(root, &name)?;
+                files.insert(name);
+            } else if meta.is_dir() {
+                for entry in fs::read_dir(path)? {
+                    let file = entry?
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| store::reject("invalid_output"))?;
+                    remaining.push((format!("{name}/{file}"), declared));
+                }
+            } else {
+                return Err(store::reject("special_output"));
+            }
+            Ok(())
+        };
+        if collect().is_err() && !incomplete.contains(declared) {
+            incomplete.push(declared.clone());
         }
     }
-    Ok(files)
+    files
 }
 
-fn bundle(dir: &Path, execution: &Execution, names: &[String]) -> io::Result<()> {
+fn bundle(dir: &Path, execution: &mut Execution, names: &[String]) -> io::Result<()> {
     let work = dir.join("work");
-    let files = outputs(&work, names)?;
+    let files = outputs(&work, names, &mut execution.incomplete_outputs);
+    if !execution.incomplete_outputs.is_empty() {
+        execution.failure = Some("output_collection_failed".into());
+    }
     let temp = dir.join("result.tmp");
     let file = store::options()
         .write(true)
@@ -376,16 +398,14 @@ fn finish(dir: &Path, record: &Record, mut execution: Execution) -> io::Result<(
     for name in LOGS {
         log(dir, name)?.sync_all()?;
     }
-    if execution.started_at.is_some() && !record.job.outputs.is_empty() {
-        if bundle(dir, &execution, &record.job.outputs).is_err() {
-            // Preserve command status and both complete logs even if a
-            // declared output was missing or unsafe to collect.
-            execution.failure = Some("output_collection_failed".into());
-            bundle(dir, &execution, &[])?;
-        }
+    let names = if execution.started_at.is_some() {
+        record.job.outputs.as_slice()
     } else {
-        bundle(dir, &execution, &[])?;
-    }
+        &[]
+    };
+    // A write failure or a mid-pack change must retry packaging the saved
+    // execution on reconciliation, never replace it with a logs-only success.
+    bundle(dir, &mut execution, names)?;
     let path = dir.join(RESULT);
     store::save(
         &dir.join(RECEIPT),

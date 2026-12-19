@@ -360,6 +360,16 @@
       },
       "responseTimeoutSeconds": 10
     },
+    "agent.runtime.model.save": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "reversible",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "agent.runtime.settings.get": {
       "passiveWait": false,
       "policy": {
@@ -824,6 +834,16 @@
       "passiveWait": false,
       "policy": {
         "effect": "read",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "server"
+      },
+      "responseTimeoutSeconds": 10
+    },
+    "execution.release": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "destructive",
         "idempotent": true,
         "role": "administrator",
         "scope": "server"

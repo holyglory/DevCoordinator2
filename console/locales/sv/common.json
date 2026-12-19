@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Uppdaterar sparad användning · {time}",
   "usageSavedAt": "Ögonblicksbild av användning · {time}",
   "usageTreeUnavailable": "Användning per kopia saknas",
-  "usageDetailsFailed": "Vissa användningsuppgifter kunde inte läsas in. Läs in sidan igen för att försöka på nytt."
+  "usageDetailsFailed": "Vissa användningsuppgifter kunde inte läsas in. Läs in sidan igen för att försöka på nytt.",
+  "agent_telegram": "Telegram-agent",
+  "agent_telegram_help": "Hanterar svar och granskar varningar för den här installationen.",
+  "agent_reasoning_effort": "Resonemangsnivå",
+  "agent_cli_default": "CLI-standard",
+  "agent_telegram_saved": "Inställningarna för Telegram-agenten har sparats."
 }

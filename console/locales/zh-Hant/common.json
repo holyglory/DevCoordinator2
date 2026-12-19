@@ -348,5 +348,10 @@
   "usageUpdatingSaved": "正在更新已儲存的用量 · {time}",
   "usageSavedAt": "用量快照 · {time}",
   "usageTreeUnavailable": "無法依複本查看用量",
-  "usageDetailsFailed": "無法載入部分用量詳細資料。請重新整理頁面再試一次。"
+  "usageDetailsFailed": "無法載入部分用量詳細資料。請重新整理頁面再試一次。",
+  "agent_telegram": "Telegram 智慧代理",
+  "agent_telegram_help": "處理此執行個體的回覆並檢查警示。",
+  "agent_reasoning_effort": "推理強度",
+  "agent_cli_default": "命令列預設值",
+  "agent_telegram_saved": "已儲存 Telegram 智慧代理設定。"
 }

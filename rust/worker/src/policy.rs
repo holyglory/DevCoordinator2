@@ -2,9 +2,10 @@
 //! Later samples reclaim unused estimates, without preempting any running job.
 use crate::{Demand, Metrics, QueueItem};
 
-const CPU_HOT: f32 = 98.;
-const CPU_WINDOW: u64 = 180;
-const QUIET_WINDOW: u64 = 30;
+pub const CPU_HOT: f32 = 98.;
+pub const CPU_WINDOW: u64 = 180;
+pub const QUIET_CPU: f32 = 5.;
+pub const QUIET_WINDOW: u64 = 30;
 pub const WARMUP: u64 = 15;
 
 #[derive(Debug, Default)]
@@ -59,7 +60,7 @@ impl Scheduler {
             used.exclusive
                 .extend(row.demand.exclusive.iter().map(String::as_str));
         }
-        if metrics.cpu_percent <= 5. && used.slots == 0 {
+        if metrics.cpu_percent <= QUIET_CPU && used.slots == 0 {
             self.quiet_since.get_or_insert(now);
         } else {
             self.quiet_since = None;

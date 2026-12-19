@@ -494,7 +494,6 @@ fn native_profile_and_rejected_outputs_keep_both_logs() {
     let root = temp.path();
     let (_server, mut session) = start(root);
     job.native = true;
-    #[cfg(not(unix))]
     job.outputs.push("missing".into());
     session.submit(&job, &bytes);
     let status = session.await_phase(&job, "failed");
@@ -503,6 +502,14 @@ fn native_profile_and_rejected_outputs_keep_both_logs() {
     assert_eq!(report["failure"], "output_collection_failed");
     let unpacked = root.join("unpacked");
     assert!(!unpacked.join("outputs/artifact/link").exists());
+    assert!(unpacked.join("outputs/artifact/output").is_file());
+    assert!(!unpacked.join("outputs/missing").exists());
+    assert!(
+        report["incomplete_outputs"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("missing"))
+    );
     assert!(
         fs::read_to_string(unpacked.join("stdout.log"))
             .unwrap()

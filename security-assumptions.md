@@ -173,6 +173,17 @@ requires clarification for ambiguous instructions. An ambiguous message
 cannot authorize action. Bot identities and private sketch replies never
 grant access to another Coordinator.
 
+On 2026-12-18 the owner requested that private design replies resume the
+publishing Codex chat. Only an authenticated local publisher can bind its
+own thread at publication. The installation checks the Telegram sender,
+administrator link and current authorization, and connects to the configured
+same-owner Unix socket after checking the peer UID and Codex home. It can
+resume and send to that exact thread. Neither Telegram text nor model output
+chooses the target. An uncertain delivery may examine recent message IDs
+in memory to avoid a duplicate. The private handoff drops its text after
+acknowledgement. This is separate from the content-free usage reader.
+Alert review does not grant access to logs or broaden subscriptions.
+
 ## Public feature requests
 
 - The owner confirmed on 2026-09-29 that feature-request tickets are public

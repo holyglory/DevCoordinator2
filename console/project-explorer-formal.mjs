@@ -78,7 +78,7 @@ export function projectNavigationFormalConfig({root,base,projectId,repositoryId,
 // the project journey. The CLI-backed runner first saves a supported pair.
 export function agentSettingsFormalConfig({root,base,theme,playwrightModuleDir,cookie,sourceBinding}) {
   const name = `agent-settings-${theme}`;
-  const viewports = [320,390,620,621,900,901,960,961,1050,1200,1201,1440,1487].map(width => ({
+  const viewports = [320,390,619,620,621,899,900,901,959,960,961,1050,1199,1200,1201,1440,1487].map(width => ({
     name:`w${width}`,width,height:width===1487?1058:width<620?844:930,colorScheme:theme,
   }));
   viewports.push({name:'approved',width:1440,height:1024,colorScheme:theme});
@@ -86,15 +86,22 @@ export function agentSettingsFormalConfig({root,base,theme,playwrightModuleDir,c
     'theme.js','i18n.mjs','i18n-core.mjs','locales/manifest.json','locales/en/common.json','locales/en/shell.json'];
   const matrix = '.agent-role-table';
   const ready = '.agent-settings-page:has(.agent-capability .agent-status.ok) [data-agent-role="backend_implementation"] [data-agent-model]:enabled';
+  const telegram = '.agent-telegram:has(#telegram-model option:checked):has(#telegram-effort option:checked):has(#telegram-save)';
+  const scope = {name:'Selected scope and harness',selector:'.agent-settings-controls',role:'supporting'};
+  const roles = {name:'Work role configuration',selector:'.agent-matrix',role:'primary-content',journey:'profile'};
   const target = {
     name,url:base+'#/admin?settings=agents',theme,sourceBinding,
-    journeys:[{id:'profile',name:'Review supported model and effort choices for each role',frequencyPercent:100,risk:'high'}],
-    primaryJourney:'profile',
-    regions:[{name:'Work role configuration',selector:'.agent-matrix',role:'primary-content',journey:'profile'},
-      {name:'Selected scope and harness',selector:'.agent-settings-controls',role:'supporting'}],
+    journeys:[
+      {id:'telegram',name:'Choose the Telegram agent model and reasoning for this installation',frequencyPercent:50,risk:'high'},
+      {id:'profile',name:'Review supported model and effort choices for each role',frequencyPercent:50,risk:'high'},
+    ],
+    primaryJourney:'telegram',
+    regions:[{name:'Telegram agent',selector:telegram,role:'primary-content',journey:'telegram'},
+      scope,{...roles,role:'supporting'}],
     reviewInputs:[...files.map(file => ({path:`console/${file}`,kind:'ui-code'})),
       ...['app.css','workspace.css','i18n.css'].map(file => ({path:`console/${file}`,kind:'style'})),
-      {path:'console/design-system.css',kind:'tokens'},{path:'console/icons/tabler',kind:'asset'}],
+      {path:'console/design-system.css',kind:'tokens'},{path:'console/icons/tabler',kind:'asset'},
+      {path:'console/fonts/InterVariable.woff2',kind:'asset'},{path:'console/locales/en/admin.json',kind:'ui-code'}],
     screenshotMasks:[{selector:'#who-email',reason:'The administrator identity is private.'}],
     waitFor:{selector:ready,renderFrames:2,timeoutMs:10000},
     geometryAssertions:[
@@ -108,14 +115,24 @@ export function agentSettingsFormalConfig({root,base,theme,playwrightModuleDir,c
       {id:'document-width',kind:'document-horizontal-overflow',selector:'html'},
     ],
     states:[{name:'repository', actions:[{action:'click',selector:'[data-agent-scope="repository"]'}],
+      primaryJourney:'profile',priorityOverrideReason:'Repository overrides only edit work roles.',
+      regions:[roles,scope],
       waitFor:{selector:'.agent-settings-page:has(#agent-repository option:checked) .agent-capability .agent-status.ok',renderFrames:2,timeoutMs:10000},
       continuation:{kind:'in-page',anchor:'#agent-repository',focusWithin:'#agent-repository',maxScrollDelta:8}}],
   };
+  target.states[0].geometryAssertions = [...target.geometryAssertions];
+  target.geometryAssertions.push(
+    {id:'telegram-title',kind:'readable-heading',selector:'#telegram-agent-heading'},
+    {id:'telegram-arrives',kind:'initial-viewport-placement',selector:telegram},
+    {id:'telegram-width',kind:'primary-content-width',selector:telegram,minWidth:260},
+    ...['model','effort','save'].map(id=>({id:'telegram-'+id,kind:'clipping',selector:'#telegram-'+id})),
+  );
   const states=['base','repository'];
   return {repoRoot:root,playwrightModuleDir,cookies:[cookie],targets:[target],viewports,
     requiredCoverage:states.flatMap(state=>viewports.map(({name:viewport,width})=>({target:name,state,viewport,width}))),
-    fixtureDataShapes:states.map(state=>({id:`${name}-${state}`,revision:'agent-settings-v1',target:name,route:new URL(base).pathname,state,
-      conditionalDom:[ready, `${matrix} [data-agent-role="small_corrections"]`,'#agent-save',...(state==='repository'?['#agent-repository']:[])],
-      layoutEffect:'All thirteen work roles use the saved global profile and a fresh catalog. The repository view has verified copies, distinct names and inherited rules.'})),
+    fixtureDataShapes:states.map(state=>({id:`${name}-${state}`,revision:'agent-settings-v2',target:name,route:new URL(base).pathname,state,
+      conditionalDom:[ready, `${matrix} [data-agent-role="small_corrections"]`,'#agent-save',state==='repository'?'#agent-repository':telegram],
+      layoutEffect:state==='repository' ? 'Repository overrides show inherited role settings without installation-wide Telegram controls.'
+        : 'A separate Telegram model, reasoning effort and Save row precedes all thirteen work roles in the active Codex profile.'})),
     maxPageCount:states.length*viewports.length};
 }

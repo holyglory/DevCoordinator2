@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Vistaðar notkunartölur uppfærðar · {time}",
   "usageSavedAt": "Staða notkunar · {time}",
   "usageTreeUnavailable": "Notkun eftir eintaki er ekki tiltæk",
-  "usageDetailsFailed": "Ekki tókst að hlaða inn öllum upplýsingum um notkun. Endurhladdu síðuna til að reyna aftur."
+  "usageDetailsFailed": "Ekki tókst að hlaða inn öllum upplýsingum um notkun. Endurhladdu síðuna til að reyna aftur.",
+  "agent_telegram": "Telegram-fulltrúi",
+  "agent_telegram_help": "Sér um svör og fer yfir viðvaranir fyrir þessa uppsetningu.",
+  "agent_reasoning_effort": "Dýpt rökhugsunar",
+  "agent_cli_default": "Sjálfgefið í CLI",
+  "agent_telegram_saved": "Stillingar Telegram-fulltrúans voru vistaðar."
 }

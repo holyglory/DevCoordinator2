@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "S’està actualitzant l’ús desat · {time}",
   "usageSavedAt": "Instantània de l’ús · {time}",
   "usageTreeUnavailable": "Ús per còpia no disponible",
-  "usageDetailsFailed": "No s’han pogut carregar alguns detalls d’ús. Torna a carregar la pàgina per tornar-ho a provar."
+  "usageDetailsFailed": "No s’han pogut carregar alguns detalls d’ús. Torna a carregar la pàgina per tornar-ho a provar.",
+  "agent_telegram": "Agent del Telegram",
+  "agent_telegram_help": "Gestiona les respostes i revisa els avisos d’aquesta instal·lació.",
+  "agent_reasoning_effort": "Esforç de raonament",
+  "agent_cli_default": "Valor per defecte de la CLI",
+  "agent_telegram_saved": "S’ha desat la configuració de l’agent del Telegram."
 }

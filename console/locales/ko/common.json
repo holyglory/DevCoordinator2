@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "저장된 사용량 갱신 중 · {time}",
   "usageSavedAt": "사용량 기록 · {time}",
   "usageTreeUnavailable": "사본별 사용량을 확인할 수 없음",
-  "usageDetailsFailed": "일부 사용량 세부 정보를 불러오지 못했습니다. 페이지를 새로 고쳐 다시 시도하세요."
+  "usageDetailsFailed": "일부 사용량 세부 정보를 불러오지 못했습니다. 페이지를 새로 고쳐 다시 시도하세요.",
+  "agent_telegram": "Telegram 에이전트",
+  "agent_telegram_help": "이 설치 환경의 답장을 처리하고 알림을 검토합니다.",
+  "agent_reasoning_effort": "추론 강도",
+  "agent_cli_default": "CLI 기본값",
+  "agent_telegram_saved": "Telegram 에이전트 설정을 저장했습니다."
 }

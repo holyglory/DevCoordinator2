@@ -348,5 +348,10 @@
   "usageUpdatingSaved": "正在更新已保存的用量 · {time}",
   "usageSavedAt": "用量快照 · {time}",
   "usageTreeUnavailable": "无法按副本查看用量",
-  "usageDetailsFailed": "部分用量详情加载失败。请刷新页面重试。"
+  "usageDetailsFailed": "部分用量详情加载失败。请刷新页面重试。",
+  "agent_telegram": "Telegram 智能体",
+  "agent_telegram_help": "处理此实例的回复并审核提醒。",
+  "agent_reasoning_effort": "推理强度",
+  "agent_cli_default": "命令行默认值",
+  "agent_telegram_saved": "已保存 Telegram 智能体设置。"
 }

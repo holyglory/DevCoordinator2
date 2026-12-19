@@ -194,6 +194,7 @@ impl SketchService {
             }
             let revision = bump_surface(tx,&repo,&surface)?;
             if positions.len() == 3 {
+                crate::sketch_wake::bind(tx, &batch, caller)?;
                 crate::telegram::queue_sketch_set(tx, &batch, &surface, revision, &now)?;
             }
             Ok(batch)

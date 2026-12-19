@@ -44,7 +44,20 @@ export async function verifyAgentSettingsJourney({page, base, repository, read, 
       }
       await ready.waitFor({timeout:105000});
     };
-    await page.goto(new URL('#/admin?settings=agents',base).href);
+    const [runtimeResponse] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/v3/agent.runtime.settings.get'),
+      page.goto(new URL('#/admin?settings=agents',base).href),
+    ]);
+    const runtime = (await runtimeResponse.json()).data;
+    await editor.locator('#telegram-model').waitFor();
+    check('Telegram displays the saved provider and model',
+      await editor.locator('#agent-harness').inputValue() === runtime.provider &&
+      await editor.locator('#telegram-model').inputValue() === (runtime.model || ''));
+    const telegramEffort = editor.locator('#telegram-effort');
+    check('Telegram shows the matching reasoning choice and starts without an edit',
+      (runtime.provider === 'antigravity' ? await telegramEffort.count() === 0 :
+        await telegramEffort.inputValue() === (runtime.effort || '')) &&
+      await editor.locator('#telegram-save').isDisabled());
     await chooseCatalog();
     const global = {scope:'global',harness:'codex'};
     const current = await read(global);
@@ -99,6 +112,8 @@ export async function verifyAgentSettingsJourney({page, base, repository, read, 
     await editor.locator('[data-agent-scope="repository"]').click();
     await picker.waitFor();
     await ready.waitFor();
+    check('Repository overrides leave the installation model alone',
+      await editor.locator('.agent-telegram').count() === 0);
     const options = await picker.locator('option').evaluateAll(nodes => nodes.map(n => [n.value,n.textContent]));
     const suffix = await page.evaluate(() => window.DevCoordinatorI18n.t('common.agent_repository_override'));
     check('All repository pages match verified profiles and independent exceptions',

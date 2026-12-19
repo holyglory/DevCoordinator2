@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Mentett használati adatok frissítése · {time}",
   "usageSavedAt": "Használati pillanatkép · {time}",
   "usageTreeUnavailable": "A példányonkénti használat nem érhető el",
-  "usageDetailsFailed": "Néhány használati adatot nem sikerült betölteni. Az újrapróbálkozáshoz töltse be újra az oldalt."
+  "usageDetailsFailed": "Néhány használati adatot nem sikerült betölteni. Az újrapróbálkozáshoz töltse be újra az oldalt.",
+  "agent_telegram": "Telegram-ügynök",
+  "agent_telegram_help": "Kezeli a válaszokat és ellenőrzi a telepítés riasztásait.",
+  "agent_reasoning_effort": "Következtetési szint",
+  "agent_cli_default": "CLI alapérték",
+  "agent_telegram_saved": "A Telegram-ügynök beállításait mentettük."
 }

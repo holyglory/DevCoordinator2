@@ -360,5 +360,10 @@
   "usageUpdatingSaved": "An úsáid shábháilte á nuashonrú · {time}",
   "usageSavedAt": "Léargas ar úsáid · {time}",
   "usageTreeUnavailable": "Níl úsáid de réir cóipe ar fáil",
-  "usageDetailsFailed": "Níorbh fhéidir cuid de shonraí na húsáide a lódáil. Athlódáil an leathanach chun triail eile a bhaint as."
+  "usageDetailsFailed": "Níorbh fhéidir cuid de shonraí na húsáide a lódáil. Athlódáil an leathanach chun triail eile a bhaint as.",
+  "agent_telegram": "Gníomhaire Telegram",
+  "agent_telegram_help": "Láimhseálann sé freagraí agus seiceálann sé foláirimh don suiteáil seo.",
+  "agent_reasoning_effort": "Leibhéal réasúnaíochta",
+  "agent_cli_default": "Réamhshocrú CLI",
+  "agent_telegram_saved": "Sábháladh socruithe ghníomhaire Telegram."
 }

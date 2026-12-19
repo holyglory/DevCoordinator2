@@ -6,6 +6,13 @@ impl Cli {
     pub fn client_context(&self) -> ClientContext {
         let environment = std::env::var_os("DEVCOORDINATOR_WORK_CONTEXT");
         let mut context = self.client_context_with_work(environment.as_deref());
+        if matches!(&self.command, Command::Call { operation, .. } if operation == "design.sketch.publish")
+        {
+            bind_publisher(
+                &mut context,
+                std::env::var("CODEX_THREAD_ID").ok().as_deref(),
+            );
+        }
         // Kept outside the v1 work envelope so older Coordinator releases retain attribution.
         if let Some(work) = context.work.as_mut()
             && let Ok(capability) = std::env::var("CODEX_ALARM_CONTEXT")
@@ -90,6 +97,26 @@ impl Cli {
         }
         context
     }
+}
+
+// A direct CLI invocation can have a Codex thread before project assignment.
+// Never infer a return address from the checkout or a conflicting session.
+fn bind_publisher(context: &mut ClientContext, thread: Option<&str>) {
+    let Some(thread) = thread.filter(|id| !id.is_empty() && id.len() <= 256) else {
+        return;
+    };
+    if context.work_diagnostic.is_some()
+        || !matches!(context.kind, ClientKind::Other | ClientKind::Codex)
+    {
+        return;
+    }
+    if context.session.as_deref().is_some_and(|s| s != thread) {
+        context.work = None;
+        context.work_diagnostic = Some(WorkDiagnostic::SessionConflict);
+        return;
+    }
+    context.kind = ClientKind::Codex;
+    context.session = Some(thread.to_owned());
 }
 
 #[cfg(test)]

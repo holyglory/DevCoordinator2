@@ -4,7 +4,7 @@ pub use wire::*;
 mod metrics;
 mod policy;
 pub use metrics::MetricsSampler;
-pub use policy::{Scheduler, WARMUP};
+pub use policy::{CPU_HOT, CPU_WINDOW, QUIET_CPU, QUIET_WINDOW, Scheduler, WARMUP};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 

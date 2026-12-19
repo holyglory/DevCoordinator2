@@ -351,5 +351,10 @@
   "usageUpdatingSaved": "Gespeicherte Nutzungsdaten werden aktualisiert · {time}",
   "usageSavedAt": "Nutzungsstand · {time}",
   "usageTreeUnavailable": "Nutzung je Arbeitskopie nicht verfügbar",
-  "usageDetailsFailed": "Einige Nutzungsdetails konnten nicht geladen werden. Laden Sie die Seite neu, um es erneut zu versuchen."
+  "usageDetailsFailed": "Einige Nutzungsdetails konnten nicht geladen werden. Laden Sie die Seite neu, um es erneut zu versuchen.",
+  "agent_telegram": "Telegram-Agent",
+  "agent_telegram_help": "Antwortet auf Nachrichten und prüft Warnungen für diese Installation.",
+  "agent_reasoning_effort": "Denkaufwand",
+  "agent_cli_default": "CLI-Standard",
+  "agent_telegram_saved": "Einstellungen des Telegram-Agenten gespeichert."
 }

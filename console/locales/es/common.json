@@ -354,5 +354,10 @@
   "usageUpdatingSaved": "Actualizando el uso guardado · {time}",
   "usageSavedAt": "Registro de uso · {time}",
   "usageTreeUnavailable": "Uso por copia no disponible",
-  "usageDetailsFailed": "No se pudieron cargar algunos detalles de uso. Recarga la página para volver a intentarlo."
+  "usageDetailsFailed": "No se pudieron cargar algunos detalles de uso. Recarga la página para volver a intentarlo.",
+  "agent_telegram": "Agente de Telegram",
+  "agent_telegram_help": "Gestiona las respuestas y revisa las alertas de esta instalación.",
+  "agent_reasoning_effort": "Esfuerzo de razonamiento",
+  "agent_cli_default": "Predeterminado de la CLI",
+  "agent_telegram_saved": "Configuración del agente de Telegram guardada."
 }

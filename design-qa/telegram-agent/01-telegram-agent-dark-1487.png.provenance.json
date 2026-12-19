@@ -1,0 +1,10 @@
+{
+  "artifact_type": "test-fixture-snapshot",
+  "fixture_id": "telegram-agent-dark-1487-20261219",
+  "generator": "Console verifyTelegramSettings and Playwright inspection",
+  "height": 1058,
+  "schema_version": 1,
+  "sha256": "8ec0af9c1032330d98aa7f3f896d216e1f16c344049a1d6ce7d83f1706fdd3de",
+  "source": "isolated-test-fixture",
+  "width": 1487
+}

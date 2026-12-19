@@ -278,18 +278,7 @@ impl ControlPlane {
                     duration_seconds: event.duration_seconds,
                 }),
             });
-            let status = serde_json::to_value(event.status).unwrap_or(Value::Null);
-            let notification = TelegramEvent::new(event.kind)
-                .with("run_id", event.run_id)
-                .with("test", event.test)
-                .with("status", status)
-                .with("exit_code", event.exit_code)
-                .with("repository_id", event.repository_id)
-                .with("worktree_id", event.worktree_id)
-                .with("duration_seconds", event.duration_seconds)
-                .with("caller_uid", event.caller_uid)
-                .with("client", event.client);
-            let _ = test_telegram.enqueue_event(&notification);
+            let _ = test_telegram.enqueue_event(&TelegramEvent::from(event));
         }));
         Ok(Self {
             config: Arc::new(config),
@@ -1017,12 +1006,18 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.agent_routing.get_settings(p, now_ms)
             };
     AgentRuntimeSettingsGet => self.persistent_agent.settings();
+    AgentRuntimeModelSave => {
+                let now_ms = (self.clock.now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
+                self.persistent_agent.save_model(params, &actor, now_ms)
+            };
     AgentRuntimeSettingsSave => {
                 let p: devcoordinator2_api::persistent_agent::SettingsSave = params;
                 let settings = devcoordinator2_api::persistent_agent::Settings {
                     revision: p.expected_revision,
                     enabled: p.enabled,
                     provider: p.provider,
+                    model: None,
+                    effort: None,
                     execution_uid: p.execution_uid,
                     working_directory: p.working_directory,
                     chat_allowlist: p.chat_allowlist,
@@ -1304,6 +1299,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     ExecutionTailscale => self.execution.tailscale();
     ExecutionSubmit => self.execution.submit(params,caller);
     ExecutionCommit => self.execution.commit(&params.id,caller);
+    ExecutionRelease => self.execution.release(params,caller);
     ExecutionStatus => self.execution.status(&params.id,caller);
     ExecutionResult => self.execution.result(params,caller);
     ExecutionBroker => self.execution.broker(params,caller);

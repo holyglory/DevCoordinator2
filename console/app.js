@@ -76,6 +76,7 @@ const state = {
   agentRepositoryId: null,
   agentHarness: 'codex',
   pendingAgentProvider: null,
+  pendingTelegramDraft: null,
   usageWorktreeSelection: new Map(),
   usageWorktreeAllSelection: new Map(),
 };
@@ -3049,7 +3050,8 @@ function healthStorageBreakdown(storage) {
 }
 const healthPage = window.DevCoordinatorHealth.create({ api, esc, bytes, pct, spark, chart, pageHeading, icon: planIcon });
 const storagePage = window.DevCoordinatorStorage.create({ api, esc, bytes, icon: planIcon });
-const viewHealth = guard(async (sub) => sub === 'containers' ? viewContainers() : healthPage.show());
+const viewHealth = guard(async (sub, signal) => sub === 'containers' ? viewContainers()
+  : healthPage.show({ signal, administrator: state.who?.administrator === true }));
 
 
 const viewContainers = guard(async () => {
@@ -4379,10 +4381,112 @@ function syncAgentPair(row, capabilities, modelChanged = false) {
      (efforts.value && (!capabilities.fresh || efforts.selectedOptions[0]?.disabled)));
   cell.innerHTML = stale ? `<span class="agent-status warn agent-row-status">${agentText('stale_target')}</span>` : '';
 }
+const TELEGRAM_PROVIDERS = ['codex', 'claude', 'antigravity'];
+const TELEGRAM_CODEX_DEFAULT = { model:'gpt-6.3-astra', effort:'max' };
+
+// Telegram runs on the saved global provider. Choosing a different harness
+// is only a preview until the existing, revision-checked routing save succeeds.
+function bindTelegramModel(editor, runtime, settings, signal, draft) {
+  const { provider } = runtime;
+  const codex = provider === 'codex';
+  const hasEffort = provider !== 'antigravity';
+  const label = id => window.DevCoordinatorI18n.markup('common.agent_' + id);
+  $('.agent-matrix', editor).insertAdjacentHTML('beforebegin', `
+    <section class="agent-telegram" aria-labelledby="telegram-agent-heading">
+      <div class="agent-telegram-intro">
+        <h2 id="telegram-agent-heading">${label('telegram')}</h2>
+        <p class="muted">${label('telegram_help')}</p>
+      </div>
+      <label class="agent-control-group">
+        <span class="agent-control-label">${label('model')}</span>
+        <select id="telegram-model"></select>
+      </label>
+      ${hasEffort ? `<label class="agent-control-group">
+        <span class="agent-control-label">${label('reasoning_effort')}</span>
+        <select id="telegram-effort"></select>
+      </label>` : ''}
+      <button type="button" class="btn btn-primary" id="telegram-save">${window.DevCoordinatorI18n.markup('shell.save_1509f5')}</button>
+    </section>`);
+  const model = $('#telegram-model', editor), effort = $('#telegram-effort', editor);
+  const save = $('#telegram-save', editor);
+  const rolesSave = $('#agent-save', editor);
+  let saving = false;
+  const saved = () => codex && !runtime.model ? TELEGRAM_CODEX_DEFAULT : runtime;
+  const selection = () => ({ model:model.value || null, effort:effort?.value || null });
+  const changed = () => selection().model !== saved().model || selection().effort !== saved().effort;
+  const updateSave = () => {
+    const invalid = model.selectedOptions[0]?.disabled ||
+      (effort && model.value && (!effort.value || effort.selectedOptions[0]?.disabled));
+    save.disabled = saving || !!invalid || !changed();
+  };
+  function options(select, choices, value, empty, display) {
+    const list = [...new Set(choices)].map(key => new Option(display(key), key));
+    if (empty) list.unshift(new Option(empty, ''));
+    if (value && !choices.includes(value)) {
+      const stale = new Option(`${display(value)} (${agentText('stale')})`, value);
+      stale.disabled = true;
+      list.push(stale);
+    }
+    select.replaceChildren(...list);
+    select.value = value || '';
+    select.disabled = saving || !list.some(option => !option.disabled && option.value !== select.value);
+  }
+  function refresh(value = selection(), modelChanged = false) {
+    const caps = settings.capabilities;
+    const pairs = new Set((caps.pairs || []).map(pair => JSON.stringify([pair.model, pair.effort])));
+    // Work-role catalogs can include labels which cannot be passed to a provider CLI.
+    const slug = (key, limit) => key.length <= limit && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(key);
+    const efforts = caps.fresh ? caps.efforts.filter(key => slug(key, 80)) : [];
+    const supports = (id, level) => !pairs.size || pairs.has(JSON.stringify([id, level]));
+    const models = caps.fresh ? caps.models.filter(id => slug(id, 160)
+      && (!hasEffort || efforts.some(level => supports(id, level)))) : [];
+    const cliDefault = agentText('cli_default');
+    options(model, codex ? [TELEGRAM_CODEX_DEFAULT.model, ...models] : models,
+      value.model, codex ? null : cliDefault, key => key === TELEGRAM_CODEX_DEFAULT.model ? 'GPT-6.3 Astra' : key);
+    if (effort) {
+      const allowed = models.includes(value.model) ? efforts.filter(key => supports(value.model, key)) : [];
+      if (codex && value.model === TELEGRAM_CODEX_DEFAULT.model) allowed.push(TELEGRAM_CODEX_DEFAULT.effort);
+      const chosen = modelChanged && !allowed.includes(value.effort) ? null : value.effort;
+      options(effort, allowed, chosen, value.model ? agentText('select_effort') : cliDefault,
+        key => key.charAt(0).toUpperCase() + key.slice(1));
+      effort.disabled = saving || !allowed.length;
+    }
+    updateSave();
+  }
+  refresh(draft?.provider === provider && draft.revision === runtime.revision ? draft : saved());
+  model.addEventListener('change', () => refresh(selection(), true));
+  effort?.addEventListener('change', updateSave);
+  document.addEventListener('dc2:localechange', () => refresh(), { signal });
+  save.addEventListener('click', async () => {
+    if (signal.aborted || save.disabled || rolesSave.disabled) return;
+    const input = { provider, expected_revision:runtime.revision, ...selection() };
+    saving = true;
+    save.disabled = model.disabled = rolesSave.disabled = true;
+    if (effort) effort.disabled = true;
+    try {
+      const result = await api('agent.runtime.model.save', input, false);
+      if (signal.aborted) return;
+      Object.assign(runtime, result);
+      toast(() => agentText('telegram_saved'), 'ok');
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, 'bad');
+    } finally {
+      if (!signal.aborted) {
+        saving = rolesSave.disabled = false;
+        refresh();
+      }
+    }
+  });
+  return {
+    refresh: () => refresh(),
+    draft: () => changed() ? { provider, revision:runtime.revision, ...selection() } : null,
+  };
+}
+
 // The first read asks the service to refresh a missing or expired catalog.
 // Fetch only the harness catalog while it is warming up. Never replace the
 // form, its revision, or the user's pending choices with a newer profile.
-function watchAgentCatalog(settings, table, signal) {
+function watchAgentCatalog(settings, table, signal, telegram) {
   const {harness} = settings;
   if (settings.capabilities.fresh || !['codex', 'antigravity'].includes(harness)) return;
   // A transient discovery failure is eligible again after one minute.
@@ -4404,6 +4508,7 @@ function watchAgentCatalog(settings, table, signal) {
     if (signal.aborted || !table.isConnected || catalog.harness !== harness) return;
     if (!catalog.fresh) return next();
     settings.capabilities = catalog;
+    telegram?.refresh();
     const status = $('.agent-capability .agent-status', main);
     const [label, kind] = agentFreshText(catalog);
     status.className = 'agent-status ' + kind;
@@ -4450,6 +4555,8 @@ async function readAgentSettings(scope, harness, requestedId, signal) {
 }
 const viewAgentSettings = guard(async () => {
   const signal = viewAbort.signal;
+  const telegramDraft = state.pendingTelegramDraft;
+  state.pendingTelegramDraft = null;
   const scope = state.agentScope === 'repository' ? 'repository' : 'global';
   const runtimeSettings = scope === 'global' ? await api('agent.runtime.settings.get', {}) : null;
   if (signal.aborted) return;
@@ -4476,7 +4583,7 @@ const viewAgentSettings = guard(async () => {
   // Only an explicit change to a supported global provider can switch
   // Telegram. Use the same condition for the notice and the revision guard.
   const switchProvider = runtimeSettings && runtimeSettings.provider !== harness
-    && ['codex', 'claude', 'antigravity'].includes(harness);
+    && TELEGRAM_PROVIDERS.includes(harness);
   const routingHint = switchProvider
     ? agentText('switch_provider', {provider:harness[0].toUpperCase() + harness.slice(1)})
     : agentText('configure_routing');
@@ -4484,6 +4591,8 @@ const viewAgentSettings = guard(async () => {
   // A render can keep the outgoing editor visible while it resolves
   // the next scope. Retire that specific form as soon as its read expires.
   const editor = $('.agent-settings-page', main);
+  const telegram = runtimeSettings?.provider === harness && TELEGRAM_PROVIDERS.includes(harness)
+    ? bindTelegramModel(editor, runtimeSettings, settings, signal, telegramDraft) : null;
   signal.addEventListener('abort', () => { editor.inert = true; }, {once:true});
   const refreshEditor = async selector => {
     const pending = render();
@@ -4519,7 +4628,7 @@ const viewAgentSettings = guard(async () => {
     }
   };
   updateRows();
-  watchAgentCatalog(settings, table, signal);
+  watchAgentCatalog(settings, table, signal, telegram);
 
   // Reset is a preview. Neither the saved revision nor the selection changes
   // until Save succeeds. An older copy with its own profile will rejoin its
@@ -4570,6 +4679,7 @@ const viewAgentSettings = guard(async () => {
       if (signal.aborted) return;
       if (scope === 'repository') state.agentRepositoryId = result.repository_id;
       if (switchProvider || runtimeSettings?.provider === harness) state.pendingAgentProvider = null;
+      state.pendingTelegramDraft = telegram?.draft() || null;
       return refreshEditor('#agent-save');
     });
   });
@@ -5682,7 +5792,7 @@ async function render(event) {
   if (view === 'glossary') return viewGlossary();
   if (view === 'tests') return viewTests(arg || null);
   if (view === 'sketches') return viewSketches(arg, route.params.get('sketch'), route.params.get('set'));
-  if (view === 'health') return viewHealth(arg);
+  if (view === 'health') return viewHealth(arg, signal);
   if (view === 'servers') return viewServers(signal);
   if (view === 'storage') return storagePage.show(main, state.who?.administrator, signal);
   if (view === 'bugs') return viewBugs();
