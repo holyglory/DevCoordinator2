@@ -2,6 +2,7 @@
 use super::*;
 use devcoordinator2_control::deployment_state::DeploymentStore;
 use std::os::fd::AsRawFd;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "project_runtime/legacy.rs"]
 mod legacy;
@@ -14,6 +15,13 @@ pub(super) struct Runtime {
     lookup: PathBuf,
     unit: String,
     fragment: PathBuf,
+}
+
+#[derive(PartialEq)]
+struct MountPin {
+    mount: String,
+    backing: (u64, u64),
+    fragment: (u64, u64, i64, i64),
 }
 
 fn identity(path: &Path) -> Result<(u64, u64), String> {
@@ -97,14 +105,7 @@ impl Runtime {
         Ok(mount_id(&self.native)? != mount_id(parent)?)
     }
 
-    // Only undo the mount for this fresh, marker-owned world if a check failed
-    // before deployment.remove. Never operate on a pre-existing or changed unit.
-    pub(super) fn cleanup(&self, base: &Path) -> Result<(), String> {
-        let linked = self.links().iter().any(|p| !absent(p));
-        let mounted = self.mounted()?;
-        if !linked && !mounted {
-            return Ok(());
-        }
+    fn check_owner(&self, base: &Path) -> Result<(), String> {
         ensure!(
             fs::read(base.join(OWNERSHIP_MARKER)).is_ok_and(|b| b == b"schema=1\n")
                 && self
@@ -116,6 +117,95 @@ impl Runtime {
                     .all(|p| absent(p) || p.canonicalize().is_ok_and(|x| x == self.fragment)),
             "fixture mount unit ownership changed"
         );
+        Ok(())
+    }
+
+    // Pin the unit without reading a removed legacy unit's contents.
+    fn mount_pin(&self, base: &Path) -> Result<MountPin, String> {
+        self.check_owner(base)?;
+        let st = fs::symlink_metadata(&self.fragment).map_err(|e| e.to_string())?;
+        let backing = identity(&self.backing)?;
+        ensure!(
+            st.is_file()
+                && st.uid() == 0
+                && self
+                    .fragment
+                    .canonicalize()
+                    .is_ok_and(|p| p == self.fragment)
+                && self.native.canonicalize().is_ok_and(|p| p == self.native)
+                && self.backing.canonicalize().is_ok_and(|p| p == self.backing)
+                && self.mounted()?
+                && identity(&self.native)? == backing,
+            "fixture mount or backing changed"
+        );
+        Ok(MountPin {
+            mount: mount_id(&self.native)?,
+            backing,
+            fragment: (st.dev(), st.ino(), st.ctime(), st.ctime_nsec()),
+        })
+    }
+
+    // Only the harness interrupts a binding this way, after stopping the deployment.
+    // A real open descriptor in the contention case must provoke the first failure.
+    fn interrupt(&self, base: &Path, reader: Option<File>) -> Result<(), String> {
+        self.check_mount()?;
+        let pin = self.mount_pin(base)?;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let result = run_status("systemctl", &["disable", "--now", &self.unit]);
+        let held = reader.is_some();
+        drop(reader);
+        if let Err(first) = result {
+            self.stop_busy_mount(base, pin, since)
+                .map_err(|e| format!("{first}; {e}"))?;
+        } else {
+            ensure!(!held, "busy fixture did not block unmount");
+        }
+        ensure!(
+            self.links().iter().all(|p| absent(p)) && !self.mounted()?,
+            "fixture mount or links remain"
+        );
+        Ok(())
+    }
+
+    fn stop_busy_mount(&self, base: &Path, pin: MountPin, since: Duration) -> Result<(), String> {
+        let message = command_stdout(
+            "journalctl",
+            &[
+                "--boot",
+                "--quiet",
+                "--no-pager",
+                "--output=cat",
+                "--lines=1",
+                &format!("--since=@{}.{:06}", since.as_secs(), since.subsec_micros()),
+                "_UID=0",
+                "_COMM=umount",
+                &format!("_SYSTEMD_UNIT={}", self.unit),
+            ],
+        )?;
+        ensure!(
+            message == format!("umount: {}: target is busy.", self.native.display()),
+            "no fresh busy unmount for this fixture"
+        );
+        // Give a transient reader one chance to exit. Never force or lazily detach.
+        thread::sleep(Duration::from_secs(1));
+        ensure!(
+            self.links().iter().all(|p| absent(p)) && self.mount_pin(base)? == pin,
+            "fixture changed after busy unmount"
+        );
+        run_status("systemctl", &["stop", &self.unit])
+    }
+
+    // Only undo the mount for this fresh, marker-owned world if a check failed
+    // before deployment.remove. Never operate on a pre-existing or changed unit.
+    pub(super) fn cleanup(&self, base: &Path) -> Result<(), String> {
+        let linked = self.links().iter().any(|p| !absent(p));
+        let mounted = self.mounted()?;
+        if !linked && !mounted {
+            return Ok(());
+        }
+        self.check_owner(base)?;
         if mounted {
             ensure!(
                 self.native.canonicalize().is_ok_and(|p| p == self.native)
@@ -480,13 +570,7 @@ health={{path="/healthz",timeout_seconds=30}}
         .then(|| File::open(&rt.native))
         .transpose()
         .map_err(|e| e.to_string())?;
-    run_status("systemctl", &["disable", "--now", &rt.unit])?;
-    drop(reader);
-    ensure!(!hold_mount, "busy fixture mounted without contention");
-    ensure!(
-        !rt.mounted()? && rt.links().iter().all(|p| absent(p)),
-        "fixture binding is still active"
-    );
+    rt.interrupt(&world.base, reader)?;
     let unexpected = rt.native.join("unrelated");
     fs::write(&unexpected, b"preserve").map_err(|e| e.to_string())?;
     let conflict = world.call("deployment.start", by_id.clone())?;
