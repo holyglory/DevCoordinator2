@@ -14,13 +14,14 @@
   agents act on reminders without hidden runtime work admission blocks.
 
 - Prepare meaningful, runnable increments for an authorized non-production
-  surface: a test server, application build, executable, or other appropriate
-  inspectable result. Publish them on the cadence below without waiting for
-  the whole feature or broad release validation. Batch small changes instead
-  of requiring an expensive deployment after every implementation batch.
+  surface such as a test server, application build, executable or other
+  inspectable result without waiting for the whole feature or broad release
+  validation. Authorized Coordinator-managed feedback sites follow the
+  preview rule below in place of qualified-delivery timing and checks
+  before exposure. All final acceptance requirements remain in force.
 - Only a `qualified: true` receipt from `release.deliver_evidence` counts
-  toward a delivery clock. Record its ID on the matching Coordinator outcome
-  and schedule the next generic alarm. `release deliver` records metadata only.
+  toward a qualification clock. Record its ID on the matching Coordinator
+  outcome. `release deliver` records metadata only.
   Retain the governed run's artifact. Send a separate bounded request naming
   the exact release, repository/worktree path, run, check, retained artifact,
   manifest and source digests, target, delivery kind and both evidence filenames.
@@ -39,7 +40,10 @@
   Only explicit transient `runtime_files` may vary. Preserve all working
   inputs, including ignored files. Without a compatible adapter or layout,
   verification remains outstanding.
-- For each eligible target, use project instructions and user-confirmed
+
+### Timing for targets other than managed feedback sites
+
+- For each such target, use project instructions and user-confirmed
   Coordinator decisions. Apply project overrides independently. Otherwise
   the delivery interval defaults to 24 hours and the hard-stop threshold
   defaults to 36 hours. Both must be positive, with the hard stop at or
@@ -76,18 +80,51 @@
   age. Past the hard stop, resume only delivery recovery and the bounded
   work allowed below.
 
+### Authorized Coordinator-managed feedback sites
+
+- Use the declared test deployment and existing publication authority.
+  Coordinate one rollout per target at a time. Hand off and integrate
+  runnable changes immediately. Build from the latest integrated source.
+  Track each requested change to the served version. Include separately
+  published projects, data and assets. Report omissions and integration lag.
+- Start publication on change. Pin each build. Combine queued changes in
+  the newest compatible successor. Never let a late job undo newer work.
+  Keep publishing through continuous edits. Reconcile pending work on
+  completion, handoff, restart and resume.
+- By the agreed deadline the newest runnable increment must be available
+  even if certification is incomplete or failed. Honor fixed schedules.
+  For rolling deadlines apply the agreed interval (default 24 hours)
+  from implementation start and then from actual publication. A queued
+  request, restart, later edit, unrelated update or retry cannot postpone
+  a pending change. The 36-hour qualification stop does not apply here.
+- Use one runtime reminder per site. Allow for queue, build and rollout
+  time. Verify wake support or report the gap. Use the existing completion
+  waits. If already current, record that and keep the cadence without
+  redeploying. When a pending change misses its deadline, report
+  the cause, owner and recovery immediately. Prioritize repair and publish
+  on recovery. Respect explicit pauses and revisions. Preserve actual
+  times and prior deadlines. Retire obsolete reminders.
+- Require a runnable artifact, access, integrity, compatible data and
+  rollback. Keep mandatory host controls. Confirm the live route and
+  served revisions immediately. Record the URL, generation, time, source,
+  known limits and lag on the matching Coordinator outcome. Tell the user
+  what to try and what remains unverified. Health, rollbacks and unrelated
+  releases cannot prove that the requested change reached the user.
+  Never wait for build certification, tests, rendered interactions, audit,
+  user review or a qualified receipt. Run verification in parallel or
+  afterward against the exact candidate. Preserve the order of dependent
+  reviews. Keep failures open.
+- If the latest source cannot run, publish the newest runnable improvement
+  available without replacing newer work. Keep each missing change on
+  its original deadline. Repair and republish as soon as possible.
+
 ### Keep web applications available
 
-- After the delivery alarm, deploy one coherent web-application increment
-  through the configured DevCoordinator service at the next convenient point
-  and before the hard-stop threshold, subject to the finishing allowance below.
-  Publish a stable URL that the user can actually access, and verify the
-  advertised behavior there.
-- Keep the intermediate server continuously available for inspection while
-  development continues. Preserve the last working version while preparing
-  its replacement; restore a failed preview promptly. Do not tear it down
-  merely because an agent or task ends. Retire or replace it only through an
-  agreed change that preserves the user's intended access.
+- Use the stable agreed URL through Coordinator. For other web targets
+  publish before the applicable hard stop and verify advertised behavior.
+- Keep the service available across pauses and handoffs. Preserve the last
+  working version. Restore it promptly on startup, access or data failure.
+  Agree on retirement with the user.
 - When public-domain assignment is available, use a domain agreed with the
   user. Reuse an existing agreement instead of requesting it for every update.
   While a new domain decision is pending, provide an already authorized,
@@ -124,22 +161,18 @@
 ### Publish without pausing independent work
 
 - Delivery timing follows elapsed time, not batch size. Keep the current
-  preview available while preparing the next coherent result. An earlier
-  delivery is appropriate for an explicit user request, a useful milestone,
-  completion, or restoration of a broken preview; routine small edits do not
-  require repeated expensive delivery. Do not delay a requested or completed
-  result just to wait for an alarm.
-- Keep implementation, focused testing, packaging, publication, and broader
-  validation moving concurrently wherever independent. Publication and
-  user inspection must not gate unrelated work unless the project's overdue
-  stop applies. Build and publish an identified, stable source snapshot while
-  the development checkout continues evolving. Serialize only genuine
-  dependencies, conflicting mutations, or safety constraints.
-- Before exposing an update, run the narrowest relevant checks needed to
-  establish that the increment is safely runnable and its advertised
-  behavior works. UI increments include the affected rendered interactions.
-  Do not make complete release validation a prerequisite for preliminary
-  delivery; frozen validation continues to prove only its own candidate.
+  preview available. Do not delay a requested or completed result just
+  to wait for an alarm. Outside the managed preview rule, batch small
+  changes instead of requiring an expensive deployment after every
+  implementation batch.
+- Keep implementation, focused testing, packaging, publication and
+  validation moving concurrently wherever independent. User inspection
+  must not gate unrelated work. Freeze only the exact candidate under
+  verification. Serialize real dependencies and conflicting mutations.
+- Run the narrowest relevant checks for safely runnable behavior, including
+  affected rendered interactions. On managed feedback sites run these
+  concurrently or afterward. Elsewhere run them before exposure.
+  Complete release validation proves only its frozen candidate.
 - Keep the user able to inspect and guide the work throughout development.
   Incorporate feedback promptly within the agreed scope. Do not wait for
   acknowledgement unless a material decision genuinely requires it.
@@ -147,11 +180,10 @@
   version, what the user can try against the agreed requirements, and important
   limitations. Maintain exact access or launch instructions. Label results
   preliminary; they are not final readiness or final visual approval.
-- A successful `release deliver` response, a healthy deployment, or a passing
-  journey run without a qualified `release.deliver_evidence` receipt does not
-  reset a delivery deadline. If the receipt cannot be produced, preserve the
-  preview and evidence, diagnose the exact contract failure, and keep the
-  delivery obligation open.
+- Preview availability alone cannot qualify a release. Record missed
+  qualification separately, diagnose missing evidence and continue
+  updating the feedback site.
+  A frozen review candidate cannot reserve the mutable site.
 - Reuse established surfaces and delivery mechanisms. Respect declared
   shared environments and coordinate actual source, resource, or server
   conflicts rather than creating unnecessary per-agent environments.
@@ -170,38 +202,24 @@
 - Preliminary delivery does not reduce the final agreed result. Incomplete
   scope remains explicit and tracked; exposed behavior must remain truthful.
 
-### Finish current bounded work and deliver when overdue
+### Qualified-delivery hard stops for other targets only
 
-- A queued or failed build, compilation without accessible downloads, an
-  inaccessible deployment, a status report, or reposted stale artifacts is not
-  a qualifying delivery. Do not reset a deadline until the result is available
-  to the user and its advertised behavior has been verified.
-- At or beyond the effective hard-stop threshold without a qualifying delivery,
-  block the affected scope from starting a new implementation batch, including
-  delegated work; independent scopes continue. Both thresholds use the same
-  baseline: 36 hours is not 36 additional hours after the 24-hour alarm. Keep
-  the overdue condition visible; one target's delivery cannot clear another's.
-- The agent may finish the bounded work item already in progress at that
-  threshold when finalizing it directly makes the pending delivery usable.
-  Identify its remaining work and completion point in the existing delivery
-  request, finish it, and deliver immediately afterward. This includes edits,
-  necessary integration, checks, packaging, publication, and cleanup for that
-  same result, even when those commands were not already running. No separate
-  permission is needed within the authorized scope; mandatory host/tool
-  controls still apply.
-- This allowance cannot expand the current item, relabel the whole unfinished
-  project as current work, begin another feature or batch, or defer delivery
-  for optional refinement. It adds no third deadline, does not reset the clock,
-  and does not clear the overdue state. If the item cannot be finished within
-  its stated boundary, preserve it and continue delivery recovery instead of
-  chaining further implementation batches.
-- Apart from that bounded finishing allowance, allow only delivery recovery,
-  necessary diagnosis and repairs, supporting checks, reporting, and
-  preservation of existing results. Resume ordinary implementation only after
-  a qualified delivery is verified or the user explicitly changes the
-  obligation.
-- Record the exact recovery condition through the existing Coordinator
-  records and communicate it to all affected agents. Resume implementation
-  only when the missing delivery obligations are verified as restored or the
-  user explicitly changes the applicable obligation. Merely queuing a retry,
-  acknowledging the delay, or posting a report does not clear the stop.
+- For targets outside the managed test deployment rule, a queued build,
+  failed run, stale preview, inaccessible download or report cannot reset
+  the qualified deadline. Require user access and verified advertised
+  behavior. Keep the obligation open and investigate missing evidence.
+- At the hard stop without qualified delivery, block the affected scope
+  from starting a new implementation batch, including delegated work.
+  Independent scopes continue. Both deadlines use the original baseline.
+- The bounded work item already in progress may be finalized only where
+  needed to make this delivery usable. Name its remaining steps and endpoint
+  on the existing request, finish it, and deliver immediately afterward.
+  This covers edits, checks, integration, packaging, publication and cleanup
+  for that same result, even when those commands were not already running.
+  Mandatory controls apply. No repeat approval is needed.
+- This allowance cannot expand the current item or chain further batches.
+  It adds no third deadline, does not reset the clock, and does not clear
+  the overdue state. Otherwise allow only delivery recovery, necessary
+  diagnosis and repairs, checks, reporting and preservation. Record the
+  recovery condition in Coordinator and communicate it to affected agents.
+  Resume only after qualified delivery or an explicit user revision.
