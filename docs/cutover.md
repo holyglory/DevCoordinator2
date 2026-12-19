@@ -97,6 +97,10 @@ and repeats the entire check once. A second timeout, incomplete reply or
 changed guard stops the step and triggers normal recovery. This retry never
 repeats a standalone lookup before stopping a service, a service change,
 a backup or a migration.
+If systemd reports that the stop job was cancelled, the installer rechecks the
+same guarded unit for a bounded interval and accepts the stop only after the
+unit is inactive with `MainPID=0`. An active process, an unconfirmed state or a
+different stop error still triggers normal recovery.
 
 During an ordinary upgrade it switches the edge only after the restored
 candidate has passed migration, PostgreSQL restart and backup verification.

@@ -1161,8 +1161,27 @@ fn stop_bound_unit(
     if unit_property(runner, unit, "FragmentPath")?.as_str() != path.to_str() {
         return Err("frozen service selected another unit fragment; preserve it".into());
     }
-    run_systemctl(runner, systemctl, &["stop", unit])?;
+    if let Err(error) = run_systemctl(runner, systemctl, &["stop", unit]) {
+        if !is_cancelled_stop(&error, unit) {
+            return Err(error);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if require_stopped_state(systemctl, runner, unit, optional).is_ok() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
     require_stopped(systemctl, runner, unit)
+}
+
+fn is_cancelled_stop(error: &str, unit: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("job") && lower.contains("cancel") && error.contains(unit)
 }
 
 /// Release only after the caller has restored or prepared complete bindings.
@@ -1231,6 +1250,8 @@ mod tests {
         state: Mutex<(String, String, u64)>,
         fail: bool,
         reject_load: bool,
+        cancel_stop: bool,
+        fail_stop: bool,
     }
     impl CommandRunner for Systemd {
         fn run(&self, request: &CommandRequest) -> Result<install::CommandOutput, String> {
@@ -1311,6 +1332,24 @@ mod tests {
                     stdout_truncated: false,
                     stderr_truncated: false,
                 });
+            } else if args.first().is_some_and(|v| v == "stop")
+                && (self.cancel_stop || self.fail_stop)
+            {
+                drop(state);
+                if self.cancel_stop {
+                    *self.state.lock().unwrap() = ("loaded".into(), "inactive".into(), 0);
+                }
+                return Ok(install::CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: if self.cancel_stop {
+                        "Job for fixture.service canceled.\n".into()
+                    } else {
+                        "cannot stop fixture.service\n".into()
+                    },
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
             } else {
                 Value::Null
             };
@@ -1341,6 +1380,8 @@ mod tests {
             state: Mutex::new(("loaded".into(), "inactive".into(), 0)),
             fail: false,
             reject_load: false,
+            cancel_stop: false,
+            fail_stop: false,
         };
         (root, systemd, tx, owner)
     }
@@ -1445,6 +1486,41 @@ mod tests {
             owner,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn cancelled_stop_is_accepted_only_after_inactive_state_is_proven() {
+        let (_root, systemd, tx, owner) = setup();
+        guard(&systemd, &tx, owner).unwrap();
+        let mut systemd = systemd;
+        systemd.cancel_stop = true;
+        stop_bound_unit(
+            Path::new("systemctl"),
+            &systemd,
+            "fixture.service",
+            &systemd.fragment,
+            false,
+        )
+        .unwrap();
+        require_stopped(Path::new("systemctl"), &systemd, "fixture.service").unwrap();
+    }
+
+    #[test]
+    fn genuine_stop_failure_is_not_reclassified_as_cancellation() {
+        let (_root, systemd, tx, owner) = setup();
+        guard(&systemd, &tx, owner).unwrap();
+        let mut systemd = systemd;
+        systemd.fail_stop = true;
+        let error = stop_bound_unit(
+            Path::new("systemctl"),
+            &systemd,
+            "fixture.service",
+            &systemd.fragment,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("systemctl failed"));
+        assert!(!is_cancelled_stop(&error, "fixture.service"));
     }
     #[test]
     fn property_timeout_requires_a_complete_fresh_guard_observation() {
