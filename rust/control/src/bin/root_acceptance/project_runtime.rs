@@ -169,26 +169,66 @@ impl Runtime {
         Ok(())
     }
 
-    fn check_busy(&self, since: Duration) -> Result<(), String> {
-        let message = command_stdout(
+    fn busy_stops(&self, since: Duration, count: usize) -> Result<Vec<Value>, String> {
+        let journal = command_stdout(
             "journalctl",
             &[
                 "--boot",
                 "--quiet",
                 "--no-pager",
-                "--output=cat",
-                "--lines=1",
+                "--output=json",
+                &format!("--lines={}", count * 4),
                 &format!("--since=@{}.{:06}", since.as_secs(), since.subsec_micros()),
                 "_UID=0",
-                "_COMM=umount",
                 &format!("_SYSTEMD_UNIT={}", self.unit),
+                "+",
+                "_UID=0",
+                "_PID=1",
+                &format!("UNIT={}", self.unit),
             ],
         )?;
+        let events: Vec<Value> = journal
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "invalid mount journal")?;
         ensure!(
-            message == format!("umount: {}: target is busy.", self.native.display()),
+            events.len() == 4 * count && events.chunks_exact(4).all(|stop| self.busy_stop(stop)),
             "no fresh busy unmount for this fixture"
         );
-        Ok(())
+        Ok(events)
+    }
+
+    fn busy_stop(&self, events: &[Value]) -> bool {
+        let [start, message, exit, failure] = events else {
+            return false;
+        };
+        // A short-lived umount can exit before the journal reads its process
+        // name. Require its exact root service stream and the matching stop
+        // and failure from PID 1, all for this invocation. Never accept a
+        // conflicting process name or a message from another mount.
+        let invocation = &message["_SYSTEMD_INVOCATION_ID"];
+        invocation
+            .as_str()
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && message["_UID"] == "0"
+            && message["_SYSTEMD_UNIT"] == self.unit
+            && message["_TRANSPORT"] == "stdout"
+            && message["SYSLOG_IDENTIFIER"] == "umount"
+            && message.get("_COMM").is_none_or(|name| name == "umount")
+            && message["MESSAGE"] == format!("umount: {}: target is busy.", self.native.display())
+            && [start, exit, failure].iter().all(|entry| {
+                entry["_PID"] == "1"
+                    && entry["_UID"] == "0"
+                    && entry["UNIT"] == self.unit
+                    && &entry["INVOCATION_ID"] == invocation
+            })
+            && start["JOB_TYPE"] == "stop"
+            && start.get("JOB_RESULT").is_none()
+            && exit["EXIT_CODE"] == "exited"
+            && exit["EXIT_STATUS"] == "32"
+            && failure["JOB_TYPE"] == "stop"
+            && failure["JOB_RESULT"] == "failed"
     }
 
     fn check_disabled(&self, base: &Path, pin: &MountPin) -> Result<(), String> {
@@ -200,7 +240,7 @@ impl Runtime {
     }
 
     fn stop_busy_mount(&self, base: &Path, pin: MountPin, since: Duration) -> Result<(), String> {
-        self.check_busy(since)?;
+        self.busy_stops(since, 1)?;
         // Give a transient reader one chance to exit. Never force or lazily detach.
         thread::sleep(Duration::from_secs(1));
         self.check_disabled(base, &pin)?;
@@ -634,13 +674,29 @@ impl Runtime {
             self.interrupt(base, None).is_err(),
             "a persistent reader did not block the interruption"
         );
-        self.check_busy(since)?;
+        let mut stops = self.busy_stops(since, 2)?;
+        // Replay the real retry with the optional process observation
+        // absent, then challenge the service identity and exit status.
+        let retry = &mut stops[4..];
+        retry[1]
+            .as_object_mut()
+            .ok_or("missing process event")?
+            .remove("_COMM");
+        ensure!(self.busy_stop(retry), "short-lived unmount was rejected");
+        retry[1]["_COMM"] = json!("other");
+        ensure!(!self.busy_stop(retry), "unrelated process accepted");
+        retry[1]["_COMM"] = json!("umount");
+        retry[2]["EXIT_STATUS"] = json!("1");
+        ensure!(!self.busy_stop(retry), "unrelated failure accepted");
+        retry[2]["EXIT_STATUS"] = json!("32");
+        retry[3]["UNIT"] = json!("other.mount");
+        ensure!(!self.busy_stop(retry), "another unit's failure accepted");
         self.check_disabled(base, &pin)?;
         let after = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?;
         ensure!(
-            self.check_busy(after).is_err(),
+            self.busy_stops(after, 1).is_err(),
             "stale busy evidence accepted"
         );
         pin.mount = mount_id(&self.backing)?;
