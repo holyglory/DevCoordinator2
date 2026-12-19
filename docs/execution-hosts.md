@@ -158,6 +158,18 @@ to write a new checksum-verified file. The equivalent protocol operation
 `exit_code` and `result.json` before claiming the test succeeded.
 `released` describes storage cleanup. The origin retains its private result.
 
+A missing executable produces `spawn_failed` before the command starts.
+A worker that loses process tracking after launch still waits for the
+command and collects safe files. Check `started_at`, `exit_code` and
+`failure` in `result.json`. For example, `process_metadata_failed` can
+accompany exit code 0 and a complete output. The origin must still verify
+the downloaded files before it can acknowledge the result.
+
+An older `launch_failed` report with no start time can mean the command
+already ran. The origin holds that workspace for explicit recovery, even
+for a job that requested logs alone. Check what ran before retrying to
+avoid doing the same work twice.
+
 If `execution.status` shows `outputs_incomplete`, automatic cleanup has
 stopped. Use `execution-download` to retrieve the verified partial bundle.
 Inspect `result.json` and `outputs/`. Updated workers include safe siblings

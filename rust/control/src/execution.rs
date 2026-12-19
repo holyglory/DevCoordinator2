@@ -68,8 +68,8 @@ fn refusal_for(problem: Option<&str>, phase: Option<&str>) -> Option<api::Refusa
     let (code, message, action, retryable) = match problem {
         "output_collection_failed" if phase == Some("outputs_incomplete") => (
             "outputs_incomplete",
-            "Some declared outputs were unavailable, while the logs and result metadata remain available.",
-            "Read execution.result or the execution-download helper, recover needed files over authorized SSH, then release only with the verified result hash.",
+            "The worker kept the workspace because it could not verify every declared output or confirm whether the command started.",
+            "Read execution.result or use execution-download. Check for existing work before retrying, recover needed files over authorized SSH, then release only with the verified result hash.",
             false,
         ),
         "verification_failed" | "wrong_result_digest" | "wrong_source_digest" => (
@@ -112,17 +112,20 @@ fn refusal_for(problem: Option<&str>, phase: Option<&str>) -> Option<api::Refusa
             "Inspect execution.list and submit again only after the destination identity is stable.",
             true,
         ),
-        "request_refused" | "invalid_job" | "launch_failed" => (
+        "request_refused" | "invalid_job" | "spawn_failed" => (
             "worker_refused_request",
             "The worker refused or could not launch this execution request.",
             "Inspect execution status and the host contract, then correct the command or destination before retrying.",
             false,
         ),
-        "worker_restarted" | "supervisor_interrupted" => (
+        "launch_failed"
+        | "supervisor_unavailable"
+        | "supervisor_interrupted"
+        | "worker_restarted" => (
             "worker_restarted",
-            "The worker supervisor was interrupted before completion was recorded.",
-            "Inspect execution.list and status, then retry after the worker is healthy.",
-            true,
+            "The worker could not confirm what happened to the command. It may have run.",
+            "Check execution.status and any available execution.result. Inspect the workspace for existing work before deciding whether to retry.",
+            false,
         ),
         "output_collection_failed" => (
             "outputs_incomplete",

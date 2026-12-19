@@ -51,8 +51,19 @@ impl Endpoint {
             .write(true)
             .create(true)
             .open(root.join("serve.lock"))?;
-        lock.try_lock()
-            .map_err(|_| reject("worker_already_running"))?;
+        // An offline probe may briefly acquire this lock just as we start.
+        // A live service holds it throughout its lifetime.
+        let started = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => return Err(reject("worker_already_running")),
+                Err(TryLockError::Error(err)) => return Err(err),
+            }
+        }
         let dir = root.join("spool");
         store::private_dir(&dir)?;
         let generation = fresh_id()?;
@@ -119,9 +130,13 @@ impl Endpoint {
 }
 
 fn running(lock: &File) -> io::Result<()> {
-    match lock.try_lock() {
+    // Concurrent probes must not mistake each other for a resident.
+    match lock.try_lock_shared() {
         Err(TryLockError::WouldBlock) => Ok(()),
-        Ok(()) => Err(reject("worker_offline")),
+        Ok(()) => {
+            lock.unlock()?;
+            Err(reject("worker_offline"))
+        }
         Err(TryLockError::Error(err)) => Err(err),
     }
 }

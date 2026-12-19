@@ -116,7 +116,8 @@ async fn step(
             // Inspect the same verified file before acknowledging even a result
             // collected by a previous coordinator. Manual release only waives
             // the output requirement, never the digest or durability checks.
-            if !release_requested && !job.outputs.is_empty() {
+            // A legacy launch failure is ambiguous even for a logs-only job.
+            if !release_requested {
                 file.seek(SeekFrom::Start(0)).await?;
                 let file = file.into_std().await;
                 let outputs = job.outputs.clone();

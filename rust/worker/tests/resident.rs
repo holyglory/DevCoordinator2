@@ -143,7 +143,7 @@ fn write_chunk(job: &Job, offset: u64, bytes: &[u8]) -> Request {
 }
 
 fn start(root: &Path) -> (Service, Session) {
-    let service = Service(
+    let mut service = Service(
         Command::new(BIN)
             .args(["serve", "--root"])
             .arg(root)
@@ -154,6 +154,10 @@ fn start(root: &Path) -> (Service, Session) {
     let mut session = Session::open(root);
     let at = Instant::now();
     loop {
+        assert!(
+            service.0.try_wait().unwrap().is_none(),
+            "worker exited during startup"
+        );
         if session.send(Request::Health).health.is_some() {
             return (service, session);
         }
@@ -161,6 +165,36 @@ fn start(root: &Path) -> (Service, Session) {
         sleep(Duration::from_millis(25));
         session = Session::open(root);
     }
+}
+
+#[test]
+fn restart_survives_an_offline_probe_holding_the_service_lock() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let (server, session) = start(root);
+    drop(session);
+    drop(server);
+    // An RPC probing the stopped service can briefly own this lock. The
+    // scheduler must wait for that probe without admitting two residents.
+    let probe = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.join("worker-data/serve.lock"))
+        .unwrap();
+    probe.try_lock_shared().unwrap();
+    let mut offline = Session::open(root);
+    assert_eq!(
+        offline.send(Request::Health).error.as_deref(),
+        Some("worker_offline")
+    );
+    drop(offline);
+    let release = std::thread::spawn(move || {
+        sleep(Duration::from_millis(200));
+        drop(probe);
+    });
+    let (_server, mut session) = start(root);
+    release.join().unwrap();
+    assert!(session.call(Request::Health).health.is_some());
 }
 
 fn fixture(mode: &str) -> (TempDir, Job, Vec<u8>) {
