@@ -421,6 +421,10 @@ not contradict them.
   each source atomically, retaining IDs, intent, holds and last verified data
   on failure. Bind paging cursors to the published revision. Only a complete
   listing can establish absence in that clone or on its remote.
+  If a local Git listing times out, recheck the same source once in a
+  later turn of that job. Preserve the last complete observation and any
+  pending comparison across restarts. A second timeout leaves that source
+  incomplete. Keep other sources moving.
 
 ## Managed cleanup (REQ-CLEANUP)
 
