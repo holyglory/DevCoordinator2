@@ -128,16 +128,26 @@ export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl
   await page.getByRole('button', { name: 'Run again', exact: true }).click();
   await page.locator('.test-action-error').filter({ hasText: /requires/ }).waitFor();
   verify('denied reruns preserve the result and explain the failure inline', await page.locator('.test-result-summary>.badge').textContent() === 'failed' && await page.locator('dialog[open]').count() === 0);
-  daemon.setScenario({ ...scenario, earlierEvidence: true, supersededRun: 't20260101T000200Z-cab321' });
+  daemon.setScenario({ ...scenario, earlierEvidence: true, supersededRun: 't20260101T000200Z-cab321',
+    delayMs: true, delayOperations: ['test.log.tail'] });
   daemon.calls.length = 0;
   await page.getByRole('button', { name: 'Run again', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('[data-test-start]')?.disabled);
   verify('rerun acts directly on the exact checkout, named test and tier', daemon.calls.some((call) => call.operation === 'test.start' && call.params.path.includes('a-very-long-deployment-name') && call.params.test === 'ui-release' && call.params.tier === 'release') && await page.locator('#test-run-dialog').count() === 0);
   verify('replacement names the exact cancelled run', await page.locator('.test-replacement-notice').innerText() === 'Previous run t20260101T000200Z-cab321 was cancelled by this start.');
   await chooseRepository(page, 'repo-one');
-  await page.getByRole('button', { name: 'Logs', exact: true }).click();
-  await page.waitForSelector('#test-logs-dialog[open] .test-log-scroll');
-  verify('logs open immediately', await page.locator('#test-logs-dialog pre.log').count() > 0);
+  const reader = page.locator('#test-logs-dialog[open] #test-log-read-result');
+  try {
+    await page.getByRole('button', { name: 'Logs', exact: true }).click();
+    await reader.waitFor();
+    verify('logs open immediately while the first read is pending',
+      await reader.getAttribute('aria-busy') === 'true' && await reader.locator('pre.log').count() === 0);
+  } finally {
+    daemon.releaseDelayed();
+  }
+  await page.locator('#test-logs-dialog[open] #test-log-read-result[aria-busy="false"]').waitFor();
+  verify('the first log read displays the failed assertion without another click',
+    await reader.locator('pre.log').filter({ hasText: 'assertion failed' }).count() > 0);
   await page.keyboard.press('Escape');
   await page.locator('.test-detail>summary').click();
   verify('technical metadata is optional', await page.locator('.test-technical').isVisible());

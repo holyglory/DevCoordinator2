@@ -648,10 +648,9 @@ async function startFakeDaemon(dir) {
       result.releases.push(...Array.from({ length: 21 }, (_, index) => ({ release_id: `v222222222222${String(index).padStart(4, '0')}`, seq: index + 5, name: `Retained release ${index + 1}`, kind: 'preview', status: 'delivered', tasks_total: 0, tasks_done: 0, loc_total: 0, loc_done: 0 })));
       result.preview_requested = [{ release_id: V_R1, name: 'Release 1', requested_at: '2026-08-30T12:00:00Z', note: null }];
     }
-    result.tasks = result.tasks
+    result.tasks = result.tasks.concat(mutable.createdTasks)
       .map((task) => ({ ...task, ...(mutable.taskUpdates.get(task.task_id) || {}) }))
-      .filter((task) => task.status !== 'dropped')
-      .concat(mutable.createdTasks);
+      .filter((task) => task.status !== 'dropped');
     result.elaboration_requests = result.tasks.filter((task) => task.elaboration_needed).map((task) => ({
       task_id: task.task_id, title: task.title, outcome: task.outcome || task.title,
       status: task.status, kind: task.kind, requested_at: '2026-08-30T12:00:00Z',
@@ -1040,6 +1039,11 @@ async function startFakeDaemon(dir) {
           feedback.state = req.params.state; feedback.task_status = req.params.state === 'resolved' ? 'done' : 'planned';
         } else if (cmd.endsWith('.delete')) {
           feedback.state = 'deleted'; feedback.task_status = 'dropped'; feedback.can_delete = false;
+        }
+        if (cmd.endsWith('.state') || cmd.endsWith('.delete')) {
+          const task = mutable.createdTasks.find(row => row.task_id === feedback.task_id);
+          if (!task) return reply({ ok: false, error: { code: 'args_invalid', message: 'linked task missing', detail: '' } });
+          task.status = feedback.task_status;
         }
         feedback.updated_at = now;
         return reply({ ok: true, data: { feedback: structuredClone(feedback) } });
@@ -2780,13 +2784,26 @@ async function run(tmp, cleanup) {
   await page.click('#evidence-feedback-create button[type=submit]');
   await waitForSettledCall(daemon, page, 'test.evidence.feedback.create');
   const createdFeedback = daemon.calls.find((call) => call.operation === 'test.evidence.feedback.create');
+  const taskLink = page.locator('.evidence-thread-state [data-evidence-open-task]');
+  const feedbackTask = await taskLink.getAttribute('data-evidence-open-task');
+  const linkedTaskStatus = () => page.evaluate(async ({ repository_id, taskId }) => {
+    const response = await fetch('/api/v3/plan.overview', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repository_id }),
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok || result.data.repository_id !== repository_id || result.data.next_sequence) {
+      throw new Error('Expected the complete Plan for the feedback repository');
+    }
+    return result.data.tasks.find(task => task.task_id === taskId)?.status ?? null;
+  }, { repository_id: REPO, taskId: feedbackTask });
   check('interaction: a marked suggestion creates screenshot feedback with normalized geometry',
     createdFeedback && createdFeedback.params.marks.length === 3
     && new Set(createdFeedback.params.marks.map((mark) => mark.type)).size === 3
     && createdFeedback.params.marks.some((mark) => mark.type === 'pin' && mark.color === '#ef4444')
     && createdFeedback.params.marks[0].x >= 0 && createdFeedback.params.marks[0].x <= 1);
   check('visual evidence: saved feedback exposes its real Plan continuation',
-    await page.locator('[data-evidence-open-task]').count() === 1
+    feedbackTask && await linkedTaskStatus() === 'planned' && await page.locator('[data-evidence-open-task]').count() === 1
     && /Discussion/.test(await page.innerText('#evidence-inspector')));
   await page.screenshot({ path: path.join(OUT, 'test-evidence-review-feedback-wide.png'), fullPage: true });
   await page.click('[data-evidence-open-task]');
@@ -2806,16 +2823,19 @@ async function run(tmp, cleanup) {
   await page.fill('.evidence-comment-edit [name=body]', 'The primary action needs the normal contrast.');
   await page.click('.evidence-comment-edit button[type=submit]');
   await waitForSettledCall(daemon, page, 'test.evidence.feedback.edit');
+  await page.locator('.evidence-comment > p').filter({ hasText: 'normal contrast' }).waitFor();
   check('interaction: the author can edit their saved wording',
     /normal contrast/.test(await page.innerText('.evidence-comment')));
   await page.click('[data-evidence-state="resolved"]');
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.evidence.feedback.state' && call.params.state === 'resolved');
+  await page.locator('.evidence-thread-state .badge').filter({ hasText: /^resolved$/ }).waitFor();
   check('interaction: resolving feedback resolves its linked Plan work',
-    /resolved/.test(await page.innerText('.evidence-thread-state')));
+    await taskLink.getAttribute('data-evidence-open-task') === feedbackTask && await linkedTaskStatus() === 'done');
   await page.click('[data-evidence-state="open"]');
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.evidence.feedback.state' && call.params.state === 'open');
+  await page.locator('.evidence-thread-state .badge').filter({ hasText: /^open$/ }).waitFor();
   check('interaction: resolved feedback can be reopened',
-    /open/.test(await page.innerText('.evidence-thread-state')));
+    await taskLink.getAttribute('data-evidence-open-task') === feedbackTask && await linkedTaskStatus() === 'planned');
   await page.setViewportSize(VIEWPORTS.narrow);
   const detailsToggle = page.locator('.evidence-mobile-inspector-toggle[data-evidence-panel="details"]');
   if (await detailsToggle.getAttribute('aria-expanded') === 'true') await detailsToggle.click();
@@ -2832,8 +2852,10 @@ async function run(tmp, cleanup) {
   await page.setViewportSize(VIEWPORTS.wide);
   await page.click('[data-evidence-delete]');
   await waitForSettledCall(daemon, page, 'test.evidence.feedback.delete');
+  await page.locator('.evidence-thread').waitFor({ state: 'detached' });
   check('interaction: the explicit delete action removes the annotation and drops its Plan task',
     await page.locator('.evidence-thread').count() === 0
+    && await linkedTaskStatus() === null
     && daemon.calls.some((call) => call.operation === 'test.evidence.feedback.delete'));
 
   await page.goto(`http://${HOST}:${port}/#/bugs`);
