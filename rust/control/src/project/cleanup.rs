@@ -262,10 +262,28 @@ impl ProjectService {
         } else {
             None
         };
+        let mut progress = review.progress;
+        // A live wait is sampled only after authorization. Never persist a
+        // sampled wait in the immutable selection or replay it after restart.
+        if matches!(
+            job.state,
+            storage_api::JobState::Queued | storage_api::JobState::Running
+        ) {
+            let storage = self.cleanup_storage()?;
+            progress.wait = storage.checkout_review_wait(&job.job_id)?;
+            if matches!(job.state, storage_api::JobState::Queued) {
+                progress.phase = Some("queued".into());
+                progress.wait.get_or_insert_with(|| removal::ReviewWait {
+                    reason: "worker_dispatch".into(),
+                    elapsed_ms: storage.now_ms().saturating_sub(job.created_at_ms),
+                    resumes_when: "The storage worker picks up this review".into(),
+                });
+            }
+        }
         Ok(removal::ReviewJob {
             project_id: request.project_id,
             job,
-            progress: review.progress,
+            progress,
             plan,
         })
     }

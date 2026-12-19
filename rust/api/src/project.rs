@@ -246,8 +246,29 @@ pub struct RefreshProgress {
     pub inspection_retries: u32,
     /// A confirmed failure will make this refresh partial.
     pub incomplete: bool,
+    /// Pages of local branch metadata published in complete source transactions.
+    #[serde(default)]
+    pub local_branch_pages: u32,
+    /// Successful GitHub branch pages, including consistency checks.
+    #[serde(default)]
+    pub remote_branch_pages: u32,
+    /// Up to 32 individual failures in authorized repositories. Contains no paths or Git output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<RefreshFailure>,
+    /// Additional failures beyond the returned examples.
+    #[serde(default)]
+    pub further_failures: u32,
     /// Time of the last saved step, including GitHub pages. Polls do not change it.
     pub last_progress_at: Option<String>,
+}
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshFailure {
+    pub repository_id: Option<String>,
+    pub physical_repository_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub stage: String,
+    pub reason: String,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +318,9 @@ pub struct ProjectSummary {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
+    /// Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.
+    #[serde(default)]
+    pub inventory_revision: String,
     pub project: ProjectSummary,
     pub roots: Vec<Root>,
     pub repositories: Vec<Repository>,
@@ -477,12 +501,18 @@ pub struct MergeProof {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchPage {
+    /// Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.
+    #[serde(default)]
+    pub inventory_revision: String,
     pub branches: Vec<Branch>,
     pub next_cursor: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckoutPage {
+    /// Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.
+    #[serde(default)]
+    pub inventory_revision: String,
     pub checkouts: Vec<Checkout>,
     pub next_cursor: Option<String>,
 }

@@ -551,7 +551,7 @@ impl StorageService {
             let mut request = request;
             request.progress = checkout::ReviewProgress {
                 targets_total: request.bindings.len() as u32,
-                phase: Some("preparing".into()),
+                phase: Some("checking_owners".into()),
                 ..Default::default()
             };
             self.checkout_save_review_progress(id, &request.progress)?;
@@ -587,11 +587,21 @@ impl StorageService {
         };
         state.context.now_ms = self.now_ms();
         if state.current.content_ready() && !state.refreshed_after_walk {
+            state.request.progress.phase = Some("rechecking_owners".into());
+            self.checkout_save_review_progress(id, &state.request.progress)?;
             state.context = self.checkout_review_context(&state.request)?;
             state.refreshed_after_walk = true;
         }
         let integration = self.checkout_integration(&binding)?;
         let phase = state.current.phase();
+        // Save a phase change before an expensive native step. Its previous
+        // phase can already be complete by the time the worker gets a turn.
+        let old = state.request.progress.clone();
+        if old.phase.as_deref() != Some(phase) {
+            state.request.progress.current_worktree_id = Some(binding.worktree_id.clone());
+            state.request.progress.phase = Some(phase.into());
+            self.checkout_save_review_progress(id, &state.request.progress)?;
+        }
         let observed = self.backend.observe_checkout_step(
             &binding,
             integration,
@@ -599,10 +609,7 @@ impl StorageService {
             &mut state.current,
             budget,
         );
-        let old = state.request.progress.clone();
         state.request.progress.targets_done = state.targets.len() as u32;
-        state.request.progress.current_worktree_id = Some(binding.worktree_id.clone());
-        state.request.progress.phase = Some(phase.into());
         state.request.progress.git_commands = state
             .completed_git_commands
             .saturating_add(state.current.git_commands());
@@ -725,7 +732,9 @@ impl StorageService {
         id: &str,
         progress: &checkout::ReviewProgress,
     ) -> Result<(), ProtocolError> {
-        let value = json(progress)?;
+        let mut snapshot = progress.clone();
+        snapshot.last_progress_at_ms = Some(self.now_ms());
+        let value = json(&snapshot)?;
         self.database.maintenance_transaction(|connection| {
             connection.execute("UPDATE storage_jobs SET request_json=jsonb_set(request_json,'{progress}',$1::jsonb) WHERE job_id=$2 AND state='running'",crate::database::params![value,id])?;
             Ok(())
@@ -976,7 +985,7 @@ impl StorageService {
             job.plan_id=Some(plan.public.plan_id.clone());
             job.state=api::JobState::Completed;
             job.completed_at_ms=Some(now);
-            let mut completed=request.progress.clone();completed.current_worktree_id=None;completed.phase=Some("completed".into());
+            let mut completed=request.progress.clone();completed.current_worktree_id=None;completed.phase=Some("completed".into());completed.last_progress_at_ms=Some(now);
             connection.execute("UPDATE storage_jobs SET state='completed',job_json=$1,request_json=jsonb_set(request_json,'{progress}',$2::jsonb) WHERE job_id=$3",crate::database::params![json(&job).map_err(DatabaseError::Domain)?,json(&completed).map_err(DatabaseError::Domain)?,job_id])?;
             Ok(Some(public))
         }).map_err(db_error)?;
@@ -1220,8 +1229,8 @@ impl StorageService {
         &self,
         request: &CheckoutReviewRequest,
     ) -> Result<Context, ProtocolError> {
-        let mut context = self.context()?;
         let bindings = &request.bindings;
+        let mut context = self.context_for_checkouts(bindings)?;
         context.checkout_peer_advances = bindings.len() > 1
             && request.local_witness.is_some()
             && request.plan.atomic != Some(true);

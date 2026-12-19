@@ -117,6 +117,11 @@ enum Command {
 }
 #[derive(Debug, Subcommand)]
 enum LocalProjectAction {
+    /// Check the private profile, Git state and input budget without launching the client.
+    Preflight {
+        #[arg(long)]
+        target: String,
+    },
     /// Run only inside the declared direct release check as the project owner.
     Observe {
         #[arg(long)]
@@ -134,6 +139,7 @@ enum LocalProjectAction {
 pub enum Invocation {
     Daemon,
     Mcp,
+    PreflightProject(String),
     ObserveProject {
         target: String,
         output: String,
@@ -208,6 +214,7 @@ impl Cli {
             Command::Daemon => Invocation::Daemon,
             Command::Mcp => Invocation::Mcp,
             Command::LocalProject { action } => match action {
+                LocalProjectAction::Preflight { target } => Invocation::PreflightProject(target),
                 LocalProjectAction::Observe { target, output } => {
                     Invocation::ObserveProject { target, output }
                 }

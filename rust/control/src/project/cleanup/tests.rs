@@ -3637,6 +3637,11 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
     )
     .unwrap();
     let review = queued_review(&fixture, "bounded-review");
+    assert_eq!(review.progress.phase.as_deref(), Some("queued"));
+    assert_eq!(
+        review.progress.wait.as_ref().unwrap().reason,
+        "worker_dispatch"
+    );
     fixture
         .storage
         .begin_checkout_review_for_fixture(&review.job.job_id)
@@ -3668,6 +3673,8 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
             .unwrap();
         assert!(progress.plan.is_none());
         assert_eq!(progress.progress.targets_done, 0);
+        assert!(progress.progress.last_progress_at_ms.is_some());
+        assert!(progress.progress.wait.is_none());
         assert!(progress.progress.bytes_hashed >= previous);
         assert!(progress.progress.bytes_hashed - previous <= 256 * 1024);
         previous = progress.progress.bytes_hashed;

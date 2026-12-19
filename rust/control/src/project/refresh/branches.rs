@@ -4,7 +4,7 @@ use super::{LocalBranch, Pending, Physical, api, conflict, empty_branch, from_js
 use crate::database::{Connection, DatabaseError, Row, Statement, params};
 use std::collections::BTreeMap;
 
-const BATCH: usize = 256;
+pub(super) const BATCH: usize = 256;
 
 pub(super) fn reconcile_head(row: &mut api::Branch) {
     if row
@@ -187,6 +187,173 @@ pub(super) fn mark_remote_absent(
         let Some(last) = rows.last() else { break };
         after = Some(last.branch_id.clone());
         save(&mut write, p, source, None, &mut rows, now)?;
+        if rows.len() < BATCH {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct RemotePages {
+    pub(super) url: String,
+    pub(super) default_branch: String,
+    pub(super) verifying: bool,
+    pub(super) rows: usize,
+    pub(super) bytes: usize,
+}
+
+impl RemotePages {
+    // Every stage is idempotent at its saved ordinal. The worker can lose its
+    // checkpoint after the page transaction commits. A name from a *different*
+    // position on a later page signals a moving listing, not a harmless replay.
+    pub(super) fn stage(
+        &mut self,
+        c: &Connection,
+        p: &Pending,
+        source: &str,
+        page: &super::github::GithubPage<super::github::GithubBranch>,
+        now: &str,
+    ) -> Result<bool, DatabaseError> {
+        let changed = || super::invalid(super::REMOTE_MOVED);
+        let matching = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_sources WHERE project_id=$1
+             AND repository_id=$2 AND github_url=$3 FOR SHARE)",
+            params![p.project, source, self.url],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !matching {
+            return Err(changed().into());
+        }
+        if self.rows == 0 && !self.verifying {
+            c.execute(
+                "DELETE FROM project_remote_observations WHERE job_id=$1 AND repository_id=$2",
+                params![p.id, source],
+            )?;
+        }
+        let mut names = Vec::with_capacity(page.items.len());
+        let mut heads = Vec::with_capacity(page.items.len());
+        for item in &page.items {
+            self.bytes = self
+                .bytes
+                .saturating_add(item.name.len() + item.head_sha.len() + 2);
+            if self.bytes > super::GIT_AUDIT_OUTPUT_LIMIT {
+                return Err(super::invalid(super::REMOTE_LIMIT).into());
+            }
+            names.push(&item.name);
+            heads.push(&item.head_sha);
+        }
+        let count = if self.verifying {
+            c.query_row(
+                "SELECT count(*) FROM jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS n(name,i)
+                 JOIN project_remote_observations o ON o.job_id=$1 AND o.repository_id=$2
+                   AND o.branch_name=n.name AND o.head=($4::jsonb->>((n.i-1)::int))
+                   AND (o.record_json->>'position')::bigint=n.i+$5::bigint",
+                params![p.id, source, json(&names)?, json(&heads)?, self.rows as i64],
+                |r| r.get::<_, u64>(0),
+            )?
+        } else {
+            c.execute(
+                "INSERT INTO project_remote_observations AS o(job_id,repository_id,branch_name,head,record_json)
+                 SELECT $1,$2,n.name,$4::jsonb->>((n.i-1)::int),jsonb_build_object('position',n.i+$5::bigint)
+                 FROM jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS n(name,i)
+                 ON CONFLICT(job_id,repository_id,branch_name) DO UPDATE SET head=excluded.head
+                 WHERE o.record_json=excluded.record_json AND o.head=excluded.head",
+                params![p.id, source, json(&names)?, json(&heads)?, self.rows as i64],
+            )? as u64
+        };
+        if count != names.len() as u64 {
+            return Err(changed().into());
+        }
+        self.rows += names.len();
+        if !page.complete {
+            return Ok(false);
+        }
+        let total = c.query_row(
+            "SELECT count(*) FROM project_remote_observations WHERE job_id=$1 AND repository_id=$2",
+            params![p.id, source],
+            |r| r.get::<_, u64>(0),
+        )?;
+        if total != self.rows as u64 {
+            return Err(changed().into());
+        }
+        if p.cursor.remote_cursor.is_some() && !self.verifying {
+            self.verifying = true;
+            self.rows = 0;
+            self.bytes = 0;
+            return Ok(false);
+        }
+        publish_remote(c, p, source, now)?;
+        mark_remote_absent(c, p, source, now)?;
+        c.execute(
+            "UPDATE project_sources SET default_branch=$6,refresh_state='fresh',
+             github_observation_job_id=$3,github_observation_state='fresh',
+             github_observation_last_success=$4,github_observation_url=$5
+             WHERE project_id=$1 AND repository_id=$2",
+            params![p.project, source, p.id, now, self.url, self.default_branch],
+        )?;
+        super::observed(c, &p.project, &p.actor, now)?;
+        Ok(true)
+    }
+}
+
+// Publish only a complete inventory. Lock and merge each page against the
+// current editor metadata, holding the source transaction until the last page.
+fn publish_remote(
+    c: &Connection,
+    p: &Pending,
+    source: &str,
+    now: &str,
+) -> Result<(), DatabaseError> {
+    let mut load = c.prepare(
+        "SELECT branch_name,head FROM project_remote_observations
+         WHERE job_id=$1 AND repository_id=$2 AND branch_name>$3
+         ORDER BY branch_name LIMIT $4",
+    )?;
+    let mut lock = c.prepare(
+        "SELECT branch_id, branch_name, record_json::text FROM project_branches
+         WHERE project_id=$1 AND repository_id=$2
+           AND branch_name IN (SELECT jsonb_array_elements_text($3::jsonb))
+         ORDER BY branch_id FOR UPDATE",
+    )?;
+    let mut write = c.prepare(SAVE)?;
+    let mut after = String::new();
+    loop {
+        let page = load
+            .query_map(params![p.id, source, after, BATCH], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<crate::database::Result<Vec<_>>>()?;
+        let Some((last, _)) = page.last() else { break };
+        after.clone_from(last);
+        let names = page.iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let names = json(&names)?;
+        let mut current = lock.query(params![p.project, source, names])?;
+        let mut locked = BTreeMap::new();
+        while let Some(record) = current.next()? {
+            let row = locked_branch(record, source)?;
+            locked.insert(row.branch_name.clone(), row);
+        }
+        let mut rows = Vec::with_capacity(page.len());
+        for (name, head) in page {
+            let mut row = match locked.remove(&name) {
+                Some(row) => row,
+                None => empty_branch(&new_id("branch")?, source, &name),
+            };
+            row.remote_present = Some(true);
+            if !row.local_present {
+                row.head = Some(head);
+            }
+            rows.push(row);
+        }
+        save(&mut write, p, source, None, &mut rows, now)?;
+        c.execute(
+            "UPDATE project_branches b SET remote_head=o.head
+            FROM project_remote_observations o WHERE b.project_id=$1 AND o.job_id=$2
+            AND b.repository_id=$3 AND o.repository_id=$3 AND b.branch_name=o.branch_name
+            AND o.branch_name IN (SELECT jsonb_array_elements_text($4::jsonb))",
+            params![p.project, p.id, source, names],
+        )?;
         if rows.len() < BATCH {
             break;
         }

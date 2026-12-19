@@ -385,11 +385,39 @@ fn remote_absence_requires_a_complete_page_and_covers_all_local_branches() {
     let pull = format!(
         "{endpoint}/pulls?per_page=100&page=1&state=all&head=fixture-owner%3A{first_name}&sort=updated&direction=desc"
     );
-    let remote = runtime.block_on(HttpFixture::start(vec![
-        Step::get(endpoint, info),
-        Step::get(&first, branch),
-        Step::get(pull, json!({})),
-    ]));
+    // Cross both the former 4,096-name limit and the 256-row publication
+    // boundary. The last 231 local names are absent only after both passes.
+    let advertised = rows
+        .iter()
+        .take(4097)
+        .map(|row| row.branch_name.clone())
+        .collect::<BTreeSet<_>>();
+    let names = advertised
+        .iter()
+        .map(|name| json!({"name":name,"commit":{"sha":head},"protected":false}))
+        .collect::<Vec<_>>();
+    let mut steps = vec![Step::get(endpoint, info)];
+    for _ in 0..2 {
+        for (page, entries) in names.chunks(100).enumerate() {
+            let current = page + 1;
+            let mut step = Step::get(
+                format!("{endpoint}/branches?per_page=100&page={current}"),
+                json!(entries),
+            );
+            if current * 100 < names.len() {
+                step = step.header(
+                    "Link",
+                    format!(
+                        "<{{origin}}/repositories/42/branches?per_page=100&page={}>; rel=\"next\"",
+                        current + 1,
+                    ),
+                );
+            }
+            steps.push(step);
+        }
+    }
+    steps.push(Step::get(pull, json!({})));
+    let remote = runtime.block_on(HttpFixture::start(steps));
     let result = drain_refresh_kind(
         &service.clone().with_github(remote.client()),
         &project,
@@ -398,13 +426,17 @@ fn remote_absence_requires_a_complete_page_and_covers_all_local_branches() {
     );
     assert_eq!(result.state, "partial", "{result:?}");
     assert!(result.error.unwrap().contains("GitHub pull requests"));
+    assert_eq!(result.refresh_progress.unwrap().remote_branch_pages, 82);
     runtime.block_on(remote.finish());
     let current = all_branches(&service, &project);
     assert_eq!(current.len(), rows.len());
     for (before, row) in rows.iter().zip(current.iter()) {
         assert_eq!(row.branch_id, before.branch_id);
         assert!(row.local_present && row.head.as_ref() == Some(&head));
-        assert_eq!(row.remote_present, Some(row.branch_name == "main"));
+        assert_eq!(
+            row.remote_present,
+            Some(advertised.contains(&row.branch_name))
+        );
     }
 }
 

@@ -1,9 +1,11 @@
 //! Only the non-root CLI uses these file handles. No path, directory entry,
 //! product output, numeric identity or raw filesystem error leaves this module.
-use super::{Generation, LIMITS, MAX_BYTES, MAX_FILES, refuse, uid, valid_target};
+use super::{
+    Generation, LIMITS, MAX_BYTES, MAX_FILES, MAX_SECONDS, reason, refuse, uid, valid_target,
+};
 use devcoordinator2_api::ProtocolError;
 use rustix::fs::{self, Dir, Mode, OFlags, ResolveFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,21 +33,117 @@ struct Profile {
     project: PathBuf,
     client: PathBuf,
     limitations: [String; 4],
-    #[serde(default, deserialize_with = "runtime_files")]
+    #[serde(default, deserialize_with = "present")]
+    runtime_files: Option<Vec<String>>,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default, deserialize_with = "present")]
+    children: Option<Vec<ChildProfile>>,
+    #[serde(default, deserialize_with = "present")]
+    client_sha256: Option<String>,
+}
+
+// Never treat an explicit null as a missing field.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildProfile {
+    project: PathBuf,
+    #[serde(default, deserialize_with = "present")]
     runtime_files: Option<Vec<String>>,
 }
 
-// An explicit null must not be interpreted as a missing field on a v1 profile.
-fn runtime_files<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Option<Vec<String>>, D::Error> {
-    Vec::<String>::deserialize(d).map(Some)
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Limits {
+    max_files: u32,
+    max_bytes: u64,
+    max_pack_bytes: u64,
+    pub(super) client_timeout_seconds: u64,
+    pub(super) recheck_timeout_seconds: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_files: 4096,
+            max_bytes: 1 << 30,
+            max_pack_bytes: 256 << 20,
+            client_timeout_seconds: 60,
+            recheck_timeout_seconds: 60,
+        }
+    }
+}
+
+impl Limits {
+    fn validate(&self) -> Result<()> {
+        if !(1..=MAX_FILES).contains(&self.max_files)
+            || !(1..=MAX_BYTES).contains(&self.max_bytes)
+            || !(1..=(2 << 30)).contains(&self.max_pack_bytes)
+            || !(1..=MAX_SECONDS).contains(&self.client_timeout_seconds)
+            || !(1..=MAX_SECONDS).contains(&self.recheck_timeout_seconds)
+        {
+            return Err(reason(
+                "The profile has an invalid file, byte or time budget.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cost {
+    pub(super) files: u32,
+    pub(super) bytes: u64,
+    pub(super) pack_bytes: u64,
+}
+
+pub(super) struct Child {
+    path: PathBuf,
+    pub(super) root: File,
+    runtime: Option<Runtime>,
+}
+
+impl Child {
+    pub(super) fn version(&self) -> u8 {
+        if self.runtime.is_some() { 2 } else { 1 }
+    }
 }
 
 struct Runtime {
     files: BTreeSet<String>,
     dirs: BTreeSet<String>,
     git: File,
+}
+
+struct Snapshot {
+    content: [u8; 32],
+    design: [u8; 32],
+    revision: Option<String>,
+    registration: Option<[u8; 32]>,
+    physical: [u8; 32],
+    files: u32,
+    bytes: u64,
+}
+
+impl Snapshot {
+    fn generation(&self) -> [u8; 32] {
+        match &self.revision {
+            Some(id) => Sha256::new()
+                .chain_update(b"devcoordinator2-project-v2\0")
+                .chain_update(id.as_bytes())
+                .chain_update([0])
+                .chain_update(self.content)
+                .finalize()
+                .into(),
+            None => self.content,
+        }
+    }
 }
 
 impl Runtime {
@@ -98,6 +196,7 @@ pub(super) struct Measurement {
     pub(super) generation: Generation,
     pub(super) design: [u8; 32],
     pub(super) registration: Option<[u8; 32]>,
+    pub(super) children_identity: Option<[u8; 32]>,
 }
 
 fn absolute(path: &Path, flags: OFlags) -> Result<File> {
@@ -153,8 +252,12 @@ pub(super) fn small_file(file: &File, limit: u64) -> Result<Vec<u8>> {
     if !before.is_file() || before.nlink() != 1 || before.len() > limit || before.uid() != uid()? {
         return Err(refuse());
     }
-    let mut bytes = vec![];
-    file.take(limit + 1)
+    let len = usize::try_from(before.len()).map_err(|_| refuse())?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len.checked_add(1).ok_or_else(refuse)?)
+        .map_err(|_| reason("There is insufficient memory to read a private project file."))?;
+    file.take(before.len() + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| refuse())?;
     if bytes.len() as u64 != before.len() || stamp(file)? != identity(&before) {
@@ -194,6 +297,8 @@ fn disjoint(root: &File, other: &Path) -> Result<()> {
 
 pub(super) struct PrivateProject {
     pub(super) version: u8,
+    pub(super) limits: Limits,
+    pub(super) children: Vec<Child>,
     runtime: Option<Runtime>,
     pub(super) release_id: String,
     pub(super) root: File,
@@ -208,6 +313,17 @@ pub(super) struct PrivateProject {
 
 impl PrivateProject {
     pub(super) fn open(target: &str, worktree: &Path) -> Result<Self> {
+        Self::open_inner(target, worktree).map_err(|error| {
+            let setup = if error.message == refuse().message {
+                reason("Check the owner profile, source checkout, project permissions and client.")
+            } else {
+                error
+            };
+            super::phase_error("setup", setup)
+        })
+    }
+
+    fn open_inner(target: &str, worktree: &Path) -> Result<Self> {
         let owner = uid()?;
         if !valid_target(target) {
             return Err(refuse());
@@ -215,13 +331,26 @@ impl PrivateProject {
         let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(refuse)?);
         let profiles = home.join(".config/devcoordinator2/local-project");
         let profile_path = profiles.join(format!("{target}.json"));
-        let file = absolute(&profile_path, OFlags::empty())?;
+        let file = absolute(&profile_path, OFlags::empty())
+            .map_err(|_| reason("The owner profile is missing or inaccessible."))?;
         let profile_stamp = stamp(&file)?;
         if profile_stamp.5 & 0o077 != 0 {
-            return Err(refuse());
+            return Err(reason("The profile must be private to the owner."));
         }
-        let profile: Profile =
-            serde_json::from_slice(&small_file(&file, 8192)?).map_err(|_| refuse())?;
+        let profile: Profile = serde_json::from_slice(&small_file(&file, 8192)?)
+            .map_err(|_| reason("Check the profile fields and their types."))?;
+        profile.limits.validate()?;
+        if (profile.version == 3) != profile.children.is_some()
+            || profile.version == 3 && profile.client_sha256.is_none()
+            || profile
+                .children
+                .as_ref()
+                .is_some_and(|children| children.len() > 16)
+        {
+            return Err(reason(
+                "A version 3 profile needs a pinned client and up to 16 explicit child projects.",
+            ));
+        }
         if profile.limitations != LIMITS
             || !(1..=128).contains(&profile.release_id.len())
             || !profile
@@ -242,7 +371,7 @@ impl PrivateProject {
         // The same target name in another legitimate repository must not
         // grant that repository the ability to save this owner's project.
         if !same(&repo, &absolute(&profile.source_root, OFlags::DIRECTORY)?)? {
-            return Err(refuse());
+            return Err(reason("Use the checkout authorized by the owner profile."));
         }
         if meta(&root)?.uid() != owner || meta(&root)?.mode() & 0o077 != 0 || same(&root, &repo)? {
             return Err(refuse());
@@ -257,11 +386,55 @@ impl PrivateProject {
         }
         let runtime = match (profile.version, profile.runtime_files) {
             (1, None) => None,
-            (2, Some(names)) if profile_stamp.5 & 0o7777 == 0o600 => {
+            (2 | 3, Some(names)) if profile_stamp.5 & 0o7777 == 0o600 => {
                 Some(Runtime::new(&root, names)?)
             }
-            _ => return Err(refuse()),
+            _ => {
+                return Err(reason(
+                    "Check the profile version, permissions and transient file list.",
+                ));
+            }
         };
+        let mut children: Vec<Child> = Vec::new();
+        for child in profile.children.unwrap_or_default() {
+            let path = child.project;
+            let dir = absolute(&path, OFlags::DIRECTORY)
+                .map_err(|_| reason("An authorized child project is absent or unsafe."))?;
+            if path.starts_with(home.join(".config"))
+                || path
+                    .components()
+                    .any(|c| crate::storage::fs::protected_metadata_name(c.as_os_str()))
+                || meta(&dir)?.uid() != owner
+                || meta(&dir)?.mode() & 0o077 != 0
+                || same(&dir, &root)?
+                || same(&dir, &repo)?
+            {
+                return Err(reason("Check child project ownership and location."));
+            }
+            for other in [worktree, &profile_path, &profile.client, &profile.project] {
+                disjoint(&dir, other)?;
+            }
+            disjoint(&repo, &path)?;
+            disjoint(&root, &path)?;
+            for previous in &children {
+                if same(&dir, &previous.root)? {
+                    return Err(reason(
+                        "Each authorized child must be a distinct directory.",
+                    ));
+                }
+                disjoint(&dir, &previous.path)?;
+                disjoint(&previous.root, &path)?;
+            }
+            let runtime = child
+                .runtime_files
+                .map(|names| Runtime::new(&dir, names))
+                .transpose()?;
+            children.push(Child {
+                path,
+                root: dir,
+                runtime,
+            });
+        }
         let client = absolute(&profile.client, OFlags::empty())?;
         let m = meta(&client)?;
         if !m.is_file()
@@ -269,7 +442,7 @@ impl PrivateProject {
             || (m.uid() != 0 && m.uid() != owner)
             || m.mode() & 0o6022 != 0
             || m.mode() & 0o111 == 0
-            || m.len() > MAX_BYTES
+            || m.len() > 1 << 30
         {
             return Err(refuse());
         }
@@ -291,8 +464,19 @@ impl PrivateProject {
             }
             hash.update(&buffer[..count]);
         }
+        let product_digest = crate::storage::hex(&hash.finalize());
+        if profile
+            .client_sha256
+            .is_some_and(|expected| expected != product_digest)
+        {
+            return Err(reason(
+                "The client no longer matches the profile's pinned executable.",
+            ));
+        }
         let result = Self {
             version: profile.version,
+            limits: profile.limits,
+            children,
             runtime,
             release_id: profile.release_id,
             root,
@@ -302,13 +486,29 @@ impl PrivateProject {
             profile_stamp,
             client_path: profile.client,
             client_stamp: identity(&m),
-            product_digest: crate::storage::hex(&hash.finalize()),
+            product_digest,
         };
         result.unchanged_bindings()?;
         Ok(result)
     }
 
     pub(super) fn unchanged_bindings(&self) -> Result<()> {
+        for child in &self.children {
+            if !same(&child.root, &absolute(&child.path, OFlags::DIRECTORY)?)?
+                || meta(&child.root)?.uid() != uid()?
+                || meta(&child.root)?.mode() & 0o077 != 0
+                || (if let Some(runtime) = &child.runtime {
+                    !same(
+                        &runtime.git,
+                        &beneath(&child.root, ".git".as_ref(), OFlags::DIRECTORY)?,
+                    )?
+                } else {
+                    false
+                })
+            {
+                return Err(reason("An authorized child project changed identity."));
+            }
+        }
         if let Some(runtime) = &self.runtime
             && !same(
                 &runtime.git,
@@ -332,11 +532,94 @@ impl PrivateProject {
     }
 
     pub(super) fn measure(&self) -> Result<Measurement> {
+        self.measure_with_cost().map(|(measurement, _)| measurement)
+    }
+
+    pub(super) fn measure_with_cost(&self) -> Result<(Measurement, Cost)> {
         self.unchanged_bindings()?;
+        let mut cost = Cost::default();
+        let primary = self.snapshot(&self.root, self.runtime.as_ref(), &mut cost)?;
+        let mut generation = Generation {
+            files: primary.files,
+            bytes: primary.bytes,
+            generation_sha256: crate::storage::hex(&primary.generation()),
+            identity_sha256: crate::storage::hex(&primary.physical),
+            client_sha256: self.product_digest.clone(),
+            saved_source_sha256: None,
+            working_sha256: None,
+            children_sha256: None,
+        };
+        let mut children_identity = None;
+        if self.version == 3 {
+            let source = Sha256::new()
+                .chain_update(b"devcoordinator2-saved-source-v3\0")
+                .chain_update(primary.revision.as_deref().ok_or_else(refuse)?)
+                .finalize();
+            let mut linked = Sha256::new().chain_update(b"devcoordinator2-children-v3\0");
+            let mut identities =
+                Sha256::new().chain_update(b"devcoordinator2-child-identities-v3\0");
+            for child in &self.children {
+                let part = self
+                    .snapshot(&child.root, child.runtime.as_ref(), &mut cost)
+                    .map_err(|e| super::phase_error("child measurement", e))?;
+                linked.update([child.version()]);
+                linked.update(part.generation());
+                identities.update(part.physical);
+                identities.update(part.generation());
+                generation.files += part.files;
+                generation.bytes += part.bytes;
+            }
+            let linked = linked.finalize();
+            let identities: [u8; 32] = identities.finalize().into();
+            children_identity = Some(identities);
+            generation.saved_source_sha256 = Some(crate::storage::hex(&source));
+            generation.working_sha256 = Some(crate::storage::hex(&primary.content));
+            generation.children_sha256 = Some(crate::storage::hex(&linked));
+            generation.generation_sha256 = crate::storage::hex(
+                &Sha256::new()
+                    .chain_update(b"devcoordinator2-project-v3\0")
+                    .chain_update(source)
+                    .chain_update(primary.content)
+                    .chain_update(linked)
+                    .finalize(),
+            );
+            generation.identity_sha256 = crate::storage::hex(
+                &Sha256::new()
+                    .chain_update(b"devcoordinator2-private-identity-v3\0")
+                    .chain_update(primary.physical)
+                    .chain_update(identities)
+                    .finalize(),
+            );
+        }
+        self.unchanged_bindings()?;
+        Ok((
+            Measurement {
+                generation,
+                design: primary.design,
+                registration: primary.registration,
+                children_identity,
+            },
+            cost,
+        ))
+    }
+
+    fn snapshot(
+        &self,
+        root: &File,
+        runtime: Option<&Runtime>,
+        cost: &mut Cost,
+    ) -> Result<Snapshot> {
         let mut entries = BTreeMap::new();
         let owner = uid()?;
-        let runtime = self.runtime.as_ref();
-        collect(&self.root, Path::new(""), owner, &mut entries, runtime)?;
+        let max_entries = (self.limits.max_files as usize * 2).max(8192);
+        collect(
+            root,
+            Path::new(""),
+            owner,
+            &mut entries,
+            runtime,
+            max_entries,
+        )?;
         let mut content = Sha256::new();
         content.update(b"devcoordinator2-project-v1\0");
         // A commit that changes only the ignore rules is a new revision,
@@ -353,7 +636,6 @@ impl PrivateProject {
         }
         let mut blobs = BTreeMap::new();
         let (mut files, mut bytes) = (0u32, 0u64);
-        let (mut total_files, mut total_bytes) = (0u32, 0u64);
         let mut buffer = [0; 65536];
         for (name, initial) in &entries {
             let directory = initial.5 & libc::S_IFMT == libc::S_IFDIR;
@@ -385,12 +667,14 @@ impl PrivateProject {
             if directory {
                 continue;
             }
-            total_files += 1;
-            total_bytes = total_bytes.checked_add(initial.2).ok_or_else(refuse)?;
-            if total_files > MAX_FILES || total_bytes > MAX_BYTES {
-                return Err(refuse());
+            cost.files += 1;
+            cost.bytes = cost.bytes.checked_add(initial.2).ok_or_else(refuse)?;
+            if cost.files > self.limits.max_files || cost.bytes > self.limits.max_bytes {
+                return Err(reason(
+                    "The working files exceed the profile's file or byte budget.",
+                ));
             }
-            let mut input = beneath(&self.root, name.as_ref(), OFlags::empty())?;
+            let mut input = beneath(root, name.as_ref(), OFlags::empty())?;
             if stamp(&input)? != *initial || same(&self.client, &input)? {
                 return Err(refuse());
             }
@@ -436,39 +720,39 @@ impl PrivateProject {
         let design = design
             .map(|hash| hash.finalize().into())
             .unwrap_or(inventory);
-        let mut registration = None;
-        let generation_sha256 = if runtime.is_some() {
-            let (revision, binding) = git::revision(&self.root, &blobs)?;
+        let (revision, registration) = if runtime.is_some() {
+            let (revision, binding) = git::revision(root, &blobs, &self.limits, cost).map_err(|e| {
+                if e.message == refuse().message {
+                    reason("The Git revision, branch, index or working files could not be verified.")
+                } else {
+                    e
+                }
+            })?;
             physical.update(binding);
-            registration = Some(binding);
-            super::digest(
-                [
-                    b"devcoordinator2-project-v2\0".as_slice(),
-                    revision.as_bytes(),
-                    b"\0",
-                    &inventory,
-                ]
-                .concat(),
-            )
+            (Some(revision), Some(binding))
         } else {
-            crate::storage::hex(&inventory)
+            (None, None)
         };
         let mut current = BTreeMap::new();
-        collect(&self.root, Path::new(""), owner, &mut current, runtime)?;
-        self.unchanged_bindings()?;
+        collect(
+            root,
+            Path::new(""),
+            owner,
+            &mut current,
+            runtime,
+            max_entries,
+        )?;
         if current != entries {
-            return Err(refuse());
+            return Err(reason("The working files changed while being measured."));
         }
-        Ok(Measurement {
+        Ok(Snapshot {
+            content: inventory,
             design,
+            revision,
             registration,
-            generation: Generation {
-                files,
-                bytes,
-                generation_sha256,
-                identity_sha256: crate::storage::hex(&physical.finalize()),
-                client_sha256: self.product_digest.clone(),
-            },
+            physical: physical.finalize().into(),
+            files,
+            bytes,
         })
     }
 }
@@ -479,6 +763,7 @@ fn collect(
     owner: u32,
     entries: &mut BTreeMap<OsString, Stamp>,
     runtime: Option<&Runtime>,
+    max_entries: usize,
 ) -> Result<()> {
     let initial = stamp(root)?;
     entries.insert(prefix.as_os_str().to_owned(), initial);
@@ -490,10 +775,12 @@ fn collect(
             continue;
         }
         let relative = prefix.join(name);
-        if relative.as_os_str().len() > 1024
-            || relative.components().count() > 32
-            || entries.len() > 8192
-        {
+        if entries.len() > max_entries {
+            return Err(reason(
+                "The project exceeds the directory and file entry budget.",
+            ));
+        }
+        if relative.as_os_str().len() > 1024 || relative.components().count() > 32 {
             return Err(refuse());
         }
         let child = beneath(root, name.as_ref(), OFlags::PATH)?;
@@ -515,7 +802,7 @@ fn collect(
             if stamp(&dir)? != identity(&m) {
                 return Err(refuse());
             }
-            collect(&dir, &relative, owner, entries, runtime)?;
+            collect(&dir, &relative, owner, entries, runtime, max_entries)?;
         } else if m.is_file() && m.nlink() == 1 {
             entries.insert(relative.into_os_string(), identity(&m));
         } else {

@@ -126,6 +126,12 @@ async fn main() -> ExitCode {
         }
     };
     match invocation {
+        Invocation::PreflightProject(target) => {
+            match devcoordinator2_control::local_project::preflight(&target) {
+                Ok(report) => render_response(report, format, Some("local-project preflight")),
+                Err(error) => local_error(format, error.code, &error.message, "", 2),
+            }
+        }
         Invocation::ObserveProject { target, output } => {
             match devcoordinator2_control::local_project::observe(target, output).await {
                 Ok(()) => ExitCode::SUCCESS,

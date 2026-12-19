@@ -922,16 +922,9 @@ fn validate_run_id(value: &str) -> Result<(), LogStoreError> {
 }
 
 fn validate_check(value: &str) -> Result<(), LogStoreError> {
-    let bytes = value.as_bytes();
-    if !(1..=64).contains(&bytes.len())
-        || !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-    {
-        return Err(LogStoreError::InvalidComponent("check"));
-    }
-    Ok(())
+    crate::protocol::valid_test_name(value)
+        .then_some(())
+        .ok_or(LogStoreError::InvalidComponent("check"))
 }
 
 fn validate_case(value: &str) -> Result<(), LogStoreError> {
@@ -948,16 +941,9 @@ fn validate_case(value: &str) -> Result<(), LogStoreError> {
 }
 
 fn validate_test(value: &str) -> Result<(), LogStoreError> {
-    let bytes = value.as_bytes();
-    if !(1..=32).contains(&bytes.len())
-        || !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-    {
-        return Err(LogStoreError::InvalidComponent("test"));
-    }
-    Ok(())
+    crate::protocol::valid_test_name(value)
+        .then_some(())
+        .ok_or(LogStoreError::InvalidComponent("test"))
 }
 
 fn validate_time_order(

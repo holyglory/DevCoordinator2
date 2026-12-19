@@ -29,6 +29,7 @@ mod polling;
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(crate) mod transport;
 
 type Result<T> = std::result::Result<T, ProtocolError>;
 fn bad(message: &'static str) -> ProtocolError {

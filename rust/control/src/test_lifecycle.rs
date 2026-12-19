@@ -1056,6 +1056,31 @@ impl TestLifecycle {
             .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error))?;
         plan.validate()
             .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error.to_string()))?;
+        let unit = crate::ids::unit_name(
+            &self.inner.config.unit_prefix,
+            &registered.worktree_id,
+            run_id.trim_start_matches('t'),
+        );
+        let mut environment = specification.env.clone();
+        environment
+            .entry("PATH".into())
+            .or_insert_with(|| CHECK_PATH.into());
+        environment.insert(
+            "DEVCOORDINATOR_CAPACITY_SOCKET".into(),
+            self.inner
+                .capacity
+                .socket_path()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let remote = self.remote_run(
+            caller,
+            &registered,
+            &plan,
+            &specification.targets,
+            &unit,
+            &environment,
+        )?;
         let mut admission = self
             .inner
             .admission
@@ -1094,11 +1119,6 @@ impl TestLifecycle {
             self.cleanup_unstarted(&worktree, &run_id);
             return Err(state_start_error(error));
         }
-        let unit = crate::ids::unit_name(
-            &self.inner.config.unit_prefix,
-            &registered.worktree_id,
-            run_id.trim_start_matches('t'),
-        );
         // Current state is durable before this second check. A relocation that
         // races an earlier source read must either observe this active run or
         // have published its pending test-input fence before execution starts.
@@ -1121,32 +1141,13 @@ impl TestLifecycle {
             return Err(error);
         }
 
-        let mut environment = specification.env.clone();
-        environment
-            .entry("PATH".into())
-            .or_insert_with(|| CHECK_PATH.into());
-        environment.insert(
-            "DEVCOORDINATOR_CAPACITY_SOCKET".into(),
-            self.inner
-                .capacity
-                .socket_path()
-                .to_string_lossy()
-                .into_owned(),
-        );
         let containers = Vec::new();
         let mut executor_command = vec![
             self.inner.executor.as_os_str().to_owned(),
             OsString::from("run"),
             prepared.current_path.join(PLAN_FILE).into_os_string(),
         ];
-        if let Some(remote) = self.remote_run(
-            caller,
-            &registered,
-            &plan,
-            &specification.targets,
-            &unit,
-            &environment,
-        ) {
+        if let Some(remote) = remote {
             if let Err(error) = self.inner.capacity.register_remote_run(&run_id, remote) {
                 self.rollback_accepted_start(&worktree, &run_id, &containers);
                 return Err(error);
@@ -1708,6 +1709,27 @@ impl TestLifecycle {
         )
         .map_err(|_| LogQueryError::Unavailable)?;
         Ok(true)
+    }
+
+    pub fn hold_scratch(
+        &self,
+        params: devcoordinator2_api::params::HoldTestScratch,
+    ) -> Result<devcoordinator2_api::results::TestScratchHold, ProtocolError> {
+        let worktree = Path::new(&params.path);
+        let (registration, uid, _) = self.inner.registry.registered_execution_source(worktree)?;
+        let scope = self.registered_log_maintenance_scope(worktree, registration, uid)?;
+        if self.log_run_active(worktree, &scope, &params.run_id) {
+            return Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "Wait for the selected run to finish before holding diagnostics.",
+            ));
+        }
+        let _lock =
+            devcoordinator2_executor_core::log_query::lock_retention(worktree).map_err(|_| {
+                ProtocolError::new(ErrorCode::Busy, "Wait for test log maintenance to finish.")
+            })?;
+        crate::test_state::hold::set(worktree, &params.run_id, uid, params.until_ms)
+            .map_err(state_error)
     }
 
     pub fn retire_aged_current_scratch(

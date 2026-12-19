@@ -1,3 +1,5 @@
+mod outputs;
+pub(crate) use outputs::Outputs;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -59,6 +61,7 @@ pub struct RetainedArtifactManifest {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RetainedArtifactIdentity<'a> {
+    pub(crate) outputs: &'a Outputs,
     /// Sensitive checks may publish only their exact regular-file results.
     pub exact_files: Option<&'a [&'a str]>,
     pub run_id: &'a str,
@@ -164,8 +167,7 @@ pub fn retain_artifact_trees(
     let result = (|| {
         let mut trees = Vec::new();
         for spec in specs {
-            validate_relative(&spec.path)?;
-            let source = open_relative_directory(&root, &spec.path)?;
+            let source = identity.outputs.source(&root, spec)?;
             let destination = retained.join(&spec.name);
             fs::create_dir(&destination).map_err(|error| {
                 ExecutorError::new(format!(
@@ -191,14 +193,15 @@ pub fn retain_artifact_trees(
                 &mut size,
                 &mut entries,
                 identity.exact_files,
+                identity.outputs.previous(&spec.name),
             )
             .map_err(|error| {
                 ExecutorError::new(format!("retained artifact {:?}: {error}", spec.name))
             })?;
             if entries.is_empty() {
                 return Err(ExecutorError::new(format!(
-                    "declared retained artifact {:?} is empty",
-                    spec.path
+                    "declared retained artifact {:?} is empty or contains no new or changed files",
+                    spec.name
                 )));
             }
             entries.sort_by(|left, right| left.path.cmp(&right.path));
@@ -264,6 +267,7 @@ pub fn retain_artifact_trees(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_tree(
     source: &File,
     destination: &Path,
@@ -272,6 +276,7 @@ fn copy_tree(
     total: &mut u64,
     entries: &mut Vec<RetainedArtifactFile>,
     exact_files: Option<&[&str]>,
+    previous: Option<&std::collections::HashSet<outputs::FileVersion>>,
 ) -> Result<(), ExecutorError> {
     let before = source.metadata().map_err(|error| {
         ExecutorError::new(format!(
@@ -323,19 +328,24 @@ fn copy_tree(
                     total,
                     entries,
                     None,
+                    previous,
                 )?;
             }
             Err(error) if error == rustix::io::Errno::NOTDIR => {
+                let file = open_regular_file_at(source, name)?;
+                let stat = file
+                    .metadata()
+                    .map_err(|_| ExecutorError::new("cannot inspect retained output"))?;
+                if !stat.is_file() || stat.nlink() != 1 {
+                    return Err(ExecutorError::new("retained results cannot be linked"));
+                }
+                if outputs::unchanged(previous, &stat) {
+                    continue;
+                }
                 if entries.len() >= MAX_RETAINED_ARTIFACT_FILES {
                     return Err(ExecutorError::new(format!(
                         "retained artifact exceeds {MAX_RETAINED_ARTIFACT_FILES} files"
                     )));
-                }
-                let file = open_regular_file_at(source, name)?;
-                if exact_files.is_some()
-                    && !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
-                {
-                    return Err(ExecutorError::new("retained results cannot be linked"));
                 }
                 let destination_file = destination.join(name);
                 let (size, sha256) = copy_regular_file(&file, &destination_file, maximum, *total)?;
@@ -388,7 +398,7 @@ fn copy_regular_file(
     let before = source.metadata().map_err(|error| {
         ExecutorError::new(format!("cannot inspect retained artifact file: {error}"))
     })?;
-    if !before.is_file() {
+    if !before.is_file() || before.nlink() != 1 {
         return Err(ExecutorError::new(
             "retained artifact entry is not a regular file",
         ));
@@ -444,7 +454,12 @@ fn copy_regular_file(
     let after = source.metadata().map_err(|error| {
         ExecutorError::new(format!("cannot restat retained artifact file: {error}"))
     })?;
-    if identity(&before) != identity(&after) || copied != before.len() {
+    if identity(&before) != identity(&after)
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+        || after.nlink() != 1
+        || copied != before.len()
+    {
         return Err(ExecutorError::new(
             "retained artifact file changed while it was copied",
         ));
@@ -543,6 +558,11 @@ fn directory_names(directory: &File) -> Result<Vec<String>, ExecutorError> {
             || name.chars().any(|value| value.is_control())
         {
             return Err(ExecutorError::new("retained artifact name is invalid"));
+        }
+        if names.len() >= MAX_RETAINED_ARTIFACT_FILES * 2 {
+            return Err(ExecutorError::new(
+                "retained directory has too many entries",
+            ));
         }
         names.push(name);
     }
@@ -931,6 +951,7 @@ mod tests {
             &root,
             &evidence,
             &RetainedArtifactIdentity {
+                outputs: &Outputs::default(),
                 exact_files: None,
                 run_id: "run-1",
                 test: "complete",
@@ -983,6 +1004,7 @@ mod tests {
             &root,
             &root.join("run-empty/evidence"),
             &RetainedArtifactIdentity {
+                outputs: &Outputs::default(),
                 exact_files: None,
                 run_id: "run-empty",
                 test: "complete",
@@ -1006,6 +1028,7 @@ mod tests {
             &root,
             &root.join("run-large/evidence"),
             &RetainedArtifactIdentity {
+                outputs: &Outputs::default(),
                 exact_files: None,
                 run_id: "run-large",
                 test: "complete",
@@ -1031,6 +1054,7 @@ mod tests {
             &root,
             &root.join("run-link/evidence"),
             &RetainedArtifactIdentity {
+                outputs: &Outputs::default(),
                 exact_files: None,
                 run_id: "run-link",
                 test: "complete",
@@ -1060,6 +1084,7 @@ mod tests {
             &root,
             &root.join("run-special/evidence"),
             &RetainedArtifactIdentity {
+                outputs: &Outputs::default(),
                 exact_files: None,
                 run_id: "run-special",
                 test: "complete",

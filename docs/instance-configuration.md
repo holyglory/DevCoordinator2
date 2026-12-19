@@ -78,11 +78,11 @@ capacity. The wrapper still owns remote transport, exact ticket and result
 verification, credentials and cleanup. This setting grants no network or data
 access and never changes the execution account.
 
-A wrapper that reads a local build artifact to verify its digest and upload
-it still consumes that artifact, even if the bytes are sealed and the
-destination is fixed. Keep its input declaration and use ordinary
-`test.start` with the reviewed controller. A successful preview only checks
-declared inputs. It cannot detect what an external script reads.
+Use ordinary `test.start` for repository scripts that read local build
+artifacts, including sealed packets. Keep the dependencies in `consumes`.
+A dedicated installed controller that only transfers opaque data may instead
+use a [pinned transport](#pinned-transports). A successful preview checks the
+declaration. It cannot tell what an external program will actually read.
 
 Review a separate collection step on its own merits. It can qualify when it
 only retrieves an existing attempt, verifies the ticket and resumes a partial
@@ -92,9 +92,9 @@ admission. Preserve the original ticket on every recovery attempt.
 
 An SSH registration in **Servers** assigns no numeric wrapper host. Only
 the local administrator's reviewed policy can associate a binding with one.
-Keep the controller's shared lock whenever exclusive access is required.
-Even an approved wrapper and a direct worker request do not share a lock
-automatically. Every participant needs to honor the same lock.
+Keep the controller's shared lock whenever other callers use it. Only a
+pinned transport joins the direct worker's queue. Existing wrapper approvals
+keep their original behavior.
 
 1. Review the wrapper, destination, input handling, dependencies and actual
    local cost under existing development authority. Use the same numeric host
@@ -107,11 +107,12 @@ automatically. Every participant needs to honor the same lock.
    `data` object as the binding. A preview checks eligibility, not the
    behavior of the command. Only direct uncached process checks are eligible.
    Keep local builds, discovery, database fixtures, environment-file
-   consumers, reused results and commands that consume local artifacts under
-   ordinary admission. The binding includes the resolved executable's
+   consumers and reused results under ordinary admission. An ordinary
+   wrapper approval also excludes consumed artifacts. The binding includes the resolved executable's
    identity. Use an absolute executable or a search path of absolute
    directories. Review and preview again after a tool replacement.
-3. Use a private JSON file with `schema` equal to `1` and `authorizations`
+3. Use a private JSON file with `schema` equal to `1` for legacy wrappers
+   or `2` for a policy that also supports pinned transports, and `authorizations`
    containing at most 128 objects. Each has exactly `binding` (the complete
    preview data), `host` (an integer from 1 to 32) and `role` (`execute` or
    `collect`). Bindings must have distinct digests. An empty policy is
@@ -134,11 +135,74 @@ automatically. Every participant needs to honor the same lock.
    ownership failure can prevent execution. Resolve the cause without
    replaying an uncertain recovery or bypassing the broker.
 
-Two execution slots and one collection slot cover the local cost of remote
-coordination. Both roles share exclusive use of each approved host. A busy
+For legacy wrappers, two execution slots and one collection slot cover the
+local cost of coordination. Both roles share exclusive use of each approved host. A busy
 local Auto queue alone does not occupy those slots. The administrator cap,
 pressure pauses, named resources, normal test admission and drain still
 apply. Lowering a cap or revoking a binding leaves active work intact.
+
+### Pinned transports
+
+Use this route only for an administrator-reviewed transfer program that
+cannot build, run local tests, evaluate payloads or load arbitrary repository
+code. Review its complete executable dependencies and SSH policy. A transport
+must use the configured SSH target, account and worker identity, even when
+recovering a partial transfer. It must not choose another server on failure.
+This is scheduling for a trusted program, not a sandbox or a new SSH grant.
+
+Check `execution.list` for the worker name and `health.transport_claims=true`.
+The local worker and distinct destination worker must have registered
+identities. The local execution account must own that destination. Install a
+dedicated native Linux controller on the origin outside the checkout. Use a
+canonical absolute path with no link components. List each additional
+reviewed executable, script or configuration dependency in `dependencies`
+(up to 32). These regular files must belong to root or the execution user,
+be readable by that user, have no set-ID or group/other write bits, and be
+at most 512 MiB each. Do not approve interpreters, general-purpose launchers,
+mutable plug-in paths or software that reads code from its working directory.
+
+For example, after a local check named `packet` produces `target/output.bin`,
+add a direct process check like this one. The numeric host in the policy
+coordinates with older wrappers. The destination in the declaration is
+the actual registered server name.
+
+```toml
+[[test.all.check]]
+name = "transfer"
+tier = "development"
+command = ["/opt/reviewed/transfer"]
+consumes = [{ check = "packet", path = "target/output.bin" }]
+env = { DC2_TRANSPORT = '{"destination":"runner","role":"execute","dependencies":[],"local_millicores":100,"local_memory_mb":64,"demand":{"cores":2,"memory_mb":128,"exclusive":["gpu"],"quiet":true}}' }
+```
+
+Declare all opaque inputs in `consumes`, even for digest-only reads.
+Omit it for no inputs. Do not pass arguments or additional environment
+variables. Use the standard search path. The executor checks the input
+receipts again after admission and supplies `DEVCOORDINATOR_TRANSPORT_ID`
+to the program. Choose `collect` for retrieval-only work. The authorized
+role must match. Specify positive destination cores and memory in MiB.
+The [worker demand rules](execution-hosts.md) also apply to disk, named
+resources, devices and quiet measurements.
+
+The origin charges 1–1,000 millicores (1,000 for one core) and a positive
+memory estimate in MiB per active transport. Aggregate estimates must fit
+the origin's logical cores and available memory. A destination wait frees
+the local slot. Pauses, named reservations and the administrator maximum
+still apply. Multiple transports to one server can run when both hosts have
+room and the requested locks are compatible.
+
+Preview as above and approve the entire binding under schema 2. Reapprove
+after a change to the executable or pinned dependencies, destination or
+worker identity, account, checkout identity, input/output declarations,
+resource requirements or effective transport permissions. Edits to unrelated
+sources and checks do not change this approval. Each individual run still
+verifies its complete source, configuration, executor and plan at admission.
+A missing or revoked approval, stale pin or incompatible worker blocks the
+transport. It cannot fall back to an uncoordinated launch.
+
+Exit successfully only after collecting and verifying all required results
+and completing the controller's cleanup protocol. A failure or disconnect
+after activation keeps the destination claim for [explicit recovery](execution-hosts.md#recover-a-transport-claim).
 
 ## Compose environment-file authorization
 

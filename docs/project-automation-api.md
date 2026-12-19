@@ -220,16 +220,52 @@ letters, digits or hyphens. Replace the illustrative paths and release ID.
 ```
 
 Use absolute paths without symlinks. The project is an owner-only directory
-separate from the checkout, client and profile. It may contain up to 4,096
-regular files and 1 GiB in total. Both profiles accept source files, hidden
+separate from the checkout, client and profile. All profiles accept source files, hidden
 entries, binaries and executables. They measure names and bytes without
 interpreting the project files. Only the trusted client is launched. The
 owner must trust both the client and the project for the intended operation,
 including any code the product itself may run when opening the project.
-Both profiles refuse links, special files, mount crossings, set-ID files,
+All profiles refuse links, special files, mount crossings, set-ID files,
 foreign owners and files writable by other users. The
 client must be an executable native Linux binary owned by the user or root
 with no set-ID or group/other write bits. Run the check as that same user.
+
+To check a project before saving, run `devcoordinator2 local-project preflight --target book`
+from the registered checkout as the owner. It checks the profile, executable,
+directories, working files and any applicable Git identities. It returns the
+counts of working files and bytes (including transient files), the total size
+of Git pack files and their indexes, the number of linked projects and
+effective limits. Add `--format human` for a readable report. Preflight
+always reports `qualified: false` on success. It never starts the product,
+saves files or issues a delivery receipt. It cannot predict changes the
+product will make during a save. Errors identify the phase and a bounded
+reason. Paths, raw system errors and client output stay private.
+
+The owner may add a `limits` object to any profile. Omitted fields use these defaults.
+
+```json
+{
+  "limits": {
+    "max_files": 4096,
+    "max_bytes": 1073741824,
+    "max_pack_bytes": 268435456,
+    "client_timeout_seconds": 60,
+    "recheck_timeout_seconds": 60
+  }
+}
+```
+
+Use positive integers up to 262,144 files, 64 GiB of working data,
+2 GiB of Git packs and their indexes, and 900 seconds for each timeout.
+These file and byte budgets cover the primary project and all authorized
+children together. Each working directory tree may contain up to 8,192
+entries or twice `max_files`, whichever is larger. The pack budget also
+limits each Git decoding buffer. Leave room for memory used by both.
+The client timeout applies to each operation. The recheck timeout bounds the
+delivery challenge. Set the release check timeout to cover all three
+operations plus independent measurements. Increase a budget only after
+checking available memory and time on this host. An overrun prevents
+qualification. If the save already ran, inspect the project before retrying.
 
 Version 1 measures every regular file, including all of a repository's
 metadata if present. Choose it for any directory whose files stay stable
@@ -260,27 +296,59 @@ The adapter must validate all state that affects the saved product during
 each operation. For example, include a saved variant in the measurement even
 when the Git commit stays the same. Never list required inputs as transient,
 remove metadata or substitute an export. References outside the measured
-directory are outside this proof. If the product depends on another project
-outside that directory, keep verification of that dependency outstanding.
+directory require an explicit owner declaration in version 3.
 
 Version 2 supports a real `.git` directory, including standard sample hooks
 and `info/exclude`. A root `.gitignore` is optional. It checks an attached
 local branch, a v2 index, mode 100644 and 100755 entries
-and loose Git objects in SHA-1 format. It reconstructs the complete tree
+and SHA-1 Git objects in loose or packed form. It reconstructs the complete tree
 from the working files and compares the index, objects and commit. It never
-runs Git or follows settings from the repository. Use a simple init config
-and unsigned commits. Linked worktrees, submodules, active hooks, packed objects
-or refs, tags, alternates, unexplained metadata, unmerged changes and
+runs Git or follows settings from the repository. Use a simple init config.
+Identity and signing preferences may be present, including a signing key
+name, format and commit or tag signing switch. Program settings are refused.
+The reader supports packed branch refs, tags, and signed commit headers.
+It binds the commit including its signature bytes without authenticating a
+signer or launching a signing program. Linked worktrees, submodules, active hooks,
+alternates, unexplained metadata, unmerged changes and
 index flags that hide edits are unsupported. One optional
 `.git/<name>-workspace.json` may hold the adapter's JSON object or pair
 of objects. Its exact identity and contents stay bound to the project.
 The adapter must verify the registration itself. The observer never uses
 paths from it. Keep the profile within 8 KiB, the registration and Git
 config within 64 KiB each, the current commit within 1 MiB and the Git
-inventory within 65,536 entries. Paths within the project can have up to
+inventory within 65,536 entries or three times `max_files`, whichever is larger.
+Paths within the project can have up to
 32 components and 1,024 bytes. Names in the JSON profile must be UTF-8.
 
-For either profile, use a check like the following.
+For a versioned design with independent working state or links, use
+version 3. Keep the version 2 fields and add the expected lowercase SHA-256
+of the installed executable as `client_sha256` plus an ordered `children`
+array. An empty array describes a standalone design. A pin is optional in
+versions 1 and 2. A mismatched pin always stops before client launch.
+
+```json
+{
+  "version": 3,
+  "runtime_files": [".local/session.lock"],
+  "client_sha256": "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
+  "children": [
+    { "project": "/absolute/private/part" },
+    { "project": "/absolute/private/assembly", "runtime_files": [".cache/view"] }
+  ]
+}
+```
+
+Only the owner profile authorizes child directories. A child without
+`runtime_files` uses the version 1 file measurement. Providing the list,
+even an empty one, selects version 2. Each of up to 16 child directories
+must be private, distinct and disjoint from the other inputs and checkout.
+The verifier never follows a project reference automatically. The adapter
+must check each actual reference against the corresponding open directory
+and reject missing, extra or substituted references. Treat every child
+as read-only apart from its declared temporary files. Save the primary
+design only. A changed child invalidates the proof.
+
+For any profile, use a check like the following.
 
 ```toml
 schema = 2
@@ -306,14 +374,14 @@ The verifier launches the client with an empty environment, directory
 descriptor 3 for the project and one JSON request on standard input.
 Each of `save`, `open` and `cold_open` uses a new process and challenge.
 The client must perform the product's actual operation, return a single
-JSON object on standard output within 60 seconds and exit successfully.
+JSON object on standard output within the profile timeout and exit successfully.
 The response is limited to 1,024 bytes. The client must stay in the check's
 process group and stop and reap all its helpers before exiting. The observer
 refuses to proceed to the next open if a helper survives. The executor
 terminates the check's group on failure or cancellation.
 Both opens must verify the same saved result without rewriting it.
 
-- Input fields are `version` (1 or 2, matching the profile), `phase` and `challenge` (64 lowercase hex
+- Input fields are `version` (1, 2 or 3, matching the profile), `phase` and `challenge` (64 lowercase hex
   characters). Return `version`, `phase`, the client's numeric `pid`,
   `generation_sha256` and `response_sha256`.
 - Hash the bytes of `devcoordinator2-project-v1` and a NUL, then every
@@ -330,7 +398,21 @@ Both opens must verify the same saved result without rewriting it.
   ID, NUL and the raw 32-byte file digest. The lowercase hex SHA-256 of
   these bytes is the generation. Counts cover the same working files.
   An empty commit or a change only to ignore rules cannot prove a save.
-- Hash `devcoordinator2-open-v1` or `devcoordinator2-open-v2` according to
+- Version 3 requests also include `children`, an array of numeric versions
+  (1 or 2) in profile order. Child descriptors start at 4 in that order.
+  At every phase, independently compute and return the following three
+  SHA-256 digests as lowercase hex. Use raw 32-byte digests when hashing
+  digests together.
+  - `saved_source_sha256` hashes `devcoordinator2-saved-source-v3`, NUL
+    and the primary project's lowercase 40-character commit ID.
+  - `working_sha256` is the primary version 2 working file hash before
+    combining it with the commit ID.
+  - `children_sha256` hashes `devcoordinator2-children-v3`, NUL, then for
+    each child its version as one byte followed by its generation digest.
+  - The generation hashes `devcoordinator2-project-v3`, NUL, then those
+    three digests in the order above. Each operation and the live delivery
+    check must agree. File counts cover the complete measured set.
+- Hash `devcoordinator2-open-v1`, `devcoordinator2-open-v2` or `devcoordinator2-open-v3` according to
   the version, NUL, phase, NUL, the challenge and the
   generation hex as consecutive UTF-8 bytes for the response digest.
   The verifier independently measures the project, binds the client and

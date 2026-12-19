@@ -32,6 +32,11 @@ pub struct ScanCursor {
     request_key: String,
 }
 
+pub(super) enum ReviewWait {
+    Maintenance(std::time::Instant),
+    Retry(std::time::Instant),
+}
+
 struct ScanJob {
     service: StorageService,
     id: String,
@@ -56,6 +61,7 @@ impl Drop for ScanJob {
     fn drop(&mut self) {
         // Shutdown and abandoned maintenance submissions can leave the loop
         // without another step. Discard only this worker's live progress.
+        self.set_review_wait(None);
         self.service
             .scan_progress
             .lock()
@@ -106,6 +112,7 @@ impl crate::maintenance::Job for ScanJob {
         _cursor: Option<String>,
     ) -> crate::maintenance::JobResult {
         use crate::maintenance::{JobResult, JobStatus};
+        self.set_review_wait(None);
         if budget.exhausted() {
             return JobResult {
                 status: JobStatus::Continue {
@@ -189,6 +196,24 @@ impl crate::maintenance::Job for ScanJob {
 }
 
 impl ScanJob {
+    fn set_review_wait(&self, wait: Option<ReviewWait>) {
+        if self.checkout_review {
+            let mut active = self
+                .service
+                .review_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match wait {
+                Some(wait) => {
+                    active.insert(self.id.clone(), wait);
+                }
+                None => {
+                    active.remove(&self.id);
+                }
+            }
+        }
+    }
+
     fn is_transient_error(error: &ProtocolError) -> bool {
         error.code == devcoordinator2_api::ErrorCode::Busy
             || (error.code == devcoordinator2_api::ErrorCode::StorageUnavailable
@@ -556,7 +581,7 @@ impl StorageService {
         repository: Option<&str>,
         shutdown: Shutdown<'_>,
     ) -> Result<Option<Context>, ProtocolError> {
-        self.collect_context(selected, repository, None, shutdown)
+        self.collect_context(selected, repository, None, None, shutdown)
     }
 
     pub(super) fn context_for_artifact(
@@ -564,7 +589,15 @@ impl StorageService {
         record: &super::Record,
         repository: Option<&str>,
     ) -> Result<Context, ProtocolError> {
-        self.collect_context(None, repository, Some(record), Shutdown::default())?
+        self.collect_context(None, repository, Some(record), None, Shutdown::default())?
+            .ok_or_else(|| blocked("storage_worker_interrupted"))
+    }
+
+    pub(super) fn context_for_checkouts(
+        &self,
+        bindings: &[super::lifecycle::CheckoutBinding],
+    ) -> Result<Context, ProtocolError> {
+        self.collect_context(None, None, None, Some(bindings), Shutdown::default())?
             .ok_or_else(|| blocked("storage_worker_interrupted"))
     }
 
@@ -573,6 +606,7 @@ impl StorageService {
         selected: Option<&api::ScanRoot>,
         repository: Option<&str>,
         target: Option<&super::Record>,
+        checkouts: Option<&[super::lifecycle::CheckoutBinding]>,
         shutdown: Shutdown<'_>,
     ) -> Result<Option<Context>, ProtocolError> {
         if shutdown.requested() {
@@ -597,19 +631,6 @@ impl StorageService {
                 Ok(registered.path.clone())
             })
             .transpose()?;
-        // Keep every authority row, including conflicting registrations and
-        // retained holders. Restrict only the native probes. A linked checkout
-        // can be outside its repository's primary directory.
-        let paths = target.map(super::Record::related_paths);
-        let overlaps_root = |path: &std::path::Path| {
-            if let Some(paths) = &paths {
-                paths
-                    .iter()
-                    .any(|p| p.starts_with(path) || path.starts_with(p))
-            } else {
-                root_path.as_ref().is_none_or(|root| root.starts_with(path))
-            }
-        };
         let now = self.now_ms();
         let (repositories,worktrees,deployments,generations,source_origins,components,observed,containers,leases)=self.database.read(move|c|{
             let repositories={let mut q=c.prepare("SELECT repository_id,display_name,root_path,registered_by_uid FROM repositories ORDER BY repository_id")?;q.query_map([],|r|Ok(Repository {id:r.get(0)?,name:r.get(1)?,root:PathBuf::from(r.get::<_,String>(2)?),execution_uid:r.get(3)?}))?.collect::<Result<Vec<_>,_>>()?};
@@ -634,6 +655,46 @@ impl StorageService {
             now_ms: now,
             ..Context::default()
         };
+        // Keep every authority row, including conflicting registrations and
+        // retained holders. Restrict only the native probes. A linked checkout
+        // can be outside its repository's primary directory.
+        // A missing registration, alias or ambiguous owner means we cannot
+        // prove a smaller scope. Use the complete host context in that case.
+        let scoped =
+            checkouts.filter(|bindings| {
+                !bindings.is_empty()
+                    && bindings.iter().all(|b| {
+                        [&b.path, &b.canonical_path, &b.primary_path]
+                            .into_iter()
+                            .all(|path| {
+                                path.is_absolute()
+                                    && std::fs::canonicalize(path).is_ok_and(|p| p == *path)
+                            })
+                            && context.repositories.iter().any(|r| r.id == b.repository_id)
+                            && context.repositories.iter().any(|r| {
+                                r.id == b.physical_repository_id && r.root == b.canonical_path
+                            })
+                            && context
+                                .registered_worktrees
+                                .get(&(b.physical_repository_id.clone(), b.path.clone()))
+                                == Some(&b.worktree_id)
+                            && !context.registered_worktrees.keys().any(|(id, path)| {
+                                path == &b.path && id != &b.physical_repository_id
+                            })
+                    })
+            });
+        let paths = target
+            .map(super::Record::related_paths)
+            .or_else(|| scoped.map(|bindings| bindings.iter().map(|b| b.path.as_path()).collect()));
+        let overlaps_root = |path: &std::path::Path| {
+            if let Some(paths) = &paths {
+                paths
+                    .iter()
+                    .any(|p| p.starts_with(path) || path.starts_with(p))
+            } else {
+                root_path.as_ref().is_none_or(|root| root.starts_with(path))
+            }
+        };
         let reviewed = self.database.read(|connection| {
             let mut query = connection.prepare(
                 "SELECT record_json FROM storage_artifacts WHERE kind='worktree' AND removed_at_ms IS NULL AND jsonb_typeof(record_json->'ignored_review')='object'
@@ -654,9 +715,7 @@ impl StorageService {
             }
         }
         let mut owners = BTreeSet::new();
-        if let Some(target) = target {
-            owners.extend(repository);
-            owners.extend(target.artifact.repository_id.as_deref());
+        if paths.is_some() {
             owners.extend(
                 context
                     .registered_worktrees
@@ -664,6 +723,16 @@ impl StorageService {
                     .filter(|(_, path)| overlaps_root(path))
                     .map(|(id, _)| id.as_str()),
             );
+        }
+        if let Some(bindings) = scoped {
+            for binding in bindings {
+                owners.insert(binding.physical_repository_id.as_str());
+                owners.insert(binding.repository_id.as_str());
+            }
+        }
+        if let Some(target) = target {
+            owners.extend(repository);
+            owners.extend(target.artifact.repository_id.as_deref());
             owners.extend(
                 context
                     .roots
@@ -731,7 +800,8 @@ impl StorageService {
         // enclosing directories directly too, even when Git's main checkout
         // has no known relationship to this target. Ambiguity stays in use.
         if let Some(paths) = &paths
-            && target.is_some_and(|r| matches!(r.locator, super::Locator::Directory { .. }))
+            && (scoped.is_some()
+                || target.is_some_and(|r| matches!(r.locator, super::Locator::Directory { .. })))
         {
             for path in paths
                 .iter()
@@ -1033,6 +1103,34 @@ impl StorageService {
         while workers.join_next().await.is_some() {}
     }
 
+    pub(crate) fn checkout_review_wait(
+        &self,
+        id: &str,
+    ) -> Result<Option<devcoordinator2_api::project::cleanup::ReviewWait>, ProtocolError> {
+        let waits = self.review_waits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = waits.get(id) {
+            let (started, reason, resumes_when) = match wait {
+                ReviewWait::Maintenance(started) => (
+                    started,
+                    "maintenance_queue",
+                    "A maintenance worker picks up this step",
+                ),
+                ReviewWait::Retry(started) => (
+                    started,
+                    "maintenance_retry",
+                    "The maintenance worker retries this step after its delay",
+                ),
+            };
+            return Ok(Some(devcoordinator2_api::project::cleanup::ReviewWait {
+                reason: reason.into(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                resumes_when: resumes_when.into(),
+            }));
+        }
+        drop(waits);
+        self.capacity.checkout_review_wait(&format!("storage-{id}"))
+    }
+
     async fn run_job(&self, mut job: api::Job, uid: u32, mut shutdown: watch::Receiver<bool>) {
         let run = format!("storage-{}", job.job_id);
         // A manual cleanup has one expiring plan, regardless of which API
@@ -1159,9 +1257,14 @@ impl StorageService {
                                             256 * 1024,
                                         )
                                     };
+                                    scan.set_review_wait(Some(ReviewWait::Maintenance(
+                                        std::time::Instant::now(),
+                                    )));
                                     let reply = scheduler
                                         .submit_paced(scan.clone(), budget, continuation.clone())
                                         .await;
+                                    // Deferred submissions need not call ScanJob::run.
+                                    scan.set_review_wait(None);
                                     let retry_at = match reply {
                                         Ok((reply, due)) => match reply.status {
                                             crate::maintenance::JobStatus::Complete => {
@@ -1201,10 +1304,14 @@ impl StorageService {
                                     };
                                     // Never hold a slot across a deferral or retry.
                                     drop(step_permit);
-                                    if !scheduler
+                                    scan.set_review_wait(Some(ReviewWait::Retry(
+                                        std::time::Instant::now(),
+                                    )));
+                                    let ready = scheduler
                                         .wait_retry(&mut retry_events, retry_at, &mut shutdown)
-                                        .await
-                                    {
+                                        .await;
+                                    scan.set_review_wait(None);
+                                    if !ready {
                                         break Ok(Err(blocked("storage_scan_interrupted")));
                                     }
                                 }

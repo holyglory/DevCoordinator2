@@ -33,6 +33,24 @@ fn refuse() -> ProtocolError {
     )
 }
 
+// Only fixed descriptions from this module may reach ordinary results.
+fn reason(message: &'static str) -> ProtocolError {
+    ProtocolError::new(ErrorCode::ParamsInvalid, message)
+}
+
+#[cfg(target_os = "linux")]
+fn phase_error(phase: &'static str, error: ProtocolError) -> ProtocolError {
+    let message = if error.message == refuse().message {
+        "Check the project directory, client permissions and file identities."
+    } else {
+        &error.message
+    };
+    ProtocolError::new(
+        ErrorCode::ParamsInvalid,
+        format!("Private project {phase} failed. {message}"),
+    )
+}
+
 fn uid() -> Result<u32, ProtocolError> {
     let owner = rustix::process::getuid();
     if owner.is_root()
@@ -105,6 +123,12 @@ struct Generation {
     generation_sha256: String,
     identity_sha256: String,
     client_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    working_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    children_sha256: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -144,7 +168,17 @@ impl Observation {
         live: &Witness,
     ) -> Result<(), ProtocolError> {
         let g = &self.generation;
-        if !matches!(self.version, 1 | 2)
+        if !matches!(self.version, 1..=3)
+            || [
+                &g.saved_source_sha256,
+                &g.working_sha256,
+                &g.children_sha256,
+            ]
+            .iter()
+            .any(|field| match field {
+                Some(value) => self.version != 3 || !canonical_digest(value),
+                None => self.version == 3,
+            })
             || self.release_id != params.release_id
             || self.target != params.target
             || self.run_id != params.run_id
@@ -181,8 +215,41 @@ impl Observation {
     }
 }
 
-const MAX_FILES: u32 = 4096;
-const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_FILES: u32 = 262_144;
+const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_SECONDS: u64 = 900;
+
+/// Read only the owner's local profile and inputs. Never authorize a save or a delivery.
+pub fn preflight(target: &str) -> Result<devcoordinator2_api::ResponseEnvelope, ProtocolError> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = std::env::current_dir().map_err(|_| refuse())?;
+        let project = private::PrivateProject::open(target, &root)?;
+        let (_, cost) = project
+            .measure_with_cost()
+            .map_err(|e| phase_error("preflight", e))?;
+        devcoordinator2_api::ResponseEnvelope::success(
+            "",
+            serde_json::json!({
+                "qualified": false,
+                "version": project.version,
+                "limits": project.limits,
+                "files": cost.files,
+                "bytes": cost.bytes,
+                "pack_bytes": cost.pack_bytes,
+                "children": project.children.len()
+            }),
+        )
+        .map_err(|_| refuse())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target;
+        Err(reason(
+            "Private project verification requires the owner's Linux host.",
+        ))
+    }
+}
 
 pub(crate) fn direct_check<'a>(
     plan: &'a devcoordinator2_executor_protocol::ExecutionPlan,

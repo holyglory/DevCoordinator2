@@ -1,13 +1,16 @@
 //! Host approval is deliberately separate from both repository configuration
 //! and the start request. Preview, start and grant use the same binding.
 use super::*;
-use crate::capacity::remote::{Decision, RemoteRun, Route};
+use crate::capacity::remote::{Cost, Decision, RemoteRun, Route};
 use devcoordinator2_api::params::{PreviewTestCapacity, StartMode};
 use devcoordinator2_api::results::{RegisteredRepository, TestCapacityBinding};
 use devcoordinator2_executor_core::UnixPermitProvider;
 use devcoordinator2_executor_protocol::{CheckPhase, CheckRole, CompletionMode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+mod transport;
+use transport::{Candidate, DECLARATION};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,20 +54,16 @@ impl Policy {
                     .bytes()
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         }
-        fn name(value: &str, max: usize) -> bool {
-            !value.is_empty()
-                && value.len() <= max
-                && !value.starts_with('-')
-                && value
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        }
+        use devcoordinator2_executor_protocol::valid_test_name;
         let mut seen = HashSet::new();
-        self.schema == 1
+        matches!(self.schema, 1 | 2)
             && self.authorizations.len() <= 128
             && self.authorizations.iter().all(|row| {
                 let item = &row.binding;
                 (1..=32).contains(&row.host)
+                    && item.transport.as_ref().is_none_or(|info| {
+                        self.schema == 2 && info.role == row.role && transport::allowed(info)
+                    })
                     && item.uid != 0
                     && item
                         .repository_id
@@ -74,8 +73,8 @@ impl Policy {
                         .worktree_id
                         .strip_prefix('w')
                         .is_some_and(|id| hex(id, 16))
-                    && name(&item.test, 32)
-                    && name(&item.check, 64)
+                    && valid_test_name(&item.test)
+                    && valid_test_name(&item.check)
                     && hex(&item.source_digest, 64)
                     && hex(&item.config_digest, 64)
                     && hex(&item.binding_digest, 64)
@@ -87,11 +86,13 @@ impl Policy {
 fn ineligible() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::ParamsInvalid,
-        "Select an uncached direct process check in the proposed start, without a local build, dynamic fixture or consumed artifact.",
+        "Select an uncached direct process check without a local build or dynamic fixture. Consumed artifacts require a pinned DC2_TRANSPORT and a registered worker supporting transport claims.",
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn binding(
+    database: &Database,
     registration: &RegisteredRepository,
     execution: (u32, u32),
     targets: &[String],
@@ -99,7 +100,7 @@ fn binding(
     name: &str,
     probe: &dyn TestCommand,
     environment: &BTreeMap<String, String>,
-) -> Option<TestCapacityBinding> {
+) -> Option<Candidate> {
     let check = plan.active_checks().find(|row| row.name == name)?;
     if check.command.is_none()
         || check.role != CheckRole::Work
@@ -110,7 +111,6 @@ fn binding(
         || check.completion != CompletionMode::Process
         || check.cacheable
         || !check.cache_inputs.is_empty()
-        || !check.consumes.is_empty()
         || plan.database_checks.contains(name)
         || plan.environment_files.contains_key(name)
         || plan.reused.contains_key(name)
@@ -120,6 +120,20 @@ fn binding(
     }
     let metadata = std::fs::symlink_metadata(&registration.worktree_path).ok()?;
     if !metadata.is_dir() || registration.worktree_path != plan.worktree_root {
+        return None;
+    }
+    if check.env.contains_key(DECLARATION) {
+        return transport::candidate(
+            database,
+            registration,
+            execution,
+            plan,
+            check,
+            environment,
+            &metadata,
+        );
+    }
+    if !check.consumes.is_empty() {
         return None;
     }
     let executable = check.command.as_ref()?.first()?;
@@ -170,17 +184,21 @@ fn binding(
         ),
     ))
     .ok()?;
-    Some(TestCapacityBinding {
-        uid: execution.0,
-        gid: execution.1,
-        repository_id: registration.repository_id.clone(),
-        worktree_id: registration.worktree_id.clone(),
-        test: plan.test.clone(),
-        check: check.name.clone(),
-        requested_tier: api_tier(plan.requested_tier),
-        source_digest: plan.source_digest.clone(),
-        config_digest: plan.config_digest.clone(),
-        binding_digest: lower_hex(&Sha256::digest(bytes)),
+    Some(Candidate {
+        binding: TestCapacityBinding {
+            uid: execution.0,
+            gid: execution.1,
+            repository_id: registration.repository_id.clone(),
+            worktree_id: registration.worktree_id.clone(),
+            test: plan.test.clone(),
+            check: check.name.clone(),
+            requested_tier: api_tier(plan.requested_tier),
+            source_digest: plan.source_digest.clone(),
+            config_digest: plan.config_digest.clone(),
+            binding_digest: lower_hex(&Sha256::digest(bytes)),
+            transport: None,
+        },
+        destination: None,
     })
 }
 
@@ -243,6 +261,7 @@ impl TestLifecycle {
             .map_err(|error| ProtocolError::new(ErrorCode::ParamsInvalid, error.to_string()))?;
         self.verify_launch_inputs(path, &selection.coverage, (uid, gid))?;
         binding(
+            &self.inner.database,
             &registration,
             (uid, gid),
             &spec.targets,
@@ -251,12 +270,39 @@ impl TestLifecycle {
             self.inner.command.as_ref(),
             &spec.env,
         )
+        .map(|candidate| candidate.binding)
         .ok_or_else(ineligible)
     }
 
-    /// The private policy can only narrow the validated plan. A missing,
-    /// malformed, stale or unrelated file leaves every leaf on ordinary Auto.
+    /// An opted-in transport must never silently bypass its destination queue.
+    /// Legacy leaves still use ordinary Auto without a matching approval.
     pub(super) fn remote_run(
+        &self,
+        caller: &Caller,
+        registration: &RegisteredRepository,
+        plan: &ExecutionPlan,
+        targets: &[String],
+        unit: &str,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<Option<RemoteRun>, ProtocolError> {
+        let run = self.approved_run(caller, registration, plan, targets, unit, environment);
+        if environment.contains_key(DECLARATION)
+            || plan.active_checks().any(|check| {
+                check.env.contains_key(DECLARATION)
+                    && !run
+                        .as_ref()
+                        .is_some_and(|run| run.tickets.contains_key(&check.name))
+            })
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::PermissionDenied,
+                "A declared DC2_TRANSPORT requires a current, administrator-approved preview binding and a registered destination worker. Check test.capacity.preview before starting.",
+            ));
+        }
+        Ok(run)
+    }
+
+    fn approved_run(
         &self,
         caller: &Caller,
         registration: &RegisteredRepository,
@@ -274,14 +320,14 @@ impl TestLifecycle {
         let policy = Policy::read(&path)?;
         let account = (caller.uid, caller.gid);
         let mut approvals = BTreeMap::new();
+        let mut tickets = BTreeMap::new();
         for row in policy.authorizations {
             if row.binding.repository_id == registration.repository_id
                 && row.binding.worktree_id == registration.worktree_id
                 && (row.binding.uid, row.binding.gid) == account
                 && row.binding.test == plan.test
-                && row.binding.source_digest == plan.source_digest
-                && row.binding.config_digest == plan.config_digest
-                && binding(
+                && let Some(candidate) = binding(
+                    &self.inner.database,
                     registration,
                     account,
                     targets,
@@ -290,9 +336,14 @@ impl TestLifecycle {
                     self.inner.command.as_ref(),
                     environment,
                 )
-                .as_ref()
-                    == Some(&row.binding)
+                && candidate.binding == row.binding
             {
+                if let Some((target, demand)) = candidate.destination {
+                    let ticket = target
+                        .ticket(&registration.repository_id, &row.binding.check, demand)
+                        .ok()?;
+                    tickets.insert(row.binding.check.clone(), ticket);
+                }
                 approvals.insert(row.binding.check.clone(), row);
             }
         }
@@ -308,6 +359,10 @@ impl TestLifecycle {
                     Route {
                         host: approval.host,
                         role: approval.role,
+                        cost: approval.binding.transport.as_ref().map(|info| Cost {
+                            millicores: info.local_millicores,
+                            memory_mb: info.local_memory_mb,
+                        }),
                     },
                 )
             })
@@ -324,13 +379,15 @@ impl TestLifecycle {
             plan: plan.clone(),
             environment: environment.clone(),
         };
-        Some(RemoteRun::new(
+        let mut run = RemoteRun::new(
             routes,
             account.1,
             (executor.dev(), executor.ino()),
             digest,
             Arc::new(move |check, pid, cancelled| snapshot.verify(check, pid, cancelled)),
-        ))
+        );
+        run.tickets = tickets;
+        Some(run)
     }
 }
 
@@ -401,6 +458,7 @@ impl Snapshot {
         }
         let current_registration = inner.registry.registered_worktree(path).ok()??;
         if binding(
+            &inner.database,
             &current_registration,
             self.account,
             &self.targets,
@@ -410,6 +468,7 @@ impl Snapshot {
             &self.environment,
         )
         .as_ref()
+        .map(|candidate| &candidate.binding)
             != Some(&approval.binding)
         {
             return None;
@@ -431,7 +490,11 @@ impl Snapshot {
             || !Policy::read(&self.path)
                 .is_some_and(|policy| policy.authorizations.contains(approval))
         {
-            return Some(Decision::Ordinary);
+            return Some(if approval.binding.transport.is_some() {
+                Decision::Deny
+            } else {
+                Decision::Ordinary
+            });
         }
         Some(Decision::Approved)
     }

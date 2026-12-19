@@ -5841,3 +5841,59 @@ mod remote_capacity;
 mod run_selection;
 #[path = "test_lifecycle/start_continuation.rs"]
 mod start_continuation;
+
+#[test]
+fn failed_diagnostics_can_be_held_until_release_or_expiry_only_on_the_original_run() {
+    let world = LifecycleWorld::new();
+    let started = world.start();
+    let now = || {
+        u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap()
+    };
+    let hold = |id: &str, until_ms| {
+        world
+            .lifecycle
+            .hold_scratch(devcoordinator2_api::params::HoldTestScratch {
+                path: world.worktree.to_string_lossy().to_string(),
+                run_id: id.to_string(),
+                until_ms,
+            })
+    };
+    let deadline = now() + 60_000;
+    assert!(hold(&started.run_id, deadline).is_err());
+    let current = world.worktree.join(".devcoordinator/test/current");
+    let file = current.join("scratch/failed-open");
+    std::fs::write(&file, b"important").unwrap();
+    std::fs::remove_file(current.join(REPORT_FILE)).unwrap();
+    world.systemd.finish(&started.unit);
+    world.wait_status(TestStatus::Failed);
+    assert!(hold("wrong-run", deadline).is_err());
+    assert!(hold(&started.run_id, now() + 86_401_000).is_err());
+    let receipt = hold(&started.run_id, deadline).unwrap();
+    assert!(receipt.held);
+    assert_eq!(hold(&started.run_id, deadline).unwrap(), receipt);
+    assert!(
+        world
+            .try_start()
+            .unwrap_err()
+            .message
+            .contains("test.scratch.hold")
+    );
+    assert!(hold("wrong-run", 0).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"important");
+    assert!(!hold(&started.run_id, 0).unwrap().held);
+    assert_eq!(std::fs::read(&file).unwrap(), b"important");
+    // Simulate time passing without a timing-dependent sleep.
+    hold(&started.run_id, deadline).unwrap();
+    let path = current.join("diagnostic-hold.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["issued_at_ms"] = serde_json::json!(now() - 90_000);
+    record["until_ms"] = serde_json::json!(now() - 30_000);
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let second = world.start();
+    assert!(!file.exists());
+    assert!(hold(&started.run_id, 0).is_err());
+    world.systemd.finish(&second.unit);
+    world.wait_status(TestStatus::Passed);
+    assert!(hold(&second.run_id, deadline).is_err());
+}

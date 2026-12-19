@@ -9,6 +9,7 @@ const INTERRUPTED: &[u8] = b"dc2 disposable interrupted notebook\n";
 const FAILED: &[u8] = b"dc2 disposable invalid reply notebook\n";
 const LINGERING: &[u8] = b"dc2 disposable lingering notebook\n";
 const VERSIONED: &[u8] = b"dc2 disposable versioned notebook\n";
+const SLOW_OPEN: &[u8] = b"dc2 disposable slow cold open\n";
 const WORKING_SAVE: &[u8] = b"dc2 disposable working save\n";
 const EMPTY_SAVE: &[u8] = b"dc2 disposable empty save\n";
 const IGNORE_SAVE: &[u8] = b"dc2 disposable metadata save\n";
@@ -17,11 +18,15 @@ const REPLACE_REGISTRATION: &[u8] = b"dc2 disposable replace registration\n";
 const CHANGE_BRANCH: &[u8] = b"dc2 disposable change branch\n";
 
 fn git(args: &[&str]) -> Vec<u8> {
+    git_at(std::path::Path::new("/proc/self/fd/3"), args)
+}
+
+fn git_at(root: &std::path::Path, args: &[&str]) -> Vec<u8> {
     let output = std::process::Command::new("/usr/bin/git")
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .current_dir("/proc/self/fd/3")
+        .current_dir(root)
         .args([
             "-c",
             "user.name=Fixture",
@@ -91,15 +96,16 @@ fn main() {
     }
     let request: serde_json::Value = serde_json::from_reader(std::io::stdin().take(512)).unwrap();
     let version = request["version"].as_u64().unwrap();
-    assert!(matches!(version, 1 | 2));
+    assert!(matches!(version, 1..=3));
     let phase = request["phase"].as_str().unwrap();
     assert!(matches!(phase, "save" | "open" | "cold_open"));
     let expected = b"fixture project v1\nsquare = 49\n";
     let marker = read();
-    if version == 2 {
+    if version >= 2 {
         assert!(matches!(
             marker.as_slice(),
             VERSIONED
+                | SLOW_OPEN
                 | WORKING_SAVE
                 | EMPTY_SAVE
                 | IGNORE_SAVE
@@ -146,7 +152,7 @@ fn main() {
             let mut output = std::fs::File::from(output);
             output.write_all(expected).unwrap();
             output.sync_all().unwrap();
-            if version == 2 && marker != WORKING_SAVE {
+            if version >= 2 && marker != WORKING_SAVE {
                 git(&["add", "--", "chapter.txt"]);
                 git(&["commit", "-m", "Save synthetic chapter"]);
             }
@@ -170,8 +176,11 @@ fn main() {
     let mut generation = Sha256::new();
     generation.update(b"devcoordinator2-project-v1\0");
     let mut files = Vec::new();
-    if version == 2 {
+    if version >= 2 {
         // Read actual committed data independently in each fresh editor.
+        if marker == SLOW_OPEN && phase == "cold_open" {
+            std::thread::sleep(Duration::from_secs(8));
+        }
         if marker != WORKING_SAVE {
             assert_eq!(git(&["show", "HEAD:chapter.txt"]), expected);
         }
@@ -215,7 +224,7 @@ fn main() {
             let entry = entry.unwrap();
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap();
-            if version == 2
+            if version >= 2
                 && matches!(
                     relative.to_str(),
                     Some(".git" | ".local/session.log" | ".cache/layout.bin" | ".session.py")
@@ -243,7 +252,53 @@ fn main() {
     }
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let design = generation.finalize();
-    let generation = if version == 1 {
+    let mut reply = json!({"version":version,"phase":phase,"pid":std::process::id()});
+    let generation = if version == 3 {
+        let revision = git(&["rev-parse", "HEAD"]);
+        let source = Sha256::new()
+            .chain_update(b"devcoordinator2-saved-source-v3\0")
+            .chain_update(std::str::from_utf8(&revision).unwrap().trim().as_bytes())
+            .finalize();
+        let mut linked = Sha256::new().chain_update(b"devcoordinator2-children-v3\0");
+        for (index, kind) in request["children"].as_array().unwrap().iter().enumerate() {
+            let kind = kind.as_u64().unwrap();
+            assert!(matches!(kind, 1 | 2));
+            let child = std::path::PathBuf::from(format!("/proc/self/fd/{}", index + 4));
+            let value = std::fs::read(child.join("part.txt")).unwrap();
+            assert_eq!(value, b"private-material");
+            let child_generation = Sha256::new()
+                .chain_update(b"devcoordinator2-project-v1\0")
+                .chain_update(8u32.to_be_bytes())
+                .chain_update(b"part.txt")
+                .chain_update((value.len() as u64).to_be_bytes())
+                .chain_update(value)
+                .finalize();
+            linked.update([kind as u8]);
+            if kind == 2 {
+                let revision = git_at(&child, &["rev-parse", "HEAD"]);
+                linked.update(
+                    Sha256::new()
+                        .chain_update(b"devcoordinator2-project-v2\0")
+                        .chain_update(std::str::from_utf8(&revision).unwrap().trim().as_bytes())
+                        .chain_update([0])
+                        .chain_update(child_generation)
+                        .finalize(),
+                );
+            } else {
+                linked.update(child_generation);
+            }
+        }
+        let linked = linked.finalize();
+        reply["children_sha256"] = json!(hex(&linked));
+        reply["saved_source_sha256"] = json!(hex(&source));
+        reply["working_sha256"] = json!(hex(&design));
+        hex(&Sha256::new()
+            .chain_update(b"devcoordinator2-project-v3\0")
+            .chain_update(source)
+            .chain_update(design)
+            .chain_update(linked)
+            .finalize())
+    } else if version == 1 {
         hex(&design)
     } else {
         let revision = git(&["rev-parse", "HEAD"]);
@@ -258,11 +313,7 @@ fn main() {
     let answer = Sha256::digest(format!(
         "devcoordinator2-open-v{version}\0{phase}\0{challenge}{generation}"
     ));
-    println!(
-        "{}",
-        json!({
-            "version":version,"phase":phase,"pid":std::process::id(),
-            "generation_sha256":generation, "response_sha256":hex(&answer)
-        })
-    );
+    reply["generation_sha256"] = json!(generation);
+    reply["response_sha256"] = json!(hex(&answer));
+    println!("{reply}");
 }

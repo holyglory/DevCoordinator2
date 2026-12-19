@@ -325,6 +325,34 @@ still match. Unknown unowned directories, credentials, Git metadata, special
 files, external hard links, mounts, live consumers, pins and leases retain their
 normal safety refusals. Unrelated directories are neither traversed nor updated.
 
+### Checkout review waits
+
+Follow the original job through `project.checkout.remove.plan.status`.
+Read `progress.phase` alongside `entries_hashed`, `bytes_hashed` and
+`git_commands`. The worker checks owners when it starts and again after
+reading contents. During `checking_owners` and `rechecking_owners`, the file
+counters can stay still. The last saved step time is `last_progress_at_ms`
+in Unix milliseconds. It can be absent before work begins or on an older job.
+
+While the review waits, `progress.wait.reason` identifies the delay and
+`resumes_when` describes what will let it continue. `elapsed_ms` measures
+the current wait. A new turn starts a new measurement. Polling does not
+count as progress. The wait disappears once the worker resumes or finishes.
+
+| Reason | What will let the review continue |
+| --- | --- |
+| `worker_dispatch`, `queue_order`, `maintenance_queue` | The storage worker picks up the request, the scheduler grants a turn or a maintenance worker begins the next step. |
+| `configured_capacity`, `local_capacity` | A slot opens or available capacity grows. |
+| `resource_pressure` | The existing CPU or memory pressure pause clears. |
+| `quiet_job`, `reserved_cores` | A quiet run finishes or a starting job releases its CPU reservation. |
+| `maintenance_retry`, `shutdown` | The worker retries the step or recovers the job after restart. |
+
+Reviews keep every ownership, deployment, protection and lease record.
+For a verified selection the worker probes Git in its repositories and
+those with enclosing or nested registered paths, including linked copies
+outside the main repository. Uncertain ownership uses the full inventory.
+Removal still requires fresh checks of the selected copies and active uses.
+
 ### Configured output inside a Git checkout
 
 A configured root can sit inside a linked checkout. Discovery and removal

@@ -25,9 +25,10 @@ pub const TIMEOUT_MAX: u64 = MAX_TIMEOUT_SECONDS;
 pub const COMPOSE_TIMEOUT_MAX: u64 = 21_600;
 pub const TIMEOUT_DEFAULT: u64 = 600;
 pub const MAX_DIAGNOSTIC_SOURCES: usize = 8;
-pub const MAX_RETAINED_ARTIFACTS: usize = 8;
-pub const MAX_RETAINED_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
-pub const MAX_RETAINED_ARTIFACT_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+use devcoordinator2_executor_protocol::valid_test_name;
+pub use devcoordinator2_executor_protocol::{
+    MAX_RETAINED_ARTIFACT_BYTES, MAX_RETAINED_ARTIFACT_TOTAL_BYTES, MAX_RETAINED_ARTIFACTS,
+};
 pub const POSTGRES_IMAGE_DEFAULT: &str = "postgres:16-alpine";
 pub const HEALTH_TIMEOUT_DEFAULT: u64 = 60;
 pub const COMPOSE_READINESS_TIMEOUT_DEFAULT: u64 = 300;
@@ -724,7 +725,7 @@ fn test_sections(parsed: &ParsedConfig) -> Result<TestSections<'_>, RepositoryCo
         ));
     }
     if let Some(default) = &default
-        && (!test_name_regex().is_match(default) || !named.contains_key(default.as_str()))
+        && (!valid_test_name(default) || !named.contains_key(default.as_str()))
     {
         return Err(RepositoryConfigError::new(format!(
             "test.default {default:?} is not defined"
@@ -743,7 +744,7 @@ fn test_settings<'a>(
     name: &str,
     value: &'a Value,
 ) -> Result<(TestSpec, &'a [Value]), RepositoryConfigError> {
-    if !test_name_regex().is_match(name) {
+    if !valid_test_name(name) {
         return Err(RepositoryConfigError::new(format!(
             "invalid test name {name:?}"
         )));
@@ -912,7 +913,7 @@ impl TestSpec {
             .ok_or_else(|| RepositoryConfigError::new(format!("{label} must be a table")))?;
         reject_unknown(item, Self::CHECK_FIELDS, &label)?;
         let name = required_string(item, "name", &format!("{label}.name"))?;
-        if !check_name_regex().is_match(&name) {
+        if !valid_test_name(&name) {
             return Err(RepositoryConfigError::new(format!(
                 "{label}.name is invalid"
             )));
@@ -1613,39 +1614,43 @@ fn validate_retained_artifacts(
         let item_label = format!("{label}[{index}]");
         let table = value.as_table().ok_or_else(|| {
             RepositoryConfigError::new(format!(
-                "{item_label} must contain exactly name, path, and max_bytes"
+                "{item_label} must contain name, max_bytes and an optional path"
             ))
         })?;
-        reject_exact(table, &["name", "path", "max_bytes"], &item_label)?;
+        reject_unknown(table, &["name", "path", "max_bytes"], &item_label)?;
         let name = required_string(table, "name", &format!("{item_label}.name"))?;
-        if !check_name_regex().is_match(&name) || !names.insert(name.clone()) {
+        if !valid_test_name(&name) || !names.insert(name.clone()) {
             return Err(RepositoryConfigError::new(format!(
                 "{item_label}.name is invalid or repeated"
             )));
         }
-        let path = validate_artifact_path(
-            &format!("{item_label}.path"),
-            &required_string(table, "path", &format!("{item_label}.path"))?,
-        )?;
-        let parsed = PathBuf::from(&path);
-        if parsed
-            .components()
-            .next()
-            .and_then(|component| match component {
-                Component::Normal(name) => name.to_str(),
-                _ => None,
-            })
-            .is_some_and(|name| matches!(name, ".git" | ".devcoordinator"))
-        {
+        let path = if table.contains_key("path") {
+            let path = validate_artifact_path(
+                &format!("{item_label}.path"),
+                &required_string(table, "path", &format!("{item_label}.path"))?,
+            )?;
+            let parsed = PathBuf::from(&path);
+            if parsed.starts_with(".git") || parsed.starts_with(".devcoordinator") {
+                return Err(RepositoryConfigError::new(format!(
+                    "{item_label}.path is reserved"
+                )));
+            }
+            if paths
+                .iter()
+                .any(|prior| parsed.starts_with(prior) || prior.starts_with(&parsed))
+            {
+                return Err(RepositoryConfigError::new(format!(
+                    "{label} contains overlapping paths"
+                )));
+            }
+            paths.push(parsed);
+            path
+        } else {
+            String::new()
+        };
+        if !table.contains_key("max_bytes") {
             return Err(RepositoryConfigError::new(format!(
-                "{item_label}.path is reserved"
-            )));
-        }
-        if paths.iter().any(|prior| {
-            parsed == *prior || parsed.starts_with(prior) || prior.starts_with(&parsed)
-        }) {
-            return Err(RepositoryConfigError::new(format!(
-                "{label} contains overlapping paths"
+                "{item_label}.max_bytes is required"
             )));
         }
         let maximum = bounded_integer(
@@ -1661,7 +1666,6 @@ fn validate_retained_artifacts(
                 "{label} declared limits exceed {MAX_RETAINED_ARTIFACT_TOTAL_BYTES} bytes"
             )));
         }
-        paths.push(parsed);
         artifacts.push(RetainedArtifactSpec {
             name,
             path,
@@ -1970,16 +1974,6 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("constant regex"))
 }
 
-fn test_name_regex() -> &'static Regex {
-    static VALUE: OnceLock<Regex> = OnceLock::new();
-    regex(&VALUE, r"^[a-z0-9][a-z0-9-]{0,31}$")
-}
-
-fn check_name_regex() -> &'static Regex {
-    static VALUE: OnceLock<Regex> = OnceLock::new();
-    regex(&VALUE, r"^[a-z0-9][a-z0-9-]{0,63}$")
-}
-
 fn case_id_regex() -> &'static Regex {
     static VALUE: OnceLock<Regex> = OnceLock::new();
     regex(&VALUE, r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -2012,7 +2006,8 @@ fn secret_key_regex() -> &'static Regex {
 }
 
 fn name_regex() -> &'static Regex {
-    test_name_regex()
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    regex(&VALUE, r"^[a-z0-9][a-z0-9-]{0,31}$")
 }
 
 fn validate_deployment(
@@ -3165,7 +3160,35 @@ tcp = "127.0.0.1:25"
 
     #[test]
     fn retained_diagnostic_postgres_and_symlink_rejections_are_exact() {
+        let temp = tempdir().unwrap();
+        for length in [34, 64, 65] {
+            let name = if length == 34 {
+                "desktop-chain-product-readback-740".to_string()
+            } else {
+                "t".repeat(length)
+            };
+            write(
+                temp.path(),
+                &format!(
+                    "schema=2\n[test.{name}]\n[[test.{name}.check]]\nname='main'\ntier='release'\ncommand=['x']\nretained_artifacts=[{{name='images',max_bytes=2147483648}}]"
+                ),
+            );
+            let parsed = load_test_spec(temp.path(), Some(&name));
+            if length <= 64 {
+                assert_eq!(parsed.unwrap().checks[0].retained_artifacts[0].path, "");
+            } else {
+                assert!(parsed.is_err());
+            }
+        }
         for (declaration, fragment) in [
+            (
+                "retained_artifacts=[{name='images',max_bytes=2147483648},{name='extra',max_bytes=1}]",
+                "declared limits exceed",
+            ),
+            (
+                "retained_artifacts=[{name='images',max_bytes=2147483649}]",
+                "max_bytes",
+            ),
             (
                 "retained_artifacts=[{name='same',path='artifacts',max_bytes=1},{name='nested',path='artifacts/nested',max_bytes=1}]",
                 "overlapping",

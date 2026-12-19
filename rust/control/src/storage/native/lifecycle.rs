@@ -887,11 +887,15 @@ impl HostBackend {
             return Err(blocked("checkout_relocation_pending"));
         }
         let current=self.database.read(move |connection| {
-            Ok(connection.query_row("SELECT c.absolute_path,c.physical_repository_id,c.revision,c.protected_role,r.root_path,p.absolute_path FROM project_checkouts c JOIN repositories r ON r.repository_id=c.physical_repository_id JOIN project_sources s ON s.project_id=c.project_id AND s.repository_id=c.repository_id LEFT JOIN project_checkouts p ON p.project_id=s.project_id AND p.worktree_id=s.primary_checkout_id WHERE c.project_id=$1 AND c.worktree_id=$2",crate::database::params![binding.project_id,binding.worktree_id],|row|Ok((PathBuf::from(row.get::<_,String>(0)?),row.get::<_,String>(1)?,row.get::<_,u64>(2)?,row.get::<_,Option<String>>(3)?,PathBuf::from(row.get::<_,String>(4)?),row.get::<_,Option<String>>(5)?.map(PathBuf::from)))).optional()?)
+            Ok(connection.query_row("SELECT c.absolute_path,c.physical_repository_id,c.revision,c.protected_role,r.root_path,p.absolute_path,COALESCE((c.record_json->'protection_reasons') @> jsonb_build_array($3::text),false) FROM project_checkouts c JOIN repositories r ON r.repository_id=c.physical_repository_id JOIN project_sources s ON s.project_id=c.project_id AND s.repository_id=c.repository_id LEFT JOIN project_checkouts p ON p.project_id=s.project_id AND p.worktree_id=s.primary_checkout_id WHERE c.project_id=$1 AND c.worktree_id=$2",crate::database::params![binding.project_id,binding.worktree_id,crate::project::INCOMPLETE_INVENTORY],|row|Ok((PathBuf::from(row.get::<_,String>(0)?),row.get::<_,String>(1)?,row.get::<_,u64>(2)?,row.get::<_,Option<String>>(3)?,PathBuf::from(row.get::<_,String>(4)?),row.get::<_,Option<String>>(5)?.map(PathBuf::from),row.get::<_,bool>(6)?))).optional()?)
         }).map_err(db_error)?;
-        let Some((path, physical, revision, protected, canonical, primary)) = current else {
+        let Some((path, physical, revision, protected, canonical, primary, incomplete)) = current
+        else {
             return Err(blocked("checkout_membership_changed"));
         };
+        if incomplete {
+            return Err(blocked(crate::project::INCOMPLETE_INVENTORY));
+        }
         if path != binding.path
             || physical != binding.physical_repository_id
             || revision != binding.revision

@@ -63,6 +63,9 @@ installed programs. A Coordinator never moves work to another machine on its own
 Direct destinations are independent of the legacy wrapper policy described
 in [Remote test coordination](instance-configuration.md#remote-test-coordination).
 Remote compilation does not occupy a local test slot.
+Workers advertising `health.transport_claims=true` also schedule approved
+[pinned SSH transports](instance-configuration.md#pinned-transports) on the
+same queue. They keep the controller's own data and result protocol.
 
 Submit from the account registered for both the checkout and connection.
 Pass a JSON object to `devcoordinator2 call execution.submit --params-file -`.
@@ -143,6 +146,37 @@ External SSH commands, old wrappers and supervisors do not automatically
 share these locks. Continue using their common lock if they need exclusion.
 Read `execution.list` for current capacity, advertised devices, reservations
 and guarantees before deciding where to submit.
+
+## Recover a transport claim
+
+Look in the destination's `health.queue` for the `transport-` ID, originating
+worker ID, project, check and requested resources. A transport has no direct
+worker job or result bundle. Before activation an abandoned waiting or
+reserved claim expires after 120 seconds without a refresh. Once activated,
+the claim survives a dropped SSH connection, executor failure and worker
+restart. A successful controller exit confirms verified return and cleanup
+to the broker, which releases the claim and waits for acknowledgement.
+
+If the controller fails, preserve its original ticket and connection.
+Confirm the controller is stopped and no work remains active. Recover and
+verify all required results with the existing controller's recovery
+procedure. Check its cleanup independently. Never launch a replacement job
+or queue a competing collection against the held lock. If recovery is
+incomplete, leave the claim in place.
+
+After recovery, the authorized SSH account can release the exact claim
+through the same resident worker. Verify the destination worker identity in
+`execution.list` and with `{"op":"health"}` in the same `worker rpc` session.
+Use the destination's installed `.devcoordinator2/worker rpc` command
+(`.devcoordinator2\worker.exe rpc` on Windows). Send one JSON line with the
+original values from the queue, replacing both example identifiers.
+
+```json
+{"op":"release_transport","id":"transport-0123456789abcdef0123456789abcdef","origin":"original-worker-id"}
+```
+
+Expect `phase` equal to `released` and confirm absence on the next fresh
+health sample. Retrying that release is safe if its reply was lost.
 
 ## Recover and collect
 

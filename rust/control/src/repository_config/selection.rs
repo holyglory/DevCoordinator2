@@ -99,7 +99,7 @@ pub(crate) fn load_requested_test_spec(
             Err(error) if needed => return Err(error),
             Err(_) => {
                 diagnostics.push(TestConfigDiagnostic {
-                    field: if test_name_regex().is_match(name) {
+                    field: if valid_test_name(name) {
                         format!("test.{name}")
                     } else {
                         "test".into()
@@ -234,7 +234,7 @@ fn incoming<'a>(
     let name = item
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| check_name_regex().is_match(name))
+        .filter(|name| valid_test_name(name))
         .ok_or_else(|| RepositoryConfigError::new(format!("{label}.name is invalid")))?;
     let mut invalidates = string_list(
         &format!("{label}.invalidates"),

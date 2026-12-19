@@ -37,6 +37,22 @@ pub struct ReviewProgress {
     #[serde(default, skip_serializing_if = "no_commands")]
     pub git_commands: u64,
     pub current_worktree_id: Option<String>,
+    /// Time of the last recorded step. Polling does not advance this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_at_ms: Option<u64>,
+    /// Present only while this job is waiting for its next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<ReviewWait>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewWait {
+    /// Current cause, sampled for this job when status was read.
+    pub reason: String,
+    /// Elapsed time in this wait, independent of previous work or permits.
+    pub elapsed_ms: u64,
+    pub resumes_when: String,
 }
 
 // Keep the initial request digest identical for pre-upgrade retries.

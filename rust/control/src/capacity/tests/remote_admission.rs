@@ -97,7 +97,16 @@ fn register(
                     ("withdrawn", 7, Collect),
                 ]
                 .into_iter()
-                .map(|(check, host, role)| (check.to_owned(), Route { host, role }))
+                .map(|(check, host, role)| {
+                    (
+                        check.to_owned(),
+                        Route {
+                            host,
+                            role,
+                            cost: None,
+                        },
+                    )
+                })
                 .collect(),
                 rustix::process::getgid().as_raw(),
                 (exe.dev(), exe.ino()),
@@ -472,4 +481,163 @@ fn destination_holds_survive_restart_and_respect_ready_local_requests() {
     assert_eq!(broker.snapshot().unwrap().waiting, 1);
     broker.sync_incoming(vec![]).unwrap();
     drop(claim_native(&broker, queued));
+}
+
+// Drive a real executor through a real broker and resident worker. Only the
+// approval callback and the already reviewed transport executable are fixtures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "supply candidate DEVCOORDINATOR2_TEST_WORKER"]
+async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_holds_on_failure() {
+    use crate::{capacity::remote::Cost, execution::transport::Target};
+    use devcoordinator2_executor_core::{
+        Cancellation, Executor, UnixPermitProvider, source_digest,
+    };
+    use devcoordinator2_executor_protocol::{ExecutionPlan, RunStatus};
+    use devcoordinator2_worker::Demand;
+    let uid = rustix::process::getuid().as_raw();
+    assert_ne!(uid, 0);
+    let temp = tempdir().unwrap();
+    let destination = temp.path().join("worker");
+    let mut worker =
+        tokio::process::Command::new(std::env::var_os("DEVCOORDINATOR2_TEST_WORKER").unwrap())
+            .arg("serve")
+            .arg("--root")
+            .arg(&destination)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+    let worker_id = timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(destination.join("config.json")) {
+                let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                break config["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let database = Database::open(temp.path().join("db")).unwrap();
+    database.call(|c| {
+        c.execute("INSERT INTO execution_hosts(name, target, owner_uid, worker_id) VALUES('local','fixture/unavailable',$1,'origin')", [uid])?;
+        c.execute("INSERT INTO execution_hosts(name,target,owner_uid,worker_id,health) VALUES('runner',$1,$2,$3,jsonb_build_object('transport_claims',true))", crate::database::params![format!("fixture/{}", destination.display()),uid,worker_id])?;
+        Ok(())
+    }).unwrap();
+    let target = Target::resolve(&database, "runner", uid).unwrap();
+    let ticket = || {
+        target
+            .clone()
+            .ticket(
+                "project",
+                "transfer",
+                Demand {
+                    cores: 1,
+                    memory_mb: 32,
+                    exclusive: vec!["gpu".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let external = ticket();
+    assert!(external.ready().await.unwrap());
+    external.activate().await.unwrap();
+    let broker = make_broker(
+        database,
+        temp.path().join("broker.sock"),
+        Arc::new(ManualMonotonic::new()),
+    );
+    broker.set_cap(Some(1), "fixture").unwrap();
+    let (shutdown, receive) = tokio::sync::watch::channel(false);
+    let (ready, ready_wait) = tokio::sync::oneshot::channel();
+    let serving = broker.clone();
+    let server =
+        tokio::spawn(async move { serving.serve_with_readiness(receive, Some(ready)).await });
+    ready_wait.await.unwrap();
+    for (run_id, program, expected) in [
+        ("passed", "/usr/bin/true", RunStatus::Passed),
+        ("failed", "/usr/bin/false", RunStatus::Failed),
+    ] {
+        let root = temp.path().join(run_id);
+        let current = root.join(".devcoordinator/test/current");
+        let logs = root.join(".devcoordinator/test/logs/runs").join(run_id);
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let plan: ExecutionPlan = serde_json::from_value(serde_json::json!({
+            "schema":2, "run_id":run_id, "test":"desktop-chain-product-readback-740",
+            "worktree_root":root,"current_dir":current,"log_dir":logs,
+            "requested_tier":"development","readiness_eligible":false,"proof":"complete","selection":[],
+            "source_digest":source_digest(&root).unwrap(),"config_digest":"c".repeat(64),"reused":{},
+            "checks":[{
+                "name":"transfer","tier":"development","role":"work","after":[],"requires":[],"invalidates":[],
+                "cwd":".","env":{"DC2_TRANSPORT":"{}"},"completion":"process","on_failure":"continue",
+                "produces":[],"command":[program]
+            }]
+        })).unwrap();
+        let permit = UnixPermitProvider::new(broker.socket_path())
+            .unwrap()
+            .with_plan(&plan, &BTreeMap::new());
+        let exe = std::fs::metadata("/proc/self/exe").unwrap();
+        let mut run = RemoteRun::new(
+            BTreeMap::from([(
+                "transfer".to_string(),
+                Route {
+                    host: 1,
+                    role: Execute,
+                    cost: Some(Cost {
+                        millicores: 100,
+                        memory_mb: 64,
+                    }),
+                },
+            )]),
+            rustix::process::getgid().as_raw(),
+            (exe.dev(), exe.ino()),
+            UnixPermitProvider::digest(&plan, &BTreeMap::new()),
+            Arc::new(|_, _, _| Decision::Approved),
+        );
+        let claim = ticket();
+        run.tickets.insert("transfer".into(), claim.clone());
+        broker.register_run(run_id, uid).unwrap();
+        broker.register_remote_run(run_id, run).unwrap();
+        let executor = Executor::new(plan, Arc::new(permit), Cancellation::default()).unwrap();
+        let operation = tokio::spawn(executor.run());
+        if expected == RunStatus::Passed {
+            wait_for(&broker, |s| s.remote.destination.len() == 1).await;
+            let snapshot = broker.snapshot().unwrap();
+            assert_eq!(snapshot.active, 0);
+            assert_eq!(snapshot.remote.unwrap().transports.unwrap().waiting, 1);
+            broker.register_run("compile", uid).unwrap();
+            let slot = claim_native(&broker, broker.enqueue("compile", "build", uid).unwrap());
+            external.release().await.unwrap();
+            drop(slot);
+            broker.unregister_run("compile").unwrap();
+        }
+        let result = timeout(Duration::from_secs(18), operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, expected, "{result:?}");
+        broker.unregister_run(run_id).unwrap();
+        let other = ticket();
+        assert_eq!(other.ready().await.unwrap(), expected == RunStatus::Passed);
+        if expected == RunStatus::Failed {
+            // A real failed child closes the Unix permit. Capacity on the far
+            // end belongs to that original ticket until explicit recovery.
+            claim.release().await.unwrap();
+            assert!(other.ready().await.unwrap());
+        }
+        other.release().await.unwrap();
+    }
+    shutdown.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    worker.kill().await.unwrap();
 }
