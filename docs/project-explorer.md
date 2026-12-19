@@ -29,7 +29,11 @@ job while it runs.
 The installer's private edge source cache is reserved for deployment and
 rollback. Refresh checks the owner, modes, exact commit and Git pointers
 without running Git in the private copy or registering it as a developer
-checkout. If Git has retired the matching metadata, the private copy stays
+checkout. An older rollback repair kept a hard link to its generated pointer.
+Refresh accepts that link only with the original pointer, the private recovery
+record for this repository and commit, and the locked Git entry pointing back
+to this copy. An extra or unrelated link leaves the inspection incomplete.
+If Git has retired the matching metadata, the private copy stays
 protected as history. Its size and cleanliness remain unknown. Only the
 installer can verify the served contents. An ownership, pointer or commit
 conflict leaves the observation incomplete. Check the source using the
