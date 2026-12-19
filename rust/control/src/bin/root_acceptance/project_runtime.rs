@@ -377,6 +377,15 @@ pub(super) fn legacy_stateless_process_retirement(world: &mut World) -> Result<(
 }
 
 pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {
+    runtime_interruption(world, false)
+}
+
+pub(super) fn managed_deployment_runtime_busy_mount(world: &mut World) -> Result<(), String> {
+    start_cross_mount(world)?;
+    runtime_interruption(world, true)
+}
+
+fn runtime_interruption(world: &mut World, hold_mount: bool) -> Result<(), String> {
     let projects = world.state.join("projects");
     let project = projects.join(SLUG);
     fs::create_dir_all(&project).map_err(|e| e.to_string())?;
@@ -466,7 +475,14 @@ health={{path="/healthz",timeout_seconds=30}}
     // while unmounted must never be covered, even on a manual restart.
     let by_id = json!({"deployment_id":id});
     data(&world.call("deployment.stop", by_id.clone())?)?;
+    // Keep an actual directory descriptor open through the first unmount.
+    let reader = hold_mount
+        .then(|| File::open(&rt.native))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     run_status("systemctl", &["disable", "--now", &rt.unit])?;
+    drop(reader);
+    ensure!(!hold_mount, "busy fixture mounted without contention");
     ensure!(
         !rt.mounted()? && rt.links().iter().all(|p| absent(p)),
         "fixture binding is still active"
