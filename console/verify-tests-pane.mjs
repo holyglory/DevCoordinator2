@@ -1,5 +1,43 @@
 import path from 'node:path';
 
+// Exercise the same click and bounded reads in the fixture and on a retained
+// run. Report counts and verdicts only, keeping log text and request bodies private.
+export async function openRetainedLog(page, button, check) {
+  const run = await button.getAttribute('data-run-id');
+  const reply = operation => page.waitForResponse(response =>
+    new URL(response.url()).pathname === '/api/v3/test.log.' + operation);
+  const [catalog, first] = await Promise.all([reply('catalog'), reply('tail'), button.click()]);
+  const {ok, data} = await catalog.json();
+  const request = catalog.request().postDataJSON();
+  check('The selected run has a bounded stream catalog', catalog.ok() && ok && run && request.run_id === run
+    && request.limit === 100 && data.entries?.length > 0 && data.entries.length <= request.limit
+    && data.entries.every(entry => (entry.log_ref || entry).run_id === run));
+  const reader = page.locator('#test-logs-dialog[open] #test-log-read-result[aria-busy="false"]');
+  await reader.waitFor();
+  const picker = page.locator('#test-log-stream');
+  const selected = Number(await picker.inputValue());
+  const index = data.entries[selected]?.bytes > 0 ? selected : data.entries.findIndex(entry => entry.bytes > 0);
+  check('An output stream is retained for this run', index >= 0 && first.ok() && (await first.json()).ok);
+  let tail = first;
+  if (index !== selected) {
+    [tail] = await Promise.all([reply('tail'), picker.selectOption(String(index))]);
+    await reader.waitFor();
+  }
+  const selector = data.entries[index].log_ref || data.entries[index];
+  const params = tail.request().postDataJSON();
+  const result = await tail.json();
+  check('The latest read uses the selected catalog entry', tail.ok() && result.ok && result.data.segments?.length > 0
+    && params.path === request.path && !params.cursor
+    && ['run_id', 'check', 'phase', 'case', 'stream'].every(key => (selector[key] ?? null) === (params[key] ?? null)));
+  const output = reader.locator('pre.log').first();
+  await output.waitFor();
+  const segment = result.data.segments[0];
+  const content = segment.text ?? `base64:${segment.base64}`;
+  check('The reader shows the selected output', await output.evaluate((pre, text) =>
+    pre.textContent.length > 0 && (pre.closest('.structured') !== null
+      || pre.textContent === text.replace(/\r\n?/g, '\n')), content));
+}
+
 export async function verifyTestsDesign({ page, daemon, check, scenario, baseUrl, output, theme, viewport }) {
   const verify = (name, condition, detail = '') => check(`tests ${theme} ${viewport.width}: ${name}`, condition, detail);
   const errors = [];

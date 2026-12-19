@@ -21,6 +21,7 @@ import {verifyLiveAgentHub, verifyLiveTelegramAgent} from './verify-live-agent-h
 import {verifyLiveProjectShell} from './verify-live-project-shell.mjs';
 import {verifyLiveStartup} from './verify-localization.mjs';
 import {verifyLiveHealth} from './verify-health.mjs';
+import {openRetainedLog} from './verify-tests-pane.mjs';
 
 const mode=process.env.CONSOLE_VERIFY_MODE||'tickets';
 // Complete formal reports can include the 60-cell journey evidence and are
@@ -183,13 +184,43 @@ async function verifyV3({root,out,source,base,request,check}){
 async function observeNative({root,out,source,base,request,check,target,expectedCommit}){
   const html=await request('/'),pingReply=await request('/api/v3/ping','{}'),ping=JSON.parse(pingReply.body);
   check('native Console HTML is available',html.status===200&&html.type?.startsWith('text/html'));
-  if(['console-project-shell','console-startup','console-health','console-agent-settings'].includes(target))check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
+  if(['console-project-shell','console-startup','console-health','console-agent-settings','console-test-logs'].includes(target))check('native Console root is the source index',html.body.equals(await fs.readFile(path.join(root,'console/index.html'))));
   check('installed daemon commit is identified',ping.ok&&/^[a-f0-9]{40}$/.test(ping.data.source_commit)&&(!expectedCommit||ping.data.source_commit===expectedCommit));
   const paths=execFileSync('git',['ls-files','-z','--','console'],{cwd:root,maxBuffer:1048576}).toString().split('\0').filter(file=>file&&!path.basename(file).startsWith('.')&&/\.(html|css|js|mjs|svg|woff2|ttf|pfb|bcmap|wasm|png|ico|json|txt)$/i.test(file)).sort();
   const assets=createHash('sha256').update('devcoordinator2-console-assets-v1\0');
   for(const file of paths){const response=await request('/'+file.slice(8).split('/').map(encodeURIComponent).join('/'));check(`served asset ${file}`,response.status===200&&response.body.equals(await fs.readFile(path.join(root,file))));assets.update(file).update('\0').update(String(response.body.length)).update('\0').update(hash(response.body)).update('\0');}
   await fs.writeFile(path.join(out,'response.html'),html.body,{mode:0o600,flag:'wx'});
   return {version:1,kind:'native-console',target,source_sha256:source,file:'response.html',observed_sha256:hash(html.body),checked_at_ms:html.checked,access:base.href,observation:'web_route_passed',native_console:{daemon_source_commit:ping.data.source_commit,assets_sha256:assets.digest('hex'),http_status:html.status,content_type:html.type}};
+}
+
+// The caller names an existing retained run. Never create a live test for this observation.
+async function verifyLiveTestLogs({root, base, check}) {
+  const {CONSOLE_VERIFY_REPOSITORY_ID: repository, CONSOLE_VERIFY_LOG_RUN: run, CONSOLE_VERIFY_SOURCE_COMMIT: expected} = process.env;
+  check('The log request identifies a repository and run', /^r[a-f0-9]{16}$/.test(repository || '')
+    && /^[a-zA-Z0-9_-]{1,128}$/.test(run || '') && /^[a-f0-9]{40}$/.test(expected || ''));
+  const {chromium} = createRequire(path.join(process.env.CONSOLE_VERIFY_PLAYWRIGHT || path.join(root,'ci/playwright'),'package.json'))('playwright');
+  const browser = await chromium.launch({args:[`--host-resolver-rules=MAP ${base.hostname} 127.0.0.1`]});
+  try {
+    const page = await browser.newPage({viewport:{width:1280,height:860}});
+    let errors = 0, denied = 0;
+    page.on('pageerror', () => errors++);
+    await page.route('**/api/v3/test.**', route => {
+      const op = new URL(route.request().url()).pathname.split('/').pop();
+      if (['test.list','test.status','test.capacity.get','test.log.retention.get','test.log.catalog','test.log.tail',
+        'test.evidence.lookup','test.evidence.get','test.evidence.image'].includes(op)) return route.continue();
+      denied++;
+      return route.abort();
+    });
+    const response = await page.goto(base.href + '#/tests?' + new URLSearchParams({repository,run}));
+    check('Tests opens on the installed release', response?.ok() && response.headers()['x-ui-source-revision'] === `git:${expected}`);
+    const button = page.locator(`button[data-test-logs][data-run-id="${run}"]`);
+    await button.waitFor();
+    await openRetainedLog(page, button, check);
+    await page.keyboard.press('Escape');
+    await page.locator('#test-logs-dialog').waitFor({state:'detached'});
+    check('Closing the reader returns to the same run', await button.evaluate(el => document.activeElement === el));
+    check('The reader used only test reads without browser errors', denied === 0 && errors === 0);
+  } finally { await browser.close(); }
 }
 
 // Read the same response the dialog consumed. A separate API call can see
@@ -290,6 +321,7 @@ async function verifyLiveServers({root, base, check, out}) {
 
 async function main(){
 const nativeJourneys = new Map([
+  ['test-logs', [verifyLiveTestLogs, 'console-test-logs']],
   ['agent-settings', [verifyLiveAgentSettings, 'console-agent-settings']],
   ['projects', [verifyLiveProjects, 'project-explorer']],
   ['agent-hub', [verifyLiveAgentHub, 'agent-hub-console']],
@@ -354,7 +386,7 @@ await fs.writeFile(path.join(out,'journey.json'),JSON.stringify({checks,checked_
 }finally{agent.destroy();}
 }
 main().catch(error=>{
-  const code={'postgres-v3':'v3_acceptance_refused','project-shell':'project_shell_evidence_refused','console-startup':'startup_evidence_refused','console-health':'health_evidence_refused'}[mode];
+  const code={'postgres-v3':'v3_acceptance_refused','project-shell':'project_shell_evidence_refused','console-startup':'startup_evidence_refused','console-health':'health_evidence_refused','test-logs':'test_log_evidence_refused'}[mode];
   if(code)console.error(JSON.stringify({error:code,stage:error.stage||'native-observation'}));
   else console.error(error);
   process.exitCode=1;

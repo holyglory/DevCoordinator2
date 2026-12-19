@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import { createEdge } from '../edge/devcoordinator2-edge.mjs';
 import { createSessionManager } from '../edge/lib/session.mjs';
 import { canonicalJson } from '../edge/lib/routes-store.mjs';
-import { chooseRepository, revealTestRows, revealTestSettings, verifyTestsDesign } from './verify-tests-pane.mjs';
+import { chooseRepository, openRetainedLog, revealTestRows, revealTestSettings, verifyTestsDesign } from './verify-tests-pane.mjs';
 import { artifactResponse, verifyTestArtifacts } from './verify-artifacts.mjs';
 import { verifyProgressCharts } from './verify-progress-charts.mjs';
 import { verifyProjectUsageJourney } from './verify-live-projects.mjs';
@@ -2341,8 +2341,7 @@ async function run(tmp, cleanup) {
   await page.goto(`http://${HOST}:${port}/#/tests?repository=${REPO}`);
   await revealTestRows(page);
   daemon.calls.length = 0;
-  await revealTestRows(page); await page.locator('button[data-test-logs]').first().click();
-  await page.waitForSelector('dialog#test-logs-dialog[open] #test-log-read-result pre.log');
+  await openRetainedLog(page, page.locator('button[data-test-logs]').first(), check);
   const catalogIndex = daemon.calls.findIndex((c) => c.operation === 'test.log.catalog');
   const initialTailIndex = daemon.calls.findIndex((c) => c.operation === 'test.log.tail');
   check('interaction: Logs catalogues first and then opens readable output automatically',
