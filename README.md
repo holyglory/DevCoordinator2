@@ -73,6 +73,8 @@ devcoordinator2-tooling skills policy plan \
 Apply only the reviewed plan using its required private transaction and digest.
 Installed entries are direct absolute links to this checkout. Unrelated skills
 and runtime files are preserved.
+See [skill fingerprints](docs/skill-fingerprints.md) for the version 4 tree
+encoding, independent checks and how to handle older rollback records.
 The reviewed [canonical-source handoff](docs/canonical-source-handoff-host-runbook.md)
 keeps executable releases outside source and moves the checkout only within the
 offline installer transaction.
@@ -159,6 +161,16 @@ cargo build --locked --release \
   --features devcoordinator2-tooling/selftest-fixtures
 node --test edge/test/edge.test.mjs
 node console/verify.mjs
+```
+
+For code changes involving the Coordinator skill or shared instructions, the
+focused test checks the command contract and loads the entire policy in manifest
+order. Run it on the combined source before integration. If the policy exceeds
+120 KiB, remove repeated wording while keeping the rules and size limit intact.
+
+```bash
+target/release/devcoordinator2-tooling skills self-test dev-coordinator \
+  --source-root "$PWD" --control-binary "$PWD/target/release/devcoordinator2"
 ```
 
 Complete agent-skill and policy gate:

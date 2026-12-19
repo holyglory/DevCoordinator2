@@ -249,6 +249,11 @@ not contradict them.
   Ordinary failed checks retain diagnostics after confirmed cleanup without
   changing their verdict or supplying reusable build receipts; cancelled,
   timed-out, unsafe, and unstarted processes do not publish artifact snapshots.
+  The run and check in a retained manifest identify the capture. A fixed
+  source directory can contain evidence from another run. Explain this in
+  command help and configuration guidance. When attribution matters, require
+  a producer receipt matching the intended run and check. Preserve the verdict
+  and older diagnostics regardless of whether that receipt qualifies.
 - **REQ-TEST-27** (2026-09-03, done; amended 2026-09-03): Opening a retained
   test stream in the Console immediately renders its newest bounded text. The
   ordinary reading journey never asks for a paging control or line/byte
@@ -934,6 +939,10 @@ not contradict them.
   the canonical live checkout. No vendored harness tree, synchronization tool,
   standalone skill package, fallback import, or standalone-package validation
   remains.
+- **REQ-REL-08a** Skill link reports identify the SHA-256 tree encoding.
+  Independent tools must reproduce it across all six skills. Keep file pins,
+  Git identity and the tooling release separately verifiable. Preserve older
+  journals and backups on a mismatch, including during forced rollback.
 
 - **REQ-REL-09** (2026-09-05): The daemon owns its local endpoint before
   opening persistent state or recovering work. Duplicate startup never removes
@@ -943,6 +952,11 @@ not contradict them.
   replacement socket, regular file, or symlink; local caller access remains
   unchanged. Linux watches directory events; other supported Unix platforms
   use one software-owned watcher at no more than 100 ms intervals.
+
+- **REQ-REL-10** (2026-12-19) The focused Coordinator skill self-test must
+  verify the shared policy in the same source tree. Load the complete bundle
+  in manifest order and reject an over-limit combination even if every file
+  fits individually. Report the reason without exposing the policy text.
 
 ## Phase 1 acceptance checklist (executed in this delivery)
 

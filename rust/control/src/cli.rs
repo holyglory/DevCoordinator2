@@ -96,7 +96,13 @@ enum Command {
         #[arg(long)]
         destination: PathBuf,
     },
-    /// Download a retained artifact into a new destination and verify every digest.
+    /// Download a retained snapshot into a new destination and verify every digest.
+    ///
+    /// The selected run and check captured the directory. It can include older files
+    /// after an ordinary failure or a successful command that wrote nothing. Check
+    /// run_complete, run_status and the check verdict. To verify which check wrote a file,
+    /// match the receipt's DEVCOORDINATOR_RUN_ID and DEVCOORDINATOR_CHECK_NAME
+    /// values to the requested --run-id and --check.
     Materialize {
         path: String,
         #[arg(long)]

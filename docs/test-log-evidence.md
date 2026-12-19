@@ -84,6 +84,17 @@ evidence progressively; they never expose its storage path. Failed checks
 remain failed and never supply reusable build receipts. Unstarted, unsafe,
 cancelled, and timed-out processes do not publish these snapshots.
 
+The manifest records which run and check captured the tree. A directory
+left from an earlier run can contain an old passing receipt even if the
+current check failed while creating a directory or exited zero without
+writing anything. Git ignores have no effect on a declared snapshot.
+Verify `run_complete`, `run_status` and the check verdict. For producer
+evidence also verify the receipt's own run and check against the intended
+operation. The [repository configuration guide](repository-config.md)
+describes how to write a run-specific child and keep older diagnostics.
+Matching file hashes establish which bytes were copied. They cannot establish
+which check generated them.
+
 Every stream file is created mode 0600 without following symlinks. The writer
 retains every byte, updates SHA-256 and exact LF-defined line counts, records
 the first and last write times, and writes a sparse binary line-offset index.
