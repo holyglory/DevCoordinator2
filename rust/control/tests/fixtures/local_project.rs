@@ -179,7 +179,11 @@ fn main() {
     if version >= 2 {
         // Read actual committed data independently in each fresh editor.
         if marker == SLOW_OPEN && phase == "cold_open" {
-            std::thread::sleep(Duration::from_secs(8));
+            // Simulate a client that never responds. Only the observer's
+            // configured timeout and process cleanup can finish this turn.
+            loop {
+                std::thread::park();
+            }
         }
         if marker != WORKING_SAVE {
             assert_eq!(git(&["show", "HEAD:chapter.txt"]), expected);

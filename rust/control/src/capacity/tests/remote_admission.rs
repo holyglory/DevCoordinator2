@@ -508,7 +508,8 @@ async fn transport_uses_the_worker_queue_without_occupying_a_local_slot_and_hold
             .unwrap();
     let worker_id = timeout(Duration::from_secs(8), async {
         loop {
-            if let Ok(bytes) = std::fs::read(destination.join("config.json")) {
+            assert!(worker.try_wait().unwrap().is_none(), "test worker exited");
+            if let Ok(bytes) = std::fs::read(destination.join("worker-data/config.json")) {
                 let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 break config["id"].as_str().unwrap().to_string();
             }
