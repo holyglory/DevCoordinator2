@@ -4793,6 +4793,21 @@ fn shared_postgres_inspection_stays_available_while_docker_cleanup_is_stalled() 
     );
 }
 
+// Other tests fork subprocesses. Wait for any descriptor inherited before
+// exec to close while establishing the fixture, before releasing the gate.
+fn acquire_cleanup_fixture_lock(file: &std::fs::File) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return,
+            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            value => panic!("cleanup fixture could not acquire its lock: {value:?}"),
+        }
+    }
+}
+
 #[test]
 fn shared_postgres_owned_cleanup_observes_complete_without_repeating_an_admitted_operation() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -4830,19 +4845,7 @@ fn shared_postgres_owned_cleanup_observes_complete_without_repeating_an_admitted
     world.systemd.finish(&started.unit);
     let active_use =
         std::fs::File::open(path.join(format!("{}.lease", record.owner_token))).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match rustix::fs::flock(
-            &active_use,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        ) {
-            Ok(()) => break,
-            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(1))
-            }
-            value => panic!("owned cleanup did not release active use: {value:?}"),
-        }
-    }
+    acquire_cleanup_fixture_lock(&active_use);
     // An already-admitted peer owns both leases, performs the real adapter
     // cleanup, and publishes its receipt before releasing its operation lease.
     // Observe the rejected mutation attempt and then the owned caller's
@@ -4922,11 +4925,7 @@ fn exercise_owned_cleanup_metadata_contention(after_mutation: bool) {
         .join(".devcoordinator/test/containers/pending")
         .join(&started.run_id);
     let directory = std::fs::File::open(&directory_path).unwrap();
-    rustix::fs::flock(
-        &directory,
-        rustix::fs::FlockOperation::NonBlockingLockExclusive,
-    )
-    .unwrap();
+    acquire_cleanup_fixture_lock(&directory);
     let mut activity = FixtureFileEvents::watch_closes(&directory_path, true);
     gate.0.lock().unwrap().1 = true;
     gate.1.notify_all();

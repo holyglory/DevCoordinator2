@@ -355,6 +355,13 @@ not contradict them.
   saving, editing a repository, or saving Cursor or Other leaves the provider
   unchanged.
 
+- **REQ-ROUTING-05** (2026-12-19) Give the installation's Telegram agent a
+  persistent working directory for its knowledge and user preferences. Deliver
+  incoming messages and diagnostics when idle. Let the active agent read and
+  acknowledge them during a turn, skipping later delivery of the exact versions
+  acknowledged. Supply conversation context and actual forwarding receipts.
+  Let the agent interpret the user's words and decide when and where to reply.
+
 ## Private project delivery (REQ-LOCAL-PROJECT)
 
 - **REQ-LOCAL-PROJECT-01** (2026-12-18) Let the registered owner verify an
@@ -540,6 +547,12 @@ not contradict them.
   before commit. Roll back on failed or overdue checks. Let identical requests
   read the same current decision once, without another write. After an
   uncertain reply, direct callers to inspect the artifact before proceeding.
+
+- **REQ-CLEANUP-12** (2026-12-19) Let a single recoverable, clean, registered
+  linked checkout pass removal review while unrelated worktrees advance.
+  Verify the target's identity, owner, ancestors, contents, Git registration
+  and retention proof again at removal. Keep membership checks for batches
+  and refuse ambiguous or unsafe observations.
 
 ## Event notifications (REQ-EVENT)
 
