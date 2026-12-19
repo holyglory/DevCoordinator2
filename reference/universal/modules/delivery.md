@@ -34,7 +34,12 @@
   cold reopen, a fresh full release check and qualified local receipt. Omit
   private paths and contents from evidence. Disclose that access requires the
   owner and local client and the project stays in place without transfer.
-  Without an adapter, verification remains outstanding.
+  Keep the original data-only check strict. For a supported versioned
+  design, use the owner's separate version 2 profile. Only explicitly named
+  transient files in `runtime_files` may vary. Preserve the saved branch,
+  tracked source and registration. Never exclude required product state,
+  executable content or protected files to obtain a receipt. Without an
+  adapter or a supported project layout, verification remains outstanding.
 - For each delivery-eligible project/workstream target, resolve the delivery
   interval and overdue hard-stop threshold from applicable project
   instructions and user-confirmed Coordinator decisions. Project-specific

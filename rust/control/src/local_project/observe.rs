@@ -44,11 +44,11 @@ async fn interact(
     project: &PrivateProject,
     phase: &str,
     prior_pids: &mut Vec<u32>,
-) -> Result<(Generation, Step), ProtocolError> {
+) -> Result<(private::Measurement, Step), ProtocolError> {
     project.unchanged_bindings()?;
     let challenge = random_digest()?;
     let mut input = serde_json::to_vec(&serde_json::json!({
-        "version":1, "phase":phase, "challenge":challenge
+        "version":project.version, "phase":phase, "challenge":challenge
     }))
     .map_err(|_| refuse())?;
     input.push(b'\n');
@@ -122,12 +122,19 @@ async fn interact(
         return Err(refuse());
     }
     let measured = project.measure()?;
-    if opened.version != 1
+    let generation = &measured.generation;
+    if opened.version != project.version
         || opened.phase != phase
         || opened.pid != pid
-        || measured.bytes == 0
-        || opened.generation_sha256 != measured.generation_sha256
-        || opened.response_sha256 != response(phase, &challenge, &measured.generation_sha256)
+        || generation.bytes == 0
+        || opened.generation_sha256 != generation.generation_sha256
+        || opened.response_sha256
+            != response(
+                project.version,
+                phase,
+                &challenge,
+                &generation.generation_sha256,
+            )
     {
         return Err(refuse());
     }
@@ -318,21 +325,22 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
     }
     rustix::process::set_child_subreaper(Some(Pid::INIT)).map_err(|_| refuse())?;
     let mut pids = vec![];
-    let (generation, save) = interact(&project, "save", &mut pids).await?;
-    if initial.generation_sha256 == generation.generation_sha256 {
+    let (saved, save) = interact(&project, "save", &mut pids).await?;
+    // Neither updating the runtime nor committing the original files is a save.
+    if initial.design == saved.design || initial.registration != saved.registration {
         return Err(refuse());
     }
     let (first, open) = interact(&project, "open", &mut pids).await?;
-    if first != generation || open.at_ms <= save.at_ms {
+    if first != saved || open.at_ms <= save.at_ms {
         return Err(refuse());
     }
     let (cold, cold_open) = interact(&project, "cold_open", &mut pids).await?;
-    if cold != generation || cold_open.at_ms <= open.at_ms || contents()? != completion {
+    if cold != saved || cold_open.at_ms <= open.at_ms || contents()? != completion {
         return Err(refuse());
     }
     let checked_at_ms = cold_open.at_ms;
     let mut proof = Observation {
-        version: 1,
+        version: project.version,
         release_id: project.release_id,
         run_id,
         check,
@@ -341,7 +349,7 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
         config_sha256: plan.config_digest,
         completion_sha256: digest(completion),
         limitations: LIMITS.map(str::to_owned),
-        generation,
+        generation: saved.generation,
         steps: [save, open, cold_open],
     };
     proof.bind_inventory()?;

@@ -1,0 +1,148 @@
+use super::{
+    BTreeMap, Digest, Id, MAX_BYTES, Repository, Result, Sha1, hex, lowercase_hex, refuse, stamp,
+};
+use flate2::{Decompress, FlushDecompress, Status};
+use std::io::{BufRead, BufReader};
+
+fn loose(id: &str) -> Result<String> {
+    if !lowercase_hex(id, 40) {
+        return Err(refuse());
+    }
+    Ok(format!("objects/{}/{}", &id[..2], &id[2..]))
+}
+
+impl Repository {
+    // Require one complete zlib stream (including its checksum) with no
+    // trailing bytes. Bound both input and output across the whole revision.
+    // Blobs can be large. Keep only their header while hashing all bytes.
+    fn object(&mut self, id: &str, kind: &str, limit: u64) -> Result<Vec<u8>> {
+        let file = self.file(&loose(id)?)?;
+        let before = stamp(&file)?;
+        self.compressed = self.compressed.checked_sub(before.2).ok_or_else(refuse)?;
+        let mut input = BufReader::new(&file);
+        let mut stream = Decompress::new(true);
+        let mut hash = Sha1::new();
+        let mut data = Vec::new();
+        let mut buffer = [0; 16384];
+        loop {
+            let chunk = input.fill_buf().map_err(|_| refuse())?;
+            let (start, end) = (stream.total_in(), stream.total_out());
+            let status = stream
+                .decompress(chunk, &mut buffer, FlushDecompress::None)
+                .map_err(|_| refuse())?;
+            let read = (stream.total_in() - start) as usize;
+            let written = (stream.total_out() - end) as usize;
+            if stream.total_out() > self.expanded.min(limit + 64) || stream.total_in() > before.2 {
+                return Err(refuse());
+            }
+            input.consume(read);
+            hash.update(&buffer[..written]);
+            let retain = if kind == "blob" {
+                written.min(64 - data.len())
+            } else {
+                written
+            };
+            data.extend_from_slice(&buffer[..retain]);
+            if status == Status::StreamEnd {
+                break;
+            }
+            if read == 0 && written == 0 {
+                return Err(refuse());
+            }
+        }
+        self.expanded -= stream.total_out();
+        let offset = data.iter().position(|b| *b == 0).ok_or_else(refuse)? + 1;
+        let len = stream.total_out() - offset as u64;
+        if stream.total_in() != before.2
+            || before != stamp(&file)?
+            || hex(&hash.finalize()) != id
+            || len > limit
+            || data[..offset] != *format!("{kind} {len}\0").as_bytes()
+        {
+            return Err(refuse());
+        }
+        Ok(data.split_off(offset))
+    }
+
+    // A Git directory sorts as though its name ends with '/'. Consecutive
+    // groups in the sorted working inventory are therefore already in tree
+    // order. Rebuild the exact tree and cache from those names, never from
+    // paths supplied by an object, and require every object on disk.
+    pub(super) fn tree(&mut self, prefix: &str, entries: &[(&str, Id)]) -> Result<(Id, Vec<u8>)> {
+        let mut body = Vec::new();
+        let mut children = BTreeMap::new();
+        let mut rest = entries;
+        while let Some(&(path, blob)) = rest.first() {
+            let relative = path.strip_prefix(prefix).ok_or_else(refuse)?;
+            let (mode, name, id) = if let Some((name, _)) = relative.split_once('/') {
+                let group = &path[..prefix.len() + name.len() + 1];
+                let count = rest.partition_point(|(p, _)| p.starts_with(group));
+                let (subtree, cache) = self.tree(group, &rest[..count])?;
+                // The index cache orders subtrees by name length, then bytes.
+                children.insert((name.len(), name), cache);
+                rest = &rest[count..];
+                ("40000", name, subtree)
+            } else {
+                self.object(&hex(&blob), "blob", MAX_BYTES)?;
+                rest = &rest[1..];
+                ("100644", relative, blob)
+            };
+            body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            body.extend_from_slice(&id);
+        }
+        let mut hash = Sha1::new();
+        hash.update(format!("tree {}\0", body.len()));
+        hash.update(&body);
+        let id: Id = hash.finalize().into();
+        if self.object(&hex(&id), "tree", body.len() as u64)? != body {
+            return Err(refuse());
+        }
+        let name = prefix
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let mut cache = format!("{name}\0{} {}\n", entries.len(), children.len()).into_bytes();
+        cache.extend_from_slice(&id);
+        for child in children.into_values() {
+            cache.extend(child);
+        }
+        Ok((id, cache))
+    }
+
+    pub(super) fn commit(&mut self, head: &str, tree: &Id) -> Result<()> {
+        let commit = self.object(head, "commit", 1024 * 1024)?;
+        let text = std::str::from_utf8(&commit).map_err(|_| refuse())?;
+        let (headers, _) = text.split_once("\n\n").ok_or_else(refuse)?;
+        let mut lines = headers.split('\n').peekable();
+        if lines.next() != Some(format!("tree {}", hex(tree)).as_str()) {
+            return Err(refuse());
+        }
+        while let Some(parent) = lines.peek().and_then(|line| line.strip_prefix("parent ")) {
+            if !self.entries.contains_key(&loose(parent)?) {
+                return Err(refuse());
+            }
+            lines.next();
+        }
+        for key in ["author ", "committer "] {
+            let (author, time) = lines
+                .next()
+                .and_then(|line| line.strip_prefix(key))
+                .and_then(|line| line.rsplit_once("> "))
+                .ok_or_else(refuse)?;
+            let (seconds, offset) = time.split_once(' ').ok_or_else(refuse)?;
+            if !author.contains(" <")
+                || seconds.parse::<u64>().is_err()
+                || offset.len() != 5
+                || !offset.starts_with(['+', '-'])
+                || !offset[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(refuse());
+            }
+        }
+        if lines.next().is_some() {
+            return Err(refuse());
+        }
+        Ok(())
+    }
+}
