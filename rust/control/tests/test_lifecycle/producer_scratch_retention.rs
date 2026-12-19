@@ -13,8 +13,8 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
     impl Clock for RetentionClock {
         fn now_utc(&self) -> OffsetDateTime {
             match self.0.load(Ordering::Acquire) {
-                0 => datetime!(2026-09-04 00:00 UTC),
-                1 => datetime!(2026-09-04 00:00:01 UTC),
+                0 => datetime!(2026-09-03 23:59:58 UTC),
+                1 => datetime!(2026-09-04 00:00:04 UTC),
                 _ => datetime!(2026-12-04 00:00 UTC),
             }
         }
@@ -201,6 +201,15 @@ fn retire_reviewed_terminal_producer_directory_requires_complete_native_and_file
     let mut request = assessment(&tree);
     request.directory.as_mut().unwrap().decision_id = "unknown".into();
     assert_eq!(run(request).status, Status::Unverified);
+    // Even an exact digest of an impossible timeline cannot grant disposal.
+    let report_path = current.join("check-report.json");
+    let bytes = std::fs::read(&report_path).unwrap();
+    let mut invalid: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    invalid["finished_at"] = "2026-09-04T00:00:05Z".into();
+    std::fs::write(&report_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert_eq!(run(assessment(&tree)).status, Status::Unverified);
+    assert!(written.is_file());
+    std::fs::write(&report_path, bytes).unwrap();
     let old = assessment(&tree);
     std::fs::write(jobs.join("new-input"), b"new user file").unwrap();
     assert_eq!(run(old).status, Status::Unverified);

@@ -344,19 +344,14 @@ impl HostBackend {
         let finished_cleanup = matches!(
             (&summary.status, &report.status),
             (TestStatus::Passed, RunStatus::Passed) | (TestStatus::Failed, RunStatus::Failed)
-        ) && report.finished_at == summary.finished_at
-            && cleanup == Some(LeafStatus::Passed);
+        ) && cleanup == Some(LeafStatus::Passed);
         if Path::new(&plan.current_dir) != origin.join(CURRENT)
             || Path::new(&plan.log_dir)
                 != origin
                     .join(".devcoordinator/test/logs/runs")
                     .join(&proof.run_id)
-            || report.run_id != proof.run_id
-            || report.test != summary.test
-            || report.started_at != summary.started_at
+            || !crate::test_state::terminal_report::matches(&plan, &summary, &report)
             || !(interrupted_cleanup || finished_cleanup)
-            || report.source_digest != plan.source_digest
-            || report.config_digest != plan.config_digest
             || !report
                 .checks
                 .iter()
@@ -385,9 +380,10 @@ impl HostBackend {
         };
         let runs: std::collections::BTreeSet<_> =
             history.iter().map(|r| r.run_id.as_str()).collect();
-        if retries
-            .iter()
-            .any(|entry| !runs.contains(entry.run_id.as_str()))
+        if !crate::test_state::terminal_report::receipts_consistent(&retries, &summary, &report)
+            || retries
+                .iter()
+                .any(|entry| !runs.contains(entry.run_id.as_str()))
         {
             return Ok(());
         }

@@ -281,13 +281,7 @@ fn terminal(
             != plan_root
                 .join(".devcoordinator/test/current")
                 .to_string_lossy()
-        || plan.run_id != summary.run_id
-        || plan.test != summary.test
-        || report.run_id != summary.run_id
-        || report.test != summary.test
-        || report.finished_at != summary.finished_at
-        || report.source_digest != plan.source_digest
-        || report.config_digest != plan.config_digest
+        || !crate::test_state::terminal_report::matches(&plan, &summary, &report)
         || serde_json::to_value(report.status).ok() != serde_json::to_value(&summary.status).ok()
     {
         return Err(failed().into());
@@ -299,14 +293,14 @@ fn terminal(
         .find_evidence(physical, &summary.run_id)
         .map_err(|_| DatabaseError::Domain(failed()))?
         .ok_or_else(|| DatabaseError::Domain(failed()))?;
-    if !history.iter().any(|run| {
-        run.run_id == summary.run_id
-            && run.test == summary.test
+    let mut records = history.iter().filter(|row| row.run_id == summary.run_id);
+    if !records.next().is_some_and(|run| {
+        run.test == summary.test
             && run.status == summary.status
+            && run.started_at == summary.started_at
             && run.finished_at == summary.finished_at
-    }) || evidence.source_digest != plan.source_digest
-        || evidence.config_digest != plan.config_digest
-        || evidence.status != report.status
+    }) || records.next().is_some()
+        || !crate::test_state::terminal_report::receipt_matches(&evidence, &summary, &report)
     {
         return Err(failed().into());
     }
