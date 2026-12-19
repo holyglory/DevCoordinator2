@@ -390,18 +390,43 @@ fn large_local_inventory_registers_every_copy_across_restarts() {
             .code,
         ErrorCode::RepositoryNotFound
     );
-    visit_refresh_worker(&fixture);
-    let pending = read(&service, &job);
-    assert_eq!(pending.refresh_progress.unwrap().inventories_processed, 0);
-    assert_eq!(all_branches(&service, &project), initial);
-    let publish = Instant::now();
-    visit_refresh_worker(&fixture);
-    let progress = read(&service, &job);
-    assert_eq!(progress.state, "running", "{progress:?}");
-    let progress = progress.refresh_progress.unwrap();
-    assert_eq!(progress.inventories_processed, 1);
-    assert_eq!(progress.phase, api::RefreshPhase::Checkouts);
-    assert_eq!(progress.checkouts_processed, 0);
+    // There must be two matching complete reads. One deferred timeout may
+    // occur on either visit, and must not publish or count an inventory.
+    let mut retried = false;
+    let mut publish = None;
+    for complete_reads in 0..2 {
+        let progress = loop {
+            visit_refresh_worker(&fixture);
+            let current = read(&service, &job);
+            assert_eq!(current.state, "running", "{current:?}");
+            let progress = current.refresh_progress.unwrap();
+            assert!(!progress.incomplete);
+            assert_eq!(progress.checkouts_processed, 0);
+            if progress.phase != api::RefreshPhase::Retry {
+                assert_eq!(progress.inspection_retries, u32::from(retried));
+                break progress;
+            }
+            assert!(!retried);
+            retried = true;
+            assert_eq!(progress.inspection_retries, 1);
+            assert_eq!(progress.inventories_processed, 0);
+            assert_eq!(all_branches(&service, &project), initial);
+        };
+        if complete_reads == 0 {
+            assert_eq!(progress.phase, api::RefreshPhase::Inventory);
+            assert_eq!(progress.inventories_processed, 0);
+            assert_eq!(all_branches(&service, &project), initial);
+            publish = Some(Instant::now());
+        } else {
+            assert_eq!(progress.phase, api::RefreshPhase::Checkouts);
+            assert_eq!(progress.inventories_processed, 1);
+        }
+    }
+    let publish = publish.unwrap();
+    eprintln!(
+        "inventory retries before publication: {}",
+        u32::from(retried)
+    );
     let row = service.checkout(reference.clone(), &caller()).unwrap();
     assert_eq!(row.head.as_ref(), Some(&head));
     assert_eq!(row.dirty, None);
@@ -1136,6 +1161,146 @@ fn running_refresh_and_its_alias_wait_for_terminal_retry_advice() {
         !running_error,
         "an active refresh must not ask for a new request"
     );
+}
+
+#[test]
+fn inventory_timeout_preserves_the_snapshot_and_retries_once_on_the_same_job() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
+    let fixture = Fixture::new();
+    let service = ProjectService::new(
+        fixture.database.clone(),
+        Registry::new(fixture.database.clone()),
+    );
+    let root = fixture._temporary.path().join("alpha");
+    initialize(&root);
+    seed(&fixture, "alpha", &root, "alpha-main");
+    let linked = fixture._temporary.path().join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "slow",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let project = configure(
+        &service,
+        &fixture,
+        "Inventory",
+        vec![source("alpha", &["alpha"])],
+    )
+    .project
+    .project_id;
+    drain(&service, &project, "prior");
+    let before = all_branches(&service, &project);
+    let admin = PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]));
+    let pointer = admin.join("gitdir");
+    let saved = admin.join("saved-gitdir");
+    let block = || {
+        fs::rename(&pointer, &saved).unwrap();
+        let raw = CString::new(pointer.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the live CString names only this disposable linked checkout's pointer.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    };
+    git(&root, &["branch", "added"]);
+    let job = start(&service, &project, "slow");
+    // Make the actual Git worktree listing stall until its native deadline.
+    // A replacement worker must be able to continue with the original job.
+    block();
+    visit_refresh_worker(&fixture);
+    fs::rename(&saved, &pointer).unwrap();
+    let pending = read(&service, &job);
+    let retry = pending.refresh_progress.as_ref().unwrap();
+    assert_eq!(pending.state, "running", "{pending:?}");
+    assert_eq!(retry.phase, api::RefreshPhase::Retry);
+    assert_eq!(retry.inventories_processed, 0);
+    assert_eq!(retry.checkouts_processed, 0);
+    assert_eq!(retry.inspection_retries, 1);
+    assert!(!retry.incomplete && pending.error.is_none());
+    assert_eq!(all_branches(&service, &project), before);
+    assert_eq!(start(&service, &project, "alias").job_id, job.job_id);
+    visit_refresh_worker(&fixture);
+    let resumed = read(&service, &job);
+    assert_eq!(
+        resumed.refresh_progress.unwrap().phase,
+        api::RefreshPhase::Checkouts
+    );
+    let complete = drain_refresh(&service, &project, "alias");
+    assert_eq!(complete.state, "succeeded", "{complete:?}");
+    assert_eq!(complete.job_id, job.job_id);
+    assert_eq!(complete.queued_at, job.queued_at);
+    assert_eq!(complete.started_at, pending.started_at);
+    let progress = complete.refresh_progress.unwrap();
+    assert_eq!(progress.inspection_retries, 1);
+    assert_eq!(progress.inventories_processed, 1);
+    assert_eq!(progress.checkouts_processed, 2);
+    assert!(!progress.incomplete);
+    let after = all_branches(&service, &project);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(
+        after
+            .iter()
+            .any(|b| b.branch_name == "added" && b.local_present)
+    );
+
+    // A permanently unavailable listing is bounded and cannot imply absence.
+    git(&root, &["branch", "-d", "added"]);
+    let stuck = start(&service, &project, "stuck");
+    block();
+    visit_refresh_worker(&fixture);
+    visit_refresh_worker(&fixture);
+    fs::rename(&saved, &pointer).unwrap();
+    let held = read(&service, &stuck);
+    assert_eq!(held.state, "partial", "{held:?}");
+    let progress = held.refresh_progress.unwrap();
+    assert!(progress.incomplete);
+    assert_eq!(progress.inspection_retries, 1);
+    assert_eq!(progress.inventories_processed, 1);
+    assert_eq!(progress.checkouts_processed, 0);
+    let error = held.error.unwrap();
+    assert!(
+        error.contains("inventory") && error.contains("new request key"),
+        "{error}"
+    );
+    assert_eq!(all_branches(&service, &project), after);
+
+    // A timeout between two complete reads must neither discard the first
+    // digest nor allow a second change to start another comparison cycle.
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    populate_local_heads(&root, 1..1025, &head);
+    let changing = start(&service, &project, "changing");
+    visit_refresh_worker(&fixture);
+    assert_eq!(
+        read(&service, &changing).refresh_progress.unwrap().phase,
+        api::RefreshPhase::Inventory
+    );
+    block();
+    visit_refresh_worker(&fixture);
+    fs::rename(&saved, &pointer).unwrap();
+    let pending = read(&service, &changing);
+    let retry = pending.refresh_progress.unwrap();
+    assert_eq!(retry.phase, api::RefreshPhase::Retry);
+    assert_eq!(retry.inspection_retries, 1);
+    assert_eq!(retry.inventories_processed, 0);
+    assert_eq!(all_branches(&service, &project), after);
+    for name in ["drift-1", "drift-2"] {
+        git(&root, &["branch", name]);
+        visit_refresh_worker(&fixture);
+        if name == "drift-1" {
+            let comparison = read(&service, &changing).refresh_progress.unwrap();
+            assert_eq!(comparison.phase, api::RefreshPhase::Inventory);
+            assert_eq!(comparison.inventories_processed, 0);
+            assert_eq!(comparison.inspection_retries, 1);
+        }
+    }
+    let partial = read(&service, &changing);
+    assert_eq!(partial.state, "partial", "{partial:?}");
+    assert!(partial.error.unwrap().contains("changed repeatedly"));
+    assert_eq!(partial.refresh_progress.unwrap().inspection_retries, 1);
+    assert_eq!(all_branches(&service, &project), after);
 }
 
 #[test]

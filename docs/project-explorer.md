@@ -28,11 +28,17 @@ beyond the first 4,096.
 
 When the local branch and worktree counts together exceed 1,024, the worker
 compares two complete reads before publishing. It keeps the original job
-through a restart and allows one more read if the inventory changes. A
-repeated change, incomplete listing or exceeded limit leaves that clone's
-last verified inventory in place. Check the source error and use Retry
-once the cause is resolved. No branch or checkout needs to be removed to
-retry a transient failure.
+through a restart and allows one more read if the inventory changes.
+
+If Git times out while listing local branches or copies, the worker checks
+the source again and repeats both reads once on the same job. You can keep
+the page open. The previous inventory stays visible throughout. A timeout
+cannot count as a matching read or reset the comparison after a change.
+
+A second timeout, repeated change, incomplete listing or exceeded limit
+leaves that clone's last verified inventory in place. Check the source
+error after the job finishes and use Retry once the cause is resolved.
+No branch or checkout needs to be removed to retry a transient failure.
 
 Each copy's storage limit applies to its own files and associated outputs.
 The worker checks the full owner, path and identity of the selected outputs.
