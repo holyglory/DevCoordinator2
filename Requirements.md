@@ -340,6 +340,14 @@ not contradict them.
   without private data or paths. Reject stale, linked, substituted or
   unobserved inputs. Preserve the rules for other delivery kinds and record
   that access stays on the owner's host with the local client.
+- **REQ-LOCAL-PROJECT-02** (2026-12-19) Keep the original data-only proof.
+  Let the owner separately verify a non-executable versioned design on a
+  local branch. Verify the complete committed tree, index and working files
+  against one another. Require a real change to the design, then the same
+  saved source, branch, registration and client on both opens and at delivery.
+  Only exact, explicitly named transient files may vary. Inspect them for
+  unsafe content and never treat required product state as disposable.
+  Keep Git internals, private paths and product data out of evidence.
 
 ## Project inventory (REQ-PROJECT)
 
@@ -366,6 +374,8 @@ not contradict them.
   worktrees. Check ownership and exact detached Git metadata, preserve
   historical copies and distinguish them from current ones. Report incomplete
   observations when the evidence conflicts. Keep one copy of each hold.
+  For a repaired rollback pointer, require the matching locked Git record
+  and both names of the exact private recovery file. Preserve every hold.
 
 ## Managed cleanup (REQ-CLEANUP)
 

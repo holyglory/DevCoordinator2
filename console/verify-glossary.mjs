@@ -463,19 +463,51 @@ async function main() {
     } finally { mcp.stdin.end(); mcp.kill('SIGTERM'); if (mcp.exitCode == null && mcp.signalCode == null) await new Promise((resolve) => mcp.once('exit', resolve)); lines.close(); }
   }, page);
 
-  await check('Read-only users see authorized glossary scopes but cannot edit or enumerate other projects', async () => {
-    const viewer = await browser.newContext(); await viewer.addCookies([cookieFor('viewer@example.test')]);
+  const viewer = await browser.newContext();
+  try {
+    const identity = 'viewer@example.test';
+    await viewer.addCookies([cookieFor(identity)]);
     const viewerPage = await viewer.newPage();
-    try {
-      await viewerPage.goto(`${base}#/glossary/shared`); await viewerPage.locator('#glossary-concepts').waitFor();
-      assert.equal(await viewerPage.getByRole('button', { name: 'Add concept', exact: true }).count(), 0);
-      assert.equal((await request('glossary.save', { expected_revision: 0, concept: fixtureConcept('Forbidden') }, 'viewer@example.test')).error.code, 'permission_denied');
-      assert.equal((await request('glossary.impact', {}, 'viewer@example.test')).error.code, 'permission_denied');
-      await viewerPage.goto(`${base}#/glossary/${project}`); await viewerPage.locator('#glossary-concepts').waitFor();
-      await viewerPage.goto(`${base}#/glossary/${otherProject}`); await viewerPage.locator('.notice.denied').waitFor();
+    await check('Read-only users see authorized glossary scopes but cannot edit or enumerate other projects', async () => {
+      for (const scope of ['shared', project]) {
+        const shared = scope === 'shared';
+        const href = shared ? '#/glossary/shared' : `#/projects/project-atlas?view=glossary&repository=${project}`;
+        const [response] = await Promise.all([
+          viewerPage.waitForResponse(r => r.url().endsWith('/api/v3/glossary.list')
+            && r.request().postDataJSON().repository_id === (shared ? undefined : project)),
+          viewerPage.goto(`${base}#/glossary/${scope}`),
+        ]);
+        assert.equal(response.status(), 200);
+        const { ok, data } = await response.json();
+        assert.equal(ok, true);
+        await viewerPage.locator(`main h1 a[href="${href}"]`).waitFor();
+        await viewerPage.locator('#glossary-concepts').waitFor();
+        assert.equal(new URL(viewerPage.url()).hash, href);
+        assert.equal(await viewerPage.getByRole('button', { name: 'Add concept', exact: true }).count(), 0);
+        const save = await request('glossary.save', {
+          ...(shared ? {} : { repository_id: project }),
+          expected_revision: data.profile.revision, concept: fixtureConcept('Forbidden'),
+        }, identity);
+        assert.equal(save.error.code, 'permission_denied');
+      }
+      assert.equal((await request('glossary.impact', {}, identity)).error.code, 'permission_denied');
+      assert.equal((await request('glossary.list', { repository_id: otherProject }, identity)).error.code, 'permission_denied');
+      // Old links must not distinguish a private repository from a missing one.
+      for (const repository of [otherProject, 'r3333333333333333']) {
+        const hash = `#/glossary/${repository}`;
+        await viewerPage.goto(`${base}?journey=${++sequence}${hash}`);
+        const main = viewerPage.locator('main');
+        await main.getByText('No project is available for this link.', { exact: true }).waitFor();
+        await main.locator('a[href="#/projects?view=glossary"]').waitFor();
+        assert.equal(new URL(viewerPage.url()).hash, hash);
+        assert.equal(await main.locator('[data-unassigned-repository], #glossary-concepts').count(), 0);
+        const visible = await viewerPage.locator('body').innerText();
+        assert.doesNotMatch(visible, /Beacon|Other project/);
+        assert.equal(visible.includes(repository), false);
+      }
       assert.equal((await request('glossary.list', {}, 'unknown@example.test')).error.code, 'permission_denied');
-    } finally { await viewer.close(); }
-  }, page);
+    }, viewerPage);
+  } finally { await viewer.close(); }
 
   await check('Service failure stays honest and retry restores the collection', async () => {
     await page.route('**/api/v3/glossary.list', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'unavailable', message: 'Fixture failure' } }) }));

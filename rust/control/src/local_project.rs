@@ -81,9 +81,9 @@ fn canonical_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn response(phase: &str, challenge: &str, generation: &str) -> String {
+fn response(version: u8, phase: &str, challenge: &str, generation: &str) -> String {
     digest(format!(
-        "devcoordinator2-open-v1\0{phase}\0{challenge}{generation}"
+        "devcoordinator2-open-v{version}\0{phase}\0{challenge}{generation}"
     ))
 }
 
@@ -144,7 +144,7 @@ impl Observation {
         live: &Witness,
     ) -> Result<(), ProtocolError> {
         let g = &self.generation;
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
             || self.release_id != params.release_id
             || self.target != params.target
             || self.run_id != params.run_id
@@ -171,7 +171,8 @@ impl Observation {
                 || !canonical_digest(&step.challenge)
                 || !distinct.insert(&step.challenge)
                 || step.generation_sha256 != g.generation_sha256
-                || step.response_sha256 != response(phase, &step.challenge, &g.generation_sha256)
+                || step.response_sha256
+                    != response(self.version, phase, &step.challenge, &g.generation_sha256)
             {
                 return Err(refuse());
             }

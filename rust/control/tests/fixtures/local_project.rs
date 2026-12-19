@@ -8,9 +8,40 @@ use std::time::{Duration, Instant};
 const INTERRUPTED: &[u8] = b"dc2 disposable interrupted notebook\n";
 const FAILED: &[u8] = b"dc2 disposable invalid reply notebook\n";
 const LINGERING: &[u8] = b"dc2 disposable lingering notebook\n";
+const VERSIONED: &[u8] = b"dc2 disposable versioned notebook\n";
+const EMPTY_SAVE: &[u8] = b"dc2 disposable empty save\n";
+const IGNORE_SAVE: &[u8] = b"dc2 disposable metadata save\n";
+const CHANGE_WORKSPACE: &[u8] = b"dc2 disposable change workspace\n";
+const CHANGE_BRANCH: &[u8] = b"dc2 disposable change branch\n";
+
+fn git(args: &[&str]) -> Vec<u8> {
+    let output = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir("/proc/self/fd/3")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
 
 fn main() {
     assert_ne!(rustix::process::getuid().as_raw(), 0);
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let project = std::path::Path::new("/proc/self/fd/3");
     let path = project.join("notebook.txt");
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
@@ -57,11 +88,18 @@ fn main() {
         return;
     }
     let request: serde_json::Value = serde_json::from_reader(std::io::stdin().take(512)).unwrap();
-    assert_eq!(request["version"], 1);
+    let version = request["version"].as_u64().unwrap();
+    assert!(matches!(version, 1 | 2));
     let phase = request["phase"].as_str().unwrap();
     assert!(matches!(phase, "save" | "open" | "cold_open"));
     let expected = b"fixture project v1\nsquare = 49\n";
     let marker = read();
+    if version == 2 {
+        assert!(matches!(
+            marker.as_slice(),
+            VERSIONED | EMPTY_SAVE | IGNORE_SAVE | CHANGE_WORKSPACE | CHANGE_BRANCH
+        ));
+    }
     if phase == "save" {
         if matches!(marker.as_slice(), INTERRUPTED | FAILED | LINGERING) {
             let mut helper = std::process::Command::new("/proc/self/exe");
@@ -79,21 +117,32 @@ fn main() {
                 assert!(!holder.is_finished() && Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(10));
             }
-        } else {
+        } else if version == 1 {
             assert_eq!(marker, b"dc2 disposable blank notebook\n");
         }
-        let output = rustix::fs::open(
-            project.join("chapter.txt"),
-            flags
-                | rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL,
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
-        let mut output = std::fs::File::from(output);
-        output.write_all(expected).unwrap();
-        output.sync_all().unwrap();
+        if marker == EMPTY_SAVE {
+            git(&["commit", "--allow-empty", "-m", "Unchanged notebook"]);
+        } else if marker == IGNORE_SAVE {
+            std::fs::write(project.join(".gitignore"), ".local/\n.cache/\n").unwrap();
+            git(&["commit", "-m", "Only ignore rules", "--", ".gitignore"]);
+        } else {
+            let output = rustix::fs::open(
+                project.join("chapter.txt"),
+                flags
+                    | rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .unwrap();
+            let mut output = std::fs::File::from(output);
+            output.write_all(expected).unwrap();
+            output.sync_all().unwrap();
+            if version == 2 {
+                git(&["add", "--", "chapter.txt"]);
+                git(&["commit", "-m", "Save synthetic chapter"]);
+            }
+        }
     } else if marker == LINGERING {
         std::fs::File::create_new(project.join("unexpected-reopen")).unwrap();
         std::process::exit(7);
@@ -112,9 +161,47 @@ fn main() {
     assert_eq!(result, 7 * 7);
     let mut generation = Sha256::new();
     generation.update(b"devcoordinator2-project-v1\0");
-    let mut files = vec![("chapter.txt", bytes), ("notebook.txt", read())];
+    let mut files = vec![
+        ("chapter.txt".to_owned(), bytes),
+        ("notebook.txt".to_owned(), read()),
+    ];
+    if version == 2 {
+        // Read actual committed data independently in each fresh editor.
+        assert_eq!(git(&["show", "HEAD:chapter.txt"]), expected);
+        if marker == CHANGE_WORKSPACE && phase == "open" {
+            std::fs::write(
+                project.join(".git/editor-workspace.json"),
+                b"{\"schema\":2}",
+            )
+            .unwrap();
+        }
+        if marker == CHANGE_BRANCH && phase == "cold_open" {
+            git(&["branch", "-m", "other"]);
+        }
+        files = git(&["ls-files", "-z"])
+            .split(|b| *b == 0)
+            .filter(|n| !n.is_empty())
+            .map(|path| {
+                let name = std::str::from_utf8(path).unwrap();
+                (name.to_owned(), std::fs::read(project.join(name)).unwrap())
+            })
+            .collect();
+        for dir in [".local", ".cache"] {
+            std::fs::create_dir_all(project.join(dir)).unwrap();
+        }
+        std::fs::write(
+            project.join(".local/session.log"),
+            format!("runtime-session {phase}"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".cache/layout.bin"),
+            request["challenge"].as_str().unwrap(),
+        )
+        .unwrap();
+    }
     if marker == LINGERING {
-        files.push(("ready", Vec::new()));
+        files.push(("ready".to_owned(), Vec::new()));
     }
     for (name, data) in files {
         generation.update((name.len() as u32).to_be_bytes());
@@ -123,15 +210,26 @@ fn main() {
         generation.update(data);
     }
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let generation = hex(&generation.finalize());
+    let design = generation.finalize();
+    let generation = if version == 1 {
+        hex(&design)
+    } else {
+        let revision = git(&["rev-parse", "HEAD"]);
+        let mut hash = Sha256::new();
+        hash.update(b"devcoordinator2-project-v2\0");
+        hash.update(std::str::from_utf8(&revision).unwrap().trim().as_bytes());
+        hash.update([0]);
+        hash.update(design);
+        hex(&hash.finalize())
+    };
     let challenge = request["challenge"].as_str().unwrap();
     let answer = Sha256::digest(format!(
-        "devcoordinator2-open-v1\0{phase}\0{challenge}{generation}"
+        "devcoordinator2-open-v{version}\0{phase}\0{challenge}{generation}"
     ));
     println!(
         "{}",
         json!({
-            "version":1,"phase":phase,"pid":std::process::id(),
+            "version":version,"phase":phase,"pid":std::process::id(),
             "generation_sha256":generation, "response_sha256":hex(&answer)
         })
     );

@@ -2,6 +2,7 @@
 use super::*;
 use devcoordinator2_control::deployment_state::DeploymentStore;
 use std::os::fd::AsRawFd;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "project_runtime/legacy.rs"]
 mod legacy;
@@ -14,6 +15,13 @@ pub(super) struct Runtime {
     lookup: PathBuf,
     unit: String,
     fragment: PathBuf,
+}
+
+#[derive(PartialEq)]
+struct MountPin {
+    mount: String,
+    backing: (u64, u64),
+    fragment: (u64, u64, i64, i64),
 }
 
 fn identity(path: &Path) -> Result<(u64, u64), String> {
@@ -97,14 +105,7 @@ impl Runtime {
         Ok(mount_id(&self.native)? != mount_id(parent)?)
     }
 
-    // Only undo the mount for this fresh, marker-owned world if a check failed
-    // before deployment.remove. Never operate on a pre-existing or changed unit.
-    pub(super) fn cleanup(&self, base: &Path) -> Result<(), String> {
-        let linked = self.links().iter().any(|p| !absent(p));
-        let mounted = self.mounted()?;
-        if !linked && !mounted {
-            return Ok(());
-        }
+    fn check_owner(&self, base: &Path) -> Result<(), String> {
         ensure!(
             fs::read(base.join(OWNERSHIP_MARKER)).is_ok_and(|b| b == b"schema=1\n")
                 && self
@@ -116,6 +117,145 @@ impl Runtime {
                     .all(|p| absent(p) || p.canonicalize().is_ok_and(|x| x == self.fragment)),
             "fixture mount unit ownership changed"
         );
+        Ok(())
+    }
+
+    // Pin the unit metadata without reading a legacy fixture's original unit body.
+    fn mount_pin(&self, base: &Path) -> Result<MountPin, String> {
+        self.check_owner(base)?;
+        let st = fs::symlink_metadata(&self.fragment).map_err(|e| e.to_string())?;
+        let backing = identity(&self.backing)?;
+        ensure!(
+            st.is_file()
+                && st.uid() == 0
+                && self
+                    .fragment
+                    .canonicalize()
+                    .is_ok_and(|p| p == self.fragment)
+                && self.native.canonicalize().is_ok_and(|p| p == self.native)
+                && self.backing.canonicalize().is_ok_and(|p| p == self.backing)
+                && self.mounted()?
+                && identity(&self.native)? == backing,
+            "fixture mount or backing changed"
+        );
+        Ok(MountPin {
+            mount: mount_id(&self.native)?,
+            backing,
+            fragment: (st.dev(), st.ino(), st.ctime(), st.ctime_nsec()),
+        })
+    }
+
+    // Only the harness interrupts a binding this way, after stopping the deployment.
+    // A real open descriptor in the contention case must provoke the first failure.
+    fn interrupt(&self, base: &Path, reader: Option<File>) -> Result<(), String> {
+        self.check_mount()?;
+        let pin = self.mount_pin(base)?;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let result = run_status("systemctl", &["disable", "--now", &self.unit]);
+        let held = reader.is_some();
+        drop(reader);
+        if let Err(first) = result {
+            self.stop_busy_mount(base, pin, since)
+                .map_err(|e| format!("{first}; {e}"))?;
+        } else {
+            ensure!(!held, "busy fixture did not block unmount");
+        }
+        ensure!(
+            self.links().iter().all(|p| absent(p)) && !self.mounted()?,
+            "fixture mount or links remain"
+        );
+        Ok(())
+    }
+
+    fn busy_stops(&self, since: Duration, count: usize) -> Result<Vec<Value>, String> {
+        let journal = command_stdout(
+            "journalctl",
+            &[
+                "--boot",
+                "--quiet",
+                "--no-pager",
+                "--output=json",
+                &format!("--lines={}", count * 4),
+                &format!("--since=@{}.{:06}", since.as_secs(), since.subsec_micros()),
+                "_UID=0",
+                &format!("_SYSTEMD_UNIT={}", self.unit),
+                "+",
+                "_UID=0",
+                "_PID=1",
+                &format!("UNIT={}", self.unit),
+            ],
+        )?;
+        let events: Vec<Value> = journal
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .map_err(|_| "invalid mount journal")?;
+        ensure!(
+            events.len() == 4 * count && events.chunks_exact(4).all(|stop| self.busy_stop(stop)),
+            "no fresh busy unmount for this fixture"
+        );
+        Ok(events)
+    }
+
+    fn busy_stop(&self, events: &[Value]) -> bool {
+        let [start, message, exit, failure] = events else {
+            return false;
+        };
+        // A short-lived umount can exit before the journal reads its process
+        // name. Require its exact root service stream and the matching stop
+        // and failure from PID 1, all for this invocation. Never accept a
+        // conflicting process name or a message from another mount.
+        let invocation = &message["_SYSTEMD_INVOCATION_ID"];
+        invocation
+            .as_str()
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && message["_UID"] == "0"
+            && message["_SYSTEMD_UNIT"] == self.unit
+            && message["_TRANSPORT"] == "stdout"
+            && message["SYSLOG_IDENTIFIER"] == "umount"
+            && message.get("_COMM").is_none_or(|name| name == "umount")
+            && message["MESSAGE"] == format!("umount: {}: target is busy.", self.native.display())
+            && [start, exit, failure].iter().all(|entry| {
+                entry["_PID"] == "1"
+                    && entry["_UID"] == "0"
+                    && entry["UNIT"] == self.unit
+                    && &entry["INVOCATION_ID"] == invocation
+            })
+            && start["JOB_TYPE"] == "stop"
+            && start.get("JOB_RESULT").is_none()
+            && exit["EXIT_CODE"] == "exited"
+            && exit["EXIT_STATUS"] == "32"
+            && failure["JOB_TYPE"] == "stop"
+            && failure["JOB_RESULT"] == "failed"
+    }
+
+    fn check_disabled(&self, base: &Path, pin: &MountPin) -> Result<(), String> {
+        ensure!(
+            self.links().iter().all(|p| absent(p)) && self.mount_pin(base)? == *pin,
+            "fixture changed after busy unmount"
+        );
+        Ok(())
+    }
+
+    fn stop_busy_mount(&self, base: &Path, pin: MountPin, since: Duration) -> Result<(), String> {
+        self.busy_stops(since, 1)?;
+        // Give a transient reader one chance to exit. Never force or lazily detach.
+        thread::sleep(Duration::from_secs(1));
+        self.check_disabled(base, &pin)?;
+        run_status("systemctl", &["stop", &self.unit])
+    }
+
+    // Only undo the mount for this fresh, marker-owned world if a check failed
+    // before deployment.remove. Never operate on a pre-existing or changed unit.
+    pub(super) fn cleanup(&self, base: &Path) -> Result<(), String> {
+        let linked = self.links().iter().any(|p| !absent(p));
+        let mounted = self.mounted()?;
+        if !linked && !mounted {
+            return Ok(());
+        }
+        self.check_owner(base)?;
         if mounted {
             ensure!(
                 self.native.canonicalize().is_ok_and(|p| p == self.native)
@@ -377,6 +517,15 @@ pub(super) fn legacy_stateless_process_retirement(world: &mut World) -> Result<(
 }
 
 pub(super) fn managed_deployment_runtime(world: &mut World) -> Result<(), String> {
+    runtime_interruption(world, false)
+}
+
+pub(super) fn managed_deployment_runtime_busy_mount(world: &mut World) -> Result<(), String> {
+    start_cross_mount(world)?;
+    runtime_interruption(world, true)
+}
+
+fn runtime_interruption(world: &mut World, hold_mount: bool) -> Result<(), String> {
     let projects = world.state.join("projects");
     let project = projects.join(SLUG);
     fs::create_dir_all(&project).map_err(|e| e.to_string())?;
@@ -466,11 +615,12 @@ health={{path="/healthz",timeout_seconds=30}}
     // while unmounted must never be covered, even on a manual restart.
     let by_id = json!({"deployment_id":id});
     data(&world.call("deployment.stop", by_id.clone())?)?;
-    run_status("systemctl", &["disable", "--now", &rt.unit])?;
-    ensure!(
-        !rt.mounted()? && rt.links().iter().all(|p| absent(p)),
-        "fixture binding is still active"
-    );
+    // Keep an actual directory descriptor open through the first unmount.
+    let reader = hold_mount
+        .then(|| File::open(&rt.native))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    rt.interrupt(&world.base, reader)?;
     let unexpected = rt.native.join("unrelated");
     fs::write(&unexpected, b"preserve").map_err(|e| e.to_string())?;
     let conflict = world.call("deployment.start", by_id.clone())?;
@@ -486,7 +636,7 @@ health={{path="/healthz",timeout_seconds=30}}
         "restart concealed native data"
     );
     fs::remove_file(unexpected).map_err(|e| e.to_string())?;
-    let resumed = world.call("deployment.start", by_id)?;
+    let resumed = world.call("deployment.start", by_id.clone())?;
     let resumed = data(&resumed)?;
     ensure!(rt.check_mount()? == inode, "retry replaced the backing");
     check_generation(world, &rt.native, resumed, "v1", "gen-1")?;
@@ -494,6 +644,15 @@ health={{path="/healthz",timeout_seconds=30}}
         check_storage_mounts(world)? == storage_mounts,
         "service runtime mounts changed before removal"
     );
+    if hold_mount {
+        data(&world.call("deployment.stop", by_id.clone())?)?;
+        rt.check_persistent_reader(&world.base)?;
+        data(&world.call("deployment.start", by_id)?)?;
+        ensure!(
+            rt.check_mount()? == inode,
+            "busy interruption replaced backing"
+        );
+    }
     let removed = world.call(
         "deployment.remove",
         json!({"deployment_id":id,"delete_data":true}),
@@ -502,6 +661,52 @@ health={{path="/healthz",timeout_seconds=30}}
     rt.check_absent()?;
     check_git_removal(world)?;
     check_lookup_conflict(world, rt, &project, target)
+}
+
+impl Runtime {
+    fn check_persistent_reader(&self, base: &Path) -> Result<(), String> {
+        let reader = File::open(&self.native).map_err(|e| e.to_string())?;
+        let mut pin = self.mount_pin(base)?;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        ensure!(
+            self.interrupt(base, None).is_err(),
+            "a persistent reader did not block the interruption"
+        );
+        let mut stops = self.busy_stops(since, 2)?;
+        // Replay the real retry with the optional process observation
+        // absent, then challenge the service identity and exit status.
+        let retry = &mut stops[4..];
+        retry[1]
+            .as_object_mut()
+            .ok_or("missing process event")?
+            .remove("_COMM");
+        ensure!(self.busy_stop(retry), "short-lived unmount was rejected");
+        retry[1]["_COMM"] = json!("other");
+        ensure!(!self.busy_stop(retry), "unrelated process accepted");
+        retry[1]["_COMM"] = json!("umount");
+        retry[2]["EXIT_STATUS"] = json!("1");
+        ensure!(!self.busy_stop(retry), "unrelated failure accepted");
+        retry[2]["EXIT_STATUS"] = json!("32");
+        retry[3]["UNIT"] = json!("other.mount");
+        ensure!(!self.busy_stop(retry), "another unit's failure accepted");
+        self.check_disabled(base, &pin)?;
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        ensure!(
+            self.busy_stops(after, 1).is_err(),
+            "stale busy evidence accepted"
+        );
+        pin.mount = mount_id(&self.backing)?;
+        ensure!(
+            self.check_disabled(base, &pin).is_err(),
+            "different mount ID accepted"
+        );
+        drop(reader);
+        self.cleanup(base)
+    }
 }
 
 fn check_lookup_conflict(
