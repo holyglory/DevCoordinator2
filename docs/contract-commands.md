@@ -1219,7 +1219,8 @@ issue commands. The existing `/start` and `/stop` commands manage links.
 An administrator may explicitly send text to another bot-accessible chat
 with `agent.runtime.telegram.send` without granting it command privileges.
 
-The agent reviews subscribed events before delivery. Repeated test failures
+The installation agent receives diagnostic events even without a Telegram
+subscription. Filters continue to apply. Repeated test failures
 can share one explanation. The agent can keep routine checks quiet. Full
 release or pre-merge failures and important operational notices still
 reach subscribers. A plain-language fallback covers an unavailable agent.
@@ -1230,7 +1231,64 @@ which events it may act on and which results to report. After an interrupted
 turn, verify the effects before resending. The daemon never automatically
 repeats an instruction that could already have changed the host.
 
-Events: deployment apply/failure/rollback/start/stop/restart/remove,
+### Reading the Telegram agent inbox during a turn
+
+The provider gets the incoming item automatically when idle. One provider
+turn runs at a time. While busy the same agent can use
+`devcoordinator2 agent-inbox` to see additional unread messages, diagnostics
+and invited Agent hub deliveries. Use `--params-file -` to pass JSON on
+standard input. This private CLI uses a local socket bound to that turn
+and the configured execution account. No bot token or provider credentials
+are needed. The channel closes when the provider exits.
+
+Listing leaves everything unread. Follow non-null `after_message`,
+`after_diagnostic` and `after_hub` cursors with `{"op":"list"}` and the
+returned fields. Omit unused cursor fields. For example, to read item 12
+and acknowledge it with a private reply, the agent can run these calls.
+
+```sh
+devcoordinator2 agent-inbox --params-file - <<'JSON'
+{"op":"open","id":12}
+JSON
+devcoordinator2 agent-inbox --params-file - <<'JSON'
+{"op":"act","id":12,"action":{"mark_read":true,"reply":"I’ll check the build."}}
+JSON
+```
+
+- Open gives the exact message, context and downloaded media until the
+  item is marked read or the turn ends.
+  Only acknowledge an item after reading it. Unacknowledged items go to the
+  agent normally when it becomes idle. The current message is already
+  claimed. Omit its ID in `act`. The provider can return `NO_REPLY` to
+  finish quietly. An explicit reply through the tool also suppresses the
+  automatic final response.
+- Add `"forward":true` to an action to send the user's exact words to the
+  publishing Codex chat or the invited room verified from Telegram Reply.
+  For a design, optional `select` is an array of displayed positions.
+  `media_summary` may describe the attached media when forwarding a design.
+  The service validates the chosen action and the target. It never interprets
+  the sender’s words as a command to forward or select.
+- A forwarding action waits up to two seconds for a design receipt.
+  `{"op":"receipt"}` checks again. Include `id` to check a different
+  design message handled during this turn. A queued send has
+  yet to reach the sender process. A send awaiting confirmation may already
+  have arrived. Accepted means the exact Codex chat received the message.
+  Posted means a room message was recorded. Neither result proves completion.
+- `{"op":"diagnostic","id":1,"version":"value from list"}` acknowledges
+  the facts the agent saw. Read the updated item if a test group changed.
+  Add `"decision":{"decision":"notify","summary":"…","next_step":"…"}`
+  to provide subscribers with an explanation. Essential alerts retain their
+  original authorized destinations and fallback deadlines. A fallback send
+  leaves the diagnostic available to the installation agent until read.
+- `{"op":"hub","id":"delivery id","forward":true}` forwards an invited
+  room delivery to authorized owner chats. Use false to acknowledge it
+  without sending it. If the current room message is still open, the agent's
+  final text goes to the same administrators. `NO_REPLY` marks it read
+  quietly. Each delivery retains its own room binding.
+
+### Subscriber events
+
+Events include deployment apply/failure/rollback/start/stop/restart/remove,
 component failure, preview expiry, test failure/timeout/supersession/
 interruption (successful tests are silent), alert open/recover, new
 unmanaged/orphaned container, daemon start, bug open/close, user and grant

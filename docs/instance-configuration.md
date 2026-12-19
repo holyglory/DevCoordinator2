@@ -382,6 +382,22 @@ daemon uses existing capability and Codex usage bindings and looks for
 Antigravity with provider `antigravity` and the absolute path to `agy`.
 Use the same account for all providers you want to switch between in Console.
 
+The default `working_directory` value `/` selects
+`$HOME/.devcoordinator2/telegram-agent` under the configured provider home.
+The agent starts there on each turn and receives the effective absolute path
+in `DEVCOORDINATOR2_AGENT_WORKSPACE`. It can keep durable preferences and
+working knowledge in `MEMORY.md`. These notes survive restarts and provider
+switches when the account and home stay the same. Keep credentials, raw chat
+history and downloaded media out of this file.
+
+The daemon creates missing directories as the provider account. The automatic
+workspace must belong to that account and have mode 0700. Use a private,
+single-link regular file owned by the account for `MEMORY.md` (mode 0600).
+Symbolic links or unsafe ownership stop automatic setup. The daemon leaves
+existing files and permissions intact. An explicitly configured absolute
+directory other than `/` remains in use as supplied. Choose one dedicated to
+the agent and protect it and its notes with the same permissions.
+
 ## Codex usage sources
 
 The source policy is a root-owned mode-0600 regular non-symlink file. Each

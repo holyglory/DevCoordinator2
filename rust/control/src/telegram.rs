@@ -32,6 +32,7 @@ use crate::config::Config;
 use crate::database::{Database, DatabaseError, Row, Transaction};
 use crate::platform::{Clock, HostClock, HostRandom, RandomSource};
 
+pub(crate) mod inbox;
 mod notifications;
 pub use notifications::route_event;
 mod recipients;
@@ -468,6 +469,7 @@ struct TelegramInner {
     status: Mutex<RuntimeStatus>,
     delivery_wake: Arc<Notify>,
     sketch_wake: Arc<Notify>,
+    sketch_receipts: tokio::sync::broadcast::Sender<i64>,
     agent_wake: Arc<Notify>,
 }
 
@@ -522,6 +524,7 @@ impl TelegramService {
                 }),
                 delivery_wake: Arc::new(Notify::new()),
                 sketch_wake: Arc::new(Notify::new()),
+                sketch_receipts: tokio::sync::broadcast::channel(16).0,
                 agent_wake: Arc::new(Notify::new()),
             }),
         }
@@ -788,6 +791,10 @@ impl TelegramService {
         self.inner.agent_wake.clone()
     }
 
+    pub fn sketch_receipts(&self) -> tokio::sync::broadcast::Sender<i64> {
+        self.inner.sketch_receipts.clone()
+    }
+
     pub fn sketch_signal(&self) -> Arc<Notify> {
         self.inner.sketch_wake.clone()
     }
@@ -891,36 +898,52 @@ impl TelegramService {
         }).map_err(database_error)
     }
 
-    pub fn enqueue_hub_relay(
+    fn enqueue_hub_relay(
         &self,
         relay_id: &str,
         delivery: &devcoordinator2_api::agent_hub::Delivery,
         chats: &[i64],
-    ) -> Result<(), ProtocolError> {
+        summary: Option<&str>,
+        authorize: impl FnOnce(&Transaction<'_>) -> Result<(), DatabaseError> + Send,
+    ) -> Result<usize, ProtocolError> {
         let sender = &delivery.message.sender;
         let text = format!(
             "[Agent {} | project {} | room {}]\n{}",
             sender.display_name,
             sender.repository_label.as_deref().unwrap_or("unassigned"),
             delivery.message.room_id,
-            delivery.message.body
+            summary.unwrap_or(&delivery.message.body)
         );
         let now = timestamp(self.inner.clock.now_utc())?;
-        self.inner.database.transaction(|tx|{
+        let queued=self.inner.database.transaction(|tx|{
+            authorize(tx)?;
             let changed=tx.execute("UPDATE agent_hub_deliveries SET acknowledged_at=$1 WHERE delivery_id=$2 AND recipient_agent_id=$3 AND acknowledged_at IS NULL
                 AND EXISTS (SELECT 1 FROM agent_hub_room_members rm JOIN agent_hub_rooms r ON rm.room_id=r.room_id WHERE rm.agent_id=$3 AND r.room_id=$4 AND r.space='private' AND r.archived_at IS NULL)",
                 crate::database::params![now,delivery.delivery_id,relay_id,delivery.message.room_id])?;
-            if changed==0 {return Ok(())}
+            if changed==0 {return Err(inbox::changed().into())}
+            let mut count=0;
             for chat in chats {
+                if tx.query_row("SELECT 1 FROM telegram_sketch_owners WHERE chat_id=$1 FOR SHARE",[chat],|_|Ok(())).optional()?.is_none(){continue;}
+                count+=1;
                 let id = queue_text(tx,*chat,&text,&now)?;
                 tx.execute("INSERT INTO telegram_agent_routes(outbox_id,chat_id,room_id) VALUES($1,$2,$3)",
                     crate::database::params![id, *chat, delivery.message.room_id])?;
             }
             tx.execute("DELETE FROM telegram_agent_routes WHERE outbox_id IN (SELECT outbox_id FROM telegram_agent_routes ORDER BY outbox_id DESC OFFSET $1)",[AGENT_INBOX_MAX_ROWS])?;
-            Ok(())
+            if count==0 && !chats.is_empty(){return Err(inbox::changed().into())}
+            Ok(count)
         }).map_err(database_error)?;
         self.inner.delivery_wake.notify_one();
-        Ok(())
+        Ok(queued)
+    }
+
+    pub(crate) fn claim_hub(&self, revision: u32, key: &str) -> Result<bool, ProtocolError> {
+        let now = timestamp(self.inner.clock.now_utc())?;
+        self.inner.database.transaction(|tx|{
+            Ok(tx.execute("UPDATE agent_runtime_session SET status='running',active_request_id=$1,last_error=NULL,updated_at=$2
+                WHERE singleton=1 AND active_request_id IS NULL AND EXISTS (SELECT 1 FROM agent_runtime_settings WHERE enabled AND revision=$3)",
+                crate::database::params![key,now,revision])?==1)
+        }).map_err(database_error)
     }
 
     // Claim a turn before starting a provider. Interrupted instructions may
@@ -1797,6 +1820,69 @@ mod tests {
     mod alerts;
     mod design;
 
+    // The test provider invokes the real inbox client in a child process.
+    // No ambient daemon, credentials or Telegram connection is used.
+    fn attach_inbox_client(home: &Path) {
+        symlink(std::env::current_exe().unwrap(), home.join("inbox-cli")).unwrap();
+    }
+    #[test]
+    fn provider_inbox_request() {
+        if std::env::var_os("DEVCOORDINATOR2_TEST_INBOX_CHILD").is_none() {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let request = |v: Value| rt.block_on(crate::agent_runtime::channel::request(v));
+        let input = fs::read_to_string(home.join("prompt")).unwrap();
+        let mut results = vec![];
+        if input.contains("A private Agent hub room sent a message") {
+            let item: Value = serde_json::from_str(input.lines().last().unwrap()).unwrap();
+            if item["message"] == "second" {
+                // Leave this one for the provider's final text to relay.
+                return;
+            }
+            let receipt = request(json!({"op":"hub","id":item["id"],"forward":true})).unwrap();
+            assert_eq!(receipt["queued"], 1);
+        } else if home.join("relay").is_file() {
+            let receipt = request(json!({"op":"act","action":{"forward":true}})).unwrap();
+            assert_eq!(receipt["delivery"]["state"], "posted");
+        } else if home.join("busy").is_file() {
+            let list = request(json!({})).unwrap();
+            assert_eq!(list["messages"].as_array().unwrap().len(), 2);
+            let id = &list["messages"][0]["id"];
+            let opened = request(json!({"op":"open","id":id})).unwrap();
+            assert_eq!(opened["user"]["caption"], "Read now");
+            let path = opened["user"]["attachments"][0]["path"].as_str().unwrap();
+            assert!(Path::new(path).is_file());
+            fs::write(home.join("media-path"), path).unwrap();
+            let read = request(
+                json!({"op":"act","id":id,"action":{"mark_read":true,"reply":"Caught up."}}),
+            )
+            .unwrap();
+            assert_eq!(read["read"], true);
+            assert!(request(json!({"op":"act","id":id,"action":{"mark_read":true}})).is_err());
+            let item = &list["diagnostics"][0];
+            assert_eq!(item["kind"], "alert.opened");
+            let read =
+                request(json!({"op":"diagnostic","id":item["id"],"version":item["version"]}))
+                    .unwrap();
+            assert_eq!(read["read"], true);
+            let remaining = request(json!({})).unwrap();
+            assert_eq!(remaining["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(remaining["diagnostics"], json!([]));
+            fs::write(home.join("caught-up"), "ok").unwrap();
+        } else if let Ok(data) = fs::read(home.join("actions")) {
+            for action in serde_json::from_slice::<Vec<Value>>(&data).unwrap() {
+                let result = request(action);
+                results.push(result.unwrap_or_else(|_| json!({"error":true})));
+            }
+        }
+        fs::write(home.join("results"), json!(results).to_string()).unwrap();
+    }
+
     #[derive(Default)]
     struct FakeHttpState {
         updates: Vec<Value>,
@@ -2336,10 +2422,21 @@ mod tests {
             return;
         } // Direct provider fixtures require an unprivileged test process.
         let script = world._temporary.path().join("provider");
+        attach_inbox_client(world._temporary.path());
         fs::write(&script,r#"#!/bin/sh
 set -eu
+umask 077
 test "$DEVCOORDINATOR2_SOCKET" = /tmp/fake-coordinator.sock
-cat >> "$HOME/input"
+test "$PWD" = "$DEVCOORDINATOR2_AGENT_WORKSPACE"
+test "$PWD" = "$HOME/.devcoordinator2/telegram-agent"
+cat > "$HOME/prompt"
+cat "$HOME/prompt" >> "$HOME/input"
+if test -f "$HOME/ran"; then
+    grep -q 'brief answers' MEMORY.md
+else
+    echo 'brief answers' > MEMORY.md
+fi
+DEVCOORDINATOR2_TEST_INBOX_CHILD=1 "$HOME/inbox-cli" --exact telegram::tests::provider_inbox_request --nocapture > "$HOME/tool-log" 2>&1
 if test -f "$HOME/ran"; then
   case " $* " in *" resume thread-1 "*) ;; *) exit 8 ;; esac
 fi
@@ -2347,7 +2444,7 @@ echo run >> "$HOME/ran"
 echo '{"type":"thread.started","thread_id":"thread-1"}'
 echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"private"}}'
 if test -f "$HOME/relay"; then
-    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"action\":\"relay\"}"}}'
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Posted your reply to the Agent hub room."}}'
 elif test -f "$HOME/notice"; then
     cat "$HOME/notice"
 else
@@ -2473,6 +2570,8 @@ echo '{"type":"turn.completed"}'
                 .unwrap()
                 .contains("Release chat | project Project")
         );
+        assert!(sent[2]["text"].as_str().unwrap().ends_with("\nfirst"));
+        assert!(sent[3]["text"].as_str().unwrap().ends_with("\nconfirmed"));
         inbound(2, "reply to first", Some(3));
         fs::write(world._temporary.path().join("relay"), "").unwrap();
         // Old inbox entries may have been stored before group routing was
@@ -2495,7 +2594,7 @@ echo '{"type":"turn.completed"}'
         assert!(step(&runtime));
         fs::remove_file(world._temporary.path().join("relay")).unwrap();
         let transcript = fs::read_to_string(world._temporary.path().join("input")).unwrap();
-        assert!(transcript.contains("Private Agent hub reply"));
+        assert!(transcript.contains("hub_room"));
         assert!(transcript.contains("reply to first"));
         assert!(step(&runtime));
         assert!(step(&runtime));
@@ -2520,15 +2619,23 @@ echo '{"type":"turn.completed"}'
                 .body
                 .ends_with("reply to first")
         );
-        assert_eq!(deliver(), 1);
-        assert_eq!(world.http.sent()[4]["text"], "confirmed");
+        let transcript = fs::read_to_string(world._temporary.path().join("input")).unwrap();
+        assert!(transcript.contains(r#""state":"posted""#));
+        assert!(transcript.contains(r#""room":"first""#));
+        assert!(!transcript.contains(r#""room":"second""#));
+        assert_eq!(deliver(), 2);
+        assert_eq!(
+            world.http.sent()[4]["text"],
+            "Posted your reply to the Agent hub room."
+        );
+        assert_eq!(world.http.sent()[5]["text"], "confirmed");
         let invocations = || {
             fs::read_to_string(world._temporary.path().join("ran"))
                 .unwrap()
                 .lines()
                 .count()
         };
-        assert_eq!(invocations(), 3);
+        assert_eq!(invocations(), 2 + 3);
         world
             .service
             .subscribe(World::subscription(77, "server"))
@@ -2549,7 +2656,7 @@ echo '{"type":"turn.completed"}'
         assert_eq!(world.service.enqueue_event(&alert).unwrap(), 1);
         assert_eq!(deliver(), 0);
         assert!(step(&runtime));
-        assert_eq!(invocations(), 4);
+        assert_eq!(invocations(), 2 + 4);
         assert_eq!(deliver(), 1);
         let shown = world.http.sent().last().unwrap()["text"]
             .as_str()
@@ -2573,7 +2680,7 @@ echo '{"type":"turn.completed"}'
         respond(json!({"decision":"quiet"}));
         world.clock.advance(46);
         assert!(step(&agent(new_state())));
-        assert_eq!(invocations(), 5);
+        assert_eq!(invocations(), 2 + 5);
         assert_eq!(deliver(), 0);
         assert_eq!(world.outbox_count(), 0);
         let input = fs::read_to_string(world._temporary.path().join("input")).unwrap();
@@ -2606,7 +2713,7 @@ echo '{"type":"turn.completed"}'
             json!({"decision":"notify","summary":"The release check still needs attention.","next_step":"Review the failed type check before publishing."}),
         );
         assert!(step(&runtime));
-        assert_eq!(invocations(), 6);
+        assert_eq!(invocations(), 2 + 6);
         assert_eq!(deliver(), 1);
         let sent = world.http.sent().pop().unwrap();
         assert_eq!(sent["chat_id"], 77);
@@ -2619,7 +2726,7 @@ echo '{"type":"turn.completed"}'
         assert_eq!(deliver(), 0);
         let mut updated = state.settings().unwrap();
         updated.event_filters.push("alert.opened".into());
-        let saved = state.save_settings(updated, "admin").unwrap();
+        state.save_settings(updated, "admin").unwrap();
         assert_eq!(world.service.enqueue_event(&alert).unwrap(), 1);
         assert!(!step(&runtime));
         assert_eq!(deliver(), 1);
@@ -2629,7 +2736,50 @@ echo '{"type":"turn.completed"}'
                 .unwrap()
                 .contains("free space")
         );
-        inbound(4, "interrupted command", None);
+        // While the single provider is busy, inspect two later messages
+        // and a diagnostic. Only the unread message gets another turn.
+        fs::remove_file(&notice).unwrap();
+        let mut settings = state.settings().unwrap();
+        settings.event_filters.clear();
+        let saved = state.save_settings(settings, "admin").unwrap();
+        let home = world._temporary.path();
+        fs::write(home.join("busy"), "").unwrap();
+        inbound(4, "handle pending", None);
+        world.http.push_update(json!({"update_id":5,"message":{
+            "message_id":5,"chat":{"type":"private","id":77},"from":{"id":77},
+            "caption":"Read now","photo":[{"file_id":"attachment-5"}]
+        }}));
+        assert_eq!(rt.block_on(world.service.poll_once()).unwrap(), 1);
+        inbound(6, "handle later", None);
+        world.service.enqueue_event(&alert).unwrap();
+        assert!(step(&runtime));
+        assert!(
+            home.join("caught-up").is_file(),
+            "{}",
+            fs::read_to_string(home.join("tool-log")).unwrap()
+        );
+        fs::remove_file(home.join("busy")).unwrap();
+        assert!(!Path::new(&fs::read_to_string(home.join("media-path")).unwrap()).exists());
+        assert_eq!(world.service.agent_messages(10).unwrap().len(), 1);
+        assert!(step(&agent(new_state())));
+        assert!(
+            fs::read_to_string(home.join("prompt"))
+                .unwrap()
+                .contains("handle later")
+        );
+        assert!(!step(&runtime));
+        assert_eq!(invocations(), 10);
+        assert_eq!(deliver(), 4); // two final replies, private response and essential subscriber alert
+        assert_eq!(
+            world
+                .http
+                .sent()
+                .iter()
+                .filter(|v| v["text"] == "Caught up.")
+                .count(),
+            1
+        );
+        inbound(7, "interrupted command", None);
         let pending = world.service.agent_messages(1).unwrap().remove(0);
         assert!(
             world
@@ -2639,7 +2789,7 @@ echo '{"type":"turn.completed"}'
         );
         assert!(step(&agent(new_state())));
         assert!(!step(&runtime));
-        assert_eq!(invocations(), 6);
+        assert_eq!(invocations(), 10);
         assert_eq!(
             state.session().unwrap().provider_session_id.as_deref(),
             Some("thread-1")

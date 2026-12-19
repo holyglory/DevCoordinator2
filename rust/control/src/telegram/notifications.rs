@@ -1,5 +1,5 @@
-//! Each subscriber gets one durable outbox message. Until the agent reviews
-//! it, the plain factual wording also serves as a time-bounded fallback.
+//! The installation agent has its own unread diagnostics. Each subscriber
+//! gets a separate, time-bounded fallback in the outbox.
 use super::*;
 use crate::database::params;
 use sha2::{Digest, Sha256};
@@ -377,7 +377,7 @@ impl TelegramService {
             return Ok(0);
         }
         let routed = route_event(event);
-        let Some(text) = routed.text.filter(|_| !routed.scopes.is_empty()) else {
+        let Some(text) = routed.text else {
             return Ok(0);
         };
         let now_value = self.inner.clock.now_utc();
@@ -392,7 +392,7 @@ impl TelegramService {
         let ready = now_value + Duration::seconds(if group { GROUP_SECONDS } else { 0 });
         let ready_at = timestamp(ready)?;
         let deadline = timestamp(ready + Duration::seconds(REVIEW_SECONDS))?;
-        let count = self.inner.database.transaction(|tx| {
+        let (count, review) = self.inner.database.transaction(|tx| {
             let mut statement = tx.prepare(
                 "SELECT chat_id,jsonb_agg(binding ORDER BY scope)::text FROM telegram_notification_subscribers
                  WHERE jsonb_exists($1::jsonb,scope) GROUP BY chat_id ORDER BY chat_id")?;
@@ -401,18 +401,18 @@ impl TelegramService {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            if audience.is_empty() {
-                return Ok(0);
-            }
             let count = audience.len() as u32;
             let review = review_enabled(tx, &event.kind)?;
+            if count == 0 && !review {
+                return Ok((0, false));
+            }
             let repo = field(event, "repository_id");
             let key = group.then(|| {
                 let key = json!([repo, field(event, "worktree_id"), field(event, "tier"), can_quiet, review, audience]);
                 upper_hex(&Sha256::digest(key.to_string().as_bytes()))
             });
             if let Some(key) = &key && append_batch(tx, key, &now, event)? {
-                return Ok(count);
+                return Ok((count, review));
             }
             let project = tx.query_row(
                 "SELECT display_name FROM repositories WHERE repository_id=$1",
@@ -434,10 +434,12 @@ impl TelegramService {
                 tx.execute("UPDATE telegram_outbox SET notification_id=$1,next_attempt_at=$2,subscriber_bindings=$3::jsonb
                     WHERE message_id=$4", params![id, due, bindings, outbox])?;
             }
-            Ok(count)
+            Ok((count, review))
         }).map_err(database_error)?;
-        if count > 0 {
+        if review {
             self.inner.agent_wake.notify_one();
+        }
+        if count > 0 {
             self.inner.delivery_wake.notify_one();
         }
         Ok(count)
@@ -446,12 +448,10 @@ impl TelegramService {
     pub(crate) fn next_notification(&self) -> Result<Option<(i64, String, String)>, ProtocolError> {
         let now = timestamp(self.inner.clock.now_utc())?;
         self.inner.database.read(|db| {
-            db.query_row("SELECT n.notification_id,n.kind,n.body FROM agent_runtime_notifications n
-                WHERE n.ask_agent AND NOT n.claimed AND n.ready_at<=$1 AND EXISTS(
-                    SELECT 1 FROM telegram_outbox o JOIN telegram_notification_subscribers s ON s.chat_id=o.chat_id
-                    WHERE o.notification_id=n.notification_id AND o.next_attempt_at>$1
-                      AND o.subscriber_bindings @> jsonb_build_array(s.binding))
-                ORDER BY n.batch_key IS NOT NULL,n.notification_id LIMIT 1",
+            db.query_row(&format!("SELECT n.notification_id,n.kind,n.body FROM agent_runtime_notifications n
+                WHERE {UNREAD} AND n.ready_at<=$1
+                  AND EXISTS(SELECT 1 FROM agent_runtime_session WHERE singleton=1 AND active_request_id IS NULL)
+                ORDER BY n.batch_key IS NOT NULL,n.notification_id LIMIT 1"),
                 [now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(DatabaseError::from)
         }).map_err(database_error)
     }
@@ -484,28 +484,7 @@ impl TelegramService {
                 params![session, status, failure, now, key])?;
             // A delayed answer cannot send a second notification after timeout.
             let Some((kind, body)) = item.filter(|_| active == 1) else {return Ok(())};
-            let facts = Facts::read(&body)?;
-            match decision.filter(|_| eligible) {
-                Some(Decision::Quiet {}) if facts.can_quiet => {
-                    tx.execute("DELETE FROM telegram_outbox WHERE notification_id=$1", [id])?;
-                }
-                Some(Decision::Notify {summary, next_step}) => {
-                    // Release links remain in the subscriber's copy only.
-                    let headline = if kind == "release.delivered" {
-                        None
-                    } else {
-                        Some(facts.headline())
-                    };
-                    let addition = format!("\n{summary}\n{next_step}");
-                    tx.execute("UPDATE telegram_outbox SET text=COALESCE($4,text)||$1,next_attempt_at=$2
-                        WHERE notification_id=$3", params![addition, now, id, headline])?;
-                }
-                _ => {
-                    tx.execute("UPDATE telegram_outbox SET next_attempt_at=$1 WHERE notification_id=$2", params![now, id])?;
-                }
-            }
-            tx.execute("DELETE FROM agent_runtime_notifications WHERE notification_id=$1", [id])?;
-            Ok(())
+            resolve_diagnostic(tx, &now, id, &kind, &body, decision.filter(|_| eligible))
         }).map_err(database_error)?;
         self.inner.delivery_wake.notify_one();
         Ok(())
@@ -532,14 +511,140 @@ impl TelegramService {
     }
 }
 
-// Release the held messages independently of the provider loop, including
-// when a long user turn is running. The FK detaches the existing copies.
+// Both paths apply current authorization and filters, even if they changed
+// after enqueue. An individual subscriber does not authorize the agent.
+const UNREAD: &str = "n.ask_agent AND NOT n.claimed
+    AND EXISTS(SELECT 1 FROM agent_runtime_settings s WHERE s.singleton=1 AND s.enabled
+               AND NOT jsonb_exists(s.event_filters,n.kind))
+    AND EXISTS(SELECT 1 FROM telegram_sketch_owners)";
+
+#[derive(Debug)]
+pub(super) struct Diagnostic {
+    pub(super) id: i64,
+    pub(super) kind: String,
+    pub(super) body: String,
+}
+
+// An active turn can inspect an open group immediately. Idle delivery
+// waits for ready_at so that repeated tests trigger just one turn.
+pub(super) fn pending_diagnostics(
+    tx: &Transaction<'_>,
+    now: &str,
+    after: i64,
+    limit: u32,
+) -> Result<Vec<Diagnostic>, DatabaseError> {
+    let mut statement = tx.prepare(&format!(
+        "SELECT n.notification_id,n.kind,n.body FROM agent_runtime_notifications n
+           WHERE {UNREAD} AND (n.ready_at<=$1 OR n.batch_key IS NOT NULL)
+             AND n.notification_id>$2 ORDER BY n.notification_id LIMIT $3"
+    ))?;
+    Ok(statement
+        .query_map(params![now, after, limit.min(101)], |row| {
+            Ok(Diagnostic {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                body: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+// The caller authenticates and locks the active turn. Lock the exact
+// revision seen by the agent, so an appended test is never marked read.
+pub(super) fn read_diagnostic(
+    tx: &Transaction<'_>,
+    now: &str,
+    id: i64,
+    expected_body: &str,
+    answer: Option<&str>,
+) -> Result<bool, DatabaseError> {
+    let decision = match answer {
+        Some(raw) => Decision::read(raw).ok_or_else(|| {
+            DatabaseError::Domain(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "Provide a quiet decision or a notification with a short summary and next step.",
+            ))
+        })?,
+        None => Decision::Quiet {},
+    };
+    let kind = tx
+        .query_row(
+            &format!(
+                "SELECT n.kind FROM agent_runtime_notifications n
+                WHERE {UNREAD} AND (n.ready_at<=$1 OR n.batch_key IS NOT NULL)
+                    AND n.notification_id=$2 AND n.body=$3 FOR UPDATE OF n"
+            ),
+            params![now, id, expected_body],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(kind) = kind else { return Ok(false) };
+    resolve_diagnostic(tx, now, id, &kind, expected_body, Some(decision))?;
+    tx.execute(
+        "UPDATE agent_runtime_session SET event_cursor=GREATEST(event_cursor,$1),updated_at=$2
+          WHERE singleton=1",
+        params![id, now],
+    )?;
+    Ok(true)
+}
+
+fn resolve_diagnostic(
+    tx: &Transaction<'_>,
+    now: &str,
+    id: i64,
+    kind: &str,
+    body: &str,
+    decision: Option<Decision>,
+) -> Result<(), DatabaseError> {
+    let facts = Facts::read(body)?;
+    // Only the original copies still inside their review window can be
+    // edited. A late read cannot retract a due alert or create another.
+    match decision {
+        Some(Decision::Quiet {}) if facts.can_quiet => {
+            tx.execute(
+                "DELETE FROM telegram_outbox WHERE notification_id=$1 AND next_attempt_at>$2",
+                params![id, now],
+            )?;
+        }
+        Some(Decision::Notify { summary, next_step }) => {
+            // Release links remain in the subscriber's copy only.
+            let headline = (kind != "release.delivered").then(|| facts.headline());
+            let addition = format!("\n{summary}\n{next_step}");
+            tx.execute(
+                "UPDATE telegram_outbox SET text=COALESCE($4,text)||$1,next_attempt_at=$2
+                    WHERE notification_id=$3 AND next_attempt_at>$2",
+                params![addition, now, id, headline],
+            )?;
+        }
+        _ => {
+            tx.execute(
+                "UPDATE telegram_outbox SET next_attempt_at=$1 WHERE notification_id=$2 AND next_attempt_at>$1",
+                params![now, id],
+            )?;
+        }
+    }
+    // The FK releases the remaining subscriber copies, still protected by
+    // the original per-recipient bindings on every delivery attempt.
+    tx.execute(
+        "DELETE FROM agent_runtime_notifications WHERE notification_id=$1",
+        [id],
+    )?;
+    Ok(())
+}
+
+// The deadline releases existing subscriber copies. It is not a read
+// receipt from the installation agent, which may still be busy.
 pub(super) fn release_fallbacks(tx: &Transaction<'_>, now: &str) -> Result<(), DatabaseError> {
     tx.execute(
-        "DELETE FROM agent_runtime_notifications n
-           WHERE NOT EXISTS (SELECT 1 FROM telegram_outbox WHERE notification_id=n.notification_id)
-              OR EXISTS (SELECT 1 FROM telegram_outbox WHERE notification_id=n.notification_id AND next_attempt_at<=$1)",
-        [now])?;
+        "UPDATE telegram_outbox SET notification_id=NULL
+          WHERE notification_id IS NOT NULL AND next_attempt_at<=$1",
+        [now],
+    )?;
+    tx.execute(
+        "DELETE FROM agent_runtime_notifications n WHERE NOT n.ask_agent
+           AND NOT EXISTS (SELECT 1 FROM telegram_outbox WHERE notification_id=n.notification_id)",
+        [],
+    )?;
     Ok(())
 }
 

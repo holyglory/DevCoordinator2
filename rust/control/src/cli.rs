@@ -63,6 +63,15 @@ pub struct Cli {
 enum Command {
     Daemon,
     Mcp,
+    /// Read or reply through this Telegram agent turn. Use --params-file - for private JSON on stdin.
+    AgentInbox {
+        /// JSON object. Defaults to an unread inbox query.
+        #[arg(long, conflicts_with = "params_file")]
+        params: Option<String>,
+        /// Use - to read the JSON object from standard input.
+        #[arg(long, conflicts_with = "params", value_name = "STDIN")]
+        params_file: Option<PathBuf>,
+    },
     /// Verify a private project in place without uploading the project.
     LocalProject {
         #[command(subcommand)]
@@ -139,6 +148,7 @@ enum LocalProjectAction {
 pub enum Invocation {
     Daemon,
     Mcp,
+    AgentInbox(Value),
     PreflightProject(String),
     ObserveProject {
         target: String,
@@ -209,10 +219,31 @@ fn parameters_file(path: &std::path::Path) -> Result<Value, CliValidationError> 
     bounded_input(file)
 }
 impl Cli {
+    pub fn is_agent_inbox(&self) -> bool {
+        matches!(&self.command, Command::AgentInbox { .. })
+    }
+
     pub fn into_invocation(self) -> Result<Invocation, CliValidationError> {
         Ok(match self.command {
             Command::Daemon => Invocation::Daemon,
             Command::Mcp => Invocation::Mcp,
+            Command::AgentInbox {
+                params,
+                params_file,
+            } => {
+                let value = match (params, params_file) {
+                    (Some(text), None) => bounded_input(text.as_bytes())?,
+                    (None, Some(path)) if path == std::path::Path::new("-") => {
+                        bounded_input(io::stdin().lock())?
+                    }
+                    (None, None) => json!({}),
+                    _ => return Err(invalid("Use --params or --params-file - for this turn")),
+                };
+                if !value.is_object() {
+                    return Err(invalid("Agent inbox parameters must be a JSON object"));
+                }
+                Invocation::AgentInbox(value)
+            }
             Command::LocalProject { action } => match action {
                 LocalProjectAction::Preflight { target } => Invocation::PreflightProject(target),
                 LocalProjectAction::Observe { target, output } => {
@@ -515,6 +546,40 @@ fn write_pretty_value(output: &mut impl Write, value: &Value) -> io::Result<()> 
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn agent_inbox_is_local_and_accepts_only_bounded_private_json() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(
+                ["devcoordinator2", "agent-inbox"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            )
+            .unwrap()
+            .into_invocation()
+        };
+        assert!(matches!(parse(&[]),Ok(Invocation::AgentInbox(params)) if params==json!({})));
+        let request = json!({"reply":"Use 1st one 🌿"});
+        assert!(
+            matches!(parse(&["--params", &request.to_string()]),Ok(Invocation::AgentInbox(params)) if params==request)
+        );
+        assert!(parse(&["--params-file", "/should/not/read"]).is_err());
+        assert!(parse(&["--params", "[]"]).is_err());
+        assert!(parse(&["--params", &json!({"reply":"x".repeat(65536)}).to_string()]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "devcoordinator2",
+                "agent-inbox",
+                "--params-file",
+                "-",
+                "--params",
+                "{}"
+            ])
+            .is_err()
+        );
+        assert!(devcoordinator2_api::operation("agent-inbox").is_none());
+    }
+
     #[test]
     fn generic_cli_uses_the_typed_catalogue_and_rejects_legacy_commands() {
         Cli::command().debug_assert();

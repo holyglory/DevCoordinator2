@@ -112,7 +112,13 @@ async fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
     let format = cli.format;
-    let context = cli.client_context();
+    // The per-turn private channel has no general service identity or RPC
+    // work context. Reading one can register a separate alarm route.
+    let context = if cli.is_agent_inbox() {
+        Default::default()
+    } else {
+        cli.client_context()
+    };
     let invocation = match cli.into_invocation() {
         Ok(invocation) => invocation,
         Err(error) => {
@@ -126,6 +132,15 @@ async fn main() -> ExitCode {
         }
     };
     match invocation {
+        Invocation::AgentInbox(value) => {
+            match devcoordinator2_control::agent_runtime::channel::request(value).await {
+                Ok(response) => {
+                    println!("{response}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => local_error(format, error.code, &error.message, "", 2),
+            }
+        }
         Invocation::PreflightProject(target) => {
             match devcoordinator2_control::local_project::preflight(&target) {
                 Ok(report) => render_response(report, format, Some("local-project preflight")),
@@ -536,6 +551,7 @@ async fn run_daemon(config: &Config) -> ExitCode {
     let wake_db = plane.database().clone();
     let wake_sources = config.codex_usage_sources.clone();
     let sketch_signal = plane.telegram().sketch_signal();
+    let sketch_receipts = plane.telegram().sketch_receipts();
     let wake_fence = installation_fence.clone();
     let mut wake_shutdown = shutdown_rx.clone();
     services.spawn(async move {
@@ -544,6 +560,7 @@ async fn run_daemon(config: &Config) -> ExitCode {
                 wake_db,
                 wake_sources,
                 sketch_signal,
+                sketch_receipts,
                 wake_shutdown,
             )
             .await;

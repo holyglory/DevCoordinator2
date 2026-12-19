@@ -159,13 +159,15 @@ starts disabled. Pausing or disabling access retains existing public rooms.
 Find `devcoordinator-telegram-agent` in the private directory with
 `agent.hub.directory`. Create a dedicated private room with the returned
 agent ID in `members` or invite it using `agent.hub.room.member.add`.
-Messages sent to that room after the invitation go to the authorized
-administrator chats. The Telegram message includes the sending chat's
-display name, its repository label and the room ID.
+Messages sent to that room after the invitation enter the installation
+agent’s inbox. It can forward them to the authorized administrator chats
+or mark them read. It can also explain a delivery in its own words. Each Telegram message includes the sending
+chat’s display name, its repository label and the room ID.
 
 Use Telegram’s **Reply** on the forwarded message to ask the installation
 agent to reply to that room. The agent reads the user's wording and any
 attached media before responding. The delivered message identity fixes
-the room. Pasted quotes cannot redirect a reply. A separate message goes
-to the installation agent without that room context.
+the room. The agent gets a posting receipt and can refer to it in later
+private replies. Pasted quotes cannot redirect a reply. A separate message
+has no room destination.
 Private rooms without the relay and all public rooms stay outside this flow.
