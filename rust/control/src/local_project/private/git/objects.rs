@@ -1,5 +1,6 @@
 use super::{
-    BTreeMap, Digest, Id, MAX_BYTES, Repository, Result, Sha1, hex, lowercase_hex, refuse, stamp,
+    BTreeMap, Blob, Digest, Id, MAX_BYTES, Repository, Result, Sha1, hex, lowercase_hex, refuse,
+    stamp,
 };
 use flate2::{Decompress, FlushDecompress, Status};
 use std::io::{BufRead, BufReader};
@@ -68,26 +69,33 @@ impl Repository {
     // groups in the sorted working inventory are therefore already in tree
     // order. Rebuild the exact tree and cache from those names, never from
     // paths supplied by an object, and require every object on disk.
-    pub(super) fn tree(&mut self, prefix: &str, entries: &[(&str, Id)]) -> Result<(Id, Vec<u8>)> {
+    pub(super) fn tree(
+        &mut self,
+        prefix: &[u8],
+        entries: &[(&[u8], Blob)],
+    ) -> Result<(Id, Vec<u8>)> {
         let mut body = Vec::new();
         let mut children = BTreeMap::new();
         let mut rest = entries;
         while let Some(&(path, blob)) = rest.first() {
             let relative = path.strip_prefix(prefix).ok_or_else(refuse)?;
-            let (mode, name, id) = if let Some((name, _)) = relative.split_once('/') {
+            let (mode, name, id) = if let Some(slash) = relative.iter().position(|&b| b == b'/') {
+                let name = &relative[..slash];
                 let group = &path[..prefix.len() + name.len() + 1];
                 let count = rest.partition_point(|(p, _)| p.starts_with(group));
                 let (subtree, cache) = self.tree(group, &rest[..count])?;
                 // The index cache orders subtrees by name length, then bytes.
                 children.insert((name.len(), name), cache);
                 rest = &rest[count..];
-                ("40000", name, subtree)
+                (0o40000, name, subtree)
             } else {
-                self.object(&hex(&blob), "blob", MAX_BYTES)?;
+                self.object(&hex(&blob.id), "blob", MAX_BYTES)?;
                 rest = &rest[1..];
-                ("100644", relative, blob)
+                (blob.mode, relative, blob.id)
             };
-            body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            body.extend_from_slice(format!("{mode:o} ").as_bytes());
+            body.extend_from_slice(name);
+            body.push(0);
             body.extend_from_slice(&id);
         }
         let mut hash = Sha1::new();
@@ -98,11 +106,13 @@ impl Repository {
             return Err(refuse());
         }
         let name = prefix
-            .trim_end_matches('/')
-            .rsplit('/')
+            .strip_suffix(b"/")
+            .unwrap_or(prefix)
+            .rsplit(|&b| b == b'/')
             .next()
-            .unwrap_or("");
-        let mut cache = format!("{name}\0{} {}\n", entries.len(), children.len()).into_bytes();
+            .unwrap_or_default();
+        let mut cache = name.to_vec();
+        cache.extend_from_slice(format!("\0{} {}\n", entries.len(), children.len()).as_bytes());
         cache.extend_from_slice(&id);
         for child in children.into_values() {
             cache.extend(child);

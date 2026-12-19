@@ -34,12 +34,11 @@
   cold reopen, a fresh full release check and qualified local receipt. Omit
   private paths and contents from evidence. Disclose that access requires the
   owner and local client and the project stays in place without transfer.
-  Keep the original data-only check strict. For a supported versioned
-  design, use the owner's separate version 2 profile. Only explicitly named
-  transient files in `runtime_files` may vary. Preserve the saved branch,
-  tracked source and registration. Never exclude required product state,
-  executable content or protected files to obtain a receipt. Without an
-  adapter or a supported project layout, verification remains outstanding.
+  Treat all project files as opaque inputs. Version 1 measures every file.
+  Version 2 also verifies the saved Git branch, tracked source and registration.
+  Only explicit transient `runtime_files` may vary. Preserve all working
+  inputs, including ignored files. Without a compatible adapter or layout,
+  verification remains outstanding.
 - For each eligible target, use project instructions and user-confirmed
   Coordinator decisions. Apply project overrides independently. Otherwise
   the delivery interval defaults to 24 hours and the hard-stop threshold

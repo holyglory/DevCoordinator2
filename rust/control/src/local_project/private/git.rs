@@ -8,13 +8,35 @@ use crate::storage::hex;
 use rustix::fs::{Dir, OFlags};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
 mod objects;
 
 type Id = [u8; 20];
-type Files = BTreeMap<String, Id>;
+type Files = BTreeMap<OsString, Blob>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Blob {
+    id: Id,
+    mode: u32,
+}
+
+impl Blob {
+    pub(super) fn new(id: Id, mode: u32) -> Self {
+        // Git records only the owner's execute bit for a regular file.
+        Self {
+            id,
+            mode: if mode & 0o100 == 0 {
+                0o100644
+            } else {
+                0o100755
+            },
+        }
+    }
+}
 
 fn lowercase_hex(value: &str, len: usize) -> bool {
     value.len() == len
@@ -48,6 +70,11 @@ fn marker(path: &str) -> bool {
     })
 }
 
+fn sample_hook(path: &str) -> bool {
+    path.strip_prefix("hooks/")
+        .is_some_and(|name| !name.contains('/') && name.ends_with(".sample"))
+}
+
 fn allowed(path: &str, dir: bool) -> bool {
     if branch(path.strip_prefix("logs/").unwrap_or(path)) {
         return true;
@@ -73,8 +100,15 @@ fn allowed(path: &str, dir: bool) -> bool {
     } else {
         matches!(
             path,
-            "HEAD" | "index" | "config" | "COMMIT_EDITMSG" | "logs/HEAD" | "description"
-        ) || marker(path)
+            "HEAD"
+                | "index"
+                | "config"
+                | "COMMIT_EDITMSG"
+                | "logs/HEAD"
+                | "description"
+                | "info/exclude"
+        ) || sample_hook(path)
+            || marker(path)
             || path
                 .strip_prefix("objects/")
                 .and_then(|s| s.split_once('/'))
@@ -116,7 +150,7 @@ fn inventory(
                 return Err(refuse());
             }
             inventory(&child, &format!("{path}/"), owner, entries)?;
-        } else if !m.is_file() || m.nlink() != 1 || m.mode() & 0o111 != 0 {
+        } else if !m.is_file() || m.nlink() != 1 || (m.mode() & 0o111 != 0 && !sample_hook(&path)) {
             return Err(refuse());
         }
     }
@@ -232,14 +266,19 @@ fn config(raw: &str) -> Result<()> {
     Ok(())
 }
 
-// Compare the v2 index in its required byte order with the complete measured
-// inventory. Skip only the stat cache. Exact flags exclude conflict stages,
-// assume-unchanged and extended (skip-worktree or intent-to-add) entries.
-fn index<'a>(bytes: &'a [u8], tracked: &Files) -> Result<Option<&'a [u8]>> {
-    if bytes.len() < 32
-        || &bytes[..8] != b"DIRC\0\0\0\x02"
-        || bytes[8..12] != (tracked.len() as u32).to_be_bytes()
-    {
+// Match the complete index to a subset of the measured inventory. Untracked
+// working files are still bound by the owner's generation. Never open a path
+// from Git. Exact flags exclude conflicts, skip-worktree and hidden edits.
+fn index<'a>(
+    bytes: &'a [u8],
+    measured: &Files,
+    tracked: &mut Vec<(&'a [u8], Blob)>,
+) -> Result<Option<&'a [u8]>> {
+    if bytes.len() < 32 || &bytes[..8] != b"DIRC\0\0\0\x02" {
+        return Err(refuse());
+    }
+    let count = u32::from_be_bytes(bytes[8..12].try_into().map_err(|_| refuse())?) as usize;
+    if count > measured.len() {
         return Err(refuse());
     }
     let (data, checksum) = bytes.split_at(bytes.len() - 20);
@@ -247,18 +286,27 @@ fn index<'a>(bytes: &'a [u8], tracked: &Files) -> Result<Option<&'a [u8]>> {
         return Err(refuse());
     }
     let mut rest = &data[12..];
-    for (name, id) in tracked {
+    for _ in 0..count {
+        let flags = rest.get(60..62).ok_or_else(refuse)?;
+        let len = u16::from_be_bytes([flags[0], flags[1]]) as usize;
+        if !(1..=1024).contains(&len) {
+            return Err(refuse());
+        }
         let (entry, next) = rest
-            .split_at_checked((63 + name.len()).next_multiple_of(8))
+            .split_at_checked((63 + len).next_multiple_of(8))
             .ok_or_else(refuse)?;
-        if entry[24..28] != 0o100644u32.to_be_bytes()
-            || entry[40..60] != *id
-            || entry[60..62] != (name.len() as u16).to_be_bytes()
-            || &entry[62..62 + name.len()] != name.as_bytes()
-            || entry[62 + name.len()..].iter().any(|b| *b != 0)
+        let name = &entry[62..62 + len];
+        let blob = measured.get(OsStr::from_bytes(name)).ok_or_else(refuse)?;
+        if tracked
+            .last()
+            .is_some_and(|(previous, _)| *previous >= name)
+            || entry[24..28] != blob.mode.to_be_bytes()
+            || entry[40..60] != blob.id
+            || entry[62 + len..].iter().any(|b| *b != 0)
         {
             return Err(refuse());
         }
+        tracked.push((name, *blob));
         rest = next;
     }
     if rest.is_empty() {
@@ -271,15 +319,11 @@ fn index<'a>(bytes: &'a [u8], tracked: &Files) -> Result<Option<&'a [u8]>> {
     Ok(Some(cache))
 }
 
-pub(super) fn revision(root: &File, tracked: &Files) -> Result<(String, [u8; 32])> {
+pub(super) fn revision(root: &File, measured: &Files) -> Result<(String, [u8; 32])> {
     let owner = uid()?;
     let dir = beneath(root, ".git".as_ref(), OFlags::DIRECTORY)?;
     let m = meta(&dir)?;
-    if m.uid() != owner
-        || m.mode() & 0o6022 != 0
-        || !tracked.contains_key(".gitignore")
-        || tracked.len() > MAX_FILES as usize
-    {
+    if m.uid() != owner || m.mode() & 0o6022 != 0 || measured.len() > MAX_FILES as usize {
         return Err(refuse());
     }
     let mut entries = BTreeMap::new();
@@ -295,12 +339,9 @@ pub(super) fn revision(root: &File, tracked: &Files) -> Result<(String, [u8; 32]
     config(&repo.text("config")?)?;
     let (head, binding) = repo.head()?;
     let index_bytes = small_file(&repo.file("index")?, 8 * 1024 * 1024)?;
-    let expected_cache = index(&index_bytes, tracked)?;
-    let files: Vec<_> = tracked
-        .iter()
-        .map(|(name, id)| (name.as_str(), *id))
-        .collect();
-    let (tree, cache) = repo.tree("", &files)?;
+    let mut files = Vec::new();
+    let expected_cache = index(&index_bytes, measured, &mut files)?;
+    let (tree, cache) = repo.tree(b"", &files)?;
     if expected_cache.is_some_and(|expected| expected != cache.as_slice()) {
         return Err(refuse());
     }

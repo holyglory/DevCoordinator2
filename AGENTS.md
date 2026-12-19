@@ -203,9 +203,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   different requests through contention and require explicit replacement of
   the identified run. Test focused runs with unrelated invalid drafts, stale
   retry evidence and current dependencies. Full release checks still apply.
-- Exercise both private project profiles on disposable, non-executable
-  examples with real save and reopen processes. Include tracked source,
-  transient files, changed metadata and refusal at delivery. Keep all
+- Exercise both private project profiles on disposable examples with real
+  save and reopen processes. Include hidden files, executable bits, inert
+  binary samples, tracked and untracked inputs, transient files, changed
+  metadata and refusal of stale proof at delivery. Keep all
   private product projects and profiles untouched.
 - Verify remote admission in a marked, isolated instance with an occupied
   local slot. Check the non-executing preview, exact policy, waiting time,

@@ -37,12 +37,7 @@ impl Project {
             ".local/\n.cache/\n__pycache__/\n",
         )
         .unwrap();
-        fixture.git(&[
-            "init",
-            "--template=",
-            "--initial-branch=private-branch",
-            ".",
-        ]);
+        fixture.git(&["init", "--initial-branch=private-branch", "."]);
         permissions(&fixture.project.join(".gitignore"), 0o600);
         let directory = |path: &Path| {
             let m = path.metadata().unwrap();
@@ -85,6 +80,20 @@ impl Project {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tracked_save_and_cold_open_ignore_only_the_authorized_runtime_files() {
     let fixture = block_in_place(Project::versioned);
+    Project::add_inputs(&fixture.project);
+    fixture.git(&["rm", "--", ".gitignore"]);
+    fixture.git(&["add", "--all", "--", "."]);
+    fixture.git(&["commit", "-m", "Opaque design inputs"]);
+    fs::write(fixture.project.join(".variant"), b"private-material").unwrap();
+    permissions(&fixture.project.join(".variant"), 0o600);
+    let mut profile: Value = serde_json::from_slice(&fs::read(&fixture.profile).unwrap()).unwrap();
+    profile["runtime_files"] = json!([".local/session.log", ".cache/layout.bin", ".session.py"]);
+    fs::write(&fixture.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    let runtime = fixture.project.join(".local");
+    fs::create_dir(&runtime).unwrap();
+    permissions(&runtime, 0o700);
+    fs::write(runtime.join("session.log"), b"\x7fELFprivate-material").unwrap();
+    permissions(&runtime.join("session.log"), 0o700);
     let initial = fixture.git(&["rev-parse", "HEAD"]);
     fixture.execute(true).await;
     let head = fixture.git(&["rev-parse", "HEAD"]);
@@ -99,7 +108,7 @@ async fn tracked_save_and_cold_open_ignore_only_the_authorized_runtime_files() {
     let bytes = fs::read(retained.join("project.json")).unwrap();
     let proof: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(proof["version"], 2);
-    assert_eq!(proof["generation"]["files"], 7);
+    assert_eq!(proof["generation"]["files"], 14);
     for (phase, step) in ["save", "open", "cold_open"]
         .into_iter()
         .zip(proof["steps"].as_array().unwrap())
@@ -121,24 +130,7 @@ async fn tracked_save_and_cold_open_ignore_only_the_authorized_runtime_files() {
             !String::from_utf8_lossy(&bytes).contains(std::str::from_utf8(&head).unwrap().trim())
         );
     }
-    let world = &fixture.world;
-    let plane = block_in_place(|| {
-        ControlPlane::with_adapters(
-            world.config.clone(),
-            world.database.clone(),
-            Arc::new(|_: &devcoordinator2_control::access::RouteAccessSection| Ok(())),
-            Arc::new(HostClock),
-        )
-        .unwrap()
-    });
-    let endpoint = DaemonEndpoint::bind(&world.config.socket_path)
-        .await
-        .unwrap();
-    let app =
-        Arc::new(App::with_executor(None, Arc::new(plane)).with_fixture_verifier(Path::new(CLI)));
-    let (stop, mut shutdown) = watch::channel(false);
-    let server = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
-    let params = fixture.request();
+    let (params, stop, server) = fixture.serve_project().await;
     fixture.forged_step_with_recomputed_hashes().await;
     let stale = fixture.project.join(".cache/unreported");
     fs::write(&stale, "unexpected").unwrap();
@@ -151,6 +143,8 @@ async fn tracked_save_and_cold_open_ignore_only_the_authorized_runtime_files() {
     fixture.submit(&params, false).await;
     fixture.git(&["branch", "-m", "private-branch"]);
     fs::write(&state, b"runtime-session next launch").unwrap();
+    fs::write(fixture.project.join(".session.py"), b"#!private-material").unwrap();
+    permissions(&fixture.project.join(".session.py"), 0o700);
     assert_eq!(fixture.count(), 0);
     let receipt = fixture.submit(&params, true).await;
     assert_eq!(receipt["data"]["qualified"], true);
@@ -181,9 +175,51 @@ async fn tracked_save_and_cold_open_ignore_only_the_authorized_runtime_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignored_working_state_can_be_saved_and_revalidated_at_the_same_commit() {
+    let fixture = block_in_place(Project::versioned);
+    fs::write(
+        fixture.project.join("notebook.txt"),
+        b"dc2 disposable working save\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.project.join(".gitignore"),
+        ".local/\n.cache/\nchapter.txt\n",
+    )
+    .unwrap();
+    fixture.git(&["commit", "-am", "Prepare a working-state save"]);
+    let before = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.execute(true).await;
+    assert_eq!(before, fixture.git(&["rev-parse", "HEAD"]));
+    assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+    let (params, stop, server) = fixture.serve_project().await;
+    fixture.submit(&params, true).await;
+    fs::write(fixture.project.join("chapter.txt"), b"private-material-v2").unwrap();
+    assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+    fixture.submit(&params, false).await;
+    assert_eq!(fixture.count(), 1);
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_registration_during_an_open_invalidates_the_save() {
+    let fixture = block_in_place(Project::versioned);
+    let registration = fixture.project.join(".git/editor-workspace.json");
+    let original = registration.metadata().unwrap().ino();
+    fs::write(
+        fixture.project.join("notebook.txt"),
+        b"dc2 disposable replace registration\n",
+    )
+    .unwrap();
+    fixture.git(&["commit", "-m", "Set up example", "--", "notebook.txt"]);
+    fixture.observe(false, true).await;
+    assert_ne!(original, registration.metadata().unwrap().ino());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_private_inventory_stays_private_and_never_launches_the_editor() {
     for case in [
-        "strict",
         "strict-with-list",
         "strict-null-list",
         "missing-list",
@@ -192,12 +228,10 @@ async fn unsupported_private_inventory_stays_private_and_never_launches_the_edit
         "glob",
         "parent",
         "alias",
-        "protected",
-        "runtime-script",
-        "hidden",
-        "unlisted",
-        "runtime-executable",
-        "runtime-header",
+        "git-runtime",
+        "empty-segment",
+        "directory-grant",
+        "file-as-parent",
         "tracked-runtime",
         "link",
         "hardlink",
@@ -213,10 +247,9 @@ async fn unsupported_private_inventory_stays_private_and_never_launches_the_edit
         "assume-unchanged",
         "missing-blob",
         "trailing-object",
-        "untracked",
         "staged",
         "working-change",
-        "executable-source",
+        "mode-mismatch",
     ] {
         let p = block_in_place(Project::versioned);
         let root = &p.project;
@@ -231,10 +264,6 @@ async fn unsupported_private_inventory_stays_private_and_never_launches_the_edit
         };
         let mut profile: Value = serde_json::from_slice(&fs::read(&p.profile).unwrap()).unwrap();
         match case {
-            "strict" => {
-                profile["version"] = json!(1);
-                profile.as_object_mut().unwrap().remove("runtime_files");
-            }
             "strict-with-list" => profile["version"] = json!(1),
             "strict-null-list" => {
                 profile["version"] = json!(1);
@@ -248,18 +277,10 @@ async fn unsupported_private_inventory_stays_private_and_never_launches_the_edit
             "glob" => profile["runtime_files"] = json!([".local/*.log", ".cache/layout.bin"]),
             "parent" => profile["runtime_files"] = json!([".local/../notebook.txt"]),
             "alias" => profile["runtime_files"] = json!([".cache/x", ".cache/x/y"]),
-            "protected" => {
-                profile["runtime_files"] = json!([".local/credentials.json"]);
-                put(&root.join(".local/credentials.json"), b"private-material");
-            }
-            "runtime-script" => profile["runtime_files"] = json!([".cache/step.py"]),
-            "hidden" => put(&root.join(".private"), b"private-material"),
-            "unlisted" => put(&root.join(".cache/layout.bin.extra"), b"private-material"),
-            "runtime-executable" => {
-                put(&log, b"private-material");
-                permissions(&log, 0o700);
-            }
-            "runtime-header" => put(&log, b"\x7fELFprivate-material"),
+            "git-runtime" => profile["runtime_files"] = json!([".git/index"]),
+            "empty-segment" => profile["runtime_files"] = json!([".cache//x"]),
+            "directory-grant" => put(&log.join("file"), b"private-material"),
+            "file-as-parent" => put(&root.join(".cache"), b"private-material"),
             "tracked-runtime" => {
                 put(&log, b"private-material");
                 p.git(&["add", "-f", "--", ".local/session.log"]);
@@ -310,18 +331,13 @@ async fn unsupported_private_inventory_stays_private_and_never_launches_the_edit
                         .unwrap();
                 }
             }
-            "untracked" => put(&root.join("extra.toml"), b"private-material"),
             "staged" | "working-change" => {
                 put(&root.join("nodes.toml"), b"uncommitted");
                 if case == "staged" {
                     p.git(&["add", "--", "nodes.toml"]);
                 }
             }
-            "executable-source" => {
-                put(&root.join("step.py"), b"pass\n");
-                p.git(&["add", "--", "step.py"]);
-                p.git(&["commit", "-m", "Code"]);
-            }
+            "mode-mismatch" => permissions(&notebook, 0o700),
             _ => unreachable!(),
         }
         fs::write(&p.profile, serde_json::to_vec(&profile).unwrap()).unwrap();

@@ -221,6 +221,7 @@ pub fn validate_dev_coordinator_contract(
             "local-project observe",
             "local-project deliver",
             "runtime_files",
+            "opaque inputs",
         ],
         "dev-coordinator skill contract",
     )?;
@@ -984,6 +985,7 @@ mod tests {
             "local-project observe",
             "local-project deliver",
             "runtime_files",
+            "opaque inputs",
             "test.capacity.preview",
             "queue_position",
             "wait_ms",

@@ -197,7 +197,7 @@ matching the index alone does not prove that buttons work or text is translated.
 ### Private projects opened in place
 
 Use `kind: "local-project"` for an authorized **save** and two subsequent
-opens of a private, non-executable project on the owner's Linux host. The
+opens of a private project on the owner's Linux host. The
 save changes files. Use this only for an intended, authorized change with
 the owner's compatible product or trusted native adapter. A read-only
 inspection cannot qualify. Keep the product data, names and local paths out
@@ -221,14 +221,19 @@ letters, digits or hyphens. Replace the illustrative paths and release ID.
 
 Use absolute paths without symlinks. The project is an owner-only directory
 separate from the checkout, client and profile. It may contain up to 4,096
-regular data files and 1 GiB in total. The version 1 profile refuses all
-hidden entries. Both versions refuse links, mount crossings, executable
-files, protected names and foreign ownership. The
+regular files and 1 GiB in total. Both profiles accept source files, hidden
+entries, binaries and executables. They measure names and bytes without
+interpreting the project files. Only the trusted client is launched. The
+owner must trust both the client and the project for the intended operation,
+including any code the product itself may run when opening the project.
+Both profiles refuse links, special files, mount crossings, set-ID files,
+foreign owners and files writable by other users. The
 client must be an executable native Linux binary owned by the user or root
 with no set-ID or group/other write bits. Run the check as that same user.
 
-Version 1 measures every file, including anything a version control tool
-would ignore. It has no exceptions for hidden files or mutable state.
+Version 1 measures every regular file, including all of a repository's
+metadata if present. Choose it for any directory whose files stay stable
+after save. It has no Git format requirements or transient exclusions.
 
 For a versioned design, keep the same fields and limitations, set
 `"version": 2` and add a required `runtime_files` array to the private
@@ -243,27 +248,28 @@ log and a layout cache can use the following fields.
 ```
 
 Use an empty list when no files may vary. Each name is a literal relative
-file path under `.local/` or `.cache/`. Only these files and their parent
+file path anywhere in the project outside the root `.git/` directory.
+Only these untracked files and their parent
 directories may come and go between measurements. Globs, directory grants,
 duplicates and overlapping paths are invalid. The verifier still checks
-ownership, type, content headers and limits. Git ignore rules alone grant
-no exception. A tracked runtime file, an unlisted file, a hidden descendant
-or executable content such as a script stops verification.
+ownership, file type and limits. A tracked file cannot be transient.
+All other working files count, including files covered by ignore rules.
+Adding, removing or changing any of them after the save invalidates the proof.
 
 The adapter must validate all state that affects the saved product during
-each operation. The saved design must be fully represented by the tracked
-files. Never list independent design inputs as transient, remove required
-metadata, substitute an export or use this check on a project with code
-that needs to execute. If the project needs an unsupported layout, preserve
-it and keep verification outstanding.
+each operation. For example, include a saved variant in the measurement even
+when the Git commit stays the same. Never list required inputs as transient,
+remove metadata or substitute an export. References outside the measured
+directory are outside this proof. If the product depends on another project
+outside that directory, keep verification of that dependency outstanding.
 
-Version 2 supports a local repository initialized with an empty template,
-a real `.git` directory, a tracked root `.gitignore` and regular UTF-8
-paths. It checks an attached local branch, a v2 index, mode 100644 entries
+Version 2 supports a real `.git` directory, including standard sample hooks
+and `info/exclude`. A root `.gitignore` is optional. It checks an attached
+local branch, a v2 index, mode 100644 and 100755 entries
 and loose Git objects in SHA-1 format. It reconstructs the complete tree
 from the working files and compares the index, objects and commit. It never
 runs Git or follows settings from the repository. Use a simple init config
-and unsigned commits. Linked worktrees, submodules, hooks, packed objects
+and unsigned commits. Linked worktrees, submodules, active hooks, packed objects
 or refs, tags, alternates, unexplained metadata, unmerged changes and
 index flags that hide edits are unsupported. One optional
 `.git/<name>-workspace.json` may hold the adapter's JSON object or pair
@@ -272,7 +278,7 @@ The adapter must verify the registration itself. The observer never uses
 paths from it. Keep the profile within 8 KiB, the registration and Git
 config within 64 KiB each, the current commit within 1 MiB and the Git
 inventory within 65,536 entries. Paths within the project can have up to
-32 components and 1,024 UTF-8 bytes.
+32 components and 1,024 bytes. Names in the JSON profile must be UTF-8.
 
 For either profile, use a check like the following.
 
@@ -311,15 +317,18 @@ Both opens must verify the same saved result without rewriting it.
   characters). Return `version`, `phase`, the client's numeric `pid`,
   `generation_sha256` and `response_sha256`.
 - Hash the bytes of `devcoordinator2-project-v1` and a NUL, then every
-  regular file in ascending UTF-8 relative-path order. For each file hash
+  regular file in ascending relative-path byte order. Use the original
+  Linux filename bytes without Unicode conversion. For each file hash
   its path byte length (u32 big-endian), path bytes, content length
   (u64 big-endian) and contents. For version 1, encode this SHA-256 digest
   as lowercase hex to obtain the generation.
-- For version 2, use the same file hash over **all tracked files** including
-  `.gitignore`. Exclude the Git directory and the named transient files.
+- For version 2, use the same file hash over **all working files** including
+  untracked or ignored files. Exclude only the root Git directory and the
+  named transient files. A client using only `git ls-files` must include
+  the remaining working files too. If the client omits any, the check fails.
   Hash `devcoordinator2-project-v2`, NUL, the lowercase 40-character commit
   ID, NUL and the raw 32-byte file digest. The lowercase hex SHA-256 of
-  these bytes is the generation. Counts cover only the tracked files.
+  these bytes is the generation. Counts cover the same working files.
   An empty commit or a change only to ignore rules cannot prove a save.
 - Hash `devcoordinator2-open-v1` or `devcoordinator2-open-v2` according to
   the version, NUL, phase, NUL, the challenge and the
