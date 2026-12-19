@@ -143,7 +143,10 @@ fn answer(params: &Deliver, nonce: &str) -> Result<String, ProtocolError> {
     let file = private::beneath(&directory, PROJECT.as_ref(), rustix::fs::OFlags::empty())?;
     let mut observation: Observation =
         serde_json::from_slice(&private::small_file(&file, 8192)?).map_err(|_| refuse())?;
-    observation.generation = project.measure()?;
+    if observation.version != project.version {
+        return Err(refuse());
+    }
+    observation.generation = project.measure()?.generation;
     observation.bind_inventory()?;
     challenge_response(nonce, params, &plan.config_digest, &observation.generation)
 }

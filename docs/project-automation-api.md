@@ -221,16 +221,60 @@ letters, digits or hyphens. Replace the illustrative paths and release ID.
 
 Use absolute paths without symlinks. The project is an owner-only directory
 separate from the checkout, client and profile. It may contain up to 4,096
-regular data files and 1 GiB in total. Hidden entries, links, mount crossings,
-executable files, protected names and foreign ownership are refused. The
+regular data files and 1 GiB in total. The version 1 profile refuses all
+hidden entries. Both versions refuse links, mount crossings, executable
+files, protected names and foreign ownership. The
 client must be an executable native Linux binary owned by the user or root
 with no set-ID or group/other write bits. Run the check as that same user.
 
-This verifier cannot qualify a project that requires `.git`, a tracked
-`.gitignore` or runtime files that change inside the design directory on
-open. It checks every entry, including files that version control ignores.
-Both opens must leave the saved contents unchanged. Do not remove required
-metadata, substitute an export or omit changed files to obtain a receipt.
+Version 1 measures every file, including anything a version control tool
+would ignore. It has no exceptions for hidden files or mutable state.
+
+For a versioned design, keep the same fields and limitations, set
+`"version": 2` and add a required `runtime_files` array to the private
+profile. For example, an adapter whose only temporary files are a session
+log and a layout cache can use the following fields.
+
+```json
+{
+  "version": 2,
+  "runtime_files": [".local/session.log", ".cache/layout.bin"]
+}
+```
+
+Use an empty list when no files may vary. Each name is a literal relative
+file path under `.local/` or `.cache/`. Only these files and their parent
+directories may come and go between measurements. Globs, directory grants,
+duplicates and overlapping paths are invalid. The verifier still checks
+ownership, type, content headers and limits. Git ignore rules alone grant
+no exception. A tracked runtime file, an unlisted file, a hidden descendant
+or executable content such as a script stops verification.
+
+The adapter must validate all state that affects the saved product during
+each operation. The saved design must be fully represented by the tracked
+files. Never list independent design inputs as transient, remove required
+metadata, substitute an export or use this check on a project with code
+that needs to execute. If the project needs an unsupported layout, preserve
+it and keep verification outstanding.
+
+Version 2 supports a local repository initialized with an empty template,
+a real `.git` directory, a tracked root `.gitignore` and regular UTF-8
+paths. It checks an attached local branch, a v2 index, mode 100644 entries
+and loose Git objects in SHA-1 format. It reconstructs the complete tree
+from the working files and compares the index, objects and commit. It never
+runs Git or follows settings from the repository. Use a simple init config
+and unsigned commits. Linked worktrees, submodules, hooks, packed objects
+or refs, tags, alternates, unexplained metadata, unmerged changes and
+index flags that hide edits are unsupported. One optional
+`.git/<name>-workspace.json` may hold the adapter's JSON object or pair
+of objects. Its exact identity and contents stay bound to the project.
+The adapter must verify the registration itself. The observer never uses
+paths from it. Keep the profile within 8 KiB, the registration and Git
+config within 64 KiB each, the current commit within 1 MiB and the Git
+inventory within 65,536 entries. Paths within the project can have up to
+32 components and 1,024 UTF-8 bytes.
+
+For either profile, use a check like the following.
 
 ```toml
 schema = 2
@@ -263,14 +307,22 @@ refuses to proceed to the next open if a helper survives. The executor
 terminates the check's group on failure or cancellation.
 Both opens must verify the same saved result without rewriting it.
 
-- Input fields are `version` (1), `phase` and `challenge` (64 lowercase hex
+- Input fields are `version` (1 or 2, matching the profile), `phase` and `challenge` (64 lowercase hex
   characters). Return `version`, `phase`, the client's numeric `pid`,
   `generation_sha256` and `response_sha256`.
 - Hash the bytes of `devcoordinator2-project-v1` and a NUL, then every
   regular file in ascending UTF-8 relative-path order. For each file hash
   its path byte length (u32 big-endian), path bytes, content length
-  (u64 big-endian) and contents. Encode the digest as lowercase hex.
-- Hash `devcoordinator2-open-v1`, NUL, phase, NUL, the challenge and the
+  (u64 big-endian) and contents. For version 1, encode this SHA-256 digest
+  as lowercase hex to obtain the generation.
+- For version 2, use the same file hash over **all tracked files** including
+  `.gitignore`. Exclude the Git directory and the named transient files.
+  Hash `devcoordinator2-project-v2`, NUL, the lowercase 40-character commit
+  ID, NUL and the raw 32-byte file digest. The lowercase hex SHA-256 of
+  these bytes is the generation. Counts cover only the tracked files.
+  An empty commit or a change only to ignore rules cannot prove a save.
+- Hash `devcoordinator2-open-v1` or `devcoordinator2-open-v2` according to
+  the version, NUL, phase, NUL, the challenge and the
   generation hex as consecutive UTF-8 bytes for the response digest.
   The verifier independently measures the project, binds the client and
   file identities and requires a changed generation after save. The client

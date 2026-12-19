@@ -24,6 +24,9 @@ const RUN: &str = "t20261218T083303Z-8cb451";
 const TARGET: &str = "dc2-disposable-notebook";
 const RELEASE: &str = "v189ad23feb384a44";
 
+#[path = "local_project/versioned.rs"]
+mod versioned;
+
 fn permissions(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -194,6 +197,10 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
     }
 
     async fn execute(&self, expect_save: bool) {
+        self.observe(expect_save, expect_save).await;
+    }
+
+    async fn observe(&self, expect_pass: bool, expect_save: bool) {
         let report = Executor::new(
             self.plan.clone(),
             Arc::new(LocalPermitProvider::unbounded()),
@@ -203,12 +210,12 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
         .run()
         .await
         .unwrap();
-        if !expect_save {
+        if !expect_pass {
             assert!(report.checks[0].retained_artifacts.is_empty());
         }
         assert_eq!(
             report.status,
-            if expect_save {
+            if expect_pass {
                 RunStatus::Passed
             } else {
                 RunStatus::Failed
@@ -224,7 +231,7 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
         summary.source_changed = Some(report.source_changed);
         terminal_status(
             &mut summary,
-            if expect_save {
+            if expect_pass {
                 TestStatus::Passed
             } else {
                 TestStatus::Failed
@@ -317,6 +324,15 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
             "square =",
             "verified-product",
             "dc2 disposable blank",
+            "runtime-session",
+            "private-branch",
+            ".gitignore",
+            "state.db",
+            "session.log",
+            "editor-workspace",
+            "file_id",
+            "nodes/item",
+            "layout.bin",
             "uid:",
         ] {
             assert!(!output.contains(secret), "private input entered output");
@@ -338,11 +354,12 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
         let [mut proof, mut verification, mut manifest, mut report] = original
             .each_ref()
             .map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap());
+        let version = proof["version"].as_u64().unwrap();
         let step = &mut proof["steps"][0];
         let challenge = "e".repeat(64);
         step["challenge"] = json!(challenge);
         step["response_sha256"] = json!(lower_hex(&Sha256::digest(format!(
-            "devcoordinator2-open-v1\0save\0{challenge}{}",
+            "devcoordinator2-open-v{version}\0save\0{challenge}{}",
             step["generation_sha256"].as_str().unwrap()
         ))));
         let bytes = serde_json::to_vec(&proof).unwrap();

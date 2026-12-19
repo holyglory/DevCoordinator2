@@ -1,0 +1,316 @@
+//! A private, read-only view of a simple local Git repository. Never run Git,
+//! interpret repository settings or follow metadata into another directory.
+//! SHA-1 is used only for Git's object names and index format.
+use super::{
+    MAX_BYTES, MAX_FILES, Result, Stamp, beneath, identity, meta, refuse, small_file, stamp, uid,
+};
+use crate::storage::hex;
+use rustix::fs::{Dir, OFlags};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+
+mod objects;
+
+type Id = [u8; 20];
+type Files = BTreeMap<String, Id>;
+
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn branch(path: &str) -> bool {
+    path.strip_prefix("refs/heads/").is_some_and(|name| {
+        !name.starts_with('-')
+            && !name.contains("..")
+            && name.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && !part.ends_with('.')
+                    && !part.ends_with(".lock")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+    })
+}
+
+fn marker(path: &str) -> bool {
+    path.strip_suffix("-workspace.json").is_some_and(|slug| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    })
+}
+
+fn allowed(path: &str, dir: bool) -> bool {
+    if branch(path.strip_prefix("logs/").unwrap_or(path)) {
+        return true;
+    }
+    if dir {
+        matches!(
+            path,
+            "objects"
+                | "objects/info"
+                | "objects/pack"
+                | "refs"
+                | "refs/heads"
+                | "refs/tags"
+                | "logs"
+                | "logs/refs"
+                | "logs/refs/heads"
+                | "hooks"
+                | "info"
+                | "branches"
+        ) || path
+            .strip_prefix("objects/")
+            .is_some_and(|s| lowercase_hex(s, 2))
+    } else {
+        matches!(
+            path,
+            "HEAD" | "index" | "config" | "COMMIT_EDITMSG" | "logs/HEAD" | "description"
+        ) || marker(path)
+            || path
+                .strip_prefix("objects/")
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(a, b)| lowercase_hex(a, 2) && lowercase_hex(b, 38))
+    }
+}
+
+// Inventory even the metadata we do not read. No hook, redirect, link, pack,
+// lock, replacement ref or in-progress operation may silently change the view.
+fn inventory(
+    dir: &File,
+    prefix: &str,
+    owner: u32,
+    entries: &mut BTreeMap<String, Stamp>,
+) -> Result<()> {
+    let initial = stamp(dir)?;
+    let mut listing = Dir::read_from(dir).map_err(|_| refuse())?;
+    for entry in &mut listing {
+        let entry = entry.map_err(|_| refuse())?;
+        let name = entry.file_name().to_str().map_err(|_| refuse())?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let path = format!("{prefix}{name}");
+        let m = meta(&beneath(dir, name.as_ref(), OFlags::PATH)?)?;
+        if entries.len() >= 65536
+            || path.len() > 1024
+            || path.split('/').count() > 32
+            || m.uid() != owner
+            || m.mode() & 0o6022 != 0
+            || !allowed(&path, m.is_dir())
+            || entries.insert(path.clone(), identity(&m)).is_some()
+        {
+            return Err(refuse());
+        }
+        if m.is_dir() {
+            let child = beneath(dir, name.as_ref(), OFlags::DIRECTORY)?;
+            if stamp(&child)? != identity(&m) {
+                return Err(refuse());
+            }
+            inventory(&child, &format!("{path}/"), owner, entries)?;
+        } else if !m.is_file() || m.nlink() != 1 || m.mode() & 0o111 != 0 {
+            return Err(refuse());
+        }
+    }
+    if stamp(dir)? != initial {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+struct Repository {
+    dir: File,
+    entries: BTreeMap<String, Stamp>,
+    compressed: u64,
+    expanded: u64,
+}
+
+impl Repository {
+    fn file(&self, path: &str) -> Result<File> {
+        let expected = self.entries.get(path).ok_or_else(refuse)?;
+        if expected.5 & libc::S_IFMT != libc::S_IFREG {
+            return Err(refuse());
+        }
+        let file = beneath(&self.dir, path.as_ref(), OFlags::empty())?;
+        if stamp(&file)? != *expected {
+            return Err(refuse());
+        }
+        Ok(file)
+    }
+
+    fn text(&self, path: &str) -> Result<String> {
+        String::from_utf8(small_file(&self.file(path)?, 65536)?).map_err(|_| refuse())
+    }
+
+    fn head(&self) -> Result<(String, [u8; 32])> {
+        let raw = self.text("HEAD")?;
+        let target = raw
+            .strip_prefix("ref: ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .filter(|s| branch(s))
+            .ok_or_else(refuse)?;
+        let mut head = None;
+        // The adapter owns the meaning of its registration. Bind its exact
+        // file, contents and branch privately without using any path from it.
+        let mut registration = None;
+        for (path, metadata) in &self.entries {
+            if marker(path) {
+                let bytes = self.text(path)?;
+                let value: serde_json::Value =
+                    serde_json::from_str(&bytes).map_err(|_| refuse())?;
+                let pair = value
+                    .as_array()
+                    .is_some_and(|p| p.len() == 2 && p.iter().all(serde_json::Value::is_object));
+                if registration.is_some() || !(value.is_object() || pair) {
+                    return Err(refuse());
+                }
+                registration = Some((path, metadata, bytes));
+            } else if branch(path) && metadata.5 & libc::S_IFMT == libc::S_IFREG {
+                if metadata.2 != 41 {
+                    return Err(refuse());
+                }
+                let raw = self.text(path)?;
+                let id = raw
+                    .strip_suffix('\n')
+                    .filter(|s| lowercase_hex(s, 40))
+                    .ok_or_else(refuse)?;
+                if path == target {
+                    head = Some(id.to_owned());
+                }
+            }
+        }
+        let private = serde_json::to_vec(&(target, registration)).map_err(|_| refuse())?;
+        Ok((
+            head.ok_or_else(refuse)?,
+            <sha2::Sha256 as sha2::Digest>::digest(private).into(),
+        ))
+    }
+}
+
+// Accept the serialized init settings and inert identity fields only. In
+// particular, no includes, quoting, line continuation or command-valued keys.
+fn config(raw: &str) -> Result<()> {
+    let mut section = "";
+    let mut format = false;
+    let mut worktree = false;
+    for line in raw.lines() {
+        let line = line.trim_matches([' ', '\t']);
+        if matches!(line, "[core]" | "[user]") {
+            section = line;
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or_else(refuse)?;
+        match (
+            section,
+            key.trim_end_matches([' ', '\t']),
+            value.trim_start_matches([' ', '\t']),
+        ) {
+            ("[core]", "repositoryformatversion", "0") => format = true,
+            ("[core]", "bare", "false") => worktree = true,
+            ("[core]", "filemode" | "logallrefupdates", "true")
+            | ("[core]", "autocrlf", "false")
+            | ("[core]", "hooksPath" | "hookspath", "/dev/null") => {}
+            ("[user]", "name" | "email", text)
+                if !text.contains(['\\', '"']) && !text.chars().any(char::is_control) => {}
+            _ => return Err(refuse()),
+        }
+    }
+    if !format || !worktree {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+// Compare the v2 index in its required byte order with the complete measured
+// inventory. Skip only the stat cache. Exact flags exclude conflict stages,
+// assume-unchanged and extended (skip-worktree or intent-to-add) entries.
+fn index<'a>(bytes: &'a [u8], tracked: &Files) -> Result<Option<&'a [u8]>> {
+    if bytes.len() < 32
+        || &bytes[..8] != b"DIRC\0\0\0\x02"
+        || bytes[8..12] != (tracked.len() as u32).to_be_bytes()
+    {
+        return Err(refuse());
+    }
+    let (data, checksum) = bytes.split_at(bytes.len() - 20);
+    if &Sha1::digest(data)[..] != checksum {
+        return Err(refuse());
+    }
+    let mut rest = &data[12..];
+    for (name, id) in tracked {
+        let (entry, next) = rest
+            .split_at_checked((63 + name.len()).next_multiple_of(8))
+            .ok_or_else(refuse)?;
+        if entry[24..28] != 0o100644u32.to_be_bytes()
+            || entry[40..60] != *id
+            || entry[60..62] != (name.len() as u16).to_be_bytes()
+            || &entry[62..62 + name.len()] != name.as_bytes()
+            || entry[62 + name.len()..].iter().any(|b| *b != 0)
+        {
+            return Err(refuse());
+        }
+        rest = next;
+    }
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let (header, cache) = rest.split_at_checked(8).ok_or_else(refuse)?;
+    if &header[..4] != b"TREE" || header[4..] != (cache.len() as u32).to_be_bytes() {
+        return Err(refuse());
+    }
+    Ok(Some(cache))
+}
+
+pub(super) fn revision(root: &File, tracked: &Files) -> Result<(String, [u8; 32])> {
+    let owner = uid()?;
+    let dir = beneath(root, ".git".as_ref(), OFlags::DIRECTORY)?;
+    let m = meta(&dir)?;
+    if m.uid() != owner
+        || m.mode() & 0o6022 != 0
+        || !tracked.contains_key(".gitignore")
+        || tracked.len() > MAX_FILES as usize
+    {
+        return Err(refuse());
+    }
+    let mut entries = BTreeMap::new();
+    inventory(&dir, "", owner, &mut entries)?;
+    // Include room for compression overhead, tree objects and the commit.
+    let budget = MAX_BYTES + 16 * 1024 * 1024;
+    let mut repo = Repository {
+        dir,
+        entries,
+        compressed: budget,
+        expanded: budget,
+    };
+    config(&repo.text("config")?)?;
+    let (head, binding) = repo.head()?;
+    let index_bytes = small_file(&repo.file("index")?, 8 * 1024 * 1024)?;
+    let expected_cache = index(&index_bytes, tracked)?;
+    let files: Vec<_> = tracked
+        .iter()
+        .map(|(name, id)| (name.as_str(), *id))
+        .collect();
+    let (tree, cache) = repo.tree("", &files)?;
+    if expected_cache.is_some_and(|expected| expected != cache.as_slice()) {
+        return Err(refuse());
+    }
+    repo.commit(&head, &tree)?;
+    let mut current = BTreeMap::new();
+    inventory(&repo.dir, "", owner, &mut current)?;
+    if current != repo.entries
+        || stamp(&beneath(root, ".git".as_ref(), OFlags::DIRECTORY)?)? != identity(&m)
+    {
+        return Err(refuse());
+    }
+    Ok((head, binding))
+}
