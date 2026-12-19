@@ -120,6 +120,13 @@ struct Mount {
     target: PathBuf,
 }
 
+const CHECKOUT_ALIAS: &str = "another mount namespace or alias still exposes this checkout";
+
+enum MountExposure {
+    Clear,
+    AncestorAlias,
+}
+
 /// An existing checkout bind can be retargeted only when every namespace
 /// exposes its backing data through the declared binding or the backing path.
 /// This includes bindings of individual files under the checkout.
@@ -128,8 +135,30 @@ pub(in super::super) fn check_checkout_mount_aliases(
     root: &Path,
     backing: &Path,
     active: &Path,
+    revalidate: impl Fn() -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
+    if let MountExposure::AncestorAlias = inspect_aliases(device, root, backing, active)? {
+        // A temporary namespace may have mounted a wider tree. Require the
+        // same binding and a complete, independent clear observation once.
+        revalidate()?;
+        if let MountExposure::AncestorAlias = inspect_aliases(device, root, backing, active)? {
+            return Err(fail(CHECKOUT_ALIAS));
+        }
+        // A clear scan of the original tree cannot authorize a different
+        // directory or binding installed while we were walking namespaces.
+        revalidate()?;
+    }
+    Ok(())
+}
+
+fn inspect_aliases(
+    device: &str,
+    root: &Path,
+    backing: &Path,
+    active: &Path,
+) -> Result<MountExposure, ProtocolError> {
     let mut inspected = BTreeSet::new();
+    let mut exposure = MountExposure::Clear;
     for process in
         std::fs::read_dir("/proc").map_err(|_| fail("mount namespace inventory unavailable"))?
     {
@@ -163,9 +192,14 @@ pub(in super::super) fn check_checkout_mount_aliases(
             if let Ok(relative) = root.strip_prefix(&mount.root) {
                 let observed = mount.target.join(relative);
                 if observed != backing && observed != active {
-                    return Err(fail(
-                        "another mount namespace or alias still exposes this checkout",
-                    ));
+                    #[cfg(test)]
+                    super::test_fault::alias_observed(&mount.target);
+                    if relative.as_os_str().is_empty() {
+                        return Err(fail(CHECKOUT_ALIAS));
+                    }
+                    // Finish the scan. A direct or nested alias, or missing
+                    // evidence in any namespace, must still block this pass.
+                    exposure = MountExposure::AncestorAlias;
                 }
             } else if mount.root.starts_with(root) {
                 return Err(fail("a bind mount still exposes part of this checkout"));
@@ -173,7 +207,7 @@ pub(in super::super) fn check_checkout_mount_aliases(
         }
         inspected.insert(ns);
     }
-    Ok(())
+    Ok(exposure)
 }
 
 fn mounts(content: &str) -> Result<Vec<Mount>, ProtocolError> {
@@ -205,31 +239,70 @@ fn mounts(content: &str) -> Result<Vec<Mount>, ProtocolError> {
         .collect()
 }
 
-/// Reuse the existing complete mount-namespace alias guard for preservation
-/// of terminal runtime IPC. This does not change copy-retirement semantics.
-pub(in super::super) fn ensure_terminal_ipc_mounts(source: &Path) -> Result<(), ProtocolError> {
-    let metadata =
-        std::fs::metadata(source).map_err(|_| fail("terminal IPC source unavailable"))?;
+#[derive(PartialEq, Eq)]
+struct TerminalMount {
+    identity: String,
+    device: String,
+    root: PathBuf,
+    record: String,
+}
+
+fn terminal_mount(source: &Path) -> Result<(File, TerminalMount), ProtocolError> {
+    let directory = crate::storage::fs::open_directory(source)
+        .map_err(|_| fail("terminal IPC source unavailable"))?;
+    let metadata = directory
+        .metadata()
+        .map_err(|_| fail("terminal IPC source unavailable"))?;
+    let identity = open_directory_identity(&directory, &metadata)?;
     let device = format!(
         "{}:{}",
         libc::major(metadata.dev()),
         libc::minor(metadata.dev())
     );
-    let own = mounts(
-        &read(Path::new("/proc/self/mountinfo"))?
-            .ok_or_else(|| fail("mount namespace unavailable"))?,
-    )?;
-    let mount = own
-        .iter()
-        .filter(|mount| mount.device == device && source.starts_with(&mount.target))
-        .max_by_key(|mount| mount.target.components().count())
+    // Pin the actual mount selected by this directory, including its options.
+    // A replacement can have the same path and device as the original.
+    let id = super::super::mounted::directory_mount_id(&directory)?;
+    let own = read(Path::new("/proc/self/mountinfo"))?
+        .ok_or_else(|| fail("mount namespace unavailable"))?;
+    let mut records = own
+        .lines()
+        .filter(|line| line.split_whitespace().next() == Some(id.as_str()));
+    let record = records
+        .next()
+        .ok_or_else(|| fail("source filesystem mount unavailable"))?;
+    let mount = mounts(record)?
+        .pop()
+        .filter(|mount| records.next().is_none() && mount.device == device)
         .ok_or_else(|| fail("source filesystem mount unavailable"))?;
     let root = mount.root.join(
         source
             .strip_prefix(&mount.target)
             .map_err(|_| fail("source mount binding invalid"))?,
     );
-    check_checkout_mount_aliases(&device, &root, source, source)
+    let observation = TerminalMount {
+        identity,
+        device,
+        root,
+        record: record.to_owned(),
+    };
+    Ok((directory, observation))
+}
+
+/// Reuse the existing complete mount-namespace alias guard for preservation
+/// of terminal runtime IPC. This does not change copy-retirement semantics.
+pub(in super::super) fn ensure_terminal_ipc_mounts(source: &Path) -> Result<(), ProtocolError> {
+    // Keep the original mount alive through both scans and rechecks. Linux
+    // can recycle its ID immediately after the last open handle is closed.
+    let (_pin, original) = terminal_mount(source)?;
+    check_checkout_mount_aliases(&original.device, &original.root, source, source, || {
+        let (_current, observed) = terminal_mount(source)?;
+        if observed != original {
+            return Err(fail(
+                "terminal IPC source or mount changed during inspection",
+            ));
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn ensure(
