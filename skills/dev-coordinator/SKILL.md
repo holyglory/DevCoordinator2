@@ -443,13 +443,21 @@ capacity, queues and devices in each host's `health`. An exclusive name
 such as `gpu` coordinates workers' jobs that request that exact name.
 Check physical hardware separately. A `device:` lock requires an advertised
 label. Existing wrappers, supervisor leases, interactive pipes and reverse
-forwarding can require a different approved route. Review inputs and outputs,
-then use `execution.submit` with the registered checkout, a stable request
+forwarding can require a different approved route. Review inputs and outputs.
+Use `output_files` for exact regular files on workers advertising
+`health.exact_output_files`. A child can satisfy a recursive `outputs` path.
+Never widen a file request to a tree without authority. If manual inspection
+is needed before cleanup, set `hold_for_review` on a supporting controller.
+It can also retain recursive results from older workers. Restore missing
+capability for an existing job and let it continue automatically.
+Use `execution.submit` with the registered checkout, a stable request
 key and any resource or quiet requirements. Follow `execution.status` and
 use `execution.commit` for a held reservation. Retrieve the verified archive
 with `execution-download` or `execution.result` and check its exit status.
-If status reports `outputs_incomplete`, read the recovery advice and recover
-needed data before any authorized `execution.release`. Cleanup retains a
+For `review_pending`, check the files before release. For `outputs_incomplete`,
+read the recovery advice and recover needed data. Only then authorize
+cleanup within the user's instructions using `execution.release` with the
+original job's `id` and verified `result_sha256`. Confirm `released`. Cleanup retains a
 small hashed receipt for safe retries. Use a reviewed alternative if even
 that residue is forbidden.
 The host owns its queue. A lost connection does not authorize duplicate

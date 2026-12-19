@@ -143,10 +143,98 @@ fn snapshot(dir: &Path) -> Job {
         demand: Demand::default(),
         native: false,
         outputs: vec!["output".into()],
+        output_files: vec![],
+        hold_for_review: false,
         source_sha256: digest_file(&source).unwrap(),
         source_bytes: source.metadata().unwrap().len(),
         reservation_seconds: 120,
     }
+}
+
+#[tokio::test]
+#[ignore = "requires DEVCOORDINATOR2_TEST_WORKER pointing to the candidate worker binary"]
+async fn exact_files_and_review_preserve_evidence_across_worker_versions() {
+    let worker = Worker::new();
+    let (mut service, identity) = worker.start().await;
+    let (session, health) = Session::open(worker.command("rpc"), None).await.unwrap();
+    session.close().await.unwrap();
+    let origin = tempdir().unwrap();
+    let dir = origin.path();
+    let mut job = snapshot(dir);
+    job.command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "mkdir picture.png && cp input picture.png/child && cp input output".into(),
+    ];
+    job.output_files.push("picture.png".into());
+    job.hold_for_review = true;
+    if !health.exact_output_files {
+        let error = step(
+            worker.command("rpc"),
+            &identity,
+            &job,
+            dir,
+            false,
+            None,
+            STEP_CHUNKS,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(worker.jobs(), 0);
+        // This is a new, deliberately recursive submission with a manual
+        // review requirement. The coordinator never rewrites the first one.
+        job.id = "origin-recursive".into();
+        job.output_files.clear();
+        job.outputs.push("picture.png".into());
+    }
+
+    let remote = worker.reserve(&identity, &job, dir).await;
+    let collected = worker.collect_reserved(&identity, &job, dir).await;
+    let archive_path = dir.join("result.tar.gz");
+    let digest = &collected.result_sha256;
+    assert_eq!(&digest_file(&archive_path).unwrap(), digest);
+    let bundle = dir.join("download");
+    archive::unpack(&archive_path, &bundle).unwrap();
+    assert!(bundle.join("outputs/output").is_file());
+    assert_eq!(
+        bundle.join("outputs/picture.png/child").is_file(),
+        !health.exact_output_files
+    );
+    let check = async |spec: &Job, release_requested| {
+        step(
+            worker.command("rpc"),
+            &identity,
+            spec,
+            dir,
+            true,
+            Some(Collected {
+                digest,
+                release_requested,
+            }),
+            STEP_CHUNKS,
+        )
+        .await
+        .unwrap()
+    };
+    let expected = if health.exact_output_files {
+        "outputs_incomplete"
+    } else {
+        "review_pending"
+    };
+    assert_eq!(check(&job, false).await.phase, expected);
+    assert!(remote.join("work/picture.png/child").is_file());
+    // The origin must catch a substituted directory even when the producer
+    // truthfully reported that all of its recursive declarations were met.
+    let mut strict = job.clone();
+    strict.outputs = vec!["output".into()];
+    strict.output_files = vec!["picture.png".into()];
+    strict.hold_for_review = false;
+    assert_eq!(check(&strict, false).await.phase, "outputs_incomplete");
+    assert_eq!(worker.jobs(), 1);
+    assert_eq!(check(&job, true).await.phase, "released");
+    assert_eq!(worker.jobs(), 0);
+    service.kill().await.unwrap();
 }
 
 #[tokio::test]

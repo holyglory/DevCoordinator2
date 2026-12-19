@@ -23,6 +23,11 @@ pub struct Job {
     pub demand: Demand,
     pub native: bool,
     pub outputs: Vec<String>,
+    /// Omit defaults so old request hashes and strict v1 peers still match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_for_review: bool,
     pub source_sha256: String,
     pub source_bytes: u64,
     pub reservation_seconds: u32,
@@ -52,6 +57,9 @@ pub struct QueueItem {
 pub struct Health {
     pub worker_id: String,
     pub version: u32,
+    /// This worker enforces exact regular-file declarations before packing.
+    #[serde(default)]
+    pub exact_output_files: bool,
     pub os: String,
     pub arch: String,
     pub coordinator: bool,

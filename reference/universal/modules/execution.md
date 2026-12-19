@@ -48,6 +48,13 @@
 
 ### Tools and asynchronous work
 
+- For direct worker transfers, declare required regular files exactly.
+  Check support at both ends. Recursive collection can accept a descendant
+  and can collect more data than authorized. Request a review hold when
+  inspection must precede cleanup. Preserve the workspace on missing or
+  ambiguous results. Verify the files and match the job and digest before
+  authorizing release within the user's instructions.
+
 - Partition tool calls into dependency layers. Execute safe independent
   calls in the same layer concurrently; serialize only real dependencies,
   semantic decisions, approvals, or conflicting mutations.

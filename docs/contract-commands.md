@@ -1399,7 +1399,13 @@ check `execution.status` for recovery advice in `refusal`, read private
 chunks with `execution.result` or download the verified archive with
 `execution-download`. If a required output is missing, recover any remaining
 data before using the destructive `execution.release` with that job's ID and
-verified result digest. Ordinary complete results need no manual release.
+verified result digest. Choose `output_files` for literal regular files on
+hosts advertising `health.exact_output_files`. Keep `outputs` for recursive
+paths. Either kind can request `hold_for_review`. A complete result then waits
+in `review_pending` until the submitting account checks the archive and calls
+`execution.release` with the matching `id` and `result_sha256`. Without that
+option complete results release automatically. See the
+[output and recovery guide](execution-hosts.md).
 The destination uses `execution.broker` for local admission and recovery.
 The SSH transport carries the request on its own standard input. The job
 receives closed input and writes to logs. Use an existing reviewed transport

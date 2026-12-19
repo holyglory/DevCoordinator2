@@ -94,6 +94,12 @@ fn refusal_for(problem: Option<&str>, phase: Option<&str>) -> Option<api::Refusa
             "Inspect execution.list, restore the worker connection, and retry while preserving this status.",
             true,
         ),
+        "output_files_unsupported" => (
+            "output_files_unsupported",
+            "This worker cannot collect exact regular files.",
+            "Keep this job and restore a worker advertising health.exact_output_files. Collection will continue automatically.",
+            true,
+        ),
         "version_mismatch" => (
             "worker_version_mismatch",
             "The selected worker does not speak the required execution protocol.",
@@ -421,12 +427,16 @@ fn require_local(caller: &Caller) -> Result<()> {
 impl Execution {
     pub(crate) fn submit(&self, p: api::Submit, caller: &Caller) -> Result<api::Status> {
         require_local(caller)?;
+        if !archive::valid_outputs(&p.outputs, &p.output_files) {
+            return Err(bad(
+                "Use relative paths. Each output_files entry must be unique, absent from outputs and never a parent of another declaration.",
+            ));
+        }
         if p.title.trim().is_empty()
             || p.title.len() > 180
             || p.title.chars().any(char::is_control)
             || p.command.first().is_none_or(String::is_empty)
             || p.command.iter().any(|a| a.contains('\0'))
-            || p.outputs.iter().any(|v| !archive::valid_relative(v))
             || p.inputs.iter().any(|v| !archive::valid_relative(v))
             || p.reservation_seconds > 3600
             || p.idempotency_key.trim().is_empty()
@@ -474,12 +484,19 @@ impl Execution {
         if registered.repository_id != p.repository_id {
             return Err(denied());
         }
-        let (origin,worker_id,owner_uid)=self.database.read(|c|Ok(c.query_row(
-            "SELECT l.worker_id,h.worker_id,h.owner_uid FROM execution_hosts l JOIN execution_hosts h ON h.name=$1 WHERE l.name='local' AND l.worker_id IS NOT NULL AND h.worker_id IS NOT NULL",
-            [&p.host],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?))).optional()?)).map_err(db)?
+        let (origin,worker_id,owner_uid,exact)=self.database.read(|c|Ok(c.query_row(
+            "SELECT l.worker_id,h.worker_id,h.owner_uid,COALESCE(h.health->'exact_output_files'='true'::jsonb,false)
+             FROM execution_hosts l JOIN execution_hosts h ON h.name=$1
+             WHERE l.name='local' AND l.worker_id IS NOT NULL AND h.worker_id IS NOT NULL",
+            [&p.host],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,bool>(3)?))).optional()?)).map_err(db)?
             .ok_or_else(||conflict("Wait for the local and selected workers to confirm their identities."))?;
         if owner_uid != caller.uid {
             return Err(denied());
+        }
+        if !p.output_files.is_empty() && !exact {
+            return Err(conflict(
+                "No job was submitted. Check execution.list for health.exact_output_files on this worker. Upgrade it or use an authorized exact-file transfer before retrying.",
+            ));
         }
         let id = fresh_id().map_err(storage)?;
         private_dir(&self.root).map_err(storage)?;
@@ -520,6 +537,8 @@ impl Execution {
             demand: p.demand,
             native: p.native,
             outputs: p.outputs,
+            output_files: p.output_files,
+            hold_for_review: p.hold_for_review,
             source_sha256: digest_file(&path).map_err(storage)?,
             source_bytes: archive.metadata().map_err(storage)?.len(),
             reservation_seconds: p.reservation_seconds,
@@ -585,11 +604,11 @@ impl Execution {
         require_local(caller)?;
         let changed=self.database.call(|c|Ok(c.execute(
             "UPDATE execution_jobs SET phase='release_requested', retry_at=0 WHERE id=$1 AND owner_uid=$2
-                AND phase='outputs_incomplete' AND result_sha256=$3",
+                AND phase IN ('outputs_incomplete','review_pending') AND result_sha256=$3",
             params![p.id,caller.uid,p.result_sha256])?)).map_err(db)?;
         if changed == 0 {
             return Err(conflict(
-                "Release requires an incomplete job and its exact verified archive digest.",
+                "Release requires a job held for recovery or review and its exact verified archive digest.",
             ));
         }
         self.signal.notify_one();

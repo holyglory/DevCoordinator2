@@ -106,6 +106,13 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
     assert_eq!(demand["external_conditions_guaranteed"], false);
     assert!(inventory["hosts"][1]["health"]["queue"].is_array());
     assert!(inventory["hosts"][1]["health"]["devices"].is_array());
+    assert_eq!(inventory["hosts"][1]["health"]["exact_output_files"], true);
+    for (field, term) in [
+        ("output_files", "health.exact_output_files"),
+        ("hold_for_review", "review_pending"),
+    ] {
+        assert!(contract["outputs"][field].as_str().unwrap().contains(term));
+    }
     let runtime = &contract["runtime"];
     assert_eq!(runtime["stdin"], "null");
     assert_eq!(runtime["stdout"], "stdout.log");
@@ -138,11 +145,21 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
         ],
         inputs: vec![],
         outputs: vec!["output".into()],
+        output_files: vec![],
+        hold_for_review: false,
         native: false,
         demand: Default::default(),
         reservation_seconds: 60,
         idempotency_key: "one".into(),
     };
+    // Older callers must retain the same idempotency fingerprint.
+    let legacy = serde_json::to_value(&request).unwrap();
+    assert!(legacy.get("output_files").is_none());
+    assert!(legacy.get("hold_for_review").is_none());
+    assert_eq!(
+        serde_json::from_value::<api::Submit>(legacy.clone()).unwrap(),
+        request
+    );
     let first = service.submit(request.clone(), &caller).unwrap();
     fs::write(checkout.join("source"), b"later").unwrap();
     assert_eq!(
@@ -218,7 +235,7 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
                 outputs: vec!["valid".into(), "missing".into()],
                 idempotency_key: "two".into(),
                 reservation_seconds: 0,
-                ..request
+                ..request.clone()
             },
             &caller,
         )
@@ -256,6 +273,164 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
     assert_eq!(partial().phase, "outputs_incomplete");
     release(state.result_sha256.unwrap()).unwrap();
     until(|| partial().phase == "released").await;
+    assert_eq!(
+        fs::read_dir(serving.join("worker-data/jobs"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // A folder named like a picture does not supply the required file.
+    // Use the ordinary serialized request so the test exercises the API.
+    let mut definition = legacy;
+    definition["reservation_seconds"] = 0.into();
+    definition["outputs"] = serde_json::json!(["evidence"]);
+    definition["output_files"] = serde_json::json!(["evidence/picture.png", "summary"]);
+    definition["idempotency_key"] = "strict".into();
+    definition["command"] = serde_json::json!([
+        "/bin/sh",
+        "-c",
+        "mkdir -p evidence/picture.png && cp source evidence/picture.png/child && cp source summary"
+    ]);
+    let submit = |v: &serde_json::Value| serde_json::from_value::<api::Submit>(v.clone()).unwrap();
+    let exact = submit(&definition);
+    for paths in [
+        vec!["/absolute"],
+        vec!["../unsafe"],
+        vec!["evidence"],
+        vec!["one", "one"],
+        vec!["one", "one/two"],
+    ] {
+        let invalid = api::Submit {
+            output_files: paths.into_iter().map(String::from).collect(),
+            ..exact.clone()
+        };
+        assert!(recovered.submit(invalid, &caller).is_err());
+    }
+    let held = recovered.submit(exact.clone(), &caller).unwrap();
+    let current = || recovered.status(&held.id, &caller).unwrap();
+    until(|| matches!(current().phase.as_str(), "released" | "outputs_incomplete")).await;
+    assert_eq!(current().phase, "outputs_incomplete");
+    let proof = path.join("strict.tar.gz");
+    download(&rpc, &held.id, &proof).await.unwrap();
+    let strict = path.join("strict");
+    devcoordinator2_worker::archive::unpack(&proof, &strict).unwrap();
+    assert_eq!(fs::read(strict.join("outputs/summary")).unwrap(), b"later");
+    assert_eq!(
+        fs::read(strict.join("outputs/evidence/picture.png/child")).unwrap(),
+        b"later"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(strict.join("result.json")).unwrap()).unwrap();
+    assert_eq!(
+        report["incomplete_outputs"],
+        serde_json::json!(["evidence/picture.png"])
+    );
+    assert_eq!(
+        recovered.submit(exact.clone(), &caller).unwrap().id,
+        held.id
+    );
+    let mut changed = definition.clone();
+    changed["output_files"] = serde_json::json!(["summary"]);
+    assert!(recovered.submit(submit(&changed), &caller).is_err());
+    let digest = current().result_sha256.unwrap();
+    assert_eq!(digest, digest_file(&proof).unwrap());
+    recovered
+        .release(
+            api::Release {
+                id: held.id.clone(),
+                result_sha256: digest,
+            },
+            &caller,
+        )
+        .unwrap();
+    until(|| current().phase == "released").await;
+
+    // A complete result normally releases automatically. A review request
+    // must survive controller restart, a lost local file and a bad digest.
+    definition["command"] = serde_json::json!([
+        "/bin/sh",
+        "-c",
+        "mkdir -p evidence && cp source evidence/picture.png && cp source summary"
+    ]);
+    definition["idempotency_key"] = "strict-ok".into();
+    let automatic = recovered.submit(submit(&definition), &caller).unwrap();
+    until(|| recovered.status(&automatic.id, &caller).unwrap().phase == "released").await;
+    let saved = path.join("strict-ok.tar.gz");
+    download(&rpc, &automatic.id, &saved).await.unwrap();
+    let complete = path.join("strict-ok");
+    devcoordinator2_worker::archive::unpack(&saved, &complete).unwrap();
+    assert_eq!(
+        fs::read(complete.join("outputs/evidence/picture.png")).unwrap(),
+        b"later"
+    );
+    definition["hold_for_review"] = true.into();
+    assert!(recovered.submit(submit(&definition), &caller).is_err());
+    definition["idempotency_key"] = "review".into();
+    let review = recovered.submit(submit(&definition), &caller).unwrap();
+    let pending = || recovered.status(&review.id, &caller).unwrap();
+    until(|| matches!(pending().phase.as_str(), "review_pending" | "released")).await;
+    assert_eq!(pending().phase, "review_pending");
+    assert!(pending().problem.is_none());
+    let verified = pending().result_sha256.unwrap();
+    stop.send(true).unwrap();
+    running.await.unwrap();
+    // Older inventories carry no capability. Retrieving an existing request
+    // still works, but no new strict job can be sent against that observation.
+    database
+        .transaction(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE execution_hosts SET health=health-'exact_output_files' WHERE name=$1",
+                    [&name],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    let recovered = create();
+    assert!(!host().health.unwrap().exact_output_files);
+    let unsupported = api::Submit {
+        idempotency_key: "unsupported".into(),
+        ..submit(&definition)
+    };
+    assert!(recovered.submit(unsupported, &caller).is_err());
+    assert_eq!(
+        recovered
+            .submit(submit(&definition), &caller)
+            .unwrap()
+            .phase,
+        "review_pending"
+    );
+    let pending = || recovered.status(&review.id, &caller).unwrap();
+    let (stop, running) = start(recovered.clone());
+    until(|| host().health.is_some_and(|h| h.exact_output_files)).await;
+    assert_eq!(pending().phase, "review_pending");
+    let release = |digest| {
+        recovered.release(
+            api::Release {
+                id: review.id.clone(),
+                result_sha256: digest,
+            },
+            &caller,
+        )
+    };
+    assert!(release("0".repeat(64)).is_err());
+    assert!(
+        fs::read_dir(serving.join("worker-data/jobs"))
+            .unwrap()
+            .any(|e| e
+                .unwrap()
+                .path()
+                .join("work/evidence/picture.png")
+                .is_file())
+    );
+    let copy = recovered.root.join(&review.id).join("result.tar.gz");
+    assert_eq!(digest_file(&copy).unwrap(), verified);
+    fs::remove_file(&copy).unwrap();
+    release(verified.clone()).unwrap();
+    until(|| pending().phase == "released").await;
+    assert_eq!(digest_file(&copy).unwrap(), verified);
     assert_eq!(
         fs::read_dir(serving.join("worker-data/jobs"))
             .unwrap()

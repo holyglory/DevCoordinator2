@@ -104,7 +104,7 @@ async fn step(
     verified: Option<Collected<'_>>,
     mut chunks: usize,
 ) -> io::Result<Reply> {
-    let (mut session, _) = Session::open(command, Some(worker)).await?;
+    let (mut session, health) = Session::open(command, Some(worker)).await?;
     let id = || job.id.clone();
     let mut reply = if let Some(Collected {
         digest,
@@ -121,15 +121,21 @@ async fn step(
                 file.seek(SeekFrom::Start(0)).await?;
                 let file = file.into_std().await;
                 let outputs = job.outputs.clone();
+                let output_files = job.output_files.clone();
                 let complete = tokio::task::spawn_blocking(move || {
-                    devcoordinator2_worker::archive::outputs_complete(file, &outputs)
+                    devcoordinator2_worker::archive::outputs_complete(file, &outputs, &output_files)
                 })
                 .await
                 .map_err(io::Error::other)??;
-                if !complete {
+                if !complete || job.hold_for_review {
                     session.close().await?;
                     return Ok(Reply {
-                        phase: "outputs_incomplete".into(),
+                        phase: if complete {
+                            "review_pending"
+                        } else {
+                            "outputs_incomplete"
+                        }
+                        .into(),
                         result_sha256: digest.into(),
                         result_bytes: bytes,
                         ..Default::default()
@@ -158,9 +164,20 @@ async fn step(
         }
         status
     } else {
-        // Begin is idempotent and binds the *entire* job, including the
-        // immutable source digest. Its offset survives lost Write replies.
-        session.call(Request::Begin { job: job.clone() }).await?
+        // A saved observation can age while the source is being prepared.
+        // Never translate an exact file into an older recursive request.
+        if !job.output_files.is_empty() && !health.exact_output_files {
+            session.close().await?;
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "exact files unavailable",
+            ));
+        }
+        // Retention is decided by the origin. Do not send an unknown field
+        // to an older worker for a review-only request.
+        let mut wire = job.clone();
+        wire.hold_for_review = false;
+        session.call(Request::Begin { job: wire }).await?
     };
     if reply.phase == "uploading" {
         reply = upload(&mut session, job, dir, reply, &mut chunks).await?;

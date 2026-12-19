@@ -111,6 +111,11 @@ pub fn validate_dev_coordinator_contract(
             "execution.status",
             "execution.commit",
             "execution.result",
+            "execution.release",
+            "exact_output_files",
+            "output_files",
+            "hold_for_review",
+            "review_pending",
             "execution-download",
             "binding_digest",
             "queue_position",
@@ -878,6 +883,11 @@ mod tests {
             );
         }
         for required in [
+            "execution.release",
+            "exact_output_files",
+            "output_files",
+            "hold_for_review",
+            "review_pending",
             "agent.message.poll",
             "agent.message.claim",
             "agent.message.ack",

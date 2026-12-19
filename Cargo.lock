@@ -588,6 +588,7 @@ dependencies = [
  "sysinfo",
  "tar",
  "tempfile",
+ "winapi-util",
 ]
 
 [[package]]

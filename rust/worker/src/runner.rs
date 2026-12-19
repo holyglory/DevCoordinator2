@@ -362,14 +362,20 @@ fn tree_size(dir: &Path) -> u64 {
     size
 }
 
-fn outputs(root: &Path, names: &[String], incomplete: &mut Vec<String>) -> BTreeSet<String> {
+fn outputs(root: &Path, job: &Job, incomplete: &mut Vec<String>) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     let mut visited = HashSet::new();
-    let mut remaining = names
+    let mut remaining = job
+        .outputs
         .iter()
-        .map(|name| (name.clone(), name))
+        .map(|name| (name.clone(), name, true))
+        .chain(
+            job.output_files
+                .iter()
+                .map(|name| (name.clone(), name, false)),
+        )
         .collect::<Vec<_>>();
-    while let Some((name, declared)) = remaining.pop() {
+    while let Some((name, declared, recursive)) = remaining.pop() {
         if !visited.insert((declared, name.clone())) {
             continue;
         }
@@ -390,13 +396,13 @@ fn outputs(root: &Path, names: &[String], incomplete: &mut Vec<String>) -> BTree
                 // tar header. Reopen safely at pack time in case of replacement.
                 archive::check_file(root, &name)?;
                 files.insert(name);
-            } else if meta.is_dir() {
+            } else if recursive && meta.is_dir() {
                 for entry in fs::read_dir(path)? {
                     let file = entry?
                         .file_name()
                         .into_string()
                         .map_err(|_| store::reject("invalid_output"))?;
-                    remaining.push((format!("{name}/{file}"), declared));
+                    remaining.push((format!("{name}/{file}"), declared, true));
                 }
             } else {
                 return Err(store::reject("special_output"));
@@ -410,12 +416,21 @@ fn outputs(root: &Path, names: &[String], incomplete: &mut Vec<String>) -> BTree
     files
 }
 
-fn bundle(dir: &Path, execution: &mut Execution, names: &[String]) -> io::Result<()> {
+fn bundle(dir: &Path, execution: &mut Execution, job: &Job) -> io::Result<()> {
     let work = dir.join("work");
-    let files = outputs(&work, names, &mut execution.incomplete_outputs);
-    if !execution.incomplete_outputs.is_empty() {
-        execution.failure = Some("output_collection_failed".into());
-    }
+    let files = if execution.started_at.is_none()
+        && archive::confirmed_non_start(execution.failure.as_deref())
+    {
+        // Keep the launch failure and never package staged inputs as results.
+        execution.incomplete_outputs.clone_from(&job.output_files);
+        BTreeSet::new()
+    } else {
+        let files = outputs(&work, job, &mut execution.incomplete_outputs);
+        if !execution.incomplete_outputs.is_empty() {
+            execution.failure = Some("output_collection_failed".into());
+        }
+        files
+    };
     let temp = dir.join("result.tmp");
     let file = store::options()
         .write(true)
@@ -440,16 +455,9 @@ fn finish(dir: &Path, record: &Record, mut execution: Execution) -> io::Result<(
     for name in LOGS {
         log(dir, name)?.sync_all()?;
     }
-    let names = if execution.started_at.is_none()
-        && archive::confirmed_non_start(execution.failure.as_deref())
-    {
-        &[][..]
-    } else {
-        record.job.outputs.as_slice()
-    };
     // A write failure or a mid-pack change must retry packaging the saved
     // execution on reconciliation, never replace it with a logs-only success.
-    bundle(dir, &mut execution, names)?;
+    bundle(dir, &mut execution, &record.job)?;
     let path = dir.join(RESULT);
     store::save(
         &dir.join(RECEIPT),

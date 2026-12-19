@@ -64,7 +64,7 @@ impl Execution {
 
     fn jobs(&self) -> Result<Vec<Progress>> {
         self.database.read(|c|{
-            let mut q=c.prepare("SELECT h.target,h.owner_uid,h.windows,h.worker_id,j.job::text,j.commit_requested,j.result_sha256,j.attempts,j.phase='release_requested' FROM execution_jobs j JOIN execution_hosts h ON j.host=h.name WHERE j.phase NOT IN ('released','rejected','outputs_incomplete') AND j.retry_at<=$1 AND h.problem IS NULL AND h.worker_id IS NOT NULL AND h.sampled_at>=$2 ORDER BY j.retry_at,j.created_at")?;
+            let mut q=c.prepare("SELECT h.target,h.owner_uid,h.windows,h.worker_id,j.job::text,j.commit_requested,j.result_sha256,j.attempts,j.phase='release_requested' FROM execution_jobs j JOIN execution_hosts h ON j.host=h.name WHERE j.phase NOT IN ('released','rejected','outputs_incomplete','review_pending') AND j.retry_at<=$1 AND h.problem IS NULL AND h.worker_id IS NOT NULL AND h.sampled_at>=$2 ORDER BY j.retry_at,j.created_at")?;
             let rows=q.query_map(params![now(),now().saturating_sub(45)],|r|Ok((Destination{target:r.get(0)?,uid:r.get(1)?,windows:r.get(2)?,worker_id:r.get(3)?},r.get::<_,String>(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?;
             let mut work=Vec::new();
             for row in rows{
@@ -89,8 +89,20 @@ impl Execution {
         let id = p.job.id;
         match reply {
             Ok(reply) => {
-                let phase = reply.phase;
-                let sha = if matches!(phase.as_str(), "collected" | "outputs_incomplete") {
+                // A missing local copy requires another transfer, possibly
+                // many chunks. Keep the release decision bound to the same
+                // digest through recovery, including controller restarts.
+                let phase = if p.release_requested
+                    && matches!(reply.phase.as_str(), "receiving" | "collected")
+                {
+                    "release_requested".to_owned()
+                } else {
+                    reply.phase
+                };
+                let sha = if matches!(
+                    phase.as_str(),
+                    "collected" | "outputs_incomplete" | "review_pending"
+                ) {
                     Some(reply.result_sha256)
                 } else {
                     None
@@ -114,6 +126,10 @@ impl Execution {
                 let retry = now() + 2u64.pow(p.attempts.min(6));
                 let rejected = e.kind() == io::ErrorKind::InvalidInput && p.verified.is_none();
                 let problem = match e.kind() {
+                    io::ErrorKind::Unsupported if !p.job.output_files.is_empty() => {
+                        "output_files_unsupported"
+                    }
+                    io::ErrorKind::Unsupported => "version_mismatch",
                     io::ErrorKind::InvalidData => "verification_failed",
                     io::ErrorKind::PermissionDenied => "identity_changed",
                     io::ErrorKind::InvalidInput => "request_refused",

@@ -25497,6 +25497,11 @@
                 },
                 "type": "array"
               },
+              "exact_output_files": {
+                "default": false,
+                "description": "This worker enforces exact regular-file declarations before packing.",
+                "type": "boolean"
+              },
               "metrics": {
                 "$ref": "#/$defs/Metrics"
               },
@@ -25640,11 +25645,19 @@
               "declared_output_prefix": {
                 "type": "string"
               },
+              "hold_for_review": {
+                "default": "",
+                "type": "string"
+              },
               "incomplete_outputs": {
                 "type": "string"
               },
               "logs_preserved_on_collection_failure": {
                 "type": "boolean"
+              },
+              "output_files": {
+                "default": "",
+                "type": "string"
               },
               "per_job_record_zero_guarantee": {
                 "type": "boolean"
@@ -26278,6 +26291,11 @@
                 },
                 "type": "array"
               },
+              "exact_output_files": {
+                "default": false,
+                "description": "This worker enforces exact regular-file declarations before packing.",
+                "type": "boolean"
+              },
               "metrics": {
                 "$ref": "#/$defs/Metrics"
               },
@@ -26421,11 +26439,19 @@
               "declared_output_prefix": {
                 "type": "string"
               },
+              "hold_for_review": {
+                "default": "",
+                "type": "string"
+              },
               "incomplete_outputs": {
                 "type": "string"
               },
               "logs_preserved_on_collection_failure": {
                 "type": "boolean"
+              },
+              "output_files": {
+                "default": "",
+                "type": "string"
               },
               "per_job_record_zero_guarantee": {
                 "type": "boolean"
@@ -26620,7 +26646,7 @@
           }
         ]
       },
-      "description": "Submit a snapshot and argv after checking execution.list. Named locks require all participants. A reservation requires execution.commit.",
+      "description": "Submit a snapshot and argv after checking execution.list. Use output_files for exact files, outputs for recursive paths and hold_for_review for manual release. Named locks require all participants. A reservation requires execution.commit.",
       "inputSchema": {
         "$defs": {
           "Demand": {
@@ -26680,6 +26706,10 @@
             },
             "description": "See execution.list contract.demand. Exact locks such as \"gpu\" require\nevery participant to opt in. A \"device:\" label must be advertised."
           },
+          "hold_for_review": {
+            "description": "Keep a complete workspace until a digest-bound execution.release.",
+            "type": "boolean"
+          },
           "host": {
             "type": "string"
           },
@@ -26698,6 +26728,13 @@
             "default": false,
             "description": "Use the SSH user's profile. Both modes use a job directory and log\nstdout and stderr. Neither mode supports interactive input or tunnels.",
             "type": "boolean"
+          },
+          "output_files": {
+            "description": "Literal relative regular files. Requires health.exact_output_files.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "outputs": {
             "default": [],
@@ -26795,6 +26832,10 @@
                 },
                 "description": "See execution.list contract.demand. Exact locks such as \"gpu\" require\nevery participant to opt in. A \"device:\" label must be advertised."
               },
+              "hold_for_review": {
+                "description": "Keep a complete workspace until a digest-bound execution.release.",
+                "type": "boolean"
+              },
               "host": {
                 "type": "string"
               },
@@ -26813,6 +26854,13 @@
                 "default": false,
                 "description": "Use the SSH user's profile. Both modes use a job directory and log\nstdout and stderr. Neither mode supports interactive input or tunnels.",
                 "type": "boolean"
+              },
+              "output_files": {
+                "description": "Literal relative regular files. Requires health.exact_output_files.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "outputs": {
                 "default": [],
@@ -26964,7 +27012,7 @@
           }
         ]
       },
-      "description": "Read the transfer, reservation, queue or completion state of one execution.",
+      "description": "Read the state of one execution. For review_pending inspect execution.result and call execution.release with the id and verified result_sha256 after approval.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -27260,11 +27308,11 @@
           }
         ]
       },
-      "description": "After recovering needed files, explicitly discard the remaining remote workspace of an outputs_incomplete job using its verified result_sha256.",
+      "description": "After confirming or recovering needed files, explicitly discard the remaining remote workspace of an outputs_incomplete or review_pending job using its verified result_sha256.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Only after recovering anything needed outside the incomplete archive.",
+        "description": "Only after reviewing the verified bundle and recovering any missing files.",
         "properties": {
           "id": {
             "type": "string"
@@ -27287,7 +27335,7 @@
           "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
-            "description": "Only after recovering anything needed outside the incomplete archive.",
+            "description": "Only after reviewing the verified bundle and recovering any missing files.",
             "properties": {
               "id": {
                 "type": "string"
@@ -27702,6 +27750,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "exact_output_files": {
+                "default": false,
+                "description": "This worker enforces exact regular-file declarations before packing.",
+                "type": "boolean"
               },
               "metrics": {
                 "$ref": "#/$defs/Metrics"
