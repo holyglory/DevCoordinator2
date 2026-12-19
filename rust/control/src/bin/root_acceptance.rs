@@ -142,6 +142,8 @@ mod deployment_diagnostics;
 mod directory_revalidation;
 #[path = "root_acceptance/expired_fixture.rs"]
 mod expired_fixture;
+#[path = "root_acceptance/fresh_start.rs"]
+mod fresh_start;
 #[path = "root_acceptance/project_runtime.rs"]
 mod project_runtime;
 #[path = "root_acceptance/remote_capacity.rs"]
@@ -536,9 +538,12 @@ impl World {
     }
 
     fn start_fresh(&self, params: Value, previous_run_id: Option<&str>) -> Result<Value, String> {
-        wait_for_fresh_test_start(previous_run_id, Duration::from_secs(10), || {
-            data(&self.call("test.start", params.clone())?).cloned()
-        })
+        fresh_start::start(
+            params,
+            previous_run_id,
+            Duration::from_secs(10),
+            |op, params| self.call(op, params),
+        )
     }
 
     fn wait_run_status(
@@ -1178,42 +1183,6 @@ fn ensure_test_run(value: &Value, expected: &str) -> Result<(), String> {
         format!("test status belongs to {actual}, expected admitted run {expected}")
     );
     Ok(())
-}
-
-fn wait_for_fresh_test_start(
-    previous_run_id: Option<&str>,
-    timeout: Duration,
-    mut start: impl FnMut() -> Result<Value, String>,
-) -> Result<Value, String> {
-    wait_for_value("a distinct admitted test run", timeout, || {
-        let started = start()?;
-        let run_id = test_run_id(&started)?;
-        ensure!(
-            started["status"] == "running",
-            "test start did not report running"
-        );
-        ensure!(
-            started["superseded_run_id"].is_null(),
-            "fresh test start unexpectedly superseded a run"
-        );
-        let attached = started["attached"]
-            .as_bool()
-            .ok_or("test start omitted attached state")?;
-        if attached {
-            ensure!(
-                previous_run_id == Some(run_id),
-                format!("fresh test start attached to unexpected run {run_id}")
-            );
-            // Terminal evidence is published before the supervisor retires
-            // its handle. Attaching here does not admit another execution.
-            return Ok(None);
-        }
-        ensure!(
-            previous_run_id != Some(run_id),
-            "fresh test start reused the previous run identity"
-        );
-        Ok(Some(started))
-    })
 }
 
 fn run_status(program: &str, arguments: &[&str]) -> Result<(), String> {
@@ -2834,12 +2803,55 @@ fn case_database_template_concurrent_worktrees_and_input_drift(
         template_containers(world)?.len() == 2,
         "changed SQL bytes reused the stale template"
     );
-    changed.write_all(b"1").map_err(|e| e.to_string())?;
+    // Hold the real runner at its socket until a distinct request has
+    // observed that exact owner. Only a passive wait may release the gate.
+    let mut verified_wait = false;
+    let prior = test_run_id(&changed_run)?;
+    let selection = json!({"database-cases":["first"]});
+    let focused = fresh_start::start(
+        json!({"path":world.repo,"test":"database","cases":selection}),
+        Some(prior),
+        Duration::from_secs(30),
+        |operation, params| {
+            if operation == "test.wait" && !verified_wait {
+                ensure!(
+                    params["run_id"] == prior,
+                    "wrong template run selected for the wait"
+                );
+                changed.write_all(b"1").map_err(|e| e.to_string())?;
+            }
+            let response = world.call(operation, params)?;
+            if operation == "test.wait" {
+                ensure!(
+                    data(&response)?["status"]["status"] == "passed",
+                    "changed template did not execute successfully"
+                );
+                verified_wait = true;
+            }
+            Ok(response)
+        },
+    )?;
     ensure!(
-        world.wait_run_status(&changed_run, &["passed", "failed"], Duration::from_secs(30))?["status"]
-            == "passed",
-        "changed template did not execute successfully"
+        verified_wait
+            && focused["proof"] == "selected"
+            && focused["case_selection"] == selection
+            && focused["readiness_eligible"] == false
+            && focused["worktree_id"] == changed_run["worktree_id"],
+        "a selected case did not survive contention on its own worktree"
     );
+    let mut selected = await_database_case(&listener)?;
+    selected.write_all(b"1").map_err(|e| e.to_string())?;
+    let result = world.wait_run_status(&focused, &["passed", "failed"], Duration::from_secs(30))?;
+    ensure!(
+        result["status"] == "passed"
+            && result["checks"][0]["case_count"] == 1
+            && result["checks"][0]["cases"][0]["id"] == "first"
+            && template_containers(world)?.len() == 2,
+        "contended test failed to run its selected case with the verified template"
+    );
+    world
+        .measurements
+        .insert("selected_after_template_wait".into(), 1);
     world
         .measurements
         .insert("cold_to_case_ready_ms".into(), cold_ms);
@@ -3397,11 +3409,10 @@ command={independent}
         .and_then(|check| check["name"].as_str())
         .ok_or("cleanup identity missing")?
         .to_owned();
-    let started = data(&world.call(
-        "test.retry",
+    let started = world.start_fresh(
         json!({"path":world.repo,"run_id":status["run_id"],"check":setup}),
-    )?)?
-    .clone();
+        Some(test_run_id(&status)?),
+    )?;
     ensure!(
         test_run_id(&started)? != test_run_id(&status)?,
         "setup retry reused the originating run identity"
@@ -3463,26 +3474,25 @@ fn case_console_test_requests_use_registered_source_without_edge_git_access(
     fs::copy(&world.harness.executable, &helper).map_err(|e| e.to_string())?;
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     world.start_daemon(Some(edge_uid), Some("owner@example.test"), None)?;
-    let mut previous_run_id = None;
-    for identity in [Some("owner@example.test"), None] {
-        let started =
-            wait_for_fresh_test_start(previous_run_id.as_deref(), Duration::from_secs(10), || {
-                let response = call_as(
+    let start_as_edge = |previous: Option<&str>, identity: Option<&str>| {
+        fresh_start::start(
+            json!({"path":world.repo}),
+            previous,
+            Duration::from_secs(10),
+            |op, params| {
+                call_as(
                     &helper,
                     edge_uid,
                     edge_uid,
                     &world.socket,
-                    request("test.start", json!({"path":world.repo}), "edge", identity),
-                )?;
-                ensure!(
-                    response["ok"] == true,
-                    format!(
-                        "authorized Console test could not start: {}",
-                        bounded_json(&response)
-                    )
-                );
-                data(&response).cloned()
-            })?;
+                    request(op, params, "edge", identity),
+                )
+            },
+        )
+    };
+    let mut previous_run_id = None;
+    for identity in [Some("owner@example.test"), None] {
+        let started = start_as_edge(previous_run_id.as_deref(), identity)?;
         let finished =
             world.wait_run_status(&started, &["passed", "failed"], Duration::from_secs(30))?;
         previous_run_id = Some(test_run_id(&started)?.to_owned());
@@ -3559,17 +3569,7 @@ fn case_console_test_requests_use_registered_source_without_edge_git_access(
         ),
         None,
     )?)?;
-    let started =
-        wait_for_fresh_test_start(previous_run_id.as_deref(), Duration::from_secs(10), || {
-            data(&call_as(
-                &helper,
-                edge_uid,
-                edge_uid,
-                &world.socket,
-                request("test.start", json!({"path":world.repo}), "edge", None),
-            )?)
-            .cloned()
-        })?;
+    let started = start_as_edge(previous_run_id.as_deref(), None)?;
     let run = test_run_id(&started)?;
     let ready = await_database_case(&listener)?;
     let catalog = call_as(
@@ -4284,11 +4284,10 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         .as_str()
         .ok_or_else(|| "failed run omitted id".to_owned())?
         .to_owned();
-    let started = data(&world.call(
-        "test.retry",
+    let started = world.start_fresh(
         json!({"path": world.repo, "run_id": origin, "check": "verify"}),
-    )?)?
-    .clone();
+        Some(&origin),
+    )?;
     ensure!(
         test_run_id(&started)? != origin,
         "check retry reused the originating run identity"
@@ -4309,11 +4308,11 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
     // Removing only the ignored build output leaves the source digest
     // unchanged. The executor can no longer certify that prerequisite.
     fs::remove_file(world.repo.join("build.bin")).map_err(|error| error.to_string())?;
-    let rebuilt = world.call(
-        "test.retry",
+    let rebuilt = world.start_fresh(
         json!({"path": world.repo, "run_id": origin, "check": "verify"}),
+        Some(test_run_id(&retry)?),
     )?;
-    let rebuilt = world.wait_run_status(data(&rebuilt)?, &["failed"], Duration::from_secs(120))?;
+    let rebuilt = world.wait_run_status(&rebuilt, &["failed"], Duration::from_secs(120))?;
     ensure!(
         rebuilt["proof"] == "selected"
             && rebuilt["readiness_eligible"] == false
@@ -4331,11 +4330,10 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         "missing output did not trigger a fresh diagnostic with current prerequisites"
     );
     world.write_owned("fix.flag", "fixed")?;
-    let fresh = world.call(
-        "test.retry",
+    let started = world.start_fresh(
         json!({"path": world.repo, "run_id": origin, "check": "verify"}),
+        Some(test_run_id(&rebuilt)?),
     )?;
-    let started = data(&fresh)?;
     ensure!(
         started["proof"] == "selected"
             && started["readiness_eligible"] == false
@@ -4345,7 +4343,7 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         "changed source did not receive a fresh diagnostic selection"
     );
     let selected =
-        world.wait_run_status(started, &["passed", "failed"], Duration::from_secs(120))?;
+        world.wait_run_status(&started, &["passed", "failed"], Duration::from_secs(120))?;
     ensure!(selected["status"] == "passed", "selected run failed");
     ensure!(selected["proof"] == "selected", "selected proof drifted");
     ensure!(
@@ -8451,53 +8449,6 @@ mod tests {
         assert!(failed_apply_has_terminal_status(&json!({
             "state":"degraded", "components":[{"state":"running"},{"state":"failed"}]
         })));
-    }
-
-    #[test]
-    fn fresh_test_starts_wait_for_retirement_and_bind_the_accepted_identity() {
-        let retiring = json!({"run_id":"prior", "status":"running", "attached":true});
-        let fresh = json!({"run_id":"next", "status":"running", "attached":false});
-        let mut responses = [retiring, fresh.clone()].into_iter();
-        let started = wait_for_fresh_test_start(Some("prior"), Duration::from_secs(1), || {
-            responses
-                .next()
-                .ok_or_else(|| "unexpected extra start".into())
-        })
-        .unwrap();
-        assert_eq!(started, fresh);
-        assert!(responses.next().is_none());
-        assert!(ensure_test_run(&json!({"run_id":"next", "status":"passed"}), "next").is_ok());
-        assert!(ensure_test_run(&json!({"run_id":"prior", "status":"passed"}), "next").is_err());
-        assert!(ensure_test_run(&json!({"status":"passed"}), "next").is_err());
-
-        let initial =
-            wait_for_fresh_test_start(None, Duration::ZERO, || Ok(fresh.clone())).unwrap();
-        assert_eq!(initial, fresh);
-        for invalid in [
-            json!({"run_id":"other", "status":"running", "attached":true}),
-            json!({"run_id":"prior", "status":"running", "attached":false}),
-            json!({"run_id":"next", "status":"running", "attached":false, "superseded_run_id":"prior"}),
-            json!({"run_id":"next", "status":"passed", "attached":false}),
-            json!({"run_id":"next", "status":"running"}),
-            json!({"run_id":"", "status":"running", "attached":false}),
-        ] {
-            assert!(
-                wait_for_fresh_test_start(Some("prior"), Duration::ZERO, || Ok(invalid.clone()))
-                    .is_err(),
-                "accepted {invalid}"
-            );
-        }
-        assert!(
-            wait_for_fresh_test_start(None, Duration::ZERO, || {
-                Ok(json!({"run_id":"unexpected", "status":"running", "attached":true}))
-            })
-            .is_err()
-        );
-        let timeout = wait_for_fresh_test_start(Some("prior"), Duration::ZERO, || {
-            Ok(json!({"run_id":"prior", "status":"running", "attached":true}))
-        })
-        .unwrap_err();
-        assert!(timeout.contains("deadline"));
     }
 
     #[test]
