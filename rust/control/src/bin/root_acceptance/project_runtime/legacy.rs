@@ -1116,7 +1116,7 @@ fn first_apply_preservation_at_stage(
     let proof_pins = [pin(&json_path)?, pin(&sidecar)?];
     let interrupted_pid = daemon_pid(world)?;
     check_live_canary(&canary_unit, canary_pid, "before real interruption")?;
-    trace::interrupt_after_backing(
+    let trace_metrics = trace::interrupt_after_backing(
         world,
         interrupted_pid,
         &rt.backing,
@@ -1224,7 +1224,10 @@ fn first_apply_preservation_at_stage(
         ("legacy_derived_unit_recipe", 1),
         ("legacy_real_exdev", libc::EXDEV as u128),
         ("legacy_interrupted_after_backing", 1),
-    ] {
+    ]
+    .into_iter()
+    .chain(trace_metrics)
+    {
         world.measurements.insert(name.into(), value);
     }
     Ok(())
