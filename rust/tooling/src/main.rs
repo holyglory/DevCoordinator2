@@ -849,9 +849,7 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     match cli.command {
-        Command::Cargo(options) => {
-            cargo_build::run(options).unwrap_or_else(|error| tooling_error(&error, 2))
-        }
+        Command::Cargo(options) => cargo_build::run(options),
         Command::Check {
             command: CheckCommand::PreCommit { root, tree },
         } => match devcoordinator2_tooling::pre_commit::check(&root, tree.as_deref()) {

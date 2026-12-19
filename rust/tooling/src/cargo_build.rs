@@ -92,7 +92,103 @@ fn target(options: &Options, env_target: Option<PathBuf>) -> Result<PathBuf, Str
     Ok(path)
 }
 
-fn notify(client: &Path, request: &BuildRequest) -> Result<String, String> {
+#[derive(Debug)]
+enum Failure {
+    Local(String),
+    Coordinator(serde_json::Value),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Local(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Local(message.into())
+    }
+}
+
+impl Failure {
+    fn report(self) -> ExitCode {
+        match self {
+            Self::Local(message) => super::tooling_error(&message, 2),
+            Self::Coordinator(error) => {
+                eprintln!("{}", serde_json::json!({"ok":false, "error":error}));
+                ExitCode::from(2)
+            }
+        }
+    }
+
+    fn refused(action: BuildAction, error: &devcoordinator2_api::ErrorBody) -> Self {
+        use devcoordinator2_api::{ErrorCode, OperationId, recovery::Action};
+        // Never echo raw messages, detail, guidance, paths or client stderr.
+        let reason = match error.message.as_str() {
+            "artifact_revalidation_in_progress"
+            | "artifact_cleanup_in_progress"
+            | "artifact_storage_claimed"
+            | "storage_database_unavailable"
+            | "build_run_changed"
+            | "build_owner_changed"
+            | "build_scope_changed"
+            | "build_identity_changed"
+            | "build_not_managed"
+            | "build_already_tracked"
+            | "new_build_requires_empty_target"
+            | "invalid_build_run"
+            | "invalid_storage_path"
+            | "outside_project_build_root"
+            | "ownership_unknown"
+            | "active_lease"
+            | "identity_changed"
+            | "cargo_layout_changed" => Some(error.message.as_str()),
+            _ => None,
+        };
+        let recovery = error.recovery.as_deref();
+        let job = recovery
+            .filter(|r| r.waitable && error.code == ErrorCode::Busy)
+            .and_then(|r| {
+                r.options.iter().find_map(|option| {
+                    let id = option.target.as_deref()?;
+                    (option.action == Action::Wait
+                        && option.operation.as_deref()
+                            == Some(OperationId::StorageJobStatus.name())
+                        && id.len() == 26
+                        && id.starts_with("sj")
+                        && id[2..]
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                    .then_some(id)
+                })
+            });
+        let message = match action {
+            BuildAction::Begin => "The Coordinator refused to start the build. Cargo did not run.",
+            BuildAction::Renew => "The Coordinator could not renew the running build's lease.",
+            BuildAction::Succeeded => {
+                "Cargo succeeded. The Coordinator did not confirm the result."
+            }
+            BuildAction::Failed => "The Coordinator did not record the build failure.",
+            BuildAction::Superseded => "The Coordinator refused to retire the release target.",
+        };
+        let mut safe = serde_json::json!({
+            "code":error.code, "action":action, "message":message,
+            "reason":reason,
+            "retryable":recovery.is_some_and(|r| r.retryable),
+            "waitable":recovery.is_some_and(|r| r.waitable),
+        });
+        if let Some(id) = job {
+            safe["job_id"] = serde_json::json!(id);
+            safe["operation"] = serde_json::json!(OperationId::StorageJobStatus.name());
+            safe["message"] = serde_json::json!(format!(
+                "{message} Follow {id} with storage.job.status until it finishes. Verify the target before retrying."
+            ));
+        }
+        Self::Coordinator(safe)
+    }
+}
+
+fn notify(client: &Path, request: &BuildRequest) -> Result<String, Failure> {
     let mut child = Command::new(client)
         .args(["call", "storage.build", "--params-file", "-"])
         .stdin(Stdio::piped())
@@ -108,22 +204,32 @@ fn notify(client: &Path, request: &BuildRequest) -> Result<String, String> {
     let response = child
         .wait_with_output()
         .map_err(|_| "cannot read Coordinator result")?;
-    let json: serde_json::Value = serde_json::from_slice(&response.stdout)
-        .map_err(|_| "invalid Coordinator build response")?;
-    if sent.is_err() || !response.status.success() || json["ok"] != true {
-        return Err(format!(
-            "Coordinator declined build action {:?}",
-            request.action
-        ));
+    use devcoordinator2_api::{PROTOCOL_VERSION, ResponseEnvelope};
+    if sent.is_err() {
+        return Err("could not send the Coordinator build request".into());
     }
-    json["data"]["artifact_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "Coordinator did not confirm the build artifact".into())
+    let result: ResponseEnvelope = serde_json::from_slice(&response.stdout)
+        .map_err(|_| "invalid Coordinator build response")?;
+    match result {
+        ResponseEnvelope::Failure {
+            protocol: PROTOCOL_VERSION,
+            error,
+            ..
+        } => Err(Failure::refused(request.action, &error)),
+        ResponseEnvelope::Success {
+            protocol: PROTOCOL_VERSION,
+            data,
+            ..
+        } if response.status.success() => data["artifact_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "Coordinator did not confirm the build artifact".into()),
+        _ => Err("invalid Coordinator build response".into()),
+    }
 }
 
-pub(super) fn run(options: Options) -> Result<ExitCode, String> {
+pub(super) fn run(options: Options) -> ExitCode {
     execute(
         options,
         std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
@@ -131,6 +237,7 @@ pub(super) fn run(options: Options) -> Result<ExitCode, String> {
         Path::new("cargo"),
         Duration::from_secs(240),
     )
+    .unwrap_or_else(Failure::report)
 }
 
 fn execute(
@@ -139,7 +246,7 @@ fn execute(
     client: &Path,
     cargo: &Path,
     renewal: Duration,
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, Failure> {
     let path = target(&options, env_target)?;
     let mut request = BuildRequest {
         repository_id: options.repository_id,
@@ -159,7 +266,7 @@ fn execute(
     let mut update = |action| {
         request.action = action;
         if notify(client, &request)? != artifact {
-            return Err("Coordinator build artifact changed".to_owned());
+            return Err(Failure::from("Coordinator build artifact changed"));
         }
         Ok(())
     };
@@ -189,8 +296,9 @@ fn execute(
         if Instant::now() >= next {
             next = match update(BuildAction::Renew) {
                 Ok(()) => Instant::now() + renewal,
-                Err(_) => {
-                    eprintln!("Coordinator build lease renewal failed. Retrying in 30 seconds.");
+                Err(error) => {
+                    error.report();
+                    eprintln!("Retrying the build lease renewal in 30 seconds.");
                     Instant::now() + Duration::from_secs(30)
                 }
             };
@@ -204,7 +312,8 @@ fn execute(
         update(BuildAction::Succeeded)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if update(BuildAction::Failed).is_err() {
+    if let Err(error) = update(BuildAction::Failed) {
+        error.report();
         eprintln!("Coordinator could not confirm the failed build. The lease will expire.");
     }
     Ok(ExitCode::from(
@@ -236,7 +345,7 @@ mod tests {
             test "$*" = 'call storage.build --params-file -'
             cat >> "$0.requests"
             echo >> "$0.requests"
-            echo '{"ok":true,"data":{"artifact_id":"fixture"}}'
+            echo '{"protocol":3,"id":"fixture","ok":true,"data":{"artifact_id":"fixture"}}'
         "#,
         );
         (temp, client, base.join("builds/run"))

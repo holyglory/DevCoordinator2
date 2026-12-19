@@ -49,6 +49,16 @@ before starting the process. Renew with `renew` before expiry, then send
 release. Registration and lease changes commit together. The returned
 artifact ID works with `storage.artifact.get` and `storage.history`.
 
+If the Coordinator refuses a managed build, the Cargo wrapper writes a JSON
+error on stderr. A refused `begin` means Cargo never started. Check
+`error.action`, `code`, `reason`, `waitable` and `retryable`. Only known
+reasons are shown. A verified storage conflict includes `operation` and
+`job_id`. Follow that job through `storage.job.status` until it finishes,
+then verify the same target and ownership before retrying. A later refusal
+to record the result does not mean Cargo needs to run again. Check
+`storage.artifact.get` and `storage.history` first. The wrapper never
+forwards client stderr, paths, or raw diagnostic details from a refusal.
+
 As a fallback, every five minutes Coordinator checks the direct children of
 unambiguous project build directories for Cargo cache markers and standard
 profile contents. For a build root shared by multiple repositories, use
