@@ -52,9 +52,16 @@ Repository profiles and clients without provider support only affect routing.
   progressive test-log discovery, bounded retrieval, and retention settings.
 - Use `test.evidence.get`, `test.evidence.image` and `test.evidence.feedback.create` for retained formal-UI journey cells,
   integrity-checked screenshot chunks, and screenshot-anchored Plan feedback.
-- Use `test.artifact.catalog`, `test.artifact.file` and the local `materialize` helper for declared hash-bound evidence
-  trees. Catalogue first; materialization writes only a new caller-owned local
-  destination and rechecks every file/tree hash.
+- Read `test.artifact.catalog` first. Use `test.artifact.file` for a verified
+  chunk or `materialize` for a new caller-owned local copy with every digest
+  checked. The catalogue identifies the run and check that captured the
+  directory. An ordinary failure or a successful command that wrote nothing
+  can leave older files in the snapshot. Check `run_complete`, `run_status`
+  and the check verdict. To verify which check wrote a file, use a fresh
+  child under the declared directory and match the receipt's
+  `DEVCOORDINATOR_RUN_ID` and `DEVCOORDINATOR_CHECK_NAME` values to the intended
+  run and check. Give no credit for a missing or mismatched receipt. Preserve
+  older diagnostics and apply the separate release and delivery checks.
 - Use `call_operation` with `design.sketch.publish`, `design.sketch.list`,
   `design.sketch.search`, `design.sketch.story`, `design.sketch.resolve`,
   `design.sketch.get`, `design.sketch.image`, `design.sketch.record`,

@@ -508,6 +508,17 @@ pages with `manifest_sha256`. Results contain only declared artifact names and
 relative file names, sizes, counts, and SHA-256 values—never a private source or
 storage path.
 
+Read `run_complete` and `run_status` with the selected check's verdict. The
+run and check on the manifest identify the snapshot. Its fixed directory may
+include unchanged files from an earlier run. An ordinary failure can preserve
+diagnostics without providing reusable outputs. A zero exit can leave all
+the old bytes in place. To verify who wrote a file, use a run-specific child.
+For example, have the producer write `run_id` from `DEVCOORDINATOR_RUN_ID`
+and `check` from `DEVCOORDINATOR_CHECK_NAME` into its receipt. Compare those
+values with the requested IDs. Reject missing or mismatched producer evidence
+and retain the original run verdict. Check the required source, tier and proof
+independently before giving release credit.
+
 `file` additionally requires `artifact`, relative `file`, and
 `manifest_sha256`; `offset` and `max_bytes` select at most 180 KiB. The daemon
 reopens every component without following links, verifies the complete file

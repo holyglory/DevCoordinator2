@@ -1532,6 +1532,85 @@ async fn failed_direct_check_retains_diagnostics_without_reusable_build_receipts
         b"png"
     );
     assert_eq!(failure(&report, Some("browser"), None).exit.code, Some(7));
+
+    // The fixed repository path survives a new run. Neither collecting it
+    // after an ordinary failure nor a successful no-op gives old bytes a
+    // new producer. Keep the same payload through all three snapshots.
+    let old = br#"{"run_id":"prior","check":"browser","result":"passed"}"#;
+    let source = repository.root.join("browser-evidence");
+    fs::write(source.join("result.json"), old).unwrap();
+    let mut previous = Vec::new();
+    for (run, command, status) in [
+        (
+            "run-occupied",
+            vec!["/usr/bin/mkdir".into(), "browser-evidence".into()],
+            RunStatus::Failed,
+        ),
+        ("run-unchanged", fixture_exit(0), RunStatus::Passed),
+        (
+            "run-new",
+            vec![
+                "/bin/sh".into(),
+                "-ec".into(),
+                r#"
+            target="browser-evidence/$DEVCOORDINATOR_RUN_ID"
+            mkdir "$target"
+            printf '{"run_id":"%s","check":"%s","result":"passed"}\n' \
+                "$DEVCOORDINATOR_RUN_ID" "$DEVCOORDINATOR_CHECK_NAME" > "$target/receipt.json"
+        "#
+                .into(),
+            ],
+            RunStatus::Passed,
+        ),
+    ] {
+        let mut check = direct("browser", command);
+        if status == RunStatus::Failed {
+            check.produces = vec!["browser-evidence/result.json".into()];
+        }
+        check.retained_artifacts = vec![RetainedArtifactSpec {
+            name: "diagnostics".into(),
+            path: "browser-evidence".into(),
+            max_bytes: 1024,
+        }];
+        let report = execute(plan(&repository, run, vec![check])).await;
+        assert_eq!(report.status, status);
+        let settled = &report.checks[0];
+        assert!(settled.artifacts.is_empty());
+        assert_eq!(settled.retained_artifacts.len(), 1);
+        assert_eq!(
+            settled.retained_artifacts[0].files,
+            if run == "run-new" { 3 } else { 2 }
+        );
+        if status == RunStatus::Failed {
+            assert_eq!(failure(&report, Some("browser"), None).exit.code, Some(1));
+        }
+        let evidence = repository.logs(run).join("checks/browser/check/evidence");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(evidence.join("retained-artifacts.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["run_id"], run);
+        assert_eq!(manifest["check"], "browser");
+        assert_eq!(manifest["readiness_eligible"], false);
+        let verify = |file: &Path, check: &str| {
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            receipt["run_id"] == run && receipt["check"] == check
+        };
+        let captured = evidence.join("retained/diagnostics");
+        let stale = captured.join("result.json");
+        assert_eq!(fs::read(&stale).unwrap(), old);
+        assert!(!verify(&stale, "browser"));
+        previous.push(stale);
+        if run == "run-new" {
+            let receipt = captured.join(run).join("receipt.json");
+            assert!(verify(&receipt, "browser"));
+            assert!(!verify(&receipt, "other"));
+        }
+    }
+    fs::write(source.join("result.json"), b"changed after capture").unwrap();
+    for path in previous {
+        assert_eq!(fs::read(path).unwrap(), old);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

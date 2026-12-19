@@ -52,6 +52,10 @@ fn require_tokens(text: &str, tokens: &[&str], label: &str) -> Result<(), String
 
 const WORKFLOW_TERMS: &[&str] = &[
     "glossary.resolve",
+    "DEVCOORDINATOR_RUN_ID",
+    "DEVCOORDINATOR_CHECK_NAME",
+    "run_complete",
+    "run_status",
     "Projects retain their localization architecture and exact messages",
     "Reading the glossary is not proof of UI compliance",
     "Compose independent checks for one worktree inside one schema-2 graph",
@@ -262,6 +266,17 @@ pub fn validate_dev_coordinator_contract(
         "schema help",
     )?;
     require_tokens(
+        lookup(&["materialize"])?,
+        &[
+            "--run-id",
+            "--check",
+            "--destination",
+            "DEVCOORDINATOR_RUN_ID",
+            "DEVCOORDINATOR_CHECK_NAME",
+        ],
+        "retained artifact help",
+    )?;
+    require_tokens(
         lookup(&["local-project", "observe"])?,
         &["--target", "--output"],
         "owner observation help",
@@ -287,6 +302,17 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
     let expected = devcoordinator2_api::operation_schema(name)
         .ok_or_else(|| format!("unknown recovery operation {name}"))?;
     let (inputs, outputs): (&[&str], &[&str]) = match name {
+        "test.artifact.catalog" => (
+            &["run_id", "check", "manifest_sha256"],
+            &[
+                "run_id",
+                "check",
+                "run_complete",
+                "run_status",
+                "manifest_sha256",
+                "readiness_eligible",
+            ],
+        ),
         "test.start" | "test.retry" => (
             &[
                 "mode",
@@ -650,6 +676,7 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
 }
 
 const RECOVERY_OPERATIONS: &[&str] = &[
+    "test.artifact.catalog",
     "deployment.status",
     "deployment.start",
     "test.start",
@@ -684,6 +711,7 @@ pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Valu
         vec!["call"],
         vec!["operations"],
         vec!["schema"],
+        vec!["materialize"],
         vec!["local-project", "observe"],
         vec!["local-project", "deliver"],
     ];
@@ -799,6 +827,11 @@ mod tests {
             (vec!["operations"], "Usage: operations --prefix".to_owned()),
             (vec!["schema"], "Usage: schema OPERATION".to_owned()),
             (
+                vec!["materialize"],
+                "--run-id --check --destination DEVCOORDINATOR_RUN_ID DEVCOORDINATOR_CHECK_NAME"
+                    .to_owned(),
+            ),
+            (
                 vec!["local-project", "observe"],
                 "--target --output".to_owned(),
             ),
@@ -807,6 +840,17 @@ mod tests {
         assert_eq!(
             validate_dev_coordinator_contract(root, &help).unwrap()["ok"],
             true
+        );
+        let mut missing = help.clone();
+        missing
+            .iter_mut()
+            .find(|(route, _)| route == &["materialize"])
+            .unwrap()
+            .1 = "--run-id --check --destination".to_owned();
+        assert!(
+            validate_dev_coordinator_contract(root, &missing)
+                .unwrap_err()
+                .contains("DEVCOORDINATOR_RUN_ID")
         );
         let mut missing = help.clone();
         missing.pop();
@@ -836,6 +880,7 @@ mod tests {
             check_recovery_schema(name, &schema).unwrap();
             let (side, field) = match *name {
                 "test.start" | "test.retry" => ("inputSchema", "replace_run_id"),
+                "test.artifact.catalog" => ("outputSchema", "run_status"),
                 "deployment.start" => ("inputSchema", "component"),
                 "deployment.status" => ("outputSchema", "route_component"),
                 "storage.register" => ("inputSchema", "expected_revision"),

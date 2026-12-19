@@ -40018,7 +40018,7 @@
           }
         ]
       },
-      "description": "List retained artifact-tree metadata.",
+      "description": "List the snapshot captured by this run and check, including older files. Verify run_complete, run_status and the producer receipt before crediting a result.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -40323,7 +40323,7 @@
           }
         ]
       },
-      "description": "Read one verified retained artifact chunk.",
+      "description": "Read a verified chunk of a captured file. Check the producer receipt against the intended run and check before relying on its contents.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,

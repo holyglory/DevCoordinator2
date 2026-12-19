@@ -249,6 +249,11 @@ not contradict them.
   Ordinary failed checks retain diagnostics after confirmed cleanup without
   changing their verdict or supplying reusable build receipts; cancelled,
   timed-out, unsafe, and unstarted processes do not publish artifact snapshots.
+  The run and check in a retained manifest identify the capture. A fixed
+  source directory can contain evidence from another run. Explain this in
+  command help and configuration guidance. When attribution matters, require
+  a producer receipt matching the intended run and check. Preserve the verdict
+  and older diagnostics regardless of whether that receipt qualifies.
 - **REQ-TEST-27** (2026-09-03, done; amended 2026-09-03): Opening a retained
   test stream in the Console immediately renders its newest bounded text. The
   ordinary reading journey never asks for a paging control or line/byte
