@@ -150,7 +150,7 @@ impl Default for OutputContract {
             declared_output_prefix: "outputs/".into(),
             result_bundle: "result.tar.gz".into(),
             logs_preserved_on_collection_failure: true,
-            incomplete_outputs: "outputs_incomplete holds the remote workspace. Inspect execution.result, recover missing files via SSH and only then call execution.release with id and result_sha256.".into(),
+            incomplete_outputs: "outputs_incomplete holds the workspace when declared files cannot be verified or an older launch_failed report leaves the start uncertain. Inspect execution.result, check for existing work before retrying, recover files via SSH and only then call execution.release with id and result_sha256.".into(),
             workspace_cleanup: "private_workspace_removed_after_verified_release".into(),
             release_residue: "hashed_job_and_request_ids_result_digest_and_resource_history"
                 .into(),

@@ -113,6 +113,9 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
     assert_eq!(runtime["live_duplex_pipe"], false);
     assert_eq!(runtime["reverse_forwarding"], false);
     assert_eq!(contract["outputs"]["per_job_record_zero_guarantee"], false);
+    let recovery = contract["outputs"]["incomplete_outputs"].as_str().unwrap();
+    assert!(recovery.contains("launch_failed"));
+    assert!(recovery.contains("execution.release"));
     service
         .configure(
             api::Configure::Pause {
@@ -228,6 +231,7 @@ async fn durable_submission_pause_reconnect_collect_and_remove() {
     assert_eq!(advice.code, "outputs_incomplete");
     assert!(!advice.retryable);
     assert!(advice.action.contains("execution.result"));
+    assert!(advice.action.contains("before retrying"));
     assert!(advice.action.contains("release"));
     let file = path.join("partial.tar.gz");
     download(&rpc, &incomplete.id, &file).await.unwrap();
