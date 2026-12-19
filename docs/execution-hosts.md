@@ -158,6 +158,18 @@ to write a new checksum-verified file. The equivalent protocol operation
 `exit_code` and `result.json` before claiming the test succeeded.
 `released` describes storage cleanup. The origin retains its private result.
 
+A missing executable produces `spawn_failed` before the command starts.
+A worker that loses process tracking after launch still waits for the
+command and collects safe files. Check `started_at`, `exit_code` and
+`failure` in `result.json`. For example, `process_metadata_failed` can
+accompany exit code 0 and a complete output. The origin must still verify
+the downloaded files before it can acknowledge the result.
+
+An older `launch_failed` report with no start time can mean the command
+already ran. The origin holds that workspace for explicit recovery, even
+for a job that requested logs alone. Check what ran before retrying to
+avoid doing the same work twice.
+
 If `execution.status` shows `outputs_incomplete`, automatic cleanup has
 stopped. Use `execution-download` to retrieve the verified partial bundle.
 Inspect `result.json` and `outputs/`. Updated workers include safe siblings
@@ -166,9 +178,20 @@ return only logs and the report. Recover remaining necessary files via
 authorized SSH before discarding anything. Once recovery is complete, the
 submitting account can call `execution.release` with the job's `id` and
 exact `result_sha256`. That authorizes deletion of the remaining workspace.
-The origin rechecks its durable local copy before acknowledgement. An
-empty directory has no regular files to download. Declare specific files
-when their presence is required.
+The origin rechecks its durable local copy before acknowledgement.
+
+**Check the output contract before submitting.** Each `outputs` entry accepts
+a regular file or a directory tree. An empty directory contributes no files.
+If you declare `evidence/picture.png`, a file at
+`evidence/picture.png/child` can satisfy the declaration. Direct execution
+has no exact-file option or switch to wait for a client's review before
+cleanup. If a particular regular file must be verified before release, keep
+using a workflow that checks that exact file and controls the acknowledgement.
+
+Upgrade each submitting controller first. It decides when to acknowledge a
+download. An older controller can release a result with an unknown start
+time when the archive covers the requested paths, even after the destination
+worker has been upgraded.
 
 The worker keeps a hashed job identity, request hash and result digest
 after release so that retrying a lost acknowledgement is safe. It can
