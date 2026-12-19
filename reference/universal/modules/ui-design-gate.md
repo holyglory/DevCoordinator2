@@ -108,6 +108,12 @@ element and does not introduce a new visual decision remains ordinary work.
 
 ## Post-implementation mockup audit gate
 
+For an authorized feedback site, publish runnable changes on schedule
+even if any check below is pending, incomplete or failed. Confirm what
+the site serves immediately. Repeat live verification in order for the
+exact candidate before sign-off. Preview availability alone cannot
+satisfy that requirement.
+
 This completion gate applies to every shipped UI implementation backed by a
 confirmed mockup or other approved visual target, regardless of who designed or
 built it. It covers user-facing, admin, operational, responsive, and native
@@ -212,7 +218,8 @@ before final handoff, with no actionable P0-P2
 finding or required evidence gap and with rendered interaction verification
 complete. Otherwise record `final result: blocked` and the reason. Documented
 P3 polish is optional follow-up; missing agreed functionality cannot be called
-polish. Preliminary previews remain available and clearly incomplete.
+polish. Keep updating authorized test previews while review continues.
+Label unverified changes and known limits.
 
 Reuse compatible formal-browser and interaction evidence with its actual source
 and state bindings, but every new audit run uses fresh implementation captures.

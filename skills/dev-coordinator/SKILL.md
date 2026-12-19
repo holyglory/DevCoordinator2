@@ -567,12 +567,13 @@ and launch the preserved selection. Never infer completion from an open slot.
 
 For deployment.status with `readiness.source_state=changed_since_apply`, the
 preview is still usable for inspection but does not represent the latest
-source. Use `deployment.apply` to publish the current source, or continue
-independent work. Use `deployment.wait` with its typed `state` field
+source. For authorized feedback sites use `deployment.apply` to publish the
+current source while independent work continues. Honor other targets'
+publication rules. Use `deployment.wait` with its typed `state` field
 when a bounded transition is required. Treat `pending_apply` as a compatibility
 alias for the richer source state.
 
-### Capability completeness before delivery
+### Capability completeness before qualification
 
 Before implementation or a completion report, create a compact capability
 inventory from the approved plan, feedback, decisions and visible promises.
@@ -582,9 +583,11 @@ the expected user result, and its required evidence.
 
 For every incomplete product row, search the Coordinator ledger and create or
 reopen the matching open outcome before continuing. Keep honest unavailable or
-sign-in states open. Use `completion.check` against the retained inventory
-before delivery: it rejects missing, closed, stale or cross-repository outcome
-references, and rejects enabled controls without rendered downstream evidence.
+sign-in states open. Run `completion.check` against the retained inventory
+before qualification. It rejects missing, closed, stale or cross-repository
+outcome references and enabled controls without rendered downstream evidence.
+On authorized feedback sites run it in parallel or after publication.
+Keep findings open without deferring the next preview.
 Use `preliminary` for a runnable increment with open rows; use `complete` only
 when all requested product rows are real end to end. Retain the inventory beside
 the governed run as `completion.json`; its digest and summary belong in the
@@ -646,14 +649,17 @@ already establishes an unfinished outcome. Record it when decided:
   the user-facing account.
 - Check `plan.overview` before starting a task. Continuously deliver
   coherent runnable increments to an established authorized non-production
-  surface after focused checks, not only when `preview_requested` is set.
-  Honor an explicit preview request promptly. Apply the declared deployment
-  from current work (dirty is expected), then qualify the result before
-  recording it against a delivery clock. The qualified workflow is:
+  surface, not only when `preview_requested` is set. Honor preview requests.
+  Publish managed feedback sites as soon as runnable. Make changes live
+  by the agreed deadline even when verification fails. Follow the universal
+  delivery module. Keep host controls and record actual served identity.
+  Run focused checks alongside publication or afterward. For other targets
+  retain required pre-publication checks. To qualify an exact release use
   `release.deliver_evidence` with a retained run artifact and a compact
   verification document, read the returned receipt and require
   `qualified: true`, then retain that receipt ID with the
-  matching Coordinator outcome and set the next generic delivery alarm. `release.deliver` records deployment
+  matching Coordinator outcome. Schedule qualification alarms only where
+  required. Keep preview timing independent. `release.deliver` records deployment
   metadata only; its `status: delivered` result is not a qualified delivery
   receipt and its release ID is not an `evidence_ref`. The verification
   document must be the bounded request JSON expected by
