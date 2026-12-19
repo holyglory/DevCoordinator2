@@ -52,6 +52,117 @@ fn temporary_parent_alias(source: &Path, target: &Path, after_detach: impl FnOnc
     });
 }
 
+// Keep the real parent mount alive through the first full inspection and
+// the second observation. Its removal is itself a mount table event.
+fn slow_parent_alias(source: &Path, target: &Path, after_detach: impl FnOnce() + 'static) {
+    mount_bind(source.parent().unwrap(), target);
+    let next = target.to_owned();
+    let bound = target.to_owned();
+    test_fault::on_alias(target, move || {
+        test_fault::on_alias(&next, move || {
+            detach(&bound);
+            after_detach();
+        });
+    });
+}
+
+fn check_namespace_exit(source: &Path, alias: &Path) {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    struct Owner(std::process::Child);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Exiting the last process can leave the watched mount table intact
+    // until the inspector closes its FD. No umount event is required.
+    let child = Command::new("/usr/bin/unshare")
+        .args([
+            "--mount",
+            "--propagation",
+            "private",
+            "--",
+            "/bin/sh",
+            "-ec",
+        ])
+        .arg(r#"/usr/bin/mount --bind "$1" "$2"; printf ready; read -r line || exit 0"#)
+        .arg("fixture")
+        .arg(source.parent().unwrap())
+        .arg(alias)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut owner = Owner(child);
+    let mut ready = [0; 5];
+    owner
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready");
+    let exited = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed_exit = exited.clone();
+    let next = alias.to_owned();
+    test_fault::on_alias(alias, move || {
+        test_fault::on_alias(&next, move || {
+            drop(owner.0.stdin.take());
+            assert!(owner.0.wait().unwrap().success());
+            observed_exit.set(true);
+        });
+    });
+    ensure_terminal_ipc_mounts(source).unwrap();
+    assert!(exited.get(), "the second scan missed the namespace owner");
+}
+
+fn check_mount_changes(source: &Path, alias: &Path) {
+    let expired = super::super::copy_transfer::safety::ensure_terminal_ipc_mounts_until(
+        source,
+        std::time::Instant::now(),
+    )
+    .unwrap_err();
+    assert!(expired.message.contains("deadline"), "{expired:?}");
+    check_namespace_exit(source, alias);
+
+    slow_parent_alias(source, alias, || {});
+    let settled = ensure_terminal_ipc_mounts(source);
+    assert!(!alias.join("old").exists());
+    settled.expect("the additional parent mount was detached during the second observation");
+
+    // An event does not establish that the namespace is clear. A different
+    // ancestor mount still leads to the same checkout through another path.
+    let other = tempfile::tempdir().unwrap();
+    let (parent, dst) = (source.parent().unwrap().to_owned(), other.path().to_owned());
+    slow_parent_alias(source, alias, move || mount_bind(&parent, &dst));
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("alias"), "{held:?}");
+    assert!(other.path().join("old/tracked.txt").is_file());
+    detach(other.path());
+
+    // Switching the scope from a parent to a part of the checkout on the
+    // same event must still produce the more specific hard refusal.
+    let (nested, dst) = (source.join(".git"), other.path().to_owned());
+    slow_parent_alias(source, alias, move || mount_bind(&nested, &dst));
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("part of this checkout"), "{held:?}");
+    assert!(other.path().join("HEAD").is_file());
+    detach(other.path());
+
+    // The first binding must survive the event and the final full scan.
+    mount_bind(source, source);
+    let active = source.to_owned();
+    slow_parent_alias(source, alias, move || replace_bind(&active, &active));
+    let held = ensure_terminal_ipc_mounts(source).unwrap_err();
+    assert!(held.message.contains("source or mount changed"), "{held:?}");
+    detach(source);
+}
+
 fn check_terminal_aliases(source: &Path, alias: &Path) {
     // Drop a genuine parent bind between namespace observations. A persistent
     // parent bind, or a new bind of a different extent, must still block.
@@ -62,6 +173,7 @@ fn check_terminal_aliases(source: &Path, alias: &Path) {
     temporary_parent_alias(source, alias, || {});
     ensure_terminal_ipc_mounts(source).unwrap();
     assert!(!alias.join("old").exists());
+    check_mount_changes(source, alias);
     let (src, dst) = (source.to_owned(), alias.to_owned());
     temporary_parent_alias(source, alias, move || mount_bind(&src, &dst));
     let held = ensure_terminal_ipc_mounts(source).unwrap_err();
@@ -228,7 +340,7 @@ fn existing_fstab_bind_moves_to_the_project_without_copying_or_deleting_backing_
         .relocate_prepare(world.request.clone(), &world.caller)
         .unwrap_err();
     assert!(changed.message.contains("bind was replaced"), "{changed:?}");
-    temporary_parent_alias(&backing, extra.path(), || {});
+    slow_parent_alias(&backing, extra.path(), || {});
     let receipt = world.prepare();
     assert!(!extra.path().join("mounted-source-data").exists());
     assert_eq!(receipt.method, "retarget_bind_mount");

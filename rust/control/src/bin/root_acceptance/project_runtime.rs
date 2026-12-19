@@ -198,8 +198,16 @@ impl Runtime {
     }
 
     fn busy_stop(&self, events: &[Value]) -> bool {
-        let [start, message, exit, failure] = events else {
+        let [start, first, second, failure] = events else {
             return false;
+        };
+        // PID 1 and the unmount process write to different journal streams.
+        // The exit can be recorded before the busy message. Only these two
+        // adjacent events may trade places within a single failed stop.
+        let (message, exit) = if first["_PID"] == "1" {
+            (second, first)
+        } else {
+            (first, second)
         };
         // A short-lived umount can exit before the journal reads its process
         // name. Require its exact root service stream and the matching stop
@@ -210,6 +218,7 @@ impl Runtime {
             .as_str()
             .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
             && message["_UID"] == "0"
+            && message["_PID"] != "1"
             && message["_SYSTEMD_UNIT"] == self.unit
             && message["_TRANSPORT"] == "stdout"
             && message["SYSLOG_IDENTIFIER"] == "umount"
@@ -710,11 +719,23 @@ impl Runtime {
         // Replay the real retry with the optional process observation
         // absent, then challenge the service identity and exit status.
         let retry = &mut stops[4..];
+        if retry[1]["_PID"] == "1" {
+            retry.swap(1, 2);
+        }
         retry[1]
             .as_object_mut()
             .ok_or("missing process event")?
             .remove("_COMM");
         ensure!(self.busy_stop(retry), "short-lived unmount was rejected");
+        retry.swap(1, 2);
+        ensure!(
+            self.busy_stop(retry),
+            "exit before busy message was rejected"
+        );
+        retry[2]["_SYSTEMD_INVOCATION_ID"] = json!("foreign");
+        ensure!(!self.busy_stop(retry), "foreign unmount accepted");
+        retry[2]["_SYSTEMD_INVOCATION_ID"] = retry[0]["INVOCATION_ID"].clone();
+        retry.swap(1, 2);
         retry[1]["_COMM"] = json!("other");
         ensure!(!self.busy_stop(retry), "unrelated process accepted");
         retry[1]["_COMM"] = json!("umount");
