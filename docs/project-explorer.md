@@ -131,6 +131,12 @@ necessary proof keeps its exact comparison. The same applies to requests
 involving loss, an atomic selection or a different caller. A refusal
 preserves the original receipts and any existing approval deadline.
 
+An integration branch can advance on the remote just before a developer's
+fetch makes the commit available locally. For an eligible batch the worker
+discards the incomplete observation and reads Git again once. It still
+requires the original merge and proof of forward ancestry. Cleanup never
+fetches or updates refs. If evidence remains missing, preserve the checkout.
+
 New linked batches record the destinations of symbolic refs even when
 the exact comparison applies. Redirecting a ref to another branch at the
 same commit invalidates the review. With more than 256 eligible attached
@@ -151,6 +157,13 @@ settings, memberships, copies, branches, contents, current use, recovery
 evidence, retained outputs and protections. A successor plan for an unchanged
 safe action keeps the original plan and deadline in the history. No delay or
 revision refresh renews the user's consent for loss.
+
+The worker checks the selected project facts again when it records the
+intent to remove files. A late revision or expiry can trigger one more
+comparison of the unstarted group while the worker holds its resources.
+Follow the same job. Its `plan_id` stays fixed and `refreshed_plan_ids` lists
+any successor plans. An intent or a completed item prevents reissuing that
+group. Earlier independent items keep their original receipts.
 
 Local requests allow independent safe groups to proceed unless the caller
 sets `atomic: true`. The Console retains whole-selection review. The effective

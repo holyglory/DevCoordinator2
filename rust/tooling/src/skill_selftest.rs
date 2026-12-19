@@ -175,6 +175,8 @@ pub fn validate_dev_coordinator_contract(
             "storage.cleanup.plan",
             "project.checkout.remove.plan",
             "project.checkout.remove.job",
+            "refreshed_plan_ids",
+            "checkout_git_changed",
             "fully_removed",
             "receipt_id",
             "space_change",
@@ -412,7 +414,15 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
         ),
         "storage.job.status" => (
             &["job_id"],
-            &["job_id", "state", "receipts", "scan_progress", "recovery"],
+            &[
+                "job_id",
+                "state",
+                "plan_id",
+                "refreshed_plan_ids",
+                "receipts",
+                "scan_progress",
+                "recovery",
+            ],
         ),
         "storage.lease.set" => (
             &["artifact_ids", "lease_id", "duration_seconds"],
@@ -485,7 +495,15 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
                 "CheckoutResult",
                 &["worktree_id", "fully_removed", "receipt_id"][..],
             ),
-            ("Job", &["receipts", "reclaimed_bytes"][..]),
+            (
+                "Job",
+                &[
+                    "plan_id",
+                    "refreshed_plan_ids",
+                    "receipts",
+                    "reclaimed_bytes",
+                ][..],
+            ),
             (
                 "ItemReceipt",
                 &["artifact_id", "status", "code", "space_change"][..],
@@ -910,6 +928,8 @@ mod tests {
             "wait_ms",
             "binding_digest",
             "project.checkout.remove.job",
+            "refreshed_plan_ids",
+            "checkout_git_changed",
             "fully_removed",
             "receipt_id",
             "space_change",
@@ -960,6 +980,7 @@ mod tests {
             ("agent.message.claim", "AgentMessage", "claimed_by"),
             ("agent.message.ack", "AgentMessage", "acknowledged"),
             ("project.checkout.remove.job", "Job", "receipts"),
+            ("project.checkout.remove.job", "Job", "refreshed_plan_ids"),
             ("project.checkout.remove.job", "ItemReceipt", "space_change"),
         ] {
             let mut schema = devcoordinator2_api::operation_schema(name).unwrap();

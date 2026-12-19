@@ -248,6 +248,9 @@ Keep coupled items together. Set `atomic: true` when the entire selection must
 pass review together. Preserve requested grouping on every follow-up.
 When a temporary resource lock delays cleanup, follow the original job. Let
 it retain completed receipts and resume after rechecking the remaining items.
+Follow the same job through a late revision or deadline check. Keep its
+original `plan_id` and any `refreshed_plan_ids` as evidence. Never start a
+successor plan yourself or repeat a completed removal.
 
 For terminal holds, read every receipt and any `recovery` on the job.
 Check `project.checkout.remove.plan.status` or `project.checkout.remove.job`
@@ -267,6 +270,10 @@ the whole filesystem and cannot prove that a particular copy was removed.
 
 Let the service recheck an ordinary advance on another attached branch
 during a loss-free local batch. Keep the original selection and caller.
+If a concurrent fetch is still supplying an integration commit, the service
+can read Git again. For a terminal `checkout_git_changed` hold, inspect the
+selected history, upstream and integration proof before any fresh review.
+Do not change refs to make a review pass.
 A change to the selected branch, a rewind, a new registration or a
 retargeted symbolic ref requires fresh inspection. Preserve all holds,
 atomic requests and loss approval deadlines.

@@ -15,6 +15,7 @@ pub(super) struct Hold {
 
 pub(super) enum GroupOutcome {
     Settled,
+    Recheck,
     Deferred(ProtocolError),
     Paused,
 }
@@ -243,29 +244,40 @@ impl StorageService {
                     continue;
                 }
             };
-            if !started {
-                match self.prepare_group(&latest, &plan, &mut group, refresh, shutdown) {
-                    Ok(Step::Complete) => {}
-                    Ok(Step::Paused) => return Ok(()),
-                    Err(hold) => {
-                        if transient(&hold.error) {
-                            deferred = Some(hold.error);
-                        } else {
-                            self.hold_group(&latest, &group, Some(hold))?;
+            // Context discovery and native validation can outlive a project
+            // revision. Keep the claims and allow one fresh comparison of
+            // the entire unstarted component against the original review.
+            let mut can_recheck = !started && refresh;
+            loop {
+                if !started {
+                    match self.prepare_group(&latest, &plan, &mut group, refresh, shutdown) {
+                        Ok(Step::Complete) => {}
+                        Ok(Step::Paused) => return Ok(()),
+                        Err(hold) => {
+                            if transient(&hold.error) {
+                                deferred = Some(hold.error);
+                            } else {
+                                self.hold_group(&latest, &group, Some(hold))?;
+                            }
+                            break;
                         }
+                    }
+                }
+                match self.execute_group(&latest, &plan, &group, can_recheck, shutdown)? {
+                    GroupOutcome::Recheck => {
+                        can_recheck = false;
                         continue;
                     }
-                }
-            }
-            match self.execute_group(&latest, &plan, &group, shutdown)? {
-                GroupOutcome::Settled => {}
-                GroupOutcome::Deferred(error) => deferred = Some(error),
-                GroupOutcome::Paused => {
-                    if recovering {
-                        claims.retain_for_recovery();
+                    GroupOutcome::Settled => {}
+                    GroupOutcome::Deferred(error) => deferred = Some(error),
+                    GroupOutcome::Paused => {
+                        if recovering {
+                            claims.retain_for_recovery();
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
+                break;
             }
         }
 

@@ -1215,6 +1215,31 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
     );
     assert!(expired.checkout.exists());
 
+    // A real approval expiring inside the final check cannot take the
+    // local operator's safe-plan revalidation path, even on the first item.
+    {
+        use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+        let fixture = CheckoutFixture::new();
+        let draft = fixture.checkout.join("draft");
+        fs::write(&draft, "unfinished").unwrap();
+        let plan = fixture.plan();
+        let approval = fixture.approve(&plan);
+        let clock = fixture.now.clone();
+        let deadline = approval.expires_at_ms;
+        CHECKOUT_MUTATION.set(Some((
+            "feature-checkout",
+            CheckoutStep::BeforeIntent,
+            Box::new(move || clock.store(deadline, Ordering::SeqCst)),
+        )));
+        let result = fixture.execute(fixture.start(&plan, Some(approval.receipt_id)));
+        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_eq!(deadline, plan.expires_at_ms);
+        assert!(result.job.refreshed_plan_ids.is_empty());
+        assert_eq!(result.job.receipts[0].code.as_deref(), Some("plan_expired"));
+        assert!(!result.targets[0].fully_removed && result.targets[0].receipt_id.is_none());
+        assert_eq!(fs::read_to_string(draft).unwrap(), "unfinished");
+    }
+
     // Queue admission does not freeze the expiry. The last instant of validity
     // also cannot authorize deletion after the native probes consume it.
     // The third case reproduces a measured delay after successful admission.
@@ -2117,6 +2142,109 @@ fn reviewed_sibling_worktrees_are_removed_by_the_same_job() {
 
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn retained_remote_must_have_provable_ancestry_after_a_concurrent_fetch() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for case in ["missing", "rewind", "dirty", "arriving"] {
+        let fixture = CheckoutFixture::new();
+        let second = add_second_checkout(&fixture);
+        let root = &fixture.fixture.repository;
+        let outside = fixture.fixture._temporary.path().join("publisher");
+        fs::write(second.join("feature.txt"), "preserved\n").unwrap();
+        git(&second, &["add", "feature.txt"]);
+        git(&second, &["commit", "-qm", "feature tip"]);
+        git(&second, &["push", "-q", "origin", "feature-two"]);
+        let original = git(&second, &["rev-parse", "HEAD"]);
+        fixture
+            .fixture
+            .database
+            .call(|c| {
+                c.execute(
+                    "UPDATE project_checkouts SET head=$1 WHERE worktree_id='second-checkout'",
+                    [&original],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        git(root, &["merge", "--squash", "feature-two"]);
+        git(root, &["commit", "-qm", "squash integration"]);
+        git(root, &["push", "-q", "origin", "main"]);
+        let merge = git(root, &["rev-parse", "HEAD"]);
+        record_squash_proof(&fixture, "feature-two", &original, &merge);
+        let origin = git(root, &["remote", "get-url", "origin"]);
+        git(root, &["clone", "-q", &origin, outside.to_str().unwrap()]);
+        let plan = review_siblings(&fixture);
+        assert!(plan.ready && !plan.requires_approval && !plan.atomic);
+        assert!(
+            plan.targets
+                .iter()
+                .any(|target| target.worktree_id == "second-checkout"
+                    && target.integration_merge_commit.as_ref() == Some(&merge))
+        );
+        let fetch = root.clone();
+        let selected = second.clone();
+        let prior = fixture.checkout.clone();
+        CHECKOUT_MUTATION.set(Some((
+            "second-checkout",
+            CheckoutStep::BeforeGuard,
+            Box::new(move || {
+                assert!(!prior.exists());
+                if case == "rewind" {
+                    git(
+                        &outside,
+                        &["push", "-q", "origin", "+HEAD~:refs/heads/main"],
+                    );
+                } else {
+                    git(
+                        &outside,
+                        &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+                    );
+                    git(&outside, &["push", "-q", "origin", "main"]);
+                }
+                if matches!(case, "arriving" | "dirty") {
+                    // Simulate the independent developer's fetch completing
+                    // after the worker observed an unavailable remote tip.
+                    CHECKOUT_MUTATION.set(Some((
+                        "second-checkout",
+                        CheckoutStep::GitObserved,
+                        Box::new(move || {
+                            git(&fetch, &["fetch", "-q", "origin", "main"]);
+                            if case == "dirty" {
+                                fs::write(selected.join("draft.txt"), "keep this edit\n").unwrap();
+                            }
+                        }),
+                    )));
+                }
+            }),
+        )));
+        let result = fixture.execute(fixture.start(&plan, None));
+        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_eq!(result.job.receipts.len(), 2);
+        assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
+        assert!(root.join("source.txt").is_file());
+        assert!(fixture.fixture._temporary.path().join("publisher").is_dir());
+        if case == "arriving" {
+            assert!(result.targets[1].fully_removed, "{:?}", result.job);
+            assert!(result.targets[1].receipt_id.is_some());
+            assert!(!second.exists());
+        } else {
+            assert!(second.join("source.txt").is_file());
+            assert!(!result.targets[1].fully_removed && result.targets[1].receipt_id.is_none());
+            if case == "dirty" {
+                assert_eq!(
+                    fs::read_to_string(second.join("draft.txt")).unwrap(),
+                    "keep this edit\n"
+                );
+            }
+            assert_eq!(
+                result.job.receipts[1].code.as_deref(),
+                Some("checkout_git_changed")
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn reviewed_batch_rechecks_an_advance_after_the_first_receipt() {
     use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
     for change in ["ordinary", "selected", "new_ref", "after_unlink"] {
@@ -2873,6 +3001,29 @@ fn partial_cleanup_and_late_leases_do_not_complete_unremoved_targets() {
     assert!(leased.checkout.exists());
 }
 
+fn record_squash_proof(fixture: &CheckoutFixture, branch: &str, head: &str, merge: &str) {
+    let remote = git(
+        &fixture.fixture.repository,
+        &["remote", "get-url", "origin"],
+    );
+    let proof = IntegrationProof {
+        branch_name: branch.into(),
+        original_head: head.into(),
+        merge_commit: merge.into(),
+        integration_branch: "main".into(),
+        integration_head: merge.into(),
+        remote_identity: crate::storage::hash(format!("{remote}\n").as_bytes()),
+        verified_at_ms: fixture.now.load(Ordering::SeqCst),
+    };
+    let value =
+        serde_json::json!({"repository_id":"project-alpha","branch_name":branch,"proof":proof});
+    fixture.fixture.database.call(|connection| {
+        connection.execute("INSERT INTO storage_changes(kind,actor,created_at_ms,change_json) VALUES('checkout_integration_verified','fixture',$1,$2)",
+            params![fixture.now.load(Ordering::SeqCst) as i64, value.to_string()])?;
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn squash_proof_preserves_original_feature_tip_and_rejects_postmerge_work() {
@@ -2900,28 +3051,7 @@ fn squash_proof_preserves_original_feature_tip_and_rejects_postmerge_work() {
     );
     assert!(fixture.plan().requires_approval);
     let merge = git(&fixture.fixture.repository, &["rev-parse", "HEAD"]);
-    let proof = IntegrationProof {
-        branch_name: "feature".into(),
-        original_head: original.clone(),
-        merge_commit: merge.clone(),
-        integration_branch: "main".into(),
-        integration_head: merge.clone(),
-        remote_identity: crate::storage::hash(
-            format!(
-                "{}\n",
-                git(
-                    &fixture.fixture.repository,
-                    &["remote", "get-url", "origin"]
-                )
-            )
-            .as_bytes(),
-        ),
-        verified_at_ms: fixture.now.load(Ordering::SeqCst),
-    };
-    let value =
-        serde_json::json!({"repository_id":"project-alpha","branch_name":"feature","proof":proof})
-            .to_string();
-    fixture.fixture.database.call(|connection|{connection.execute("INSERT INTO storage_changes(kind,actor,created_at_ms,change_json) VALUES('checkout_integration_verified','fixture',$1,$2)",params![fixture.now.load(Ordering::SeqCst) as i64,value])?;Ok(())}).unwrap();
+    record_squash_proof(&fixture, "feature", &original, &merge);
     let integrated = fixture.plan();
     assert!(integrated.ready, "{:?}", integrated.targets);
     assert_eq!(

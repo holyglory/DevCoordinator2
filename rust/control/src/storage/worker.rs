@@ -415,11 +415,11 @@ impl StorageService {
         &self,
         job: &str,
         record: &super::model::Record,
+        plan: &super::StoredPlan,
         shutdown: Shutdown<'_>,
     ) -> Result<Step, ProtocolError> {
         let job = job.to_owned();
         let record = record.clone();
-        let now = self.now_ms();
         self.database
             .transaction(move |c| {
                 let state: String = c.query_row(
@@ -429,6 +429,11 @@ impl StorageService {
                 )?;
                 if state != "running" {
                     return Err(DatabaseError::Domain(blocked("cleanup_cancelled")));
+                }
+                // Native checks may take seconds. Bind their result to the
+                // selected project facts again as the intent becomes durable.
+                if let Some(data) = &plan.checkout_removal {
+                    Self::checkout_execution_revision(c, data, false)?;
                 }
                 let revision: i64 = c.query_row(
                     "SELECT revision FROM storage_artifacts WHERE artifact_id=$1 FOR UPDATE",
@@ -442,6 +447,10 @@ impl StorageService {
                 // finish the effect and receipt before yielding to shutdown.
                 if shutdown.requested() {
                     return Ok(Step::Paused);
+                }
+                let now = self.now_ms();
+                if now >= plan.public.expires_at_ms {
+                    return Err(DatabaseError::Domain(blocked("plan_expired")));
                 }
                 c.execute(
                     "INSERT INTO storage_item_intents VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
@@ -1415,6 +1424,7 @@ impl StorageService {
         job: &api::Job,
         review: &super::StoredPlan,
         plan: &super::StoredPlan,
+        can_recheck: bool,
         shutdown: Shutdown<'_>,
     ) -> Result<GroupOutcome, ProtocolError> {
         let selected = plan
@@ -1517,6 +1527,10 @@ impl StorageService {
                         return Ok(Step::Complete);
                     }
                 }
+                #[cfg(test)]
+                if let Some(target) = context.checkout_removals.get(id) {
+                    super::native::checkout_step(target, super::native::CheckoutStep::BeforeGuard);
+                }
                 self.cleanup_guard(plan, &mut context)?;
                 if plan.public.automatic
                     && !self
@@ -1535,9 +1549,13 @@ impl StorageService {
                     return Ok(Step::Paused);
                 }
                 self.backend.validate(&record, &context, &selected)?;
+                #[cfg(test)]
+                if let Some(target) = context.checkout_removals.get(id) {
+                    super::native::checkout_step(target, super::native::CheckoutStep::BeforeIntent);
+                }
                 if shutdown.requested()
                     || matches!(
-                        self.persist_intent(&job.job_id, &record, shutdown)?,
+                        self.persist_intent(&job.job_id, &record, plan, shutdown)?,
                         Step::Paused
                     )
                 {
@@ -1620,9 +1638,17 @@ impl StorageService {
                         space_change: space_change.clone(),
                     }
                 }
-                // A durable intent must get a receipt even if the last
-                // native check refused to proceed. Otherwise a retry sees
-                // an ambiguous interrupted effect and enters recovery.
+                // Recheck only before this group's first intent. A durable
+                // intent must get a receipt even after a native refusal.
+                Err(error)
+                    if can_recheck
+                        && index == 0
+                        && !intent_recorded
+                        && !attempted
+                        && matches!(error.message.as_str(), "project_changed" | "plan_expired") =>
+                {
+                    return Ok(GroupOutcome::Recheck);
+                }
                 Err(error)
                     if !intent_recorded && !attempted && cleanup_groups::transient(&error) =>
                 {

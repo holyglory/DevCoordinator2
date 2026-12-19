@@ -388,8 +388,11 @@ fn prepare_branch_edits(fixture: &CheckoutFixture) {
 }
 
 fn edit_branch_intent(fixture: &CheckoutFixture, name: &str, expected_revision: u32) {
-    fixture
-        .service
+    update_intent(&fixture.service, name, expected_revision);
+}
+
+fn update_intent(service: &ProjectService, name: &str, expected_revision: u32) {
+    service
         .update_branch(
             api::BranchUpdate {
                 project_id: "product".into(),
@@ -463,6 +466,107 @@ fn issued_clean_checkout_survives_an_unrelated_branch_edit() {
     assert!(removed.targets[0].fully_removed, "{:?}", removed.job);
     assert!(!fixture.checkout.exists());
     assert!(fixture.fixture.repository.join("source.txt").is_file());
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn late_project_edit_rechecks_only_the_unstarted_checkout() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for case in [
+        "selected",
+        "dirty",
+        "unrelated",
+        "late_selected",
+        "late_unrelated",
+        "expired",
+    ] {
+        let fixture = CheckoutFixture::new();
+        prepare_branch_edits(&fixture);
+        let second = add_second_checkout(&fixture);
+        let plan = review_group(&fixture, &["second-checkout", "feature-checkout"]);
+        assert!(plan.ready && !plan.requires_approval && !plan.atomic);
+        let service = fixture.service.clone();
+        let first = fixture.checkout.clone();
+        let prior = second.clone();
+        let clock = fixture.now.clone();
+        let expires = plan.expires_at_ms;
+        CHECKOUT_MUTATION.set(Some((
+            "feature-checkout",
+            if case.starts_with("late_") || case == "expired" {
+                CheckoutStep::BeforeIntent
+            } else {
+                CheckoutStep::BeforeGuard
+            },
+            Box::new(move || {
+                assert!(!prior.exists());
+                if case == "expired" {
+                    clock.store(expires + 1, Ordering::SeqCst);
+                    return;
+                }
+                if case == "dirty" {
+                    fs::write(first.join("source.txt"), "keep this edit\n").unwrap();
+                }
+                update_intent(
+                    &service,
+                    if matches!(case, "selected" | "late_selected") {
+                        "feature"
+                    } else {
+                        "other"
+                    },
+                    1,
+                );
+            }),
+        )));
+        let result = fixture.execute(fixture.start(&plan, None));
+        assert!(CHECKOUT_MUTATION.take().is_none());
+        assert_eq!(result.job.receipts.len(), 2);
+        assert_eq!(result.job.receipts[0].status, "removed");
+        assert!(result.targets[0].fully_removed && result.targets[0].receipt_id.is_some());
+        assert!(!second.exists());
+        if matches!(case, "unrelated" | "late_unrelated" | "expired") {
+            assert!(result.targets[1].fully_removed, "{:?}", result.job);
+            assert!(result.targets[1].receipt_id.is_some());
+            assert!(!fixture.checkout.exists());
+            assert_eq!(result.job.refreshed_plan_ids.len(), 1);
+            let successor = fixture
+                .storage
+                .stored_plan(&result.job.refreshed_plan_ids[0])
+                .unwrap();
+            assert_eq!(successor.predecessor_id.as_ref(), Some(&plan.plan_id));
+            let fresh = successor.checkout_removal.unwrap().public;
+            assert_eq!(
+                fresh.project_revision,
+                if case == "expired" { 1 } else { 2 }
+            );
+            let original = plan
+                .targets
+                .iter()
+                .find(|t| t.worktree_id == "feature-checkout")
+                .unwrap();
+            assert_eq!(&fresh.targets, std::slice::from_ref(original));
+            assert!(fresh.ready && !fresh.requires_approval);
+        } else {
+            assert!(result.job.refreshed_plan_ids.is_empty());
+            assert!(!result.targets[1].fully_removed && result.targets[1].receipt_id.is_none());
+            assert!(fixture.checkout.exists());
+            if case == "dirty" {
+                assert_eq!(
+                    fs::read_to_string(fixture.checkout.join("source.txt")).unwrap(),
+                    "keep this edit\n"
+                );
+            } else {
+                assert_eq!(
+                    result.job.receipts[1].code.as_deref(),
+                    Some("project_changed")
+                );
+            }
+        }
+        let (_, original) = fixture
+            .storage
+            .checkout_job("product", &result.job.job_id)
+            .unwrap();
+        assert_eq!(original.public, plan);
+    }
 }
 
 #[test]
