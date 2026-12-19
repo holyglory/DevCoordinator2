@@ -110,11 +110,30 @@ later readers; unrelated claims proceed. Real ordering and success requirements
 still use `after` and `requires`. Checks whose declared output files or retained
 trees overlap must have a dependency that waits for the earlier process to exit,
 or conflicting resource claims. An undeclared output collision is rejected
-before execution. Every leaf receives an isolated
+before execution. Each process receives a path for temporary files in
 `DEVCOORDINATOR_CHECK_SCRATCH`, the shared
 `DEVCOORDINATOR_SHARED_ARTIFACTS`, a private
 `DEVCOORDINATOR_DIAGNOSTICS_DIR`, a dedicated inherited structured-diagnostic
 descriptor, and its exact run/check/case identity.
+
+**Check scratch permissions before using private inputs.** The executor
+provides a path under the current run. There is no setting that guarantees
+mode `0700` or an empty access control list (ACL). A parent default ACL can
+give another account write access to the new directory even with a restrictive
+umask. Discovery, cases, fixtures and cleanup can use nested paths in the same
+check tree. An empty directory alone does not establish exclusive use.
+
+A native check may restrict its own new, empty, exclusive scratch directory
+before first use. Open it without following links, verify the run, owner,
+directory identity and trusted writers along the parent path, then use
+`fchmod` on that descriptor to set `0700`. Leave ancestors and any shared,
+reused or prior directories untouched. Create a fresh `0700` child exclusively
+under the verified directory. Verify identity, effective permissions and both
+access and default ACLs before writing. On Linux, changing the mode can mask
+named permissions while leaving default ACLs for new files in place. If the
+launcher cannot establish the protection it requires, stop before using the
+inputs. Keep diagnostics and evidence directories for reports. The executor
+provides no separate private input directory.
 
 `diagnostic_sources` optionally declares structured reports written below the
 leaf-specific `DEVCOORDINATOR_DIAGNOSTICS_DIR`. A declaration contains exactly
