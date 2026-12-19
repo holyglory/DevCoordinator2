@@ -3419,17 +3419,22 @@ async function run(tmp, cleanup) {
     !daemon.calls.some((call) => call.operation === 'plan.overview')
     && await page.locator('.plan-workspace[data-identity-proof="same-workspace"]').count() === 1);
 
-  // The write can finish while the old rows are still visible. The loading
-  // skeleton also has no rows. Require the subsequent read and its new chart.
-  async function updatePlanTask(taskId, action) {
+  // Success, failure and cancellation all reload the chart. The old row can
+  // outlive the update reply, then disappear while the new chart is loading.
+  async function updatePlanTask(taskId, action, { expectWrite = true } = {}) {
     const previous = await page.locator('[data-plan-viewport]').elementHandle();
     const start = daemon.calls.length;
     try {
       await action();
-      const update = await daemon.waitForCall(call => daemon.calls.indexOf(call) >= start
-        && call.operation === 'task.update' && call.params.task_id === taskId);
-      await daemon.waitForCall(call => daemon.calls.indexOf(call) > daemon.calls.indexOf(update)
-        && call.operation === 'plan.overview' && call.params.repository_id === REPO);
+      let readStart = start;
+      if (expectWrite) {
+        const update = await daemon.waitForCall(call => daemon.calls.indexOf(call) >= start
+          && call.operation === 'task.update' && call.params.task_id === taskId);
+        readStart = daemon.calls.indexOf(update) + 1;
+      }
+      // The project header also reads plan.overview, with a one-item limit.
+      await daemon.waitForCall(call => daemon.calls.indexOf(call) >= readStart
+        && call.operation === 'plan.overview' && call.params.repository_id === REPO && call.params.limit == null);
       await page.waitForFunction(old => !old.isConnected &&
         !!document.querySelector('main:not([aria-busy]) [data-plan-viewport] [data-task-row]'), previous);
     } finally {
@@ -3477,9 +3482,10 @@ async function run(tmp, cleanup) {
   await page.mouse.move(resizeBox.x + resizeBox.width / 2, resizeBox.y + resizeBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(resizeBox.x + resizeBox.width / 2 + 40, resizeBox.y + resizeBox.height / 2, { steps: 3 });
-  await page.keyboard.press('Escape');
-  await page.mouse.up();
-  await waitForRenderFrame(page);
+  await updatePlanTask(P_C2, async () => {
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+  }, { expectWrite: false });
   check('interaction: Escape cancels a pointer resize without changing the task', !daemon.calls.some((c) => c.operation === 'task.update'));
 
   // Failed resize keeps the persisted value and reports the error.
@@ -3491,14 +3497,28 @@ async function run(tmp, cleanup) {
   await page.mouse.move(resizeBox.x + resizeBox.width / 2, resizeBox.y + resizeBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(resizeBox.x + resizeBox.width / 2 + 30, resizeBox.y + resizeBox.height / 2, { steps: 3 });
-  await page.mouse.up();
-  await waitForSettledCall(daemon, page, 'task.update');
-  await page.waitForFunction((taskId) => (
-    [...document.querySelectorAll('.toast.bad')].some((toast) => /resize failed/.test(toast.textContent || ''))
-    && [...document.querySelectorAll('[data-task-row]')].some((row) => row.dataset.taskRow === taskId)
-  ), P_C2);
-  const resizeFailureText = await page.locator('.toast.bad').allInnerTexts();
-  check('interaction: a failed resize reports failure and keeps the task available', resizeFailureText.some((text) => /resize failed/.test(text)) && await page.locator(`[data-task-row="${P_C2}"]`).count() === 1, resizeFailureText.join(' | '));
+  // Hold the first refresh read until the error is visible over the old
+  // chart. A toast and that stale row cannot prove that the edit recovered.
+  let releaseResizeRead;
+  const resizeRead = new Promise(resolve => { releaseResizeRead = resolve; });
+  await page.route('**/api/v3/project.status', async route => {
+    await resizeRead;
+    await route.continue();
+  }, { times: 1 });
+  await updatePlanTask(P_C2, async () => {
+    try {
+      await Promise.all([page.waitForRequest('**/api/v3/project.status'), page.mouse.up()]);
+      await page.locator('.toast.bad').filter({ hasText: /resize failed/ }).first().waitFor();
+    } finally {
+      releaseResizeRead();
+    }
+  });
+  const restoredTask = page.locator(`[data-task-row="${P_C2}"]`);
+  const savedEstimate = `~${persistedEstimate?.toLocaleString('en-US')} lines`;
+  check('interaction: a failed resize reports failure and keeps the task available',
+    await restoredTask.count() === 1 && await restoredTask.locator('.plan-task-select').isEnabled()
+    && await restoredTask.locator('.plan-task-meta > span').first().innerText() === savedEstimate,
+    (await restoredTask.allInnerTexts()).join(' | '));
 
   // The numeric dialog is the keyboard/touch resize path.
   await page.click(`[data-task-row="${P_C2}"] .plan-task-select`);
@@ -3506,6 +3526,8 @@ async function run(tmp, cleanup) {
   daemon.calls.length = 0;
   await page.click(`[data-resize-task="${P_C2}"]`);
   await page.waitForSelector('dialog#estimate-dialog[open]');
+  check('interaction: retrying a failed resize starts from the saved estimate',
+    await page.inputValue('#estimate-form [name=estimated_loc]') === String(persistedEstimate));
   await page.fill('#estimate-form [name=estimated_loc]', '275');
   await updatePlanTask(P_C2, () => page.click('#estimate-form button[type=submit]'));
   check('interaction: the resize dialog saves an exact estimate', daemon.calls.some((c) => c.operation === 'task.update' && c.params.task_id === P_C2 && c.params.estimated_loc === 275));
