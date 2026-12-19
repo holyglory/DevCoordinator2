@@ -68,6 +68,64 @@ impl Worker {
             .unwrap()
             .count()
     }
+
+    // Reserve without committing so a fault can be set up before the supervisor runs.
+    async fn reserve(&self, identity: &str, job: &Job, dir: &Path) -> PathBuf {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let reply = step(
+                    self.command("rpc"),
+                    identity,
+                    job,
+                    dir,
+                    false,
+                    None,
+                    STEP_CHUNKS,
+                )
+                .await
+                .unwrap();
+                if reply.phase == "reserved" {
+                    break;
+                }
+                assert_eq!(reply.phase, "waiting");
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("worker reservation");
+        assert_eq!(self.jobs(), 1);
+        fs::read_dir(self.root.path().join("worker-data/jobs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    async fn collect_reserved(&self, identity: &str, job: &Job, dir: &Path) -> Reply {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let reply = step(
+                    self.command("rpc"),
+                    identity,
+                    job,
+                    dir,
+                    true,
+                    None,
+                    STEP_CHUNKS,
+                )
+                .await
+                .unwrap();
+                if reply.phase == "collected" {
+                    break reply;
+                }
+                assert_eq!(reply.phase, "running");
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("post-spawn result")
+    }
 }
 
 fn snapshot(dir: &Path) -> Job {
@@ -266,7 +324,8 @@ async fn failed_launch_also_retains_a_collectible_archive() {
     archive::unpack(&dir.join("result.tar.gz"), &unpacked).unwrap();
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(unpacked.join("result.json")).unwrap()).unwrap();
-    assert_eq!(report["failure"], "launch_failed");
+    assert_eq!(report["failure"], "spawn_failed");
+    assert!(report["started_at"].is_null());
     let reply = step(
         worker.command("rpc"),
         &identity,
@@ -282,6 +341,188 @@ async fn failed_launch_also_retains_a_collectible_archive() {
     .await
     .unwrap();
     assert_eq!(reply.phase, "released");
+    assert_eq!(worker.jobs(), 0);
+    service.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DEVCOORDINATOR2_TEST_WORKER pointing to the candidate worker binary"]
+async fn pid_write_failure_after_spawn_preserves_the_output_until_verified() {
+    let worker = Worker::new();
+    let (mut service, identity) = worker.start().await;
+    let origin = tempdir().unwrap();
+    let dir = origin.path();
+    let job = snapshot(dir);
+    let remote = worker.reserve(&identity, &job, dir).await;
+    // The atomic rename to pid.json fails, but the command itself can still run.
+    fs::create_dir(remote.join("pid.json")).unwrap();
+    let result = worker.collect_reserved(&identity, &job, dir).await;
+    let acknowledge = async || {
+        step(
+            worker.command("rpc"),
+            &identity,
+            &job,
+            dir,
+            false,
+            Some(Collected {
+                digest: &result.result_sha256,
+                release_requested: false,
+            }),
+            STEP_CHUNKS,
+        )
+        .await
+        .unwrap()
+    };
+    let expected = fs::read(dir.join("input")).unwrap();
+    assert!(fs::read(remote.join("work/output")).unwrap() == expected);
+    let archive = dir.join("result.tar.gz");
+    assert_eq!(digest_file(&archive).unwrap(), result.result_sha256);
+    let unpacked = dir.join("unpacked");
+    archive::unpack(&archive, &unpacked).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(unpacked.join("result.json")).unwrap()).unwrap();
+    assert_eq!(report["failure"], "process_metadata_failed");
+    assert!(report["started_at"].is_u64());
+    assert_eq!(report["exit_code"], 0);
+    assert!(fs::read(unpacked.join("outputs/output")).unwrap() == expected);
+    fs::write(&archive, b"damaged").unwrap();
+    assert_eq!(acknowledge().await.phase, "collected");
+    assert_eq!(digest_file(&archive).unwrap(), result.result_sha256);
+    assert_eq!(worker.jobs(), 1);
+    assert_eq!(acknowledge().await.phase, "released");
+    assert_eq!(worker.jobs(), 0);
+    service.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DEVCOORDINATOR2_TEST_WORKER pointing to the candidate worker binary"]
+async fn uncertain_starts_repack_safe_outputs_without_rerunning_or_releasing() {
+    for reason in ["launch_failed", "supervisor_interrupted"] {
+        let worker = Worker::new();
+        let (mut service, identity) = worker.start().await;
+        let origin = tempdir().unwrap();
+        let dir = origin.path();
+        let job = snapshot(dir);
+        let remote = worker.reserve(&identity, &job, dir).await;
+        // Resume packaging after a crash. Only a marker, or the legacy report,
+        // survived. Running the command again would overwrite this output.
+        fs::create_dir(remote.join("work")).unwrap();
+        fs::write(remote.join("work/output"), b"original").unwrap();
+        fs::write(remote.join("started"), b"1").unwrap();
+        if reason == "launch_failed" {
+            let report = serde_json::json!({"failure":reason,"exit_code":null,
+                "started_at":null,"finished_at":1,"measured":{}});
+            fs::write(remote.join("execution.json"), report.to_string()).unwrap();
+        }
+        let result = worker.collect_reserved(&identity, &job, dir).await;
+        let unpacked = dir.join("unpacked");
+        archive::unpack(&dir.join("result.tar.gz"), &unpacked).unwrap();
+        assert_eq!(
+            fs::read(unpacked.join("outputs/output")).unwrap(),
+            b"original"
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(unpacked.join("result.json")).unwrap()).unwrap();
+        assert_eq!(report["failure"], reason);
+        assert!(report["started_at"].is_null());
+        let held = step(
+            worker.command("rpc"),
+            &identity,
+            &job,
+            dir,
+            false,
+            Some(Collected {
+                digest: &result.result_sha256,
+                release_requested: false,
+            }),
+            STEP_CHUNKS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(held.phase, "outputs_incomplete");
+        assert_eq!(worker.jobs(), 1);
+        service.kill().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DEVCOORDINATOR2_TEST_WORKER pointing to the candidate worker binary"]
+async fn legacy_launch_failure_needs_explicit_recovery_after_restart() {
+    for outputs in [vec!["output".into()], vec![]] {
+        recover_legacy_result(outputs).await;
+    }
+}
+
+async fn recover_legacy_result(outputs: Vec<String>) {
+    let worker = Worker::new();
+    let (mut service, identity) = worker.start().await;
+    let origin = tempdir().unwrap();
+    let dir = origin.path();
+    let mut job = snapshot(dir);
+    job.outputs = outputs;
+    let remote = worker.reserve(&identity, &job, dir).await;
+    service.kill().await.unwrap();
+
+    // Recreate an older worker's completed on-disk record and logs-only bundle.
+    // Its result digest is correct even though the workspace contains the only output.
+    fs::create_dir(remote.join("work")).unwrap();
+    fs::write(remote.join("work/output"), b"keep me").unwrap();
+    for log in ["stdout.log", "stderr.log"] {
+        fs::write(remote.join(log), b"").unwrap();
+    }
+    let report = serde_json::json!({"failure":"launch_failed","exit_code":null,
+        "started_at":null,"finished_at":1,"measured":{}});
+    fs::write(remote.join("result.json"), report.to_string()).unwrap();
+    let result = remote.join("result.tar.gz");
+    archive::pack(
+        &remote,
+        &[
+            "stdout.log".into(),
+            "stderr.log".into(),
+            "result.json".into(),
+        ],
+        &result,
+    )
+    .unwrap();
+    let digest = digest_file(&result).unwrap();
+    let record_path = remote.join("record.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    record["phase"] = "failed".into();
+    record["result"] = serde_json::json!({"failed":true,"bytes":result.metadata().unwrap().len(),
+        "sha256":digest,"exit_code":null,"measured":{}});
+    fs::write(record_path, record.to_string()).unwrap();
+    let (mut service, restarted) = worker.start().await;
+    assert_eq!(identity, restarted);
+    let advance = async |verified: Option<bool>| {
+        step(
+            worker.command("rpc"),
+            &identity,
+            &job,
+            dir,
+            false,
+            verified.map(|release_requested| Collected {
+                digest: &digest,
+                release_requested,
+            }),
+            STEP_CHUNKS,
+        )
+        .await
+        .unwrap()
+    };
+    let collected = advance(None).await;
+    assert_eq!(collected.phase, "collected");
+    assert_eq!(collected.result_sha256, digest);
+    assert_eq!(advance(Some(false)).await.phase, "outputs_incomplete");
+    assert_eq!(worker.jobs(), 1);
+    fs::write(dir.join("result.tar.gz"), b"damaged").unwrap();
+    assert_eq!(advance(Some(true)).await.phase, "collected");
+    assert_eq!(worker.jobs(), 1);
+    assert_eq!(digest_file(&dir.join("result.tar.gz")).unwrap(), digest);
+    assert_eq!(advance(Some(false)).await.phase, "outputs_incomplete");
+    fs::copy(remote.join("work/output"), dir.join("recovered")).unwrap();
+    assert_eq!(fs::read(dir.join("recovered")).unwrap(), b"keep me");
+    assert_eq!(advance(Some(true)).await.phase, "released");
     assert_eq!(worker.jobs(), 0);
     service.kill().await.unwrap();
 }
