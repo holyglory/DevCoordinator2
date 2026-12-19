@@ -120,7 +120,7 @@ impl Runtime {
         Ok(())
     }
 
-    // Pin the unit without reading a removed legacy unit's contents.
+    // Pin the unit metadata without reading a legacy fixture's original unit body.
     fn mount_pin(&self, base: &Path) -> Result<MountPin, String> {
         self.check_owner(base)?;
         let st = fs::symlink_metadata(&self.fragment).map_err(|e| e.to_string())?;
@@ -169,7 +169,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn stop_busy_mount(&self, base: &Path, pin: MountPin, since: Duration) -> Result<(), String> {
+    fn check_busy(&self, since: Duration) -> Result<(), String> {
         let message = command_stdout(
             "journalctl",
             &[
@@ -188,12 +188,22 @@ impl Runtime {
             message == format!("umount: {}: target is busy.", self.native.display()),
             "no fresh busy unmount for this fixture"
         );
-        // Give a transient reader one chance to exit. Never force or lazily detach.
-        thread::sleep(Duration::from_secs(1));
+        Ok(())
+    }
+
+    fn check_disabled(&self, base: &Path, pin: &MountPin) -> Result<(), String> {
         ensure!(
-            self.links().iter().all(|p| absent(p)) && self.mount_pin(base)? == pin,
+            self.links().iter().all(|p| absent(p)) && self.mount_pin(base)? == *pin,
             "fixture changed after busy unmount"
         );
+        Ok(())
+    }
+
+    fn stop_busy_mount(&self, base: &Path, pin: MountPin, since: Duration) -> Result<(), String> {
+        self.check_busy(since)?;
+        // Give a transient reader one chance to exit. Never force or lazily detach.
+        thread::sleep(Duration::from_secs(1));
+        self.check_disabled(base, &pin)?;
         run_status("systemctl", &["stop", &self.unit])
     }
 
@@ -586,7 +596,7 @@ health={{path="/healthz",timeout_seconds=30}}
         "restart concealed native data"
     );
     fs::remove_file(unexpected).map_err(|e| e.to_string())?;
-    let resumed = world.call("deployment.start", by_id)?;
+    let resumed = world.call("deployment.start", by_id.clone())?;
     let resumed = data(&resumed)?;
     ensure!(rt.check_mount()? == inode, "retry replaced the backing");
     check_generation(world, &rt.native, resumed, "v1", "gen-1")?;
@@ -594,6 +604,15 @@ health={{path="/healthz",timeout_seconds=30}}
         check_storage_mounts(world)? == storage_mounts,
         "service runtime mounts changed before removal"
     );
+    if hold_mount {
+        data(&world.call("deployment.stop", by_id.clone())?)?;
+        rt.check_persistent_reader(&world.base)?;
+        data(&world.call("deployment.start", by_id)?)?;
+        ensure!(
+            rt.check_mount()? == inode,
+            "busy interruption replaced backing"
+        );
+    }
     let removed = world.call(
         "deployment.remove",
         json!({"deployment_id":id,"delete_data":true}),
@@ -602,6 +621,36 @@ health={{path="/healthz",timeout_seconds=30}}
     rt.check_absent()?;
     check_git_removal(world)?;
     check_lookup_conflict(world, rt, &project, target)
+}
+
+impl Runtime {
+    fn check_persistent_reader(&self, base: &Path) -> Result<(), String> {
+        let reader = File::open(&self.native).map_err(|e| e.to_string())?;
+        let mut pin = self.mount_pin(base)?;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        ensure!(
+            self.interrupt(base, None).is_err(),
+            "a persistent reader did not block the interruption"
+        );
+        self.check_busy(since)?;
+        self.check_disabled(base, &pin)?;
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        ensure!(
+            self.check_busy(after).is_err(),
+            "stale busy evidence accepted"
+        );
+        pin.mount = mount_id(&self.backing)?;
+        ensure!(
+            self.check_disabled(base, &pin).is_err(),
+            "different mount ID accepted"
+        );
+        drop(reader);
+        self.cleanup(base)
+    }
 }
 
 fn check_lookup_conflict(
