@@ -330,6 +330,89 @@ fn backing_rename(
     Ok(true)
 }
 
+// The watcher only consumes statuses for its own exact kernel thread IDs.
+#[derive(Default)]
+struct StopOrder {
+    resumed: Vec<libc::pid_t>,
+    consecutive: usize,
+}
+
+impl StopOrder {
+    const LIMIT: usize = 16;
+
+    fn select(&mut self, live: &BTreeSet<libc::pid_t>, pass: &mut Vec<libc::pid_t>) -> bool {
+        pass.clear();
+        // A resumed worker often supplies the next syscall stop. Give these
+        // exact TIDs a short turn before scanning the workers blocked in the
+        // runtime. Fall back immediately when none progressed. Even constant
+        // traffic must yield to newly cloned workers and unrelated stops.
+        if self.consecutive < Self::LIMIT && !self.resumed.is_empty() {
+            self.resumed.retain(|tid| live.contains(tid));
+            if !self.resumed.is_empty() {
+                std::mem::swap(pass, &mut self.resumed);
+                self.consecutive += 1;
+                return false;
+            }
+        }
+        self.resumed.clear();
+        self.consecutive = 0;
+        pass.extend(live);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_trace_worker_does_not_force_a_full_scan_or_starve_other_stops() {
+    // One active worker takes many short steps through the process inventory.
+    // The remaining workers are idle until a new clone and another stop arrive.
+    let mut live: BTreeSet<_> = (1..=128).collect();
+    let mut order = StopOrder::default();
+    let mut pass = Vec::new();
+    let mut probes = 0;
+    let mut full = 0;
+    let passes = 4 * (StopOrder::LIMIT + 1) + 1;
+    for step in 0..passes {
+        let all = order.select(&live, &mut pass);
+        probes += pass.len();
+        if step % (StopOrder::LIMIT + 1) == 0 {
+            assert!(all, "missed a full sweep at pass {step}");
+        }
+        if all {
+            assert!(pass.iter().copied().eq(live.iter().copied()));
+            full += 1;
+        }
+        assert!(pass.contains(&83));
+        order.resumed.push(83);
+        if step == 0 {
+            live.insert(129);
+        }
+    }
+    eprintln!("{probes} probes in {passes} passes ({full} full)");
+    assert!(
+        full >= 5,
+        "a continuous stream of stops must not starve a clone"
+    );
+    assert!(
+        probes < 10 * live.len(),
+        "scanned {probes} threads for one busy worker"
+    );
+    assert!(!order.select(&live, &mut pass));
+    assert_eq!(pass, [83]);
+    // With no new stop in a short pass, sweep every remaining worker before
+    // blocking. A reaped ID must never be polled again.
+    assert!(order.select(&live, &mut pass));
+    assert!(pass.contains(&129));
+    order.resumed.extend([83, 129]);
+    live.remove(&83);
+    assert!(!order.select(&live, &mut pass));
+    assert_eq!(pass, [129]);
+    order.resumed.push(129);
+    live.remove(&129);
+    assert!(order.select(&live, &mut pass));
+    assert!(pass.iter().copied().eq(live.iter().copied()));
+}
+
 pub(super) fn interrupt_after_backing(
     world: &World,
     pid: u32,
@@ -337,7 +420,7 @@ pub(super) fn interrupt_after_backing(
     saved_backing: &Path,
     saved_shortcut: &Path,
     params: Value,
-) -> Result<(), String> {
+) -> Result<[(&'static str, u128); 4], String> {
     ensure!(
         daemon_pid(world)? == pid
             && world
@@ -456,9 +539,14 @@ pub(super) fn interrupt_after_backing(
         let _ = client.wait();
         return Err(error);
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    let mut probes = 0u128;
+    let mut full_scan_budget = 0u128;
     let mut renaming = BTreeSet::new();
     let mut retired_workers = 0u32;
+    let mut order = StopOrder::default();
+    let mut pass = Vec::new();
     let observed = (|| {
         // The helper is already spawned, so it retains the original signal
         // mask. Block on this thread before scanning so pending SIGCHLD can
@@ -472,7 +560,10 @@ pub(super) fn interrupt_after_backing(
                 "legacy API returned before the backing rename checkpoint"
             );
             let mut progressed = false;
-            for tid in traced.tids.clone() {
+            let full = order.select(&traced.tids, &mut pass);
+            full_scan_budget += traced.tids.len() as u128;
+            for &tid in &pass {
+                probes += 1;
                 let mut status = 0;
                 let result = loop {
                     let result =
@@ -581,15 +672,17 @@ pub(super) fn interrupt_after_backing(
                     signal
                 };
                 ptrace(libc::PTRACE_SYSCALL, tid, deliver as usize)?;
+                order.resumed.push(tid);
             }
-            if !progressed {
+            if full && !progressed {
                 child_events.wait(deadline)?;
             }
         }
         Err(format!(
-            "legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired)"
+            "legacy removal never reached the exact backing rename checkpoint ({retired_workers} workers retired, {probes} probes, {full_scan_budget} full-scan budget)"
         ))
     })();
+    let checkpoint_ms = started.elapsed().as_millis();
     // Always kill/reap the traced candidate and helper, including failed stops.
     drop(traced);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -637,5 +730,10 @@ pub(super) fn interrupt_after_backing(
             "interrupted removal unexpectedly returned success"
         );
     }
-    Ok(())
+    Ok([
+        ("legacy_checkpoint_ms", checkpoint_ms),
+        ("legacy_stop_probes", probes),
+        ("legacy_full_scan_budget", full_scan_budget),
+        ("legacy_retired_workers", retired_workers.into()),
+    ])
 }
