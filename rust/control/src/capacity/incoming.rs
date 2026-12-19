@@ -52,7 +52,7 @@ impl State {
             || self.local_active() >= self.effective() as usize
             || self.local_waiting() != 0
             || self.incoming.values().any(|i| i.demand.quiet)
-            || (row.demand.quiet && self.local_active() != 0)
+            || (row.demand.quiet && self.used() != 0)
             || self
                 .reservations
                 .values()

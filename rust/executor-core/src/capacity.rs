@@ -28,7 +28,16 @@ pub struct CapacityObservation {
     pub waited: bool,
 }
 
-pub trait CapacityPermit: Send {}
+type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ExecutorError>> + Send + 'a>>;
+
+pub trait CapacityPermit: Send {
+    fn transport(&self) -> Option<&str> {
+        None
+    }
+    fn transport_step(&mut self, _complete: bool) -> TransportFuture<'_> {
+        Box::pin(async { Err(ExecutorError::new("no destination permit")) })
+    }
+}
 
 pub struct AcquiredPermit {
     pub observation: CapacityObservation,
@@ -68,7 +77,14 @@ struct ProcessReservation {
     _process: AcquiredPermit,
     _reservation: Arc<ResourceReservation>,
 }
-impl CapacityPermit for ProcessReservation {}
+impl CapacityPermit for ProcessReservation {
+    fn transport(&self) -> Option<&str> {
+        self._process._guard.transport()
+    }
+    fn transport_step(&mut self, complete: bool) -> TransportFuture<'_> {
+        self._process._guard.transport_step(complete)
+    }
+}
 
 struct SharedReservation {
     _reservation: Arc<ResourceReservation>,
@@ -262,6 +278,7 @@ struct ReleaseRequest<'a> {
 #[serde(deny_unknown_fields)]
 struct BrokerResponse {
     schema: u8,
+    transport: Option<String>,
     status: String,
     permit_id: Option<String>,
     learned_capacity: Option<u32>,
@@ -271,13 +288,49 @@ struct BrokerResponse {
 }
 
 struct UnixPermit {
+    transport: Option<String>,
     stream: Option<UnixStream>,
     run_id: String,
     leaf_id: String,
     permit_id: String,
 }
 
-impl CapacityPermit for UnixPermit {}
+impl CapacityPermit for UnixPermit {
+    fn transport(&self) -> Option<&str> {
+        self.transport.as_deref()
+    }
+
+    fn transport_step(&mut self, complete: bool) -> TransportFuture<'_> {
+        Box::pin(async move {
+            let step = if complete { "complete" } else { "activate" };
+            let error = || {
+                ExecutorError::new(format!(
+                    "Destination did not confirm {step} for {}. Verify the worker claim before recovery.",
+                    self.transport.as_deref().unwrap_or_default()
+                ))
+            };
+            let stream = self.stream.as_mut().ok_or_else(error)?;
+            let mut payload = serde_json::to_vec(&ReleaseRequest {
+                schema: BROKER_SCHEMA,
+                action: step,
+                run_id: &self.run_id,
+                leaf_id: &self.leaf_id,
+                permit_id: &self.permit_id,
+            })
+            .map_err(|_| error())?;
+            payload.push(b'\n');
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                stream.write_all(&payload).await.map_err(|_| error())?;
+                if read_line_bounded(stream).await.map_err(|_| error())? != b"ok" {
+                    return Err(error());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| error())?
+        })
+    }
+}
 
 impl Drop for UnixPermit {
     fn drop(&mut self) {
@@ -392,6 +445,7 @@ impl PermitProvider for UnixPermitProvider {
                     waited,
                 },
                 _guard: Box::new(UnixPermit {
+                    transport: response.transport,
                     stream: Some(stream),
                     run_id: request.run_id,
                     leaf_id: request.leaf_id,

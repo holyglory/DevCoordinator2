@@ -894,3 +894,53 @@ async fn unsafe_or_unrelated_input_refuses_before_launching_the_product() {
         assert_eq!(p.count(), 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_proof_survives_the_next_check_but_never_a_new_source_or_report() {
+    let fixture = block_in_place(Project::new);
+    Project::add_inputs(&fixture.project);
+    fixture.execute(true).await;
+    let world = &fixture.world;
+    let (params, stop, server) = fixture.serve_project().await;
+    let (uid, gid) = (world.caller.uid, world.caller.gid);
+    let next_id = "t20261218T083413Z-4be247";
+    let next = TestRunStore
+        .prepare(&world.worktree, next_id, uid, gid)
+        .unwrap();
+    let mut later = fixture.plan.clone();
+    later.run_id = next_id.to_owned();
+    later.log_dir = next.log_path.to_string_lossy().into();
+    let row = initial_summary(
+        next_id,
+        "book",
+        "2026-12-18T08:34:13Z",
+        uid,
+        "fixture",
+        ProofKind::Complete,
+        vec![],
+        None,
+        ValidationTier::Release,
+    );
+    TestRunStore
+        .write_plan(&next.current, &later, uid, gid)
+        .unwrap();
+    TestRunStore
+        .write_summary(&next.current, &row, uid, gid)
+        .unwrap();
+    assert!(next.current_path.join("scratch").exists());
+    let saved = Path::new(&fixture.plan.log_dir).join("executor/run-proof/check-report.json");
+    let bytes = fs::read(&saved).unwrap();
+    fs::write(&saved, b"{}").unwrap();
+    fixture.submit(&params, false).await;
+    fs::write(&saved, bytes).unwrap();
+    let changed = world.worktree.join("changed.txt");
+    fs::write(&changed, "new source").unwrap();
+    fixture.submit(&params, false).await;
+    fs::remove_file(changed).unwrap();
+    assert_eq!(
+        fixture.submit(&params, true).await["data"]["qualified"],
+        true
+    );
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}

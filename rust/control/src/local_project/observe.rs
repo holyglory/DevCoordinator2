@@ -38,6 +38,12 @@ struct Opened {
     pid: u32,
     generation_sha256: String,
     response_sha256: String,
+    #[serde(default)]
+    saved_source_sha256: Option<String>,
+    #[serde(default)]
+    working_sha256: Option<String>,
+    #[serde(default)]
+    children_sha256: Option<String>,
 }
 
 async fn interact(
@@ -47,14 +53,27 @@ async fn interact(
 ) -> Result<(private::Measurement, Step), ProtocolError> {
     project.unchanged_bindings()?;
     let challenge = random_digest()?;
-    let mut input = serde_json::to_vec(&serde_json::json!({
+    let mut request = serde_json::json!({
         "version":project.version, "phase":phase, "challenge":challenge
-    }))
-    .map_err(|_| refuse())?;
+    });
+    if project.version == 3 {
+        request["children"] = serde_json::json!(
+            project
+                .children
+                .iter()
+                .map(|child| child.version())
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut input = serde_json::to_vec(&request).map_err(|_| refuse())?;
     input.push(b'\n');
-    // Keep the executable descriptor clear of FD 3 and the stdio pipes.
-    let pinned = rustix::io::fcntl_dupfd_cloexec(&project.client, 10).map_err(|_| refuse())?;
-    let directory = project.root.as_raw_fd();
+    // Pin above the entire destination range, including the 16 child slots,
+    // so dup2 never overwrites a source before the next iteration.
+    let pinned = rustix::io::fcntl_dupfd_cloexec(&project.client, 32).map_err(|_| refuse())?;
+    let directories = std::iter::once(&project.root)
+        .chain(project.children.iter().map(|c| &c.root))
+        .map(|directory| rustix::io::fcntl_dupfd_cloexec(directory, 32).map_err(|_| refuse()))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut command = Command::new(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
     command
         .env_clear()
@@ -64,7 +83,7 @@ async fn interact(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     // SAFETY: this pre-exec hook makes only direct Linux syscalls. The
-    // borrowed project descriptor lives through spawn. No service handles
+    // pinned project descriptors live through spawn. No service handles
     // or inherited completion channels are passed to the product.
     unsafe {
         command.as_std_mut().pre_exec(move || {
@@ -75,15 +94,20 @@ async fn interact(
                     u32::MAX,
                     libc::CLOSE_RANGE_CLOEXEC,
                 ) != 0
-                || libc::dup2(directory, 3) < 0
-                || libc::fcntl(3, libc::F_SETFD, 0) != 0
             {
                 return Err(std::io::Error::last_os_error());
+            }
+            for (index, directory) in directories.iter().enumerate() {
+                if libc::dup2(directory.as_raw_fd(), 3 + index as i32) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
-    let mut child = command.spawn().map_err(|_| refuse())?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| reason("The pinned client did not start."))?;
     let pid = child.id().ok_or_else(refuse)?;
     if prior_pids.contains(&pid) {
         return Err(refuse());
@@ -103,13 +127,17 @@ async fn interact(
             .await
             .map_err(|_| refuse())?;
         if bytes.len() > 1024 || !child.wait().await.is_ok_and(|status| status.success()) {
-            return Err(refuse());
+            return Err(reason("The client failed or exceeded its reply limit."));
         }
-        serde_json::from_slice::<Opened>(&bytes).map_err(|_| refuse())
+        serde_json::from_slice::<Opened>(&bytes)
+            .map_err(|_| reason("The client returned an invalid reply."))
     };
-    let opened = tokio::time::timeout(Duration::from_secs(60), read)
-        .await
-        .map_err(|_| refuse())??;
+    let opened = tokio::time::timeout(
+        Duration::from_secs(project.limits.client_timeout_seconds),
+        read,
+    )
+    .await
+    .map_err(|_| reason("The client exceeded the configured time limit."))??;
     // The direct child was reaped above. Any adopted helper, including one
     // still shutting down, prevents us from proving a cold reopen.
     if !matches!(
@@ -119,7 +147,9 @@ async fn interact(
         ),
         Err(rustix::io::Errno::CHILD)
     ) {
-        return Err(refuse());
+        return Err(reason(
+            "A client helper was still running after the operation.",
+        ));
     }
     let measured = project.measure()?;
     let generation = &measured.generation;
@@ -128,6 +158,9 @@ async fn interact(
         || opened.pid != pid
         || generation.bytes == 0
         || opened.generation_sha256 != generation.generation_sha256
+        || opened.saved_source_sha256 != generation.saved_source_sha256
+        || opened.working_sha256 != generation.working_sha256
+        || opened.children_sha256 != generation.children_sha256
         || opened.response_sha256
             != response(
                 project.version,
@@ -136,7 +169,9 @@ async fn interact(
                 &generation.generation_sha256,
             )
     {
-        return Err(refuse());
+        return Err(reason(
+            "The client reply did not match the independently measured project.",
+        ));
     }
     let step = Step {
         phase: phase.to_owned(),
@@ -228,12 +263,11 @@ pub(super) fn current_plan(
 ) -> Result<ExecutionPlan, ProtocolError> {
     let owner = uid()?;
     let store = TestRunStore;
-    let summary = store
-        .read_current_summary(root)
+    let (dir, summary) = store
+        .open_proof_run(root, run_id, running)
         .ok()
         .flatten()
         .ok_or_else(refuse)?;
-    let dir = store.open_current(root).ok().flatten().ok_or_else(refuse)?;
     let plan = store
         .read_current_plan(&dir)
         .ok()
@@ -287,21 +321,28 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
     let root = std::env::current_dir().map_err(|_| refuse())?;
     let run_id = std::env::var("DEVCOORDINATOR_RUN_ID").map_err(|_| refuse())?;
     let check = std::env::var("DEVCOORDINATOR_CHECK_NAME").map_err(|_| refuse())?;
-    let plan = current_plan(&root, &run_id, &check, &target, true)?;
+    let plan = current_plan(&root, &run_id, &check, &target, true).map_err(|_| {
+        reason("Before saving, start the configured release check in its authorized checkout.")
+    })?;
     let direct = super::direct_check(&plan, &root, &run_id, &check, &target)?;
     if direct.retained_artifacts[0].path != output {
         return Err(refuse());
     }
     let project = PrivateProject::open(&target, &root)?;
-    let directory = private::output(&root, &output)?;
+    let directory = private::output(&root, &output).map_err(|_| {
+        reason("Before saving, create the declared proof directory in the checkout.")
+    })?;
     let contents = || {
         private::small_file(
             &private::beneath(&directory, COMPLETION.as_ref(), OFlags::empty())?,
             32 * 1024,
         )
     };
-    let completion = contents()?;
-    let manifest: Manifest = serde_json::from_slice(&completion).map_err(|_| refuse())?;
+    let completion = contents().map_err(|_| {
+        reason("Before saving, prepare the completion record in the proof directory.")
+    })?;
+    let manifest: Manifest = serde_json::from_slice(&completion)
+        .map_err(|_| reason("Before saving, check the completion record format."))?;
     if !super::covers(&manifest, &run_id, &check, &plan)
         || rustix::fs::Dir::read_from(&directory)
             .map_err(|_| refuse())?
@@ -314,9 +355,13 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
                 })
             })
     {
-        return Err(refuse());
+        return Err(reason(
+            "Before saving, the proof directory must contain only the completion record for this run.",
+        ));
     }
-    let initial = project.measure()?;
+    let initial = project
+        .measure()
+        .map_err(|e| phase_error("before save", e))?;
     // Keep the client and its helpers in the executor's dedicated process
     // group for cancellation and error cleanup. This one-command observer
     // adopts any orphaned helpers so each phase can verify a complete exit.
@@ -325,18 +370,35 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
     }
     rustix::process::set_child_subreaper(Some(Pid::INIT)).map_err(|_| refuse())?;
     let mut pids = vec![];
-    let (saved, save) = interact(&project, "save", &mut pids).await?;
+    let (saved, save) = interact(&project, "save", &mut pids)
+        .await
+        .map_err(|e| phase_error("save", e))?;
     // Neither updating the runtime nor committing the original files is a save.
     if initial.design == saved.design || initial.registration != saved.registration {
-        return Err(refuse());
+        return Err(reason(
+            "Save did not change the design or changed its registration.",
+        ));
     }
-    let (first, open) = interact(&project, "open", &mut pids).await?;
+    if initial.children_identity != saved.children_identity {
+        return Err(reason(
+            "An authorized child project changed during the save.",
+        ));
+    }
+    let (first, open) = interact(&project, "open", &mut pids)
+        .await
+        .map_err(|e| phase_error("open", e))?;
     if first != saved || open.at_ms <= save.at_ms {
-        return Err(refuse());
+        return Err(reason(
+            "The first open did not confirm the same saved project and a later time.",
+        ));
     }
-    let (cold, cold_open) = interact(&project, "cold_open", &mut pids).await?;
+    let (cold, cold_open) = interact(&project, "cold_open", &mut pids)
+        .await
+        .map_err(|e| phase_error("cold open", e))?;
     if cold != saved || cold_open.at_ms <= open.at_ms || contents()? != completion {
-        return Err(refuse());
+        return Err(reason(
+            "The cold open did not confirm the same project, completion record and a later time.",
+        ));
     }
     let checked_at_ms = cold_open.at_ms;
     let mut proof = Observation {
@@ -367,11 +429,18 @@ pub(super) async fn run(target: String, output: String) -> Result<(), ProtocolEr
         deployment: None,
         native_console: None,
     };
-    publish(&directory, PROJECT, &bytes)?;
+    publish(&directory, PROJECT, &bytes).map_err(|_| {
+        reason("The save and opens finished, but the project proof could not be written.")
+    })?;
     publish(
         &directory,
         VERIFICATION,
         &serde_json::to_vec(&verification).map_err(|_| refuse())?,
-    )?;
-    directory.sync_all().map_err(|_| refuse())
+    )
+    .map_err(|_| {
+        reason("The save and opens finished, but the delivery record could not be written.")
+    })?;
+    directory
+        .sync_all()
+        .map_err(|_| reason("The proof directory could not be synchronized."))
 }

@@ -1442,6 +1442,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     TestHistory => self.tests.history(params, caller);
     TestLogFinalizationReconcile => self.tests.reconcile_log_finalization(params);
     TestLogRetireAgedPayloads => self.tests.retire_aged_log_payloads(params);
+    TestScratchHold => self.tests.hold_scratch(params);
     TestScratchRetireAged => self.tests.retire_aged_current_scratch(params);
     TestList => {
                 let mut result = self.tests.list_current_page(params)?;

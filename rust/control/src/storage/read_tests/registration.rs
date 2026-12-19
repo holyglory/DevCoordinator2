@@ -797,7 +797,40 @@ fn scoped_context_keeps_all_nested_checkout_authority_and_refreshes_active_holds
         disk::write(current.join("summary.json"), b"incomplete").unwrap();
     }
     let fresh = reg.service.context_for_artifact(&row, None).unwrap();
+    let mut binding = crate::storage::lifecycle::CheckoutBinding {
+        project_id: "fixture".into(),
+        repository_id: linked[1].repository_id.clone(),
+        physical_repository_id: linked[1].repository_id.clone(),
+        worktree_id: linked[1].worktree_id.clone(),
+        revision: 1,
+        path: inner.clone(),
+        canonical_path: main.clone(),
+        primary_path: main.clone(),
+        protected_role: None,
+        lifecycle: "active".into(),
+        branch_name: None,
+        task_id: None,
+    };
+    native::WORKTREE_READS.set(Some(Vec::new()));
+    let review = reg
+        .service
+        .context_for_checkouts(std::slice::from_ref(&binding))
+        .unwrap();
+    let reads = native::WORKTREE_READS.take().unwrap();
+    assert_eq!(reads.len(), 2);
+    assert!(reads.contains(&main) && reads.contains(&other));
+    assert_eq!(review.registered_worktrees, full.registered_worktrees);
     for path in [&outer, &inner, &child] {
         assert!(fresh.active_worktrees.contains(path));
+        assert!(review.active_worktrees.contains(path));
     }
+    // Unknown ownership falls back to the full context, never a partial one.
+    binding.worktree_id = "stale".into();
+    native::WORKTREE_READS.set(Some(Vec::new()));
+    let uncertain = reg.service.context_for_checkouts(&[binding]).unwrap();
+    assert_eq!(
+        native::WORKTREE_READS.take().unwrap().len(),
+        full.repositories.len()
+    );
+    assert_eq!(uncertain.active_worktrees, review.active_worktrees);
 }

@@ -2330,6 +2330,16 @@
       },
       "responseTimeoutSeconds": null
     },
+    "test.scratch.hold": {
+      "passiveWait": false,
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "responseTimeoutSeconds": 10
+    },
     "test.scratch.retention.retire_aged": {
       "passiveWait": false,
       "policy": {

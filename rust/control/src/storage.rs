@@ -344,6 +344,8 @@ pub struct StorageService {
     // Per-worker observations only. A resumed scan starts a fresh attempt.
     // Never hold this lock while reading the database or walking a root.
     scan_progress: Arc<std::sync::Mutex<BTreeMap<String, api::ScanProgress>>>,
+    // Sampled while queued or deferred, never replayed after restart.
+    review_waits: Arc<std::sync::Mutex<BTreeMap<String, worker::ReviewWait>>>,
     pub(crate) maintenance_scheduler:
         Arc<std::sync::Mutex<std::sync::Weak<crate::maintenance::Scheduler>>>,
 }
@@ -379,6 +381,7 @@ impl StorageService {
             build_requested: Arc::default(),
             discovery_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scan_progress: Arc::default(),
+            review_waits: Arc::default(),
             maintenance_scheduler: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
         }
     }

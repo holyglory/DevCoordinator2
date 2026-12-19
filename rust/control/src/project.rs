@@ -21,6 +21,9 @@ mod retirement;
 #[cfg(test)]
 mod tests;
 
+pub(crate) const INCOMPLETE_INVENTORY: &str =
+    "Git inventory incomplete. Refresh this source before removing checkouts.";
+
 #[derive(Clone)]
 pub struct ProjectService {
     database: Database,
@@ -58,6 +61,8 @@ struct Cursor {
     project: String,
     kind: String,
     after: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_revision: Option<String>,
     query: Option<String>,
     lifecycle: Option<String>,
 }
@@ -171,6 +176,7 @@ impl ProjectService {
         validate_id(&p.project_id)?;
         let scope = self.scope(caller)?;
         self.database.read_transaction(|c| {
+            c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
             let project=summary(c,&p.project_id,&scope)?;
             let repositories=load_sources(c,&p.project_id,&scope)?;
             let roots=load_roots(c,&p.project_id,&scope)?;
@@ -180,7 +186,7 @@ impl ProjectService {
             let activity=history_page(c,&api::Page {limit:20,..page},&scope)?.events;
             let edit=!repositories.is_empty() && repositories.iter().all(|r|r.permissions.edit);
             let (refreshing,refreshed_at)=c.query_row("SELECT EXISTS(SELECT 1 FROM project_jobs j WHERE j.project_id=p.project_id AND j.state IN('queued','running')),p.refreshed_at FROM projects p WHERE p.project_id=$1",[&p.project_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let mut status=api::Status {revision:project.revision,project,roots,repositories,branches:branches.branches,checkouts:checkouts.checkouts,next_branch_cursor:branches.next_cursor,next_checkout_cursor:checkouts.next_cursor,storage,activity,permissions:api::Permissions {edit,cleanup:edit,admin:scope.admin},refreshing,refreshed_at};
+            let mut status=api::Status {inventory_revision:branches.inventory_revision,revision:project.revision,project,roots,repositories,branches:branches.branches,checkouts:checkouts.checkouts,next_branch_cursor:branches.next_cursor,next_checkout_cursor:checkouts.next_cursor,storage,activity,permissions:api::Permissions {edit,cleanup:edit,admin:scope.admin},refreshing,refreshed_at};
             bound_status(&mut status);Ok(status)
         }).map_err(database_error)
     }
@@ -193,6 +199,7 @@ impl ProjectService {
         let scope = self.scope(caller)?;
         self.database
             .read_transaction(|c| {
+                c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
                 summary(c, &p.project_id, &scope)?;
                 branch_page(c, &p, &scope, None)
             })
@@ -207,6 +214,7 @@ impl ProjectService {
         let scope = self.scope(caller)?;
         self.database
             .read_transaction(|c| {
+                c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
                 summary(c, &p.project_id, &scope)?;
                 checkout_page(c, &p, &scope, None)
             })
@@ -303,6 +311,7 @@ impl ProjectService {
         let now = timestamp();
         let actor = caller.actor();
         self.database.transaction(|c|{
+            c.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
             let old=c.query_row("SELECT revision FROM projects WHERE project_id=$1 FOR UPDATE",[&id],|r|r.get::<_,u32>(0)).optional()?;
             if old.unwrap_or(0)!=p.expected_revision {return Err(conflict().into());}
             c.execute("INSERT INTO projects(project_id,name,slug,created_at,updated_at,updated_by) VALUES($1,$2,$3,$4,$4,$5) ON CONFLICT(project_id) DO UPDATE SET name=excluded.name,slug=excluded.slug,revision=projects.revision+1,updated_at=excluded.updated_at,updated_by=excluded.updated_by",params![id,p.name,p.slug,now,actor])?;
@@ -319,15 +328,19 @@ impl ProjectService {
                     if previous.as_ref().is_some_and(|old|old!=&source.repository_id){return Err(invalid("reassigning an adopted clone requires an explicit migration preserving its history").into());}
                     let root=c.query_row("SELECT root_path FROM repositories WHERE repository_id=$1",[physical],|r|r.get::<_,String>(0)).optional()?.ok_or_else(||DatabaseError::Domain(invalid("physical source is not registered")))?;
                     c.execute("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",params![id,source.repository_id,physical])?;
-                    let worktrees=c.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 ORDER BY worktree_id LIMIT 4097")?.query_map([physical],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
-                    if worktrees.len()>4096{return Err(invalid("physical repository has too many registered checkouts").into());}
                     adopt_observed_registrations(c, &id, physical, &now, &actor)?;
-                    for (wid,path) in worktrees {
-                        let role=if path==root {if physical==&source.repository_id {"primary"}else{"clone"}}else{"worktree"};
-                        let (relative_path,root_kind)=display_path(&p.roots,&path);
-                        let mut row=empty_checkout(&wid,&source.repository_id,&path,relative_path,root_kind,role);row.registration_state="registered".into();
-                        c.execute("INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,protected_role,lifecycle,record_json,updated_at,updated_by,registration_state) VALUES($1,$2,$3,$4,$5,$6,$7,'active',$8::jsonb,$9,$10,'registered') ON CONFLICT(project_id,worktree_id) DO NOTHING",params![id,wid,source.repository_id,physical,path,role,(role=="primary").then_some(role),json(&row)?,now,actor])?;
-                        if role=="primary" {c.execute("UPDATE project_sources SET primary_checkout_id=$3 WHERE project_id=$1 AND repository_id=$2",params![id,source.repository_id,wid])?;}
+                    let mut after=String::new();
+                    loop {
+                        let worktrees=c.prepare("SELECT worktree_id,worktree_path FROM worktrees WHERE repository_id=$1 AND worktree_id>$2 ORDER BY worktree_id LIMIT 256")?.query_map(params![physical,after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
+                        let Some((last,_))=worktrees.last() else { break; };
+                        after.clone_from(last);
+                        for (wid,path) in worktrees {
+                            let role=if path==root {if physical==&source.repository_id {"primary"}else{"clone"}}else{"worktree"};
+                            let (relative_path,root_kind)=display_path(&p.roots,&path);
+                            let mut row=empty_checkout(&wid,&source.repository_id,&path,relative_path,root_kind,role);row.registration_state="registered".into();
+                            c.execute("INSERT INTO project_checkouts(project_id,worktree_id,repository_id,physical_repository_id,absolute_path,role,protected_role,lifecycle,record_json,updated_at,updated_by,registration_state) VALUES($1,$2,$3,$4,$5,$6,$7,'active',$8::jsonb,$9,$10,'registered') ON CONFLICT(project_id,worktree_id) DO NOTHING",params![id,wid,source.repository_id,physical,path,role,(role=="primary").then_some(role),json(&row)?,now,actor])?;
+                            if role=="primary" {c.execute("UPDATE project_sources SET primary_checkout_id=$3 WHERE project_id=$1 AND repository_id=$2",params![id,source.repository_id,wid])?;}
+                        }
                     }
                 }
             }
@@ -664,7 +677,8 @@ fn branch_page(
     scope: &Scope,
     target: Option<&str>,
 ) -> Result<api::BranchPage, DatabaseError> {
-    let after = decode_cursor(p, "branch").map_err(DatabaseError::Domain)?;
+    let inventory_revision = inventory_version(c, p, scope)?;
+    let after = read_cursor(p, "branch", Some(&inventory_revision))?;
     let rows=c.prepare(&format!("SELECT b.branch_id,b.record_json::text FROM project_branches b WHERE b.project_id=$1 AND {BRANCH_VISIBLE} AND b.branch_id>$3 AND ($4::text IS NULL OR strpos(lower(b.branch_name),lower($4))>0 OR strpos(lower(coalesce(b.intent,'')),lower($4))>0) AND ($5::text IS NULL OR b.lifecycle=$5) AND ($7::text IS NULL OR b.branch_id=$7) ORDER BY b.branch_id LIMIT $6"))?.query_map(params![p.project_id,scope.visible_json(),after,p.query,p.lifecycle,i64::from(p.limit)+1,target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
     let more = rows.len() > usize::from(p.limit);
     let mut branches = Vec::new();
@@ -695,12 +709,21 @@ fn branch_page(
             build = None;
             local = None;
         }
-        for raw in checkouts {
+        // A branch can belong to many linked checkouts. Never return
+        // partial aggregate sizes as complete measurements.
+        let truncated_copies = checkouts.len() > 4096;
+        for raw in checkouts.into_iter().take(4096) {
             let row: api::Checkout = from_json(&raw)?;
             b.worktree_ids.push(row.worktree_id);
             add_optional(&mut source, row.source_bytes);
             add_optional(&mut build, row.build_bytes);
             add_optional(&mut local, row.local_bytes);
+        }
+        if truncated_copies {
+            b.details_omitted = true;
+            source = None;
+            build = None;
+            local = None;
         }
         b.source_bytes = source;
         b.build_bytes = build;
@@ -718,9 +741,16 @@ fn branch_page(
         branches.pop();
         truncated = true;
     }
-    let next_cursor =
-        truncated.then(|| encode_cursor(p, "branch", &branches.last().unwrap().branch_id));
+    let next_cursor = truncated.then(|| {
+        write_cursor(
+            p,
+            "branch",
+            &branches.last().unwrap().branch_id,
+            Some(&inventory_revision),
+        )
+    });
     Ok(api::BranchPage {
+        inventory_revision,
         branches,
         next_cursor,
     })
@@ -731,7 +761,8 @@ fn checkout_page(
     scope: &Scope,
     target: Option<&str>,
 ) -> Result<api::CheckoutPage, DatabaseError> {
-    let after = decode_cursor(p, "checkout").map_err(DatabaseError::Domain)?;
+    let inventory_revision = inventory_version(c, p, scope)?;
+    let after = read_cursor(p, "checkout", Some(&inventory_revision))?;
     let roots = root_inputs(c, &p.project_id)?;
     let rows = c.prepare(
         "SELECT record_json::text, physical_repository_id, absolute_path
@@ -765,9 +796,16 @@ fn checkout_page(
         checkouts.pop();
         truncated = true;
     }
-    let next_cursor =
-        truncated.then(|| encode_cursor(p, "checkout", &checkouts.last().unwrap().worktree_id));
+    let next_cursor = truncated.then(|| {
+        write_cursor(
+            p,
+            "checkout",
+            &checkouts.last().unwrap().worktree_id,
+            Some(&inventory_revision),
+        )
+    });
     Ok(api::CheckoutPage {
+        inventory_revision,
         checkouts,
         next_cursor,
     })
@@ -1180,7 +1218,49 @@ fn validate_page(p: &api::Page) -> Result<(), ProtocolError> {
     }
     Ok(())
 }
+// A refresh updates the project row but deliberately leaves the editor's
+// revision alone. Use its PostgreSQL row version for the short-lived page
+// cursor and bind it to the caller's current scope. Never expose raw XIDs,
+// access lists or the time of a private sibling's last activity.
+fn inventory_version(
+    c: &Connection,
+    p: &api::Page,
+    scope: &Scope,
+) -> Result<String, DatabaseError> {
+    let marker = c
+        .query_row(
+            "SELECT xmin::text,revision,updated_at,
+         (SELECT max(event_id) FROM project_events WHERE project_id=$1)
+         FROM projects WHERE project_id=$1",
+            [&p.project_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(not_found_db)?;
+    Ok(crate::storage::hash(
+        json(&(
+            marker,
+            &p.project_id,
+            scope.admin,
+            &scope.visible,
+            &scope.operators,
+        ))?
+        .as_bytes(),
+    ))
+}
+
 fn decode_cursor(p: &api::Page, kind: &str) -> Result<String, ProtocolError> {
+    read_cursor(p, kind, None)
+}
+
+fn read_cursor(p: &api::Page, kind: &str, version: Option<&str>) -> Result<String, ProtocolError> {
     let Some(encoded) = &p.cursor else {
         return Ok(String::new());
     };
@@ -1202,14 +1282,24 @@ fn decode_cursor(p: &api::Page, kind: &str) -> Result<String, ProtocolError> {
             "page cursor belongs to a different project, collection, or filter",
         ));
     }
+    if cursor.inventory_revision.as_deref() != version {
+        return Err(ProtocolError::new(
+            ErrorCode::ConfigurationConflict,
+            "The project inventory changed. Restart this list without a cursor and use pages from one inventory revision.",
+        ));
+    }
     Ok(cursor.after)
 }
 fn encode_cursor(p: &api::Page, kind: &str, after: &str) -> String {
+    write_cursor(p, kind, after, None)
+}
+fn write_cursor(p: &api::Page, kind: &str, after: &str, version: Option<&str>) -> String {
     URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&Cursor {
             project: p.project_id.clone(),
             kind: kind.into(),
             after: after.into(),
+            inventory_revision: version.map(str::to_owned),
             query: p.query.clone(),
             lifecycle: p.lifecycle.clone(),
         })
@@ -1380,16 +1470,24 @@ fn bound_status(status: &mut api::Status) {
                 || encoded_len(&status.branches) >= encoded_len(&status.checkouts))
         {
             status.branches.pop();
-            status.next_branch_cursor = status
-                .branches
-                .last()
-                .map(|row| encode_cursor(&page, "branch", &row.branch_id));
+            status.next_branch_cursor = status.branches.last().map(|row| {
+                write_cursor(
+                    &page,
+                    "branch",
+                    &row.branch_id,
+                    Some(&status.inventory_revision),
+                )
+            });
         } else {
             status.checkouts.pop();
-            status.next_checkout_cursor = status
-                .checkouts
-                .last()
-                .map(|row| encode_cursor(&page, "checkout", &row.worktree_id));
+            status.next_checkout_cursor = status.checkouts.last().map(|row| {
+                write_cursor(
+                    &page,
+                    "checkout",
+                    &row.worktree_id,
+                    Some(&status.inventory_revision),
+                )
+            });
         }
     }
     if encoded_len(status) > STATUS_BYTES {

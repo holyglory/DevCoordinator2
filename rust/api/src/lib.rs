@@ -877,9 +877,9 @@ operation_catalog! {
     ProjectStatus, "project.status", "Read one project's authorized cached explorer view.", READ_SERVER_VIEWER, Protocol, ["project_status"], project::Reference, project::Status;
     ProjectContext, "project.context", "Map existing repository identities to their explicitly configured projects.", READ_SERVER_VIEWER, Protocol, ["project_context"], project::Context, project::Memberships;
     ProjectConfigure, "project.configure", "Create or configure explicit project sources, clones and roots.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_configure"], project::Configure, project::Status;
-    ProjectBranchList, "project.branch.list", "Read a bounded filtered cached branch page.", READ_SERVER_VIEWER, Protocol, ["project_branch_list"], project::Page, project::BranchPage;
+    ProjectBranchList, "project.branch.list", "Read a filtered branch page. Follow next_cursor with the same filters. Restart from page one if the inventory revision changes.", READ_SERVER_VIEWER, Protocol, ["project_branch_list"], project::Page, project::BranchPage;
     ProjectBranchGet, "project.branch.get", "Read one exact authorized cached branch and its intent.", READ_SERVER_VIEWER, Protocol, ["project_branch_get"], project::BranchItem, project::Branch;
-    ProjectCheckoutList, "project.checkout.list", "Read a bounded filtered cached checkout page.", READ_SERVER_VIEWER, Protocol, ["project_checkout_list"], project::Page, project::CheckoutPage;
+    ProjectCheckoutList, "project.checkout.list", "Read a filtered checkout page. Follow next_cursor with the same filters. Restart from page one if the inventory revision changes.", READ_SERVER_VIEWER, Protocol, ["project_checkout_list"], project::Page, project::CheckoutPage;
     ProjectCheckoutGet, "project.checkout.get", "Read one exact authorized cached checkout and its intent.", READ_SERVER_VIEWER, Protocol, ["project_checkout_get"], project::CheckoutItem, project::Checkout;
     ProjectHistory, "project.history", "Read a bounded authorized project activity page.", READ_SERVER_VIEWER, Protocol, ["project_history"], project::Page, project::History;
     ProjectBranchCommits, "project.branch.commits", "Read one bounded cached commit page with parent identities.", READ_SERVER_VIEWER, Protocol, ["project_branch_commits"], project::BranchReference, project::CommitPage;
@@ -887,10 +887,10 @@ operation_catalog! {
     ProjectBranchUpdate, "project.branch.update", "Patch one branch's intent and declared lifecycle using its revision.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_branch_update"], project::BranchUpdate, project::Branch;
     ProjectBranchRetire, "project.branch.retire", "Queue verified branch retirement after exact local cleanup and proven GitHub integration.", DESTRUCTIVE_SERVER_ADMIN, Protocol, ["project_branch_retire"], project::BranchRetire, project::Job;
     ProjectCheckoutUpdate, "project.checkout.update", "Patch one checkout's intent, declared role and lifecycle.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_update"], project::CheckoutUpdate, project::Checkout;
-    ProjectRefresh, "project.refresh", "Queue an idempotent bounded source refresh on the existing maintenance lane.", REVERSIBLE_PROJECT_VIEWER, Protocol, ["project_refresh"], project::Refresh, project::Job;
-    ProjectJobStatus, "project.job.status", "Read a durable project refresh job.", READ_SERVER_VIEWER, Protocol, ["project_job_status"], project::JobReference, project::Job;
+    ProjectRefresh, "project.refresh", "Queue a refresh. Branches and worktrees are paged within separate 8 MiB and 1 MiB budgets per clone. Set include_remote=false for local observations only.", REVERSIBLE_PROJECT_VIEWER, Protocol, ["project_refresh"], project::Refresh, project::Job;
+    ProjectJobStatus, "project.job.status", "Follow the original job. Check refresh_progress for page counts, last progress and failures by source. A partial refresh cannot prove absence.", READ_SERVER_VIEWER, Protocol, ["project_job_status"], project::JobReference, project::Job;
     ProjectCheckoutRemovePlan, "project.checkout.remove.plan", "Inspect exact checkouts and their dependencies. Allow independent safe groups or require an atomic review.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_plan"], project::cleanup::Plan, project::cleanup::ReviewJob;
-    ProjectCheckoutRemovePlanStatus, "project.checkout.remove.plan.status", "Read progress for one asynchronous checkout review.", READ_SERVER_VIEWER, Protocol, ["project_checkout_remove_plan_status"], project::cleanup::JobReference, project::cleanup::ReviewJob;
+    ProjectCheckoutRemovePlanStatus, "project.checkout.remove.plan.status", "Read a checkout review's phase, last progress and any current wait with its cause, elapsed time and what lets it resume.", READ_SERVER_VIEWER, Protocol, ["project_checkout_remove_plan_status"], project::cleanup::JobReference, project::cleanup::ReviewJob;
     ProjectCheckoutRemovePlanCancel, "project.checkout.remove.plan.cancel", "Cancel one asynchronous checkout review without deleting files.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_plan_cancel"], project::cleanup::JobReference, project::cleanup::ReviewJob;
     ProjectCheckoutRemoveApprove, "project.checkout.remove.approve", "Approve one fingerprint-bound cleanup plan.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_remove_approve"], project::cleanup::Approve, project::cleanup::ApprovalReceipt;
     ProjectCheckoutRemoveStart, "project.checkout.remove.start", "Start exact approved checkout cleanup on the shared storage engine.", DESTRUCTIVE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_start"], project::cleanup::Start, project::cleanup::RemovalJob;
@@ -938,6 +938,7 @@ operation_catalog! {
     TestLogRetentionSet, "test.log.retention.set", "Change governed-log retention settings.", DESTRUCTIVE_SERVER_ADMIN, Protocol, ["test_log_retention_set"], params::SetRetention, results::Retention;
     TestLogFinalizationReconcile, "test.log.finalization.reconcile", "Reconcile pending log finalization for exact terminal runs in one registered worktree without deleting payloads.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_log_finalization_reconcile"], params::ReconcileTestLogFinalization, results::TestLogFinalization;
     TestLogRetireAgedPayloads, "test.log.retention.retire_aged", "Retire selected sealed old log payloads by verified worktree and run inode while preserving terminal metadata.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_log_retire_aged_payloads"], params::RetireAgedTestLogPayloads, results::AgedTestLogPayloads;
+    TestScratchHold, "test.scratch.hold", "Preserve failed diagnostics in this checkout for up to 24 hours. Set until_ms to zero to release the exact run.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_scratch_hold"], params::HoldTestScratch, results::TestScratchHold;
     TestScratchRetireAged, "test.scratch.retention.retire_aged", "Retire exact verified old test output files from one terminal current scratch directory.", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN, Protocol, ["test_scratch_retire_aged"], params::RetireAgedCurrentScratch, results::AgedCurrentScratch;
     TestEvidenceGet, "test.evidence.get", "List retained journey evidence.", READ_REPOSITORY_ADMIN, Protocol, ["test_evidence_get"], params::EvidenceReference, results::EvidenceGet;
     TestEvidenceImage, "test.evidence.image", "Read one verified screenshot chunk.", READ_REPOSITORY_ADMIN, Protocol, ["test_evidence_image"], params::EvidenceImage, results::ImageChunk;
@@ -1413,12 +1414,13 @@ mod tests {
         for tool in mcp_tools() {
             assert!(tools.insert(tool.name), "duplicate MCP tool");
         }
-        assert_eq!(OPERATIONS.len(), 251);
-        assert_eq!(tools.len(), 219);
+        assert_eq!(OPERATIONS.len(), 252);
+        assert_eq!(tools.len(), 220);
         for (name, policy) in [
             ("execution.release", DESTRUCTIVE_SERVER_ADMIN),
             ("agent.runtime.model.save", REVERSIBLE_SERVER_ADMIN),
             ("test.capacity.preview", READ_REPOSITORY_ADMIN),
+            ("test.scratch.hold", IDEMPOTENT_DESTRUCTIVE_REPOSITORY_ADMIN),
             ("agent.hub.key.rename", REVERSIBLE_SERVER_ADMIN),
             ("agent.hub.key.revoke", DESTRUCTIVE_SERVER_ADMIN),
         ] {

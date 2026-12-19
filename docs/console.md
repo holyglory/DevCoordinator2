@@ -399,13 +399,17 @@ When a new set of three alternatives is published, the bot queues a numbered
 album in each permitted linked private administrator chat. Reply directly
 to any item in your own words. “Use the first one”, “Keep 1 and 3” and
 “What would change on a phone?” all go to the installation agent. The
-agent can ask a follow-up. Reply to that message to keep the context.
-Only a confirmed selection changes the Console. For a set published from
-a connected local Codex chat, the original reply and outcome also reach
-that exact chat, even if it is idle. Earlier sets without a return address
-still update the Console. A reply to an outdated set cannot replace a
-more recent selection. An ambiguous
-group request can prompt clarification, with no command executed.
+agent decides whether to answer, ask for clarification, save a choice or
+pass your words to the chat that published the set. Reply directly to its
+answer to keep the exact context. Only an explicit choice on the current
+set changes the Console.
+
+The Telegram agent has its own persistent conversation. When it forwards
+a request, DevCoordinator wakes the original Codex chat, even if idle.
+The agent can check whether that chat accepted the message. Acceptance
+alone says nothing about whether the work has started or finished.
+Earlier sets without a return address still support selection.
+Ambiguous group requests can prompt clarification without running commands.
 
 
 The Sketches destination groups manifest-complete records by one logical

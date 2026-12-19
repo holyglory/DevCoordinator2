@@ -262,6 +262,11 @@ pub(crate) fn protected_runs(
         Ok((worktree_id,records,leases,deliveries,reviews))
     }).map_err(db_error)?;
     let mut protected = BTreeSet::new();
+    if let Some(run) = crate::test_state::hold::held_run(worktree)
+        .map_err(|_| unavailable("diagnostic_hold_unverified"))?
+    {
+        protected.insert(run);
+    }
     let mut active = BTreeSet::new();
     for value in leases {
         let lease: devcoordinator2_api::storage::Lease = parse(&value)?;
@@ -379,6 +384,12 @@ fn selected_runs_are_protected_on(
     worktree: &Path,
     selection: &str,
 ) -> Result<bool, DatabaseError> {
+    if crate::test_state::hold::held_run(worktree)
+        .map_err(|_| unavailable("diagnostic_hold_unverified"))?
+        .is_some_and(|run| selection.split('|').any(|selected| selected == run))
+    {
+        return Ok(true);
+    }
     let path = worktree.to_string_lossy().into_owned();
     let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
     let (

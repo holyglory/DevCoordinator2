@@ -675,6 +675,10 @@ fn retention_leaf_observation(
     let (complete, finished) = if selector.phase == LogPhase::Executor {
         let names = retention_names(directory, 3)?;
         for name in names {
+            if name == "run-proof" {
+                required_store_entry(open_dir(directory, &name))?;
+                continue;
+            }
             if !matches!(name.as_str(), "stdout.log" | "stderr.log") {
                 return Err(LogQueryError::StoreMalformed);
             }
@@ -2510,9 +2514,12 @@ fn scan_executor_streams(
     let names = directory_names(&directory)?;
     if names
         .iter()
-        .any(|name| !matches!(name.as_str(), "stdout.log" | "stderr.log"))
+        .any(|name| !matches!(name.as_str(), "stdout.log" | "stderr.log" | "run-proof"))
     {
         return Err(LogQueryError::StoreMalformed);
+    }
+    if names.iter().any(|name| name == "run-proof") {
+        required_store_entry(open_dir(&directory, "run-proof"))?;
     }
     let mut streams = BTreeMap::new();
     for stream in [LogStream::Stdout, LogStream::Stderr] {
@@ -4970,11 +4977,7 @@ fn validate_run_id(value: &str) -> Result<(), LogQueryError> {
 }
 
 fn valid_check(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value.bytes().enumerate().all(|(index, byte)| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || (index > 0 && byte == b'-')
-        })
+    devcoordinator2_executor_protocol::valid_test_name(value)
 }
 
 fn valid_case(value: &str) -> bool {

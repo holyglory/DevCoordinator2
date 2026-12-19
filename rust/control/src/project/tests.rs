@@ -963,6 +963,10 @@ fn remote_pages_persist_and_keep_source_failures_independent() {
             .header("Link", "<{origin}/repositories/42/branches?per_page=100&page=2>; rel=\"next\", <{origin}/repositories/42/branches?per_page=100&page=2>; rel=\"last\""),
         Step::get(format!("{root}/branches?per_page=100&page=2"), json!(&rows[100..]))
             .header("Link", "<{origin}/repositories/42/branches?per_page=100&page=1>; rel=\"prev\""),
+        Step::get(format!("{root}/branches?per_page=100&page=1"), json!(&rows[..100]))
+            .header("Link", "<{origin}/repositories/42/branches?per_page=100&page=2>; rel=\"next\", <{origin}/repositories/42/branches?per_page=100&page=2>; rel=\"last\""),
+        Step::get(format!("{root}/branches?per_page=100&page=2"), json!(&rows[100..]))
+            .header("Link", "<{origin}/repositories/42/branches?per_page=100&page=1>; rel=\"prev\""),
     ];
     // The persisted branch IDs determine refresh order; retain exact HTTP
     // request matching in the shared adapter fixture, including every head.
@@ -1037,6 +1041,18 @@ fn remote_pages_persist_and_keep_source_failures_independent() {
     assert!(progress.incomplete && progress.last_progress_at.is_some());
     let done = job.refresh_progress.as_ref().unwrap();
     assert_eq!(done.phase, api::RefreshPhase::Complete);
+    assert_eq!(done.remote_branch_pages, 4);
+    assert!(
+        done.failures
+            .iter()
+            .any(|f| f.physical_repository_id.as_deref() == Some("missing-historical"))
+    );
+    assert!(
+        done.failures.iter().any(
+            |f| f.physical_repository_id.as_deref() == Some("project-alpha")
+                && f.worktree_id.is_some()
+        )
+    );
     assert_ne!(done.last_progress_at, progress.last_progress_at);
     assert_eq!(
         service

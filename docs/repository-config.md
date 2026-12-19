@@ -157,34 +157,37 @@ stays available to dependents and is terminated during final cleanup. If it
 exits early, downstream evidence is unsafe. `produces` paths are content-hashed
 regular files; symlinks, missing files, path escape, and mutable receipts fail.
 
-`retained_artifacts` declares required directories for a direct check with
-process completion. After confirmed cleanup the executor copies the entire
-declared tree on success and keeps diagnostics on ordinary failure. A failure
-stays failed and supplies no reusable build receipt. An unstarted, cancelled,
-timed-out or unsafe process supplies no such snapshot. Private project checks
-have a separate, stricter [owner verification contract](project-automation-api.md#private-projects-opened-in-place).
-Each table contains exactly `name`, `path`, and `max_bytes`. The source tree may
-contain only regular files and directories, cannot be empty, aliased,
-overlapping, `.git`, or `.devcoordinator`, and must remain unchanged while it is
-copied. At most eight trees and 4,096 files per tree are retained; one tree is
-limited to 1 GiB and all declared ceilings to 2 GiB. The private copy, per-file
-hashes, and whole-tree digest expire with the governed run. Use `produces`
-for regular files eligible for reuse.
+`retained_artifacts` declares required outputs for a direct process check.
+Give each tree a unique `name` and a positive `max_bytes`. Omit `path` to
+start with an empty, owner-only directory for this check and run.
 
-The path is a literal directory relative to the repository. It stays the same
-across runs, even when ignored by Git. It is separate from the per-check
-`DEVCOORDINATOR_CHECK_SCRATCH` directory. A receipt left under that path can
-appear in a later snapshot if a command fails before writing or succeeds
-without changing it. The manifest identifies the run that collected the bytes.
-An identical digest alone cannot tell you when the file was written.
+```toml
+retained_artifacts = [{ name = "images", max_bytes = 1677721600 }]
+```
 
-When a consumer needs proof of the producer, write to a new child directory
-under the declared path. Use the actual `DEVCOORDINATOR_RUN_ID` and
-`DEVCOORDINATOR_CHECK_NAME` in the receipt. Have the consumer select that
-child, compare both fields with the requested run and check, and reject
-missing or mismatched values. Older siblings are also copied and count toward
-the limits. Keep them out of the acceptance decision. See
-[reading a retained snapshot](contract-commands.md#testartifactcatalog--testartifactfile).
+Write files to `DEVCOORDINATOR_OUTPUT_DIR` when one managed tree is declared.
+For several trees, write under `DEVCOORDINATOR_OUTPUT_ROOT/<name>`. The
+executor creates these directories inside the check's scratch space after
+capacity is granted. The retained copies expire with the run's evidence.
+
+For a program that needs a fixed directory, set `path` to a literal
+repository-relative directory. The executor records existing regular files
+before launch and excludes unchanged files from the snapshot. It leaves the
+originals alone. Changes under an ignored directory count too. Prefer managed
+outputs when other processes might also write to the directory. Include
+`DEVCOORDINATOR_RUN_ID` and `DEVCOORDINATOR_CHECK_NAME` in receipts and check
+both values before using them as producer evidence. A timestamp or file hash
+alone cannot identify the writer.
+
+Each of up to eight trees can contain at most 4,096 regular files. The sum of
+their declared byte limits cannot exceed 2 GiB. Trees must be disjoint, stable
+while copied and free of links, aliases and special files. A successful command
+that leaves a required tree empty fails verification. An ordinary failure can
+still supply fresh diagnostics after cleanup. Unstarted, cancelled, timed-out
+or unsafe processes supply no such snapshot. Use `produces` for reusable
+regular files. Private project checks require their own explicit proof path
+and [owner verification](project-automation-api.md#private-projects-opened-in-place).
+See [reading a retained snapshot](contract-commands.md#testartifactcatalog--testartifactfile).
 
 Every check declares its minimum `tier`: `development`, `pre-merge`, or
 `release`. Tier selection is cumulative; only a fresh complete release run is
@@ -315,7 +318,7 @@ Validation rules:
 - `env` values must not look like secrets (no key names matching
   token/secret/password/key patterns with literal values — reference
   secrets held outside the repository instead).
-- Test names: `[a-z0-9][a-z0-9-]{0,31}`.
+- Test names match `[a-z0-9][a-z0-9-]{0,63}`.
 - Check names: `[a-z0-9][a-z0-9-]{0,63}`; names are unique, dependencies must
   exist, self-dependency and cycles are rejected, and `after`/`requires` may
   not repeat the same edge.
@@ -333,9 +336,9 @@ Validation rules:
   diagnostics-relative path; absolute paths, traversal, and backslashes are
   rejected.
 - A direct process check may declare at most eight non-overlapping
-  `retained_artifacts` tables. Names are unique check-style identifiers; paths
-  are normalized repository-relative directories outside `.git` and
-  `.devcoordinator`; `max_bytes` is a positive integer no greater than 1 GiB.
+  `retained_artifacts` tables. Names are unique check-style identifiers.
+  Optional paths are normalized repository-relative directories outside
+  `.git` and `.devcoordinator`. Positive byte limits total at most 2 GiB.
   Fan-out and event-completed checks cannot retain generic artifact trees.
 - `DEVCOORDINATOR_*` environment names are reserved for exact runner identity,
   scratch, artifact, diagnostic, log, manifest, and event delivery.

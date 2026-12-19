@@ -160,6 +160,26 @@ fn registered_copy_survives_a_large_local_branch_inventory() {
     assert_eq!(saved_head(moved).head.as_ref(), Some(&head));
     assert!(saved_head(removed).local_present);
     assert!(saved_head("feature-00001").local_present);
+    let reviewed = || {
+        service
+            .checkout(
+                api::CheckoutItem {
+                    project_id: project.clone(),
+                    worktree_id: identity.worktree_id.clone(),
+                },
+                &caller(),
+            )
+            .unwrap()
+    };
+    let held_copy = reviewed();
+    assert_eq!(held_copy.head, row.head);
+    assert!(!held_copy.can_remove);
+    assert!(
+        held_copy
+            .protection_reasons
+            .iter()
+            .any(|r| r == INCOMPLETE_INVENTORY)
+    );
     assert_eq!(
         service
             .status(reference(&project), &caller())
@@ -192,31 +212,55 @@ fn registered_copy_survives_a_large_local_branch_inventory() {
     let success = drain_refresh(&service, &project, "moving-alias");
     assert_eq!(success.job_id, alias.job_id);
     assert_eq!(success.state, "succeeded", "{success:?}");
+    assert!(
+        !reviewed()
+            .protection_reasons
+            .iter()
+            .any(|r| r == INCOMPLETE_INVENTORY)
+    );
     assert_eq!(saved_head(moved).head.as_ref(), Some(&later));
     assert_eq!(saved_head("feature-00003").head.as_ref(), Some(&later));
     assert!(!saved_head(removed).local_present);
 
-    // The local ceiling is independent of both worktree and remote limits.
-    // 4,096 current refs plus 12,289 new ones. Never publish a prefix.
+    // The old fixed count rejected this entire otherwise valid inventory.
+    // The previous revision's cursor must not skip newly inserted rows.
+    let mut stale = page(&project, 2);
+    stale.cursor = service
+        .branches(stale.clone(), &caller())
+        .unwrap()
+        .next_cursor;
+    let mut old_copies = page(&project, 1);
+    old_copies.cursor = service
+        .checkouts(old_copies.clone(), &caller())
+        .unwrap()
+        .next_cursor;
+    assert!(stale.cursor.is_some() && old_copies.cursor.is_some());
     for first in (4096..16385).step_by(1024) {
         populate_local_heads(&root, first..(first + 1024).min(16385), &head);
     }
-    let rejected = drain_refresh(&service, &project, "over-local-limit");
-    assert_eq!(rejected.state, "partial", "{rejected:?}");
-    let reason = rejected.error.unwrap();
-    assert!(reason.contains("16,384 branches"), "{reason}");
-    assert!(reason.contains("new request key"), "{reason}");
+    let complete = drain_refresh(&service, &project, "over-local-limit");
+    assert_eq!(complete.state, "succeeded", "{complete:?}");
+    let progress = serde_json::to_value(complete.refresh_progress).unwrap();
+    assert!(progress["local_branch_pages"].as_u64().unwrap() > 64);
     assert_eq!(saved_head(moved).head.as_ref(), Some(&later));
     assert!(!saved_head(removed).local_present);
-    let mut last = page(&project, 2);
-    last.query = Some("feature-16384".into());
-    assert!(
-        service
-            .branches(last, &caller())
-            .unwrap()
-            .branches
-            .is_empty()
+    assert_eq!(saved_head("feature-16384").head.as_ref(), Some(&head));
+    assert_eq!(
+        service.branches(stale, &caller()).unwrap_err().code,
+        ErrorCode::ConfigurationConflict
     );
+    assert_eq!(
+        service.checkouts(old_copies, &caller()).unwrap_err().code,
+        ErrorCode::ConfigurationConflict
+    );
+    let mut query = page(&project, 1);
+    let initial = service.branches(query.clone(), &caller()).unwrap();
+    query.cursor = initial.next_cursor.clone();
+    let next = service.branches(query, &caller()).unwrap();
+    assert_ne!(initial.branches[0].branch_id, next.branches[0].branch_id);
+    let version = |page| serde_json::to_value(page).unwrap()["inventory_revision"].clone();
+    assert!(version(&initial).is_string());
+    assert_eq!(version(&initial), version(&next));
     assert_eq!(
         service
             .checkout(
@@ -287,13 +331,47 @@ fn remote_absence_requires_a_complete_page_and_covers_all_local_branches() {
     assert_eq!(partial.state, "partial", "{partial:?}");
     assert!(partial.error.unwrap().contains("GitHub branches"));
     runtime.block_on(incomplete.finish());
+    // Both responses are valid, but the branch moved between passes. Do
+    // not publish the prefix, create the new branch, or infer any absence.
+    let moving = runtime.block_on(HttpFixture::start(vec![
+        Step::get(endpoint, info.clone()),
+        Step::get(&first, branch.clone()).header(
+            "Link",
+            "<{origin}/repositories/42/branches?per_page=100&page=2>; rel=\"next\"",
+        ),
+        Step::get(
+            format!("{endpoint}/branches?per_page=100&page=2"),
+            json!([{"name":"new-branch","commit":{"sha":head},"protected":false}]),
+        ),
+        Step::get(
+            &first,
+            json!([{"name":"main","commit":{"sha":"a".repeat(40)},"protected":false}]),
+        ),
+    ]));
+    let moved = drain_refresh_kind(
+        &service.clone().with_github(moving.client()),
+        &project,
+        "moving",
+        true,
+    );
+    runtime.block_on(moving.finish());
+    assert_eq!(moved.state, "partial", "{moved:?}");
+    let progress = moved.refresh_progress.unwrap();
+    assert_eq!(progress.remote_branch_pages, 2);
+    assert_eq!(progress.failures.len(), 1);
+    assert_eq!(progress.failures[0].repository_id.as_ref(), Some(repo));
+    assert!(
+        progress.failures[0]
+            .reason
+            .contains("changed during inspection")
+    );
     let rows = all_branches(&service, &project);
     assert_eq!(rows.len(), 4328);
     for row in &rows {
         assert!(row.local_present && row.head.as_ref() == Some(&head));
         assert_eq!(
-            row.remote_present,
-            (row.branch_name == "main").then_some(true)
+            row.remote_present, None,
+            "a partial page must not overwrite remote status"
         );
     }
 
@@ -307,11 +385,39 @@ fn remote_absence_requires_a_complete_page_and_covers_all_local_branches() {
     let pull = format!(
         "{endpoint}/pulls?per_page=100&page=1&state=all&head=fixture-owner%3A{first_name}&sort=updated&direction=desc"
     );
-    let remote = runtime.block_on(HttpFixture::start(vec![
-        Step::get(endpoint, info),
-        Step::get(&first, branch),
-        Step::get(pull, json!({})),
-    ]));
+    // Cross both the former 4,096-name limit and the 256-row publication
+    // boundary. The last 231 local names are absent only after both passes.
+    let advertised = rows
+        .iter()
+        .take(4097)
+        .map(|row| row.branch_name.clone())
+        .collect::<BTreeSet<_>>();
+    let names = advertised
+        .iter()
+        .map(|name| json!({"name":name,"commit":{"sha":head},"protected":false}))
+        .collect::<Vec<_>>();
+    let mut steps = vec![Step::get(endpoint, info)];
+    for _ in 0..2 {
+        for (page, entries) in names.chunks(100).enumerate() {
+            let current = page + 1;
+            let mut step = Step::get(
+                format!("{endpoint}/branches?per_page=100&page={current}"),
+                json!(entries),
+            );
+            if current * 100 < names.len() {
+                step = step.header(
+                    "Link",
+                    format!(
+                        "<{{origin}}/repositories/42/branches?per_page=100&page={}>; rel=\"next\"",
+                        current + 1,
+                    ),
+                );
+            }
+            steps.push(step);
+        }
+    }
+    steps.push(Step::get(pull, json!({})));
+    let remote = runtime.block_on(HttpFixture::start(steps));
     let result = drain_refresh_kind(
         &service.clone().with_github(remote.client()),
         &project,
@@ -320,13 +426,17 @@ fn remote_absence_requires_a_complete_page_and_covers_all_local_branches() {
     );
     assert_eq!(result.state, "partial", "{result:?}");
     assert!(result.error.unwrap().contains("GitHub pull requests"));
+    assert_eq!(result.refresh_progress.unwrap().remote_branch_pages, 82);
     runtime.block_on(remote.finish());
     let current = all_branches(&service, &project);
     assert_eq!(current.len(), rows.len());
     for (before, row) in rows.iter().zip(current.iter()) {
         assert_eq!(row.branch_id, before.branch_id);
         assert!(row.local_present && row.head.as_ref() == Some(&head));
-        assert_eq!(row.remote_present, Some(row.branch_name == "main"));
+        assert_eq!(
+            row.remote_present,
+            Some(advertised.contains(&row.branch_name))
+        );
     }
 }
 
@@ -1143,6 +1253,13 @@ fn running_refresh_and_its_alias_wait_for_terminal_retry_advice() {
         .find(|r| r.absolute_path.as_deref() == held.to_str())
         .unwrap();
     assert!(copy.dirty.is_none() && !copy.can_remove && copy.local_bytes.is_none());
+    let proof = serde_json::to_value(progress).unwrap();
+    let failures = proof["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["physical_repository_id"], "alpha");
+    assert_eq!(failures[0]["worktree_id"], copy.worktree_id);
+    assert_eq!(failures[0]["stage"], "inspection");
+    assert!(!proof.to_string().contains("00-private"));
     assert!(
         partial
             .repositories

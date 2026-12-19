@@ -130,6 +130,27 @@ pub(super) fn ensure_editable(
     Ok(())
 }
 
+enum Change {
+    Build,
+    Protect,
+    Lease,
+}
+
+// Like ensure_tree_editable, block every claim on the target and exclusive
+// claims on its ancestors. Build changes never qualify for the read exception.
+pub(super) fn guard_build(
+    c: &Connection,
+    resource: &str,
+    ancestors: &[String],
+) -> Result<(), DatabaseError> {
+    let mut keys = BTreeMap::new();
+    keys.insert(resource, true);
+    for parent in ancestors {
+        keys.entry(parent.as_str()).or_insert(false);
+    }
+    guard_change(c, &keys, Change::Build)
+}
+
 /// Lease changes serialize with the same tree claims as cleanup. Only a
 /// protection that leaves all active coverage intact can cross a reader.
 /// A claim on an ancestor shared by independent siblings is not a conflict.
@@ -137,6 +158,22 @@ pub(super) fn guard_lease(
     c: &Connection,
     keys: &BTreeMap<&str, bool>,
     protects_only: bool,
+) -> Result<(), DatabaseError> {
+    guard_change(
+        c,
+        keys,
+        if protects_only {
+            Change::Protect
+        } else {
+            Change::Lease
+        },
+    )
+}
+
+fn guard_change(
+    c: &Connection,
+    keys: &BTreeMap<&str, bool>,
+    change: Change,
 ) -> Result<(), DatabaseError> {
     for key in keys.keys() {
         acquire(c, key)?;
@@ -160,7 +197,7 @@ pub(super) fn guard_lease(
                CASE WHEN live THEN kind END,CASE WHEN live THEN state END
         FROM claims WHERE NOT ($2::boolean AND live AND reader)
         ORDER BY reader,job_id LIMIT 1",
-        params![super::json(keys).map_err(DatabaseError::Domain)?, protects_only],
+        params![super::json(keys).map_err(DatabaseError::Domain)?, matches!(change, Change::Protect)],
         |r| Ok((
             r.get::<_, Option<String>>(0)?,
             r.get::<_, Option<String>>(1)?,
@@ -168,7 +205,8 @@ pub(super) fn guard_lease(
         )),
     ).optional()?;
     if let Some((id, kind, state)) = conflict {
-        return Err(DatabaseError::Domain(lease_conflict(
+        return Err(DatabaseError::Domain(claim_conflict(
+            change,
             id,
             kind.as_deref(),
             state,
@@ -177,7 +215,12 @@ pub(super) fn guard_lease(
     Ok(())
 }
 
-fn lease_conflict(job: Option<String>, kind: Option<&str>, state: Option<String>) -> ProtocolError {
+fn claim_conflict(
+    change: Change,
+    job: Option<String>,
+    kind: Option<&str>,
+    state: Option<String>,
+) -> ProtocolError {
     use devcoordinator2_api::{
         OperationId,
         recovery::{Action, Class, Guidance, RecoveryOption},
@@ -187,10 +230,16 @@ fn lease_conflict(job: Option<String>, kind: Option<&str>, state: Option<String>
         Some("revalidate") => "artifact_revalidation_in_progress",
         _ => "artifact_storage_claimed",
     };
-    // Both lease operations and storage.job.status require server admin.
+    // Build, lease operations and storage.job.status require server admin.
     // Return only the public status subject, never a resource key or path.
     let mut guidance = Guidance::transient(reason, "storage_claim");
     guidance.state = state;
+    let prerequisite = if matches!(change, Change::Build) {
+        guidance.retryable = job.is_some();
+        "No build change was applied. After the claim ends, verify the target and its ownership before retrying the same action."
+    } else {
+        "No lease changes were applied. Check the original selection with storage.artifact.get before requesting protection again. Never use a removed or replaced target."
+    };
     let (action, operation, effect) = if job.is_some() {
         (
             Action::Wait,
@@ -214,7 +263,7 @@ fn lease_conflict(job: Option<String>, kind: Option<&str>, state: Option<String>
         target: job,
         cost: None,
         risk: None,
-        prerequisites: vec!["No lease changes were applied. Check the original selection with storage.artifact.get before requesting protection again. Never use a removed or replaced target.".into()],
+        prerequisites: vec![prerequisite.into()],
         independent_work_safe: true,
         user_action_required: false,
     });

@@ -4284,6 +4284,24 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         .as_str()
         .ok_or_else(|| "failed run omitted id".to_owned())?
         .to_owned();
+    let hold = |until_ms: u64| json!({"path":world.repo,"run_id":origin,"until_ms":until_ms});
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?;
+    let request = hold(now.as_millis() as u64 + 300_000);
+    let held = world.call("test.scratch.hold", request)?;
+    ensure!(data(&held)?["held"] == true, "the failed run was not held");
+    let refused = world.call("test.start", json!({"path":world.repo}))?;
+    ensure!(
+        error_code(&refused) == Some("test_start_failed")
+            && refused.to_string().contains("test.scratch.hold"),
+        "an active diagnostic hold did not explain how to release the run"
+    );
+    let released = world.call("test.scratch.hold", hold(0))?;
+    ensure!(
+        data(&released)?["held"] == false,
+        "the failed run was not released"
+    );
     let started = world.start_fresh(
         json!({"path": world.repo, "run_id": origin, "check": "verify"}),
         Some(&origin),

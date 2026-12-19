@@ -57,10 +57,11 @@ pub(crate) fn deliver_replies(db: &Database, root: &Path, expected: &str) {
             }]
         )
         .unwrap()
+        .is_some()
     );
     assert_eq!(pending(), count);
     assert!(
-        !step(db, std::slice::from_ref(&source)).unwrap(),
+        step(db, std::slice::from_ref(&source)).unwrap().is_none(),
         "retry must preserve per-chat ordering"
     );
     let ready = || {
@@ -159,10 +160,22 @@ pub(crate) fn deliver_replies(db: &Database, root: &Path, expected: &str) {
     });
     for attempt in 0..count + 2 {
         ready();
-        assert!(step(db, std::slice::from_ref(&source)).unwrap());
+        let id = step(db, std::slice::from_ref(&source)).unwrap().unwrap();
+        let receipt = db
+            .read_transaction(|tx| crate::telegram::inbox::sketch_receipt(tx, 77, id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt["state"],
+            match attempt {
+                0 => "queued",
+                1 => "awaiting_confirmation",
+                _ => "accepted",
+            }
+        );
         assert_eq!(pending(), count - (attempt + 1).saturating_sub(2));
     }
-    assert!(!step(db, &[source]).unwrap());
+    assert!(step(db, &[source]).unwrap().is_none());
     let accepted = peer.join().unwrap();
     assert_eq!(accepted.len(), count);
     let last = accepted.last().unwrap();

@@ -201,16 +201,11 @@ pub(super) fn reads_survive_busy_writers_and_run_transitions(
     world.wait_run_status(&second, &["cancelled"], Duration::from_secs(30))?;
     failures.extend(read_surfaces(world, &second_id, "cancelled"));
 
-    world.write_owned("release/archive.txt", "retained release")?;
-    chown_path(
-        &world.repo.join("release"),
-        world.harness.caller_uid,
-        world.harness.caller_gid,
+    let mut producer = unit_config(
+        &fixture_command(world, &["write-managed-archive"]),
+        Some(30),
     )?;
-    let mut producer = unit_config(&["/usr/bin/true".into()], Some(30))?;
-    producer.push_str(
-        "retained_artifacts = [{ name = 'archive', path = 'release', max_bytes = 4096 }]\n",
-    );
+    producer.push_str("retained_artifacts = [{ name = 'archive', max_bytes = 1677721600 }]\n");
     world.write_config(&producer)?;
     let began = Instant::now();
     let successor = world.start_fresh(json!({"path":world.repo}), Some(&second_id))?;
@@ -234,6 +229,11 @@ pub(super) fn reads_survive_busy_writers_and_run_transitions(
         }),
     )?;
     let catalog = data(&response)?;
+    ensure!(
+        catalog["entries"][0]["path"] == "archive.txt"
+            && catalog["entries"][0]["size"] == run.len(),
+        "the retained file did not come from the admitted producer"
+    );
     let reader = fixture_command(
         world,
         &[

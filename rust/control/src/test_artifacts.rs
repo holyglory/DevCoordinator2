@@ -189,9 +189,9 @@ impl TestArtifactService {
         validate_relative_file(&params.file).map_err(|_| invalid_argument("'file' is invalid"))?;
         validate_digest(&params.manifest_sha256, "manifest_sha256")?;
         if params.offset > MAX_RETAINED_ARTIFACT_BYTES {
-            return Err(invalid_argument(
-                "'offset' must be an integer in 0..1073741824",
-            ));
+            return Err(invalid_argument(format!(
+                "'offset' must be an integer in 0..{MAX_RETAINED_ARTIFACT_BYTES}"
+            )));
         }
         if params.max_bytes == 0 || params.max_bytes > MAX_CHUNK_BYTES {
             return Err(invalid_argument(
@@ -524,16 +524,6 @@ fn run_regex() -> &'static Regex {
     })
 }
 
-fn check_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,63}$").expect("constant check regex"))
-}
-
-fn test_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,31}$").expect("constant test regex"))
-}
-
 fn digest_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").expect("constant digest regex"))
@@ -548,7 +538,7 @@ fn validate_run_id(value: &str) -> Result<(), ProtocolError> {
 }
 
 fn validate_check_name(value: &str, label: &str) -> Result<(), ProtocolError> {
-    if check_regex().is_match(value) {
+    if protocol::valid_test_name(value) {
         Ok(())
     } else {
         Err(invalid_argument(format!("'{label}' is invalid")))
@@ -584,7 +574,7 @@ fn validate_manifest(manifest: &RetainedManifest, run_id: &str, check: &str) -> 
         || manifest.kind != MANIFEST_KIND
         || manifest.run_id != run_id
         || manifest.check != check
-        || !test_regex().is_match(&manifest.test)
+        || !protocol::valid_test_name(&manifest.test)
         || !digest_regex().is_match(&manifest.source_sha256)
         || !digest_regex().is_match(&manifest.config_sha256)
         || manifest.artifacts.is_empty()
@@ -595,7 +585,7 @@ fn validate_manifest(manifest: &RetainedManifest, run_id: &str, check: &str) -> 
     let mut names = HashSet::new();
     let mut combined = 0u64;
     for artifact in &manifest.artifacts {
-        if !check_regex().is_match(&artifact.name)
+        if !protocol::valid_test_name(&artifact.name)
             || !names.insert(artifact.name.as_str())
             || artifact.size > MAX_RETAINED_ARTIFACT_BYTES
             || artifact.files == 0
@@ -1008,7 +998,7 @@ mod tests {
                 schema: MANIFEST_SCHEMA,
                 kind: MANIFEST_KIND.into(),
                 run_id: RUN_ID.into(),
-                test: "browser-release".into(),
+                test: "desktop-chain-product-readback-740".into(),
                 check: CHECK.into(),
                 requested_tier: ValidationTier::Release,
                 readiness_eligible: true,
@@ -1023,7 +1013,7 @@ mod tests {
             let run = RunLogMetadata {
                 schema: 2,
                 run_id: RUN_ID.into(),
-                test: "browser-release".into(),
+                test: "desktop-chain-product-readback-740".into(),
                 started_at_epoch_ms: 100,
                 finished_at_epoch_ms: Some(200),
                 status: RunStatus::Passed,

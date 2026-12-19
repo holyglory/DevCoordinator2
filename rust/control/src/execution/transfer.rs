@@ -30,6 +30,20 @@ fn pinned(dest: &Destination) -> io::Result<&str> {
     })
 }
 
+pub(super) async fn transport_call(dest: &Destination, request: Request) -> io::Result<Reply> {
+    let (mut session, health) =
+        Session::open(rpc::command(dest, dest.windows)?, Some(pinned(dest)?)).await?;
+    if !health.transport_claims {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "worker has no transport queue",
+        ));
+    }
+    let response = session.call(request).await?;
+    session.close().await?;
+    Ok(response)
+}
+
 pub(super) async fn probe(dest: &Destination, pause: Option<bool>) -> io::Result<(Health, bool)> {
     let mut windows = !dest.target.is_empty() && dest.windows;
     let open = |windows| async move {

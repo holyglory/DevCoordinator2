@@ -49,6 +49,16 @@ before starting the process. Renew with `renew` before expiry, then send
 release. Registration and lease changes commit together. The returned
 artifact ID works with `storage.artifact.get` and `storage.history`.
 
+If the Coordinator refuses a managed build, the Cargo wrapper writes a JSON
+error on stderr. A refused `begin` means Cargo never started. Check
+`error.action`, `code`, `reason`, `waitable` and `retryable`. Only known
+reasons are shown. A verified storage conflict includes `operation` and
+`job_id`. Follow that job through `storage.job.status` until it finishes,
+then verify the same target and ownership before retrying. A later refusal
+to record the result does not mean Cargo needs to run again. Check
+`storage.artifact.get` and `storage.history` first. The wrapper never
+forwards client stderr, paths, or raw diagnostic details from a refusal.
+
 As a fallback, every five minutes Coordinator checks the direct children of
 unambiguous project build directories for Cargo cache markers and standard
 profile contents. For a build root shared by multiple repositories, use
@@ -324,6 +334,34 @@ repository owner. The registered root identity, membership and aliases must
 still match. Unknown unowned directories, credentials, Git metadata, special
 files, external hard links, mounts, live consumers, pins and leases retain their
 normal safety refusals. Unrelated directories are neither traversed nor updated.
+
+### Checkout review waits
+
+Follow the original job through `project.checkout.remove.plan.status`.
+Read `progress.phase` alongside `entries_hashed`, `bytes_hashed` and
+`git_commands`. The worker checks owners when it starts and again after
+reading contents. During `checking_owners` and `rechecking_owners`, the file
+counters can stay still. The last saved step time is `last_progress_at_ms`
+in Unix milliseconds. It can be absent before work begins or on an older job.
+
+While the review waits, `progress.wait.reason` identifies the delay and
+`resumes_when` describes what will let it continue. `elapsed_ms` measures
+the current wait. A new turn starts a new measurement. Polling does not
+count as progress. The wait disappears once the worker resumes or finishes.
+
+| Reason | What will let the review continue |
+| --- | --- |
+| `worker_dispatch`, `queue_order`, `maintenance_queue` | The storage worker picks up the request, the scheduler grants a turn or a maintenance worker begins the next step. |
+| `configured_capacity`, `local_capacity` | A slot opens or available capacity grows. |
+| `resource_pressure` | The existing CPU or memory pressure pause clears. |
+| `quiet_job`, `reserved_cores` | A quiet run finishes or a starting job releases its CPU reservation. |
+| `maintenance_retry`, `shutdown` | The worker retries the step or recovers the job after restart. |
+
+Reviews keep every ownership, deployment, protection and lease record.
+For a verified selection the worker probes Git in its repositories and
+those with enclosing or nested registered paths, including linked copies
+outside the main repository. Uncertain ownership uses the full inventory.
+Removal still requires fresh checks of the selected copies and active uses.
 
 ### Configured output inside a Git checkout
 

@@ -1322,6 +1322,22 @@ pub struct TestCapacityBinding {
     pub source_digest: String,
     pub config_digest: String,
     pub binding_digest: String,
+    /// Only present for a check explicitly declaring a pinned DC2_TRANSPORT.
+    /// The private policy still has to authorize the entire binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportBinding>,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportBinding {
+    pub role: RemoteRole,
+    pub local_millicores: u32,
+    pub local_memory_mb: u32,
+    pub inputs: u32,
+    pub dependencies: u32,
+    pub quiet: bool,
+    pub exclusive_resources: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -1380,6 +1396,17 @@ pub struct RemoteCapacity {
     pub collecting: u32,
     pub waiting_for_execution: u32,
     pub waiting_for_collection: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<TransportCapacity>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportCapacity {
+    pub active: u32,
+    pub waiting: u32,
+    pub local_millicores: u32,
+    pub local_memory_mb: u64,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -3466,4 +3493,12 @@ pub struct Decision {
     pub superseded_by: Option<String>,
     pub created_at: String,
     pub created_by: String,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestScratchHold {
+    pub run_id: String,
+    pub held: bool,
+    pub until_ms: u64,
 }

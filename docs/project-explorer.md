@@ -19,12 +19,22 @@ visible while the worker inspects individual copies and contacts GitHub.
 You can read a new branch head during inspection. A missing cleanliness or
 remote observation is still unknown.
 
-Local copies can appear even when there are more than 4,096 branches.
-The worker supports up to 16,384 local branches per clone within 8 MiB of
-Git output. Each clone can list up to 4,096 worktrees within 1 MiB. GitHub
-has a separate limit of 4,096 branches per source. Only a complete remote
-list can mark other branches absent on GitHub, including local branches
-beyond the first 4,096.
+You can keep large branch and worktree collections. Each clone has separate
+Git output limits of 8 MiB for branches and 1 MiB for worktrees. Local branch
+updates use pages of 256 and publish together for that clone. GitHub has
+its own 8 MiB budget for branch names and heads. For a remote listing with
+multiple pages the worker checks the whole list again, including order and
+commit IDs, before publishing it. A missing page or changed head leaves the
+previous list intact. Only a complete list can establish absence.
+
+Use the `inventory_revision` from `project.status`, `project.branch.list` or
+`project.checkout.list` to group pages. Pass the next cursor with the same
+filters. If the inventory or your access changes, restart the list without
+a cursor. Continue using the separate project and item revisions for edits.
+When a job reports `partial`, read `refresh_progress.failures` to identify
+the affected sources and copies. Other sources can still publish their
+results. A failed local listing leaves its copies visible and prevents
+their removal until a successful refresh.
 
 When the local branch and worktree counts together exceed 1,024, the worker
 compares two complete reads before publishing. It keeps the original job
@@ -136,11 +146,26 @@ modified, linked or unverified file invalidates the proof. Other `auth.json`
 files remain protected even when committed. This exception only applies to
 reviewed checkout removal. It grants no automatic cleanup permission.
 
-When reviewing one linked checkout, another branch can advance while the
-selected copy and its recovery evidence stay unchanged. The worker checks
-preservation again before removal. A refusal identifies a change to the
-selected head, index, working tree status, worktree membership, history or
-preservation evidence. Inspect that change before requesting a fresh plan.
+When an unrelated branch advances during review, you can still remove a
+single linked checkout. Submit just its registered worktree ID and revision
+to `project.checkout.remove.plan` from the local account that will start
+the removal. Leave `atomic` unset or set it to `false`. A clean checkout
+with verified recovery and no blockers can also survive another developer
+adding or removing a separate worktree attached to a different branch.
+This applies during review and at the final check before removal.
+
+The worker still reads the complete bounded Git inventory. It verifies
+the selected registration, directory and ancestors, private Git directory
+and pointers, branch, upstream, index, files, reflog, recovery and symbolic
+refs. It counts every available history root again. Losing the last copy
+of a needed commit stops removal. An enclosing or nested registration,
+the primary checkout, a detached, locked, missing or ambiguous worktree
+and the selected branch remain part of the membership comparison.
+Atomic requests, loss approvals, caller changes and older plans keep
+their original roster checks. Inspect the reported change before
+requesting another review. No call to prune or pause other branches is
+necessary.
+
 Independent clones still require an exact inventory match. Batches of
 linked copies also check the full roster and refs. A trusted local caller
 can keep a loss-free, non-atomic batch moving when an existing branch in
@@ -164,9 +189,11 @@ fetches or updates refs. If evidence remains missing, preserve the checkout.
 
 New linked batches record the destinations of symbolic refs even when
 the exact comparison applies. Redirecting a ref to another branch at the
-same commit invalidates the review. With more than 256 eligible attached
-branches, the service keeps the exact comparison. More than 32 distinct
-pairs of old and new commits require a fresh inspection.
+same commit invalidates the review. Batch reviews can track up to 4096
+eligible attached branches, with a total budget of 51,200 branch entries
+divided across all selected checkouts. Above that bound the worker uses
+the exact comparison. More than 32 distinct pairs of old and new commits
+require a fresh inspection.
 
 Reviews share capacity with tests. After a long wait, one review can use a
 bounded turn for several small steps. It gives up the slot when the host pauses
@@ -176,6 +203,12 @@ continue to receive turns even when many reviews are waiting.
 Read the current project and checkout revisions with `project.status` and
 `project.checkout.get`. Submit the exact targets to
 `project.checkout.remove.plan` and follow `project.checkout.remove.plan.status`.
+The response shows the current `progress.phase` and last saved step time
+in `progress.last_progress_at_ms`. During a pause, `progress.wait` explains
+the cause, the time spent in the current wait and what will let the review
+resume. A review can yield and wait again between steps. Keep following the
+same job. See [checkout review waits](storage.md#checkout-review-waits).
+
 For trusted local requests, an unrelated edit or a delayed job can trigger
 automatic revalidation. The service must verify the same caller, project
 settings, memberships, copies, branches, contents, current use, recovery

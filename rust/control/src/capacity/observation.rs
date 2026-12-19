@@ -50,19 +50,21 @@ fn observe(
 }
 
 impl State {
-    fn wait_reason(&self, pending: &Pending) -> Reason {
+    fn wait_reason(&self, id: u64, pending: &Pending) -> Reason {
         if self.memory_emergency {
             Reason::MemoryEmergency
         } else if self.paused {
             Reason::SustainedPressure
+        } else if self.remote.destination.contains(&id) {
+            Reason::RemoteHost
         } else if matches!(pending.outcome, PendingOutcome::Verifying) {
             Reason::Verifying
         } else if self.cap.is_some() && !self.has_room() {
             Reason::AdministratorCap
         } else if let Some(route) = pending.remote {
-            if self.host_busy(route.host) {
+            if self.host_busy(route) {
                 Reason::RemoteHost
-            } else if self.at_coordination_limit(route.role) {
+            } else if self.at_coordination_limit(route) {
                 Reason::CoordinationCapacity
             } else {
                 Reason::FairTurn
@@ -99,7 +101,7 @@ impl CapacityBroker {
         }
         let now = self.inner.monotonic.seconds();
         let mut positions = [0u32; 3];
-        for request in state.pending.values() {
+        for (&id, request) in &state.pending {
             if !matches!(
                 request.outcome,
                 PendingOutcome::Waiting | PendingOutcome::Verifying
@@ -123,7 +125,7 @@ impl CapacityBroker {
             let row = queued(
                 request.remote,
                 positions[index],
-                state.wait_reason(request),
+                state.wait_reason(id, request),
                 now - request.queued_at,
             );
             observe(&mut check.admission, check.execution.as_mut(), row);

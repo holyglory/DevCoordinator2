@@ -919,7 +919,7 @@ pub struct ArtifactFile {
     #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
     pub manifest_sha256: String,
     #[serde(default)]
-    #[schemars(range(max = 1073741824))]
+    #[schemars(range(max = 2147483648u64))]
     pub offset: u64,
     #[serde(default = "default_image_bytes")]
     #[schemars(range(min = 1, max = 184320))]
@@ -1950,4 +1950,13 @@ pub struct AgentCapabilitiesReport {
 pub struct AgentInstructionCurrent {
     #[serde(default)]
     pub repository_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldTestScratch {
+    pub path: String,
+    pub run_id: String,
+    /// Absolute Unix milliseconds within the next 24 hours, or zero to release.
+    pub until_ms: u64,
 }

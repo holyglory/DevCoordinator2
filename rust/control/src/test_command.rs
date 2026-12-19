@@ -211,6 +211,57 @@ struct Output {
     stderr_truncated: bool,
 }
 
+/// Never use the privileged broker to read a user-supplied path. Pin only
+/// regular files that the execution account itself can open.
+pub(crate) fn transport_pin(path: &Path, uid: u32, gid: u32, program: bool) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if uid == 0
+        || !path.is_absolute()
+        || std::fs::canonicalize(path).ok()? != path
+        || !before.is_file()
+        || (before.uid() != 0 && before.uid() != uid)
+        || before.mode() & 0o6022 != 0
+        || before.len() > 512 * 1024 * 1024
+        || (program && before.mode() & 0o111 == 0)
+    {
+        return None;
+    }
+    let read = |command: &str, args: &[OsString]| {
+        let out = run_as(
+            Path::new(command),
+            args,
+            Path::new("/"),
+            uid,
+            gid,
+            None,
+            Duration::from_secs(8),
+            None,
+        )
+        .ok()?;
+        (out.status.success() && !out.stdout_truncated).then_some(out.stdout)
+    };
+    if program && read("/usr/bin/head", &["-c4".into(), "--".into(), path.into()])? != b"\x7fELF" {
+        return None;
+    }
+    let bytes = read("/usr/bin/sha256sum", &["--".into(), path.into()])?;
+    let after = std::fs::symlink_metadata(path).ok()?;
+    let identity = |meta: &std::fs::Metadata| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.mode(),
+            meta.uid(),
+            meta.gid(),
+        )
+    };
+    let hex = std::str::from_utf8(bytes.get(..64)?).ok()?;
+    (identity(&before) == identity(&after) && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("{}:{}:{}:{hex}", before.mode(), before.uid(), before.gid()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_as(
     program: &Path,

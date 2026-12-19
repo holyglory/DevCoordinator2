@@ -59,6 +59,9 @@ devcoordinator2-executor-protocol = { path = "../executor-protocol" }
 devcoordinator2-persistence = { path = "../persistence" }
 flate2 = "1"
 getrandom.workspace = true
+gix-hash = { version = "=0.28.1", features = ["sha1"] }
+gix-pack = { version = "=0.76.0", default-features = false, features = ["sha1"] }
+gix-zlib = "=0.3.0"
 libc.workspace = true
 regex.workspace = true
 reqwest.workspace = true

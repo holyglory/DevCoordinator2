@@ -54,9 +54,12 @@ fn local_ref_and_worktree_limits_are_independent() {
     }
     assert_eq!(parse_worktrees(list.as_bytes()).unwrap().len(), 4096);
     write!(list, "worktree /fixture/last\0HEAD {head}\0detached\0\0").unwrap();
+    assert_eq!(parse_worktrees(list.as_bytes()).unwrap().len(), 4097);
     assert_eq!(
-        parse_worktrees(list.as_bytes()).unwrap_err().message,
-        WORKTREE_LIMIT
+        parse_worktrees(&vec![0; crate::repository::WORKTREE_LIST_OUTPUT_LIMIT + 1])
+            .unwrap_err()
+            .message,
+        WORKTREE_BYTES_LIMIT
     );
     list.clear();
     for index in 0..16_384 {
@@ -64,8 +67,11 @@ fn local_ref_and_worktree_limits_are_independent() {
     }
     assert_eq!(parse_refs(list.as_bytes()).unwrap().len(), 16_384);
     writeln!(list, "refs/heads/last\0{head}\0\0").unwrap();
+    assert_eq!(parse_refs(list.as_bytes()).unwrap().len(), 16_385);
     assert_eq!(
-        parse_refs(list.as_bytes()).unwrap_err().message,
-        LOCAL_LIMIT
+        parse_refs(&vec![0; GIT_AUDIT_OUTPUT_LIMIT + 1])
+            .unwrap_err()
+            .message,
+        REF_BYTES_LIMIT
     );
 }
