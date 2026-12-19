@@ -42,6 +42,27 @@ struct Project {
 }
 
 impl Project {
+    // Opaque test inputs. None is a working program or a real credential.
+    fn add_inputs(project: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let hidden = project.join(".design");
+        fs::create_dir(&hidden).unwrap();
+        permissions(&hidden, 0o700);
+        for (name, data) in [
+            (b"step.py".as_slice(), b"#!private-material\n".as_slice()),
+            (b"checks.py", b"private-material"),
+            (b".design/source.rs", b"private-material"),
+            (b".design/.env", b""),
+            (b".design/\xff.key", b"MZprivate-material"),
+            (b"payload.exe", b"\x7fELFprivate-material"),
+            (b"credentials.json", b"private-material"),
+        ] {
+            let path = project.join(std::ffi::OsStr::from_bytes(name));
+            fs::write(&path, data).unwrap();
+            permissions(&path, if name == b"step.py" { 0o700 } else { 0o600 });
+        }
+    }
+
     fn new() -> Self {
         Self::with_invocation(&["local-project", "observe"])
     }
@@ -258,6 +279,34 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
             .unwrap();
     }
 
+    async fn serve_project(
+        &self,
+    ) -> (
+        Value,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let world = &self.world;
+        let plane = block_in_place(|| {
+            ControlPlane::with_adapters(
+                world.config.clone(),
+                world.database.clone(),
+                Arc::new(|_: &devcoordinator2_control::access::RouteAccessSection| Ok(())),
+                Arc::new(HostClock),
+            )
+            .unwrap()
+        });
+        let endpoint = DaemonEndpoint::bind(&world.config.socket_path)
+            .await
+            .unwrap();
+        let app = Arc::new(
+            App::with_executor(None, Arc::new(plane)).with_fixture_verifier(Path::new(CLI)),
+        );
+        let (stop, mut shutdown) = watch::channel(false);
+        let server = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
+        (self.request(), stop, server)
+    }
+
     fn request(&self) -> Value {
         let manifest = fs::read(self.log_dir().join("evidence/retained-artifacts.json")).unwrap();
         json!({
@@ -330,6 +379,13 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
             "state.db",
             "session.log",
             "editor-workspace",
+            "step.py",
+            ".variant",
+            ".session.py",
+            ".design",
+            "checks.py",
+            "credentials.json",
+            "payload.exe",
             "file_id",
             "nodes/item",
             "layout.bin",
@@ -411,25 +467,10 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_saves_and_reopens_one_generation_before_qualified_delivery() {
     let fixture = block_in_place(Project::new);
+    Project::add_inputs(&fixture.project);
     fixture.execute(true).await;
     let world = &fixture.world;
-    let plane = block_in_place(|| {
-        ControlPlane::with_adapters(
-            world.config.clone(),
-            world.database.clone(),
-            Arc::new(|_: &devcoordinator2_control::access::RouteAccessSection| Ok(())),
-            Arc::new(HostClock),
-        )
-        .unwrap()
-    });
-    let endpoint = DaemonEndpoint::bind(&world.config.socket_path)
-        .await
-        .unwrap();
-    let app =
-        Arc::new(App::with_executor(None, Arc::new(plane)).with_fixture_verifier(Path::new(CLI)));
-    let (stop, mut shutdown) = watch::channel(false);
-    let server = tokio::spawn(async move { endpoint.serve(&mut shutdown, app).await });
-    let params = fixture.request();
+    let (params, stop, server) = fixture.serve_project().await;
     let retained = fixture.log_dir().join("evidence/retained/book-proof");
     let bytes = fs::read(retained.join("project.json")).unwrap();
     Project::assert_private(&bytes);
@@ -458,7 +499,7 @@ async fn owner_saves_and_reopens_one_generation_before_qualified_delivery() {
     for stream in ["stdout.log", "stderr.log"] {
         Project::assert_private(&fs::read(fixture.log_dir().join(stream)).unwrap());
     }
-    assert_eq!(proof["generation"]["files"], 2);
+    assert_eq!(proof["generation"]["files"], 9);
     // A generic invocation, even by the same UID and CLI, cannot assert a live open.
     let ordinary = fixture
         .command()
@@ -573,6 +614,7 @@ async fn owner_saves_and_reopens_one_generation_before_qualified_delivery() {
     let copied = fixture.home.join("different-directory");
     fs::create_dir(&copied).unwrap();
     permissions(&copied, 0o700);
+    Project::add_inputs(&copied);
     for name in ["notebook.txt", "chapter.txt"] {
         fs::copy(fixture.project.join(name), copied.join(name)).unwrap();
     }
@@ -634,7 +676,7 @@ async fn owner_saves_and_reopens_one_generation_before_qualified_delivery() {
 
     // Replacing the same named file invalidates the historical delivery even
     // when an editor restores the original content, size and modification time.
-    let file = fixture.project.join("chapter.txt");
+    let file = fixture.project.join("step.py");
     let original = fs::read(&file).unwrap();
     let timestamp = fs::metadata(&file).unwrap().modified().unwrap();
     fs::write(&file, b"altered in place").unwrap();
@@ -771,8 +813,7 @@ async fn unsafe_or_unrelated_input_refuses_before_launching_the_product() {
         "wrong-release",
         "overlap",
         "link",
-        "credential",
-        "executable",
+        "special",
         "host",
         "stale-completion",
         "profile",
@@ -818,8 +859,10 @@ async fn unsafe_or_unrelated_input_refuses_before_launching_the_product() {
             }
             "hardlink" => fs::hard_link(&p.profile, p.project.join("profile-link.txt")).unwrap(),
             "link" => symlink(&p.profile, p.project.join("unexpected.txt")).unwrap(),
-            "credential" => fs::write(p.project.join(".env"), b"").unwrap(),
-            "executable" => permissions(&p.project.join("notebook.txt"), 0o700),
+            "special" => {
+                let _socket =
+                    std::os::unix::net::UnixListener::bind(p.project.join(".socket")).unwrap();
+            }
             "host" => permissions(&p.project, 0o755),
             "overlap" | "overlap-client" | "overlap-between" => {
                 p.set_profile(&p.out, &p.editor, RELEASE);

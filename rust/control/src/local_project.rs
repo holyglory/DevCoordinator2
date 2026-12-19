@@ -1,4 +1,4 @@
-//! Owner-side verification for a non-executable project that cannot be
+//! Owner-side verification for a private project that cannot be
 //! transferred. Only the installed local CLI opens the project or runs the
 //! compatible product. The daemon receives bounded, path-free observations.
 use devcoordinator2_api::{

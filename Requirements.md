@@ -346,21 +346,26 @@ not contradict them.
 ## Private project delivery (REQ-LOCAL-PROJECT)
 
 - **REQ-LOCAL-PROJECT-01** (2026-12-18) Let the registered owner verify an
-  authorized in-place save of private non-executable project data. Require
+  authorized in-place save of a private project. Require
   a real trusted product to open and cold reopen one changed generation.
   Recheck the exact user, checkout, release, client, project identity,
   inventory and complete release proof at delivery. Retain bounded evidence
   without private data or paths. Reject stale, linked, substituted or
   unobserved inputs. Preserve the rules for other delivery kinds and record
   that access stays on the owner's host with the local client.
-- **REQ-LOCAL-PROJECT-02** (2026-12-19) Keep the original data-only proof.
-  Let the owner separately verify a non-executable versioned design on a
+- **REQ-LOCAL-PROJECT-02** (2026-12-19) Keep the complete directory proof.
+  Let the owner separately verify a versioned design on a
   local branch. Verify the complete committed tree, index and working files
   against one another. Require a real change to the design, then the same
   saved source, branch, registration and client on both opens and at delivery.
-  Only exact, explicitly named transient files may vary. Inspect them for
-  unsafe content and never treat required product state as disposable.
+  Only exact, explicitly named transient files may vary. Bind all other
+  working files, including untracked or ignored inputs, to the saved result.
   Keep Git internals, private paths and product data out of evidence.
+- **REQ-LOCAL-PROJECT-03** (2026-12-19) Treat project files as opaque
+  inputs in both profiles. Accept hidden entries, source, binaries, arbitrary
+  filename bytes and executable files. Launch only the owner's trusted
+  client. Preserve containment and never execute a file based on its name,
+  permissions or contents.
 
 ## Project inventory (REQ-PROJECT)
 
