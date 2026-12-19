@@ -157,16 +157,34 @@ stays available to dependents and is terminated during final cleanup. If it
 exits early, downstream evidence is unsafe. `produces` paths are content-hashed
 regular files; symlinks, missing files, path escape, and mutable receipts fail.
 
-`retained_artifacts` is available only to direct process-completed checks and
-declares required repository-relative directories to snapshot after success.
+`retained_artifacts` declares required directories for a direct check with
+process completion. After confirmed cleanup the executor copies the entire
+declared tree on success and keeps diagnostics on ordinary failure. A failure
+stays failed and supplies no reusable build receipt. An unstarted, cancelled,
+timed-out or unsafe process supplies no such snapshot. Private project checks
+have a separate, stricter [owner verification contract](project-automation-api.md#private-projects-opened-in-place).
 Each table contains exactly `name`, `path`, and `max_bytes`. The source tree may
 contain only regular files and directories, cannot be empty, aliased,
 overlapping, `.git`, or `.devcoordinator`, and must remain unchanged while it is
 copied. At most eight trees and 4,096 files per tree are retained; one tree is
 limited to 1 GiB and all declared ceilings to 2 GiB. The private copy, per-file
-hashes, and whole-tree digest expire with the governed run. This is release
-evidence, not reusable setup output; `produces` remains the regular-file reuse
-contract.
+hashes, and whole-tree digest expire with the governed run. Use `produces`
+for regular files eligible for reuse.
+
+The path is a literal directory relative to the repository. It stays the same
+across runs, even when ignored by Git. It is separate from the per-check
+`DEVCOORDINATOR_CHECK_SCRATCH` directory. A receipt left under that path can
+appear in a later snapshot if a command fails before writing or succeeds
+without changing it. The manifest identifies the run that collected the bytes.
+An identical digest alone cannot tell you when the file was written.
+
+When a consumer needs proof of the producer, write to a new child directory
+under the declared path. Use the actual `DEVCOORDINATOR_RUN_ID` and
+`DEVCOORDINATOR_CHECK_NAME` in the receipt. Have the consumer select that
+child, compare both fields with the requested run and check, and reject
+missing or mismatched values. Older siblings are also copied and count toward
+the limits. Keep them out of the acceptance decision. See
+[reading a retained snapshot](contract-commands.md#testartifactcatalog--testartifactfile).
 
 Every check declares its minimum `tier`: `development`, `pre-merge`, or
 `release`. Tier selection is cumulative; only a fresh complete release run is
