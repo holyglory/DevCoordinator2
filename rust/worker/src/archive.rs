@@ -185,6 +185,15 @@ fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io
     })
 }
 
+/// The worker and the receiving controller must agree on the only reports
+/// that can legitimately omit declared files.
+pub fn confirmed_non_start(failure: Option<&str>) -> bool {
+    matches!(
+        failure,
+        Some("reservation_expired" | "spawn_failed" | "invalid_source" | "source_too_large")
+    )
+}
+
 /// Check the declared result without unpacking another copy. Older workers
 /// can return a valid gzip containing only logs on output collection failure.
 pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
@@ -215,25 +224,23 @@ pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
     if logs != [true, true] || !execution.is_object() {
         return Err(invalid());
     }
-    if execution["started_at"].is_null()
-        && matches!(
-            execution["failure"].as_str(),
-            Some(
-                "reservation_expired"
-                    | "launch_failed"
-                    | "invalid_source"
-                    | "source_too_large"
-                    | "supervisor_unavailable"
-            )
-        )
+    let failure = execution["failure"].as_str();
+    // Older launch_failed reports conflate a failed spawn with lost metadata
+    // after a command ran. Even a valid archive cannot disambiguate them.
+    if matches!(
+        failure,
+        Some("launch_failed" | "supervisor_unavailable" | "output_collection_failed")
+    ) || execution
+        .get("incomplete_outputs")
+        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
     {
-        return Ok(true);
+        return Ok(false);
     }
-    Ok(pending.is_empty()
-        && execution["failure"] != "output_collection_failed"
-        && execution["incomplete_outputs"]
-            .as_array()
-            .is_none_or(Vec::is_empty))
+    match execution.get("started_at") {
+        Some(serde_json::Value::Null) => Ok(confirmed_non_start(failure)),
+        Some(time) if time.is_u64() => Ok(pending.is_empty() && !confirmed_non_start(failure)),
+        _ => Ok(false),
+    }
 }
 
 fn visit(

@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import { createEdge } from '../edge/devcoordinator2-edge.mjs';
 import { createSessionManager } from '../edge/lib/session.mjs';
 import { canonicalJson } from '../edge/lib/routes-store.mjs';
-import { chooseRepository, revealTestRows, revealTestSettings, verifyTestsDesign } from './verify-tests-pane.mjs';
+import { chooseRepository, openRetainedLog, revealTestRows, revealTestSettings, verifyTestsDesign } from './verify-tests-pane.mjs';
 import { artifactResponse, verifyTestArtifacts } from './verify-artifacts.mjs';
 import { verifyProgressCharts } from './verify-progress-charts.mjs';
 import { verifyProjectUsageJourney } from './verify-live-projects.mjs';
@@ -648,10 +648,9 @@ async function startFakeDaemon(dir) {
       result.releases.push(...Array.from({ length: 21 }, (_, index) => ({ release_id: `v222222222222${String(index).padStart(4, '0')}`, seq: index + 5, name: `Retained release ${index + 1}`, kind: 'preview', status: 'delivered', tasks_total: 0, tasks_done: 0, loc_total: 0, loc_done: 0 })));
       result.preview_requested = [{ release_id: V_R1, name: 'Release 1', requested_at: '2026-08-30T12:00:00Z', note: null }];
     }
-    result.tasks = result.tasks
+    result.tasks = result.tasks.concat(mutable.createdTasks)
       .map((task) => ({ ...task, ...(mutable.taskUpdates.get(task.task_id) || {}) }))
-      .filter((task) => task.status !== 'dropped')
-      .concat(mutable.createdTasks);
+      .filter((task) => task.status !== 'dropped');
     result.elaboration_requests = result.tasks.filter((task) => task.elaboration_needed).map((task) => ({
       task_id: task.task_id, title: task.title, outcome: task.outcome || task.title,
       status: task.status, kind: task.kind, requested_at: '2026-08-30T12:00:00Z',
@@ -1040,6 +1039,11 @@ async function startFakeDaemon(dir) {
           feedback.state = req.params.state; feedback.task_status = req.params.state === 'resolved' ? 'done' : 'planned';
         } else if (cmd.endsWith('.delete')) {
           feedback.state = 'deleted'; feedback.task_status = 'dropped'; feedback.can_delete = false;
+        }
+        if (cmd.endsWith('.state') || cmd.endsWith('.delete')) {
+          const task = mutable.createdTasks.find(row => row.task_id === feedback.task_id);
+          if (!task) return reply({ ok: false, error: { code: 'args_invalid', message: 'linked task missing', detail: '' } });
+          task.status = feedback.task_status;
         }
         feedback.updated_at = now;
         return reply({ ok: true, data: { feedback: structuredClone(feedback) } });
@@ -2337,8 +2341,7 @@ async function run(tmp, cleanup) {
   await page.goto(`http://${HOST}:${port}/#/tests?repository=${REPO}`);
   await revealTestRows(page);
   daemon.calls.length = 0;
-  await revealTestRows(page); await page.locator('button[data-test-logs]').first().click();
-  await page.waitForSelector('dialog#test-logs-dialog[open] #test-log-read-result pre.log');
+  await openRetainedLog(page, page.locator('button[data-test-logs]').first(), check);
   const catalogIndex = daemon.calls.findIndex((c) => c.operation === 'test.log.catalog');
   const initialTailIndex = daemon.calls.findIndex((c) => c.operation === 'test.log.tail');
   check('interaction: Logs catalogues first and then opens readable output automatically',
@@ -2378,21 +2381,32 @@ async function run(tmp, cleanup) {
   check('tests: no visible or hidden manual paging control remains in the log reader',
     await page.locator('#test-log-page, .log-page-button').count() === 0
     && !/Load earlier output|Show more matches|Show more failures/.test(await page.innerText('#test-logs-dialog')));
-  const beforeEarlier = await page.locator('#test-log-read-result').evaluate((element) => {
+  const reading = await page.locator('#test-log-read-result').evaluateHandle((element) => {
+    function position() {
+      const anchor = [...element.querySelectorAll('.log-result')].find((entry) => entry.textContent.includes('build step 41801'));
+      return { top: element.scrollTop, height: element.scrollHeight,
+        anchorTop: anchor?.getBoundingClientRect().top - element.getBoundingClientRect().top };
+    }
     element.scrollTop = 0;
-    const anchor = [...element.querySelectorAll('.log-result')].find((entry) => entry.textContent.includes('build step 41801'));
-    return { top: element.scrollTop, height: element.scrollHeight,
-      anchorTop: anchor?.getBoundingClientRect().top - element.getBoundingClientRect().top };
+    const snapshot = { beforeEarlier: position() };
+    // Reach the boundary again in the very frame that restores the prior line.
+    // Waiting for a round trip through the test driver can miss a dropped scroll.
+    const observer = new MutationObserver(() => {
+      if (!element.textContent.includes('earlier setup output 1')) return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        snapshot.progressiveText = element.innerText;
+        snapshot.afterEarlier = position();
+        element.scrollTop = 0;
+      });
+    });
+    observer.observe(element, { childList: true });
+    return snapshot;
   });
-  await page.locator('#test-log-read-result').evaluate((element) => element.dispatchEvent(new Event('scroll')));
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.log.tail' && call.params.cursor === 'older-tail');
-  await page.waitForFunction(() => document.querySelector('#test-log-read-result')?.textContent.includes('earlier setup output 1'));
-  const afterEarlier = await page.locator('#test-log-read-result').evaluate((element) => {
-    const anchor = [...element.querySelectorAll('.log-result')].find((entry) => entry.textContent.includes('build step 41801'));
-    return { top: element.scrollTop, height: element.scrollHeight,
-      anchorTop: anchor?.getBoundingClientRect().top - element.getBoundingClientRect().top };
-  });
-  const progressiveText = await page.innerText('#test-log-read-result');
+  await page.waitForFunction(snapshot => !!snapshot.afterEarlier, reading);
+  const { beforeEarlier, afterEarlier, progressiveText } = await reading.jsonValue();
+  await reading.dispose();
   check('interaction: reaching the upper boundary follows the exact cursor and prepends without duplicates',
     progressiveText.indexOf('earlier setup output 1') >= 0
     && progressiveText.indexOf('earlier setup output 1') < progressiveText.indexOf('assertion failed')
@@ -2401,11 +2415,11 @@ async function run(tmp, cleanup) {
     afterEarlier.height > beforeEarlier.height && afterEarlier.top > beforeEarlier.top
     && Math.abs(afterEarlier.anchorTop - beforeEarlier.anchorTop) <= 2,
   JSON.stringify({ beforeEarlier, afterEarlier }));
-  await page.locator('#test-log-read-result').evaluate((element) => {
-    element.scrollTop = 0; element.dispatchEvent(new Event('scroll'));
-  });
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.log.tail' && call.params.cursor === 'oldest-tail');
   await page.waitForFunction(() => document.querySelector('#test-log-read-result')?.textContent.includes('oldest retained output 1'));
+  check('interaction: rapid upward scrolling follows each returned tail cursor exactly once',
+    daemon.calls.filter(call => call.operation === 'test.log.tail')
+      .map(call => call.params.cursor || 'latest').join(',') === 'latest,older-tail,oldest-tail');
   check('interaction: repeated upward scrolling continues until the retained beginning',
     /Start of output/.test(await page.innerText('#test-log-read-result'))
     && (await page.innerText('#test-log-read-result')).indexOf('oldest retained output 1')
@@ -2417,6 +2431,7 @@ async function run(tmp, cleanup) {
   await page.click('#test-log-latest');
   await waitForSettledCall(daemon, page, (call) => daemon.calls.indexOf(call) >= beforeLatest
     && call.operation === 'test.log.tail' && !call.params.cursor);
+  await page.locator('#test-log-read-result[aria-busy="false"] pre.log').filter({ hasText: 'assertion failed' }).waitFor();
   check('interaction: Jump to latest re-reads the newest bounded output',
     !/earlier setup output/.test(await page.innerText('#test-log-read-result'))
     && /assertion failed/.test(await page.innerText('#test-log-read-result')));
@@ -2800,13 +2815,26 @@ async function run(tmp, cleanup) {
   await page.click('#evidence-feedback-create button[type=submit]');
   await waitForSettledCall(daemon, page, 'test.evidence.feedback.create');
   const createdFeedback = daemon.calls.find((call) => call.operation === 'test.evidence.feedback.create');
+  const taskLink = page.locator('.evidence-thread-state [data-evidence-open-task]');
+  const feedbackTask = await taskLink.getAttribute('data-evidence-open-task');
+  const linkedTaskStatus = () => page.evaluate(async ({ repository_id, taskId }) => {
+    const response = await fetch('/api/v3/plan.overview', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repository_id }),
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok || result.data.repository_id !== repository_id || result.data.next_sequence) {
+      throw new Error('Expected the complete Plan for the feedback repository');
+    }
+    return result.data.tasks.find(task => task.task_id === taskId)?.status ?? null;
+  }, { repository_id: REPO, taskId: feedbackTask });
   check('interaction: a marked suggestion creates screenshot feedback with normalized geometry',
     createdFeedback && createdFeedback.params.marks.length === 3
     && new Set(createdFeedback.params.marks.map((mark) => mark.type)).size === 3
     && createdFeedback.params.marks.some((mark) => mark.type === 'pin' && mark.color === '#ef4444')
     && createdFeedback.params.marks[0].x >= 0 && createdFeedback.params.marks[0].x <= 1);
   check('visual evidence: saved feedback exposes its real Plan continuation',
-    await page.locator('[data-evidence-open-task]').count() === 1
+    feedbackTask && await linkedTaskStatus() === 'planned' && await page.locator('[data-evidence-open-task]').count() === 1
     && /Discussion/.test(await page.innerText('#evidence-inspector')));
   await page.screenshot({ path: path.join(OUT, 'test-evidence-review-feedback-wide.png'), fullPage: true });
   await page.click('[data-evidence-open-task]');
@@ -2826,16 +2854,19 @@ async function run(tmp, cleanup) {
   await page.fill('.evidence-comment-edit [name=body]', 'The primary action needs the normal contrast.');
   await page.click('.evidence-comment-edit button[type=submit]');
   await waitForSettledCall(daemon, page, 'test.evidence.feedback.edit');
+  await page.locator('.evidence-comment > p').filter({ hasText: 'normal contrast' }).waitFor();
   check('interaction: the author can edit their saved wording',
     /normal contrast/.test(await page.innerText('.evidence-comment')));
   await page.click('[data-evidence-state="resolved"]');
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.evidence.feedback.state' && call.params.state === 'resolved');
+  await page.locator('.evidence-thread-state .badge').filter({ hasText: /^resolved$/ }).waitFor();
   check('interaction: resolving feedback resolves its linked Plan work',
-    /resolved/.test(await page.innerText('.evidence-thread-state')));
+    await taskLink.getAttribute('data-evidence-open-task') === feedbackTask && await linkedTaskStatus() === 'done');
   await page.click('[data-evidence-state="open"]');
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.evidence.feedback.state' && call.params.state === 'open');
+  await page.locator('.evidence-thread-state .badge').filter({ hasText: /^open$/ }).waitFor();
   check('interaction: resolved feedback can be reopened',
-    /open/.test(await page.innerText('.evidence-thread-state')));
+    await taskLink.getAttribute('data-evidence-open-task') === feedbackTask && await linkedTaskStatus() === 'planned');
   await page.setViewportSize(VIEWPORTS.narrow);
   const detailsToggle = page.locator('.evidence-mobile-inspector-toggle[data-evidence-panel="details"]');
   if (await detailsToggle.getAttribute('aria-expanded') === 'true') await detailsToggle.click();
@@ -2852,8 +2883,10 @@ async function run(tmp, cleanup) {
   await page.setViewportSize(VIEWPORTS.wide);
   await page.click('[data-evidence-delete]');
   await waitForSettledCall(daemon, page, 'test.evidence.feedback.delete');
+  await page.locator('.evidence-thread').waitFor({ state: 'detached' });
   check('interaction: the explicit delete action removes the annotation and drops its Plan task',
     await page.locator('.evidence-thread').count() === 0
+    && await linkedTaskStatus() === null
     && daemon.calls.some((call) => call.operation === 'test.evidence.feedback.delete'));
 
   await page.goto(`http://${HOST}:${port}/#/bugs`);
