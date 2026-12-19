@@ -154,13 +154,11 @@ impl Runtime {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?;
         let result = run_status("systemctl", &["disable", "--now", &self.unit]);
-        let held = reader.is_some();
-        drop(reader);
         if let Err(first) = result {
-            self.stop_busy_mount(base, pin, since)
+            self.stop_busy_mount(base, pin, since, reader)
                 .map_err(|e| format!("{first}; {e}"))?;
         } else {
-            ensure!(!held, "busy fixture did not block unmount");
+            ensure!(reader.is_none(), "busy fixture did not block unmount");
         }
         ensure!(
             self.links().iter().all(|p| absent(p)) && !self.mounted()?,
@@ -239,10 +237,44 @@ impl Runtime {
         Ok(())
     }
 
-    fn stop_busy_mount(&self, base: &Path, pin: MountPin, since: Duration) -> Result<(), String> {
+    fn stop_busy_mount(
+        &self,
+        base: &Path,
+        pin: MountPin,
+        since: Duration,
+        reader: Option<File>,
+    ) -> Result<(), String> {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+
         self.busy_stops(since, 1)?;
-        // Give a transient reader one chance to exit. Never force or lazily detach.
-        thread::sleep(Duration::from_secs(1));
+        self.check_disabled(base, &pin)?;
+        // A close can wake us early. A reader may already have left, or may
+        // hold a nested directory. Only a normal unmount proves it is free.
+        let watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
+            .map_err(|e| e.to_string())?;
+        inotify::add_watch(
+            &watch,
+            &self.native,
+            WatchFlags::CLOSE | WatchFlags::ONLYDIR | WatchFlags::DONT_FOLLOW,
+        )
+        .map_err(|e| e.to_string())?;
+        let held = reader.is_some();
+        drop(reader);
+        let mut event = libc::pollfd {
+            fd: watch.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the initialized descriptor stays open until poll returns.
+        let ready = unsafe { libc::poll(&mut event, 1, 1000) };
+        if ready < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        ensure!(
+            event.revents == libc::POLLIN || (ready == 0 && !held),
+            "fixture reader close was not observed"
+        );
+        drop(watch);
         self.check_disabled(base, &pin)?;
         run_status("systemctl", &["stop", &self.unit])
     }
