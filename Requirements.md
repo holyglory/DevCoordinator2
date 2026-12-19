@@ -408,7 +408,11 @@ not contradict them.
 - **REQ-PROJECT-06** (2026-12-19) During a bind retarget or a move preserving
   terminal runtime IPC, a temporary mount of an ancestor may disappear during
   inspection. After checking all namespaces, verify the same directory and
-  mount binding and perform one fresh inspection. Proceed only if it is clear.
+  mount binding and perform a fresh inspection. If only ancestor mounts
+  remain, allow up to 500 ms for a kernel notification. After a change or
+  timeout, verify the binding around one final inspection of all namespaces.
+  Only a complete, clear inspection can allow the move. A notification or
+  timeout alone never proves that an alias disappeared.
   Direct or nested aliases, changed bindings, persistent exposure, incomplete
   evidence and active use still block the move. Keep the original deadline.
 

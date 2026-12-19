@@ -2,27 +2,33 @@
 //! Deleted hardlink names and bind-mount names cannot hide an open writer.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
+use std::time::{Duration, Instant};
 
 fn read(path: &Path) -> Result<Option<String>, ProtocolError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let Some(file) = open_proc(path)? else {
+        return Ok(None);
+    };
+    read_opened(path, &file)
+}
+
+fn open_proc(path: &Path) -> Result<Option<File>, ProtocolError> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 || error.raw_os_error() == Some(libc::ESRCH) =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        Err(_) => {
-            return Err(fail(
-                "complete copy process or mount inspection is unavailable",
-            ));
-        }
-    };
-    read_opened(path, file)
+        Err(_) => Err(fail(
+            "complete copy process or mount inspection is unavailable",
+        )),
+    }
 }
 
-fn read_opened(path: &Path, file: File) -> Result<Option<String>, ProtocolError> {
+fn read_opened(path: &Path, file: &File) -> Result<Option<String>, ProtocolError> {
     let mut content = String::new();
     if let Err(error) = file.take(16_777_217).read_to_string(&mut content) {
         // An open proc FD remains bound to the original task. Linux returns
@@ -66,7 +72,7 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
             assert!(
-                read_opened(&path, file)
+                read_opened(&path, &file)
                     .unwrap()
                     .is_none_or(|value| value.is_empty())
             );
@@ -74,7 +80,7 @@ mod tests {
         let temporary = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(temporary.path(), [0xff]).unwrap();
         assert!(
-            read_opened(temporary.path(), File::open(temporary.path()).unwrap()).is_err(),
+            read_opened(temporary.path(), temporary.as_file()).is_err(),
             "invalid live evidence must remain blocking"
         );
     }
@@ -121,11 +127,8 @@ struct Mount {
 }
 
 const CHECKOUT_ALIAS: &str = "another mount namespace or alias still exposes this checkout";
-
-enum MountExposure {
-    Clear,
-    AncestorAlias,
-}
+const ANCESTOR_SETTLE: Duration = Duration::from_millis(500);
+const MAX_ALIAS_WATCHES: usize = 64;
 
 /// An existing checkout bind can be retargeted only when every namespace
 /// exposes its backing data through the declared binding or the backing path.
@@ -135,20 +138,85 @@ pub(in super::super) fn check_checkout_mount_aliases(
     root: &Path,
     backing: &Path,
     active: &Path,
+    deadline: Option<Instant>,
     revalidate: impl Fn() -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
-    if let MountExposure::AncestorAlias = inspect_aliases(device, root, backing, active)? {
-        // A temporary namespace may have mounted a wider tree. Require the
-        // same binding and a complete, independent clear observation once.
+    let within_budget = || {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(fail(
+                "terminal runtime IPC inspection exceeded the relocation review deadline",
+            ));
+        }
+        Ok(())
+    };
+    let inspect = || {
+        within_budget()?;
+        inspect_aliases(device, root, backing, active)
+    };
+    if inspect()?.is_empty() {
+        return within_budget();
+    }
+
+    // Only extra mounts of strict ancestors can reach this point. Check
+    // the pinned source again before taking an independent observation.
+    revalidate()?;
+    let watches = inspect()?;
+    if !watches.is_empty() {
+        let end = Instant::now() + ANCESTOR_SETTLE;
+        wait_for_mount_change(&watches, deadline.map_or(end, |limit| end.min(limit)))?;
+        drop(watches);
+        // An owner can exit without a mountinfo change. Both an event and
+        // a timeout require the same final inspection, never a presumption
+        // of safety. The caller's original deadline still applies.
+        within_budget()?;
         revalidate()?;
-        if let MountExposure::AncestorAlias = inspect_aliases(device, root, backing, active)? {
+        if !inspect()?.is_empty() {
             return Err(fail(CHECKOUT_ALIAS));
         }
-        // A clear scan of the original tree cannot authorize a different
-        // directory or binding installed while we were walking namespaces.
-        revalidate()?;
     }
-    Ok(())
+    revalidate()?;
+    within_budget()
+}
+
+fn wait_for_mount_change(watches: &[File], deadline: Instant) -> Result<(), ProtocolError> {
+    let mut pollfds = watches
+        .iter()
+        .map(|file| libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        // SAFETY: the borrowed files keep every FD open for this call and pollfds holds
+        // one writable entry per borrowed mountinfo descriptor.
+        let result = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                remaining.as_millis().max(1) as i32,
+            )
+        };
+        if result < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(fail("mount namespace event wait unavailable"));
+        }
+        // For /proc/PID/mountinfo Linux pairs POLLPRI with POLLERR on a
+        // mount change. Any other signal, including a bad FD, is a hold.
+        if pollfds.iter().any(|entry| {
+            let flags = entry.revents;
+            flags != 0 && flags != libc::POLLPRI && flags != (libc::POLLPRI | libc::POLLERR)
+        }) {
+            return Err(fail("mount namespace event evidence unavailable"));
+        }
+        return Ok(());
+    }
 }
 
 fn inspect_aliases(
@@ -156,9 +224,9 @@ fn inspect_aliases(
     root: &Path,
     backing: &Path,
     active: &Path,
-) -> Result<MountExposure, ProtocolError> {
+) -> Result<Vec<File>, ProtocolError> {
     let mut inspected = BTreeSet::new();
-    let mut exposure = MountExposure::Clear;
+    let mut watches = Vec::new();
     for process in
         std::fs::read_dir("/proc").map_err(|_| fail("mount namespace inventory unavailable"))?
     {
@@ -185,9 +253,14 @@ fn inspect_aliases(
         if inspected.contains(&ns) {
             continue;
         }
-        let Some(content) = read(&directory.join("mountinfo"))? else {
+        let mountinfo = directory.join("mountinfo");
+        let Some(file) = open_proc(&mountinfo)? else {
             continue;
         };
+        let Some(content) = read_opened(&mountinfo, &file)? else {
+            continue;
+        };
+        let mut ancestor = false;
         for mount in mounts(&content)?.iter().filter(|m| m.device == device) {
             if let Ok(relative) = root.strip_prefix(&mount.root) {
                 let observed = mount.target.join(relative);
@@ -199,15 +272,21 @@ fn inspect_aliases(
                     }
                     // Finish the scan. A direct or nested alias, or missing
                     // evidence in any namespace, must still block this pass.
-                    exposure = MountExposure::AncestorAlias;
+                    ancestor = true;
                 }
             } else if mount.root.starts_with(root) {
                 return Err(fail("a bind mount still exposes part of this checkout"));
             }
         }
+        if ancestor {
+            if watches.len() >= MAX_ALIAS_WATCHES {
+                return Err(fail("mount namespace event watch limit exceeded"));
+            }
+            watches.push(file);
+        }
         inspected.insert(ns);
     }
-    Ok(exposure)
+    Ok(watches)
 }
 
 fn mounts(content: &str) -> Result<Vec<Mount>, ProtocolError> {
@@ -290,19 +369,34 @@ fn terminal_mount(source: &Path) -> Result<(File, TerminalMount), ProtocolError>
 
 /// Reuse the existing complete mount-namespace alias guard for preservation
 /// of terminal runtime IPC. This does not change copy-retirement semantics.
+#[cfg(test)]
 pub(in super::super) fn ensure_terminal_ipc_mounts(source: &Path) -> Result<(), ProtocolError> {
-    // Keep the original mount alive through both scans and rechecks. Linux
+    ensure_terminal_ipc_mounts_until(source, Instant::now() + Duration::from_secs(60))
+}
+
+pub(in super::super) fn ensure_terminal_ipc_mounts_until(
+    source: &Path,
+    deadline: Instant,
+) -> Result<(), ProtocolError> {
+    // Keep the original mount alive through all scans and rechecks. Linux
     // can recycle its ID immediately after the last open handle is closed.
     let (_pin, original) = terminal_mount(source)?;
-    check_checkout_mount_aliases(&original.device, &original.root, source, source, || {
-        let (_current, observed) = terminal_mount(source)?;
-        if observed != original {
-            return Err(fail(
-                "terminal IPC source or mount changed during inspection",
-            ));
-        }
-        Ok(())
-    })
+    check_checkout_mount_aliases(
+        &original.device,
+        &original.root,
+        source,
+        source,
+        Some(deadline),
+        || {
+            let (_current, observed) = terminal_mount(source)?;
+            if observed != original {
+                return Err(fail(
+                    "terminal IPC source or mount changed during inspection",
+                ));
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn ensure(

@@ -189,6 +189,7 @@ impl Binding {
             &self.filesystem_root,
             &self.backing,
             active,
+            None,
             || {
                 if inspect()?.id != original.id {
                     return Err(blocked("checkout bind was replaced during inspection"));
