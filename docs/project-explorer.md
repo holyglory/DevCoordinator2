@@ -19,6 +19,21 @@ visible while the worker inspects individual copies and contacts GitHub.
 You can read a new branch head during inspection. A missing cleanliness or
 remote observation is still unknown.
 
+Local copies can appear even when there are more than 4,096 branches.
+The worker supports up to 16,384 local branches per clone within 8 MiB of
+Git output. Each clone can list up to 4,096 worktrees within 1 MiB. GitHub
+has a separate limit of 4,096 branches per source. Only a complete remote
+list can mark other branches absent on GitHub, including local branches
+beyond the first 4,096.
+
+When the local branch and worktree counts together exceed 1,024, the worker
+compares two complete reads before publishing. It keeps the original job
+through a restart and allows one more read if the inventory changes. A
+repeated change, incomplete listing or exceeded limit leaves that clone's
+last verified inventory in place. Check the source error and use Retry
+once the cause is resolved. No branch or checkout needs to be removed to
+retry a transient failure.
+
 Each copy's storage limit applies to its own files and associated outputs.
 The worker checks the full owner, path and identity of the selected outputs.
 It also checks explicit external links and unbound nested outputs. A stale

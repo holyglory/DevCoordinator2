@@ -376,6 +376,13 @@ not contradict them.
   observations when the evidence conflicts. Keep one copy of each hold.
   For a repaired rollback pointer, require the matching locked Git record
   and both names of the exact private recovery file. Preserve every hold.
+- **REQ-PROJECT-05** (2026-12-19) Show registered local copies even when
+  their source has more than 4,096 branches. Support up to 16,384 local
+  branches within the complete Git read limit. Verify large inventories
+  across worker visits on the original job. Publish each source atomically,
+  retaining IDs, intent, holds and the last verified data on failure. Report
+  the specific limit reached. Only a complete listing can establish absence
+  in that clone or on its remote. Keep independent GitHub and worktree limits.
 
 ## Managed cleanup (REQ-CLEANUP)
 

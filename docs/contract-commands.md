@@ -593,6 +593,16 @@ heads with `project.status` or the scoped branch operations. Independently
 check the exact head, cleanliness and remote observation needed for your
 operation. An incomplete observation cannot establish cleanup eligibility.
 
+Large local inventories can remain in `inventory` across worker visits and
+restarts. Follow `last_progress_at` on the original job. The worker compares
+complete reads before advancing `inventories_processed` and retries one change
+automatically. Use `project.checkout.get` with the registered worktree ID
+after publication. Per clone the limits are 16,384 local branches within
+8 MiB and 4,096 worktrees within 1 MiB. Separate bounds apply to 4,096
+additional historical copies missing from Git and 4,096 deployment
+generations. The GitHub branch limit remains 4,096 per source. An incomplete
+list cannot mark unseen entries absent.
+
 Each inspection batch yields after at most 16 rows, sooner at the worker
 budget or after a row reaches the 500 ms slice. The usual Git status allowance
 is three seconds. A timeout can schedule one further attempt of up to six
