@@ -209,6 +209,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   of the next test. Cover a single slot, busy and idle hosts, urgent
   removals, checkout reviews, pressure, cancellation and shutdown. Preserve
   the original jobs and verify cleanup evidence independently of progress.
+- For direct execution, run a disposable worker and controller with private
+  fixture storage. Check recursive and exact results, a directory in place
+  of a file, safe siblings, old peers, review holds across restart and
+  digest-bound recovery. Never use a real remote destination for a test.
 - Before complete skill validation, run the Rust workspace checks and build the
   release `devcoordinator2`, `devcoordinator2-tooling`,
   `devcoordinator2-executor`, and `devcoordinator2-migrate-authority` binaries, including the tooling self-test fixture

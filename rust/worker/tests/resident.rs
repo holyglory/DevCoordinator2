@@ -42,9 +42,18 @@ fn job_binary() {
     getrandom::fill(&mut data).unwrap();
     fs::write("artifact/output", &data).unwrap();
     fs::write(root.join("expected"), data).unwrap();
-    #[cfg(unix)]
     if mode == "native" {
+        fs::write("summary", b"safe").unwrap();
+        fs::write("unrequested", b"private").unwrap();
+        fs::hard_link("unrequested", "linked-result").unwrap();
+        for dir in ["artifact/picture.png", "standalone.png"] {
+            fs::create_dir(dir).unwrap();
+            fs::write(Path::new(dir).join("child"), b"nested").unwrap();
+        }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("tracked.json"), "artifact/link").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, "redirect").unwrap();
     }
     if mode == "nonzero" {
         std::process::exit(7);
@@ -223,6 +232,8 @@ fn fixture(mode: &str) -> (TempDir, Job, Vec<u8>) {
         native: false,
         demand: Demand::default(),
         outputs: vec!["artifact".into()],
+        output_files: vec![],
+        hold_for_review: false,
         source_sha256: digest_file(&archive).unwrap(),
         source_bytes: bytes.len() as u64,
         reservation_seconds: 0,
@@ -258,7 +269,8 @@ fn verify(root: &Path, status: &Reply, bytes: &[u8]) -> serde_json::Value {
 
 #[test]
 fn disconnected_transfers_worker_restart_and_verified_cleanup() {
-    let (temp, job, bytes) = fixture("slow");
+    let (temp, mut job, bytes) = fixture("slow");
+    job.output_files.push("artifact/output".into());
     let root = temp.path();
     let (server, mut session) = start(root);
     let identity = session.call(Request::Health).health.unwrap().worker_id;
@@ -311,6 +323,7 @@ fn disconnected_transfers_worker_restart_and_verified_cleanup() {
     );
     let health = session.call(Request::Health).health.unwrap();
     assert_eq!(health.worker_id, identity);
+    assert!(health.exact_output_files);
     assert!(!health.accepting);
     assert_eq!(
         session
@@ -367,6 +380,14 @@ fn disconnected_transfers_worker_restart_and_verified_cleanup() {
     received.extend(resumed.read(&job, received.len() as u64));
     let report = verify(root, &status, &received);
     assert_eq!(report["exit_code"], 0);
+    assert!(
+        archive::outputs_complete(
+            fs::File::open(root.join("received")).unwrap(),
+            &job.outputs,
+            &job.output_files
+        )
+        .unwrap()
+    );
     let ack = Request::Ack {
         id: job.id.clone(),
         sha256: status.result_sha256,
@@ -429,6 +450,7 @@ fn device_reservation_local_priority_and_nonzero_process_evidence() {
     });
     job.id = "job-2".into();
     job.reservation_seconds = 1;
+    job.output_files.push("artifact/output".into());
     session.submit(&job, &bytes);
     let health = session.call(Request::Health).health.unwrap();
     assert!(health.queue[0].demand.disk_mb > 0);
@@ -444,21 +466,39 @@ fn device_reservation_local_priority_and_nonzero_process_evidence() {
     let report = verify(other.path(), &expired, &session.read(&job, 0));
     assert_eq!(report["failure"], "reservation_expired");
     assert_eq!(
+        report["incomplete_outputs"],
+        serde_json::json!(["artifact/output"])
+    );
+    assert!(
+        !archive::outputs_complete(
+            fs::File::open(other.path().join("received")).unwrap(),
+            &job.outputs,
+            &job.output_files
+        )
+        .unwrap()
+    );
+    assert_eq!(
         fs::read_to_string(root.join("starts")).unwrap(),
         "started\n"
     );
 }
 
 fn crafted(path: &str, kind: tar::EntryType) -> Vec<u8> {
+    crafted_members(&[(path, kind, b"")])
+}
+
+fn crafted_members(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
     use flate2::{Compression, write::GzEncoder};
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    let mut header = tar::Header::new_gnu();
-    header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
-    header.set_mode(0o644);
-    header.set_size(0);
-    header.set_entry_type(kind);
-    header.set_cksum();
-    tar.append(&header, std::io::empty()).unwrap();
+    for &(path, kind, bytes) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_mode(0o644);
+        header.set_size(bytes.len() as u64);
+        header.set_entry_type(kind);
+        header.set_cksum();
+        tar.append(&header, bytes).unwrap();
+    }
     tar.into_inner().unwrap().finish().unwrap()
 }
 
@@ -528,7 +568,47 @@ fn native_profile_and_rejected_outputs_keep_both_logs() {
     let root = temp.path();
     let (_server, mut session) = start(root);
     job.native = true;
+    for files in [
+        vec!["../unsafe"],
+        vec!["a", "a"],
+        vec!["artifact"],
+        vec!["a", "a/child"],
+        vec!["a/child", "a"],
+    ] {
+        let mut invalid = job.clone();
+        invalid.output_files = files.iter().map(|name| name.to_string()).collect();
+        assert_eq!(
+            session
+                .send(Request::Begin { job: invalid })
+                .error
+                .as_deref(),
+            Some("invalid_job"),
+            "{files:?}"
+        );
+    }
+    let mut invalid = job.clone();
+    invalid.output_files.push("a".into());
+    invalid.outputs.push("a/nested/child".into());
+    assert_eq!(
+        session
+            .send(Request::Begin { job: invalid })
+            .error
+            .as_deref(),
+        Some("invalid_job")
+    );
     job.outputs.push("missing".into());
+    job.output_files = vec![
+        "artifact/output".into(),
+        "artifact/picture.png".into(),
+        "summary".into(),
+        "absent.txt".into(),
+        "linked-result".into(),
+        "standalone.png".into(),
+        #[cfg(unix)]
+        "artifact/link".into(),
+        #[cfg(unix)]
+        "redirect/tracked.json".into(),
+    ];
     session.submit(&job, &bytes);
     let status = session.await_phase(&job, "failed");
     assert_eq!(status.exit_code, Some(0));
@@ -536,13 +616,42 @@ fn native_profile_and_rejected_outputs_keep_both_logs() {
     assert_eq!(report["failure"], "output_collection_failed");
     let unpacked = root.join("unpacked");
     assert!(!unpacked.join("outputs/artifact/link").exists());
+    assert!(!unpacked.join("outputs/redirect").exists());
     assert!(unpacked.join("outputs/artifact/output").is_file());
+    assert_eq!(fs::read(unpacked.join("outputs/summary")).unwrap(), b"safe");
+    // The recursive request may still collect descendants, but an exact
+    // declaration by itself must never enumerate an unexpected directory.
+    assert_eq!(
+        fs::read(unpacked.join("outputs/artifact/picture.png/child")).unwrap(),
+        b"nested"
+    );
+    assert!(!unpacked.join("outputs/standalone.png").exists());
+    assert!(!unpacked.join("outputs/linked-result").exists());
     assert!(!unpacked.join("outputs/missing").exists());
+    let incomplete = report["incomplete_outputs"].as_array().unwrap();
+    for name in [
+        "missing",
+        "absent.txt",
+        "linked-result",
+        "artifact/picture.png",
+        "standalone.png",
+        #[cfg(unix)]
+        "artifact/link",
+        #[cfg(unix)]
+        "redirect/tracked.json",
+    ] {
+        assert!(incomplete.contains(&serde_json::json!(name)), "{name}");
+    }
+    for name in ["summary", "artifact/output"] {
+        assert!(!incomplete.contains(&serde_json::json!(name)));
+    }
     assert!(
-        report["incomplete_outputs"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("missing"))
+        !archive::outputs_complete(
+            fs::File::open(root.join("received")).unwrap(),
+            &job.outputs,
+            &job.output_files
+        )
+        .unwrap()
     );
     assert!(
         fs::read_to_string(unpacked.join("stdout.log"))
@@ -554,6 +663,55 @@ fn native_profile_and_rejected_outputs_keep_both_logs() {
             .unwrap()
             .contains("retained standard error")
     );
+}
+
+#[test]
+fn exact_result_requires_an_unambiguous_regular_member_even_if_report_says_success() {
+    use tar::EntryType::{Directory, Regular, Symlink};
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("result.tar.gz");
+    let outputs = ["images".to_owned()];
+    let files = ["images/picture.png".to_owned()];
+    let check = |members: &[(&str, tar::EntryType)], report: &[u8], exact: &[String]| {
+        let mut entries = vec![
+            ("stdout.log", Regular, &b""[..]),
+            ("stderr.log", Regular, &b""[..]),
+            ("result.json", Regular, report),
+        ];
+        entries.extend(members.iter().map(|&(name, kind)| (name, kind, &b""[..])));
+        fs::write(&path, crafted_members(&entries)).unwrap();
+        archive::outputs_complete(fs::File::open(&path).unwrap(), &outputs, exact)
+    };
+    let ok = br#"{"started_at":1,"exit_code":0,"failure":null}"#;
+    let file = ("outputs/images/picture.png", Regular);
+    let sibling = ("outputs/images/picture.png.bak", Regular);
+    let child = ("outputs/images/picture.png/child", Regular);
+    let parent = ("outputs/images", Regular);
+    assert!(check(&[file, sibling], ok, &files).unwrap());
+    assert!(check(&[child], ok, &[]).unwrap());
+    for members in [
+        vec![child],
+        vec![sibling],
+        vec![file, sibling, file],
+        vec![file, child],
+        vec![child, file],
+        vec![parent, file],
+        vec![file, parent],
+    ] {
+        assert!(!check(&members, ok, &files).unwrap(), "{members:?}");
+    }
+    for invalid in [
+        (file.0, Directory),
+        (file.0, Symlink),
+        ("outputs/images/../picture.png", Regular),
+    ] {
+        assert!(check(&[invalid], ok, &files).is_err());
+    }
+    let not_started = br#"{"started_at":null,"failure":"spawn_failed"}"#;
+    assert!(check(&[], not_started, &[]).unwrap());
+    assert!(!check(&[], not_started, &files).unwrap());
+    // A staged file cannot be evidence of a command that never launched.
+    assert!(!check(&[file], not_started, &files).unwrap());
 }
 
 #[test]

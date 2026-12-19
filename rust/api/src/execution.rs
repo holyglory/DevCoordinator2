@@ -130,6 +130,10 @@ impl Default for ReservationContract {
 #[serde(deny_unknown_fields)]
 pub struct OutputContract {
     pub required_files: Vec<String>,
+    #[serde(default)]
+    pub output_files: String,
+    #[serde(default)]
+    pub hold_for_review: String,
     pub declared_output_prefix: String,
     pub result_bundle: String,
     pub logs_preserved_on_collection_failure: bool,
@@ -148,6 +152,8 @@ impl Default for OutputContract {
                 "result.json".into(),
             ],
             declared_output_prefix: "outputs/".into(),
+            output_files: "Use output_files for exact regular files on hosts advertising health.exact_output_files. A descendant can satisfy outputs but never output_files.".into(),
+            hold_for_review: "Set hold_for_review to retain a verified bundle in review_pending until execution.release with its exact id and result_sha256. Incomplete results always require recovery.".into(),
             result_bundle: "result.tar.gz".into(),
             logs_preserved_on_collection_failure: true,
             incomplete_outputs: "outputs_incomplete holds the workspace when declared files cannot be verified or an older launch_failed report leaves the start uncertain. Inspect execution.result, check for existing work before retrying, recover files via SSH and only then call execution.release with id and result_sha256.".into(),
@@ -214,6 +220,12 @@ pub struct Submit {
     pub command: Vec<String>,
     #[serde(default)]
     pub outputs: Vec<String>,
+    /// Literal relative regular files. Requires health.exact_output_files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<String>,
+    /// Keep a complete workspace until a digest-bound execution.release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_for_review: bool,
     /// Relative regular files. Omit for all currently present tracked files.
     #[serde(default)]
     pub inputs: Vec<String>,
@@ -234,7 +246,7 @@ pub struct Submit {
 pub struct Reference {
     pub id: String,
 }
-/// Only after recovering anything needed outside the incomplete archive.
+/// Only after reviewing the verified bundle and recovering any missing files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Release {

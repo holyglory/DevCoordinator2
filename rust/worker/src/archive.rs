@@ -2,6 +2,7 @@
 //! general-purpose unpacker: links, special files and ownership have no place
 //! in a source snapshot or an exported result.
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -37,6 +38,22 @@ pub fn valid_relative(path: &str) -> bool {
                 )
             })
     })
+}
+
+fn ancestors(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('/').map(move |(i, _)| &name[..i])
+}
+
+/// A recursive declaration may cover an exact file. A regular file can
+/// neither be a directory for another declaration nor be declared twice.
+pub fn valid_outputs(outputs: &[String], output_files: &[String]) -> bool {
+    let exact: BTreeSet<_> = output_files.iter().map(String::as_str).collect();
+    exact.len() == output_files.len()
+        && outputs.iter().all(|name| !exact.contains(name.as_str()))
+        && outputs.iter().chain(output_files).all(|name| {
+            valid_relative(name)
+                && (exact.is_empty() || !ancestors(name).any(|p| exact.contains(p)))
+        })
 }
 
 fn invalid() -> io::Error {
@@ -127,6 +144,12 @@ fn file_at(root: &Path, path: &str, create: Option<bool>) -> io::Result<File> {
     if !meta.is_file() || is_link(&meta) {
         return Err(invalid());
     }
+    // Check the open handle, including on filesystems where a hard link
+    // looks like a normal file in a directory listing.
+    #[cfg(windows)]
+    if winapi_util::file::information(&file)?.number_of_links() != 1 {
+        return Err(invalid());
+    }
     Ok(file)
 }
 
@@ -186,7 +209,7 @@ fn unpack_with_budget(archive: &Path, destination: &Path, mut budget: u64) -> io
 }
 
 /// The worker and the receiving controller must agree on the only reports
-/// that can legitimately omit declared files.
+/// that can legitimately omit recursive outputs. Exact files remain required.
 pub fn confirmed_non_start(failure: Option<&str>) -> bool {
     matches!(
         failure,
@@ -196,8 +219,17 @@ pub fn confirmed_non_start(failure: Option<&str>) -> bool {
 
 /// Check the declared result without unpacking another copy. Older workers
 /// can return a valid gzip containing only logs on output collection failure.
-pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
-    let mut pending: std::collections::BTreeSet<_> = outputs.iter().map(String::as_str).collect();
+pub fn outputs_complete(
+    file: File,
+    outputs: &[String],
+    output_files: &[String],
+) -> io::Result<bool> {
+    if !output_files.is_empty() && !valid_outputs(outputs, output_files) {
+        return Ok(false);
+    }
+    let mut pending: BTreeSet<_> = outputs.iter().map(String::as_str).collect();
+    let mut members = BTreeSet::new();
+    let mut duplicate = false;
     let mut execution = None;
     let mut logs = [false; 2];
     visit(file, |name, _, size, reader| {
@@ -208,13 +240,13 @@ pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
                 execution = Some(serde_json::from_reader::<_, serde_json::Value>(reader)?);
             }
             _ => {
-                let mut path = name.strip_prefix("outputs/").ok_or_else(invalid)?;
-                loop {
-                    pending.remove(path);
-                    let Some((parent, _)) = path.rsplit_once('/') else {
-                        break;
-                    };
-                    path = parent;
+                let path = name.strip_prefix("outputs/").ok_or_else(invalid)?;
+                if !output_files.is_empty() && !members.insert(path.to_owned()) {
+                    duplicate = true;
+                }
+                pending.remove(path);
+                for parent in ancestors(path) {
+                    pending.remove(parent);
                 }
             }
         }
@@ -223,6 +255,16 @@ pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
     let execution = execution.ok_or_else(invalid)?;
     if logs != [true, true] || !execution.is_object() {
         return Err(invalid());
+    }
+    // visit accepts only regular members. An exact job must have an
+    // unambiguous file tree, regardless of member order or worker status.
+    if duplicate
+        || output_files.iter().any(|name| !members.contains(name))
+        || members
+            .iter()
+            .any(|name| ancestors(name).any(|p| members.contains(p)))
+    {
+        return Ok(false);
     }
     let failure = execution["failure"].as_str();
     // Older launch_failed reports conflate a failed spawn with lost metadata
@@ -237,7 +279,9 @@ pub fn outputs_complete(file: File, outputs: &[String]) -> io::Result<bool> {
         return Ok(false);
     }
     match execution.get("started_at") {
-        Some(serde_json::Value::Null) => Ok(confirmed_non_start(failure)),
+        Some(serde_json::Value::Null) => {
+            Ok(output_files.is_empty() && confirmed_non_start(failure))
+        }
         Some(time) if time.is_u64() => Ok(pending.is_empty() && !confirmed_non_start(failure)),
         _ => Ok(false),
     }

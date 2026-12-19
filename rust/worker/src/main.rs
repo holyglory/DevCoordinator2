@@ -31,6 +31,7 @@ impl Service {
             health: Health {
                 coordinator,
                 version: VERSION,
+                exact_output_files: true,
                 worker_id: store.worker_id().to_owned(),
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),

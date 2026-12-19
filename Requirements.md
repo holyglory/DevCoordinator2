@@ -284,6 +284,18 @@ not contradict them.
   Ordinary local work keeps its existing limits. Show the location, waiting
   reason, queue position and live wait separately from process time.
 
+## Direct execution (REQ-EXECUTION)
+
+- **REQ-EXECUTION-OUTPUTS** (2026-12-19) A submitter can require exact
+  regular files separately from recursive outputs and request review before
+  cleanup. Check worker support at submission and on connection. Keep existing
+  submissions, keys and recursive semantics. Never silently widen a request.
+  The receiving controller independently checks the downloaded bundle and
+  retains the workspace on missing, unsafe or ambiguous evidence. Keep review
+  and recovery holds through restarts until the submitting account authorizes
+  release of that job and digest. Require a verified durable local copy at
+  acknowledgement, including after a lost file or interrupted transfer.
+
 ## Repository messages (REQ-MESSAGE)
 
 - **REQ-MESSAGE-01** (2026-12-18) Let an authorized agent reach every pending

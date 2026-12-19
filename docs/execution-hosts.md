@@ -100,7 +100,8 @@ For a build whose sources are tracked, an example request is
   stdout and stderr logs. The worker provides neither a live bidirectional
   pipe nor reverse loopback forwarding. Keep an approved interactive
   browser controller on its existing transport when it needs these features.
-- Specify relative `outputs` to collect additional evidence. The result also
+- Specify relative `outputs` for recursive collection and `output_files`
+  for required regular files. Choose the scope before starting. The result also
   contains `stdout.log`, `stderr.log` and `result.json`. Commands that fail
   still produce evidence. Retrying the same key returns the existing job
   without taking a different snapshot. Use a new key for a new run.
@@ -180,13 +181,48 @@ submitting account can call `execution.release` with the job's `id` and
 exact `result_sha256`. That authorizes deletion of the remaining workspace.
 The origin rechecks its durable local copy before acknowledgement.
 
-**Check the output contract before submitting.** Each `outputs` entry accepts
-a regular file or a directory tree. An empty directory contributes no files.
-If you declare `evidence/picture.png`, a file at
-`evidence/picture.png/child` can satisfy the declaration. Direct execution
-has no exact-file option or switch to wait for a client's review before
-cleanup. If a particular regular file must be verified before release, keep
-using a workflow that checks that exact file and controls the acknowledgement.
+**Choose how the origin checks each result before submitting.** Check
+`execution.list` for the controller's `contract.outputs` and the selected
+host's `health.exact_output_files`. For example, add these fields to the
+submission to require a specific picture, collect the rest of the evidence
+tree and inspect the bundle before cleanup.
+
+```json
+{
+  "outputs": ["evidence"],
+  "output_files": ["evidence/picture.png", "summary.json"],
+  "hold_for_review": true
+}
+```
+
+Each `outputs` entry accepts a regular file or a tree with at least one file.
+A file named `evidence/picture.png/child` can satisfy a recursive request for
+`evidence/picture.png`. It cannot satisfy `output_files`. Each exact path must
+be unique and relative. It may sit below a recursive declaration. Do not list
+the same path in both fields or request anything below an exact file. The
+worker collects safe siblings even when a required file is missing, linked
+or a directory. A job that never launched cannot supply an exact output,
+even if a staged input has the same name. The origin checks the regular files
+against the saved request before acknowledging. It holds ambiguous bundles, including
+duplicate entries or a file with children, for recovery.
+
+An exact submission needs a worker advertising `exact_output_files: true`.
+If that capability is absent at submission, upgrade the worker and retry
+the same request. If the destination changes after submission, the existing
+job waits for a compatible worker and continues automatically. Do not submit a
+second job. A controller supporting `hold_for_review` can keep an ordinary
+recursive result from an older worker for manual inspection. Choose this
+only when collecting the entire tree is authorized. Otherwise use an approved
+transfer that verifies the exact file.
+
+Normally the origin acknowledges a complete result automatically.
+`hold_for_review` keeps a complete result in `review_pending` across restarts.
+Download the archive, check its contents, then use `execution.release` with
+the job's `id` and verified `result_sha256` when authorized. Missing evidence
+still takes precedence as `outputs_incomplete`. Both states preserve the
+workspace. The origin must have a durable copy matching the digest even
+after manual release. If the copy was lost, it retrieves the same bundle
+again before acknowledging. Follow the original job until `released`.
 
 Upgrade each submitting controller first. It decides when to acknowledge a
 download. An older controller can release a result with an unknown start

@@ -204,10 +204,7 @@ fn validate(job: &Job) -> io::Result<()> {
         .any(|s| s.trim().is_empty() || s.len() > 512 || s.chars().any(char::is_control))
         || job.command.first().is_none_or(String::is_empty)
         || job.command.iter().any(|arg| arg.contains('\0'))
-        || job
-            .outputs
-            .iter()
-            .any(|path| !archive::valid_relative(path))
+        || !archive::valid_outputs(&job.outputs, &job.output_files)
         || job.source_bytes == 0
         || job.source_sha256.len() != 64
         || !job.source_sha256.bytes().all(|b| b.is_ascii_hexdigit())
