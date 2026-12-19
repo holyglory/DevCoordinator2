@@ -35,7 +35,8 @@ pub const MAX_DIAGNOSTIC_PATH_BYTES: usize = 512;
 pub const MAX_DIAGNOSTIC_LOG_REFS: usize = 16;
 pub const MAX_RETAINED_ARTIFACTS: usize = 8;
 pub const MAX_RETAINED_ARTIFACT_FILES: usize = 4096;
-pub const MAX_RETAINED_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_RETAINED_ARTIFACT_BYTES: u64 = MAX_RETAINED_ARTIFACT_TOTAL_BYTES;
+pub const MAX_TEST_NAME_BYTES: usize = 64;
 pub const MAX_RETAINED_ARTIFACT_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_RETAINED_ARTIFACT_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -393,7 +394,11 @@ impl CoordinatorDiagnosticReport {
         expected_phase: LogPhase,
     ) -> Result<(), ContractError> {
         validate_identity("coordinator diagnostic run_id", &self.run_id, 128)?;
-        validate_name("coordinator diagnostic check", &self.check, 64)?;
+        validate_name(
+            "coordinator diagnostic check",
+            &self.check,
+            MAX_TEST_NAME_BYTES,
+        )?;
         if self.run_id != expected_run_id
             || self.check != expected_check
             || self.case.as_deref() != expected_case
@@ -505,7 +510,7 @@ impl LogRef {
                         "check and discovery log references require a check",
                     ));
                 };
-                validate_name("log check", check, 64)?;
+                validate_name("log check", check, MAX_TEST_NAME_BYTES)?;
                 if self.case.is_some() {
                     return Err(ContractError::new(
                         "only case log references may name a case",
@@ -519,7 +524,7 @@ impl LogRef {
                 let Some(case) = &self.case else {
                     return Err(ContractError::new("case log references require a case"));
                 };
-                validate_name("log check", check, 64)?;
+                validate_name("log check", check, MAX_TEST_NAME_BYTES)?;
                 validate_case_id(case)?;
             }
         }
@@ -670,6 +675,8 @@ pub struct ArtifactReceipt {
 #[serde(deny_unknown_fields)]
 pub struct RetainedArtifactSpec {
     pub name: String,
+    /// An omitted path requests a new executor-owned output for this run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     pub max_bytes: u64,
 }
@@ -837,7 +844,7 @@ impl ExecutionPlan {
                 "fixture program must be an absolute bounded executable path",
             ));
         }
-        validate_name("test", &self.test, 32)?;
+        validate_name("test", &self.test, MAX_TEST_NAME_BYTES)?;
         validate_digest("source_digest", &self.source_digest)?;
         validate_digest("config_digest", &self.config_digest)?;
         if self.checks.is_empty() {
@@ -1188,7 +1195,7 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
         ));
     }
     if let Some(name) = &check.source_name {
-        validate_name("source check", name, 64)?;
+        validate_name("source check", name, MAX_TEST_NAME_BYTES)?;
     }
     if let Some(label) = &check.display_name {
         validate_diagnostic_name("check display name", label)?;
@@ -1210,7 +1217,7 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
             "expected exit code requires failure qualification and must be in 0..125",
         ));
     }
-    validate_name("check", &check.name, 64)?;
+    validate_name("check", &check.name, MAX_TEST_NAME_BYTES)?;
     if check.resources.len() > 32 {
         return Err(ContractError::new(format!(
             "check {:?} declares more than 32 resource claims",
@@ -1324,7 +1331,11 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
     }
     let mut consumes = BTreeSet::new();
     for consumed in &check.consumes {
-        validate_name("consumed artifact check", &consumed.check, 64)?;
+        validate_name(
+            "consumed artifact check",
+            &consumed.check,
+            MAX_TEST_NAME_BYTES,
+        )?;
         validate_relative_path("consumed artifact", &consumed.path)?;
         if !consumes.insert((consumed.check.as_str(), consumed.path.as_str())) {
             return Err(ContractError::new(format!(
@@ -1373,7 +1384,7 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
         )));
     }
     if let Some(target) = &check.qualification_of {
-        validate_name("qualification target", target, 64)?;
+        validate_name("qualification target", target, MAX_TEST_NAME_BYTES)?;
     }
     if check.retained_artifacts.len() > MAX_RETAINED_ARTIFACTS {
         return Err(ContractError::new(format!(
@@ -1397,8 +1408,10 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
     let mut retained_paths = BTreeSet::new();
     let mut retained_total = 0_u64;
     for artifact in &check.retained_artifacts {
-        validate_name("retained artifact", &artifact.name, 64)?;
-        validate_relative_path("retained artifact", &artifact.path)?;
+        validate_name("retained artifact", &artifact.name, MAX_TEST_NAME_BYTES)?;
+        if !artifact.path.is_empty() {
+            validate_relative_path("retained artifact", &artifact.path)?;
+        }
         if artifact.path.len() > 256 || artifact.path.chars().any(char::is_control) {
             return Err(ContractError::new(format!(
                 "check {:?} retained artifact path exceeds its safe bound",
@@ -1430,7 +1443,7 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
                 check.name
             )));
         }
-        if !retained_paths.insert(artifact.path.as_str()) {
+        if !artifact.path.is_empty() && !retained_paths.insert(artifact.path.as_str()) {
             return Err(ContractError::new(format!(
                 "check {:?} repeats a retained artifact path",
                 check.name
@@ -1445,7 +1458,9 @@ fn validate_check(check: &CheckPlan) -> Result<(), ContractError> {
     }
     for left in &check.retained_artifacts {
         for right in &check.retained_artifacts {
-            if left.name != right.name && Path::new(&right.path).starts_with(Path::new(&left.path))
+            if left.name != right.name
+                && !left.path.is_empty()
+                && Path::new(&right.path).starts_with(Path::new(&left.path))
             {
                 return Err(ContractError::new(format!(
                     "check {:?} retained artifact paths overlap",
@@ -1563,12 +1578,21 @@ fn validate_command(check: &str, command: &[String]) -> Result<(), ContractError
     Ok(())
 }
 
-fn validate_name(kind: &str, value: &str, maximum: usize) -> Result<(), ContractError> {
-    let valid = !value.is_empty()
+/// Tests, checks and named artifacts share one path-safe grammar.
+pub fn valid_test_name(value: &str) -> bool {
+    normalized_name(value, MAX_TEST_NAME_BYTES)
+}
+
+fn normalized_name(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
         && value.len() <= maximum
         && value.bytes().enumerate().all(|(index, byte)| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || (index > 0 && byte == b'-')
-        });
+        })
+}
+
+fn validate_name(kind: &str, value: &str, maximum: usize) -> Result<(), ContractError> {
+    let valid = normalized_name(value, maximum);
     if !valid {
         return Err(ContractError::new(format!(
             "{kind} {value:?} is not a normalized lower-case name"
@@ -1937,7 +1961,7 @@ pub struct FailureIndexEntry {
 impl FailureIndexEntry {
     pub fn validate(&self) -> Result<(), ContractError> {
         if let Some(check) = &self.check {
-            validate_name("diagnostic check", check, 64)?;
+            validate_name("diagnostic check", check, MAX_TEST_NAME_BYTES)?;
         }
         if let Some(case) = &self.case {
             if self.check.is_none() {
@@ -2039,7 +2063,7 @@ impl ExecutionReport {
 
     pub fn validate(&self) -> Result<(), ContractError> {
         validate_identity("report run_id", &self.run_id, 128)?;
-        validate_name("report test", &self.test, 32)?;
+        validate_name("report test", &self.test, MAX_TEST_NAME_BYTES)?;
         validate_digest("report source_digest", &self.source_digest)?;
         validate_digest("report config_digest", &self.config_digest)?;
         if !self.duration_seconds.is_finite() || self.duration_seconds < 0.0 {
@@ -2086,7 +2110,7 @@ impl ExecutionReport {
             ));
         }
         for check in &self.selection {
-            validate_name("report selection", check, 64)?;
+            validate_name("report selection", check, MAX_TEST_NAME_BYTES)?;
         }
         if self.status == RunStatus::Running && self.finished_at.is_some() {
             return Err(ContractError::new("running report cannot have finished_at"));
@@ -2312,7 +2336,7 @@ fn validate_report_check(run_id: &str, check: &CheckReport) -> Result<(), Contra
             return Err(ContractError::new("check phase duration is invalid"));
         }
     }
-    validate_name("report check", &check.name, 64)?;
+    validate_name("report check", &check.name, MAX_TEST_NAME_BYTES)?;
     if check.failed_diagnostics > 0 && check.status.is_success() {
         return Err(ContractError::new(
             "successful check cannot contain failed diagnostics",
@@ -2364,8 +2388,21 @@ fn validate_report_check(run_id: &str, check: &CheckReport) -> Result<(), Contra
         }
     }
     let mut retained_names = BTreeSet::new();
+    let mut retained_bytes = 0u64;
     for artifact in &check.retained_artifacts {
-        validate_name("report retained artifact", &artifact.name, 64)?;
+        retained_bytes = retained_bytes.saturating_add(artifact.size);
+        if artifact.files as usize > MAX_RETAINED_ARTIFACT_FILES
+            || retained_bytes > MAX_RETAINED_ARTIFACT_TOTAL_BYTES
+        {
+            return Err(ContractError::new(
+                "retained artifact receipts exceed check limits",
+            ));
+        }
+        validate_name(
+            "report retained artifact",
+            &artifact.name,
+            MAX_TEST_NAME_BYTES,
+        )?;
         validate_digest("report retained artifact sha256", &artifact.sha256)?;
         if artifact.files == 0 || !retained_names.insert(artifact.name.as_str()) {
             return Err(ContractError::new(
@@ -2543,7 +2580,7 @@ impl DiagnosticEvent {
         expected_phase: LogPhase,
     ) -> Result<(), ContractError> {
         validate_identity("diagnostic run_id", &self.run_id, 128)?;
-        validate_name("diagnostic check", &self.check, 64)?;
+        validate_name("diagnostic check", &self.check, MAX_TEST_NAME_BYTES)?;
         if self.run_id != expected_run_id
             || self.check != expected_check
             || self.case.as_deref() != expected_case

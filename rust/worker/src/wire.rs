@@ -12,6 +12,17 @@ pub struct Demand {
     pub exclusive: Vec<String>,
     pub quiet: bool,
 }
+/// A reviewed controller operates the destination over its own existing
+/// transport. No command, input payload, or job workspace is created here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportClaim {
+    pub id: String,
+    pub origin: String,
+    pub project: String,
+    pub title: String,
+    pub demand: Demand,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
@@ -60,6 +71,8 @@ pub struct Health {
     /// This worker enforces exact regular-file declarations before packing.
     #[serde(default)]
     pub exact_output_files: bool,
+    #[serde(default)]
+    pub transport_claims: bool,
     pub os: String,
     pub arch: String,
     pub coordinator: bool,
@@ -74,6 +87,17 @@ pub struct Health {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Health,
+    Transport {
+        claim: TransportClaim,
+    },
+    ActivateTransport {
+        id: String,
+        origin: String,
+    },
+    ReleaseTransport {
+        id: String,
+        origin: String,
+    },
     Pause {
         paused: bool,
     },

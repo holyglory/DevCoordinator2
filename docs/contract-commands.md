@@ -368,15 +368,19 @@ role or digest as a request field. A remote Console identity cannot perform
 a local preview. Correct an invalid or ineligible selection before previewing
 again. Use an ordinary managed start for local work.
 
-An input in `consumes` rules out remote wrapper admission. A sealed artifact
-read just for hashing and transmission still belongs in ordinary
-`test.start`. Keep the dependency declared. A separate retrieval-only check
-can be reviewed independently. A server in `execution.list` supplies neither
-an approval nor a numeric wrapper host.
+An input in `consumes` rules out legacy wrapper admission. Keep the dependency
+declared, even when only hashing or transmitting a sealed packet. A dedicated
+[pinned transport](instance-configuration.md#pinned-transports) may consume
+declared inputs. Its preview also returns `transport` with the role, local
+estimates, input and dependency counts, quiet flag and count of exclusive
+resources. Its source and configuration digests cover the program,
+dependencies and transport permissions. Unrelated source edits do not
+invalidate this approval. A server in `execution.list` supplies neither an
+approval nor a numeric wrapper host.
 
 Only the separate [instance policy](instance-configuration.md#remote-test-coordination)
-can authorize that exact binding. A different source, checkout, command,
-selection or effective configuration needs a fresh review. Treat the response
+can authorize that exact binding. For legacy wrappers a different source,
+checkout, command, selection or effective configuration needs a fresh review. Treat the response
 as private administrative data. Keep it out of repository files and logs.
 
 ## test.capacity.get | test.capacity.set
@@ -409,7 +413,9 @@ after two readings below 95% for both CPU and memory.
 
 While a run with approved remote work is registered, the optional `remote`
 object reports `execution_limit` (2), `collection_limit` (1), `executing`,
-`collecting`, `waiting_for_execution` and `waiting_for_collection`. Overall
+`collecting`, `waiting_for_execution` and `waiting_for_collection` for legacy
+wrappers. Its optional `transports` field reports `active`, `waiting`,
+`local_millicores` and `local_memory_mb` for pinned transports. Overall
 `active` and `waiting` include remote work. A full local Auto budget can
 coexist with approved remote work. The administrator maximum and pressure
 pauses apply across all three kinds of work.
@@ -445,6 +451,16 @@ Every content row carries one-based line numbers and zero-based byte offsets.
 `next_cursor` continues without rereading; a changed or expired target returns
 `cursor_stale` or `log_expired`. Returned text is explicitly untrusted test
 output.
+
+## test.scratch.hold
+
+Pass a registered checkout's absolute `path`, its exact terminal `run_id` and
+`until_ms` in Unix milliseconds within the next 24 hours. A failed, timed-out,
+cancelled or interrupted current run can be protected while investigating.
+New tests in that checkout must wait or use another checkout. The response
+reports `held` and the deadline. To release early, send the same path and
+run with `until_ms: 0`. Releasing permits normal cleanup and leaves the files
+in place. A different run cannot inherit the hold.
 
 ## test.scratch.retention.retire_aged
 
@@ -518,16 +534,13 @@ pages with `manifest_sha256`. Results contain only declared artifact names and
 relative file names, sizes, counts, and SHA-256 values—never a private source or
 storage path.
 
-Read `run_complete` and `run_status` with the selected check's verdict. The
-run and check on the manifest identify the snapshot. Its fixed directory may
-include unchanged files from an earlier run. An ordinary failure can preserve
-diagnostics without providing reusable outputs. A zero exit can leave all
-the old bytes in place. To verify who wrote a file, use a run-specific child.
-For example, have the producer write `run_id` from `DEVCOORDINATOR_RUN_ID`
-and `check` from `DEVCOORDINATOR_CHECK_NAME` into its receipt. Compare those
-values with the requested IDs. Reject missing or mismatched producer evidence
-and retain the original run verdict. Check the required source, tier and proof
-independently before giving release credit.
+Verify `run_complete`, `run_status` and the selected check's verdict. An
+ordinary failure can preserve diagnostics. For fresh evidence omit `path`
+and write to `DEVCOORDINATOR_OUTPUT_DIR` or to the named directories under
+`DEVCOORDINATOR_OUTPUT_ROOT`. Fixed paths exclude unchanged files. Historical
+snapshots may still contain older files. Verify the producer's embedded
+`DEVCOORDINATOR_RUN_ID` and `DEVCOORDINATOR_CHECK_NAME` plus source, tier and
+proof before relying on a receipt.
 
 `file` additionally requires `artifact`, relative `file`, and
 `manifest_sha256`; `offset` and `max_bytes` select at most 180 KiB. The daemon
@@ -604,6 +617,9 @@ absent on older records and does not apply to commit or retirement jobs.
 | `phase` | Next stage, one of `inventory`, `checkouts`, `retry`, `github_branches`, `github_pull_requests` or `complete`. Check the job state for success. |
 | `repositories_total` | Number of authorized physical repositories in the request. |
 | `inventories_processed` | Sources with a completed inventory attempt, including unavailable repositories. Excludes a pending comparison or retry. |
+| `local_branch_pages` | Published pages of up to 256 local branches, counted once per successful inventory. |
+| `remote_branch_pages` | Accepted GitHub pages, including pages read again for consistency. |
+| `failures`, `further_failures` | Up to 32 failures with stage, safe reason and applicable repository, physical clone and worktree IDs, plus the number omitted. |
 | `checkouts_processed` | Inspections completed since progress recording began, including held and missing copies. |
 | `inspection_retries` | Deferred follow-up checks scheduled on this job. |
 | `incomplete` | At least one failure has been confirmed. A false value during execution does not guarantee success. |
@@ -618,11 +634,20 @@ Large local inventories can remain in `inventory` across worker visits and
 restarts. Follow `last_progress_at` on the original job. The worker compares
 complete reads before advancing `inventories_processed` and retries one change
 automatically. Use `project.checkout.get` with the registered worktree ID
-after publication. Per clone the limits are 16,384 local branches within
-8 MiB and 4,096 worktrees within 1 MiB. Separate bounds apply to 4,096
-additional historical copies missing from Git and 4,096 deployment
-generations. The GitHub branch limit remains 4,096 per source. An incomplete
-list cannot mark unseen entries absent.
+after publication. Per clone the Git output limits are 8 MiB of branches and
+1 MiB of worktrees, with separate bounds of 4,096 additional historical
+copies missing from Git and 4,096 deployment generations. GitHub branch
+names and heads have an independent 8 MiB budget per pass. The worker
+requests up to 100 names at a time and verifies multi-page inventories
+again before publishing. Failed listings cannot establish absence.
+
+Match `inventory_revision` across `project.status`, `project.branch.list`
+and `project.checkout.list`. Follow a page's `next_cursor` in the same list
+and preserve the filters. On `configuration_conflict` discard collected
+pages and restart without a cursor. Edit requests still use `revision`.
+Inspect `refresh_progress.failures` before using partial results. A failed
+local listing preserves the previous data and holds removal on that clone
+until the worker obtains a complete listing.
 
 A local branch or worktree listing timeout defers one check per clone on
 the same job. `phase` becomes `retry` and `inspection_retries` increases by
@@ -1194,7 +1219,8 @@ issue commands. The existing `/start` and `/stop` commands manage links.
 An administrator may explicitly send text to another bot-accessible chat
 with `agent.runtime.telegram.send` without granting it command privileges.
 
-The agent reviews subscribed events before delivery. Repeated test failures
+The installation agent receives diagnostic events even without a Telegram
+subscription. Filters continue to apply. Repeated test failures
 can share one explanation. The agent can keep routine checks quiet. Full
 release or pre-merge failures and important operational notices still
 reach subscribers. A plain-language fallback covers an unavailable agent.
@@ -1205,7 +1231,64 @@ which events it may act on and which results to report. After an interrupted
 turn, verify the effects before resending. The daemon never automatically
 repeats an instruction that could already have changed the host.
 
-Events: deployment apply/failure/rollback/start/stop/restart/remove,
+### Reading the Telegram agent inbox during a turn
+
+The provider gets the incoming item automatically when idle. One provider
+turn runs at a time. While busy the same agent can use
+`devcoordinator2 agent-inbox` to see additional unread messages, diagnostics
+and invited Agent hub deliveries. Use `--params-file -` to pass JSON on
+standard input. This private CLI uses a local socket bound to that turn
+and the configured execution account. No bot token or provider credentials
+are needed. The channel closes when the provider exits.
+
+Listing leaves everything unread. Follow non-null `after_message`,
+`after_diagnostic` and `after_hub` cursors with `{"op":"list"}` and the
+returned fields. Omit unused cursor fields. For example, to read item 12
+and acknowledge it with a private reply, the agent can run these calls.
+
+```sh
+devcoordinator2 agent-inbox --params-file - <<'JSON'
+{"op":"open","id":12}
+JSON
+devcoordinator2 agent-inbox --params-file - <<'JSON'
+{"op":"act","id":12,"action":{"mark_read":true,"reply":"I’ll check the build."}}
+JSON
+```
+
+- Open gives the exact message, context and downloaded media until the
+  item is marked read or the turn ends.
+  Only acknowledge an item after reading it. Unacknowledged items go to the
+  agent normally when it becomes idle. The current message is already
+  claimed. Omit its ID in `act`. The provider can return `NO_REPLY` to
+  finish quietly. An explicit reply through the tool also suppresses the
+  automatic final response.
+- Add `"forward":true` to an action to send the user's exact words to the
+  publishing Codex chat or the invited room verified from Telegram Reply.
+  For a design, optional `select` is an array of displayed positions.
+  `media_summary` may describe the attached media when forwarding a design.
+  The service validates the chosen action and the target. It never interprets
+  the sender’s words as a command to forward or select.
+- A forwarding action waits up to two seconds for a design receipt.
+  `{"op":"receipt"}` checks again. Include `id` to check a different
+  design message handled during this turn. A queued send has
+  yet to reach the sender process. A send awaiting confirmation may already
+  have arrived. Accepted means the exact Codex chat received the message.
+  Posted means a room message was recorded. Neither result proves completion.
+- `{"op":"diagnostic","id":1,"version":"value from list"}` acknowledges
+  the facts the agent saw. Read the updated item if a test group changed.
+  Add `"decision":{"decision":"notify","summary":"…","next_step":"…"}`
+  to provide subscribers with an explanation. Essential alerts retain their
+  original authorized destinations and fallback deadlines. A fallback send
+  leaves the diagnostic available to the installation agent until read.
+- `{"op":"hub","id":"delivery id","forward":true}` forwards an invited
+  room delivery to authorized owner chats. Use false to acknowledge it
+  without sending it. If the current room message is still open, the agent's
+  final text goes to the same administrators. `NO_REPLY` marks it read
+  quietly. Each delivery retains its own room binding.
+
+### Subscriber events
+
+Events include deployment apply/failure/rollback/start/stop/restart/remove,
 component failure, preview expiry, test failure/timeout/supersession/
 interruption (successful tests are silent), alert open/recover, new
 unmanaged/orphaned container, daemon start, bug open/close, user and grant

@@ -233,16 +233,16 @@ fn deliver(db: &Database, source: &CodexUsageSource, item: &Pending) -> Result<(
     Ok(())
 }
 
-fn step(db: &Database, sources: &[CodexUsageSource]) -> Result<bool, DatabaseError> {
+fn step(db: &Database, sources: &[CodexUsageSource]) -> Result<Option<i64>, DatabaseError> {
     let Some(item) = claim(db)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if authorized_body(db, item.id, false)?.is_none() {
-        return Ok(true);
+        return Ok(Some(item.id));
     }
     let Some(source) = sources.iter().find(|s| s.uid == item.uid) else {
         tracing::warn!("Sketch reply awaiting the publisher's configured Codex connection");
-        return Ok(true);
+        return Ok(Some(item.id));
     };
     if deliver(db, source, &item).is_ok() {
         db.transaction(|tx| {
@@ -252,13 +252,14 @@ fn step(db: &Database, sources: &[CodexUsageSource]) -> Result<bool, DatabaseErr
     } else {
         tracing::warn!("Sketch reply pending, will retry the same Codex conversation");
     }
-    Ok(true)
+    Ok(Some(item.id))
 }
 
 pub async fn run(
     db: Database,
     sources: Vec<CodexUsageSource>,
     signal: std::sync::Arc<tokio::sync::Notify>,
+    receipts: tokio::sync::broadcast::Sender<i64>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let sources = std::sync::Arc::new(sources);
@@ -266,8 +267,11 @@ pub async fn run(
         let db = db.clone();
         let sources = sources.clone();
         match tokio::task::spawn_blocking(move || step(&db, &sources)).await {
-            Ok(Ok(true)) => continue,
-            Ok(Ok(false)) => {}
+            Ok(Ok(Some(id))) => {
+                let _ = receipts.send(id);
+                continue;
+            }
+            Ok(Ok(None)) => {}
             _ => tracing::warn!("Could not check pending design replies"),
         }
         tokio::select! {

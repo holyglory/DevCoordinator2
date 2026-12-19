@@ -84,12 +84,40 @@ async fn measure_review(
             .unwrap()
             .unwrap();
             competing_latency = Some(requested.elapsed());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while capacity.snapshot().unwrap().waiting == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
             let during = fixture
                 .service
                 .checkout_remove_plan_status(reference.clone(), caller)
                 .unwrap();
             competitor_ran_during_review =
                 matches!(during.job.state, storage_api::JobState::Running);
+            assert!(during.progress.last_progress_at_ms.is_some());
+            let wait = during.progress.wait.unwrap();
+            assert_eq!(wait.reason, "configured_capacity");
+            assert!(!wait.resumes_when.is_empty());
+            capacity.record_sample(Some(20.0), Some(91.0));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let later = fixture
+                .service
+                .checkout_remove_plan_status(reference.clone(), caller)
+                .unwrap();
+            let paused = later.progress.wait.unwrap();
+            assert_eq!(paused.reason, "resource_pressure");
+            assert!(paused.resumes_when.contains("memory"));
+            assert!(paused.elapsed_ms > wait.elapsed_ms);
+            assert_eq!(
+                later.progress.last_progress_at_ms,
+                during.progress.last_progress_at_ms
+            );
+            capacity.record_sample(Some(20.0), Some(20.0));
+            capacity.record_sample(Some(20.0), Some(20.0));
+            assert!(!capacity.snapshot().unwrap().paused);
             drop(permit);
             capacity.unregister_run(competing).unwrap();
         }
@@ -105,6 +133,8 @@ async fn measure_review(
     let elapsed = started.elapsed();
     let content_elapsed = content_started.unwrap().elapsed();
     assert_eq!(final_result.progress.targets_done, 1);
+    assert!(final_result.progress.wait.is_none());
+    assert!(final_result.progress.last_progress_at_ms.is_some());
     assert!(final_result.progress.bytes_hashed >= total_bytes);
     let plan = final_result.plan.unwrap();
     assert!(plan.blockers.is_empty() && plan.requires_approval);
@@ -215,6 +245,19 @@ async fn remove_ahead_of_review_backlog(
     .await
     .unwrap();
     let db = fixture.fixture.database.clone();
+    let queued = fixture
+        .service
+        .checkout_remove_plan_status(
+            removal::JobReference {
+                project_id: "product".into(),
+                job_id: backlog[0].clone(),
+            },
+            caller,
+        )
+        .unwrap();
+    assert_eq!(queued.progress.phase.as_deref(), Some("queued"));
+    assert_eq!(queued.progress.wait.unwrap().reason, "configured_capacity");
+    assert!(queued.progress.last_progress_at_ms.is_none());
     let ledger = crate::plan::PlanService::new(
         db.clone(),
         Arc::new(crate::plan::PostgresDeploymentEvidence::new(
@@ -572,6 +615,27 @@ fn late_project_edit_rechecks_only_the_unstarted_checkout() {
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn issued_clean_checkout_recovers_unchanged_after_queue_delay() {
+    // A prior clean plan must not authorize deletion after this clone's
+    // listing failed. Its saved metadata and revision are still readable.
+    {
+        let fixture = CheckoutFixture::new();
+        let plan = fixture.plan();
+        fixture
+            .fixture
+            .database
+            .transaction(|connection| {
+                connection.execute(
+                    "UPDATE project_checkouts SET record_json=jsonb_build_object(
+                    'can_remove',false,'protection_reasons',jsonb_build_array($1::text))
+                 WHERE worktree_id='feature-checkout'",
+                    [crate::project::INCOMPLETE_INVENTORY],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        fixture.assert_rejected(fixture.start(&plan, None));
+        assert!(fixture.checkout.join("source.txt").is_file());
+    }
     for queue_delay in [1_672_930, crate::storage::SAFETY_FRESH_MS - 1] {
         let fixture = CheckoutFixture::new();
         let plan = fixture.plan();

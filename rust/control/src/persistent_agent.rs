@@ -15,6 +15,8 @@ use time::OffsetDateTime;
 use crate::config;
 use crate::database::{Database, DatabaseError, OptionalExtension};
 
+pub(crate) mod workspace;
+
 const MAX_WORKING_DIRECTORY_BYTES: usize = 4096;
 const MAX_FILTER_BYTES: usize = 160;
 const MAX_FILTERS: usize = 64;
@@ -397,11 +399,22 @@ impl PersistentAgentService {
         let arguments = provider_arguments(provider, provider_session_id)?;
         let account = crate::usage::user_record(execution_uid)
             .map_err(|_| invalid("agent provider account is unavailable"))?;
+        // "/" is the bootstrap value in both new and existing installations.
+        // Preserve the stored setting, session and explicit custom directories.
+        let working_directory = if working_directory == std::path::Path::new("/") {
+            workspace::prepare(&home, execution_uid, account.gid)?
+        } else {
+            working_directory
+        };
         let mut environment = vec![
             ("USER".into(), account.name.clone()),
             ("LOGNAME".into(), account.name),
             ("LANG".into(), "C.UTF-8".into()),
             ("DEVCOORDINATOR2_AGENT_RUNTIME".into(), "1".into()),
+            (
+                "DEVCOORDINATOR2_AGENT_WORKSPACE".into(),
+                working_directory.as_os_str().to_owned(),
+            ),
             (OsString::from("HOME"), OsString::from(&source.home)),
             (
                 OsString::from("PATH"),
@@ -705,6 +718,119 @@ fn database_error(error: DatabaseError) -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_workspace_survives_resume_and_provider_changes_without_touching_custom_paths() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let uid = rustix::process::geteuid().as_raw();
+        if uid == 0 {
+            return; // As in the Telegram turn tests, launch only as the unprivileged test user.
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let home = temporary.path().join("account");
+        fs::create_dir(&home).unwrap();
+        // Model the provider home's group-writable default ACL, which
+        // otherwise overrides umask on newly created notes.
+        assert!(
+            std::process::Command::new("/usr/bin/setfacl")
+                .args(["-m", "d:u::rwx,d:g::rwx,d:o::---", "--"])
+                .arg(&home)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let expected = home.join(".devcoordinator2/telegram-agent");
+        let memory = expected.join("MEMORY.md");
+        let exe = temporary.path().join("provider");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+test "$PWD" = "$DEVCOORDINATOR2_AGENT_WORKSPACE"
+test "$PWD" = "$HOME/.devcoordinator2/telegram-agent"
+if test -f MEMORY.md; then
+    test "$(cat MEMORY.md)" = concise
+else
+    umask 077
+    echo concise > MEMORY.md
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let database = Database::open(temporary.path().join("authority")).unwrap();
+        let launch = |provider, directory: &str, session: Option<&str>| {
+            let mut service = PersistentAgentService::new(database.clone()).unwrap();
+            service.test_source = Some(api::ProviderSource {
+                provider,
+                uid,
+                executable: exe.display().to_string(),
+                home: home.display().to_string(),
+                codex_home: (provider == api::Provider::Codex)
+                    .then(|| home.join(".codex").display().to_string()),
+            });
+            service.launch_spec(provider, uid, directory, session)
+        };
+        let custom = temporary.path().join("custom");
+        fs::create_dir(&custom).unwrap();
+        let mode = custom.metadata().unwrap().mode();
+        let spec = launch(api::Provider::Codex, custom.to_str().unwrap(), None).unwrap();
+        assert_eq!(spec.working_directory, custom);
+        assert_eq!(fs::read_dir(&custom).unwrap().count(), 0);
+        assert_eq!(custom.metadata().unwrap().mode(), mode);
+        assert!(!expected.exists());
+        for (provider, session) in [
+            (api::Provider::Codex, None),
+            (api::Provider::Codex, Some("same-thread")),
+            (api::Provider::Claude, None),
+            (api::Provider::Antigravity, None),
+        ] {
+            let spec = launch(provider, "/", session).unwrap();
+            assert_eq!(spec.home, home);
+            assert_eq!(spec.working_directory, expected);
+            assert_eq!(expected.metadata().unwrap().mode() & 0o7777, 0o700);
+            assert_eq!(expected.metadata().unwrap().uid(), uid);
+            assert!(
+                std::process::Command::new(&spec.executable)
+                    .args(&spec.arguments)
+                    .current_dir(&spec.working_directory)
+                    .env_clear()
+                    .envs(spec.environment)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(fs::read_to_string(&memory).unwrap(), "concise\n");
+            assert_eq!(memory.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        let saved = temporary.path().join("saved");
+        fs::rename(&expected, &saved).unwrap();
+        symlink(&custom, &expected).unwrap();
+        assert!(launch(api::Provider::Codex, "/", None).is_err());
+        assert_eq!(fs::read_dir(&custom).unwrap().count(), 0);
+        fs::remove_file(&expected).unwrap();
+        fs::rename(&saved, &expected).unwrap();
+        fs::rename(&memory, &saved).unwrap();
+        symlink(&saved, &memory).unwrap();
+        assert!(launch(api::Provider::Codex, "/", None).is_err());
+        fs::remove_file(&memory).unwrap();
+        fs::hard_link(&saved, &memory).unwrap();
+        assert!(launch(api::Provider::Codex, "/", None).is_err());
+        fs::remove_file(&memory).unwrap();
+        fs::rename(&saved, &memory).unwrap();
+        let parent = expected.parent().unwrap();
+        fs::rename(parent, &saved).unwrap();
+        symlink(&custom, parent).unwrap();
+        assert!(launch(api::Provider::Codex, "/", None).is_err());
+        assert_eq!(fs::read_dir(&custom).unwrap().count(), 0);
+        fs::remove_file(parent).unwrap();
+        fs::rename(&saved, parent).unwrap();
+        fs::set_permissions(&expected, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(launch(api::Provider::Codex, "/", None).is_err());
+        assert_eq!(expected.metadata().unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(fs::read_to_string(&memory).unwrap(), "concise\n");
+    }
 
     #[test]
     fn provider_arguments_keep_session_identity_and_full_access_flags() {

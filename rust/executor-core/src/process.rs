@@ -175,6 +175,7 @@ struct SpawnFailure {
     error: ExecutorError,
     streams: Vec<StreamMetadata>,
     storage_failed: bool,
+    confirmed_not_started: bool,
 }
 
 impl From<ExecutorError> for SpawnFailure {
@@ -183,6 +184,7 @@ impl From<ExecutorError> for SpawnFailure {
             error,
             streams: Vec::new(),
             storage_failed: true,
+            confirmed_not_started: false,
         }
     }
 }
@@ -192,12 +194,24 @@ pub(crate) async fn run_process(
     permits: Arc<dyn PermitProvider>,
     cancellation: Cancellation,
 ) -> ProcessResult {
+    run_process_with_setup(request, permits, cancellation, |_| Ok(())).await
+}
+
+/// Run the final input and output checks with admission in hand. A long
+/// capacity wait must not make an older output look new.
+pub(crate) async fn run_process_with_setup(
+    request: ProcessRequest,
+    permits: Arc<dyn PermitProvider>,
+    cancellation: Cancellation,
+    setup: impl FnOnce(&mut ProcessRequest) -> Result<(), ExecutorError> + Send,
+) -> ProcessResult {
     let mut progress = crate::progress::ProgressReporter::new(
         request.progress.clone(),
         request.leaf_id.clone(),
         request.log_selector.clone(),
     );
-    let mut result = run_process_observed(request, permits, cancellation, &mut progress).await;
+    let mut result =
+        run_process_observed(request, permits, cancellation, &mut progress, setup).await;
     if let Some(service) = result.service.take() {
         // A readiness event completes its check while the service process and
         // its capacity permit remain owned until the graph releases them.
@@ -221,16 +235,17 @@ pub(crate) async fn run_process(
 }
 
 async fn run_process_observed(
-    request: ProcessRequest,
+    mut request: ProcessRequest,
     permits: Arc<dyn PermitProvider>,
     cancellation: Cancellation,
     progress: &mut crate::progress::ProgressReporter,
+    setup: impl FnOnce(&mut ProcessRequest) -> Result<(), ExecutorError> + Send,
 ) -> ProcessResult {
     let acquire = permits.acquire(PermitRequest {
         run_id: request.run_id.clone(),
         leaf_id: request.leaf_id.clone(),
     });
-    let permit = tokio::select! {
+    let mut permit = tokio::select! {
         result = acquire => match result {
             Ok(permit) => permit,
             Err(error) => return failure(ProcessStatus::Unsafe, None, error.to_string()),
@@ -240,8 +255,20 @@ async fn run_process_observed(
         }
     };
     let capacity = permit.observation;
+    if request.env.contains_key("DC2_TRANSPORT") != permit._guard.transport().is_some() {
+        return failure(
+            ProcessStatus::Unsafe,
+            None,
+            "A declared transport requires a destination permit",
+        );
+    }
     progress.admitted(capacity);
-    if let Err(error) = tokio::fs::create_dir_all(&request.scratch).await {
+    if let Err(error) = tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&request.scratch)
+        .await
+    {
         return ProcessResult {
             capacity,
             ..failure(
@@ -286,6 +313,23 @@ async fn run_process_observed(
             ..storage_failure(None, error.to_string())
         };
     }
+    if let Err(error) = setup(&mut request) {
+        return ProcessResult {
+            capacity,
+            ..failure(ProcessStatus::Failed, None, error.to_string())
+        };
+    }
+    if let Some(id) = permit._guard.transport() {
+        request
+            .env
+            .insert("DEVCOORDINATOR_TRANSPORT_ID".into(), id.to_owned());
+        if let Err(error) = permit._guard.transport_step(false).await {
+            return ProcessResult {
+                capacity,
+                ..failure(ProcessStatus::Unsafe, None, error.to_string())
+            };
+        }
+    }
     let spawned = match spawn_process(&request, stdout_writer, stderr_writer).await {
         Ok(spawned) => spawned,
         Err(spawn) => {
@@ -299,6 +343,12 @@ async fn run_process_observed(
                 )
             };
             result.capacity = capacity;
+            if spawn.confirmed_not_started
+                && permit._guard.transport().is_some()
+                && let Err(error) = permit._guard.transport_step(true).await
+            {
+                result.reason = Some(error.to_string());
+            }
             result.streams = spawn
                 .streams
                 .into_iter()
@@ -365,9 +415,22 @@ async fn spawn_process(
         return Err(ExecutorError::new("leaf command is empty").into());
     }
     let mut command = Command::new(&request.command[0]);
+    if request.env.contains_key("DC2_TRANSPORT") {
+        // Only the installed controller, its approved declaration and the
+        // per-run executor variables should select the work. HOME allows SSH
+        // to use the account's existing credentials and host-key database.
+        command
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        if let Some(home) = std::env::var_os("HOME") {
+            command.env("HOME", home);
+        }
+    }
     command
         .args(&request.command[1..])
         .current_dir(&request.cwd)
+        .env_remove("DEVCOORDINATOR_OUTPUT_ROOT")
+        .env_remove("DEVCOORDINATOR_OUTPUT_DIR")
         .envs(&request.env)
         .env("DEVCOORDINATOR_RUN_ID", &request.run_id)
         .env("DEVCOORDINATOR_CHECK_NAME", &request.check_name)
@@ -461,6 +524,7 @@ async fn spawn_process(
                 error: ExecutorError::new(error.to_string()),
                 streams,
                 storage_failed,
+                confirmed_not_started: true,
             });
         }
     };
@@ -535,14 +599,14 @@ fn cloexec_pipe(kind: &str) -> Result<(OwnedFd, OwnedFd), ExecutorError> {
 
 async fn run_to_exit(
     mut process: SpawnedProcess,
-    _permit: AcquiredPermit,
+    mut permit: AcquiredPermit,
     timeout_seconds: Option<u64>,
     cancellation: Cancellation,
     capacity: crate::capacity::CapacityObservation,
 ) -> ProcessResult {
     let deadline = leaf_deadline(timeout_seconds);
     tokio::pin!(deadline);
-    let outcome = tokio::select! {
+    let mut outcome = tokio::select! {
         status = process.child.wait() => match status {
             Ok(status) => {
                 let code = exit_code(status);
@@ -582,6 +646,20 @@ async fn run_to_exit(
         && !diagnostics.invalid
         && !manifest_invalid
     {
+        if outcome.0 == ProcessStatus::Passed
+            && permit._guard.transport().is_some()
+            && let Err(error) = permit._guard.transport_step(true).await
+        {
+            outcome.0 = ProcessStatus::Unsafe;
+            outcome.2 = Some(error.to_string());
+        } else if outcome.0 != ProcessStatus::Passed
+            && let Some(id) = permit._guard.transport()
+        {
+            outcome.2 = Some(format!(
+                "{}. Worker claim {id} retained. Recover the original ticket before releasing it.",
+                outcome.2.unwrap_or_default()
+            ));
+        }
         ProcessResult {
             status: outcome.0,
             exit_code: outcome.1,

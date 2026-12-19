@@ -3,6 +3,7 @@
 //! handling, the same reservations, and the same connection-owned release.
 
 use super::*;
+use crate::execution::transport::Ticket;
 use devcoordinator2_api::results::{RemoteCapacity, RemoteRole};
 use std::os::unix::fs::MetadataExt;
 use tokio::net::unix::UCred;
@@ -16,6 +17,13 @@ const COLLECTION_LIMIT: usize = 1;
 pub(crate) struct Route {
     pub host: u8,
     pub role: RemoteRole,
+    pub cost: Option<Cost>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Cost {
+    pub millicores: u32,
+    pub memory_mb: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +36,7 @@ pub(crate) enum Decision {
 type Verifier = Arc<dyn Fn(&str, u32, &AtomicBool) -> Decision + Send + Sync>;
 
 pub(crate) struct RemoteRun {
+    pub(crate) tickets: BTreeMap<String, Ticket>,
     routes: BTreeMap<String, Route>,
     gid: u32,
     executor: (u64, u64),
@@ -53,6 +62,7 @@ impl RemoteRun {
         verify: Verifier,
     ) -> Self {
         Self {
+            tickets: BTreeMap::new(),
             routes,
             gid,
             executor,
@@ -72,6 +82,7 @@ impl RemoteRun {
 }
 
 pub(super) struct RemotePeer {
+    pub(super) ticket: Option<Ticket>,
     pub(super) pid: u32,
     pub(super) route: Route,
     verify: Verifier,
@@ -91,10 +102,12 @@ impl RemotePeer {
 
 #[derive(Debug, Default)]
 pub(super) struct RemoteState {
+    pub(super) destination: BTreeSet<u64>,
+    pub(super) available_mb: u64,
     pub(super) runs: BTreeMap<String, RemoteRun>,
     pub(super) queued: VecDeque<u64>,
     pub(super) verifying: BTreeMap<u64, Route>,
-    next_turn: usize,
+    pub(super) next_turn: usize,
 }
 
 fn unavailable() -> ProtocolError {
@@ -105,6 +118,60 @@ fn unavailable() -> ProtocolError {
 }
 
 impl CapacityBroker {
+    /// Activate only after local setup and a fresh input check. A disconnected
+    /// executor before activation cannot have received permission to launch.
+    /// From the activation response onward, only an explicit verified
+    /// completion can release the remote claim, even after a broker restart.
+    pub(super) async fn serve_transport(
+        &self,
+        stream: &mut UnixStream,
+        request: &AcquireRequest,
+        permit: &str,
+        ticket: &Ticket,
+    ) -> std::io::Result<()> {
+        for action in ["activate", "complete"] {
+            let frame = tokio::select! {
+                frame = read_line(stream) => frame,
+                _ = self.transport_ended(permit) => return Ok(()),
+            };
+            let expected = serde_json::json!({
+                "schema": CAPACITY_PROTOCOL_SCHEMA, "action": action,
+                "run_id": request.run_id, "leaf_id": request.leaf_id, "permit_id": permit,
+            });
+            let received = frame
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if received.as_ref() != Some(&expected)
+                || !self.is_active(permit).map_err(protocol_io)?
+            {
+                if action == "activate" {
+                    let _ = ticket.release().await;
+                }
+                return Ok(());
+            }
+            if action == "activate" {
+                if ticket.activate().await.is_err() {
+                    let _ = ticket.release().await;
+                    return Ok(());
+                }
+            } else {
+                ticket.release().await?;
+            }
+            timeout(WRITE_DEADLINE, stream.write_all(b"ok\n")).await??;
+        }
+        Ok(())
+    }
+
+    async fn transport_ended(&self, permit: &str) {
+        loop {
+            let notified = self.inner.notify.notified();
+            if !self.is_active(permit).unwrap_or(false) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) fn register_remote_run(
         &self,
         run: &str,
@@ -139,6 +206,7 @@ impl CapacityBroker {
                 || run.gid != credentials.gid()
                 || request.action == "fixture"
                 || request.plan_digest.as_ref() != Some(&run.digest)
+                || route.cost.is_some() != run.tickets.contains_key(&request.leaf_id)
                 || run.admitted.contains_key(&request.leaf_id)
             {
                 return Err(unavailable());
@@ -149,6 +217,7 @@ impl CapacityBroker {
                 .ok_or_else(unavailable)?;
             (
                 RemotePeer {
+                    ticket: run.tickets.get(&request.leaf_id).cloned(),
                     pid,
                     route,
                     verify: run.verify.clone(),
@@ -171,14 +240,58 @@ impl CapacityBroker {
     pub(super) async fn verification_ended(&self, id: u64) {
         loop {
             let notified = self.inner.notify.notified();
-            if !self
-                .state()
-                .is_ok_and(|state| state.remote.verifying.contains_key(&id))
-            {
+            if !self.state().is_ok_and(|state| {
+                state.remote.verifying.contains_key(&id) || state.remote.destination.contains(&id)
+            }) {
                 return;
             }
             notified.await;
         }
+    }
+
+    /// Do not occupy a local slot while another machine is busy. Re-enter
+    /// ordinary selection and check the whole current approval after waiting.
+    pub(super) async fn await_destination(
+        &self,
+        id: u64,
+        ticket: &Ticket,
+    ) -> std::io::Result<bool> {
+        if ticket.ready().await? {
+            return Ok(true);
+        }
+        {
+            let mut state = self.state().map_err(protocol_io)?;
+            if state.remote.verifying.remove(&id).is_none() {
+                return Err(std::io::Error::other("transport cancelled"));
+            }
+            state.remote.destination.insert(id);
+            let pending = state
+                .pending
+                .get_mut(&id)
+                .expect("verification has a pending leaf");
+            pending.waited = true;
+            pending.outcome = PendingOutcome::Waiting;
+            state
+                .grant_ready(self.inner.random.as_ref(), self.inner.monotonic.seconds())
+                .map_err(protocol_io)?;
+        }
+        self.inner.notify.notify_waiters();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if ticket.ready().await? {
+                break;
+            }
+        }
+        let mut state = self.state().map_err(protocol_io)?;
+        if state.remote.destination.remove(&id) {
+            state.remote.queued.push_back(id);
+            state
+                .grant_ready(self.inner.random.as_ref(), self.inner.monotonic.seconds())
+                .map_err(protocol_io)?;
+        }
+        drop(state);
+        self.inner.notify.notify_waiters();
+        Ok(false)
     }
 
     pub(super) fn finish_verification(
@@ -199,7 +312,10 @@ impl CapacityBroker {
         };
         let run = pending.run_id.clone();
         let check = pending.leaf_id.clone();
-        let decision = if state.stopping || !state.owns_remote_request(&run, &check, peer) {
+        let decision = if state.stopping
+            || !state.owns_remote_request(&run, &check, peer)
+            || (decision == Decision::Ordinary && peer.ticket.is_some())
+        {
             Decision::Deny
         } else {
             decision
@@ -224,7 +340,9 @@ impl CapacityBroker {
                 pending.waited = true;
                 state.queue_local(&run, id);
             }
-            Decision::Approved if state.paused || !state.has_room() => {
+            Decision::Approved
+                if state.paused || !state.has_room() || state.at_coordination_limit(peer.route) =>
+            {
                 let pending = state.pending.get_mut(&id).unwrap();
                 pending.outcome = PendingOutcome::Waiting;
                 pending.waited = true;
@@ -300,6 +418,7 @@ impl State {
         for (&id, pending) in &mut self.pending {
             if pending.run_id == run {
                 self.remote.verifying.remove(&id);
+                self.remote.destination.remove(&id);
                 pending.outcome = PendingOutcome::Denied("run is no longer active".into());
             }
         }
@@ -319,7 +438,7 @@ impl State {
             + self.incoming.len()
     }
 
-    fn used(&self) -> usize {
+    pub(super) fn used(&self) -> usize {
         self.active.len() + self.remote.verifying.len() + self.incoming.len()
     }
 
@@ -338,17 +457,28 @@ impl State {
             .chain(self.remote.verifying.values().copied())
     }
 
-    pub(super) fn host_busy(&self, host: u8) -> bool {
-        self.coordinating().any(|route| route.host == host)
+    pub(super) fn host_busy(&self, proposed: Route) -> bool {
+        self.coordinating().any(|route| {
+            route.host == proposed.host && (route.cost.is_none() || proposed.cost.is_none())
+        })
     }
 
-    pub(super) fn at_coordination_limit(&self, role: RemoteRole) -> bool {
-        let limit = match role {
+    pub(super) fn at_coordination_limit(&self, proposed: Route) -> bool {
+        if let Some(cost) = proposed.cost {
+            let (cpu, memory) = self.coordinating().filter_map(|r| r.cost).fold(
+                (cost.millicores as u64, cost.memory_mb as u64),
+                |(cpu, memory), c| (cpu + c.millicores as u64, memory + c.memory_mb as u64),
+            );
+            return self.incoming.values().any(|row| row.demand.quiet)
+                || cpu > self.logical_cpus as u64 * 1000
+                || memory > self.remote.available_mb;
+        }
+        let limit = match proposed.role {
             RemoteRole::Collect => COLLECTION_LIMIT,
             RemoteRole::Execute => EXECUTION_LIMIT,
         };
         self.coordinating()
-            .filter(|route| route.role == role)
+            .filter(|route| route.cost.is_none() && route.role == proposed.role)
             .count()
             >= limit
     }
@@ -370,14 +500,15 @@ impl State {
                 }
                 continue;
             };
-            if self.at_coordination_limit(role) {
-                continue;
-            }
             let Some(index) = self.remote.queued.iter().position(|id| {
                 self.pending
                     .get(id)
                     .and_then(|request| request.remote)
-                    .is_some_and(|route| route.role == role && !self.host_busy(route.host))
+                    .is_some_and(|route| {
+                        route.role == role
+                            && !self.host_busy(route)
+                            && !self.at_coordination_limit(route)
+                    })
             }) else {
                 continue;
             };
@@ -402,8 +533,16 @@ impl State {
             collecting: 0,
             waiting_for_execution: 0,
             waiting_for_collection: 0,
+            transports: None,
         };
         for route in self.active.values().filter_map(|permit| permit.remote) {
+            if let Some(cost) = route.cost {
+                let tally = result.transports.get_or_insert_default();
+                tally.active += 1;
+                tally.local_memory_mb += cost.memory_mb as u64;
+                tally.local_millicores += cost.millicores;
+                continue;
+            }
             match route.role {
                 RemoteRole::Execute => result.executing += 1,
                 RemoteRole::Collect => result.collecting += 1,
@@ -414,7 +553,17 @@ impl State {
             .queued
             .iter()
             .chain(self.remote.verifying.keys())
+            .chain(&self.remote.destination)
         {
+            if self
+                .pending
+                .get(id)
+                .and_then(|row| row.remote)
+                .is_some_and(|r| r.cost.is_some())
+            {
+                result.transports.get_or_insert_default().waiting += 1;
+                continue;
+            }
             match self
                 .pending
                 .get(id)

@@ -644,6 +644,21 @@ fn run() -> Result<i32, String> {
             }
             Ok(0)
         }
+        "write-managed-archive" => {
+            let path = PathBuf::from(environment("DEVCOORDINATOR_OUTPUT_DIR")?);
+            let scratch = PathBuf::from(environment("DEVCOORDINATOR_CHECK_SCRATCH")?);
+            let id = environment("DEVCOORDINATOR_RUN_ID")?;
+            if path != scratch.join(&id).join("archive")
+                || fs::read_dir(&path)
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .is_some()
+            {
+                return Err("managed output must start empty under the exact run".into());
+            }
+            fs::write(path.join("archive.txt"), id).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
         "write-relative" => {
             fs::write(argument(2, "relative path")?, argument(3, "content")?)
                 .map_err(|error| error.to_string())?;

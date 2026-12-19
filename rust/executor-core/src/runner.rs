@@ -1469,6 +1469,8 @@ async fn execute_check(
         }
     }
     if let Some(command) = &check.command {
+        let project_observer = local_project_observer(command);
+        let mut outputs = crate::evidence::Outputs::default();
         let selector = LeafSelector::check(check.name.clone()).expect("validated check selector");
         let request = process_request(
             progress.clone(),
@@ -1484,7 +1486,27 @@ async fn execute_check(
             check.completion,
             false,
         );
-        let mut process = run_process(request, permits, cancellation).await;
+        let mut process =
+            crate::process::run_process_with_setup(request, permits, cancellation, |request| {
+                if request.env.contains_key("DC2_TRANSPORT")
+                    && !receipts_match(&root, &consumed_artifacts)?
+                {
+                    return Err(ExecutorError::new(
+                        "Transport inputs changed during admission",
+                    ));
+                }
+                outputs = crate::evidence::Outputs::prepare(
+                    &root,
+                    &current,
+                    &plan.run_id,
+                    &check.name,
+                    &check.retained_artifacts,
+                    &mut request.env,
+                    project_observer,
+                )?;
+                Ok(())
+            })
+            .await;
         finalize_leaf_evidence(
             &plan,
             &check,
@@ -1497,7 +1519,6 @@ async fn execute_check(
         // A refused local project observation may have found that a
         // configured input overlaps the declared output. Never snapshot
         // that directory on failure, even for ordinary diagnostic use.
-        let project_observer = local_project_observer(command);
         let retained_artifacts = if matches!(
             process.status,
             ProcessStatus::Passed | ProcessStatus::Failed
@@ -1520,6 +1541,7 @@ async fn execute_check(
                     &root,
                     &evidence_dir,
                     &RetainedArtifactIdentity {
+                        outputs: &outputs,
                         exact_files: project_observer.then_some(&[
                             "completion.json",
                             "delivery.json",

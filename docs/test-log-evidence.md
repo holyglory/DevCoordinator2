@@ -3,9 +3,8 @@
 This is the implementation contract for
 `DC2-2026-09-02-PROGRESSIVE-TEST-LOGS`. The reusable Rust core owns storage,
 indexing, structured-diagnostic parsing, retention selection, and bounded
-queries. The current Python daemon performs authentication, repository
-resolution, settings persistence, and process invocation only, so the planned
-Rust daemon can link the same core without migrating the evidence format.
+queries. The Rust daemon handles authentication, repository
+resolution, settings persistence and process invocation.
 
 ## Storage boundary
 
@@ -14,6 +13,14 @@ control state. It contains the current plan, environment handoff, scratch,
 summary and executor report. An attachment leaves it intact. A new run can
 retire it only after the previous run finishes or an intentional replacement
 of the identified owner verifies that the old workload has stopped.
+
+Use [test.scratch.hold](contract-commands.md#testscratchhold) before another
+check to protect the current failed run and its diagnostics for up to 24 hours.
+A completed execution with matching records retains a sealed plan, summary
+and report in its executor log directory. The report binds retained artifact
+digests. Later private delivery rechecks the owner, source, configuration,
+saved project and actual evidence against that run. Replacing scratch does
+not retire the archive. Log retention still applies.
 
 Complete logs are written once, directly to stable caller-owned storage:
 
@@ -24,6 +31,7 @@ Complete logs are written once, directly to stable caller-owned storage:
   executor/
     stdout.log
     stderr.log
+    run-proof/   # validated plan, summary, report and seal on finalization
   checks/<check>/check/
     leaf.json
     stdout.log
@@ -76,7 +84,7 @@ leaf retention decision removes the logs and visual bundle together.
 
 A direct process check that passed or ordinarily failed after confirmed
 cleanup may also declare bounded
-`retained_artifacts`. The executor snapshots those repository-relative trees
+`retained_artifacts`. The executor snapshots fresh outputs
 into `evidence/retained/`, rejects links and special files, and writes a
 run/source/config/proof-bound manifest with sorted file and tree hashes. The
 administrator-only artifact catalogue/file operations verify and disclose this
@@ -84,14 +92,13 @@ evidence progressively; they never expose its storage path. Failed checks
 remain failed and never supply reusable build receipts. Unstarted, unsafe,
 cancelled, and timed-out processes do not publish these snapshots.
 
-The manifest records which run and check captured the tree. A directory
-left from an earlier run can contain an old passing receipt even if the
-current check failed while creating a directory or exited zero without
-writing anything. Git ignores have no effect on a declared snapshot.
-Verify `run_complete`, `run_status` and the check verdict. For producer
-evidence also verify the receipt's own run and check against the intended
+The manifest records which run and check captured the tree. Each managed
+directory starts empty. For a fixed directory, the executor records file
+identities before launch and excludes unchanged files. Older versions could
+capture unchanged files. Verify `run_complete`, `run_status` and the check
+verdict. Also verify the receipt's own run and check against the intended
 operation. The [repository configuration guide](repository-config.md)
-describes how to write a run-specific child and keep older diagnostics.
+describes how to use managed outputs.
 Matching file hashes establish which bytes were copied. They cannot establish
 which check generated them.
 

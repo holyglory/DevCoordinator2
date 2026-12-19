@@ -13566,6 +13566,11 @@
             },
             "type": "array"
           },
+          "inventory_revision": {
+            "default": "",
+            "description": "Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.",
+            "type": "string"
+          },
           "next_branch_cursor": {
             "type": [
               "string",
@@ -14761,6 +14766,11 @@
             },
             "type": "array"
           },
+          "inventory_revision": {
+            "default": "",
+            "description": "Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.",
+            "type": "string"
+          },
           "next_branch_cursor": {
             "type": [
               "string",
@@ -14846,7 +14856,7 @@
           }
         ]
       },
-      "description": "Read a bounded filtered cached branch page.",
+      "description": "Read a filtered branch page. Follow next_cursor with the same filters. Restart from page one if the inventory revision changes.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -15174,6 +15184,11 @@
               "$ref": "#/$defs/Branch"
             },
             "type": "array"
+          },
+          "inventory_revision": {
+            "default": "",
+            "description": "Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.",
+            "type": "string"
           },
           "next_cursor": {
             "type": [
@@ -15505,7 +15520,7 @@
           }
         ]
       },
-      "description": "Read a bounded filtered cached checkout page.",
+      "description": "Read a filtered checkout page. Follow next_cursor with the same filters. Restart from page one if the inventory revision changes.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -15875,6 +15890,11 @@
               "$ref": "#/$defs/Checkout"
             },
             "type": "array"
+          },
+          "inventory_revision": {
+            "default": "",
+            "description": "Opaque version shared by both lists at this snapshot. Restart paging on a revision conflict.",
+            "type": "string"
           },
           "next_cursor": {
             "type": [
@@ -16662,6 +16682,40 @@
       "name": "project.branch.commits.refresh",
       "outputSchema": {
         "$defs": {
+          "RefreshFailure": {
+            "additionalProperties": false,
+            "properties": {
+              "physical_repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stage": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "stage",
+              "reason"
+            ],
+            "type": "object"
+          },
           "RefreshPhase": {
             "enum": [
               "inventory",
@@ -16678,6 +16732,20 @@
             "properties": {
               "checkouts_processed": {
                 "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failures": {
+                "description": "Up to 32 individual failures in authorized repositories. Contains no paths or Git output.",
+                "items": {
+                  "$ref": "#/$defs/RefreshFailure"
+                },
+                "type": "array"
+              },
+              "further_failures": {
+                "default": 0,
+                "description": "Additional failures beyond the returned examples.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -16705,9 +16773,23 @@
                   "null"
                 ]
               },
+              "local_branch_pages": {
+                "default": 0,
+                "description": "Pages of local branch metadata published in complete source transactions.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "phase": {
                 "$ref": "#/$defs/RefreshPhase",
                 "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "remote_branch_pages": {
+                "default": 0,
+                "description": "Successful GitHub branch pages, including consistency checks.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "repositories_total": {
                 "format": "uint32",
@@ -17363,6 +17445,40 @@
       "name": "project.branch.retire",
       "outputSchema": {
         "$defs": {
+          "RefreshFailure": {
+            "additionalProperties": false,
+            "properties": {
+              "physical_repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stage": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "stage",
+              "reason"
+            ],
+            "type": "object"
+          },
           "RefreshPhase": {
             "enum": [
               "inventory",
@@ -17379,6 +17495,20 @@
             "properties": {
               "checkouts_processed": {
                 "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failures": {
+                "description": "Up to 32 individual failures in authorized repositories. Contains no paths or Git output.",
+                "items": {
+                  "$ref": "#/$defs/RefreshFailure"
+                },
+                "type": "array"
+              },
+              "further_failures": {
+                "default": 0,
+                "description": "Additional failures beyond the returned examples.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -17406,9 +17536,23 @@
                   "null"
                 ]
               },
+              "local_branch_pages": {
+                "default": 0,
+                "description": "Pages of local branch metadata published in complete source transactions.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "phase": {
                 "$ref": "#/$defs/RefreshPhase",
                 "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "remote_branch_pages": {
+                "default": 0,
+                "description": "Successful GitHub branch pages, including consistency checks.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "repositories_total": {
                 "format": "uint32",
@@ -18003,7 +18147,7 @@
           }
         ]
       },
-      "description": "Queue an idempotent bounded source refresh on the existing maintenance lane.",
+      "description": "Queue a refresh. Branches and worktrees are paged within separate 8 MiB and 1 MiB budgets per clone. Set include_remote=false for local observations only.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -18058,6 +18202,40 @@
       "name": "project.refresh",
       "outputSchema": {
         "$defs": {
+          "RefreshFailure": {
+            "additionalProperties": false,
+            "properties": {
+              "physical_repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stage": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "stage",
+              "reason"
+            ],
+            "type": "object"
+          },
           "RefreshPhase": {
             "enum": [
               "inventory",
@@ -18074,6 +18252,20 @@
             "properties": {
               "checkouts_processed": {
                 "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failures": {
+                "description": "Up to 32 individual failures in authorized repositories. Contains no paths or Git output.",
+                "items": {
+                  "$ref": "#/$defs/RefreshFailure"
+                },
+                "type": "array"
+              },
+              "further_failures": {
+                "default": 0,
+                "description": "Additional failures beyond the returned examples.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -18101,9 +18293,23 @@
                   "null"
                 ]
               },
+              "local_branch_pages": {
+                "default": 0,
+                "description": "Pages of local branch metadata published in complete source transactions.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "phase": {
                 "$ref": "#/$defs/RefreshPhase",
                 "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "remote_branch_pages": {
+                "default": 0,
+                "description": "Successful GitHub branch pages, including consistency checks.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "repositories_total": {
                 "format": "uint32",
@@ -18261,7 +18467,7 @@
           }
         ]
       },
-      "description": "Read a durable project refresh job.",
+      "description": "Follow the original job. Check refresh_progress for page counts, last progress and failures by source. A partial refresh cannot prove absence.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -18308,6 +18514,40 @@
       "name": "project.job.status",
       "outputSchema": {
         "$defs": {
+          "RefreshFailure": {
+            "additionalProperties": false,
+            "properties": {
+              "physical_repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "repository_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stage": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "stage",
+              "reason"
+            ],
+            "type": "object"
+          },
           "RefreshPhase": {
             "enum": [
               "inventory",
@@ -18324,6 +18564,20 @@
             "properties": {
               "checkouts_processed": {
                 "description": "Completed inspections since progress recording began, including missing and held copies.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failures": {
+                "description": "Up to 32 individual failures in authorized repositories. Contains no paths or Git output.",
+                "items": {
+                  "$ref": "#/$defs/RefreshFailure"
+                },
+                "type": "array"
+              },
+              "further_failures": {
+                "default": 0,
+                "description": "Additional failures beyond the returned examples.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -18351,9 +18605,23 @@
                   "null"
                 ]
               },
+              "local_branch_pages": {
+                "default": 0,
+                "description": "Pages of local branch metadata published in complete source transactions.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "phase": {
                 "$ref": "#/$defs/RefreshPhase",
                 "description": "Next work, or complete for a terminal result. Use Job.state to determine success."
+              },
+              "remote_branch_pages": {
+                "default": 0,
+                "description": "Successful GitHub branch pages, including consistency checks.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "repositories_total": {
                 "format": "uint32",
@@ -19268,6 +19536,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "last_progress_at_ms": {
+                "description": "Time of the last recorded step. Polling does not advance this value.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "phase": {
                 "type": [
                   "string",
@@ -19283,6 +19560,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReviewWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present only while this job is waiting for its next turn."
               }
             },
             "required": [
@@ -19290,6 +19578,30 @@
               "targets_done",
               "bytes_hashed",
               "entries_hashed"
+            ],
+            "type": "object"
+          },
+          "ReviewWait": {
+            "additionalProperties": false,
+            "properties": {
+              "elapsed_ms": {
+                "description": "Elapsed time in this wait, independent of previous work or permits.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "description": "Current cause, sampled for this job when status was read.",
+                "type": "string"
+              },
+              "resumes_when": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "elapsed_ms",
+              "resumes_when"
             ],
             "type": "object"
           },
@@ -19412,7 +19724,7 @@
           }
         ]
       },
-      "description": "Read progress for one asynchronous checkout review.",
+      "description": "Read a checkout review's phase, last progress and any current wait with its cause, elapsed time and what lets it resume.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -20081,6 +20393,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "last_progress_at_ms": {
+                "description": "Time of the last recorded step. Polling does not advance this value.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "phase": {
                 "type": [
                   "string",
@@ -20096,6 +20417,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReviewWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present only while this job is waiting for its next turn."
               }
             },
             "required": [
@@ -20103,6 +20435,30 @@
               "targets_done",
               "bytes_hashed",
               "entries_hashed"
+            ],
+            "type": "object"
+          },
+          "ReviewWait": {
+            "additionalProperties": false,
+            "properties": {
+              "elapsed_ms": {
+                "description": "Elapsed time in this wait, independent of previous work or permits.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "description": "Current cause, sampled for this job when status was read.",
+                "type": "string"
+              },
+              "resumes_when": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "elapsed_ms",
+              "resumes_when"
             ],
             "type": "object"
           },
@@ -20894,6 +21250,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "last_progress_at_ms": {
+                "description": "Time of the last recorded step. Polling does not advance this value.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "phase": {
                 "type": [
                   "string",
@@ -20909,6 +21274,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ReviewWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present only while this job is waiting for its next turn."
               }
             },
             "required": [
@@ -20916,6 +21292,30 @@
               "targets_done",
               "bytes_hashed",
               "entries_hashed"
+            ],
+            "type": "object"
+          },
+          "ReviewWait": {
+            "additionalProperties": false,
+            "properties": {
+              "elapsed_ms": {
+                "description": "Elapsed time in this wait, independent of previous work or permits.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "description": "Current cause, sampled for this job when status was read.",
+                "type": "string"
+              },
+              "resumes_when": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "elapsed_ms",
+              "resumes_when"
             ],
             "type": "object"
           },
@@ -25525,6 +25925,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transport_claims": {
+                "default": false,
+                "type": "boolean"
+              },
               "version": {
                 "format": "uint32",
                 "minimum": 0,
@@ -26318,6 +26722,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "transport_claims": {
+                "default": false,
+                "type": "boolean"
               },
               "version": {
                 "format": "uint32",
@@ -27779,6 +28187,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transport_claims": {
+                "default": false,
+                "type": "boolean"
+              },
               "version": {
                 "format": "uint32",
                 "minimum": 0,
@@ -29141,6 +29553,59 @@
       "name": "test.capacity.preview",
       "outputSchema": {
         "$defs": {
+          "RemoteRole": {
+            "enum": [
+              "execute",
+              "collect"
+            ],
+            "type": "string"
+          },
+          "TransportBinding": {
+            "additionalProperties": false,
+            "properties": {
+              "dependencies": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exclusive_resources": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inputs": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_memory_mb": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_millicores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quiet": {
+                "type": "boolean"
+              },
+              "role": {
+                "$ref": "#/$defs/RemoteRole"
+              }
+            },
+            "required": [
+              "role",
+              "local_millicores",
+              "local_memory_mb",
+              "inputs",
+              "dependencies",
+              "quiet",
+              "exclusive_resources"
+            ],
+            "type": "object"
+          },
           "ValidationTier": {
             "enum": [
               "development",
@@ -29178,6 +29643,17 @@
           },
           "test": {
             "type": "string"
+          },
+          "transport": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TransportBinding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only present for a check explicitly declaring a pinned DC2_TRANSPORT.\nThe private policy still has to authorize the entire binding."
           },
           "uid": {
             "format": "uint32",
@@ -32991,6 +33467,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transports": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TransportCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "waiting_for_collection": {
                 "format": "uint32",
                 "minimum": 0,
@@ -33392,6 +33878,38 @@
               "readiness_eligible",
               "check_report_ref",
               "log_catalog_ref"
+            ],
+            "type": "object"
+          },
+          "TransportCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_millicores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "waiting",
+              "local_millicores",
+              "local_memory_mb"
             ],
             "type": "object"
           },
@@ -35061,6 +35579,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transports": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TransportCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "waiting_for_collection": {
                 "format": "uint32",
                 "minimum": 0,
@@ -35186,6 +35714,38 @@
               "superseded"
             ],
             "type": "string"
+          },
+          "TransportCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_millicores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "waiting",
+              "local_millicores",
+              "local_memory_mb"
+            ],
+            "type": "object"
           },
           "ValidationTier": {
             "enum": [
@@ -38414,6 +38974,111 @@
         "routes": [
           {
             "dispatch": "protocol",
+            "route": "call test.scratch.hold"
+          }
+        ]
+      },
+      "description": "Preserve failed diagnostics in this checkout for up to 24 hours. Set until_ms to zero to release the exact run.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "until_ms": {
+            "description": "Absolute Unix milliseconds within the next 24 hours, or zero to release.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "run_id",
+          "until_ms"
+        ],
+        "title": "HoldTestScratch",
+        "type": "object"
+      },
+      "mcpExcludedReason": null,
+      "mcpTools": [
+        {
+          "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "until_ms": {
+                "description": "Absolute Unix milliseconds within the next 24 hours, or zero to release.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "run_id",
+              "until_ms"
+            ],
+            "title": "HoldTestScratch",
+            "type": "object"
+          },
+          "name": "test_scratch_hold",
+          "transform": "identity"
+        }
+      ],
+      "name": "test.scratch.hold",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "until_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "held",
+          "until_ms"
+        ],
+        "title": "TestScratchHold",
+        "type": "object"
+      },
+      "policy": {
+        "effect": "destructive",
+        "idempotent": true,
+        "role": "administrator",
+        "scope": "repository"
+      },
+      "transport": {
+        "longRunning": false,
+        "passiveWait": false,
+        "responseTimeoutSeconds": 10
+      }
+    },
+    {
+      "cli": {
+        "excludedReason": null,
+        "routes": [
+          {
+            "dispatch": "protocol",
             "route": "call test.scratch.retention.retire_aged"
           }
         ]
@@ -40353,7 +41018,7 @@
           "offset": {
             "default": 0,
             "format": "uint64",
-            "maximum": 1073741824,
+            "maximum": 2147483648,
             "minimum": 0,
             "type": "integer"
           },
@@ -40407,7 +41072,7 @@
               "offset": {
                 "default": 0,
                 "format": "uint64",
-                "maximum": 1073741824,
+                "maximum": 2147483648,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -46240,6 +46905,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transports": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TransportCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "waiting_for_collection": {
                 "format": "uint32",
                 "minimum": 0,
@@ -46700,6 +47375,38 @@
             ],
             "type": "string"
           },
+          "TransportCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_millicores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "waiting",
+              "local_millicores",
+              "local_memory_mb"
+            ],
+            "type": "object"
+          },
           "ValidationTier": {
             "enum": [
               "development",
@@ -47033,6 +47740,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transports": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TransportCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "waiting_for_collection": {
                 "format": "uint32",
                 "minimum": 0,
@@ -47051,6 +47768,38 @@
               "collecting",
               "waiting_for_execution",
               "waiting_for_collection"
+            ],
+            "type": "object"
+          },
+          "TransportCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_millicores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "waiting",
+              "local_millicores",
+              "local_memory_mb"
             ],
             "type": "object"
           }
@@ -47319,6 +48068,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "transports": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TransportCapacity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "waiting_for_collection": {
                 "format": "uint32",
                 "minimum": 0,
@@ -47337,6 +48096,38 @@
               "collecting",
               "waiting_for_execution",
               "waiting_for_collection"
+            ],
+            "type": "object"
+          },
+          "TransportCapacity": {
+            "additionalProperties": false,
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_memory_mb": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "local_millicores": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "waiting",
+              "local_millicores",
+              "local_memory_mb"
             ],
             "type": "object"
           }

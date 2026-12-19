@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub(crate) mod current_scratch;
+pub(crate) mod hold;
+mod proof;
 pub(crate) mod terminal_report;
 
 pub const PLAN_FILE: &str = "check-plan.json";
@@ -264,6 +266,7 @@ impl TestRunStore {
         let devcoordinator = ensure_directory(&root, ".devcoordinator", 0o755, Some((uid, gid)))?;
         let test = ensure_directory(&devcoordinator, "test", 0o755, Some((uid, gid)))?;
         check_free_space(&test)?;
+        hold::check_replace(&test)?;
         remove_child_if_present(&test, "current")?;
         let current = create_directory(&test, "current", 0o755, Some((uid, gid)))?;
         create_directory(&current, "artifacts", 0o755, Some((uid, gid)))?;
@@ -335,6 +338,7 @@ impl TestRunStore {
         let root = open_worktree(worktree)?;
         if let Some(run) = open_chain(&root, &[".devcoordinator", "test", "logs", "runs", run_id])?
         {
+            proof::seal(&root, &run, run_id)?;
             finish_log_finalization_in(&run)?;
         }
         Ok(())
@@ -416,6 +420,7 @@ impl TestRunStore {
         let Some(test) = open_child(&devcoordinator, "test")? else {
             return Ok(());
         };
+        hold::check_replace(&test)?;
         remove_child_if_present(&test, "current")
     }
 
@@ -1595,8 +1600,7 @@ fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
         Some(RunTerminationReason::MemoryPressure | RunTerminationReason::StorageExhausted)
     );
     if summary.schema_version != 2
-        || summary.test.is_empty()
-        || summary.test.len() > 32
+        || !devcoordinator2_executor_protocol::valid_test_name(&summary.test)
         || summary.check_report_ref != REPORT_FILE
         || summary.log_catalog_ref.run_id != summary.run_id
         || summary.readiness_eligible

@@ -110,9 +110,8 @@ impl DeliveryService {
         }
         let root = Path::new(&params.path);
         let store = TestRunStore;
-        let directory = store.open_current(root).ok().flatten().ok_or_else(stale)?;
-        let summary = store
-            .read_current_summary(root)
+        let (directory, summary) = store
+            .open_proof_run(root, &params.run_id, false)
             .ok()
             .flatten()
             .ok_or_else(stale)?;

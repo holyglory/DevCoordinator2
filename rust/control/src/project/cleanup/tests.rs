@@ -2583,10 +2583,39 @@ fn reviewed_sibling_is_not_a_recovery_root_for_another_target() {
     assert!(fixture.checkout.exists() && second.exists());
 }
 
+// A large roster of attached worktrees with no checkout contents. Use
+// the same on-disk registration format as git worktree add --no-checkout
+// without spawning hundreds of Git processes through the root driver.
+fn large_attached_roster(fixture: &CheckoutFixture) {
+    let root = &fixture.fixture.repository;
+    let head = git(root, &["rev-parse", "HEAD"]);
+    for i in 0..910 {
+        let name = format!("retained-{i}");
+        let peer = fixture.fixture._temporary.path().join(&name);
+        let admin = root.join(".git/worktrees").join(&name);
+        fs::create_dir(&peer).unwrap();
+        fs::create_dir(&admin).unwrap();
+        fs::write(peer.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("gitdir"), format!("{}/.git\n", peer.display())).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(admin.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+        fs::write(
+            root.join(".git/refs/heads").join(&name),
+            format!("{head}\n"),
+        )
+        .unwrap();
+    }
+    let listing = git(root, &["worktree", "list", "--porcelain", "-z"]);
+    assert_eq!(listing.matches("branch refs/heads/retained-").count(), 910);
+    assert!(!listing.contains("prunable"));
+}
+
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
     for (scope, changed) in [
+        ("single_roster", None),
+        ("large_batch", None),
         ("alias", Some("checkout_git_changed")),
         ("single", None),
         ("single", Some("checkout_git_head_changed")),
@@ -2596,7 +2625,10 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
         ("loss", Some("checkout_git_changed")),
     ] {
         let fixture = CheckoutFixture::new();
-        let review = if scope == "single" {
+        if matches!(scope, "single_roster" | "large_batch") {
+            large_attached_roster(&fixture);
+        }
+        let review = if scope.starts_with("single") {
             queued_review(&fixture, "linked-history")
         } else {
             let second = add_second_checkout(&fixture);
@@ -2667,6 +2699,11 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                         .unwrap();
                     assert!(plan.ready);
                     // Revalidate the same preservation conditions again at removal.
+                    if scope == "single_roster" {
+                        let peer = fixture.fixture._temporary.path().join("concurrent");
+                        git(&peer, &["commit", "--allow-empty", "-qm", "peer progress"]);
+                        git(root, &["worktree", "remove", "--", peer.to_str().unwrap()]);
+                    }
                     git(root, &["commit", "--allow-empty", "-qm", "later main"]);
                     git(root, &["push", "-q", "origin", "main"]);
                     let result = fixture.execute(fixture.start(&plan, None));
@@ -2676,6 +2713,14 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                         result.job
                     );
                     assert!(root.is_dir());
+                    if matches!(scope, "single_roster" | "large_batch") {
+                        assert_eq!(
+                            git(root, &["worktree", "list", "--porcelain", "-z"])
+                                .matches("branch refs/heads/retained-")
+                                .count(),
+                            910
+                        );
+                    }
                     finished = true;
                     break;
                 }
@@ -2704,6 +2749,20 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
                     git(root, &["commit", "--allow-empty", "-qm", "unrelated main"]);
                     git(root, &["push", "-q", "origin", "main"]);
                 }
+                if scope == "single_roster" {
+                    let peer = fixture.fixture._temporary.path().join("concurrent");
+                    git(
+                        root,
+                        &[
+                            "worktree",
+                            "add",
+                            "-q",
+                            "-b",
+                            "concurrent",
+                            peer.to_str().unwrap(),
+                        ],
+                    );
+                }
                 if changed == Some("checkout_git_head_changed") {
                     git(
                         &fixture.checkout,
@@ -2721,6 +2780,117 @@ fn linked_review_tracks_private_changes_while_unrelated_main_advances() {
             }
         }
         assert!(advanced && finished);
+    }
+}
+
+#[test]
+#[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
+fn disjoint_sibling_does_not_hide_late_private_or_recovery_changes() {
+    use crate::storage::native::{CHECKOUT_MUTATION, CheckoutStep};
+    for change in [
+        "ordinary",
+        "locked",
+        "recovery",
+        "private_admin",
+        "draft",
+        "atomic",
+        "loss",
+    ] {
+        let fixture = CheckoutFixture::new();
+        let root = fixture.fixture.repository.clone();
+        let selected = fixture.checkout.clone();
+        let remote = fixture.fixture._temporary.path().join("remote.git");
+        let sibling = fixture.fixture._temporary.path().join("concurrent");
+        let peer = sibling.clone();
+        let metadata = PathBuf::from(git(&selected, &["rev-parse", "--absolute-git-dir"]));
+        if change == "loss" {
+            fs::write(selected.join("draft"), "preserve private work").unwrap();
+            own_fixture_tree(fixture.fixture._temporary.path());
+        }
+        let plan = fixture
+            .review(
+                removal::Plan {
+                    atomic: Some(change == "atomic"),
+                    project_id: "product".into(),
+                    idempotency_key: format!("late-{change}"),
+                    expected_project_revision: 1,
+                    targets: vec![removal::Target {
+                        worktree_id: "feature-checkout".into(),
+                        expected_revision: 1,
+                    }],
+                    include_absolute_paths: false,
+                },
+                &caller(),
+            )
+            .plan
+            .unwrap();
+        assert_eq!(plan.requires_approval, change == "loss");
+        let approval = plan
+            .requires_approval
+            .then(|| fixture.approve(&plan).receipt_id);
+        CHECKOUT_MUTATION.set(Some((
+            "feature-checkout",
+            CheckoutStep::FinalCheck,
+            Box::new(move || {
+                git(
+                    &root,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "concurrent",
+                        peer.to_str().unwrap(),
+                    ],
+                );
+                match change {
+                    "locked" => {
+                        git(&root, &["worktree", "lock", selected.to_str().unwrap()]);
+                    }
+                    "recovery" => {
+                        git(&remote, &["update-ref", "-d", "refs/heads/feature"]);
+                    }
+                    "private_admin" => {
+                        // Same Git path, pointers, reflog, index and HEAD, but a replaced private directory.
+                        let old = metadata.with_extension("old");
+                        fs::rename(&metadata, &old).unwrap();
+                        fs::create_dir(&metadata).unwrap();
+                        for child in fs::read_dir(&old).unwrap() {
+                            let child = child.unwrap();
+                            fs::rename(child.path(), metadata.join(child.file_name())).unwrap();
+                        }
+                        own_fixture_tree(&metadata);
+                    }
+                    "draft" => {
+                        fs::write(selected.join("draft"), "preserve private work").unwrap();
+                    }
+                    "ordinary" | "atomic" | "loss" => {}
+                    _ => unreachable!(),
+                }
+            }),
+        )));
+        let result = fixture.execute(fixture.start(&plan, approval));
+        assert!(CHECKOUT_MUTATION.take().is_none(), "{change}");
+        assert!(sibling.join("source.txt").is_file());
+        assert_eq!(
+            result.targets[0].fully_removed,
+            change == "ordinary",
+            "{change}: {:?}",
+            result.job
+        );
+        if change == "ordinary" {
+            assert!(result.targets[0].receipt_id.is_some());
+        } else {
+            assert!(fixture.checkout.join("source.txt").is_file());
+            assert_eq!(result.job.receipts[0].status, "blocked");
+            assert!(result.job.receipts[0].removed_at_ms.is_none());
+            if matches!(change, "draft" | "loss") {
+                assert_eq!(
+                    fs::read_to_string(fixture.checkout.join("draft")).unwrap(),
+                    "preserve private work"
+                );
+            }
+        }
     }
 }
 
@@ -3637,6 +3807,11 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
     )
     .unwrap();
     let review = queued_review(&fixture, "bounded-review");
+    assert_eq!(review.progress.phase.as_deref(), Some("queued"));
+    assert_eq!(
+        review.progress.wait.as_ref().unwrap().reason,
+        "worker_dispatch"
+    );
     fixture
         .storage
         .begin_checkout_review_for_fixture(&review.job.job_id)
@@ -3668,6 +3843,8 @@ fn review_hashing_yields_reports_real_progress_cancels_and_restarts_without_part
             .unwrap();
         assert!(progress.plan.is_none());
         assert_eq!(progress.progress.targets_done, 0);
+        assert!(progress.progress.last_progress_at_ms.is_some());
+        assert!(progress.progress.wait.is_none());
         assert!(progress.progress.bytes_hashed >= previous);
         assert!(progress.progress.bytes_hashed - previous <= 256 * 1024);
         previous = progress.progress.bytes_hashed;

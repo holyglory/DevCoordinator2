@@ -4,12 +4,16 @@ use std::os::unix::fs::MetadataExt;
 
 impl Project {
     fn git(&self, args: &[&str]) -> Vec<u8> {
+        Self::git_at(&self.project, args)
+    }
+
+    fn git_at(root: &Path, args: &[&str]) -> Vec<u8> {
         let output = std::process::Command::new("/bin/sh")
             .args(["-c", "umask 077; exec /usr/bin/git \"$@\"", "fixture-git"])
             .env_clear()
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .current_dir(&self.project)
+            .current_dir(root)
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -386,4 +390,292 @@ async fn versioned_proof_requires_a_design_save_and_the_same_registered_branch()
             "{marker}"
         );
     }
+}
+
+impl Project {
+    fn update_profile(&self, edit: impl FnOnce(&mut Value)) {
+        let mut profile: Value = serde_json::from_slice(&fs::read(&self.profile).unwrap()).unwrap();
+        edit(&mut profile);
+        fs::write(&self.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    }
+
+    fn client_digest(&self) -> String {
+        lower_hex(&Sha256::digest(fs::read(&self.editor).unwrap()))
+    }
+
+    async fn preflight(&self, success: bool) -> Value {
+        let before = self.project.join("chapter.txt").exists();
+        let reply = self
+            .command()
+            .args(["local-project", "preflight", "--target", TARGET])
+            .output()
+            .await
+            .unwrap();
+        Self::assert_private(&reply.stdout);
+        Self::assert_private(&reply.stderr);
+        assert!(reply.stderr.is_empty());
+        let value: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(reply.status.success(), success, "{value}");
+        assert_eq!(value["ok"], success);
+        assert_eq!(self.project.join("chapter.txt").exists(), before);
+        assert_eq!(self.count(), 0);
+        value
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_can_measure_and_budget_the_work_before_an_authorized_save() {
+    let p = block_in_place(Project::new);
+    let initial = p.preflight(true).await;
+    assert_eq!(initial["data"]["files"], 1);
+    assert_eq!(
+        initial["data"]["bytes"],
+        fs::metadata(p.project.join("notebook.txt")).unwrap().len()
+    );
+    assert_eq!(initial["data"]["qualified"], false);
+    let human = p
+        .command()
+        .args([
+            "--format",
+            "human",
+            "local-project",
+            "preflight",
+            "--target",
+            TARGET,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(human.status.success() && human.stderr.is_empty());
+    Project::assert_private(&human.stdout);
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .starts_with("local-project preflight")
+    );
+    assert!(!p.project.join("chapter.txt").exists());
+    assert_eq!(p.count(), 0);
+    p.update_profile(|profile| profile["limits"] = json!({"max_files": 1, "max_bytes": 1}));
+    let refused = p.preflight(false).await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("budget")
+    );
+    p.update_profile(|profile| profile["limits"] = json!({"max_files": 0}));
+    let rejected = p.preflight(false).await;
+    let reason = rejected["error"]["message"].as_str().unwrap();
+    assert!(reason.contains("setup") && reason.contains("profile"));
+    p.update_profile(|profile| {
+        profile["limits"] = json!({
+            "max_files": 5000, "max_bytes": 2147483648u64,
+            "client_timeout_seconds": 90, "recheck_timeout_seconds": 75
+        })
+    });
+    for index in 0..4096 {
+        let name = p.project.join(format!("input-{index}"));
+        fs::write(&name, "a").unwrap();
+        permissions(&name, 0o600);
+    }
+    let report = p.preflight(true).await;
+    assert_eq!(report["data"]["files"], 4097);
+    assert_eq!(report["data"]["limits"]["recheck_timeout_seconds"], 75);
+    p.execute(true).await;
+    let (params, stop, server) = p.serve_project().await;
+    p.submit(&params, true).await;
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_saved_revision_and_signed_header_are_read_without_running_git_hooks() {
+    let p = block_in_place(Project::versioned);
+    // Construct a Git signature header without requiring a personal signing key.
+    let mut commit = String::from_utf8(p.git(&["cat-file", "commit", "HEAD"])).unwrap();
+    commit = commit.replacen(
+        "\n\n",
+        "\ngpgsig -----BEGIN SSH SIGNATURE-----\n fixture\n -----END SSH SIGNATURE-----\n\n",
+        1,
+    );
+    let input = p.home.join("signed-header");
+    fs::write(&input, commit).unwrap();
+    let id =
+        String::from_utf8(p.git(&["hash-object", "-t", "commit", "-w", input.to_str().unwrap()]))
+            .unwrap();
+    p.git(&["update-ref", "HEAD", id.trim()]);
+    p.git(&["tag", "v1"]);
+    p.git(&["config", "gpg.format", "ssh"]);
+    p.git(&["config", "user.signingKey", "private-material"]);
+    p.git(&["config", "commit.gpgSign", "true"]);
+    p.git(&["gc", "--prune=now"]);
+    assert!(!p.project.join(".git/refs/heads/private-branch").exists());
+    p.update_profile(|profile| profile["limits"] = json!({"max_pack_bytes": 1}));
+    let refused = p.preflight(false).await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Git pack")
+    );
+    p.update_profile(|profile| profile["limits"] = json!({}));
+    p.preflight(true).await;
+    p.execute(true).await;
+    p.git(&["gc", "--prune=now"]);
+    let (params, stop, server) = p.serve_project().await;
+    p.submit(&params, true).await;
+    let pack = fs::read_dir(p.project.join(".git/objects/pack"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|f| f.extension().is_some_and(|e| e == "pack"))
+        .unwrap();
+    let mut bytes = fs::read(&pack).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    permissions(&pack, 0o600);
+    fs::write(pack, bytes).unwrap();
+    let err = p.submit(&params, false).await;
+    assert!(err["error"]["message"].as_str().unwrap().contains("Git"));
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_explicitly_binds_children_source_and_working_state() {
+    for kind in [0, 1, 2] {
+        let linked = kind != 0;
+        let p = block_in_place(Project::versioned);
+        let child = p.home.join("private-material-child");
+        let value = child.join("part.txt");
+        fs::create_dir(&child).unwrap();
+        permissions(&child, 0o700);
+        fs::write(&value, b"private-material").unwrap();
+        permissions(&value, 0o600);
+        if kind == 2 {
+            Project::git_at(&child, &["init", "--initial-branch=main", "."]);
+            Project::git_at(&child, &["add", "part.txt"]);
+            Project::git_at(&child, &["commit", "-m", "Save synthetic part"]);
+        }
+        fs::write(
+            p.project.join("notebook.txt"),
+            b"dc2 disposable working save\n",
+        )
+        .unwrap();
+        fs::write(
+            p.project.join(".gitignore"),
+            ".local/\n.cache/\nchapter.txt\n",
+        )
+        .unwrap();
+        p.git(&["commit", "-am", "Prepare a working-state save"]);
+        let before = p.git(&["rev-parse", "HEAD"]);
+        p.update_profile(|profile| {
+            profile["version"] = json!(3);
+            profile["client_sha256"] = json!(p.client_digest());
+            profile["children"] = match kind {
+                1 => json!([{"project":child}]),
+                2 => json!([{"project":child, "runtime_files":["preview.cache"]}]),
+                _ => json!([]),
+            };
+        });
+        let measured = p.preflight(true).await;
+        assert_eq!(measured["data"]["children"], usize::from(linked));
+        p.execute(true).await;
+        assert_eq!(before, p.git(&["rev-parse", "HEAD"]));
+        let proof: Value =
+            serde_json::from_slice(&fs::read(p.out.join("project.json")).unwrap()).unwrap();
+        for field in ["saved_source_sha256", "working_sha256", "children_sha256"] {
+            assert_eq!(proof["generation"][field].as_str().unwrap().len(), 64);
+        }
+        let (params, stop, server) = p.serve_project().await;
+        p.submit(&params, true).await;
+        if kind == 2 {
+            let preview = child.join("preview.cache");
+            fs::write(&preview, b"new preview").unwrap();
+            permissions(&preview, 0o600);
+            p.submit(&params, true).await;
+            Project::git_at(
+                &child,
+                &["commit", "--allow-empty", "-m", "New part revision"],
+            );
+            p.submit(&params, false).await;
+        }
+        fs::rename(&child, p.home.join("moved-child")).unwrap();
+        p.submit(&params, !linked).await;
+        fs::create_dir(&child).unwrap();
+        permissions(&child, 0o700);
+        fs::write(&value, b"private-material").unwrap();
+        permissions(&value, 0o600);
+        p.submit(&params, !linked).await;
+        fs::write(&value, b"other").unwrap();
+        p.submit(&params, !linked).await;
+        fs::write(p.project.join("chapter.txt"), b"variant B").unwrap();
+        p.submit(&params, false).await;
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsafe_or_unlisted_child_never_confers_access() {
+    let p = block_in_place(Project::versioned);
+    p.update_profile(|profile| {
+        profile["version"] = json!(3);
+        profile["client_sha256"] = json!("c".repeat(64));
+        profile["children"] = json!([]);
+    });
+    let err = p.preflight(false).await;
+    assert!(err["error"]["message"].as_str().unwrap().contains("pinned"));
+    for child in [
+        &p.project,
+        &p.world.worktree,
+        &p.home,
+        &p.project.join("absent"),
+    ] {
+        p.update_profile(|profile| {
+            profile["version"] = json!(3);
+            profile["client_sha256"] = json!(p.client_digest());
+            profile["children"] = json!([{"project":child}]);
+        });
+        p.preflight(false).await;
+    }
+    p.execute(false).await;
+
+    // The pinned fixture only reads part.txt. The independent measurement
+    // must detect any child input the client has silently omitted.
+    let p = block_in_place(Project::versioned);
+    let child = p.home.join("private-material-child");
+    fs::create_dir(&child).unwrap();
+    permissions(&child, 0o700);
+    for file in ["part.txt", "extra"] {
+        let path = child.join(file);
+        fs::write(&path, b"private-material").unwrap();
+        permissions(&path, 0o600);
+    }
+    p.update_profile(|profile| {
+        profile["version"] = json!(3);
+        profile["client_sha256"] = json!(p.client_digest());
+        profile["children"] = json!([{"project":child}]);
+    });
+    p.preflight(true).await;
+    p.observe(false, true).await;
+    assert!(!p.out.join("project.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_client_reports_the_phase_without_disclosing_the_project() {
+    let p = block_in_place(Project::versioned);
+    p.update_profile(|profile| profile["limits"] = json!({"client_timeout_seconds": 2}));
+    fs::write(
+        p.project.join("notebook.txt"),
+        b"dc2 disposable slow cold open\n",
+    )
+    .unwrap();
+    p.git(&["commit", "-am", "Delayed cold open"]);
+    p.observe(false, true).await;
+    let output = fs::read(p.log_dir().join("stdout.log")).unwrap();
+    Project::assert_private(&output);
+    let message = String::from_utf8(output).unwrap();
+    assert!(message.contains("cold open") && message.contains("time limit"));
+    assert!(!p.out.join("project.json").exists());
 }

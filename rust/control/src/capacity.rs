@@ -406,6 +406,8 @@ struct BrokerResponse<'a> {
     schema: u8,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     permit_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     learned_capacity: Option<u32>,
@@ -418,6 +420,60 @@ struct BrokerResponse<'a> {
 }
 
 impl CapacityBroker {
+    /// Sample only the current permit request. A review can yield and requeue
+    /// many times, so time since job creation is not its capacity wait.
+    pub(crate) fn checkout_review_wait(
+        &self,
+        run: &str,
+    ) -> Result<Option<devcoordinator2_api::project::cleanup::ReviewWait>, ProtocolError> {
+        let state = self.state()?;
+        if state.native_runs.get(run) != Some(&NativeClass::Review) {
+            return Ok(None);
+        }
+        let Some(row) = state.pending.values().find(|row| {
+            row.run_id == run
+                && row.leaf_id == "storage"
+                && matches!(row.outcome, PendingOutcome::Waiting)
+        }) else {
+            return Ok(None);
+        };
+        let now = self.inner.monotonic.seconds();
+        let (reason, resumes_when) = if state.stopping {
+            ("shutdown", "The worker restarts and recovers this review")
+        } else if state.paused {
+            let recovery = if state.memory_emergency {
+                "Two consecutive samples show CPU below 95% and memory below 85% after a memory emergency"
+            } else {
+                "Two consecutive samples show CPU and memory below 95% after sustained load"
+            };
+            ("resource_pressure", recovery)
+        } else if !state.has_room() {
+            ("configured_capacity", "A slot opens under the host limit")
+        } else if state.local_active() >= state.effective() as usize {
+            (
+                "local_capacity",
+                "Local work yields or available capacity grows",
+            )
+        } else if state.incoming.values().any(|i| i.demand.quiet) {
+            ("quiet_job", "The job requiring a quiet host finishes")
+        } else if !state.incoming.is_empty() && state.starting_cores(now) >= state.logical_cpus {
+            (
+                "reserved_cores",
+                "Starting jobs release their CPU reservations",
+            )
+        } else {
+            (
+                "queue_order",
+                "The scheduler grants this review its next turn",
+            )
+        };
+        Ok(Some(devcoordinator2_api::project::cleanup::ReviewWait {
+            reason: reason.into(),
+            elapsed_ms: ((now - row.queued_at).max(0.0) * 1000.0) as u64,
+            resumes_when: resumes_when.into(),
+        }))
+    }
+
     pub(crate) async fn admit_native(
         &self,
         run_id: &str,
@@ -766,7 +822,9 @@ impl CapacityBroker {
 
     pub fn record_sample(&self, cpu_percent: Option<f64>, memory_percent: Option<f64>) {
         let now = self.inner.monotonic.seconds();
+        let available_mb = HostMemory::read(Path::new("/proc")).map_or(0, |m| m.available >> 20);
         let adjustment = if let Ok(mut state) = self.inner.state.lock() {
+            state.remote.available_mb = available_mb;
             let growth = state.record_sample(
                 now,
                 bounded_percent(cpu_percent),
@@ -962,6 +1020,7 @@ impl CapacityBroker {
                 &BrokerResponse {
                     schema: CAPACITY_PROTOCOL_SCHEMA,
                     status: "reserved",
+                    transport: None,
                     permit_id: None,
                     learned_capacity: None,
                     effective_capacity: None,
@@ -1048,11 +1107,15 @@ impl CapacityBroker {
             pending_id,
             permit_id: None,
         };
+        let ticket = remote.as_ref().and_then(|peer| peer.ticket.as_ref());
         let grant = loop {
             let notified = self.inner.notify.notified();
             match self.take_outcome(pending_id).map_err(protocol_io)? {
                 Some(PendingOutcome::Granted(grant)) => break grant,
                 Some(PendingOutcome::Denied(message)) => {
+                    if let Some(ticket) = ticket {
+                        let _ = ticket.release().await;
+                    }
                     send_denied(&mut stream, &message).await;
                     return Ok(());
                 }
@@ -1066,6 +1129,22 @@ impl CapacityBroker {
                         _ = stream.read(&mut early_input) => return Ok(()),
                         _ = self.verification_ended(pending_id) => continue,
                     };
+                    if decision == Decision::Approved
+                        && let Some(ticket) = ticket
+                    {
+                        tokio::select! {
+                            result = self.await_destination(pending_id, ticket) => match result {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(_) => {
+                                    send_denied(&mut stream, "Destination transport queue unavailable").await;
+                                    return Ok(());
+                                }
+                            },
+                            _ = stream.read(&mut early_input) => return Ok(()),
+                            _ = self.verification_ended(pending_id) => continue,
+                        }
+                    }
                     self.finish_verification(pending_id, remote, decision)
                         .map_err(protocol_io)?;
                     continue;
@@ -1084,6 +1163,7 @@ impl CapacityBroker {
         let response = BrokerResponse {
             schema: CAPACITY_PROTOCOL_SCHEMA,
             status: "granted",
+            transport: ticket.map(|t| t.id()),
             permit_id: Some(&grant.permit_id),
             learned_capacity: Some(grant.learned_capacity),
             effective_capacity: Some(grant.effective_capacity),
@@ -1092,6 +1172,12 @@ impl CapacityBroker {
         };
         ownership.permit_id = Some(grant.permit_id.clone());
         write_response(&mut stream, &response).await?;
+
+        if let Some(ticket) = ticket {
+            return self
+                .serve_transport(&mut stream, &request, &grant.permit_id, ticket)
+                .await;
+        }
 
         let mut release = [0_u8; 4096];
         loop {
@@ -1274,6 +1360,7 @@ impl CapacityBroker {
         };
         state.remote.queued.retain(|id| *id != pending_id);
         state.remote.verifying.remove(&pending_id);
+        state.remote.destination.remove(&pending_id);
         if let PendingOutcome::Granted(grant) = &pending.outcome {
             state.active.remove(&grant.permit_id);
         }
@@ -1401,7 +1488,10 @@ impl State {
             learned,
             cap,
             registered_runs: BTreeMap::new(),
-            remote: remote::RemoteState::default(),
+            remote: remote::RemoteState {
+                available_mb: HostMemory::read(Path::new("/proc")).map_or(0, |m| m.available >> 20),
+                ..Default::default()
+            },
             incoming: BTreeMap::new(),
             resources: BTreeMap::new(),
             reservations: BTreeMap::new(),
@@ -1439,7 +1529,10 @@ impl State {
     }
 
     fn waiting(&self) -> usize {
-        self.local_waiting() + self.remote.queued.len() + self.remote.verifying.len()
+        self.local_waiting()
+            + self.remote.queued.len()
+            + self.remote.verifying.len()
+            + self.remote.destination.len()
     }
 
     fn local_waiting(&self) -> usize {
@@ -2002,6 +2095,7 @@ async fn send_denied(stream: &mut UnixStream, message: &str) {
     let response = BrokerResponse {
         schema: CAPACITY_PROTOCOL_SCHEMA,
         status: "denied",
+        transport: None,
         permit_id: None,
         learned_capacity: None,
         effective_capacity: None,

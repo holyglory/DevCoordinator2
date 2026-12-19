@@ -17,7 +17,18 @@ impl Repository {
     // trailing bytes. Bound both input and output across the whole revision.
     // Blobs can be large. Keep only their header while hashing all bytes.
     fn object(&mut self, id: &str, kind: &str, limit: u64) -> Result<Vec<u8>> {
-        let file = self.file(&loose(id)?)?;
+        let path = loose(id)?;
+        if !self.entries.contains_key(&path) {
+            let object_id = gix_hash::ObjectId::from_hex(id.as_bytes()).map_err(|_| refuse())?;
+            for pack in &self.packs {
+                if let Some(data) = pack.read(&object_id, kind, limit.min(self.expanded))? {
+                    self.expanded -= data.len() as u64;
+                    return Ok(data);
+                }
+            }
+            return Err(refuse());
+        }
+        let file = self.file(&path)?;
         let before = stamp(&file)?;
         self.compressed = self.compressed.checked_sub(before.2).ok_or_else(refuse)?;
         let mut input = BufReader::new(&file);
@@ -129,7 +140,9 @@ impl Repository {
             return Err(refuse());
         }
         while let Some(parent) = lines.peek().and_then(|line| line.strip_prefix("parent ")) {
-            if !self.entries.contains_key(&loose(parent)?) {
+            if !self.entries.contains_key(&loose(parent)?)
+                && !self.packs.iter().any(|pack| pack.contains(parent))
+            {
                 return Err(refuse());
             }
             lines.next();
@@ -150,8 +163,20 @@ impl Repository {
                 return Err(refuse());
             }
         }
-        if lines.next().is_some() {
-            return Err(refuse());
+        // The commit object identity already binds all signature bytes.
+        // Accept Git's multi-line headers without invoking a signing program
+        // or making a claim about the signer.
+        let mut signatures = std::collections::BTreeSet::new();
+        while let Some(header) = lines.next() {
+            let (key, value) = header.split_once(' ').ok_or_else(refuse)?;
+            if !matches!(key, "gpgsig" | "gpgsig-sha256")
+                || value.is_empty()
+                || !signatures.insert(key)
+                || !lines.peek().is_some_and(|line| line.starts_with(' '))
+            {
+                return Err(refuse());
+            }
+            while lines.next_if(|line| line.starts_with(' ')).is_some() {}
         }
         Ok(())
     }

@@ -31,6 +31,9 @@ const SENTINEL: &[u8] = b"FINAL-SENTINEL\n";
 const FORMER_STREAM_LIMIT: usize = 4 * 1024 * 1024;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+// A fork can briefly inherit a log lease until exec. Keep the 431-process
+// burst out of the other fixture's immediate maintenance lock assertions.
+static PROCESS_SPAWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Repository {
     root: PathBuf,
@@ -166,6 +169,7 @@ fn check_status(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hundreds_of_discovered_cases_finish_with_complete_queryable_logs() {
+    let spawning = PROCESS_SPAWN.lock().await;
     let repository = Repository::new();
     fs::create_dir_all(repository.current()).expect("create run directory");
     fs::create_dir_all(repository.logs()).expect("create log directory");
@@ -205,6 +209,7 @@ async fn hundreds_of_discovered_cases_finish_with_complete_queryable_logs() {
     .run()
     .await
     .expect("run");
+    drop(spawning);
     assert_eq!(report.status, RunStatus::Failed);
     assert_eq!(report.checks[0].status, LeafStatus::Failed);
     assert_eq!(report.checks[0].case_count, 431);
@@ -624,6 +629,7 @@ async fn executor_logs_remain_complete_queryable_and_catalogue_safe() {
             && reference.validate().is_ok()
     }));
 
+    let _maintenance = PROCESS_SPAWN.lock().await;
     let prune = prune_logs(
         &repository.root,
         LogPruneRequest {

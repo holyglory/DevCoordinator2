@@ -1,6 +1,7 @@
 mod ipc;
 mod runner;
 mod store;
+mod transport;
 
 use devcoordinator2_worker::{
     Health, MetricsSampler, QueueItem, Reply, Request, Scheduler, VERSION, coordinator_admit,
@@ -14,6 +15,7 @@ use store::{Store, reject};
 
 struct Service {
     store: Store,
+    transports: transport::Claims,
     runners: runner::Supervisors,
     scheduler: Scheduler,
     sampler: MetricsSampler,
@@ -27,17 +29,20 @@ impl Service {
     fn open(root: PathBuf, coordinator: bool) -> io::Result<Self> {
         let sampler = MetricsSampler::new(&root);
         let store = Store::open(root)?;
+        let transports = transport::Claims::open(&store.root, store.worker_id())?;
         Ok(Self {
             health: Health {
                 coordinator,
                 version: VERSION,
                 exact_output_files: true,
+                transport_claims: true,
                 worker_id: store.worker_id().to_owned(),
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
                 ..Health::default()
             },
             store,
+            transports,
             sampler,
             coordinator,
             scheduler: Scheduler::default(),
@@ -87,6 +92,7 @@ impl Service {
     fn update(&mut self) -> io::Result<()> {
         self.runners.reconcile(&mut self.store)?;
         let mut queue = self.store.queue();
+        self.transports.extend(&mut queue)?;
         let synced = self.synchronize(&queue);
         let stamp = now();
         if self.health.sampled_at != stamp {
@@ -132,10 +138,14 @@ impl Service {
                     continue;
                 }
                 let row = &mut queue[index];
-                self.store.admit(&row.id)?;
-                let record = &self.store.jobs[&row.id];
-                row.since = record.since;
-                row.phase.clone_from(&record.phase);
+                if self.transports.contains(&row.id) {
+                    self.transports.reserve(row)?;
+                } else {
+                    self.store.admit(&row.id)?;
+                    let record = &self.store.jobs[&row.id];
+                    row.since = record.since;
+                    row.phase.clone_from(&record.phase);
+                }
             }
             queue.extend(deferred);
             self.runners.reconcile(&mut self.store)?;
@@ -155,6 +165,23 @@ impl Service {
 
     fn handle(&mut self, request: Request) -> io::Result<Reply> {
         match request {
+            Request::Transport { claim } => {
+                if self.store.jobs.contains_key(&claim.id) {
+                    return Err(reject("different_job"));
+                }
+                let id = self.transports.enqueue(claim)?;
+                self.update()?;
+                self.transports.status(&id)
+            }
+            Request::ActivateTransport { id, origin } => {
+                self.update()?;
+                self.transports
+                    .activate(&id, &origin, self.health.accepting)
+            }
+            Request::ReleaseTransport { id, origin } => self.transports.release(&id, &origin),
+            Request::Begin { job } if self.transports.contains(&job.id) => {
+                Err(reject("different_job"))
+            }
             Request::Health | Request::Pause { .. } => {
                 if let Request::Pause { paused } = request {
                     self.store.pause(paused)?;

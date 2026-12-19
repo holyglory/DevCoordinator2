@@ -2,7 +2,8 @@
 //! interpret repository settings or follow metadata into another directory.
 //! SHA-1 is used only for Git's object names and index format.
 use super::{
-    MAX_BYTES, MAX_FILES, Result, Stamp, beneath, identity, meta, refuse, small_file, stamp, uid,
+    Cost, Limits, MAX_BYTES, Result, Stamp, beneath, identity, meta, reason, refuse, small_file,
+    stamp, uid,
 };
 use crate::storage::hex;
 use rustix::fs::{Dir, OFlags};
@@ -14,6 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
 mod objects;
+mod packs;
 
 type Id = [u8; 20];
 type Files = BTreeMap<OsString, Blob>;
@@ -61,6 +63,11 @@ fn branch(path: &str) -> bool {
     })
 }
 
+fn tag(path: &str) -> bool {
+    path.strip_prefix("refs/tags/")
+        .is_some_and(|name| branch(&format!("refs/heads/{name}")))
+}
+
 fn marker(path: &str) -> bool {
     path.strip_suffix("-workspace.json").is_some_and(|slug| {
         !slug.is_empty()
@@ -76,7 +83,8 @@ fn sample_hook(path: &str) -> bool {
 }
 
 fn allowed(path: &str, dir: bool) -> bool {
-    if branch(path.strip_prefix("logs/").unwrap_or(path)) {
+    let ref_path = path.strip_prefix("logs/").unwrap_or(path);
+    if branch(ref_path) || tag(ref_path) {
         return true;
     }
     if dir {
@@ -91,6 +99,7 @@ fn allowed(path: &str, dir: bool) -> bool {
                 | "logs"
                 | "logs/refs"
                 | "logs/refs/heads"
+                | "logs/refs/tags"
                 | "hooks"
                 | "info"
                 | "branches"
@@ -107,7 +116,12 @@ fn allowed(path: &str, dir: bool) -> bool {
                 | "logs/HEAD"
                 | "description"
                 | "info/exclude"
+                | "info/refs"
+                | "objects/info/packs"
+                | "objects/info/commit-graph"
+                | "packed-refs"
         ) || sample_hook(path)
+            || packs::name(path).is_some()
             || marker(path)
             || path
                 .strip_prefix("objects/")
@@ -116,13 +130,14 @@ fn allowed(path: &str, dir: bool) -> bool {
     }
 }
 
-// Inventory even the metadata we do not read. No hook, redirect, link, pack,
+// Inventory even the metadata we do not read. No hook, redirect, link,
 // lock, replacement ref or in-progress operation may silently change the view.
 fn inventory(
     dir: &File,
     prefix: &str,
     owner: u32,
     entries: &mut BTreeMap<String, Stamp>,
+    max_entries: usize,
 ) -> Result<()> {
     let initial = stamp(dir)?;
     let mut listing = Dir::read_from(dir).map_err(|_| refuse())?;
@@ -134,7 +149,7 @@ fn inventory(
         }
         let path = format!("{prefix}{name}");
         let m = meta(&beneath(dir, name.as_ref(), OFlags::PATH)?)?;
-        if entries.len() >= 65536
+        if entries.len() >= max_entries
             || path.len() > 1024
             || path.split('/').count() > 32
             || m.uid() != owner
@@ -149,7 +164,7 @@ fn inventory(
             if stamp(&child)? != identity(&m) {
                 return Err(refuse());
             }
-            inventory(&child, &format!("{path}/"), owner, entries)?;
+            inventory(&child, &format!("{path}/"), owner, entries, max_entries)?;
         } else if !m.is_file() || m.nlink() != 1 || (m.mode() & 0o111 != 0 && !sample_hook(&path)) {
             return Err(refuse());
         }
@@ -165,6 +180,7 @@ struct Repository {
     entries: BTreeMap<String, Stamp>,
     compressed: u64,
     expanded: u64,
+    packs: Vec<packs::Pack>,
 }
 
 impl Repository {
@@ -184,6 +200,41 @@ impl Repository {
         String::from_utf8(small_file(&self.file(path)?, 65536)?).map_err(|_| refuse())
     }
 
+    fn packed_head(&self, target: &str) -> Result<Option<String>> {
+        if !self.entries.contains_key("packed-refs") {
+            return Ok(None);
+        }
+        let contents = small_file(&self.file("packed-refs")?, 16 << 20)?;
+        let mut refs = std::collections::BTreeSet::new();
+        let mut head = None;
+        let mut annotated_tag = false;
+        for (index, line) in std::str::from_utf8(&contents)
+            .map_err(|_| refuse())?
+            .lines()
+            .enumerate()
+        {
+            if index == 0 && line.starts_with("# pack-refs with:") {
+                continue;
+            }
+            if let Some(peeled) = line.strip_prefix('^') {
+                if !annotated_tag || !lowercase_hex(peeled, 40) {
+                    return Err(refuse());
+                }
+                annotated_tag = false;
+                continue;
+            }
+            let (id, name) = line.split_once(' ').ok_or_else(refuse)?;
+            annotated_tag = tag(name);
+            if !lowercase_hex(id, 40) || !(branch(name) || annotated_tag) || !refs.insert(name) {
+                return Err(refuse());
+            }
+            if name == target {
+                head = Some(id.to_owned());
+            }
+        }
+        Ok(head)
+    }
+
     fn head(&self) -> Result<(String, [u8; 32])> {
         let raw = self.text("HEAD")?;
         let target = raw
@@ -191,7 +242,8 @@ impl Repository {
             .and_then(|s| s.strip_suffix('\n'))
             .filter(|s| branch(s))
             .ok_or_else(refuse)?;
-        let mut head = None;
+        // A post-pack commit creates a loose ref which shadows its packed tip.
+        let mut head = self.packed_head(target)?;
         // The adapter owns the meaning of its registration. Bind its exact
         // file, contents and branch privately without using any path from it.
         let mut registration = None;
@@ -207,7 +259,7 @@ impl Repository {
                     return Err(refuse());
                 }
                 registration = Some((path, metadata, bytes));
-            } else if branch(path) && metadata.5 & libc::S_IFMT == libc::S_IFREG {
+            } else if (branch(path) || tag(path)) && metadata.5 & libc::S_IFMT == libc::S_IFREG {
                 if metadata.2 != 41 {
                     return Err(refuse());
                 }
@@ -229,15 +281,15 @@ impl Repository {
     }
 }
 
-// Accept the serialized init settings and inert identity fields only. In
-// particular, no includes, quoting, line continuation or command-valued keys.
+// Recognize ordinary init, identity and signing preferences without resolving
+// any signing keys or commands. No includes, continuation or program settings.
 fn config(raw: &str) -> Result<()> {
     let mut section = "";
     let mut format = false;
     let mut worktree = false;
     for line in raw.lines() {
         let line = line.trim_matches([' ', '\t']);
-        if matches!(line, "[core]" | "[user]") {
+        if matches!(line, "[core]" | "[user]" | "[commit]" | "[gpg]" | "[tag]") {
             section = line;
             continue;
         }
@@ -255,7 +307,9 @@ fn config(raw: &str) -> Result<()> {
             ("[core]", "filemode" | "logallrefupdates", "true")
             | ("[core]", "autocrlf", "false")
             | ("[core]", "hooksPath" | "hookspath", "/dev/null") => {}
-            ("[user]", "name" | "email", text)
+            ("[commit]" | "[tag]", "gpgsign" | "gpgSign", "true" | "false")
+            | ("[gpg]", "format", "openpgp" | "ssh" | "x509") => {}
+            ("[user]", "name" | "email" | "signingkey" | "signingKey", text)
                 if !text.contains(['\\', '"']) && !text.chars().any(char::is_control) => {}
             _ => return Err(refuse()),
         }
@@ -319,35 +373,49 @@ fn index<'a>(
     Ok(Some(cache))
 }
 
-pub(super) fn revision(root: &File, measured: &Files) -> Result<(String, [u8; 32])> {
+pub(super) fn revision(
+    root: &File,
+    measured: &Files,
+    limits: &Limits,
+    cost: &mut Cost,
+) -> Result<(String, [u8; 32])> {
     let owner = uid()?;
     let dir = beneath(root, ".git".as_ref(), OFlags::DIRECTORY)?;
     let m = meta(&dir)?;
-    if m.uid() != owner || m.mode() & 0o6022 != 0 || measured.len() > MAX_FILES as usize {
+    if m.uid() != owner || m.mode() & 0o6022 != 0 || measured.len() > limits.max_files as usize {
         return Err(refuse());
     }
     let mut entries = BTreeMap::new();
-    inventory(&dir, "", owner, &mut entries)?;
+    let max_entries = (limits.max_files as usize * 3).max(65536);
+    inventory(&dir, "", owner, &mut entries, max_entries)?;
     // Include room for compression overhead, tree objects and the commit.
-    let budget = MAX_BYTES + 16 * 1024 * 1024;
+    let budget = limits.max_bytes + (limits.max_files as u64 * 2048).max(16 << 20);
     let mut repo = Repository {
         dir,
         entries,
         compressed: budget,
         expanded: budget,
+        packs: Vec::new(),
     };
-    config(&repo.text("config")?)?;
+    config(&repo.text("config")?).map_err(|_| {
+        reason("The Git configuration is unsupported. Check includes and command settings.")
+    })?;
     let (head, binding) = repo.head()?;
-    let index_bytes = small_file(&repo.file("index")?, 8 * 1024 * 1024)?;
+    let index_bytes = small_file(
+        &repo.file("index")?,
+        (limits.max_files as u64 * 2048).max(8 << 20),
+    )?;
     let mut files = Vec::new();
-    let expected_cache = index(&index_bytes, measured, &mut files)?;
+    let expected_cache = index(&index_bytes, measured, &mut files)
+        .map_err(|_| reason("The Git index is unsupported or differs from the working files."))?;
+    repo.packs = packs::load(&repo, limits, cost)?;
     let (tree, cache) = repo.tree(b"", &files)?;
     if expected_cache.is_some_and(|expected| expected != cache.as_slice()) {
         return Err(refuse());
     }
     repo.commit(&head, &tree)?;
     let mut current = BTreeMap::new();
-    inventory(&repo.dir, "", owner, &mut current)?;
+    inventory(&repo.dir, "", owner, &mut current, max_entries)?;
     if current != repo.entries
         || stamp(&beneath(root, ".git".as_ref(), OFlags::DIRECTORY)?)? != identity(&m)
     {

@@ -280,7 +280,7 @@ impl StorageService {
         let id=self.database.transaction(|c| {
             c.query_row("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))",
                 [&seed.resource_key], |r|r.get::<_,i32>(0))?;
-            locks::ensure_tree_editable(c,&seed.resource_key,&seed.ancestor_keys,None)?;
+            locks::guard_build(c,&seed.resource_key,&seed.ancestor_keys)?;
             let previous=c.query_row(
                 "SELECT record_json FROM storage_artifacts WHERE projection_resource_key=$1
                  AND removed_at_ms IS NULL AND record_json ? 'cargo_build' FOR UPDATE",
@@ -734,6 +734,21 @@ pub(super) mod tests {
                 api::JobState::Running
             ));
             let protect = (|| -> Result<_, ProtocolError> {
+                // Starting another build can change outputs. Unlike extending
+                // protection, it must wait for this observation to finish.
+                let mut next = begin(&target, Purpose::Reusable);
+                next.run_id = "2".repeat(32);
+                let error = service.build(next, &caller).unwrap_err();
+                assert_eq!(error.code, devcoordinator2_api::ErrorCode::Busy);
+                assert_eq!(error.message, "artifact_revalidation_in_progress");
+                let recovery = error.recovery.unwrap();
+                assert!(recovery.waitable && recovery.retryable);
+                assert_eq!(
+                    recovery.options[0].operation.as_deref(),
+                    Some("storage.job.status")
+                );
+                assert_eq!(recovery.options[0].target.as_ref(), Some(&check.job_id));
+                assert_eq!(service.artifact(&id)?.revision, finished.revision);
                 let lease = service.lease(request(None, 21_600), &caller)?;
                 let lease = service.lease(request(Some(lease.lease_id), 43_200), &caller)?;
                 let held = service.artifact(&id)?;

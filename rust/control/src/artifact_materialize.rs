@@ -19,10 +19,11 @@ use sha2::{Digest, Sha256};
 
 use crate::client;
 
-const MAX_ARTIFACTS: usize = 8;
-const MAX_FILES: usize = 4_096;
-const MAX_ARTIFACT_BYTES: u64 = 1_024 * 1_024 * 1_024;
-const MAX_TOTAL_BYTES: u64 = 2 * 1_024 * 1_024 * 1_024;
+use devcoordinator2_executor_protocol::{
+    MAX_RETAINED_ARTIFACT_BYTES as MAX_ARTIFACT_BYTES, MAX_RETAINED_ARTIFACT_FILES as MAX_FILES,
+    MAX_RETAINED_ARTIFACT_TOTAL_BYTES as MAX_TOTAL_BYTES, MAX_RETAINED_ARTIFACTS as MAX_ARTIFACTS,
+    valid_test_name,
+};
 const MAX_PAGE: usize = 100;
 const MAX_CHUNK_BYTES: u32 = 180 * 1_024;
 const TREE_DOMAIN: &[u8] = b"devcoordinator2-retained-artifact-tree-v1\0";
@@ -543,7 +544,7 @@ fn validate_request(request: &MaterializeRequest) -> Result<String, MaterializeE
     if !valid_run_id(&request.run_id) {
         return Err(MaterializeError::input("run_id is invalid"));
     }
-    if !valid_simple_name(&request.check, 64) {
+    if !valid_test_name(&request.check) {
         return Err(MaterializeError::input("check is invalid"));
     }
     Ok(source_path)
@@ -566,7 +567,7 @@ fn validate_root_catalog(
         || !valid_sha256(&root.source_sha256)
         || !valid_sha256(&root.config_sha256)
         || !valid_sha256(&root.run_metadata_sha256)
-        || !valid_simple_name(&root.test, 32)
+        || !valid_test_name(&root.test)
         || !matches!(root.run_status.as_str(), "running" | "passed" | "failed")
         || root.artifacts.is_empty()
         || root.artifacts.len() > MAX_ARTIFACTS
@@ -600,7 +601,7 @@ fn validate_root_catalog(
 }
 
 fn validate_summary(summary: &ArtifactSummary) -> Result<(), MaterializeError> {
-    if !valid_simple_name(&summary.name, 64)
+    if !valid_test_name(&summary.name)
         || summary.size > MAX_ARTIFACT_BYTES
         || summary.files == 0
         || summary.files as usize > MAX_FILES
@@ -628,7 +629,7 @@ fn select_artifacts(
     let mut selected = Vec::with_capacity(requested.len());
     let mut names = HashSet::new();
     for name in requested {
-        if !valid_simple_name(name, 64) || !names.insert(name.as_str()) {
+        if !valid_test_name(name) || !names.insert(name.as_str()) {
             return Err(MaterializeError::tampered(
                 "requested retained artifact name is missing or repeated",
             ));
@@ -772,16 +773,6 @@ fn valid_run_id(value: &str) -> bool {
         && bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn valid_simple_name(value: &str, maximum: usize) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= maximum
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 fn valid_relative_file(value: &str) -> bool {
@@ -1311,7 +1302,7 @@ mod tests {
             run_id: "t20260903T120000Z-abcd".into(),
             check: "browser".into(),
             manifest_sha256: "a".repeat(64),
-            test: "complete".into(),
+            test: "desktop-chain-product-readback-740".into(),
             requested_tier: ValidationTier::Release,
             readiness_eligible: true,
             proof: ProofKind::Complete,

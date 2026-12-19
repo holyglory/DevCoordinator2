@@ -4793,6 +4793,21 @@ fn shared_postgres_inspection_stays_available_while_docker_cleanup_is_stalled() 
     );
 }
 
+// Other tests fork subprocesses. Wait for any descriptor inherited before
+// exec to close while establishing the fixture, before releasing the gate.
+fn acquire_cleanup_fixture_lock(file: &std::fs::File) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return,
+            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            value => panic!("cleanup fixture could not acquire its lock: {value:?}"),
+        }
+    }
+}
+
 #[test]
 fn shared_postgres_owned_cleanup_observes_complete_without_repeating_an_admitted_operation() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -4830,19 +4845,7 @@ fn shared_postgres_owned_cleanup_observes_complete_without_repeating_an_admitted
     world.systemd.finish(&started.unit);
     let active_use =
         std::fs::File::open(path.join(format!("{}.lease", record.owner_token))).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match rustix::fs::flock(
-            &active_use,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        ) {
-            Ok(()) => break,
-            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(1))
-            }
-            value => panic!("owned cleanup did not release active use: {value:?}"),
-        }
-    }
+    acquire_cleanup_fixture_lock(&active_use);
     // An already-admitted peer owns both leases, performs the real adapter
     // cleanup, and publishes its receipt before releasing its operation lease.
     // Observe the rejected mutation attempt and then the owned caller's
@@ -4922,11 +4925,7 @@ fn exercise_owned_cleanup_metadata_contention(after_mutation: bool) {
         .join(".devcoordinator/test/containers/pending")
         .join(&started.run_id);
     let directory = std::fs::File::open(&directory_path).unwrap();
-    rustix::fs::flock(
-        &directory,
-        rustix::fs::FlockOperation::NonBlockingLockExclusive,
-    )
-    .unwrap();
+    acquire_cleanup_fixture_lock(&directory);
     let mut activity = FixtureFileEvents::watch_closes(&directory_path, true);
     gate.0.lock().unwrap().1 = true;
     gate.1.notify_all();
@@ -5841,3 +5840,59 @@ mod remote_capacity;
 mod run_selection;
 #[path = "test_lifecycle/start_continuation.rs"]
 mod start_continuation;
+
+#[test]
+fn failed_diagnostics_can_be_held_until_release_or_expiry_only_on_the_original_run() {
+    let world = LifecycleWorld::new();
+    let started = world.start();
+    let now = || {
+        u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap()
+    };
+    let hold = |id: &str, until_ms| {
+        world
+            .lifecycle
+            .hold_scratch(devcoordinator2_api::params::HoldTestScratch {
+                path: world.worktree.to_string_lossy().to_string(),
+                run_id: id.to_string(),
+                until_ms,
+            })
+    };
+    let deadline = now() + 60_000;
+    assert!(hold(&started.run_id, deadline).is_err());
+    let current = world.worktree.join(".devcoordinator/test/current");
+    let file = current.join("scratch/failed-open");
+    std::fs::write(&file, b"important").unwrap();
+    std::fs::remove_file(current.join(REPORT_FILE)).unwrap();
+    world.systemd.finish(&started.unit);
+    world.wait_status(TestStatus::Failed);
+    assert!(hold("wrong-run", deadline).is_err());
+    assert!(hold(&started.run_id, now() + 86_401_000).is_err());
+    let receipt = hold(&started.run_id, deadline).unwrap();
+    assert!(receipt.held);
+    assert_eq!(hold(&started.run_id, deadline).unwrap(), receipt);
+    assert!(
+        world
+            .try_start()
+            .unwrap_err()
+            .message
+            .contains("test.scratch.hold")
+    );
+    assert!(hold("wrong-run", 0).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"important");
+    assert!(!hold(&started.run_id, 0).unwrap().held);
+    assert_eq!(std::fs::read(&file).unwrap(), b"important");
+    // Simulate time passing without a timing-dependent sleep.
+    hold(&started.run_id, deadline).unwrap();
+    let path = current.join("diagnostic-hold.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["issued_at_ms"] = serde_json::json!(now() - 90_000);
+    record["until_ms"] = serde_json::json!(now() - 30_000);
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let second = world.start();
+    assert!(!file.exists());
+    assert!(hold(&started.run_id, 0).is_err());
+    world.systemd.finish(&second.unit);
+    world.wait_status(TestStatus::Passed);
+    assert!(hold(&second.run_id, deadline).is_err());
+}

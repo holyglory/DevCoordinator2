@@ -410,6 +410,98 @@ fn disconnected_transfers_worker_restart_and_verified_cleanup() {
 }
 
 #[test]
+fn transport_custody_and_direct_jobs_share_the_same_destination_lock() {
+    let (temp, mut job, bytes) = fixture("nonzero");
+    let root = temp.path();
+    let (server, mut session) = start(root);
+    let health = session
+        .call(Request::Pause { paused: true })
+        .health
+        .unwrap();
+    assert!(health.transport_claims);
+    let claim = devcoordinator2_worker::TransportClaim {
+        id: format!("transport-{}", "a".repeat(32)),
+        origin: "origin-test".into(),
+        project: "fixture".into(),
+        title: "Wrapper".into(),
+        demand: Demand {
+            exclusive: vec!["gpu".into()],
+            ..Default::default()
+        },
+    };
+    let request = Request::Transport {
+        claim: claim.clone(),
+    };
+    let activate = Request::ActivateTransport {
+        id: claim.id.clone(),
+        origin: claim.origin.clone(),
+    };
+    let release = Request::ReleaseTransport {
+        id: claim.id.clone(),
+        origin: claim.origin.clone(),
+    };
+    assert_eq!(session.call(request.clone()).phase, "waiting");
+    assert!(session.send(activate.clone()).error.is_some());
+    session.call(Request::Pause { paused: false });
+    assert_eq!(session.call(request.clone()).phase, "reserved");
+    assert_eq!(session.call(activate.clone()).phase, "running");
+    assert_eq!(session.call(activate).phase, "running");
+    let mut other = claim.clone();
+    other.demand.quiet = true;
+    assert!(
+        session
+            .send(Request::Transport { claim: other })
+            .error
+            .is_some()
+    );
+    job.demand.exclusive.push("gpu".into());
+    session.submit(&job, &bytes);
+    let check = |session: &mut Session| {
+        let queue = session.call(Request::Health).health.unwrap().queue;
+        assert_eq!(
+            queue.iter().find(|row| row.id == claim.id).unwrap().phase,
+            "running"
+        );
+        assert_eq!(
+            queue.iter().find(|row| row.id == job.id).unwrap().reason,
+            "resource"
+        );
+        assert!(!root.join("starts").exists());
+    };
+    check(&mut session);
+    drop(session);
+    drop(server);
+    let (_server, mut session) = start(root);
+    check(&mut session);
+    assert!(
+        session
+            .send(Request::ReleaseTransport {
+                id: claim.id.clone(),
+                origin: "wrong-origin".into()
+            })
+            .error
+            .is_some()
+    );
+    assert_eq!(session.call(request).phase, "running");
+    assert_eq!(session.call(release.clone()).phase, "released");
+    assert_eq!(session.call(release).phase, "released");
+    let result = session.await_phase(&job, "complete");
+    verify(root, &result, &session.read(&job, 0));
+    session.call(Request::Ack {
+        id: job.id,
+        sha256: result.result_sha256,
+    });
+    assert!(
+        session
+            .call(Request::Health)
+            .health
+            .unwrap()
+            .queue
+            .is_empty()
+    );
+}
+
+#[test]
 fn device_reservation_local_priority_and_nonzero_process_evidence() {
     let (temp, mut job, bytes) = fixture("nonzero");
     let root = temp.path();

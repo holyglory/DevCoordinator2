@@ -49,6 +49,7 @@ pub fn direct_local_project_target(check: &protocol::CheckPlan) -> Option<&str> 
         && !target.starts_with('-')
         && output == "--output"
         && !directory.starts_with('-')
+        && !retained.path.is_empty()
         && directory == &retained.path)
         .then_some(target.as_str())
 }

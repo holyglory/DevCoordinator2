@@ -8,6 +8,136 @@ use devcoordinator2_executor_core::{
 use tokio::time::timeout;
 
 #[test]
+fn transport_preview_pins_program_inputs_and_destination_without_authorizing_the_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = LifecycleWorld::new();
+    let tools = tempfile::tempdir().unwrap();
+    let binary = tools.path().join("sealed-transfer");
+    let dependency = tools.path().join("helper");
+    for path in [&binary, &dependency] {
+        std::fs::copy("/usr/bin/true", path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let name = "desktop-chain-product-readback-740";
+    let declaration = world.worktree.join(".devcoordinator.toml");
+    let declaration_json = serde_json::json!({
+        "destination":"runner","role":"execute","dependencies":[dependency],
+        "local_millicores":100,"local_memory_mb":64,
+        "demand":{"cores":2,"memory_mb":128,"exclusive":["gpu"],"quiet":true}
+    });
+    let config = format!(
+        r#"
+schema=2
+[test.{name}]
+[[test.{name}.check]]
+name="packet"
+tier="development"
+phase="build"
+command=["true"]
+produces=["target/output.bin"]
+[[test.{name}.check]]
+name="transfer"
+tier="development"
+command=["{}"]
+consumes=[{{check="packet",path="target/output.bin"}}]
+env={{DC2_TRANSPORT='{declaration_json}'}}
+[[test.{name}.check]]
+name="unrelated"
+tier="development"
+command=["true"]
+"#,
+        binary.display()
+    );
+    std::fs::write(&declaration, &config).unwrap();
+    Registry::new(world.database.clone())
+        .register(&world.worktree, world.caller.uid, world.caller.gid)
+        .unwrap();
+    let request = serde_json::json!({"path":world.worktree,"test":name,"check":"transfer"});
+    let preview = || {
+        world.lifecycle.preview_capacity(
+            serde_json::from_value(request.clone()).unwrap(),
+            &world.caller,
+        )
+    };
+    let uid = world.caller.uid;
+    assert!(preview().is_err());
+    world.database.call(|c| {
+        c.execute("INSERT INTO execution_hosts(name, target, owner_uid, worker_id) VALUES('local','fixture/unavailable',$1,'origin'),('runner','fixture/destination',$1,'worker')", [uid])?;
+        Ok(())
+    }).unwrap();
+    assert!(preview().is_err(), "v1 worker cannot own claims");
+    world.database.call(|c| {
+        c.execute("UPDATE execution_hosts SET health=jsonb_build_object('transport_claims',true) WHERE name='runner'", [])?;
+        Ok(())
+    }).unwrap();
+    let binding = preview().unwrap();
+    let info = binding.transport.as_ref().unwrap();
+    assert_eq!(binding.test, name);
+    assert_eq!(
+        (
+            info.inputs,
+            info.dependencies,
+            info.exclusive_resources,
+            info.quiet
+        ),
+        (1, 1, 1, true)
+    );
+    let safe = serde_json::to_string(&binding).unwrap();
+    assert!(
+        !safe.contains("sealed-transfer")
+            && !safe.contains("output.bin")
+            && !safe.contains("runner")
+    );
+    std::fs::write(world.worktree.join("unrelated"), "new").unwrap();
+    std::fs::write(&declaration, config.replace("unrelated", "other")).unwrap();
+    assert_eq!(preview().unwrap(), binding);
+    for changed in [
+        config.replace("output.bin", "changed.bin"),
+        config.replace("gpu", "camera"),
+        config.replace("100", "120"),
+    ] {
+        std::fs::write(&declaration, changed).unwrap();
+        assert_ne!(preview().unwrap().binding_digest, binding.binding_digest);
+    }
+    std::fs::write(
+        &declaration,
+        config.replace("DC2_TRANSPORT=", "LD_PRELOAD='bad',DC2_TRANSPORT="),
+    )
+    .unwrap();
+    assert!(preview().is_err());
+    std::fs::write(&declaration, &config).unwrap();
+    for path in [&binary, &dependency] {
+        std::fs::copy("/usr/bin/false", path).unwrap();
+        assert_ne!(preview().unwrap().binding_digest, binding.binding_digest);
+        std::fs::copy("/usr/bin/true", path).unwrap();
+        assert_eq!(preview().unwrap(), binding);
+    }
+    world
+        .database
+        .call(|c| {
+            c.execute(
+                "UPDATE execution_hosts SET target='fixture/changed' WHERE name='runner'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_ne!(preview().unwrap().binding_digest, binding.binding_digest);
+    let start: StartTest =
+        serde_json::from_value(serde_json::json!({"path":world.worktree,"test":name})).unwrap();
+    assert_eq!(
+        world
+            .lifecycle
+            .start(start, &world.caller)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(world.systemd.starts.load(Ordering::SeqCst), 0);
+    assert!(!world.worktree.join(".devcoordinator/test/current").exists());
+}
+
+#[test]
 fn preview_binds_the_exact_registered_selection_without_starting_or_replacing_it() {
     use devcoordinator2_api::params::PreviewTestCapacity;
     let world = LifecycleWorld::new();
