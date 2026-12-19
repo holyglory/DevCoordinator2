@@ -169,6 +169,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 - Reproduce a changed detector or workflow gap before editing it.
 - Keep each `SKILL.md` authoritative and mirror enforceable behavior in its
   self-tests.
+- When a code change also updates the shared instructions, run the focused
+  Coordinator skill self-test on the combined tree before integration. It
+  reads every policy module. Preserve the 120 KiB total limit and all
+  safeguards by removing duplication when necessary.
 - Detector changes need realistic must-catch cases and false-positive guards.
 - Keep `rust/tooling/` as the one shared source for audit builders, verifiers,
   evidence handling, and self-tests. Audit skills invoke the installed

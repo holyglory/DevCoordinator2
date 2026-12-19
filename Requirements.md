@@ -937,6 +937,11 @@ not contradict them.
   unchanged. Linux watches directory events; other supported Unix platforms
   use one software-owned watcher at no more than 100 ms intervals.
 
+- **REQ-REL-10** (2026-12-19) The focused Coordinator skill self-test must
+  verify the shared policy in the same source tree. Load the complete bundle
+  in manifest order and reject an over-limit combination even if every file
+  fits individually. Report the reason without exposing the policy text.
+
 ## Phase 1 acceptance checklist (executed in this delivery)
 
 1. `test start` confirms the process or its completion before acknowledging
