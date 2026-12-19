@@ -927,6 +927,10 @@ not contradict them.
   the canonical live checkout. No vendored harness tree, synchronization tool,
   standalone skill package, fallback import, or standalone-package validation
   remains.
+- **REQ-REL-08a** Skill link reports identify the SHA-256 tree encoding.
+  Independent tools must reproduce it across all six skills. Keep file pins,
+  Git identity and the tooling release separately verifiable. Preserve older
+  journals and backups on a mismatch, including during forced rollback.
 
 - **REQ-REL-09** (2026-09-05): The daemon owns its local endpoint before
   opening persistent state or recovering work. Duplicate startup never removes

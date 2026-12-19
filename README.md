@@ -73,6 +73,8 @@ devcoordinator2-tooling skills policy plan \
 Apply only the reviewed plan using its required private transaction and digest.
 Installed entries are direct absolute links to this checkout. Unrelated skills
 and runtime files are preserved.
+See [skill fingerprints](docs/skill-fingerprints.md) for the version 4 tree
+encoding, independent checks and how to handle older rollback records.
 The reviewed [canonical-source handoff](docs/canonical-source-handoff-host-runbook.md)
 keeps executable releases outside source and moves the checkout only within the
 offline installer transaction.

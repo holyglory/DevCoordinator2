@@ -158,6 +158,10 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
   checkout. Preserve unrelated runtime entries and use the reviewed link
   transactions exposed by the source-owned `devcoordinator2-tooling skills links`
   and `devcoordinator2-tooling skills policy` commands.
+- Verify installed skill links, the approved Git tree, file bytes and modes
+  separately from the tool release. Use the versioned format in
+  `docs/skill-fingerprints.md`. Keep historical fingerprints as observations.
+  Preserve the transaction and backup if their contents cannot be verified.
 - Shared policies, skill contracts, generated prompts, and generic
   documentation remain runtime-neutral. Runtime names belong only in factual
   installation adapters, provider metadata, product integrations, or history.
