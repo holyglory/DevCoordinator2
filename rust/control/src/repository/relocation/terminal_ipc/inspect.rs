@@ -197,7 +197,7 @@ pub(super) fn ensure_with_missing(
     if unsafe { libc::geteuid() } != 0 {
         return Err(unavailable());
     }
-    super::super::copy_transfer::safety::ensure_terminal_ipc_mounts(source)?;
+    super::super::copy_transfer::safety::ensure_terminal_ipc_mounts_until(source, deadline)?;
     let producers = entries
         .iter()
         .map(|entry| (entry.pid, entry.ticks))
