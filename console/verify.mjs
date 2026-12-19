@@ -2362,21 +2362,32 @@ async function run(tmp, cleanup) {
   check('tests: no visible or hidden manual paging control remains in the log reader',
     await page.locator('#test-log-page, .log-page-button').count() === 0
     && !/Load earlier output|Show more matches|Show more failures/.test(await page.innerText('#test-logs-dialog')));
-  const beforeEarlier = await page.locator('#test-log-read-result').evaluate((element) => {
+  const reading = await page.locator('#test-log-read-result').evaluateHandle((element) => {
+    function position() {
+      const anchor = [...element.querySelectorAll('.log-result')].find((entry) => entry.textContent.includes('build step 41801'));
+      return { top: element.scrollTop, height: element.scrollHeight,
+        anchorTop: anchor?.getBoundingClientRect().top - element.getBoundingClientRect().top };
+    }
     element.scrollTop = 0;
-    const anchor = [...element.querySelectorAll('.log-result')].find((entry) => entry.textContent.includes('build step 41801'));
-    return { top: element.scrollTop, height: element.scrollHeight,
-      anchorTop: anchor?.getBoundingClientRect().top - element.getBoundingClientRect().top };
+    const snapshot = { beforeEarlier: position() };
+    // Reach the boundary again in the very frame that restores the prior line.
+    // Waiting for a round trip through the test driver can miss a dropped scroll.
+    const observer = new MutationObserver(() => {
+      if (!element.textContent.includes('earlier setup output 1')) return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        snapshot.progressiveText = element.innerText;
+        snapshot.afterEarlier = position();
+        element.scrollTop = 0;
+      });
+    });
+    observer.observe(element, { childList: true });
+    return snapshot;
   });
-  await page.locator('#test-log-read-result').evaluate((element) => element.dispatchEvent(new Event('scroll')));
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.log.tail' && call.params.cursor === 'older-tail');
-  await page.waitForFunction(() => document.querySelector('#test-log-read-result')?.textContent.includes('earlier setup output 1'));
-  const afterEarlier = await page.locator('#test-log-read-result').evaluate((element) => {
-    const anchor = [...element.querySelectorAll('.log-result')].find((entry) => entry.textContent.includes('build step 41801'));
-    return { top: element.scrollTop, height: element.scrollHeight,
-      anchorTop: anchor?.getBoundingClientRect().top - element.getBoundingClientRect().top };
-  });
-  const progressiveText = await page.innerText('#test-log-read-result');
+  await page.waitForFunction(snapshot => !!snapshot.afterEarlier, reading);
+  const { beforeEarlier, afterEarlier, progressiveText } = await reading.jsonValue();
+  await reading.dispose();
   check('interaction: reaching the upper boundary follows the exact cursor and prepends without duplicates',
     progressiveText.indexOf('earlier setup output 1') >= 0
     && progressiveText.indexOf('earlier setup output 1') < progressiveText.indexOf('assertion failed')
@@ -2385,11 +2396,11 @@ async function run(tmp, cleanup) {
     afterEarlier.height > beforeEarlier.height && afterEarlier.top > beforeEarlier.top
     && Math.abs(afterEarlier.anchorTop - beforeEarlier.anchorTop) <= 2,
   JSON.stringify({ beforeEarlier, afterEarlier }));
-  await page.locator('#test-log-read-result').evaluate((element) => {
-    element.scrollTop = 0; element.dispatchEvent(new Event('scroll'));
-  });
   await waitForSettledCall(daemon, page, (call) => call.operation === 'test.log.tail' && call.params.cursor === 'oldest-tail');
   await page.waitForFunction(() => document.querySelector('#test-log-read-result')?.textContent.includes('oldest retained output 1'));
+  check('interaction: rapid upward scrolling follows each returned tail cursor exactly once',
+    daemon.calls.filter(call => call.operation === 'test.log.tail')
+      .map(call => call.params.cursor || 'latest').join(',') === 'latest,older-tail,oldest-tail');
   check('interaction: repeated upward scrolling continues until the retained beginning',
     /Start of output/.test(await page.innerText('#test-log-read-result'))
     && (await page.innerText('#test-log-read-result')).indexOf('oldest retained output 1')
@@ -2401,6 +2412,7 @@ async function run(tmp, cleanup) {
   await page.click('#test-log-latest');
   await waitForSettledCall(daemon, page, (call) => daemon.calls.indexOf(call) >= beforeLatest
     && call.operation === 'test.log.tail' && !call.params.cursor);
+  await page.locator('#test-log-read-result[aria-busy="false"] pre.log').filter({ hasText: 'assertion failed' }).waitFor();
   check('interaction: Jump to latest re-reads the newest bounded output',
     !/earlier setup output/.test(await page.innerText('#test-log-read-result'))
     && /assertion failed/.test(await page.innerText('#test-log-read-result')));

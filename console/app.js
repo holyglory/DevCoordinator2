@@ -1061,6 +1061,7 @@ async function openTestLogsDialog(run, retention, opener) {
   const renderReader = (scroll = 'top', scrollAnchor = null) => {
     const target = $('#test-log-read-result', dlg);
     if (!target) return;
+    const version = readVersion;
     adjustingScroll = true;
     const emptyCopy = reader.operation === 'search' ? 'No matching log lines.'
       : reader.operation === 'failure_context' ? 'No likely failure was found in this stream.' : 'No log output yet.';
@@ -1074,6 +1075,7 @@ async function openTestLogsDialog(run, retention, opener) {
     $('#test-log-view-status', dlg).textContent = readerStatus();
     syncReaderActions();
     requestAnimationFrame(() => {
+      if (version !== readVersion || !target.isConnected) return;
       if (scroll === 'bottom') target.scrollTop = target.scrollHeight;
       else if (scroll === 'prepend' && scrollAnchor) {
         const anchor = target.querySelector(`[data-log-row-anchor="${CSS.escape(scrollAnchor.id)}"]`);
@@ -1083,9 +1085,13 @@ async function openTestLogsDialog(run, retention, opener) {
         }
       }
       else if (scroll === 'top') target.scrollTop = 0;
+      const restoredTop = target.scrollTop;
       requestAnimationFrame(() => {
+        if (version !== readVersion || !target.isConnected) return;
         adjustingScroll = false;
-        if (reader.cursor && target.scrollHeight <= target.clientHeight + 1) maybeLoadMore();
+        // A second scroll can arrive while the browser is delivering the anchor
+        // adjustment. Recheck the new position even if no more events follow.
+        if (target.scrollTop !== restoredTop || target.scrollHeight <= target.clientHeight + 1) maybeLoadMore();
       });
     });
   };
@@ -1106,6 +1112,7 @@ async function openTestLogsDialog(run, retention, opener) {
     if (direction === 'replace') { paging = false; pagingPaused = false; }
     else { paging = true; pagingPaused = false; }
     const version = ++readVersion;
+    adjustingScroll = false;
     const target = $('#test-log-read-result', dlg);
     const priorRows = reader.rows;
     const anchorRow = direction === 'prepend' ? priorRows[0] : null;
