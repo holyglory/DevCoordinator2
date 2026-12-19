@@ -129,9 +129,11 @@ The universal cross-repository policy is `reference/universal/AGENTS.md`.
 
 - Read `security-assumptions.md`, relevant requirements, and applicable
   recorded decisions, user feedback, and durable corrections before
-  consequential work. Use `devcoordinator2 call plan.overview`, `task.history`,
-  and `decision.tail`/`decision.search`; include relevant resolved feedback and older
-  standing corrections rather than relying only on active tasks.
+  consequential work. Read `plan.overview` through the last page. Advance
+  `after_sequence` and `after_release_sequence` independently, keeping the
+  last position of the shorter list until both lists finish. Include owner
+  requests from each page. Use `task.history`, `decision.tail` and
+  `decision.search` to check resolved feedback and standing corrections.
 - DevCoordinator2's database is the only completion ledger and decision
   history. Keep unfinished feedback in its task ledger and confirmed
   repeatable corrections in aspect-tagged decision records, linked to the

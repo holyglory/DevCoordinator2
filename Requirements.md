@@ -889,10 +889,11 @@ not contradict them.
   title/outcome (and decision title/body) written for a non-technical
   owner; `technical_note` is a separate agent-facing field the daemon never
   substitutes for the plain account.
-- **REQ-PLAN-04** (S8, done): `plan.overview` is one bounded call carrying
-  releases with leaf-based progress, the compact active task projection
-  (unfinished tasks never truncated away), pending preview requests, and
-  decision-summary state. A separate read-only `task.search` searches all states,
+- **REQ-PLAN-04** (S8, done): `plan.overview` returns bounded pages with
+  independent task and release cursors. The complete plan includes every
+  unfinished task, leaf-based release progress, owner requests for clarification
+  and previews, and decision-summary state. Readers assemble all pages before
+  reporting the complete plan. A separate read-only `task.search` searches all states,
   including dropped history, with literal title/outcome/technical-note matching,
   an optional state filter, up to 50 compact hits, and an immutable sequence cursor.
   Finding historical work never restores it to the active plan.
