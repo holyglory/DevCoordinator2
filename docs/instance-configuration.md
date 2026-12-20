@@ -342,9 +342,23 @@ account. An absent provider does not establish support for any model.
 
 The installation has one serialized Telegram agent. Its credentials remain in
 the provider account's home directory. PostgreSQL retains the settings,
-session identity, authorized inbox, routes and pending notifications. Downloads
-use a private directory removed at the end of the turn. The runtime source policy is a
-root-owned mode-0600 regular non-symlink JSON file.
+session identity, authorized inbox, routes, pending reviews and the latest
+10,000 searchable conversation entries across the installation. Downloads
+use a private directory removed at the end of the turn. Authorized history
+contains message text, captions, media types and delivery metadata. It
+excludes raw updates, credentials recognized by the redactor, link notices,
+files and download URLs. Removing or replacing a link clears that chat's
+index. An upgrade can index retained incoming messages and eligible queued
+sends only. It cannot retrieve earlier deleted messages from Telegram.
+
+The installation agent decides whether to notify subscribers. A busy,
+disabled or unavailable agent never causes an automatic subscriber send.
+Ordinary diagnostics go to the agent when enabled, linked and unfiltered,
+even without subscribers. The owner-requested sketch albums, account link
+commands and shared group clarification remain separate. See the
+[agent inbox commands](contract-commands.md#reading-the-telegram-agent-inbox-during-a-turn).
+
+The runtime source policy is a root-owned mode-0600 regular non-symlink JSON file.
 
 ```json
 {

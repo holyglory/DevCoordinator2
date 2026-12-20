@@ -13,6 +13,17 @@ impl Cli {
                 std::env::var("CODEX_THREAD_ID").ok().as_deref(),
             );
         }
+        // A missing attribution envelope should not hide a direct Codex
+        // request. Never change the caller kind or override an explicit session.
+        if context.kind == ClientKind::Codex
+            && context.session.is_none()
+            && context.work_diagnostic.is_none()
+            && matches!(&self.command, Command::Call { operation, .. } if ["test.start","test.retry","deployment.","release.","bug."].iter().any(|prefix|operation.starts_with(prefix)))
+            && let Ok(thread) = std::env::var("CODEX_THREAD_ID")
+            && crate::sketch_wake::valid_codex_thread(&thread)
+        {
+            context.session = Some(thread);
+        }
         // Kept outside the v1 work envelope so older Coordinator releases retain attribution.
         if let Some(work) = context.work.as_mut()
             && let Ok(capability) = std::env::var("CODEX_ALARM_CONTEXT")

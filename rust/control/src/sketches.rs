@@ -363,7 +363,9 @@ impl SketchService {
         let now = self.now()?;
         let revision = self
             .database
-            .transaction(|tx| Self::activate_in_transaction(tx, &p, &actor, &now))
+            .transaction(|tx| {
+                Self::activate_in_transaction(tx, &p, &actor, &now).map(|(revision, _)| revision)
+            })
             .map_err(db_error)?;
         let current = self
             .resolve(params::SketchResolve {
@@ -393,7 +395,7 @@ impl SketchService {
         p: &params::SketchActivate,
         actor: &str,
         now: &str,
-    ) -> Result<u32, DatabaseError> {
+    ) -> Result<(u32, String), DatabaseError> {
         text_field("rationale", &p.rationale, 1, 2000)?;
         if p.sketch_ids.len() > 64
             || p.sketch_ids.iter().collect::<HashSet<_>>().len() != p.sketch_ids.len()
@@ -433,13 +435,14 @@ impl SketchService {
             }
         }
         let next = bump_surface(tx, &p.repository_id, &p.surface_id)?;
+        let activation = ids::sketch_activation_id().map_err(id_error)?;
         tx.execute(
             "INSERT INTO sketch_surface_activations(
                 activation_id,repository_id,surface_id,revision,action,
                 sketch_ids_json,rationale,actor,created_at
              ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
             crate::database::params![
-                ids::sketch_activation_id().map_err(id_error)?,
+                activation,
                 p.repository_id,
                 p.surface_id,
                 next,
@@ -468,7 +471,7 @@ impl SketchService {
             }
             reindex_sketch(tx, id)?;
         }
-        insert_message(
+        let message = insert_message(
             tx,
             &p.repository_id,
             "sketch.activation",
@@ -476,7 +479,11 @@ impl SketchService {
             "The current mockup selection changed",
             now,
         )?;
-        Ok(next)
+        tx.execute(
+            "UPDATE telegram_repository_inbox SET activation_id=$1 WHERE message_id=$2",
+            crate::database::params![activation, message],
+        )?;
+        Ok((next, message))
     }
     pub fn description(
         &self,
@@ -771,7 +778,7 @@ impl SketchService {
     ) -> Result<(), ProtocolError> {
         let now = self.now()?;
         self.database
-            .call(|c| insert_message(c, repo, kind, subject, summary, &now))
+            .call(|c| insert_message(c, repo, kind, subject, summary, &now).map(|_| ()))
             .map_err(db_error)
     }
     pub fn message_claim(
@@ -1347,10 +1354,10 @@ fn insert_message(
     subject: &str,
     summary: &str,
     now: &str,
-) -> Result<(), DatabaseError> {
+) -> Result<String, DatabaseError> {
     let id = ids::agent_message_id().map_err(id_error)?;
     c.execute("INSERT INTO agent_messages(message_id,repository_id,kind,subject_id,summary,created_at) VALUES($1,$2,$3,$4,$5,$6)",crate::database::params![id,repo,kind,subject,summary,now])?;
-    Ok(())
+    Ok(id)
 }
 
 pub(crate) fn verified_file(path: &str, size: u64, digest: &str) -> Result<Vec<u8>, ProtocolError> {

@@ -21,6 +21,12 @@ pub(super) fn development(test: &str, index: usize) -> TelegramEvent {
         results::{ProofKind, TestStatus},
     };
     TelegramEvent::from(crate::test_lifecycle::TestLifecycleEvent {
+        requester: Value::Null,
+        remote_checks: vec![(
+            "graphics".into(),
+            2,
+            devcoordinator2_api::results::RemoteRole::Execute,
+        )],
         kind: "test.finished",
         run_id: format!("run-{index}"),
         test: test.into(),
@@ -77,6 +83,9 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
     let active = list(0, 1).pop().unwrap();
     assert_eq!(active.kind, "alert.opened");
     assert!(active.body.contains("free space"));
+    let host: Value = serde_json::from_str(&active.body).unwrap();
+    assert_eq!(host["context"]["scope"], "server");
+    assert!(host["context"]["responsible_chat"].is_null());
     assert!(!active.body.contains("never-forward"));
     assert_eq!(next().unwrap().0, active.id);
     assert!(
@@ -134,31 +143,29 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
     assert!(group.body.contains("types") && group.body.contains("browser"));
     assert!(!group.body.contains("never-forward"));
     assert!(read(&group, Some(r#"{"decision":"quiet","chat_id":77}"#)).is_err());
-    assert_eq!(world.outbox_count(), 1);
+    assert_eq!(world.outbox_count(), 0);
     assert!(read(&group, None).unwrap());
     assert!(!read(&group, Some(announcement)).unwrap());
     assert_eq!(world.outbox_count(), 0);
     assert_eq!(state.session().unwrap().event_cursor, group.id as u64);
 
-    // The current turn can refine a critical subscriber notice but cannot
-    // suppress it. The review does not end or replace the active request.
+    // An explicit choice can send or suppress even a critical notice.
+    // The active request remains unchanged.
     let urgent = development("export", 3).with("cleanup_failed", true);
     for decision in [Some(announcement), None] {
         assert_eq!(world.service.enqueue_event(&urgent).unwrap(), 1);
         let item = list(group.id, 1).pop().unwrap();
         assert!(read(&item, decision).unwrap());
-        assert_eq!(deliver(), 1);
-        let sent = world.http.sent().pop().unwrap();
-        assert_eq!(sent["chat_id"], 77);
-        let text = sent["text"].as_str().unwrap();
-        assert!(text.contains("cleanup"));
-        assert_eq!(text.contains("This needs attention."), decision.is_some());
+        assert_eq!(deliver(), u32::from(decision.is_some()));
+        if decision.is_some() {
+            let sent = world.http.sent().pop().unwrap();
+            assert_eq!(sent["chat_id"], 77);
+            let text = sent["text"].as_str().unwrap();
+            assert!(text.contains("This needs attention."));
+            assert!(!text.contains("cleanup"));
+        }
     }
-    assert_eq!(
-        state.session().unwrap().active_request_id,
-        Some(format!("notification-{}", active.id))
-    );
-    // Even before the delivery loop runs, an overdue notice is final.
+    // There is no deadline that can overrule a late choice.
     assert_eq!(world.service.enqueue_event(&urgent).unwrap(), 1);
     let late = list(group.id, 1).pop().unwrap();
     world.clock.advance(200);
@@ -166,8 +173,8 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
     assert_eq!(deliver(), 1);
     let sent = world.http.sent().pop().unwrap();
     let text = sent["text"].as_str().unwrap();
-    assert!(text.contains("cleanup"));
-    assert!(!text.contains("This needs attention."));
+    assert!(text.contains("This needs attention."));
+    assert!(!text.contains("cleanup"));
     assert_eq!(deliver(), 0);
     world
         .service
@@ -275,8 +282,8 @@ fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
     assert_eq!(deliver(), 0);
     assert_eq!(world.outbox_count(), 0);
 
-    // Revoke the viewer grant during review. A pre-merge failure can never
-    // be suppressed, even if the agent tries to treat it as routine.
+    // Revoke the viewer grant during review. The agent can also keep
+    // a pre-merge failure quiet.
     assert_eq!(world.service.enqueue_event(&critical).unwrap(), 2);
     world.clock.advance(46);
     let id = claim();
@@ -288,13 +295,9 @@ fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
         })
         .unwrap();
     finish(id, r#"{"decision":"quiet"}"#);
-    assert_eq!(deliver(), 1);
-    let sent = world.http.sent().pop().unwrap();
-    assert_eq!(sent["chat_id"], 77);
-    assert!(sent["text"].as_str().unwrap().contains("Pre-merge check"));
+    assert_eq!(deliver(), 0);
 
-    // Never replay an interrupted CLI invocation. A pending notification
-    // survives in the outbox and reaches only its intended audience.
+    // An interrupted review is retained for retry, never sent automatically.
     assert_eq!(world.service.enqueue_event(&critical).unwrap(), 1);
     world.clock.advance(46);
     claim();
@@ -306,40 +309,46 @@ fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
     );
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     assert!(rt.block_on(runtime.step(shutdown)).unwrap());
-    assert_eq!(deliver(), 1);
+    assert_eq!(deliver(), 0);
     assert!(state.session().unwrap().active_request_id.is_none());
 
-    // A busy provider must not delay an important alert indefinitely.
+    // Another diagnostic may be reviewed while the first is backing off.
     let cleanup = development("browser", 4).with("cleanup_failed", true);
     assert_eq!(world.service.enqueue_event(&cleanup).unwrap(), 1);
     let id = claim();
     world.clock.advance(121);
-    assert_eq!(deliver(), 1);
-    assert!(
-        world.http.sent().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .contains("cleanup")
-    );
+    assert_eq!(deliver(), 0);
     finish(id, announcement);
+    assert_eq!(deliver(), 1);
+    let interrupted = world.service.next_notification().unwrap().unwrap();
+    assert!(interrupted.2.contains("retry_review"));
+    finish(claim(), r#"{"decision":"quiet"}"#);
     assert_eq!(deliver(), 0);
 
-    // Subscriber deadlines apply even before the agent sees the event.
-    // A late review cannot send again or replace a pending retry.
+    // Even late reviews need explicit approval. Transport retries preserve
+    // the approved wording and never create a second approval request.
     for retry in [false, true] {
         assert_eq!(world.service.enqueue_event(&cleanup).unwrap(), 1);
         world.clock.advance(121);
         if retry {
             world.http.fail_sends(1);
         }
-        assert_eq!(deliver(), u32::from(!retry));
+        assert_eq!(deliver(), 0);
         let id = claim();
         finish(id, announcement);
+        if retry {
+            assert_eq!(deliver(), 0)
+        }
         world.clock.advance(4);
-        assert_eq!(deliver(), u32::from(retry));
+        assert_eq!(deliver(), 1);
         let sent = world.http.sent().pop().unwrap();
-        assert!(sent["text"].as_str().unwrap().contains("cleanup"));
-        assert!(!sent["text"].as_str().unwrap().contains("before publishing"));
+        assert!(
+            sent["text"]
+                .as_str()
+                .unwrap()
+                .contains("A check needs attention.")
+        );
+        assert!(!sent["text"].as_str().unwrap().contains("cleanup"));
         assert!(world.service.next_notification().unwrap().is_none());
     }
 
@@ -358,26 +367,17 @@ fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
     let urgent = development("browser", 5).with("termination", "memory_pressure");
     assert_eq!(world.service.enqueue_event(&urgent).unwrap(), 1);
     finish(claim(), r#"{"decision":"quiet"}"#);
+    assert_eq!(deliver(), 0);
+
+    assert_eq!(world.service.enqueue_event(&critical).unwrap(), 1);
+    world.clock.advance(46);
+    finish(claim(), announcement);
     assert_eq!(deliver(), 1);
     assert!(
         world.http.sent().last().unwrap()["text"]
             .as_str()
             .unwrap()
-            .contains("memory")
-    );
-
-    assert_eq!(world.service.enqueue_event(&critical).unwrap(), 1);
-    world.clock.advance(46);
-    finish(
-        claim(),
-        r#"{"decision":"notify","chat_id":78,"summary":"never-forward","next_step":"never-forward"}"#,
-    );
-    assert_eq!(deliver(), 1);
-    assert!(
-        !world.http.sent().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .contains("never-forward")
+            .contains("A check needs attention.")
     );
     assert!(world.service.next_notification().unwrap().is_none());
 
@@ -388,15 +388,35 @@ fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
             .with("proof", *proof);
         assert_eq!(world.service.enqueue_event(&check).unwrap(), 1);
     }
-    assert_eq!(world.outbox_count(), 1);
+    assert_eq!(world.outbox_count(), 0);
     world.clock.advance(46);
     finish(claim(), r#"{"decision":"quiet"}"#);
     assert_eq!(deliver(), 0);
     assert_eq!(world.outbox_count(), 0);
 
-    // With no provider, development repeats still arrive as one useful
-    // report. A separate worktree never shares that report.
+    // Malformed output is never a subscriber decision. Wait without a
+    // fallback, retry the same item, and accept a later quiet decision.
+    world.service.enqueue_event(&urgent).unwrap();
+    let pending = claim();
+    finish(pending, "Notify everyone");
+    assert!(world.service.next_notification().unwrap().is_none());
+    world.clock.advance(180);
+    assert_eq!(deliver(), 0);
+    assert_eq!(claim(), pending);
+    finish(pending, "NO_REPLY");
+    assert_eq!(deliver(), 0);
+
+    // A settings change before completion revokes a pending decision.
+    world.service.enqueue_event(&urgent).unwrap();
+    let active = claim();
     let mut settings = state.settings().unwrap();
+    settings.event_filters.push("test.finished".into());
+    let mut settings = state.save_settings(settings, "fixture").unwrap();
+    finish(active, announcement);
+    assert_eq!(world.outbox_count(), 0);
+
+    // With the agent disabled, no Coordinator diagnostic is delivered to Telegram.
+    settings.event_filters.clear();
     settings.enabled = false;
     state.save_settings(settings, "fixture").unwrap();
     for index in 0..15 {
@@ -405,22 +425,85 @@ fn subscriber_scope_survives_review_interruption_retry_and_late_results() {
                 .service
                 .enqueue_event(&development("types", index))
                 .unwrap(),
-            1
+            0
         );
     }
     world
         .service
         .enqueue_event(&development("browser", 25).with("worktree_id", "wt2"))
         .unwrap();
-    assert_eq!(world.outbox_count(), 2);
+    assert_eq!(world.outbox_count(), 0);
     assert_eq!(deliver(), 0);
-    world.clock.advance(46);
     assert!(world.service.next_notification().unwrap().is_none());
-    assert_eq!(deliver(), 2);
-    let sent = world.http.sent();
-    let report = sent[sent.len() - 2]["text"].as_str().unwrap();
-    assert!(report.contains("15 test runs"));
-    assert!(report.contains("Test controls"));
-    assert!(!report.contains("exit 1"));
-    assert!(!report.contains("never-forward"));
+}
+
+#[test]
+fn agent_controls_notification_delivery_without_deadline_fallback() {
+    use notifications::{pending_diagnostics, read_diagnostic};
+
+    let world = World::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _state = PersistentAgentService::new(world.database.clone()).unwrap();
+    world.link_admin(77);
+    assert_eq!(rt.block_on(world.service.deliver_once()).unwrap(), 1);
+    subscribe_project(&world);
+    let now = || timestamp(world.clock.now_utc()).unwrap();
+    let list = |after| {
+        world
+            .database
+            .transaction(|tx| pending_diagnostics(tx, &now(), after, 10))
+            .unwrap()
+    };
+
+    // Enqueueing only wakes the agent. It never creates a Telegram outbox row.
+    let event = development("agent-controlled", 1);
+    assert_eq!(world.service.enqueue_event(&event).unwrap(), 1);
+    assert_eq!(world.outbox_count(), 0);
+    let item = list(0).pop().expect("agent diagnostic");
+    assert!(
+        world
+            .database
+            .transaction(|tx| {
+                read_diagnostic(
+                    tx,
+                    &now(),
+                    item.id,
+                    &item.body,
+                    Some(r#"{"decision":"quiet"}"#),
+                )
+            })
+            .unwrap()
+    );
+    assert_eq!(world.outbox_count(), 0);
+    assert_eq!(rt.block_on(world.service.deliver_once()).unwrap(), 0);
+
+    // An explicit agent decision is the only path that creates a subscriber
+    // delivery. Its text is the agent's bounded message, without a fallback
+    // headline silently appended by the service.
+    assert_eq!(world.service.enqueue_event(&event).unwrap(), 1);
+    let item = list(0).pop().expect("second agent diagnostic");
+    // Use the database transaction form above so this test does not depend on
+    // a convenience API that could bypass the active agent lock.
+    world
+        .database
+        .transaction(|tx| {
+            read_diagnostic(
+                tx,
+                &now(),
+                item.id,
+                &item.body,
+                Some(r#"{"decision":"notify","summary":"Please review this result.","next_step":"Open the check details."}"#),
+            )
+        })
+        .unwrap();
+    assert_eq!(world.outbox_count(), 1);
+    assert_eq!(rt.block_on(world.service.deliver_once()).unwrap(), 1);
+    let sent = world.http.sent().pop().unwrap();
+    assert_eq!(
+        sent["text"],
+        "Please review this result.\nOpen the check details."
+    );
 }

@@ -117,7 +117,9 @@ live in root-only 0600 files under the instance secrets directory.
 | `agent_runtime_settings` / `agent_runtime_session` | one installation-wide provider configuration and resumable CLI session/cursors | done |
 | `telegram_agent_inbox` | deduplicated inbound Telegram updates with bounded text, captions, media metadata, attempts, and processed time | done |
 | `telegram_agent_routes` | outbox ID, exact delivered Telegram chat and message IDs, invited room for explicit replies | done |
-| `agent_runtime_notifications` | pending Telegram notification kind and routed text, one copy per event | done |
+| `agent_runtime_notifications` | pending private agent reviews, bounded event facts, original subscriber bindings and retry times | done |
+| `telegram_repository_inbox` | installation agent's independent observer references to project messages | done |
+| `telegram_history` | latest 10,000 private conversation entries, chat and link identity, reply and delivery IDs, redacted text and media kinds | done |
 
 Bugs are **not** in this database: `DEVCOORDINATOR2_BUGS_DIR` holds one
 atomic JSON file per open bug.

@@ -9,9 +9,6 @@ use devcoordinator2_api::params::{SketchActivate, SketchActivationAction};
 use devcoordinator2_api::results::{OtherOwnedEvent, OwnedEvent};
 
 const STALE_CHOICE: &str = "This design has changed. Your reply did not change the selection. Check the latest set or open Sketches in the Console.";
-const UNKNOWN_ALBUM: &str =
-    "I couldn't match this album to a sketch set. Reply to a sketch in the latest set.";
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct Binding {
     batch: String,
@@ -181,14 +178,9 @@ pub(super) fn bind(
         return Ok(Route::Sketch(json!(album.binding).to_string()));
     }
     // A reply can race persistence of a successful upload, or refer to an
-    // old link. Never run an unbound album reply as a host command.
-    if !albums.is_empty()
-        || message
-            .raw
-            .pointer("/reply_to_message/media_group_id")
-            .is_some()
-    {
-        queue_text(tx, message.chat_id, UNKNOWN_ALBUM, &message.created_at)?;
+    // old link. Never bind an ambiguous match. An unmatched reply goes
+    // to the agent with an explicit request to clarify and no design route.
+    if !albums.is_empty() {
         return Ok(Route::Skip);
     }
     Ok(Route::Ordinary)
@@ -208,6 +200,8 @@ impl TelegramService {
                 None => None,
             };
             Ok(json!({
+                "context":super::context::repository(tx,&album.repository,None)?,
+                "batch_id":album.binding.batch,
                 "project": album.project, "album": album.title, "surface": album.surface,
                 "displayed_options": album.choices(tx)?, "reply_to_position": album.binding.position,
                 "design_has_changed": album.current_revision != album.binding.revision,
@@ -252,17 +246,25 @@ impl Album {
             .as_deref()
             .ok_or_else(|| telegram_unavailable("Telegram link changed."))?;
         match SketchService::activate_in_transaction(tx, &request, actor, now) {
-            Ok(_) => Ok((
-                format!("Saved your sketch selection ({positions})."),
-                Some(OwnedEvent::Other(OtherOwnedEvent {
-                    review: None,
-                    kind: "sketch.activation.changed".to_owned(),
-                    repository_id: Some(self.repository.clone()),
-                    deployment_id: None,
-                    subject_kind: "sketch_surface".to_owned(),
-                    subject_id: self.surface.clone(),
-                })),
-            )),
+            Ok((_, id)) => {
+                // The Telegram agent just made this selection. Only consume
+                // its own copy, leaving the project notification untouched.
+                tx.execute(
+                    "DELETE FROM telegram_repository_inbox WHERE message_id=$1",
+                    [id],
+                )?;
+                Ok((
+                    format!("Saved your sketch selection ({positions})."),
+                    Some(OwnedEvent::Other(OtherOwnedEvent {
+                        review: None,
+                        kind: "sketch.activation.changed".to_owned(),
+                        repository_id: Some(self.repository.clone()),
+                        deployment_id: None,
+                        subject_kind: "sketch_surface".to_owned(),
+                        subject_id: self.surface.clone(),
+                    })),
+                ))
+            }
             Err(DatabaseError::Domain(error)) if error.code == ErrorCode::ConfigurationConflict => {
                 Ok((STALE_CHOICE.into(), None))
             }
@@ -386,7 +388,7 @@ fn queue_response(
     reply: &str,
     now: &str,
 ) -> Result<(), DatabaseError> {
-    let outbox = queue_text(tx, message.chat_id, reply, now)?;
+    let outbox = history::queue_reply(tx, message, reply, now)?;
     tx.execute(
         "INSERT INTO telegram_sketch_reply_routes(outbox_id,chat_id,batch_id,update_id,prompt_text)
         VALUES($1,$2,$3,$4,$5)",

@@ -1219,32 +1219,37 @@ issue commands. The existing `/start` and `/stop` commands manage links.
 An administrator may explicitly send text to another bot-accessible chat
 with `agent.runtime.telegram.send` without granting it command privileges.
 
-The installation agent receives diagnostic events even without a Telegram
-subscription. Filters continue to apply. Repeated test failures
-can share one explanation. The agent can keep routine checks quiet. Full
-release or pre-merge failures and important operational notices still
-reach subscribers. A plain-language fallback covers an unavailable agent.
-Recipient permissions are checked again before sending. List exact event
-kinds such as `alert.opened` in `event_filters` to skip agent review for
-those kinds while retaining subscriber notices. Instruct the agent
-which events it may act on and which results to report. After an interrupted
-turn, verify the effects before resending. The daemon never automatically
-repeats an instruction that could already have changed the host.
+When the runtime is enabled and a linked administrator exists, the
+installation agent receives diagnostic events even without a Telegram
+subscription. Event filters are applied before an item enters the agent
+inbox. The agent is the only component that decides whether an ordinary
+subscriber notification is sent. It can group repeated failures, keep an
+event quiet, or choose `notify` with a plain-language summary and next step.
+Subscriber permissions are checked again immediately before an approved send.
+If the agent is disabled, unavailable, interrupted, or an event is filtered,
+no ordinary subscriber copy is sent. A failed or interrupted review remains
+in the agent inbox with bounded backoff and a retry marker. There is no
+subscriber fallback or deadline send. Instruct the agent which events it may
+act on and which results to report. After an interrupted turn, verify the
+effects before resending. The daemon never automatically repeats an
+instruction that could already have changed the host.
 
 ### Reading the Telegram agent inbox during a turn
 
 The provider gets the incoming item automatically when idle. One provider
 turn runs at a time. While busy the same agent can use
 `devcoordinator2 agent-inbox` to see additional unread messages, diagnostics
-and invited Agent hub deliveries. Use `--params-file -` to pass JSON on
+and invited Agent hub deliveries, plus the project's own messages. Use `--params-file -` to pass JSON on
 standard input. This private CLI uses a local socket bound to that turn
 and the configured execution account. No bot token or provider credentials
 are needed. The channel closes when the provider exits.
 
-Listing leaves everything unread. Follow non-null `after_message`,
-`after_diagnostic` and `after_hub` cursors with `{"op":"list"}` and the
-returned fields. Omit unused cursor fields. For example, to read item 12
-and acknowledge it with a private reply, the agent can run these calls.
+Listing leaves Telegram messages, diagnostics, and project messages unread. Follow non-null `after_message`, `after_diagnostic`,
+`after_repository`, and `after_hub` cursors with `{"op":"list"}` and the
+returned fields. Omit unused cursor fields. Each project agent retains its
+own copy and claim when the Telegram agent marks a message read. To read
+Telegram item 12 and acknowledge it with a private reply, the agent can
+run these calls.
 
 ```sh
 devcoordinator2 agent-inbox --params-file - <<'JSON'
@@ -1255,8 +1260,27 @@ devcoordinator2 agent-inbox --params-file - <<'JSON'
 JSON
 ```
 
+Use `{"op":"repository","id":7}` for an observer copy returned in the
+`repository` list. Use `{"op":"history","chat_id":123}` to search the
+retained conversation for that chat. `id` is optional and anchors the search
+to the current or opened message context. `query` is an optional fixed-text
+search ignoring case, and `before` or `after` supplies one history cursor.
+The default page has 10 entries and the maximum is 25. The result includes message direction, delivery status, Telegram
+IDs when confirmed, reply linkage, redacted text or captions, media kinds,
+and the next cursor. History is limited to the currently authorized chat.
+Use `next_before` to page backward and `next_after` to continue a forward scan.
+Only `sent` confirms acceptance by Telegram. Queued, retrying, failed and
+unconfirmed attempts do not prove delivery or that a user read anything.
+`complete_telegram_history` is always false. A quoted Telegram message
+without a local match has a null `reply_to`. Never reconstruct it from
+the sender’s quoted text.
+
 - Open gives the exact message, context and downloaded media until the
-  item is marked read or the turn ends.
+  item is marked read or the turn ends. Context can include the repository
+  and project IDs, display labels, worktree or task identity, responsible
+  chat or thread, and room details when they are known. Labels are for
+  orientation only. Authorization and follow-up operations use opaque IDs
+  and verified bindings.
   Only acknowledge an item after reading it. Unacknowledged items go to the
   agent normally when it becomes idle. The current message is already
   claimed. Omit its ID in `act`. The provider can return `NO_REPLY` to
@@ -1277,9 +1301,11 @@ JSON
 - `{"op":"diagnostic","id":1,"version":"value from list"}` acknowledges
   the facts the agent saw. Read the updated item if a test group changed.
   Add `"decision":{"decision":"notify","summary":"…","next_step":"…"}`
-  to provide subscribers with an explanation. Essential alerts retain their
-  original authorized destinations and fallback deadlines. A fallback send
-  leaves the diagnostic available to the installation agent until read.
+  to send the agent’s explanation to the original subscribers. An omitted
+  decision or `quiet` consumes the item silently even for critical events.
+  `subscriber_count` describes the audience when the event arrived.
+  With no subscribers, use the explicit private send tool to contact an
+  authorized owner if needed. No deadline triggers a send.
 - `{"op":"hub","id":"delivery id","forward":true}` forwards an invited
   room delivery to authorized owner chats. Use false to acknowledge it
   without sending it. If the current room message is still open, the agent's
@@ -1289,11 +1315,13 @@ JSON
 ### Subscriber events
 
 Events include deployment apply/failure/rollback/start/stop/restart/remove,
-component failure, preview expiry, test failure/timeout/supersession/
+component failure, preview expiry, release requests and deliveries, test failure/timeout/supersession/
 interruption (successful tests are silent), alert open/recover, new
 unmanaged/orphaned container, daemon start, bug open/close, user and grant
-changes. Delivery uses a bounded durable outbox (≤ 1000 rows, ≤ 10
-attempts with backoff, ≤ 24 h) — reliability, never a work queue.
+changes. The agent reviews each eligible event. Only an explicit `notify`
+decision creates a bounded durable subscriber outbox row (≤ 1000 rows, ≤ 10
+attempts with backoff, ≤ 24 h). The outbox is a delivery mechanism, never a
+work queue, and it has no autonomous fallback path.
 
 `bug.report {component, summary, expected, actual, steps, correlations?}`,
 `bug.list`, `bug.close {bug_id}` — the daemon path only adds event emission;

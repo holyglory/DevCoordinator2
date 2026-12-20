@@ -32,6 +32,8 @@ use crate::config::Config;
 use crate::database::{Database, DatabaseError, Row, Transaction};
 use crate::platform::{Clock, HostClock, HostRandom, RandomSource};
 
+pub(crate) mod context;
+mod history;
 pub(crate) mod inbox;
 mod notifications;
 pub use notifications::route_event;
@@ -451,6 +453,7 @@ fn queue_text(
     let id = tx.query_row(
         "INSERT INTO telegram_outbox(chat_id,text,created_at,attempts,next_attempt_at) VALUES($1,$2,$3,0,$3) RETURNING message_id",
         crate::database::params![chat_id, bounded, now], |row| row.get(0))?;
+    history::queued(tx, id, chat_id, &bounded, now)?;
     tx.execute("DELETE FROM telegram_outbox WHERE message_id IN (SELECT message_id FROM telegram_outbox ORDER BY message_id DESC OFFSET $1)", [OUTBOX_MAX_ROWS])?;
     Ok(id)
 }
@@ -622,6 +625,7 @@ impl TelegramService {
                         "unknown or expired link code",
                     )));
                 }
+                history::forget(transaction, chat_id)?;
                 transaction.execute(
                     "INSERT INTO telegram_chats(chat_id,email,label,linked_at) \
                      VALUES($1,$2,$3,$4) ON CONFLICT(chat_id) DO UPDATE SET email=excluded.email,label=excluded.label,linked_at=excluded.linked_at",
@@ -978,24 +982,26 @@ impl TelegramService {
         }).map_err(database_error)
     }
 
-    pub fn finish_turn(
+    pub(crate) fn finish_turn(
         &self,
         session_id: Option<&str>,
         error: Option<&str>,
-        chats: &[i64],
-        reply: &str,
     ) -> Result<(), ProtocolError> {
         let now = timestamp(self.inner.clock.now_utc())?;
         let status = if error.is_some() { "failed" } else { "waiting" };
         self.inner.database.transaction(|tx|{
-            let changed=tx.execute("UPDATE agent_runtime_session SET provider_session_id=COALESCE($1,provider_session_id),status=$2,active_request_id=NULL,last_error=$3,updated_at=$4 WHERE singleton=1 AND active_request_id IS NOT NULL",crate::database::params![session_id,status,error,now])?;
-            if changed>0 && !reply.is_empty() {
-                for chat in chats {queue_text(tx,*chat,reply,&now)?;}
+            let active=tx.query_row("SELECT active_request_id FROM agent_runtime_session WHERE singleton=1 FOR UPDATE",[],
+                |r|r.get::<_,Option<String>>(0))?;
+            if let Some(id)=active.as_deref().and_then(|k|k.strip_prefix("repository-")).and_then(|id|id.parse::<i64>().ok()){
+                if error.is_none(){
+                    tx.execute("DELETE FROM telegram_repository_inbox WHERE seq=$1",[id])?;
+                }else{
+                    tx.execute("UPDATE telegram_repository_inbox SET interrupted=true WHERE seq=$1",[id])?;
+                }
             }
+            tx.execute("UPDATE agent_runtime_session SET provider_session_id=COALESCE($1,provider_session_id),status=$2,active_request_id=NULL,last_error=$3,updated_at=$4 WHERE singleton=1 AND active_request_id IS NOT NULL",crate::database::params![session_id,status,error,now])?;
             Ok(())
-        }).map_err(database_error)?;
-        self.inner.delivery_wake.notify_one();
-        Ok(())
+        }).map_err(database_error)
     }
 
     pub fn mark_agent_message_processed(&self, inbox_id: i64) -> Result<(), ProtocolError> {
@@ -1111,7 +1117,7 @@ impl TelegramService {
                     sketch_replies::Route::Ordinary => None,
                     sketch_replies::Route::Sketch(binding) => Some(binding),
                 };
-                transaction.execute(
+                let inserted=transaction.execute(
                     "INSERT INTO telegram_agent_inbox(
                        update_id,chat_id,message_id,sender_id,chat_type,chat_label,sender_label,
                        text,caption,raw_json,media_json,reply_to_message_id,created_at,attempts,last_error,sketch_context)
@@ -1134,6 +1140,7 @@ impl TelegramService {
                         context,
                     ],
                 )?;
+                if inserted==1{ history::received(transaction, &message)?; }
                 transaction.execute(
                     "DELETE FROM telegram_agent_inbox
                      WHERE inbox_id IN (
@@ -1287,6 +1294,7 @@ impl TelegramService {
                         "DELETE FROM telegram_agent_routes WHERE chat_id=$1",
                         [chat_id],
                     )?;
+                    history::forget(transaction, chat_id)?;
                     transaction.execute(
                         "DELETE FROM telegram_agent_inbox WHERE chat_id=$1 OR sender_id=$1",
                         [chat_id],
@@ -1335,7 +1343,6 @@ impl TelegramService {
                             "DELETE FROM telegram_outbox WHERE created_at<$1 OR attempts>=$2",
                             crate::database::params![cutoff, OUTBOX_MAX_ATTEMPTS],
                         )?;
-                        notifications::release_fallbacks(transaction, &now)?;
                         transaction.execute(
                             "DELETE FROM telegram_sketch_reply_routes r
                              WHERE telegram_message_id IS NULL AND NOT EXISTS
@@ -1354,7 +1361,8 @@ impl TelegramService {
                          EXISTS (SELECT 1 FROM telegram_sketch_reply_routes r WHERE r.outbox_id=o.message_id),
                          o.subscriber_bindings IS NOT NULL
                      FROM telegram_outbox o LEFT JOIN telegram_sketch_albums a ON a.pending_outbox_id=o.message_id
-                     WHERE o.notification_id IS NULL AND o.next_attempt_at<=$1 ORDER BY o.message_id LIMIT $2",
+                     WHERE o.notification_id IS NULL AND (o.subscriber_bindings IS NULL OR o.agent_approved)
+                     AND o.next_attempt_at<=$1 ORDER BY o.message_id LIMIT $2",
                         )?;
                         Ok(statement
                             .query_map(crate::database::params![now, limit], |row| {
@@ -1436,6 +1444,7 @@ impl TelegramService {
                         .inner
                         .database
                         .transaction(move |transaction| {
+                            history::sent(transaction, message_id, row.chat_id, &sent)?;
                             if row.sketch_album {
                                 transaction.execute(
                                     "UPDATE telegram_sketch_albums SET pending_outbox_id=NULL, message_ids=$1::jsonb
@@ -1818,7 +1827,9 @@ mod tests {
     use time::macros::datetime;
 
     mod alerts;
+    mod context;
     mod design;
+    mod history;
 
     // The test provider invokes the real inbox client in a child process.
     // No ambient daemon, credentials or Telegram connection is used.
@@ -1840,6 +1851,12 @@ mod tests {
         let mut results = vec![];
         if input.contains("A private Agent hub room sent a message") {
             let item: Value = serde_json::from_str(input.lines().last().unwrap()).unwrap();
+            for field in ["room_name", "room_id", "message_id", "handle", "agent_id"] {
+                assert!(
+                    item[field].as_str().is_some_and(|s| !s.is_empty()),
+                    "missing {field}"
+                );
+            }
             if item["message"] == "second" {
                 // Leave this one for the provider's final text to relay.
                 return;
@@ -2191,7 +2208,8 @@ mod tests {
                     .with("message", "boom"),
             )
             .expect("event");
-        assert_eq!(routed, 1);
+        // A subscriber without a configured agent gets no automatic alert.
+        assert_eq!(routed, 0);
         assert_eq!(
             world
                 .service
@@ -2221,7 +2239,7 @@ mod tests {
             runtime
                 .block_on(world.service.deliver_once())
                 .expect("deliver"),
-            2
+            1
         );
         let texts = world
             .http
@@ -2235,7 +2253,7 @@ mod tests {
                 .any(|text| text.contains("linked to dev@example.test"))
         );
         assert!(
-            texts
+            !texts
                 .iter()
                 .any(|text| text.contains("Could not deploy web."))
         );
@@ -2674,7 +2692,7 @@ echo '{"type":"turn.completed"}'
             let event = alerts::development(test, index);
             assert_eq!(world.service.enqueue_event(&event).unwrap(), 1);
         }
-        assert_eq!(world.outbox_count(), 1);
+        assert_eq!(world.outbox_count(), 0);
         assert_eq!(deliver(), 0);
         assert!(!step(&runtime));
         respond(json!({"decision":"quiet"}));
@@ -2707,7 +2725,7 @@ echo '{"type":"turn.completed"}'
                 .unwrap(),
             1
         );
-        assert_eq!(world.outbox_count(), 1);
+        assert_eq!(world.outbox_count(), 0);
         world.clock.advance(46);
         respond(
             json!({"decision":"notify","summary":"The release check still needs attention.","next_step":"Review the failed type check before publishing."}),
@@ -2718,8 +2736,8 @@ echo '{"type":"turn.completed"}'
         let sent = world.http.sent().pop().unwrap();
         assert_eq!(sent["chat_id"], 77);
         let text = sent["text"].as_str().unwrap();
-        assert!(text.contains("Test controls"));
-        assert!(text.contains("2 release checks"));
+        assert!(text.contains("The release check still needs attention."));
+        assert!(!text.contains("Test controls"));
         assert!(text.contains("Review the failed type check before publishing."));
         assert!(!text.contains("Open Tests"));
         assert!(!text.contains("exit 1"));
@@ -2727,15 +2745,9 @@ echo '{"type":"turn.completed"}'
         let mut updated = state.settings().unwrap();
         updated.event_filters.push("alert.opened".into());
         state.save_settings(updated, "admin").unwrap();
-        assert_eq!(world.service.enqueue_event(&alert).unwrap(), 1);
+        assert_eq!(world.service.enqueue_event(&alert).unwrap(), 0);
         assert!(!step(&runtime));
-        assert_eq!(deliver(), 1);
-        assert!(
-            world.http.sent().last().unwrap()["text"]
-                .as_str()
-                .unwrap()
-                .contains("free space")
-        );
+        assert_eq!(deliver(), 0);
         // While the single provider is busy, inspect two later messages
         // and a diagnostic. Only the unread message gets another turn.
         fs::remove_file(&notice).unwrap();
@@ -2769,7 +2781,7 @@ echo '{"type":"turn.completed"}'
         );
         assert!(!step(&runtime));
         assert_eq!(invocations(), 10);
-        assert_eq!(deliver(), 4); // two final replies, private response and essential subscriber alert
+        assert_eq!(deliver(), 3); // Two final replies and the agent's explicit response.
         assert_eq!(
             world
                 .http

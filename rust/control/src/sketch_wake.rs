@@ -29,15 +29,18 @@ fn origin(caller: &Caller) -> Option<&str> {
     }
     // Codex thread IDs are UUIDs. A client label or arbitrary session name
     // must not become an address for an agent turn.
-    (session.len() == 36
+    valid_codex_thread(session).then_some(session)
+}
+
+pub(crate) fn valid_codex_thread(session: &str) -> bool {
+    session.len() == 36
         && session.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
                 b == b'-'
             } else {
                 b.is_ascii_hexdigit()
             }
-        }))
-    .then_some(session)
+        })
 }
 
 pub(crate) fn bind(
