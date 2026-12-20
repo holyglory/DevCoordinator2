@@ -5,7 +5,7 @@ use super::*;
 use crate::agent_hub::AgentHubService;
 use crate::database::params;
 use devcoordinator2_api::persistent_agent::Settings;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -38,6 +38,20 @@ enum Request {
         after_diagnostic: i64,
         #[serde(default)]
         after_hub: Option<String>,
+        #[serde(default)]
+        after_repository: i64,
+    },
+    Repository {
+        id: i64,
+    },
+    History {
+        id: Option<i64>,
+        chat_id: i64,
+        #[serde(default)]
+        query: String,
+        before: Option<i64>,
+        after: Option<i64>,
+        limit: Option<u16>,
     },
     Open {
         id: i64,
@@ -150,17 +164,30 @@ impl TelegramService {
         files: &[TelegramAgentMediaFile],
     ) -> Result<Value, ProtocolError> {
         let mut data = json!({"id":message.inbox_id,"chat_id":message.chat_id,"chat_type":message.chat_type,
+            "message_id":message.message_id,"reply_to_message_id":message.reply_to_message_id,
             "sender":message.sender_label,"chat":message.chat_label,"received_at":message.created_at,
             "user":message.reply_content(files)});
+        data["reply_to"] = self.reply_history(message)?;
         if files.is_empty() && message.text.is_none() && message.caption.is_none() {
-            data["structured_message"] = message.raw.clone();
+            let mut raw = message.raw.clone();
+            if let Some(fields) = raw.as_object_mut() {
+                fields.remove("reply_to_message");
+            }
+            data["structured_message"] = raw;
         }
         if message.sketch_context.is_some() {
             data["design"] = self.sketch_context(message)?;
+        } else if message
+            .raw
+            .pointer("/reply_to_message/media_group_id")
+            .is_some()
+        {
+            data["unverified_album"] = json!(true);
         } else if let Some(reply) = message.reply_to_message_id
             && let Some(room) = self.agent_route(message.chat_id, reply)?
         {
             data["hub_room"] = json!(room);
+            data["hub_room_name"] = json!(self.hub_room_name(&room)?);
         }
         if message.chat_type == "private" {
             data["recent_deliveries"] = self.delivery_context(message)?;
@@ -186,7 +213,7 @@ impl TelegramService {
                 if message.sketch_context.is_some(){
                     sketch_replies::queue_final(tx,message,reply,&now)?;
                 } else {
-                    queue_text(tx,message.chat_id,reply,&now)?;
+                    history::queue_reply(tx,message,reply,&now)?;
                 }
             }
             Ok(())
@@ -204,6 +231,7 @@ pub(crate) struct Turn<'a> {
     current: Option<&'a TelegramAgentMessage>,
     opened: BTreeMap<i64, (TelegramAgentMessage, AgentMedia)>,
     diagnostics: BTreeMap<i64, String>,
+    seen_repository: BTreeSet<i64>,
     hub_pending: BTreeMap<String, devcoordinator2_api::agent_hub::Delivery>,
     forwarded: BTreeMap<i64, (i64, i64)>,
     pub(crate) replied: bool,
@@ -225,6 +253,7 @@ impl<'a> Turn<'a> {
             current,
             opened: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
+            seen_repository: BTreeSet::new(),
             hub_pending: BTreeMap::new(),
             forwarded: BTreeMap::new(),
             replied: false,
@@ -254,6 +283,7 @@ impl<'a> Turn<'a> {
                 after_message: 0,
                 after_diagnostic: 0,
                 after_hub: None,
+                after_repository: 0,
             }
         } else {
             serde_json::from_value(value).map_err(|_| invalid())?
@@ -268,9 +298,62 @@ impl<'a> Turn<'a> {
                 after_message,
                 after_diagnostic,
                 after_hub,
+                after_repository,
             } => {
-                self.list(after_message, after_diagnostic, after_hub.as_deref())
-                    .await
+                self.list(
+                    after_message,
+                    after_diagnostic,
+                    after_hub.as_deref(),
+                    after_repository,
+                )
+                .await
+            }
+            Request::History {
+                id,
+                chat_id,
+                query,
+                before,
+                after,
+                limit,
+            } => {
+                let target = match id {
+                    Some(id) => Some(self.target(Some(id))?),
+                    None => self.current,
+                };
+                if self
+                    .current
+                    .is_some_and(|m| m.chat_type != "private" && m.chat_id != chat_id)
+                {
+                    return Err(denied());
+                }
+                self.service
+                    .inner
+                    .database
+                    .transaction(|tx| {
+                        self.authenticate(tx)?;
+                        history::search(tx, target, chat_id, &query, before, after, limit)
+                    })
+                    .map_err(database_error)
+            }
+            Request::Repository { id } => {
+                if !self.seen_repository.contains(&id) {
+                    return Err(denied());
+                }
+                self.service
+                    .inner
+                    .database
+                    .transaction(|tx| {
+                        self.authenticate(tx)?;
+                        if tx.execute("DELETE FROM telegram_repository_inbox WHERE seq=$1", [id])?
+                            != 1
+                        {
+                            return Err(changed().into());
+                        }
+                        Ok(())
+                    })
+                    .map_err(database_error)?;
+                self.seen_repository.remove(&id);
+                Ok(json!({"read":true}))
             }
             Request::Open { id } => self.open(id).await,
             Request::Act { id, action } => self.act(id, action).await,
@@ -306,8 +389,9 @@ impl<'a> Turn<'a> {
         after: i64,
         after_diag: i64,
         hub_cursor: Option<&str>,
+        after_repository: i64,
     ) -> Result<Value, ProtocolError> {
-        if after < 0 || after_diag < 0 {
+        if after < 0 || after_diag < 0 || after_repository < 0 {
             return Err(invalid());
         }
         let mut messages = vec![];
@@ -323,15 +407,22 @@ impl<'a> Turn<'a> {
             }
         }
         let now = timestamp(self.service.inner.clock.now_utc())?;
-        let mut items = self
+        let (mut items, mut repository) = self
             .service
             .inner
             .database
             .transaction(|tx| {
                 self.authenticate(tx)?;
-                notifications::pending_diagnostics(tx, &now, after_diag, 9)
+                Ok((
+                    notifications::pending_diagnostics(tx, &now, after_diag, 9)?,
+                    context::repository_mail(tx, after_repository, 9)?,
+                ))
             })
             .map_err(database_error)?;
+        let next_repo = (repository.len() > 8).then(|| repository[7]["id"].clone());
+        repository.truncate(8);
+        self.seen_repository
+            .extend(repository.iter().filter_map(|m| m["id"].as_i64()));
         let more = items.len() > 8;
         items.truncate(8);
         let next_diag = more.then(|| items.last().unwrap().id);
@@ -349,12 +440,12 @@ impl<'a> Turn<'a> {
             .local_runtime_receive(&agent.agent_id, None, hub_cursor, 8)?;
         let mut rooms = vec![];
         for d in deliveries.deliveries {
-            rooms.push(hub_context(&d));
+            rooms.push(hub_context(self.service, &d)?);
             self.hub_pending.insert(d.delivery_id.clone(), d);
         }
         Ok(
             json!({"messages":messages,"diagnostics":diagnostics,"hub":rooms,"after_message":cursor,
-            "after_diagnostic":next_diag,"after_hub":deliveries.next}),
+            "repository":repository,"after_repository":next_repo,"after_diagnostic":next_diag,"after_hub":deliveries.next}),
         )
     }
 
@@ -533,6 +624,13 @@ impl<'a> Turn<'a> {
                 return Err(invalid());
             }
             if action.forward {
+                if message
+                    .raw
+                    .pointer("/reply_to_message/media_group_id")
+                    .is_some()
+                {
+                    return Err(denied());
+                }
                 let room = self
                     .service
                     .agent_route(
@@ -590,7 +688,7 @@ impl<'a> Turn<'a> {
                     return sketch_replies::act(tx, &message, &action, &now);
                 }
                 if let Some(text) = &action.reply {
-                    queue_text(tx, message.chat_id, text, &now)?;
+                    history::queue_reply(tx, &message, text, &now)?;
                 }
                 Ok((
                     json!({"delivery":posted,"reply":action.reply.as_ref().map(|_|"queued")}),
@@ -634,7 +732,17 @@ impl<'a> Turn<'a> {
     }
 }
 
-pub(crate) fn hub_context(d: &devcoordinator2_api::agent_hub::Delivery) -> Value {
-    json!({"id":d.delivery_id,"sender":d.message.sender.display_name,"project":d.message.sender.repository_label,
-        "message":d.message.body,"sent_at":d.message.created_at,"attachment_count":d.message.attachments.len()})
+pub(crate) fn hub_context(
+    service: &TelegramService,
+    d: &devcoordinator2_api::agent_hub::Delivery,
+) -> Result<Value, ProtocolError> {
+    let m = &d.message;
+    let sender = &m.sender;
+    Ok(
+        json!({"id":d.delivery_id,"sender":sender.display_name,"project":sender.repository_label,
+        "message_id":m.message_id,"room_id":m.room_id,"room_name":service.hub_room_name(&m.room_id)?,
+        "agent_id":sender.agent_id,"handle":sender.handle,"repository_label":sender.repository_label,
+        "domain":sender.domain_label,"subject":sender.current_subject,
+        "message":m.body,"sent_at":m.created_at,"attachment_count":m.attachments.len()}),
+    )
 }

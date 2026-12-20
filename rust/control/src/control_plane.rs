@@ -756,6 +756,13 @@ impl ControlPlane {
         }
     }
 
+    fn notify_from(&self, caller: &Caller, event: TelegramEvent) {
+        self.notify(event.with(
+            "requester",
+            crate::telegram::context::source_for_caller(caller),
+        ))
+    }
+
     fn notify(&self, event: TelegramEvent) {
         if let Some(owned) = owned_notification(&event) {
             self.publish_owned(owned, None);
@@ -1132,17 +1139,17 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
             };
     UserInvite => {
                 let result = self.access.invite(params, caller)?;
-                self.notify(TelegramEvent::new("user.invited").with("email", result.email.clone()));
+                self.notify_from(caller, TelegramEvent::new("user.invited").with("email", result.email.clone()));
                 Ok(result)
             };
     UserRemove => {
                 let result = self.access.remove_user(params, caller)?;
-                self.notify(TelegramEvent::new("user.removed").with("email", result.email.clone()));
+                self.notify_from(caller, TelegramEvent::new("user.removed").with("email", result.email.clone()));
                 Ok(result)
             };
     GrantSet => {
                 let result = self.access.set_grant(params, caller)?;
-                self.notify(
+                self.notify_from(caller,
                     TelegramEvent::new("grant.set")
                         .with("email", result.email.clone())
                         .with("deployment_id", result.deployment_id.clone()),
@@ -1151,7 +1158,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
             };
     GrantRemove => {
                 let result = self.access.remove_grant(params, caller)?;
-                self.notify(
+                self.notify_from(caller,
                     TelegramEvent::new("grant.removed")
                         .with("email", result.email.clone())
                         .with("deployment_id", result.deployment_id.clone()),
@@ -1327,7 +1334,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     caller,
                 )?;
                 self.health.sampler().request_storage();
-                self.notify(deployment_event("deployment.applied", &result, None));
+                self.notify_from(caller, deployment_event("deployment.applied", &result, None));
                 Ok(result)
             };
     DeploymentRollback => {
@@ -1338,7 +1345,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     caller,
                 )?;
                 self.health.sampler().request_storage();
-                self.notify(deployment_event("deployment.rolled_back", &result, None));
+                self.notify_from(caller, deployment_event("deployment.rolled_back", &result, None));
                 Ok(result)
             };
     DeploymentLogs => {
@@ -1354,7 +1361,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     params.component.as_deref(),
                     caller,
                 )?;
-                self.notify(deployment_event(operation, &result, params.component));
+                self.notify_from(caller, deployment_event(operation, &result, params.component));
                 Ok(result)
             };
     DeploymentStop => {
@@ -1367,7 +1374,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     params.component.as_deref(),
                     caller,
                 )?;
-                self.notify(deployment_event(operation, &result, params.component));
+                self.notify_from(caller, deployment_event(operation, &result, params.component));
                 Ok(result)
             };
     DeploymentRestart => {
@@ -1380,7 +1387,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     params.component.as_deref(),
                     caller,
                 )?;
-                self.notify(deployment_event(operation, &result, params.component));
+                self.notify_from(caller, deployment_event(operation, &result, params.component));
                 Ok(result)
             };
     DeploymentRemove => {
@@ -1388,7 +1395,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.health.sampler().request_storage();
                 self.storage.deployment_removed();
                 if result.removed {
-                    self.notify(
+                    self.notify_from(caller,
                         TelegramEvent::new("deployment.removed")
                             .with("deployment_id", result.deployment_id.clone())
                             .with("data_deleted", result.data_deleted),
@@ -1399,7 +1406,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     DeploymentSetDomain => {
                 let deployment_id = params.deployment_id.clone();
                 let result = self.deployments.set_domain(params)?;
-                self.notify(
+                self.notify_from(caller,
                     TelegramEvent::new("deployment.domain_changed")
                         .with("deployment_id", deployment_id)
                         .with("domain", result.domain.clone()),
@@ -1934,7 +1941,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     &result.release_id,
                     enum_text(&result.status),
                 );
-                self.notify(
+                self.notify_from(caller,
                     TelegramEvent::new("release.requested")
                         .with("repository_id", result.repository_id.clone())
                         .with("repository_name", repository.display_name)
@@ -1963,7 +1970,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 if let Some(url) = &result.url {
                     event = event.with("url", url.clone());
                 }
-                self.notify(event);
+                self.notify_from(caller, event);
                 Ok(result)
             };
     DecisionTail => {
@@ -2095,7 +2102,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 let result =
                     bugs::report(&self.config.bugs_dir, &params, &actor).map_err(bug_error)?;
                 if !result.duplicate {
-                    let mut event = TelegramEvent::new("bug.opened")
+                    let mut event = TelegramEvent::new("bug.opened").with("bug_id",result.bug_id.clone()).with("run_id",result.correlations.run_id.clone())
                         .with("component", result.component.clone())
                         .with("summary", result.summary.clone());
                     if let Some(repository_id) = &result.correlations.repository_id {
@@ -2104,7 +2111,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                     if let Some(deployment_id) = &result.correlations.deployment_id {
                         event = event.with("deployment_id", deployment_id.clone());
                     }
-                    self.notify(event);
+                    self.notify_from(caller, event);
                 }
                 Ok(result)
             };
@@ -2119,8 +2126,8 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
     BugClose => {
                 let result =
                     bugs::close(&self.config.bugs_dir, &params.bug_id).map_err(bug_error)?;
-                self.notify(
-                    TelegramEvent::new("bug.closed")
+                self.notify_from(caller,
+                    TelegramEvent::new("bug.closed").with("bug_id",result.bug_id.clone())
                         .with("component", result.component.clone())
                         .with("summary", result.summary.clone()),
                 );

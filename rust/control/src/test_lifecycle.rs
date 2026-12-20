@@ -120,6 +120,8 @@ struct LogMaintenanceScope<'a> {
 
 #[derive(Clone, Debug)]
 pub struct TestLifecycleEvent {
+    pub requester: serde_json::Value,
+    pub remote_checks: Vec<(String, u8, devcoordinator2_api::results::RemoteRole)>,
     pub kind: &'static str,
     pub run_id: String,
     pub test: String,
@@ -134,6 +136,23 @@ pub struct TestLifecycleEvent {
     pub proof: Option<ApiProofKind>,
     pub cleanup_failed: bool,
     pub termination_reason: Option<devcoordinator2_api::results::RunTerminationReason>,
+}
+
+// Report only routes that the capacity broker actually granted. A
+// configured destination alone is no evidence that a worker was used.
+fn remote_checks(
+    summary: &TestSummary,
+) -> Vec<(String, u8, devcoordinator2_api::results::RemoteRole)> {
+    summary
+        .checks
+        .iter()
+        .flatten()
+        .filter_map(|check| {
+            let admission = check.admission.as_ref()?;
+            Some((check.name.clone(), admission.host?, admission.role?))
+        })
+        .take(24)
+        .collect()
 }
 
 pub trait TestEventSink: Send + Sync + 'static {
@@ -173,6 +192,7 @@ struct Inner {
 }
 
 struct RunHandle {
+    requester: serde_json::Value,
     requester_uid: u32,
     fixtures: Arc<FixtureRun>,
     work: Option<devcoordinator2_api::work_context::WorkAttribution>,
@@ -674,6 +694,12 @@ impl TestLifecycle {
             .logs
             .notify_run_finished(worktree, &summary.run_id);
         self.publish_event(TestLifecycleEvent {
+            remote_checks: remote_checks(&summary),
+            requester: crate::telegram::context::attribution(
+                &summary.client,
+                summary.work.as_ref(),
+                None,
+            ),
             kind: "test.finished",
             run_id: summary.run_id,
             test: summary.test,
@@ -1278,6 +1304,7 @@ impl TestLifecycle {
             Arc::clone(&stderr_bytes),
         );
         let handle = Arc::new(RunHandle {
+            requester: crate::telegram::context::source_for_caller(caller),
             requester_uid,
             fixtures,
             coverage,
@@ -1324,6 +1351,8 @@ impl TestLifecycle {
                 self.inner.reconcile_wake.notify_one();
                 let started = handle.started(false, superseded_run_id, config_diagnostics);
                 self.publish_event(TestLifecycleEvent {
+                    remote_checks: vec![],
+                    requester: handle.requester.clone(),
                     kind: "test.started",
                     run_id: started.run_id.clone(),
                     test: started.test.clone(),
@@ -2924,6 +2953,8 @@ impl TestLifecycle {
             .notify_run_finished(&handle.worktree, &handle.run_id);
         self.inner.reconcile_wake.notify_one();
         self.publish_event(TestLifecycleEvent {
+            remote_checks: remote_checks(&summary),
+            requester: handle.requester.clone(),
             kind: "test.finished",
             run_id: handle.run_id.clone(),
             test: handle.coverage.test.clone(),

@@ -184,6 +184,16 @@ in memory to avoid a duplicate. The private handoff drops its text after
 acknowledgement. This is separate from the content-free usage reader.
 Alert review does not grant access to logs or broaden subscriptions.
 
+On 2026-12-20 the owner requested agent control of notifications, searchable
+Telegram history and project and chat context. The same installation agent
+may read retained messages and delivery metadata within the current chat's
+authorization. History searches run only inside an active provider turn and
+recheck the administrator link and allowlist. Project membership, reported
+thread IDs, branch owners and sender labels provide context only. They
+cannot authorize a command or establish a return route. Only an explicit
+agent decision creates an ordinary subscriber send. Recheck the original
+subscription, link and grant before delivery.
+
 ## Public feature requests
 
 - The owner confirmed on 2026-09-29 that feature-request tickets are public

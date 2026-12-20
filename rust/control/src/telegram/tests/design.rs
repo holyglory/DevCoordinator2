@@ -245,10 +245,12 @@ echo '{"type":"turn.completed"}'
     assert_eq!(restart().agent_messages(10).unwrap().len(), 2);
     assert_eq!(world.outbox_count(), 0);
     let prompt = perform(
-        json!([{"op":"act","action":{"forward":true}}]),
+        json!([{"op":"act","action":{"forward":true}},{"op":"history","chat_id":77,"query":"Direction 1"}]),
         "Which layouts would you like to adjust?",
     );
     assert_eq!(results()[0]["delivery"]["state"], "queued");
+    assert_eq!(results()[1]["messages"][0]["status"], "sent");
+    assert_eq!(results()[1]["messages"][0]["message_id"], 101);
     let args = || fs::read_to_string(root.join("arguments")).unwrap();
     assert!(args().ends_with("--model\ngpt-6.3-astra\n-c\nmodel_reasoning_effort=\"max\"\n-\n"));
     let active = state.session().unwrap().provider_session_id;
@@ -395,6 +397,13 @@ echo '{"type":"turn.completed"}'
             &caller,
         )
         .unwrap();
+    // Only the Console selection wakes the installation agent. Telegram
+    // selections are already known to it. Neither consumes project mail.
+    let notice = perform(json!([]), "NO_REPLY");
+    assert!(notice.contains("sketch.activation"));
+    assert!(notice.contains(&second.batch_id));
+    assert!(notice.contains("11111111-2222-7333-8444-555555555555"));
+    assert!(!step());
     reply(8, 77, 77, 202, "2");
     select(vec![2]);
     assert_eq!(current().current[0].sketch_id, second.sketches[0].sketch_id);
@@ -475,12 +484,19 @@ echo '{"type":"turn.completed"}'
     allow(vec![78]);
     reply(13, 78, 78, 401, "1");
     assert_eq!(current().revision, 8);
+    assert_eq!(deliver(), 0);
+    let unknown = perform(
+        json!([{"op":"act","action":{"select":[1],"forward":true}}]),
+        "Which sketch set did you mean?",
+    );
+    assert!(unknown.contains(r#""unverified_album":true"#));
+    assert!(!unknown.contains("Controller designs"));
+    assert_eq!(results()[0]["error"], true);
+    assert!(handoff(13).is_none());
     assert_eq!(deliver(), 1);
-    assert!(
-        world.http.sent().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .contains("couldn't match")
+    assert_eq!(
+        world.http.sent().last().unwrap()["text"],
+        "Which sketch set did you mean?"
     );
     world.http.push_update(json!({"update_id":14,"message":{
         "message_id":14,"chat":{"type":"private","id":78},"from":{"id":78},"text":"Did it arrive?"
@@ -567,7 +583,7 @@ echo '{"type":"turn.completed"}'
     assert!(!step());
     assert!(handoff(22).is_none());
     assert_eq!(fs::read_to_string(root.join("prompt")).unwrap(), prompt);
-    assert_eq!(deliver(), 1);
+    assert_eq!(deliver(), 0);
 
     // Revocation between the turn and commit suppresses every effect.
     reply(23, 77, 77, 501, "Choose the middle layout");
