@@ -58,6 +58,8 @@ pub enum PostgresStorage {
 pub struct PostgresSpec {
     pub cases_only: bool,
     pub storage: PostgresStorage,
+    /// The shared server keeps its image's startup command when this is absent.
+    pub max_connections: Option<u64>,
     pub image: String,
     pub database: String,
     pub user: String,
@@ -1407,6 +1409,7 @@ fn validate_test_postgres(
             "templates",
             "cases_only",
             "storage",
+            "max_connections",
         ],
         &label,
     )?;
@@ -1443,9 +1446,20 @@ fn validate_test_postgres(
             "{label}.storage cannot be 'disk' when cases_only is true"
         )));
     }
+    let connection_label = format!("{label}.max_connections");
+    let max_connections = table
+        .get("max_connections")
+        .map(|value| bounded_integer(Some(value), 0, 100, 512, &connection_label))
+        .transpose()?;
+    if cases_only && max_connections.is_some() {
+        return Err(RepositoryConfigError::new(format!(
+            "{connection_label} cannot be set when cases_only is true"
+        )));
+    }
     Ok(PostgresSpec {
         cases_only,
         storage,
+        max_connections,
         image,
         database,
         user,
@@ -2800,14 +2814,13 @@ mod tests {
     fn composition_keeps_target_names_dependencies_environment_and_resource_aliases() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();
-        std::fs::write(
-            root.join(CONFIG_NAME),
-            r#"
+        let config = r#"
 schema=2
 [test.alpha]
 env={LANGUAGE='alpha'}
 [test.alpha.postgres]
 storage='disk'
+max_connections=256
 [test.alpha.postgres.templates.seeded]
 init_sql=['seed.sql']
 [[test.alpha.check]]
@@ -2829,9 +2842,8 @@ name='build'
 tier='development'
 command=['other-builder']
 resources=[{kind='directory',id='./shared',access='exclusive'}]
-"#,
-        )
-        .unwrap();
+"#;
+        write(&root, config);
         let composed = load_composed_test_spec(&root, &["beta".into(), "alpha".into()]).unwrap();
         let build = &composed.check_aliases["alpha/build"];
         let verify = composed
@@ -2842,11 +2854,11 @@ resources=[{kind='directory',id='./shared',access='exclusive'}]
         assert_eq!(composed.targets, ["alpha", "beta"]);
         let alpha = &composed.postgres_instances["alpha"];
         assert_eq!(alpha.storage, PostgresStorage::Disk);
+        assert_eq!(alpha.max_connections, Some(256));
         assert!(alpha.templates.contains_key("seeded"));
-        assert_eq!(
-            composed.postgres_instances["beta"].storage,
-            PostgresStorage::Memory
-        );
+        let beta = &composed.postgres_instances["beta"];
+        assert_eq!(beta.storage, PostgresStorage::Memory);
+        assert_eq!(beta.max_connections, None);
         assert_eq!(verify.requires.len(), 1);
         assert_eq!(verify.requires[0], *build);
         assert_eq!(verify.consumes[0].check, *build);
@@ -2866,6 +2878,19 @@ resources=[{kind='directory',id='./shared',access='exclusive'}]
                 .name
         );
         assert!(load_composed_test_spec(&root, &["alpha".into(), "alpha".into()]).is_err());
+
+        write(
+            &root,
+            &config.replace("max_connections=256", "max_connections=257"),
+        );
+        let changed = load_composed_test_spec(&root, &["beta".into(), "alpha".into()]).unwrap();
+        assert_ne!(changed.config_digest, composed.config_digest);
+        assert_ne!(changed.name, composed.name);
+        assert_eq!(
+            changed.postgres_instances["alpha"].max_connections,
+            Some(257)
+        );
+        assert_eq!(&changed.postgres_instances["beta"], beta);
     }
 
     #[test]
@@ -3276,6 +3301,12 @@ tcp = "127.0.0.1:25"
             let postgres = load_postgres(&format!("image='{image}'")).unwrap();
             assert_eq!(postgres.image, image);
             assert_eq!(postgres.storage, PostgresStorage::Memory);
+            assert_eq!(postgres.max_connections, None);
+        }
+        for limit in [100, 512] {
+            let postgres = load_postgres(&format!("max_connections={limit}")).unwrap();
+            assert_eq!(postgres.max_connections, Some(limit));
+            assert_eq!(postgres.storage, PostgresStorage::Memory);
         }
         for (settings, storage) in [
             ("storage='memory'", PostgresStorage::Memory),
@@ -3289,6 +3320,14 @@ tcp = "127.0.0.1:25"
                 "{settings}"
             );
         }
+        let postgres_error = |settings: &str| {
+            let error = load_postgres(settings).expect_err(settings);
+            assert_eq!(
+                error,
+                validate_test_config(temp.path()).expect_err(settings)
+            );
+            error.message
+        };
         for (settings, reason) in [
             ("storage=true", "must be a string"),
             ("storage=1024", "must be a string"),
@@ -3301,16 +3340,45 @@ tcp = "127.0.0.1:25"
             ("storage='memory:2g'", "'memory' or 'disk'"),
             ("storage='disk'\ncases_only=true", "cases_only"),
         ] {
-            let error = load_postgres(settings).expect_err(settings);
+            let error = postgres_error(settings);
+            assert!(error.contains("[test.u.postgres].storage"), "{error}");
+            assert!(error.contains(reason), "{settings}: {error}");
+        }
+        for value in [
+            "-1",
+            "0",
+            "99",
+            "513",
+            "65536",
+            "true",
+            "100.0",
+            "'256'",
+            "[256]",
+            "{limit=256}",
+            "'256 -c fsync=off'",
+        ] {
+            let error = postgres_error(&format!("max_connections={value}"));
             assert_eq!(
-                error,
-                validate_test_config(temp.path()).expect_err(settings)
+                error, "[test.u.postgres].max_connections must be an integer in [100, 512]",
+                "{value}"
             );
-            assert!(
-                error.message.contains("[test.u.postgres].storage"),
-                "{error}"
-            );
-            assert!(error.message.contains(reason), "{settings}: {error}");
+        }
+        for (settings, reason) in [
+            ("cases_only=true\nmax_connections=100", "cases_only"),
+            ("max_connection=256", "unknown keys"),
+            (
+                "command=['postgres','-c','max_connections=256']",
+                "unknown keys",
+            ),
+            ("args=['-c','max_connections=256']", "unknown keys"),
+            (
+                "[test.u.postgres.templates.seed]\ninit_sql=['seed.sql']\nmax_connections=256",
+                "max_connections",
+            ),
+        ] {
+            let error = postgres_error(settings);
+            assert!(error.contains("[test.u.postgres]"), "{error}");
+            assert!(error.contains(reason), "{settings}: {error}");
         }
         let parent = tempdir().expect("parent");
         let outside = parent.path().join("outside");
@@ -3419,6 +3487,10 @@ tcp = "127.0.0.1:25"
             (
                 "[deployment.d.component.a]\ntype='postgres'\nshared_from='bad'",
                 "shared_from",
+            ),
+            (
+                "[deployment.d.component.a]\ntype='postgres'\nmax_connections=256",
+                "max_connections",
             ),
             (
                 "[deployment.d.component.a]\ntype='compose'\nfile='../x.yml'",

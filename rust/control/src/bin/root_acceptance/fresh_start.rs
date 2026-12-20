@@ -142,6 +142,31 @@ pub(super) fn start(
     })
 }
 
+pub(super) fn finalized_log(
+    response: &Value,
+    worktree: &str,
+    run: &str,
+) -> Result<Option<Value>, String> {
+    use devcoordinator2_api::results::{TestLogFinalization, TestLogFinalizationStatus as Status};
+
+    let result: TestLogFinalization =
+        serde_json::from_value(data(response)?.clone()).map_err(|error| error.to_string())?;
+    let [row] = result.runs.as_slice() else {
+        return Err("expected exactly one log finalization result".into());
+    };
+    ensure!(
+        result.worktree_id == worktree && row.run_id == run,
+        "log finalization returned a different worktree or run"
+    );
+    match row.status {
+        Status::Active => Ok(None),
+        Status::AlreadyFinalized => Ok(Some(json!(run))),
+        other => Err(format!(
+            "expected the supervisor to finalize {run}, got {other:?}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +263,32 @@ mod tests {
             assert!(attempt(Some("prior"), [invalid]).is_err());
         }
         assert!(attempt(None, [reply("unexpected", "running", true)]).is_err());
+        let finalized = |state: &str| {
+            ok(json!({"worktree_id":TREE,"runs":[{"run_id":"prior","status":state}]}))
+        };
+        let observed = |reply: Value| finalized_log(&reply, TREE, "prior");
+        assert_eq!(observed(finalized("active")).unwrap(), None);
+        assert_eq!(
+            observed(finalized("already_finalized")).unwrap(),
+            Some(json!("prior"))
+        );
+        for state in [
+            "reconciled",
+            "run_missing",
+            "terminal_history_missing",
+            "unverified",
+        ] {
+            assert!(observed(finalized(state)).is_err());
+        }
+        let mut wrong = finalized("already_finalized");
+        wrong["data"]["runs"][0]["run_id"] = json!("next");
+        assert!(observed(wrong).is_err());
+        let mut wrong = finalized("active");
+        wrong["data"]["worktree_id"] = json!("other");
+        assert!(observed(wrong).is_err());
+        assert!(observed(ok(json!({"worktree_id":TREE,"runs":[]}))).is_err());
+        assert!(observed(busy()).is_err());
+
         let expired = start(
             json!({"path":"/fixture"}),
             Some("prior"),

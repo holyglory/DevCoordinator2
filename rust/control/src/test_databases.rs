@@ -752,7 +752,14 @@ impl DatabasePool {
                     }
                     PostgresStorage::Disk => Vec::new(),
                 },
-                command: Vec::new(),
+                command: match spec.max_connections {
+                    Some(limit) => vec![
+                        "postgres".into(),
+                        "-c".into(),
+                        format!("max_connections={limit}"),
+                    ],
+                    None => Vec::new(),
+                },
                 retain_on_failure: true,
             },
         )?;

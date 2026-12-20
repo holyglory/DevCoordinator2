@@ -51,6 +51,7 @@ image = "postgres:16-alpine"   # official postgres:<tag> (default), or a compati
 database = "test"              # [a-z_][a-z0-9_]{0,62}
 user = "test"
 storage = "memory"             # optional, "memory" (default) or "disk"
+# max_connections = 256        # optional, integer from 100 through 512
 
 [test.complete]
 timeout_seconds = 86400
@@ -263,6 +264,20 @@ container and its anonymous volumes. The setting accepts only `"memory"`
 and `"disk"`. You cannot specify a size, path or volume name. Case templates
 always use memory, even when the shared database uses disk. With
 `cases_only = true` there is no shared database, so `"disk"` is invalid.
+
+If parallel checks exhaust the shared server's connections, set
+`max_connections` in `[test.<name>.postgres]` to an integer from 100 through
+512. Omit the setting to keep the image's default startup command.
+When you specify a limit, the Coordinator starts the server with
+`postgres -c max_connections=<limit>`. A higher limit can use more memory
+and allow more server processes. It does not change how many checks the
+Coordinator admits at once.
+
+Each test in a composed run keeps its own limit. The setting works with
+either storage mode and affects only the shared test server. Case templates
+and deployed databases keep their existing settings. The Coordinator rejects
+`max_connections` when `cases_only = true` and accepts no custom startup
+commands or arguments in the PostgreSQL declaration.
 
 Test-wide PostgreSQL declarations create automatic **Database setup** and
 **Database cleanup** dependency nodes. `test.start` accepts the graph without
