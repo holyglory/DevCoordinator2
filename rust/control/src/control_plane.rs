@@ -756,7 +756,8 @@ impl ControlPlane {
         }
     }
 
-    fn notify_from(&self, caller: &Caller, event: TelegramEvent) {
+    fn notify_from(&self, caller: &Caller, mut event: TelegramEvent) {
+        event.reply_origin = crate::sketch_wake::address(caller);
         self.notify(event.with(
             "requester",
             crate::telegram::context::source_for_caller(caller),
@@ -1037,7 +1038,7 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 if !self.telegram.configured() || params.chat_id == 0 || params.text.trim().is_empty() || params.text.chars().count() > 4000 {
                     return Err(ProtocolError::new(ErrorCode::ParamsInvalid, "A configured Telegram bot, destination and 1-4000 characters are required."));
                 }
-                self.telegram.enqueue(params.chat_id, &params.text)?;
+                self.telegram.enqueue_from(params.chat_id, &params.text,Some(caller))?;
                 Ok(devcoordinator2_api::EmptyParams {})
             };
     AgentSettingsSave => {

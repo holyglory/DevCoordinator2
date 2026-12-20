@@ -872,6 +872,8 @@ pub fn import_sqlite(database: &Persistence, path: &Path) -> Result<ImportReceip
         "agent_runtime_notifications",
         "telegram_agent_inbox",
         "telegram_history",
+        "telegram_codex_routes",
+        "telegram_hub_origins",
         "telegram_repository_inbox",
         "telegram_agent_routes",
         "telegram_sketch_albums",

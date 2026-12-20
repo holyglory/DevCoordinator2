@@ -120,6 +120,7 @@ struct LogMaintenanceScope<'a> {
 
 #[derive(Clone, Debug)]
 pub struct TestLifecycleEvent {
+    pub(crate) reply_origin: Option<(u32, String)>,
     pub requester: serde_json::Value,
     pub remote_checks: Vec<(String, u8, devcoordinator2_api::results::RemoteRole)>,
     pub kind: &'static str,
@@ -192,6 +193,7 @@ struct Inner {
 }
 
 struct RunHandle {
+    reply_origin: Option<(u32, String)>,
     requester: serde_json::Value,
     requester_uid: u32,
     fixtures: Arc<FixtureRun>,
@@ -695,6 +697,7 @@ impl TestLifecycle {
             .notify_run_finished(worktree, &summary.run_id);
         self.publish_event(TestLifecycleEvent {
             remote_checks: remote_checks(&summary),
+            reply_origin: None,
             requester: crate::telegram::context::attribution(
                 &summary.client,
                 summary.work.as_ref(),
@@ -1304,6 +1307,7 @@ impl TestLifecycle {
             Arc::clone(&stderr_bytes),
         );
         let handle = Arc::new(RunHandle {
+            reply_origin: crate::sketch_wake::address(caller),
             requester: crate::telegram::context::source_for_caller(caller),
             requester_uid,
             fixtures,
@@ -1352,6 +1356,7 @@ impl TestLifecycle {
                 let started = handle.started(false, superseded_run_id, config_diagnostics);
                 self.publish_event(TestLifecycleEvent {
                     remote_checks: vec![],
+                    reply_origin: handle.reply_origin.clone(),
                     requester: handle.requester.clone(),
                     kind: "test.started",
                     run_id: started.run_id.clone(),
@@ -2954,6 +2959,7 @@ impl TestLifecycle {
         self.inner.reconcile_wake.notify_one();
         self.publish_event(TestLifecycleEvent {
             remote_checks: remote_checks(&summary),
+            reply_origin: handle.reply_origin.clone(),
             requester: handle.requester.clone(),
             kind: "test.finished",
             run_id: handle.run_id.clone(),

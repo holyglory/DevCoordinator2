@@ -36,6 +36,7 @@ pub(crate) mod context;
 mod history;
 pub(crate) mod inbox;
 mod notifications;
+mod replies;
 pub use notifications::route_event;
 mod recipients;
 mod sketch_replies;
@@ -333,6 +334,8 @@ pub fn parse_scope(scope: &str) -> Result<TelegramScope, ProtocolError> {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramEvent {
+    #[serde(skip)]
+    pub(crate) reply_origin: Option<(u32, String)>,
     pub kind: String,
     #[serde(default)]
     pub fields: BTreeMap<String, Value>,
@@ -342,6 +345,7 @@ impl TelegramEvent {
     pub fn new(kind: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
+            reply_origin: None,
             fields: BTreeMap::new(),
         }
     }
@@ -543,10 +547,27 @@ impl TelegramService {
     }
 
     pub fn enqueue(&self, chat_id: i64, text: &str) -> Result<(), ProtocolError> {
+        self.enqueue_from(chat_id, text, None)
+    }
+
+    pub(crate) fn enqueue_from(
+        &self,
+        chat_id: i64,
+        text: &str,
+        caller: Option<&crate::access::Caller>,
+    ) -> Result<(), ProtocolError> {
         let now = timestamp(self.inner.clock.now_utc())?;
         self.inner
             .database
-            .transaction(|tx| queue_text(tx, chat_id, text, &now))
+            .transaction(|tx| {
+                let outbox=queue_text(tx, chat_id, text, &now)?;
+                if let Some((uid,thread))=caller.and_then(crate::sketch_wake::address){
+                    tx.execute("INSERT INTO telegram_codex_routes(history_id,owner_uid,thread_id)
+                         SELECT history_id,$2,$3 FROM telegram_history WHERE outbox_id=$1 AND chat_id=owner_chat",
+                         crate::database::params![outbox,uid,thread])?;
+                }
+                Ok(())
+            })
             .map_err(database_error)?;
         self.inner.delivery_wake.notify_one();
         Ok(())
@@ -930,8 +951,13 @@ impl TelegramService {
                 if tx.query_row("SELECT 1 FROM telegram_sketch_owners WHERE chat_id=$1 FOR SHARE",[chat],|_|Ok(())).optional()?.is_none(){continue;}
                 count+=1;
                 let id = queue_text(tx,*chat,&text,&now)?;
-                tx.execute("INSERT INTO telegram_agent_routes(outbox_id,chat_id,room_id) VALUES($1,$2,$3)",
-                    crate::database::params![id, *chat, delivery.message.room_id])?;
+                tx.execute("INSERT INTO telegram_agent_routes(outbox_id,chat_id,room_id,hub_message)
+                       VALUES($1,$2,$3,(SELECT message_id FROM telegram_hub_origins WHERE message_id=$4))",
+                    crate::database::params![id, *chat, delivery.message.room_id,delivery.message.message_id])?;
+                tx.execute("INSERT INTO telegram_codex_routes(history_id,owner_uid,thread_id,hub_message)
+                      SELECT h.history_id,o.owner_uid,o.thread_id,o.message_id FROM telegram_history h
+                      JOIN telegram_agent_routes a USING(outbox_id) JOIN telegram_hub_origins o ON o.message_id=a.hub_message
+                      WHERE h.outbox_id=$1 AND h.chat_id=h.owner_chat",[id])?;
             }
             tx.execute("DELETE FROM telegram_agent_routes WHERE outbox_id IN (SELECT outbox_id FROM telegram_agent_routes ORDER BY outbox_id DESC OFFSET $1)",[AGENT_INBOX_MAX_ROWS])?;
             if count==0 && !chats.is_empty(){return Err(inbox::changed().into())}
@@ -1830,6 +1856,7 @@ mod tests {
     mod context;
     mod design;
     mod history;
+    mod wake;
 
     // The test provider invokes the real inbox client in a child process.
     // No ambient daemon, credentials or Telegram connection is used.

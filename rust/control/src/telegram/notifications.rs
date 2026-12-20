@@ -9,32 +9,35 @@ const GROUP_SECONDS: i64 = 45;
 
 impl From<crate::test_lifecycle::TestLifecycleEvent> for TelegramEvent {
     fn from(event: crate::test_lifecycle::TestLifecycleEvent) -> Self {
-        Self::new(event.kind)
-            .with("requester", event.requester)
-            .with(
-                "remote_checks",
-                Value::Array(
-                    event
-                        .remote_checks
-                        .iter()
-                        .filter_map(|(check, host, role)| {
-                            Some(json!({"check":label(check)?,"logical_host":host,"role":role}))
-                        })
-                        .collect(),
-                ),
-            )
-            .with("run_id", event.run_id)
-            .with("test", event.test)
-            .with("status", json!(event.status))
-            .with("exit_code", event.exit_code)
-            .with("repository_id", event.repository_id)
-            .with("worktree_id", event.worktree_id)
-            .with("duration_seconds", event.duration_seconds)
-            .with("tier", json!(event.requested_tier))
-            .with("proof", json!(event.proof))
-            .with("cleanup_failed", event.cleanup_failed)
-            .with("termination", json!(event.termination_reason))
-            .with("client", event.client)
+        Self {
+            reply_origin: event.reply_origin,
+            ..Self::new(event.kind)
+        }
+        .with("requester", event.requester)
+        .with(
+            "remote_checks",
+            Value::Array(
+                event
+                    .remote_checks
+                    .iter()
+                    .filter_map(|(check, host, role)| {
+                        Some(json!({"check":label(check)?,"logical_host":host,"role":role}))
+                    })
+                    .collect(),
+            ),
+        )
+        .with("run_id", event.run_id)
+        .with("test", event.test)
+        .with("status", json!(event.status))
+        .with("exit_code", event.exit_code)
+        .with("repository_id", event.repository_id)
+        .with("worktree_id", event.worktree_id)
+        .with("duration_seconds", event.duration_seconds)
+        .with("tier", json!(event.requested_tier))
+        .with("proof", json!(event.proof))
+        .with("cleanup_failed", event.cleanup_failed)
+        .with("termination", json!(event.termination_reason))
+        .with("client", event.client)
     }
 }
 
@@ -323,6 +326,11 @@ fn queue_approved_notification(
             "UPDATE telegram_outbox SET notification_id=$1,agent_approved=true,subscriber_bindings=$2::jsonb WHERE message_id=$3",
             params![id, bindings.to_string(), outbox],
         )?;
+        tx.execute("INSERT INTO telegram_codex_routes(history_id,owner_uid,thread_id)
+               SELECT h.history_id,n.origin_uid,n.origin_thread FROM telegram_history h
+               JOIN agent_runtime_notifications n ON n.notification_id=$1
+               WHERE h.outbox_id=$2 AND h.owner_chat=h.chat_id AND n.origin_thread IS NOT NULL AND n.origin_uid IS NOT NULL",
+               params![id,outbox])?;
         count = count.saturating_add(1);
     }
     Ok(count)
@@ -429,7 +437,7 @@ impl TelegramService {
             }
             let repo = field(event, "repository_id");
             let key = group.then(|| {
-                let key = json!([repo, field(event, "worktree_id"), field(event, "tier"), selected_check, audience, context]);
+                let key = json!([repo, field(event, "worktree_id"), field(event, "tier"), selected_check, audience, context,event.reply_origin]);
                 upper_hex(&Sha256::digest(key.to_string().as_bytes()))
             });
             if let Some(key) = &key && append_batch(tx, key, &now, event)? {
@@ -454,8 +462,8 @@ impl TelegramService {
             };
             facts.append(event);
             tx.query_row(
-                "INSERT INTO agent_runtime_notifications(kind,body,ready_at,ask_agent,claimed,batch_key,audience,destination)
-                 VALUES($1,$2,$3,true,false,$4,$5,$6) RETURNING notification_id",
+                "INSERT INTO agent_runtime_notifications(kind,body,ready_at,ask_agent,claimed,batch_key,audience,destination,origin_uid,origin_thread)
+                 VALUES($1,$2,$3,true,false,$4,$5,$6,$7,$8) RETURNING notification_id",
                 params![
                     event.kind,
                     json!(facts).to_string(),
@@ -463,6 +471,8 @@ impl TelegramService {
                     key,
                     json!(audience),
                     destination,
+                    event.reply_origin.as_ref().map(|(uid,_)|*uid),
+                    event.reply_origin.as_ref().map(|(_,thread)|thread),
                 ],
                 |r| r.get::<_, i64>(0),
             )?;

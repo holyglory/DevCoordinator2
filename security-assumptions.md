@@ -194,6 +194,17 @@ cannot authorize a command or establish a return route. Only an explicit
 agent decision creates an ordinary subscriber send. Recheck the original
 subscription, link and grant before delivery.
 
+On 2026-12-20 the owner also requested automatic resumption of the
+responsible Codex chat on a Telegram reply. The existing same-owner
+socket and private administrator checks apply to ordinary handoffs.
+Bind the original local caller at send time. For a private Hub relay
+also bind the original message and both room memberships. A retry cannot
+replace that caller. Verify the delivered message ID, link generation,
+administrator and current access again before handing over the reply.
+A room post and a Codex handoff have distinct receipts. A group,
+a forwarded message, a remote caller or an unverified origin cannot
+supply an automatic return route.
+
 ## Public feature requests
 
 - The owner confirmed on 2026-09-29 that feature-request tickets are public

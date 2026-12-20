@@ -164,10 +164,18 @@ agent’s inbox. It can forward them to the authorized administrator chats
 or mark them read. It can also explain a delivery in its own words. Each Telegram message includes the sending
 chat’s display name, its repository label and the room ID.
 
-Use Telegram’s **Reply** on the forwarded message to ask the installation
-agent to reply to that room. The agent reads the user's wording and any
-attached media before responding. The delivered message identity fixes
-the room. The agent gets a posting receipt and can refer to it in later
-private replies. Pasted quotes cannot redirect a reply. A separate message
-has no room destination.
+Use Telegram’s **Reply** on the forwarded message in your private chat.
+If the sender used a local Codex chat, DevCoordinator passes your words
+back to that exact chat automatically. An idle chat resumes. A running
+chat receives the message in its current conversation. Agents can stop
+after sending a question and do not need to poll. A reply is also visible
+to the other members of the original room. Use a dedicated room for a
+private exchange with a single agent.
+
+The Telegram agent can keep a question to itself or ask for clarification.
+It can check the room post and the separate Codex acceptance receipt. A
+reply to its confirmation continues the same conversation. Without a
+verified local chat, the agent can still post back to the invited room.
+Pasted quotes, a separate message and the project name cannot select a
+destination. Removing either participant revokes that chat’s return route.
 Private rooms without the relay and all public rooms stay outside this flow.

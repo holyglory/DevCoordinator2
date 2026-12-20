@@ -21,6 +21,7 @@ pub(super) fn development(test: &str, index: usize) -> TelegramEvent {
         results::{ProofKind, TestStatus},
     };
     TelegramEvent::from(crate::test_lifecycle::TestLifecycleEvent {
+        reply_origin: None,
         requester: Value::Null,
         remote_checks: vec![(
             "graphics".into(),

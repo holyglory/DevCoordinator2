@@ -8,10 +8,14 @@ use tungstenite::{Message, WebSocket};
 const THREAD: &str = "11111111-2222-7333-8444-555555555555";
 
 fn request(socket: &mut WebSocket<UnixStream>, method: &str) -> Value {
+    request_for(socket, method, THREAD)
+}
+
+fn request_for(socket: &mut WebSocket<UnixStream>, method: &str, thread: &str) -> Value {
     let v: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(v["method"], method);
     if method.starts_with("thread/") || method == "turn/start" {
-        assert_eq!(v["params"]["threadId"], THREAD);
+        assert_eq!(v["params"]["threadId"], thread);
     }
     v
 }
@@ -76,23 +80,7 @@ pub(crate) fn deliver_replies(db: &Database, root: &Path, expected: &str) {
         // One mismatched resume and one lost acknowledgement. The retry
         // recognizes the same client message in the running conversation.
         for n in 0..count + 2 {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let stream = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(5))
-                    }
-                    _ => panic!("expected a local app-server connection"),
-                }
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut socket = tungstenite::accept(stream).unwrap();
+            let mut socket = accept(&listener);
             let init = request(&mut socket, "initialize");
             reply(&mut socket, &init, json!({"codexHome":home}));
             request(&mut socket, "initialized");
@@ -218,4 +206,85 @@ fn return_address_requires_a_local_codex_publisher() {
     caller.client_kind = ClientKind::Codex;
     caller.client_session = Some("project name".into());
     assert_eq!(origin(&caller), None);
+}
+
+fn accept(listener: &UnixListener) -> WebSocket<UnixStream> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let stream = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            _ => panic!("expected a local app-server connection"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    tungstenite::accept(stream).unwrap()
+}
+
+pub(crate) fn deliver_ordinary(db: &Database, root: &Path, deliveries: &[(&str, &str, &str)]) {
+    // The production transport is blocking, and must run off the async test thread.
+    std::thread::scope(|scope| {
+        let home = root.join("reply-codex");
+        let socket = root.join("replies.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let source = CodexUsageSource {
+            uid: rustix::process::geteuid().as_raw(),
+            codex_home: home.clone(),
+            executable: root.join("unused"),
+            api_socket: Some(socket),
+        };
+        let peer = scope.spawn(move || {
+            for &(thread, text, status) in deliveries {
+                let mut socket = accept(&listener);
+                let mut next = |method: &str, response: Value| {
+                    let msg = request_for(&mut socket, method, thread);
+                    if !response.is_null() {
+                        reply(&mut socket, &msg, response)
+                    }
+                    msg
+                };
+                next("initialize", json!({"codexHome":home}));
+                next("initialized", Value::Null);
+                next(
+                    "thread/read",
+                    json!({"thread":{"id":thread,"status":{"type":status}}}),
+                );
+                if status == "notLoaded" {
+                    next("thread/resume", json!({"thread":{"id":thread}}));
+                }
+                let turn = next("turn/start", json!({"turn":{"id":"codex-receipt"}}));
+                let input = turn["params"]["input"][0]["text"].as_str().unwrap();
+                assert!(input.contains(text));
+                assert!(!input.contains("untrusted quote"));
+                assert!(
+                    turn["params"]["clientUserMessageId"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("dc2-reply-")
+                );
+            }
+        });
+        scope
+            .spawn(move || {
+                for _ in deliveries {
+                    let update = step(db, std::slice::from_ref(&source)).unwrap().unwrap();
+                    let receipt = db
+                        .read_transaction(|tx| {
+                            crate::telegram::inbox::delivery_receipt(tx, 77, update)
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(receipt["state"], "accepted");
+                }
+                assert!(step(db, &[source]).unwrap().is_none());
+            })
+            .join()
+            .unwrap();
+        peer.join().unwrap();
+    });
 }

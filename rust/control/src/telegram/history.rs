@@ -82,6 +82,7 @@ pub(super) fn queue_reply(
          WHERE h.outbox_id=$1 AND i.update_id=$2 AND i.chat_id=h.chat_id",
         params![id, message.update_id],
     )?;
+    replies::inherit(tx, message, id)?;
     Ok(id)
 }
 
@@ -117,9 +118,13 @@ pub(super) fn sent(
         )?;
         trim(tx)?;
     } else {
-        let id = sent["message_id"]
-            .as_i64()
-            .filter(|id| *id > 0 && sent.get("chat").is_none_or(|c| c["id"] == chat));
+        let id = sent["message_id"].as_i64().filter(|id| {
+            *id > 0
+                && sent.get("chat").is_none_or(|c| {
+                    c["id"] == chat
+                        && (chat < 0 || c.get("type").is_none_or(|kind| kind == "private"))
+                })
+        });
         tx.execute(
             "UPDATE telegram_history SET message_id=$1,acknowledged=true
              WHERE outbox_id=$2 AND chat_id=$3 AND NOT acknowledged",

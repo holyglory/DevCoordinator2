@@ -1,4 +1,4 @@
-//! Private return route for design replies. The origin comes exclusively from
+//! Private return route for Telegram replies. The origin comes exclusively from
 //! the local publishing process, never from an album, user text, or the model.
 use crate::access::Caller;
 use crate::codex_ipc::{connect, exchange};
@@ -12,6 +12,10 @@ use tokio::sync::watch;
 #[cfg(test)]
 #[path = "sketch_wake_tests.rs"]
 pub(crate) mod tests;
+
+pub(crate) fn address(caller: &Caller) -> Option<(u32, String)> {
+    origin(caller).map(|thread| (caller.uid, thread.to_owned()))
+}
 
 fn origin(caller: &Caller) -> Option<&str> {
     if caller.is_console() || caller.client_kind != ClientKind::Codex {
@@ -95,10 +99,10 @@ fn claim(db: &Database) -> Result<Option<Pending>, DatabaseError> {
             "SELECT d.update_id, c.owner_uid, c.thread_id, d.batch_id,
                     floor(extract(epoch from d.first_send_at)*1000)::bigint
              FROM sketch_conversation_deliveries d
-             JOIN sketch_conversations c USING (batch_id)
+             JOIN telegram_delivery_targets c USING (update_id)
              WHERE d.body IS NOT NULL AND d.next_attempt<=now() AND NOT EXISTS (
                  SELECT 1 FROM sketch_conversation_deliveries older
-                 JOIN sketch_conversations prior USING(batch_id)
+                 JOIN telegram_delivery_targets prior USING(update_id)
                  WHERE older.body IS NOT NULL AND prior.owner_uid=c.owner_uid
                    AND prior.thread_id=c.thread_id AND older.update_id<d.update_id)
              ORDER BY d.next_attempt, d.update_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED",
@@ -107,7 +111,10 @@ fn claim(db: &Database) -> Result<Option<Pending>, DatabaseError> {
                 id: r.get(0)?,
                 uid: r.get(1)?,
                 thread: r.get(2)?,
-                client_id: format!("dc2-design-{}-{}", r.get::<_,String>(3)?, r.get::<_,i64>(0)?),
+                client_id: match r.get::<_,Option<String>>(3)? {
+                    Some(batch)=>format!("dc2-design-{batch}-{}",r.get::<_,i64>(0)?),
+                    None=>format!("dc2-reply-{}",r.get::<_,i64>(0)?),
+                },
                 first_send_ms: r.get(4)?,
             }),
         ).optional()?;
@@ -127,10 +134,13 @@ fn authorized_body(db: &Database, id: i64, sending: bool) -> Result<Option<Strin
         let body = tx.query_row(
             "UPDATE sketch_conversation_deliveries d SET first_send_at=
                 CASE WHEN $2 THEN COALESCE(d.first_send_at,clock_timestamp()) ELSE d.first_send_at END
-             FROM telegram_sketch_albums a JOIN telegram_sketch_owners o
-               ON o.chat_id=a.chat_id AND o.user_id=a.owner_id AND o.linked_at=a.linked_at
-             WHERE d.batch_id=a.batch_id AND d.chat_id=a.chat_id
-               AND d.update_id=$1 AND d.body IS NOT NULL RETURNING d.body",
+             WHERE d.update_id=$1 AND d.body IS NOT NULL AND (
+               EXISTS (SELECT 1 FROM telegram_sketch_albums a JOIN telegram_sketch_owners o
+                  ON o.chat_id=a.chat_id AND o.user_id=a.owner_id AND o.linked_at=a.linked_at
+                  WHERE d.batch_id=a.batch_id AND d.chat_id=a.chat_id)
+               OR EXISTS (SELECT 1 FROM telegram_authorized_routes r
+                  WHERE r.history_id=d.route_history_id AND r.chat_id=d.chat_id)
+             ) RETURNING d.body",
             params![id,sending], |r| r.get::<_, String>(0),
         ).optional()?;
         if body.is_none() {
@@ -244,7 +254,7 @@ fn step(db: &Database, sources: &[CodexUsageSource]) -> Result<Option<i64>, Data
         return Ok(Some(item.id));
     }
     let Some(source) = sources.iter().find(|s| s.uid == item.uid) else {
-        tracing::warn!("Sketch reply awaiting the publisher's configured Codex connection");
+        tracing::warn!("Telegram reply awaiting the publisher's configured Codex connection");
         return Ok(Some(item.id));
     };
     if deliver(db, source, &item).is_ok() {
@@ -253,7 +263,7 @@ fn step(db: &Database, sources: &[CodexUsageSource]) -> Result<Option<i64>, Data
             Ok(())
         })?;
     } else {
-        tracing::warn!("Sketch reply pending, will retry the same Codex conversation");
+        tracing::warn!("Telegram reply pending, will retry the same Codex conversation");
     }
     Ok(Some(item.id))
 }
@@ -275,7 +285,7 @@ pub async fn run(
                 continue;
             }
             Ok(Ok(None)) => {}
-            _ => tracing::warn!("Could not check pending design replies"),
+            _ => tracing::warn!("Could not check pending Telegram replies"),
         }
         tokio::select! {
             // Committed replies wake the publisher immediately. Recheck the

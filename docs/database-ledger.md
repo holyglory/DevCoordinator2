@@ -116,7 +116,10 @@ live in root-only 0600 files under the instance secrets directory.
 | `telegram_outbox` | message_id PK, chat_id, text, created_at, attempts, next_attempt_at, last_error — bounded (1000 rows / 10 attempts / 24 h) | done |
 | `agent_runtime_settings` / `agent_runtime_session` | one installation-wide provider configuration and resumable CLI session/cursors | done |
 | `telegram_agent_inbox` | deduplicated inbound Telegram updates with bounded text, captions, media metadata, attempts, and processed time | done |
-| `telegram_agent_routes` | outbox ID, exact delivered Telegram chat and message IDs, invited room for explicit replies | done |
+| `telegram_agent_routes` | outbox ID, exact delivered Telegram chat and message IDs, invited room for replies | done |
+| `telegram_hub_origins` | original local Codex sender and both private room memberships | done |
+| `telegram_codex_routes` | private outbound history entry, sender account and thread, optional original Hub message | done |
+| `sketch_conversation_deliveries` | ordered, retryable Codex handoffs for a sketch or private message, one per update, body removed on confirmation | done |
 | `agent_runtime_notifications` | pending private agent reviews, bounded event facts, original subscriber bindings and retry times | done |
 | `telegram_repository_inbox` | installation agent's independent observer references to project messages | done |
 | `telegram_history` | latest 10,000 private conversation entries, chat and link identity, reply and delivery IDs, redacted text and media kinds | done |
