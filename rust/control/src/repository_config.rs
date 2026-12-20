@@ -47,9 +47,17 @@ impl RepositoryConfigError {
     }
 }
 
+/// Storage for the shared test instance. Case templates always use memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostgresStorage {
+    Memory,
+    Disk,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostgresSpec {
     pub cases_only: bool,
+    pub storage: PostgresStorage,
     pub image: String,
     pub database: String,
     pub user: String,
@@ -1392,7 +1400,14 @@ fn validate_test_postgres(
         .ok_or_else(|| RepositoryConfigError::new(format!("{label} must be a table")))?;
     reject_unknown(
         table,
-        &["image", "database", "user", "templates", "cases_only"],
+        &[
+            "image",
+            "database",
+            "user",
+            "templates",
+            "cases_only",
+            "storage",
+        ],
         &label,
     )?;
     let image = optional_string(table, "image", &format!("{label}.image"))?
@@ -1413,8 +1428,24 @@ fn validate_test_postgres(
             )));
         }
     }
+    let cases_only = optional_bool(table, "cases_only", false, &label)?;
+    let storage = match optional_string(table, "storage", &format!("{label}.storage"))?.as_deref() {
+        None | Some("memory") => PostgresStorage::Memory,
+        Some("disk") => PostgresStorage::Disk,
+        Some(_) => {
+            return Err(RepositoryConfigError::new(format!(
+                "{label}.storage must be 'memory' or 'disk'"
+            )));
+        }
+    };
+    if cases_only && storage == PostgresStorage::Disk {
+        return Err(RepositoryConfigError::new(format!(
+            "{label}.storage cannot be 'disk' when cases_only is true"
+        )));
+    }
     Ok(PostgresSpec {
-        cases_only: optional_bool(table, "cases_only", false, &label)?,
+        cases_only,
+        storage,
         image,
         database,
         user,
@@ -2775,6 +2806,10 @@ mod tests {
 schema=2
 [test.alpha]
 env={LANGUAGE='alpha'}
+[test.alpha.postgres]
+storage='disk'
+[test.alpha.postgres.templates.seeded]
+init_sql=['seed.sql']
 [[test.alpha.check]]
 name='build'
 tier='development'
@@ -2787,6 +2822,8 @@ name='verify'
 tier='development'
 command=['checker']
 consumes=[{check='build',path='output.bin'}]
+[test.beta.postgres]
+storage='memory'
 [[test.beta.check]]
 name='build'
 tier='development'
@@ -2803,6 +2840,13 @@ resources=[{kind='directory',id='./shared',access='exclusive'}]
             .find(|check| check.display_name.as_deref() == Some("alpha / verify"))
             .unwrap();
         assert_eq!(composed.targets, ["alpha", "beta"]);
+        let alpha = &composed.postgres_instances["alpha"];
+        assert_eq!(alpha.storage, PostgresStorage::Disk);
+        assert!(alpha.templates.contains_key("seeded"));
+        assert_eq!(
+            composed.postgres_instances["beta"].storage,
+            PostgresStorage::Memory
+        );
         assert_eq!(verify.requires.len(), 1);
         assert_eq!(verify.requires[0], *build);
         assert_eq!(verify.consumes[0].check, *build);
@@ -3216,25 +3260,57 @@ tcp = "127.0.0.1:25"
             let error = load_test_spec(temporary.path(), None).expect_err(declaration);
             assert!(error.message.contains(fragment), "{}", error.message);
         }
+        let load_postgres = |settings: &str| {
+            write(
+                temp.path(),
+                &format!(
+                    "schema=2\n[test.u]\n[[test.u.check]]\nname='main'\ntier='release'\ncommand=['x']\n[test.u.postgres]\n{settings}"
+                ),
+            );
+            load_test_spec(temp.path(), None).map(|test| test.postgres.unwrap())
+        };
         for image in [
             format!("postgres@sha256:{}", "1".repeat(64)),
             format!("postgis/postgis@sha256:{}", "a".repeat(64)),
         ] {
-            let temporary = tempdir().expect("tempdir");
-            write(
-                temporary.path(),
-                &format!(
-                    "schema=2\n[test.u]\n[[test.u.check]]\nname='main'\ntier='release'\ncommand=['x']\n[test.u.postgres]\nimage='{image}'"
-                ),
-            );
+            let postgres = load_postgres(&format!("image='{image}'")).unwrap();
+            assert_eq!(postgres.image, image);
+            assert_eq!(postgres.storage, PostgresStorage::Memory);
+        }
+        for (settings, storage) in [
+            ("storage='memory'", PostgresStorage::Memory),
+            ("storage='disk'", PostgresStorage::Disk),
+            ("cases_only=true", PostgresStorage::Memory),
+            ("cases_only=true\nstorage='memory'", PostgresStorage::Memory),
+        ] {
             assert_eq!(
-                load_test_spec(temporary.path(), None)
-                    .unwrap()
-                    .postgres
-                    .unwrap()
-                    .image,
-                image
+                load_postgres(settings).unwrap().storage,
+                storage,
+                "{settings}"
             );
+        }
+        for (settings, reason) in [
+            ("storage=true", "must be a string"),
+            ("storage=1024", "must be a string"),
+            ("storage=['disk']", "must be a string"),
+            ("storage={disk={}}", "must be a string"),
+            ("storage='volume'", "'memory' or 'disk'"),
+            ("storage='Disk'", "'memory' or 'disk'"),
+            ("storage='/var/lib/postgresql/data'", "'memory' or 'disk'"),
+            ("storage='disk --mount=/tmp'", "'memory' or 'disk'"),
+            ("storage='memory:2g'", "'memory' or 'disk'"),
+            ("storage='disk'\ncases_only=true", "cases_only"),
+        ] {
+            let error = load_postgres(settings).expect_err(settings);
+            assert_eq!(
+                error,
+                validate_test_config(temp.path()).expect_err(settings)
+            );
+            assert!(
+                error.message.contains("[test.u.postgres].storage"),
+                "{error}"
+            );
+            assert!(error.message.contains(reason), "{settings}: {error}");
         }
         let parent = tempdir().expect("parent");
         let outside = parent.path().join("outside");

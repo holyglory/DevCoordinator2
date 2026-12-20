@@ -15,7 +15,7 @@ use crate::docker::{
     DockerControl, DockerInvocation, ExactContainerId, ManagedLabelContext, RunDetachedRequest,
 };
 use crate::platform::RandomSource;
-use crate::repository_config::{PostgresSpec, PostgresTemplateSpec};
+use crate::repository_config::{PostgresSpec, PostgresStorage, PostgresTemplateSpec};
 use crate::test_state::TestRunStore;
 
 #[derive(Clone)]
@@ -746,7 +746,12 @@ impl DatabasePool {
                     ("PGDATA".into(), "/var/lib/postgresql/data".into()),
                 ]),
                 publish: vec!["127.0.0.1::5432".into()],
-                tmpfs: vec!["/var/lib/postgresql/data:rw,size=1g,mode=0700".into()],
+                tmpfs: match spec.storage {
+                    PostgresStorage::Memory => {
+                        vec!["/var/lib/postgresql/data:rw,size=1g,mode=0700".into()]
+                    }
+                    PostgresStorage::Disk => Vec::new(),
+                },
                 command: Vec::new(),
                 retain_on_failure: true,
             },

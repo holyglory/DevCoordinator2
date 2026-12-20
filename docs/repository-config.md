@@ -50,6 +50,7 @@ image = "postgres:16-alpine"   # official postgres:<tag> (default), or a compati
                                 # image pinned as name@sha256:<64 lowercase hex>
 database = "test"              # [a-z_][a-z0-9_]{0,62}
 user = "test"
+storage = "memory"             # optional, "memory" (default) or "disk"
 
 [test.complete]
 timeout_seconds = 86400
@@ -242,9 +243,9 @@ defaults to 1 and may explicitly be 0 for a structured reporter. Other exits,
 extra unrelated diagnostics and infrastructure failures do not qualify it.
 The corrected target must also run and pass.
 
-An ephemeral PostgreSQL is one throwaway instance per run: a Docker
-container carrying the exact run identity in daemon-owned labels, data on
-tmpfs, published on loopback only, credentials generated per run. The test
+Each test-wide PostgreSQL declaration creates a disposable Docker container
+for the run. The Coordinator labels it with the run identity, publishes it
+only on loopback and generates fresh credentials for each run. The test
 process receives `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`,
 and `DATABASE_URL` through a caller-owned 0600 environment file (never via
 argv or the unit's public environment). The container is removed on
@@ -253,6 +254,15 @@ next start. The Coordinator never copies declared or injected environment
 values into summaries, metadata, metrics, or agent results. Commands must not
 print those values because their stdout and stderr are retained byte-completely
 as private cold evidence.
+
+By default, the shared database uses a 1 GiB memory filesystem (`tmpfs`,
+mode `0700`). For larger suites, set `storage = "disk"` in
+`[test.<name>.postgres]` to use the container's own disposable disk space.
+Both modes use `PGDATA=/var/lib/postgresql/data`. Cleanup removes the
+container and its anonymous volumes. The setting accepts only `"memory"`
+and `"disk"`. You cannot specify a size, path or volume name. Case templates
+always use memory, even when the shared database uses disk. With
+`cases_only = true` there is no shared database, so `"disk"` is invalid.
 
 Test-wide PostgreSQL declarations create automatic **Database setup** and
 **Database cleanup** dependency nodes. `test.start` accepts the graph without
