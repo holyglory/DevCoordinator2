@@ -2284,7 +2284,7 @@ fn case_root_caller_rejected(world: &mut World) -> Result<(), String> {
 }
 
 fn case_postgres_real_query_labels_secrecy_and_cleanup(world: &mut World) -> Result<(), String> {
-    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:16-alpine")
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:16-alpine", false)
 }
 
 fn case_selected_database_templates_are_reused_without_sharing_writes(
@@ -2479,7 +2479,11 @@ cases=[{{id="first",args=[],postgres="seed"}},{{id="second",args=[],postgres="se
 }
 
 fn case_postgres_18_data_directory_query_and_cleanup(world: &mut World) -> Result<(), String> {
-    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18-alpine")
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18-alpine", false)
+}
+
+fn case_postgres_disk_storage_and_cleanup(world: &mut World) -> Result<(), String> {
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18.6", true)
 }
 
 fn template_containers(world: &World) -> Result<Vec<String>, String> {
@@ -3647,9 +3651,59 @@ fn case_console_test_requests_use_registered_source_without_edge_git_access(
     Ok(())
 }
 
+// PostgreSQL 18 declares a volume above PGDATA. Track its exact identity before
+// releasing the fixture so a missing container cannot hide a leaked volume.
+fn postgres_disk_volume(container: &str) -> Result<String, String> {
+    let tmpfs = docker_inspect_json(container, "{{json .HostConfig.Tmpfs}}")?;
+    ensure!(
+        tmpfs.is_null() || tmpfs == json!({}),
+        "disk-backed PostgreSQL still requested a memory filesystem"
+    );
+    let mounts = docker_inspect_json(container, "{{json .Mounts}}")?;
+    let [mount] = mounts.as_array().ok_or("missing Docker mounts")?.as_slice() else {
+        return Err("expected one disposable PostgreSQL volume".into());
+    };
+    let name = mount["Name"]
+        .as_str()
+        .ok_or("missing PostgreSQL volume name")?;
+    ensure!(
+        mount["Type"] == "volume"
+            && mount["Destination"] == "/var/lib/postgresql"
+            && mount["RW"] == true
+            && name.len() == 64
+            && name.bytes().all(|b| b.is_ascii_hexdigit())
+            && postgres_volume_present(name)?,
+        "PostgreSQL 18 did not receive a writable anonymous volume"
+    );
+    Ok(name.to_owned())
+}
+
+fn postgres_volume_present(name: &str) -> Result<bool, String> {
+    // A failed Docker command is not evidence that the volume was removed.
+    let listed = command_stdout(
+        "docker",
+        &[
+            "volume",
+            "ls",
+            "--quiet",
+            "--filter",
+            &format!("name={name}"),
+        ],
+    )?;
+    Ok(listed.lines().any(|entry| entry == name))
+}
+
+fn wait_for_postgres_volume_removal(name: &str) -> Result<(), String> {
+    wait_for_value("PostgreSQL volume removal", Duration::from_secs(10), || {
+        Ok((!postgres_volume_present(name)?).then_some(json!(true)))
+    })?;
+    Ok(())
+}
+
 fn postgres_real_query_labels_secrecy_and_cleanup(
     world: &mut World,
     image: &str,
+    disk: bool,
 ) -> Result<(), String> {
     let (listener, gate) = database_case_gate(world)?;
     let command = fixture_command(
@@ -3660,13 +3714,11 @@ fn postgres_real_query_labels_secrecy_and_cleanup(
             gate.to_str().ok_or("invalid gate path")?,
         ],
     );
-    world.write_config(&unit_config_postgres(
-        &command,
-        120,
-        image,
-        Some("app_test"),
-        Some("app"),
-    )?)?;
+    let mut config = unit_config_postgres(&command, 120, image, Some("app_test"), Some("app"))?;
+    if disk {
+        config.push_str("storage = 'disk'\n");
+    }
+    world.write_config(&config)?;
     let started = world.call("test.start", json!({"path": world.repo}))?;
     let started = data(&started)?;
     let run_id = started["run_id"]
@@ -3684,6 +3736,57 @@ fn postgres_real_query_labels_secrecy_and_cleanup(
         "test PostgreSQL container count was {}",
         containers.len()
     );
+    let container = &containers[0];
+    let volume = if disk {
+        let name = postgres_disk_volume(container)?;
+        let capacity = docker_exec(container, &["df", "-Pk", "/var/lib/postgresql/data"])?;
+        let kib = capacity
+            .lines()
+            .nth(1)
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|blocks| blocks.parse::<u128>().ok())
+            .ok_or("missing PostgreSQL filesystem size")?;
+        ensure!(kib > 1024 * 1024, "disk fixture still has a 1 GiB ceiling");
+        world
+            .measurements
+            .insert("postgres_filesystem_kib".into(), kib);
+        // The first connection has closed. Clone its committed data, write to
+        // the copy and confirm that the original still contains only its row.
+        let query = |database: &str, sql: &str| {
+            docker_exec(
+                container,
+                &[
+                    "psql",
+                    "-XqAt",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-U",
+                    "app",
+                    "-d",
+                    database,
+                    "-c",
+                    sql,
+                ],
+            )
+        };
+        query("postgres", "CREATE DATABASE second_store TEMPLATE app_test")?;
+        ensure!(
+            query(
+                "second_store",
+                "INSERT INTO t VALUES (1); SELECT sum(x) FROM t"
+            )? == "43"
+                && query("app_test", "SELECT sum(x) FROM t")? == "42",
+            "disk fixture did not preserve independent writable stores"
+        );
+        Some(name)
+    } else {
+        let tmpfs = docker_inspect_json(container, "{{json .HostConfig.Tmpfs}}")?;
+        ensure!(
+            tmpfs["/var/lib/postgresql/data"] == "rw,size=1g,mode=0700",
+            "default PostgreSQL memory size or permissions changed"
+        );
+        None
+    };
     let labels = docker_inspect_json(&containers[0], "{{json .Config.Labels}}")?;
     ensure!(
         labels["devcoordinator2.purpose"] == "test",
@@ -3743,6 +3846,9 @@ fn postgres_real_query_labels_secrecy_and_cleanup(
         docker_ids("run", &run_id)?.is_empty(),
         "test PostgreSQL container survived completion"
     );
+    if let Some(name) = volume {
+        wait_for_postgres_volume_removal(&name)?;
+    }
     Ok(())
 }
 
@@ -3929,6 +4035,17 @@ fn case_digest_pinned_postgis_fixture_is_pulled_injected_and_removed(
 }
 
 fn case_postgres_removed_on_supersession_and_recovery(world: &mut World) -> Result<(), String> {
+    postgres_removed_on_supersession_and_recovery(world, false)
+}
+
+fn case_postgres_disk_supersession_and_recovery(world: &mut World) -> Result<(), String> {
+    postgres_removed_on_supersession_and_recovery(world, true)
+}
+
+fn postgres_removed_on_supersession_and_recovery(
+    world: &mut World,
+    disk: bool,
+) -> Result<(), String> {
     use devcoordinator2_control::docker::{
         DockerCli, DockerControl, DockerInvocation, ExactContainerId,
     };
@@ -3938,23 +4055,35 @@ fn case_postgres_removed_on_supersession_and_recovery(world: &mut World) -> Resu
         world,
         &["hold-socket", gate.to_str().ok_or("invalid gate path")?],
     );
-    world.write_config(&unit_config_postgres(
+    let mut config = unit_config_postgres(
         &command,
         180,
-        "postgres:16-alpine",
+        if disk {
+            "postgres:18.6"
+        } else {
+            "postgres:16-alpine"
+        },
         None,
         None,
-    )?)?;
+    )?;
+    if disk {
+        config.push_str("storage = 'disk'\n");
+    }
+    world.write_config(&config)?;
     let first = world.call("test.start", json!({"path": world.repo}))?;
     let first_id = data(&first)?["run_id"]
         .as_str()
         .ok_or_else(|| "first start omitted run_id".to_owned())?
         .to_owned();
     let first_ready = await_database_case(&listener)?;
+    let first_containers = docker_ids("run", &first_id)?;
     ensure!(
-        docker_ids("run", &first_id)?.len() == 1,
+        first_containers.len() == 1,
         "first PostgreSQL fixture did not start"
     );
+    let first_volume = disk
+        .then(|| postgres_disk_volume(&first_containers[0]))
+        .transpose()?;
     let second = world.call(
         "test.start",
         json!({"path": world.repo, "mode":"replace","replace_run_id":first_id}),
@@ -3984,6 +4113,14 @@ fn case_postgres_removed_on_supersession_and_recovery(world: &mut World) -> Resu
     );
     let orphan =
         ExactContainerId::parse(second_containers[0].clone()).map_err(|e| e.to_string())?;
+    let second_volume = if let Some(first) = first_volume {
+        let second = postgres_disk_volume(&second_containers[0])?;
+        ensure!(second != first, "replacement reused the first run's volume");
+        wait_for_postgres_volume_removal(&first)?;
+        Some(second)
+    } else {
+        None
+    };
     world.stop_daemon(true)?;
     ensure!(
         docker_ids("run", &second_id)? == second_containers,
@@ -4033,6 +4170,9 @@ fn case_postgres_removed_on_supersession_and_recovery(world: &mut World) -> Resu
         docker_ids("instance", &world.unit_prefix)?.is_empty(),
         "restart recovery left an instance-owned test container"
     );
+    if let Some(name) = second_volume {
+        wait_for_postgres_volume_removal(&name)?;
+    }
     Ok(())
 }
 
@@ -7874,6 +8014,14 @@ fn cases() -> Vec<Case> {
         (
             "postgres_18_data_directory_query_and_cleanup",
             case_postgres_18_data_directory_query_and_cleanup,
+        ),
+        (
+            "postgres_disk_storage_and_cleanup",
+            case_postgres_disk_storage_and_cleanup,
+        ),
+        (
+            "postgres_disk_supersession_and_recovery",
+            case_postgres_disk_supersession_and_recovery,
         ),
         (
             "digest_pinned_postgis_fixture_is_pulled_injected_and_removed",
