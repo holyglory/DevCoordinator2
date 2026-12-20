@@ -1659,6 +1659,7 @@ fn state_entry(name: &OsStr) -> Option<StateEntry> {
         | "sketches"
         | "storage-mount-jobs"
         | "storage-recovery"
+        | "execution"
         | "install-transactions" => Some(StateEntry::PrivateDirectory),
         "authority-current.json" | "authority.sqlite3" => Some(StateEntry::PrivateFile),
         name if name.starts_with("authority.sqlite3-")
@@ -3436,6 +3437,7 @@ mod tests {
             "sketches",
             "storage-mount-jobs",
             "storage-recovery",
+            "execution",
             "install-transactions",
         ] {
             std::fs::create_dir(root.join(name)).unwrap();
@@ -3492,6 +3494,7 @@ mod tests {
                 "sketches",
                 "storage-mount-jobs",
                 "storage-recovery",
+                "execution",
                 "install-transactions",
             ] {
                 assert_eq!(
@@ -3503,6 +3506,7 @@ mod tests {
                             | "sketches"
                             | "storage-mount-jobs"
                             | "storage-recovery"
+                            | "execution"
                             | "install-transactions"
                     ) {
                         0o700
