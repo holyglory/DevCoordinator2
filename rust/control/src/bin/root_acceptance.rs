@@ -2284,7 +2284,7 @@ fn case_root_caller_rejected(world: &mut World) -> Result<(), String> {
 }
 
 fn case_postgres_real_query_labels_secrecy_and_cleanup(world: &mut World) -> Result<(), String> {
-    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:16-alpine", false)
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:16-alpine", false, None)
 }
 
 fn case_selected_database_templates_are_reused_without_sharing_writes(
@@ -2479,11 +2479,15 @@ cases=[{{id="first",args=[],postgres="seed"}},{{id="second",args=[],postgres="se
 }
 
 fn case_postgres_18_data_directory_query_and_cleanup(world: &mut World) -> Result<(), String> {
-    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18-alpine", false)
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18-alpine", false, None)
 }
 
 fn case_postgres_disk_storage_and_cleanup(world: &mut World) -> Result<(), String> {
-    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18.6", true)
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18.6", true, None)
+}
+
+fn case_postgres_parallel_connections_and_cleanup(world: &mut World) -> Result<(), String> {
+    postgres_real_query_labels_secrecy_and_cleanup(world, "postgres:18.6", true, Some(512))
 }
 
 fn template_containers(world: &World) -> Result<Vec<String>, String> {
@@ -3704,6 +3708,7 @@ fn postgres_real_query_labels_secrecy_and_cleanup(
     world: &mut World,
     image: &str,
     disk: bool,
+    max_connections: Option<u16>,
 ) -> Result<(), String> {
     let (listener, gate) = database_case_gate(world)?;
     let command = fixture_command(
@@ -3717,6 +3722,9 @@ fn postgres_real_query_labels_secrecy_and_cleanup(
     let mut config = unit_config_postgres(&command, 120, image, Some("app_test"), Some("app"))?;
     if disk {
         config.push_str("storage = 'disk'\n");
+    }
+    if let Some(limit) = max_connections {
+        config.push_str(&format!("max_connections = {limit}\n"));
     }
     world.write_config(&config)?;
     let started = world.call("test.start", json!({"path": world.repo}))?;
@@ -3737,6 +3745,54 @@ fn postgres_real_query_labels_secrecy_and_cleanup(
         containers.len()
     );
     let container = &containers[0];
+    let startup = docker_inspect_json(container, "{{json .Config.Cmd}}")?;
+    let expected = match max_connections {
+        Some(limit) => json!(["postgres", "-c", format!("max_connections={limit}")]),
+        None => json!(["postgres"]),
+    };
+    ensure!(startup == expected, "PostgreSQL startup command drifted");
+    let limit = docker_exec(
+        container,
+        &[
+            "psql",
+            "-XqAt",
+            "-U",
+            "app",
+            "-d",
+            "app_test",
+            "-c",
+            "SHOW max_connections",
+        ],
+    )?;
+    ensure!(
+        limit == max_connections.unwrap_or(100).to_string(),
+        "PostgreSQL did not apply the expected connection limit"
+    );
+    if max_connections.is_some() {
+        // All clients connect before pgbench starts the first transaction.
+        // Verify simultaneous sessions from PostgreSQL, not just a client count.
+        let observed = docker_exec(
+            container,
+            &[
+                "sh",
+                "-ec",
+                r#"
+psql -XqAt -v ON_ERROR_STOP=1 -U app -d app_test -c 'CREATE TABLE probe(pid int PRIMARY KEY, sessions int)'
+PGAPPNAME=parallel_probe pgbench -n --exit-on-abort -c 128 -t 1 -U app -d app_test -f - >/dev/null <<'SQL'
+INSERT INTO probe SELECT pg_backend_pid(), count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'parallel_probe';
+SQL
+psql -XqAt -v ON_ERROR_STOP=1 -U app -d app_test -c 'SELECT count(*), max(sessions) FROM probe'
+"#,
+            ],
+        )?;
+        ensure!(
+            observed == "128|128",
+            "parallel PostgreSQL sessions did not all write concurrently: {observed}"
+        );
+        world
+            .measurements
+            .insert("postgres_concurrent_sessions".into(), 128);
+    }
     let volume = if disk {
         let name = postgres_disk_volume(container)?;
         let capacity = docker_exec(container, &["df", "-Pk", "/var/lib/postgresql/data"])?;
@@ -8018,6 +8074,10 @@ fn cases() -> Vec<Case> {
         (
             "postgres_disk_storage_and_cleanup",
             case_postgres_disk_storage_and_cleanup,
+        ),
+        (
+            "postgres_parallel_connections_and_cleanup",
+            case_postgres_parallel_connections_and_cleanup,
         ),
         (
             "postgres_disk_supersession_and_recovery",
