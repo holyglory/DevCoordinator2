@@ -4480,13 +4480,35 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         .as_str()
         .ok_or_else(|| "failed run omitted id".to_owned())?
         .to_owned();
+    // A failed summary can precede the supervisor releasing this run's logs.
+    // Wait for that release before requesting the hold. A repaired or missing
+    // log is a fixture failure, even if the hold itself would succeed.
+    let tree = started["worktree_id"]
+        .as_str()
+        .ok_or("start omitted worktree")?;
+    wait_for_value(
+        "failed run log finalization",
+        Duration::from_secs(10),
+        || {
+            let response = world.call(
+                "test.log.finalization.reconcile",
+                json!({"path":world.repo,"run_ids":[origin]}),
+            )?;
+            fresh_start::finalized_log(&response, tree, &origin)
+        },
+    )?;
     let hold = |until_ms: u64| json!({"path":world.repo,"run_id":origin,"until_ms":until_ms});
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?;
-    let request = hold(now.as_millis() as u64 + 300_000);
-    let held = world.call("test.scratch.hold", request)?;
-    ensure!(data(&held)?["held"] == true, "the failed run was not held");
+    let until_ms = now.as_millis() as u64 + 300_000;
+    let held = world.call("test.scratch.hold", hold(until_ms))?;
+    let held = data(&held)?;
+    ensure_test_run(held, &origin)?;
+    ensure!(
+        held["held"] == true && held["until_ms"] == until_ms,
+        "the failed run was not held through the requested deadline"
+    );
     let refused = world.call("test.start", json!({"path":world.repo}))?;
     ensure!(
         error_code(&refused) == Some("test_start_failed")
@@ -4494,8 +4516,10 @@ fn case_selection_and_failed_check_retry_remain_non_readiness_proof(
         "an active diagnostic hold did not explain how to release the run"
     );
     let released = world.call("test.scratch.hold", hold(0))?;
+    let released = data(&released)?;
+    ensure_test_run(released, &origin)?;
     ensure!(
-        data(&released)?["held"] == false,
+        released["held"] == false && released["until_ms"] == 0,
         "the failed run was not released"
     );
     let started = world.start_fresh(

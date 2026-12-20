@@ -5865,6 +5865,28 @@ fn failed_diagnostics_can_be_held_until_release_or_expiry_only_on_the_original_r
     std::fs::remove_file(current.join(REPORT_FILE)).unwrap();
     world.systemd.finish(&started.unit);
     world.wait_status(TestStatus::Failed);
+    // Observe retirement explicitly. The terminal summary can arrive before
+    // the supervisor lets the caller hold its diagnostic files.
+    let retired_by = Instant::now() + Duration::from_secs(3);
+    loop {
+        let reply = world
+            .lifecycle
+            .reconcile_log_finalization(ReconcileTestLogFinalization {
+                path: world.worktree.to_string_lossy().into_owned(),
+                run_ids: vec![started.run_id.clone()],
+            })
+            .unwrap();
+        assert_eq!(reply.worktree_id, started.worktree_id);
+        assert_eq!(reply.runs.len(), 1);
+        assert_eq!(reply.runs[0].run_id, started.run_id);
+        match reply.runs[0].status {
+            TestLogFinalizationStatus::AlreadyFinalized => break,
+            TestLogFinalizationStatus::Active if Instant::now() < retired_by => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            status => panic!("failed run did not finalize its logs: {status:?}"),
+        }
+    }
     assert!(hold("wrong-run", deadline).is_err());
     assert!(hold(&started.run_id, now() + 86_401_000).is_err());
     let receipt = hold(&started.run_id, deadline).unwrap();
