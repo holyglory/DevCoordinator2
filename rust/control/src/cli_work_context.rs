@@ -6,7 +6,7 @@ impl Cli {
     pub fn client_context(&self) -> ClientContext {
         let environment = std::env::var_os("DEVCOORDINATOR_WORK_CONTEXT");
         let mut context = self.client_context_with_work(environment.as_deref());
-        if matches!(&self.command, Command::Call { operation, .. } if operation == "design.sketch.publish")
+        if matches!(&self.command, Command::Call { operation, .. } if matches!(operation.as_str(), "design.sketch.publish" | "agent.hub.send" | "agent.runtime.telegram.send"))
         {
             bind_publisher(
                 &mut context,

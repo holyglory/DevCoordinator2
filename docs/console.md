@@ -399,8 +399,10 @@ When a new set of three alternatives is published, the bot queues a numbered
 album in each permitted linked private administrator chat. Reply directly
 to any item in your own words. “Use the first one”, “Keep 1 and 3” and
 “What would change on a phone?” all go to the installation agent. The
-agent decides whether to answer, ask for clarification, save a choice or
-pass your words to the chat that published the set. Reply directly to its
+agent can answer you, ask for clarification or save a choice. Replies
+to the current set automatically resume the chat that published it when
+it has a verified Codex address. The Telegram agent can keep a private
+question between you and the bot. Reply directly to its
 answer to keep the exact context. Only an explicit choice on the current
 set changes the Console.
 

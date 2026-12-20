@@ -188,25 +188,35 @@ impl AgentHubService {
         self.receive_for(agent_id, room_id, after, limit, true)
     }
 
-    pub fn local_runtime_send(
-        &self,
-        agent_id: &str,
-        room_id: &str,
+    pub(crate) fn post_telegram(
+        tx: &crate::database::Transaction<'_>,
+        room: &str,
         body: &str,
-        client_message_id: Option<&str>,
-    ) -> Result<api::Message, ProtocolError> {
-        let agent = self.agent_profile_row(agent_id)?;
-        if agent.space != api::Space::Private || agent.token_hash != "local-runtime" {
-            return Err(denied());
-        }
-        self.send_inner(Some(&agent), None, room_id, body, &[], client_message_id)
-    }
-
-    fn agent_profile_row(&self, id: &str) -> Result<AgentRow, ProtocolError> {
-        let id = id.to_owned();
-        self.database
-            .read(move |db| agent_row_from_id(db, &id))
-            .map_err(database_error)
+        update: i64,
+    ) -> Result<String, DatabaseError> {
+        let id = tx
+            .query_row(
+                "SELECT agent_id FROM agent_hub_agents WHERE handle='devcoordinator-telegram-agent'
+              AND token_hash='local-runtime' AND space='private' AND state!='unregistered'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(denied)?;
+        let message = Self::insert_message(
+            tx,
+            Some(id),
+            None,
+            room,
+            body,
+            &[],
+            Some(&format!("telegram:{update}")),
+        )?;
+        Ok(tx.query_row(
+            "SELECT created_at FROM agent_hub_messages WHERE message_id=$1 AND room_id=$2",
+            crate::database::params![message, room],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn heartbeat(
@@ -372,7 +382,7 @@ impl AgentHubService {
         let sender = self.authenticate(&request.auth, caller, None)?;
         self.send_inner(
             Some(&sender),
-            Some(request.auth.clone()),
+            Some(caller),
             &request.room_id,
             &request.body,
             &request.attachments,
@@ -1064,7 +1074,16 @@ impl AgentHubService {
                     .map_err(|e| internal(e.to_string()))?
             }
             api::RemoteAction::Send(p) => {
-                serde_json::to_value(self.send(p, caller)?).map_err(|e| internal(e.to_string()))?
+                let sender = self.authenticate(&p.auth, caller, None)?;
+                serde_json::to_value(self.send_inner(
+                    Some(&sender),
+                    None,
+                    &p.room_id,
+                    &p.body,
+                    &p.attachments,
+                    p.client_message_id.as_deref(),
+                )?)
+                .map_err(|e| internal(e.to_string()))?
             }
             api::RemoteAction::Receive(p) => serde_json::to_value(self.receive(p, caller)?)
                 .map_err(|e| internal(e.to_string()))?,
@@ -1150,68 +1169,163 @@ impl AgentHubService {
     fn send_inner(
         &self,
         sender: Option<&AgentRow>,
-        _auth: Option<api::AgentAuth>,
+        caller: Option<&Caller>,
         room_id: &str,
         body: &str,
         attachment_ids: &[String],
         client_message_id: Option<&str>,
     ) -> Result<api::Message, ProtocolError> {
+        let inserted = self
+            .database
+            .transaction(|tx| {
+                Self::insert_message(
+                    tx,
+                    sender.map(|a| a.agent_id.clone()),
+                    caller.and_then(crate::sketch_wake::address),
+                    room_id,
+                    body,
+                    attachment_ids,
+                    client_message_id,
+                )
+            })
+            .map_err(database_error)?;
+        self.message(&inserted)
+    }
+
+    fn insert_message(
+        tx: &crate::database::Transaction<'_>,
+        sender_id: Option<String>,
+        origin: Option<(u32, String)>,
+        room_id: &str,
+        body: &str,
+        attachment_ids: &[String],
+        client_message_id: Option<&str>,
+    ) -> Result<String, DatabaseError> {
         if body.is_empty() || body.len() > 32768 {
-            return Err(invalid("message body must contain 1..32768 bytes"));
+            return Err(invalid("message body must contain 1..32768 bytes").into());
         }
         if attachment_ids.len() > MAX_ATTACHMENTS {
-            return Err(hub_attachment_invalid("at most 16 attachments may be sent"));
+            return Err(hub_attachment_invalid("at most 16 attachments may be sent").into());
         }
-        let sender_id = sender.map(|a| a.agent_id.clone());
         let room_id_owned = room_id.to_owned();
         let body_owned = body.to_owned();
         let client_id = client_message_id.map(str::to_owned);
         let ids = attachment_ids.to_vec();
         let now = now_text()?;
         let message_id = ids::agent_message_id().map_err(id_error)?;
-        let inserted=self.database.transaction(move |tx| {
-            tx.query_row("SELECT pg_advisory_xact_lock(hashtextextended('hub-send:'||COALESCE($1::text,'console'),0))", [sender_id.as_deref()], |_| Ok(()))?;
-            let (space,): (String,)=tx.query_row("SELECT space FROM agent_hub_rooms WHERE room_id=$1 AND archived_at IS NULL", [&room_id_owned], |r| Ok((r.get(0)?,))).optional()?.ok_or_else(||DatabaseError::Domain(hub_not_found()))?;
-            if let Some(ref id)=sender_id { let count:i64=tx.query_row("SELECT count(*) FROM agent_hub_room_members WHERE room_id=$1 AND agent_id=$2",crate::database::params![room_id_owned,id],|r|r.get(0))?; if count==0{return Err(DatabaseError::Domain(denied()));} }
-            if let Some(ref existing) = client_id {
-                if let Some(ref agent) = sender_id {
-                    if let Some(found) = tx.query_row(
+
+        tx.query_row("SELECT pg_advisory_xact_lock(hashtextextended('hub-send:'||COALESCE($1::text,'console'),0))", [sender_id.as_deref()], |_| Ok(()))?;
+        let (space,): (String,) = tx
+            .query_row(
+                "SELECT space FROM agent_hub_rooms WHERE room_id=$1 AND archived_at IS NULL",
+                [&room_id_owned],
+                |r| Ok((r.get(0)?,)),
+            )
+            .optional()?
+            .ok_or_else(|| DatabaseError::Domain(hub_not_found()))?;
+        if let Some(ref id) = sender_id {
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM agent_hub_room_members WHERE room_id=$1 AND agent_id=$2",
+                crate::database::params![room_id_owned, id],
+                |r| r.get(0),
+            )?;
+            if count == 0 {
+                return Err(DatabaseError::Domain(denied()));
+            }
+        }
+        if let Some(ref existing) = client_id {
+            if let Some(ref agent) = sender_id {
+                if let Some(found) = tx.query_row(
                         "SELECT message_id FROM agent_hub_messages WHERE sender_agent_id=$1 AND client_message_id=$2",
                         crate::database::params![agent, existing],
                         |row| row.get::<_, String>(0),
                     ).optional()? {
                         return Ok(found);
                     }
-                } else if let Some((found, body)) = tx.query_row(
+            } else if let Some((found, body)) = tx
+                .query_row(
                     "SELECT message_id,body FROM agent_hub_messages
                      WHERE room_id=$1 AND sender_agent_id IS NULL AND client_message_id=$2",
                     crate::database::params![room_id_owned, existing],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                ).optional()? {
-                    if body != body_owned {
-                        return Err(DatabaseError::Domain(conflict("message retry ID already used for a different reply")));
-                    }
-                    return Ok(found);
+                )
+                .optional()?
+            {
+                if body != body_owned {
+                    return Err(DatabaseError::Domain(conflict(
+                        "message retry ID already used for a different reply",
+                    )));
                 }
+                return Ok(found);
             }
-            if !ids.is_empty() { let total:i64=tx.query_row("SELECT coalesce(sum(byte_size)::bigint,0) FROM agent_hub_uploads WHERE owner_agent_id IS NOT DISTINCT FROM $1 AND upload_id IN (SELECT value FROM jsonb_array_elements_text($2::jsonb))",crate::database::params![sender_id,serde_json::to_string(&ids).unwrap_or_default()],|r|r.get(0))?; if total as u64 > MAX_MESSAGE_BYTES{return Err(DatabaseError::Domain(hub_attachment_invalid("message attachment total exceeds 32 MiB")));} }
-            tx.execute("INSERT INTO agent_hub_messages(message_id,room_id,sender_agent_id,body,client_message_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",crate::database::params![message_id,room_id_owned,sender_id,body_owned,client_id,now])?;
-            for (position,upload_id) in ids.iter().enumerate() {
-                let (name,ctype,size,digest,content):(String,String,u32,String,Vec<u8>)=tx.query_row("SELECT name,content_type,byte_size,sha256,content FROM agent_hub_uploads WHERE upload_id=$1 AND owner_agent_id IS NOT DISTINCT FROM $2 AND length(content)=byte_size FOR UPDATE",crate::database::params![upload_id,sender_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||DatabaseError::Domain(hub_attachment_invalid("attachment upload is incomplete or unavailable")))?;
-                let actual=hex_digest(&content); if actual != digest {return Err(DatabaseError::Domain(hub_attachment_invalid("attachment digest mismatch")));}
-                let attachment_id=ids::hub_attachment_id().map_err(id_error)?;
-                tx.execute("INSERT INTO agent_hub_attachments(attachment_id,message_id,position,name,content_type,byte_size,sha256,content) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",crate::database::params![attachment_id,message_id,position as i64,name,ctype,size,digest,content])?;
-                tx.execute("DELETE FROM agent_hub_uploads WHERE upload_id=$1",[upload_id])?;
+        }
+        if !ids.is_empty() {
+            let total:i64=tx.query_row("SELECT coalesce(sum(byte_size)::bigint,0) FROM agent_hub_uploads WHERE owner_agent_id IS NOT DISTINCT FROM $1 AND upload_id IN (SELECT value FROM jsonb_array_elements_text($2::jsonb))",crate::database::params![sender_id,serde_json::to_string(&ids).unwrap_or_default()],|r|r.get(0))?;
+            if total as u64 > MAX_MESSAGE_BYTES {
+                return Err(DatabaseError::Domain(hub_attachment_invalid(
+                    "message attachment total exceeds 32 MiB",
+                )));
             }
-            let attachment_meta = attachments_for(tx, &message_id)?;
-            let mut recipients=Vec::new(); let mut q=tx.prepare("SELECT a.agent_id,a.state,a.callback_url,a.callback_secret FROM agent_hub_room_members m JOIN agent_hub_agents a ON a.agent_id=m.agent_id WHERE m.room_id=$1 AND a.state!='unregistered' AND a.agent_id IS DISTINCT FROM $2")?;
-            for row in q.query_map(crate::database::params![room_id_owned,sender_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))? { recipients.push(row?); }
-            for (recipient,state,callback,secret) in recipients { let delivery=ids::hub_delivery_id().map_err(id_error)?; let callback_nonce=ids::hub_delivery_id().map_err(id_error)?; tx.execute("INSERT INTO agent_hub_deliveries(delivery_id,message_id,recipient_agent_id,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4)",crate::database::params![delivery,message_id,recipient,now])?; if state == "active" && let (Some(url),Some(secret))=(callback,secret) { let payload=serde_json::json!({"delivery_id":delivery,"message_id":message_id,"room_id":room_id_owned,"body":body_owned,"attachments":attachment_meta,"created_at":now,"timestamp":now,"nonce":callback_nonce}); let payload_json=serde_json::to_string(&payload).map_err(|e|DatabaseError::Domain(internal(e.to_string())))?; let signature=hmac_signature(&secret,payload_json.as_bytes()); tx.execute("INSERT INTO agent_hub_outbox(delivery_id,callback_url,payload_json,signature,callback_nonce,signed_at,next_attempt_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$6,$6)",crate::database::params![delivery,url,payload_json,signature,callback_nonce,now])?; } }
-            tx.execute("DELETE FROM agent_hub_outbox WHERE outbox_id IN (SELECT outbox_id FROM agent_hub_outbox ORDER BY outbox_id DESC OFFSET $1)",[MAX_OUTBOX_ROWS])?;
-            let _=space;
-            Ok(message_id)
-        }).map_err(database_error)?;
-        self.message(&inserted)
+        }
+        tx.execute("INSERT INTO agent_hub_messages(message_id,room_id,sender_agent_id,body,client_message_id,created_at) VALUES($1,$2,$3,$4,$5,$6)",crate::database::params![message_id,room_id_owned,sender_id,body_owned,client_id,now])?;
+        for (position, upload_id) in ids.iter().enumerate() {
+            let (name,ctype,size,digest,content):(String,String,u32,String,Vec<u8>)=tx.query_row("SELECT name,content_type,byte_size,sha256,content FROM agent_hub_uploads WHERE upload_id=$1 AND owner_agent_id IS NOT DISTINCT FROM $2 AND length(content)=byte_size FOR UPDATE",crate::database::params![upload_id,sender_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||DatabaseError::Domain(hub_attachment_invalid("attachment upload is incomplete or unavailable")))?;
+            let actual = hex_digest(&content);
+            if actual != digest {
+                return Err(DatabaseError::Domain(hub_attachment_invalid(
+                    "attachment digest mismatch",
+                )));
+            }
+            let attachment_id = ids::hub_attachment_id().map_err(id_error)?;
+            tx.execute("INSERT INTO agent_hub_attachments(attachment_id,message_id,position,name,content_type,byte_size,sha256,content) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",crate::database::params![attachment_id,message_id,position as i64,name,ctype,size,digest,content])?;
+            tx.execute(
+                "DELETE FROM agent_hub_uploads WHERE upload_id=$1",
+                [upload_id],
+            )?;
+        }
+        let attachment_meta = attachments_for(tx, &message_id)?;
+        let mut recipients = Vec::new();
+        let mut q=tx.prepare("SELECT a.agent_id,a.state,a.callback_url,a.callback_secret FROM agent_hub_room_members m JOIN agent_hub_agents a ON a.agent_id=m.agent_id WHERE m.room_id=$1 AND a.state!='unregistered' AND a.agent_id IS DISTINCT FROM $2")?;
+        for row in q.query_map(crate::database::params![room_id_owned, sender_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })? {
+            recipients.push(row?);
+        }
+        for (recipient, state, callback, secret) in recipients {
+            let delivery = ids::hub_delivery_id().map_err(id_error)?;
+            let callback_nonce = ids::hub_delivery_id().map_err(id_error)?;
+            tx.execute("INSERT INTO agent_hub_deliveries(delivery_id,message_id,recipient_agent_id,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4)",crate::database::params![delivery,message_id,recipient,now])?;
+            if state == "active"
+                && let (Some(url), Some(secret)) = (callback, secret)
+            {
+                let payload = serde_json::json!({"delivery_id":delivery,"message_id":message_id,"room_id":room_id_owned,"body":body_owned,"attachments":attachment_meta,"created_at":now,"timestamp":now,"nonce":callback_nonce});
+                let payload_json = serde_json::to_string(&payload)
+                    .map_err(|e| DatabaseError::Domain(internal(e.to_string())))?;
+                let signature = hmac_signature(&secret, payload_json.as_bytes());
+                tx.execute("INSERT INTO agent_hub_outbox(delivery_id,callback_url,payload_json,signature,callback_nonce,signed_at,next_attempt_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$6,$6)",crate::database::params![delivery,url,payload_json,signature,callback_nonce,now])?;
+            }
+        }
+        tx.execute("DELETE FROM agent_hub_outbox WHERE outbox_id IN (SELECT outbox_id FROM agent_hub_outbox ORDER BY outbox_id DESC OFFSET $1)",[MAX_OUTBOX_ROWS])?;
+        if space == "private"
+            && let Some((uid, thread)) = origin
+        {
+            // Capture both invitations at the original send. A retry or a
+            // participant invited later cannot acquire this return address.
+            tx.execute(
+                    "INSERT INTO telegram_hub_origins(message_id,owner_uid,thread_id,sender_membership,relay_membership)
+                     SELECT $1,$2,$3,s.rowid,r.rowid FROM agent_hub_room_members s
+                     JOIN agent_hub_room_members r ON r.room_id=s.room_id
+                     JOIN agent_hub_agents a ON a.agent_id=r.agent_id
+                     WHERE s.room_id=$4 AND s.agent_id=$5 AND a.handle='devcoordinator-telegram-agent'
+                       AND a.token_hash='local-runtime' AND a.state!='unregistered' AND a.agent_id<>s.agent_id",
+                    crate::database::params![message_id,uid,thread,room_id,sender_id])?;
+        }
+        Ok(message_id)
     }
 
     fn receive_for(

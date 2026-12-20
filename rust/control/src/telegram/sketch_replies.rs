@@ -101,6 +101,15 @@ impl Album {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    fn automatic(&self, m: &TelegramAgentMessage) -> bool {
+        self.has_origin
+            && self.current_revision == self.binding.revision
+            && self.last_reply.is_none_or(|id| id < m.update_id)
+            && !m.forwarded()
+            && m.raw.pointer("/from/is_bot") != Some(&Value::Bool(true))
+            && (m.text.is_some() || m.caption.is_some() || !m.media.is_empty())
+    }
+
     fn authorized(&self) -> bool {
         self.actor.is_some()
             && (self.binding.position.is_some() != self.binding.previous_update.is_some())
@@ -205,7 +214,7 @@ impl TelegramService {
                 "project": album.project, "album": album.title, "surface": album.surface,
                 "displayed_options": album.choices(tx)?, "reply_to_position": album.binding.position,
                 "design_has_changed": album.current_revision != album.binding.revision,
-                "can_forward_to_publisher":album.has_origin,
+                "can_forward_to_publisher":album.has_origin,"automatic_reply":album.automatic(message),
                 "previous_reply": album.previous_prompt, "previous_reply_to_position": album.previous_position,
                 "previous_user_text": album.previous_text, "previous_user_caption": album.previous_caption,
                 "previous_delivery": previous,
@@ -316,6 +325,21 @@ impl Album {
     }
 }
 
+pub(super) fn automatic(
+    tx: &Transaction<'_>,
+    message: &TelegramAgentMessage,
+    now: &str,
+) -> Result<(), DatabaseError> {
+    if let Some(album)=Album::recheck(tx,message)? && album.automatic(message)
+        && tx.execute("UPDATE telegram_agent_inbox SET reply_handled=true WHERE update_id=$1 AND NOT reply_handled",[message.update_id])?==1{
+        let body=album.wake_body(message,None,"No selection was made by the Telegram agent.");
+        crate::sketch_wake::enqueue(tx,&album.binding.batch,message.update_id,&body,now)?;
+        tx.execute("UPDATE telegram_sketch_albums SET last_reply_update_id=$1 WHERE chat_id=$2 AND batch_id=$3",
+            params![message.update_id,message.chat_id,album.binding.batch])?;
+    }
+    Ok(())
+}
+
 pub(super) fn act(
     tx: &Transaction<'_>,
     message: &TelegramAgentMessage,
@@ -325,16 +349,21 @@ pub(super) fn act(
     let album = Album::recheck(tx, message)?
         .ok_or_else(|| telegram_unavailable("Telegram sketch link changed."))?;
     let batch = &album.binding.batch;
+    let forward = request.forward.unwrap_or_else(|| album.automatic(message));
+    tx.execute(
+        "UPDATE telegram_agent_inbox SET reply_handled=true WHERE update_id=$1",
+        [message.update_id],
+    )?;
     let positions = &request.select;
     // Reading or replying to an earlier message remains possible after
     // handling a later one during this turn. Never apply an older choice
     // or send a project an out-of-order instruction.
-    if (!positions.is_empty() || request.forward)
+    if (!positions.is_empty() || forward)
         && album.last_reply.is_some_and(|id| id > message.update_id)
     {
         return Err(telegram_unavailable(STALE_CHOICE).into());
     }
-    if request.forward && !album.has_origin {
+    if forward && !album.has_origin {
         return Err(telegram_unavailable("The album has no publishing chat.").into());
     }
     let mut event = None;
@@ -354,7 +383,7 @@ pub(super) fn act(
         }
         event = saved;
     }
-    if request.forward {
+    if forward {
         let result = if event.is_some() {
             format!("Saved displayed options {positions:?} in Sketches.")
         } else {
@@ -368,7 +397,7 @@ pub(super) fn act(
             )?
         );
     }
-    if request.forward || event.is_some() {
+    if forward || event.is_some() {
         tx.execute("UPDATE telegram_sketch_albums SET last_reply_update_id=$1 WHERE chat_id=$2 AND batch_id=$3",
             params![message.update_id,message.chat_id,batch])?;
     }

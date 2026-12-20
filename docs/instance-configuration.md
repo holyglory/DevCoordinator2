@@ -351,6 +351,15 @@ files and download URLs. Removing or replacing a link clears that chat's
 index. An upgrade can index retained incoming messages and eligible queued
 sends only. It cannot retrieve earlier deleted messages from Telegram.
 
+Use **Reply** in a linked private Telegram chat to answer an agent.
+For new private Agent Hub relays, direct sends and reviewed alerts with
+an authenticated local Codex origin, DevCoordinator resumes the sending
+chat automatically. This uses the same account and configured Codex
+app-server socket as sketch replies. When that socket is unavailable,
+pending replies wait for that exact account and chat. The Telegram
+agent continues in its own session. An older message without a recorded
+address cannot wake a chat.
+
 The installation agent decides whether to notify subscribers. A busy,
 disabled or unavailable agent never causes an automatic subscriber send.
 Ordinary diagnostics go to the agent when enabled, linked and unfiltered,

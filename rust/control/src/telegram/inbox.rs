@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Action {
     #[serde(deserialize_with = "nonempty_choices")]
     pub(super) select: Vec<u16>,
-    pub(super) forward: bool,
+    pub(super) forward: Option<bool>,
     pub(super) reply: Option<String>,
     pub(super) media_summary: Option<String>,
     mark_read: bool,
@@ -86,7 +86,7 @@ pub(super) fn changed() -> ProtocolError {
         "Read the current inbox again.",
     )
 }
-fn denied() -> ProtocolError {
+pub(super) fn denied() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::PermissionDenied,
         "The active agent or recipient changed.",
@@ -131,6 +131,17 @@ pub(crate) fn sketch_receipt(
         .optional()?)
 }
 
+pub(crate) fn delivery_receipt(
+    tx: &Transaction<'_>,
+    chat: i64,
+    update: i64,
+) -> Result<Option<Value>, DatabaseError> {
+    if let Some(value) = sketch_receipt(tx, chat, update)? {
+        return Ok(Some(value));
+    }
+    replies::receipt(tx, chat, update)
+}
+
 impl TelegramService {
     pub(crate) fn delivery_context(
         &self,
@@ -141,7 +152,10 @@ impl TelegramService {
         }
         self.inner.database.read_transaction(|tx| {
             let mut query=tx.prepare(&format!("{RECEIPT_SQL} AND d.update_id<$2 ORDER BY d.update_id DESC LIMIT 5"))?;
-            let designs=query.query_map(params![message.chat_id,message.update_id],receipt_row)?.collect::<Result<Vec<_>,_>>()?;
+            let mut designs=query.query_map(params![message.chat_id,message.update_id],receipt_row)?.collect::<Result<Vec<_>,_>>()?;
+            designs.extend(replies::recent(tx,message)?);
+            designs.sort_by(|a,b| b["queued_at"].as_str().cmp(&a["queued_at"].as_str()));
+            designs.truncate(5);
             let mut hub=tx.prepare(
                 "SELECT left(h.name,120),m.created_at FROM telegram_agent_inbox i
                  JOIN telegram_sketch_owners o ON o.chat_id=i.chat_id AND o.linked_at<=i.created_at
@@ -177,6 +191,9 @@ impl TelegramService {
         }
         if message.sketch_context.is_some() {
             data["design"] = self.sketch_context(message)?;
+            if data["design"]["automatic_reply"] == true {
+                data["codex_reply"] = json!(true);
+            }
         } else if message
             .raw
             .pointer("/reply_to_message/media_group_id")
@@ -190,17 +207,38 @@ impl TelegramService {
             data["hub_room_name"] = json!(self.hub_room_name(&room)?);
         }
         if message.chat_type == "private" {
+            if message.reply_to_message_id.is_some()
+                && self
+                    .inner
+                    .database
+                    .read_transaction(|tx| replies::available(tx, message))
+                    .map_err(database_error)?
+            {
+                data["codex_reply"] = json!(true);
+            }
             data["recent_deliveries"] = self.delivery_context(message)?;
         }
         Ok(data)
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_message(
         &self,
         message: &TelegramAgentMessage,
         session: Option<&str>,
         error: Option<&str>,
         reply: &str,
+    ) -> Result<(), ProtocolError> {
+        self.finish_review(message, session, error, reply, true)
+    }
+
+    pub(crate) fn finish_review(
+        &self,
+        message: &TelegramAgentMessage,
+        session: Option<&str>,
+        error: Option<&str>,
+        reply: &str,
+        automatic: bool,
     ) -> Result<(), ProtocolError> {
         let now = timestamp(self.inner.clock.now_utc())?;
         let key = format!("telegram-{}", message.inbox_id);
@@ -209,6 +247,13 @@ impl TelegramService {
                    status=$2,active_request_id=NULL,last_error=$3,updated_at=$4
                  WHERE singleton=1 AND active_request_id=$5",
                 params![session,if error.is_some() {"failed"}else{"waiting"},error,now,key])?;
+            if updated==1 && automatic && error.is_none() {
+                if message.sketch_context.is_some() {
+                    sketch_replies::automatic(tx,message,&now)?;
+                }else {
+                    replies::dispatch(tx,message,None,None,&now)?;
+                }
+            }
             if updated==1 && !reply.is_empty() {
                 if message.sketch_context.is_some(){
                     sketch_replies::queue_final(tx,message,reply,&now)?;
@@ -219,6 +264,7 @@ impl TelegramService {
             Ok(())
         }).map_err(database_error)?;
         self.inner.delivery_wake.notify_one();
+        self.inner.sketch_wake.notify_one();
         Ok(())
     }
 }
@@ -235,6 +281,7 @@ pub(crate) struct Turn<'a> {
     hub_pending: BTreeMap<String, devcoordinator2_api::agent_hub::Delivery>,
     forwarded: BTreeMap<i64, (i64, i64)>,
     pub(crate) replied: bool,
+    pub(crate) rejected_action: bool,
 }
 
 impl<'a> Turn<'a> {
@@ -257,6 +304,7 @@ impl<'a> Turn<'a> {
             hub_pending: BTreeMap::new(),
             forwarded: BTreeMap::new(),
             replied: false,
+            rejected_action: false,
         }
     }
 
@@ -278,6 +326,19 @@ impl<'a> Turn<'a> {
     }
 
     pub(crate) async fn handle(&mut self, value: Value) -> Result<Value, ProtocolError> {
+        let current_action = value["op"] == "act"
+            && self
+                .current
+                .is_some_and(|m| value.get("id").is_none_or(|id| *id == m.inbox_id));
+        let result = self.execute(value).await;
+        // A rejected action must never become an automatic handoff on exit.
+        if current_action {
+            self.rejected_action = result.is_err()
+        }
+        result
+    }
+
+    async fn execute(&mut self, value: Value) -> Result<Value, ProtocolError> {
         let request = if value == json!({}) {
             Request::List {
                 after_message: 0,
@@ -509,7 +570,7 @@ impl<'a> Turn<'a> {
             .database
             .transaction(|tx| {
                 self.authenticate(tx)?;
-                Ok(sketch_receipt(tx, chat_id, update_id)?
+                Ok(delivery_receipt(tx, chat_id, update_id)?
                     .unwrap_or_else(|| json!({"state":"no_receipt"})))
             })
             .map_err(database_error)
@@ -597,13 +658,12 @@ impl<'a> Turn<'a> {
             || action.reply.as_deref().is_some_and(|s| {
                 s.trim().is_empty() || s.contains('\0') || s.chars().count() > MESSAGE_MAX_CHARS
             })
-            || action
-                .media_summary
-                .as_deref()
-                .is_some_and(|s| !action.forward || s.contains('\0') || s.chars().count() > 1000)
+            || action.media_summary.as_deref().is_some_and(|s| {
+                action.forward != Some(true) || s.contains('\0') || s.chars().count() > 1000
+            })
             || !(action.mark_read
                 || action.reply.is_some()
-                || action.forward
+                || action.forward.is_some()
                 || !action.select.is_empty())
         {
             return Err(invalid());
@@ -618,46 +678,14 @@ impl<'a> Turn<'a> {
         }
         let now = timestamp(self.service.inner.clock.now_utc())?;
         let design = message.sketch_context.is_some();
-        let mut posted = None;
-        if !design {
-            if !action.select.is_empty() || action.media_summary.is_some() {
-                return Err(invalid());
-            }
-            if action.forward {
-                if message
-                    .raw
-                    .pointer("/reply_to_message/media_group_id")
-                    .is_some()
-                {
-                    return Err(denied());
-                }
-                let room = self
-                    .service
-                    .agent_route(
-                        message.chat_id,
-                        message.reply_to_message_id.ok_or_else(invalid)?,
-                    )?
-                    .ok_or_else(denied)?;
-                let text = message
-                    .text
-                    .as_ref()
-                    .or(message.caption.as_ref())
-                    .ok_or_else(invalid)?;
-                let agent = self.hub.local_runtime_agent()?;
-                let result = self.hub.local_runtime_send(
-                    &agent.agent_id,
-                    &room,
-                    &format!("Telegram reply\n{text}"),
-                    Some(&format!("telegram:{}", message.update_id)),
-                )?;
-                posted = Some(json!({"state":"posted","posted_at":result.created_at}));
-            }
+        if !design && !action.select.is_empty() {
+            return Err(invalid());
         }
         // Subscribe before committing. A fast publisher can acknowledge
         // before the provider even asks about its first delivery.
         let signal = &self.service.inner.sketch_receipts;
-        let progress =
-            (design && action.forward && signal.strong_count() > 1).then(|| signal.subscribe());
+        let progress = (action.forward != Some(false) && signal.strong_count() > 1)
+            .then(|| signal.subscribe());
         let (mut receipt, activation) = self
             .service
             .inner
@@ -687,6 +715,13 @@ impl<'a> Turn<'a> {
                 if design {
                     return sketch_replies::act(tx, &message, &action, &now);
                 }
+                let posted = replies::dispatch(
+                    tx,
+                    &message,
+                    action.forward,
+                    action.media_summary.as_deref(),
+                    &now,
+                )?;
                 if let Some(text) = &action.reply {
                     history::queue_reply(tx, &message, text, &now)?;
                 }
@@ -697,7 +732,7 @@ impl<'a> Turn<'a> {
             })
             .map_err(database_error)?;
         if !current {
-            if design && action.forward && receipt.get("delivery").is_some() {
+            if receipt["delivery"].is_object() {
                 self.forwarded
                     .insert(message.inbox_id, (message.chat_id, message.update_id));
             }
@@ -723,7 +758,7 @@ impl<'a> Turn<'a> {
             .await;
             if let Ok(Some(latest)) = self.service.inner.database.transaction(|tx| {
                 self.authenticate(tx)?;
-                sketch_receipt(tx, message.chat_id, message.update_id)
+                delivery_receipt(tx, message.chat_id, message.update_id)
             }) {
                 receipt["delivery"] = latest;
             }

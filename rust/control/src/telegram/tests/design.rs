@@ -167,7 +167,7 @@ echo '{"type":"turn.completed"}'
         || serde_json::from_slice::<Value>(&fs::read(root.join("results")).unwrap()).unwrap();
     let select = |positions: Vec<u16>| {
         perform(
-            json!([{"op":"act","action":{"select":positions,"forward":true}},{"op":"receipt"}]),
+            json!([{"op":"act","action":{"select":positions}},{"op":"receipt"}]),
             "I checked your choice.",
         )
     };
@@ -272,7 +272,13 @@ echo '{"type":"turn.completed"}'
     assert!(prompt.contains("\"reply_to_position\":1"));
     assert!(prompt.find("Direction 1") < prompt.find("Direction 2"));
     assert!(prompt.find("Direction 2") < prompt.find("Direction 3"));
-    assert!(perform(json!([]), "The first is clearest.").contains("Which one is clearer?"));
+    assert!(
+        perform(
+            json!([{"op":"act","action":{"forward":false}}]),
+            "The first is clearest."
+        )
+        .contains("Which one is clearer?")
+    );
     assert!(
         handoff(4)
             .unwrap()
@@ -449,7 +455,10 @@ echo '{"type":"turn.completed"}'
         "I checked your choice."
     );
     reply(11, 77, 77, received, "Did the responsible chat get it?");
-    let prompt = perform(json!([]), "It was received.");
+    let prompt = perform(
+        json!([{"op":"act","action":{"forward":false}}]),
+        "It was received.",
+    );
     assert!(prompt.contains(r#""state":"accepted""#));
     assert!(prompt.contains(r#""project":"Controls""#));
     assert!(prompt.contains(r#""accepted_at":"20"#));
@@ -604,7 +613,9 @@ echo '{"type":"turn.completed"}'
     // A newly linked session cannot read or act on an older private prompt.
     allow(vec![77]);
     reply(24, 77, 77, 502, "Can we make it shorter?");
-    perform(json!([]), "Which section?");
+    let prompt = perform(json!([]), "Which section?");
+    assert!(prompt.contains(r#""codex_reply":true"#));
+    assert!(handoff(24).unwrap().contains("Can we make it shorter?"));
     reply(25, 77, 77, 502, "Choose the middle layout");
     world
         .database

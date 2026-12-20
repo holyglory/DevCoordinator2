@@ -1286,18 +1286,24 @@ the sender’s quoted text.
   claimed. Omit its ID in `act`. The provider can return `NO_REPLY` to
   finish quietly. An explicit reply through the tool also suppresses the
   automatic final response.
-- Add `"forward":true` to an action to send the user's exact words to the
-  publishing Codex chat or the invited room verified from Telegram Reply.
-  For a design, optional `select` is an array of displayed positions.
-  `media_summary` may describe the attached media when forwarding a design.
-  The service validates the chosen action and the target. It never interprets
-  the sender’s words as a command to forward or select.
-- A forwarding action waits up to two seconds for a design receipt.
+- When `codex_reply` is true, the first action or successful end of the
+  turn sends the user's original wording to the verified local Codex chat.
+  This includes `mark_read` on an opened item and a final `NO_REPLY`.
+  Include `"forward":true` to hand off now and get a receipt. Use
+  `"forward":false` on the first action to keep a question private.
+  A Hub handoff also posts to the invited room. Without a Codex address,
+  explicit forwarding can still post a reply to the verified room.
+  `media_summary` can accompany an explicit handoff with attachments.
+  For designs, `select` is an array of displayed positions. Saving a
+  current choice resumes its publisher by default. A stale selection
+  cannot change the design. Telegram text never selects a destination.
+- A forwarding action waits up to two seconds for a Codex receipt.
   `{"op":"receipt"}` checks again. Include `id` to check a different
-  design message handled during this turn. A queued send has
+  message handled during this turn. A queued send has
   yet to reach the sender process. A send awaiting confirmation may already
   have arrived. Accepted means the exact Codex chat received the message.
-  Posted means a room message was recorded. Neither result proves completion.
+  Posted or `room_state: "posted"` confirms the room post. Neither
+  result proves completion.
 - `{"op":"diagnostic","id":1,"version":"value from list"}` acknowledges
   the facts the agent saw. Read the updated item if a test group changed.
   Add `"decision":{"decision":"notify","summary":"…","next_step":"…"}`
