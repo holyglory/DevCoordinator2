@@ -1095,6 +1095,7 @@ struct VerifiedTarget {
 
 pub(crate) mod consumers;
 mod copy_transfer;
+pub(crate) use copy_transfer::tree::attributes as copy_attributes;
 #[cfg(test)]
 mod deployment_fence_tests;
 use consumers::RelocationConsumer;

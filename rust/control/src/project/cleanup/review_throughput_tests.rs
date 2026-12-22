@@ -227,6 +227,7 @@ async fn remove_ahead_of_review_backlog(
                     expected_project_revision: 1,
                     idempotency_key: format!("backlog-{index}"),
                     targets: vec![removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: "second-checkout".into(),
                         expected_revision: 1,
                     }],

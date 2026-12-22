@@ -8,11 +8,12 @@ use crate::storage::db_error;
 use crate::storage::lifecycle::{
     BoundCheckout, CheckoutBinding, CheckoutMember, IntegrationProof, LinkedCheckoutProof,
 };
-use devcoordinator2_api::project::cleanup::CheckoutEffect;
+use devcoordinator2_api::project::cleanup::{CheckoutEffect, RetainedIgnored};
 
 mod batch;
 mod committed_sources;
 mod interrupted_logs;
+mod preserved_ignored;
 mod retired_database_descriptor;
 mod single;
 mod terminal_current;
@@ -26,6 +27,8 @@ struct GitState {
     dirty: bool,
     untracked: u64,
     ignored: u64,
+    ignored_names: Vec<u8>,
+    retained: Option<RetainedIgnored>,
     stashes: u64,
     reflog_entries: u64,
     unpreserved_history: Vec<String>,
@@ -367,6 +370,7 @@ pub struct CheckoutObservationCursor {
     snapshot: Option<fs::CheckoutSnapshotCursor>,
     content: Option<fs::CheckoutSnapshot>,
     manual_losses: BTreeSet<&'static str>,
+    retained: Option<RetainedIgnored>,
     git_after: GitProbe,
     pub(crate) entries_hashed: u64,
     pub(crate) bytes_hashed: u64,
@@ -444,6 +448,11 @@ impl HostBackend {
                     .clone();
                 self.include_terminal_current(&mut scope, binding, context)?;
                 self.include_reviewed_checkout_data(&mut scope, binding, context, true)?;
+                if binding.retained_ignored_copy.is_some() {
+                    let before = cursor.before.as_ref().expect("checkout Git observed");
+                    cursor.retained =
+                        self.retained_ignored(binding, context, &before.ignored_names, &mut scope);
+                }
                 cursor.manual_losses = scope.manual_losses.clone();
                 cursor.snapshot = Some(fs::CheckoutSnapshotCursor::with_sources(
                     &binding.path,
@@ -509,6 +518,7 @@ impl HostBackend {
             }
         }
         state.source_scope.manual_losses = std::mem::take(&mut cursor.manual_losses);
+        state.retained = cursor.retained.take();
         let snapshot = cursor.content.take().expect("checkout content observed");
         let identity = fs::identity(&binding.path)?;
         if identity != (snapshot.measurement.device, snapshot.measurement.inode) {
@@ -625,7 +635,13 @@ impl HostBackend {
             losses.push("untracked_files".into());
         }
         let ignored_files = state.ignored + snapshot.opaque_log_files;
-        if ignored_files > 0 {
+        let retained = state
+            .retained
+            .filter(|p| p.files == ignored_files && !snapshot.protected);
+        if binding.retained_ignored_copy.is_some() && retained.is_none() {
+            protections.push("checkout_retained_copy_unverified".into());
+        }
+        if ignored_files > 0 && retained.is_none() {
             losses.push("ignored_files".into());
         }
         if !state.remote_recoverable {
@@ -676,6 +692,7 @@ impl HostBackend {
             dirty: state.dirty,
             untracked_files: state.untracked,
             ignored_files,
+            retained_ignored: retained,
             stash_entries: state.stashes,
             reflog_entries: state.reflog_entries,
             unpreserved_git_history: state.unpreserved_history,
@@ -772,6 +789,17 @@ impl HostBackend {
         let mut state = git_state(target, context)?;
         self.include_terminal_current(&mut state.source_scope, binding, context)?;
         self.include_reviewed_checkout_data(&mut state.source_scope, binding, context, false)?;
+        if binding.retained_ignored_copy.is_some() {
+            let fresh = self.retained_ignored(
+                binding,
+                context,
+                &state.ignored_names,
+                &mut state.source_scope,
+            );
+            if fresh.is_none() || fresh != target.observed.retained_ignored {
+                return Err(blocked("checkout_retained_copy_changed"));
+            }
+        }
         if state.source_scope.manual_losses.iter().any(|name| {
             !target
                 .observed
@@ -821,6 +849,18 @@ impl HostBackend {
         }
         if !checkout_uses(&binding.path, record, context)?.is_empty() {
             return Err(blocked("checkout_active_use"));
+        }
+        // A long source walk can outlast the first check. Require the exact
+        // same independent files again before allowing any filesystem effect.
+        if let Some(expected) = &target.observed.retained_ignored {
+            let mut proof = SourceScope::default();
+            if self
+                .retained_ignored(binding, context, &state.ignored_names, &mut proof)
+                .as_ref()
+                != Some(expected)
+            {
+                return Err(blocked("checkout_retained_copy_changed"));
+            }
         }
         if !target.observed.possible_data_loss.is_empty() && !target.data_loss_approved {
             return Err(blocked("exact_data_loss_approval_required"));
@@ -1754,6 +1794,12 @@ fn git_state_probed(
         dirty,
         untracked,
         ignored: ignored_count,
+        ignored_names: if binding.retained_ignored_copy.is_some() {
+            ignored
+        } else {
+            Vec::new()
+        },
+        retained: None,
         stashes,
         reflog_entries,
         unpreserved_history,

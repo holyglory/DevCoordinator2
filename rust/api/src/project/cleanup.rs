@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 pub struct Target {
     pub worktree_id: String,
     pub expected_revision: u64,
+    /// Trusted local review of an existing private copy under the registered
+    /// build root. This is an opaque 32-character lowercase hex ID, never a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_ignored_copy: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
@@ -95,6 +99,16 @@ pub enum ArtifactDisposition {
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RetainedIgnored {
+    pub copy_id: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// Scope, identities, metadata and contents verified on both sides.
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckoutEffect {
     pub worktree_id: String,
     pub repository_id: String,
@@ -110,6 +124,8 @@ pub struct CheckoutEffect {
     pub dirty: bool,
     pub untracked_files: u64,
     pub ignored_files: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_ignored: Option<RetainedIgnored>,
     pub stash_entries: u64,
     /// All clone reflogs, or only the selected linked worktree's HEAD reflog.
     #[serde(default)]

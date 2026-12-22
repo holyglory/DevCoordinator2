@@ -18,6 +18,7 @@ pub(crate) struct SourceScope {
     pub(crate) required_files: BTreeSet<PathBuf>,
     terminal_owner: Option<u32>,
     reviewed: BTreeMap<PathBuf, ReviewedEntryIdentity>,
+    retained_links: BTreeMap<PathBuf, Vec<u8>>,
     pub(crate) manual_losses: BTreeSet<&'static str>,
     pub(crate) log_guard:
         Option<std::sync::Arc<devcoordinator2_executor_core::log_query::ReviewedLogTree>>,
@@ -86,6 +87,41 @@ impl SourceFile {
 }
 
 impl SourceScope {
+    /// Only entries with independent custody enter this path. Keep existing
+    /// non-executable and credential checks for all other source proofs.
+    pub(crate) fn retained_file(
+        &mut self,
+        path: PathBuf,
+        identity: ReviewedEntryIdentity,
+        sha256: [u8; 32],
+    ) {
+        self.reviewed.insert(path.clone(), identity);
+        self.required_files.insert(path.clone());
+        self.files.insert(
+            path,
+            SourceFile {
+                owner: Some(identity.uid),
+                executable: identity.mode & 0o111 != 0,
+                length: identity.length,
+                sha256,
+            },
+        );
+    }
+
+    pub(crate) fn retained_link(
+        &mut self,
+        path: PathBuf,
+        identity: ReviewedEntryIdentity,
+        target: Vec<u8>,
+    ) {
+        self.reviewed.insert(path.clone(), identity);
+        self.retained_links.insert(path, target);
+    }
+
+    pub(crate) fn link_target(&self, path: &Path) -> Option<&[u8]> {
+        self.retained_links.get(path).map(Vec::as_slice)
+    }
+
     pub(crate) fn allow_reviewed_entry(
         &mut self,
         path: PathBuf,

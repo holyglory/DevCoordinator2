@@ -13,6 +13,8 @@ pub(crate) const CHECKOUT_EFFECT: &str = "Remove the selected local checkout dir
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckoutBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_ignored_copy: Option<String>,
     pub project_id: String,
     pub repository_id: String,
     pub physical_repository_id: String,
@@ -25,6 +27,13 @@ pub struct CheckoutBinding {
     pub lifecycle: String,
     pub branch_name: Option<String>,
     pub task_id: Option<String>,
+}
+
+pub(crate) fn valid_copy_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

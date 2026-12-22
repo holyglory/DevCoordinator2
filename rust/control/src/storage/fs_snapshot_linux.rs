@@ -555,6 +555,13 @@ impl CheckoutSnapshotCursor {
                 unix::FileType::Symlink => {
                     let target = unix::readlinkat(&frame.directory, &name, Vec::new())
                         .map_err(|_| blocked("checkout_contents_changed"))?;
+                    if self
+                        .sources
+                        .link_target(&relative)
+                        .is_some_and(|expected| stat.st_nlink != 1 || target.as_bytes() != expected)
+                    {
+                        return Err(blocked("checkout_contents_changed"));
+                    }
                     self.metadata.update(target.as_bytes());
                     if content_phase {
                         self.content.update(target.as_bytes());

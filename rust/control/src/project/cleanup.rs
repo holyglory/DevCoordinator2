@@ -185,6 +185,16 @@ impl ProjectService {
         let mut seen = BTreeSet::new();
         for target in &request.targets {
             validate_id(&target.worktree_id)?;
+            if let Some(id) = &target.retained_ignored_copy {
+                if !caller.is_local() || caller.via_edge {
+                    return Err(denied("retained copies require a trusted local review"));
+                }
+                if !crate::storage::lifecycle::valid_copy_id(id) {
+                    return Err(invalid(
+                        "supply the private copy's 32 lowercase hexadecimal digits, without a path",
+                    ));
+                }
+            }
             if !seen.insert(target.worktree_id.clone()) {
                 return Err(invalid("checkout selection contains duplicates"));
             }
@@ -197,6 +207,7 @@ impl ProjectService {
             let mut bindings=Vec::new();let mut paths=BTreeMap::new();
             for target in &request.targets {
                 let binding=connection.query_row("SELECT c.repository_id,c.physical_repository_id,c.absolute_path,c.protected_role,c.lifecycle,c.branch_name,c.task_id,c.revision,r.root_path,p.absolute_path FROM project_checkouts c JOIN repositories r ON r.repository_id=c.physical_repository_id JOIN project_sources s ON s.project_id=c.project_id AND s.repository_id=c.repository_id LEFT JOIN project_checkouts p ON p.project_id=s.project_id AND p.worktree_id=s.primary_checkout_id WHERE c.project_id=$1 AND c.worktree_id=$2",params![request.project_id,target.worktree_id],|row|Ok(CheckoutBinding {
+                    retained_ignored_copy:target.retained_ignored_copy.clone(),
                     project_id:request.project_id.clone(),repository_id:row.get(0)?,physical_repository_id:row.get(1)?,path:PathBuf::from(row.get::<_,String>(2)?),protected_role:row.get(3)?,lifecycle:row.get(4)?,branch_name:row.get(5)?,task_id:row.get(6)?,revision:row.get(7)?,canonical_path:PathBuf::from(row.get::<_,String>(8)?),primary_path:PathBuf::from(row.get::<_,Option<String>>(9)?.unwrap_or(row.get::<_,String>(8)?)),worktree_id:target.worktree_id.clone(),
                 })).optional()?.ok_or_else(||DatabaseError::Domain(missing("selected checkout is not registered in this project")))?;
                 if !scope.edits(&binding.physical_repository_id) {return Err(DatabaseError::Domain(denied("checkout removal requires operator access to every selected source")));}

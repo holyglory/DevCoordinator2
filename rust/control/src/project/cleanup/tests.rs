@@ -347,6 +347,7 @@ impl CheckoutFixture {
                 ),
                 expected_project_revision: 1,
                 targets: vec![removal::Target {
+                    retained_ignored_copy: None,
                     worktree_id: "feature-checkout".into(),
                     expected_revision: 1,
                 }],
@@ -628,6 +629,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
             idempotency_key: "review-after-large-relocation".into(),
             expected_project_revision: 1,
             targets: vec![removal::Target {
+                retained_ignored_copy: None,
                 worktree_id: "feature-checkout".into(),
                 expected_revision: 1,
             }],
@@ -1005,6 +1007,7 @@ fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_pla
             ),
             expected_project_revision: 1,
             targets: vec![removal::Target {
+                retained_ignored_copy: None,
                 worktree_id: "feature-checkout".into(),
                 expected_revision: 1,
             }],
@@ -1990,6 +1993,7 @@ fn independent_clone_review_includes_every_local_ref_and_every_stash_entry() {
             idempotency_key: "corrupt-native-object-review".into(),
             expected_project_revision: 1,
             targets: vec![removal::Target {
+                retained_ignored_copy: None,
                 worktree_id: "feature-checkout".into(),
                 expected_revision: 1,
             }],
@@ -2067,6 +2071,7 @@ fn review_group(fixture: &CheckoutFixture, ids: &[&str]) -> removal::RemovalPlan
                 targets: ids
                     .iter()
                     .map(|id| removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: (*id).into(),
                         expected_revision: 1,
                     })
@@ -2815,6 +2820,7 @@ fn disjoint_sibling_does_not_hide_late_private_or_recovery_changes() {
                     idempotency_key: format!("late-{change}"),
                     expected_project_revision: 1,
                     targets: vec![removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: "feature-checkout".into(),
                         expected_revision: 1,
                     }],
@@ -3643,6 +3649,7 @@ fn queued_review_for_targets(
                 targets: ids
                     .iter()
                     .map(|id| removal::Target {
+                        retained_ignored_copy: None,
                         worktree_id: (*id).into(),
                         expected_revision: 1,
                     })
@@ -3742,6 +3749,7 @@ fn pending_review_exact_project_and_source_authorization_precedes_status_and_can
                 idempotency_key: "administrator-absolute-review".into(),
                 expected_project_revision: 1,
                 targets: vec![removal::Target {
+                    retained_ignored_copy: None,
                     worktree_id: "feature-checkout".into(),
                     expected_revision: 1,
                 }],
@@ -4998,6 +5006,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
         idempotency_key: "review-after-pure-refresh".into(),
         expected_project_revision: u64::from(loaded.project.revision),
         targets: vec![removal::Target {
+            retained_ignored_copy: None,
             worktree_id: target.worktree_id.clone(),
             expected_revision: u64::from(target.revision),
         }],
