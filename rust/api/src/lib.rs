@@ -1890,6 +1890,11 @@ mod tests {
                 "checkout_contents_changed",
                 Op::ProjectCheckoutGet,
             ),
+            (
+                Op::ProjectCheckoutRemoveStart,
+                "checkout_retained_copy_changed",
+                Op::ProjectCheckoutGet,
+            ),
         ] {
             let checkout = source == Op::ProjectCheckoutRemoveStart;
             plan.items[0].effect = if checkout {

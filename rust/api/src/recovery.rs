@@ -184,6 +184,14 @@ pub(crate) fn next_operation(
         }
         (
             StorageBlocked,
+            "checkout_retained_copy_changed" | "checkout_retained_copy_unverified",
+        ) if checkout => (
+            Op::ProjectCheckoutGet,
+            "Keep both copies. Verify the original checkout and independently compare every ignored file with its private recovery copy.",
+            "Recheck the registered build root, owner, permissions, bytes and links. Preserve existing evidence. Use a new project.checkout.remove.plan key with the same targets and grouping only after the complete copy is safe. Never transfer loss consent.",
+        ),
+        (
+            StorageBlocked,
             "checkout_git_changed"
             | "checkout_git_head_changed"
             | "checkout_git_index_changed"

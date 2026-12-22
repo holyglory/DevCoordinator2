@@ -59,6 +59,23 @@ fn preserved(f: &CheckoutFixture) -> removal::RemovalPlan {
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn preserved_ignored_files_survive_review_and_verified_checkout_removal() {
     let (f, copy) = prepare();
+    assert!(crate::storage::fs::protected_metadata_name(
+        copy.file_name().unwrap()
+    ));
+    assert!(
+        crate::storage::native::validate_configured_root(
+            &copy,
+            storage_api::Kind::BuildOutput,
+            &f.fixture.config,
+            &f.fixture.database
+        )
+        .is_err()
+    );
+    assert!(
+        crate::storage::fs::measure(copy.parent().unwrap())
+            .unwrap()
+            .protected_metadata
+    );
     let ordinary = f.plan();
     let target = &ordinary.targets[0];
     assert!(
@@ -149,6 +166,12 @@ fn preserved_ignored_rejects_untrusted_access_links_and_protected_names() {
     fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
     refuse();
     fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(copy.join("unexpected"), b"keep separately").unwrap();
+    refuse();
+    fs::remove_file(copy.join("unexpected")).unwrap();
+    fs::set_permissions(copy.join(BINARY), fs::Permissions::from_mode(0o700)).unwrap();
+    refuse();
+    fs::set_permissions(copy.join(BINARY), fs::Permissions::from_mode(0o750)).unwrap();
     fs::rename(copy.join("tool"), copy.join("original")).unwrap();
     symlink(f.checkout.join("tool"), copy.join("tool")).unwrap();
     refuse();
@@ -159,6 +182,12 @@ fn preserved_ignored_rejects_untrusted_access_links_and_protected_names() {
     refuse();
     fs::remove_file(copy.join(BINARY)).unwrap();
     fs::copy(f.checkout.join(BINARY), copy.join(BINARY)).unwrap();
+    fs::remove_file(copy.join(EVIDENCE)).unwrap();
+    refuse();
+    fs::copy(f.checkout.join(EVIDENCE), copy.join(EVIDENCE)).unwrap();
+    own_fixture_tree(f.fixture._temporary.path());
+    // The following tests need a complete, otherwise valid pair.
+    preserved(&f);
     for root in [&copy, &f.checkout] {
         fs::remove_file(root.join(LINK)).unwrap();
         symlink("../../../unrelated", root.join(LINK)).unwrap();

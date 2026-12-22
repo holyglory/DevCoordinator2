@@ -610,6 +610,12 @@ not contradict them.
   Recheck exclusive ownership, activity, permissions and contents before
   releasing each allocation. Keep shared or uncertain outputs and preserve
   partial results. Report freed space only for verified removal receipts.
+- **REQ-CLEANUP-14** (2026-12-22) Let trusted local callers demonstrate
+  independent preservation of a linked checkout's complete ignored set.
+  Bind a private recovery copy in registered build storage to that target.
+  Verify bytes, ownership, permissions, attributes, links and contents again
+  before removal. Preserve the recovery copy and reject changed, incomplete,
+  active, ambiguous or protected inputs. Keep all other loss checks.
 
 ## Event notifications (REQ-EVENT)
 

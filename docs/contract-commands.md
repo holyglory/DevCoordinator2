@@ -1006,6 +1006,12 @@ journey. The typed registry is the schema authority:
   prerequisites. These terminal replies have `retryable: false` and
   `waitable: false`. They preserve the original error and item results.
   Missing or inconsistent plan references can leave guidance absent.
+  For a trusted local linked checkout, an optional
+  `targets[].retained_ignored_copy` on `project.checkout.remove.plan` names
+  an existing private copy by 32 lowercase hexadecimal digits. See
+  [preserving ignored files](project-explorer.md#preserving-ignored-files).
+  Check `plan.targets[].retained_ignored` for the verified `copy_id`, `files`,
+  `bytes` and `fingerprint`. A missing proof grants no new permission.
   When checkout review finishes, `plan.targets[].artifacts` lists each
   allocation's `artifact_id`, `revision`, `kind`, `allocated_bytes`,
   `blockers` and `disposition`. The dispositions are `remove` for explicitly

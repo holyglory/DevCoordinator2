@@ -272,6 +272,13 @@ When the same authorized work can safely continue, request a new review
 with a new key for the unresolved targets. Keep the original grouping and
 options. Never replay a refusal or include completed items again.
 
+For a linked checkout with authorized independent preservation, a trusted
+local caller can supply `retained_ignored_copy` on the exact target. Verify
+the complete private copy in registered build storage and compare the
+returned `retained_ignored` proof. Keep both copies on
+`checkout_retained_copy_unverified` or `checkout_retained_copy_changed`.
+This never grants consent to discard data. Preserve separate holds.
+
 Before retiring a branch, read `project.checkout.remove.job` and verify
 `fully_removed` and the matching `receipt_id` for that checkout. A final Git
 refusal before any unlink leaves that item blocked even when a sibling was
