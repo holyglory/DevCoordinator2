@@ -105,14 +105,24 @@ async function verifyWorktreePicker({page, daemon, scenario, baseUrl, verify, ou
   await page.locator('[data-worktree-more]').click();
   await row('w3').waitFor();
   verify('the next page retains the previous choices', await row('w1').isVisible() && await page.locator('[data-pick-worktree]').count() === 3);
+  verify('loading another page moves focus to the first added worktree', await row('w3').evaluate(el=>document.activeElement===el));
   const box = await page.locator('[data-worktree-menu]').boundingBox();
   verify('picker fits the viewport', box && box.x >= 0 && box.x + box.width <= viewport.width + 1 && box.y + box.height <= viewport.height + 1, JSON.stringify(box));
   await search.fill('export');
   await row('w1').waitFor({state:'hidden'});
   await row('w3').waitFor();
   verify('search filters registered branch names', await page.locator('[data-pick-worktree]').count() === 1);
+  await search.fill('a' + '東'.repeat(100));
+  await page.locator('[data-no-worktrees]').waitFor();
+  verify('a long non-Latin branch query fits the server byte limit without splitting a character',
+    await search.inputValue() === 'a' + '東'.repeat(66) && daemon.calls.findLast(c=>c.params.worktree_scope)?.params.worktree_scope.query === await search.inputValue());
   await search.press('Escape');
   verify('Escape closes and restores focus', await trigger.evaluate(el=>el===document.activeElement) && !params().has('tree'));
+  await trigger.click();
+  await row('w1').waitFor();
+  await trigger.click();
+  verify('clicking the same trigger dismisses the menu', await search.isHidden() && await trigger.getAttribute('aria-expanded') === 'false');
+  if (await search.isVisible()) await search.press('Escape');
   await trigger.click();
   const exact = page.waitForResponse(response => response.url().endsWith('/api/v3/test.list')
     && response.request().postDataJSON()?.worktree_id === 'w1');

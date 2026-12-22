@@ -170,10 +170,11 @@ window.DevCoordinatorProjectShell = (() => {
           return `<button type="button" class="worktree-row" data-pick-worktree="${esc(key)}" data-tree-focus="tree-${esc(key)}" aria-current="${active}" title="${esc(key)}">
             ${mark(active)}${treeIcon('git-branch')}<span>${esc(ambiguous ? label + ' · ' + key : label)}</span>${primary}</button>`;
         }).join('');
-        const action = group?.error ? '<button type="button" data-worktree-retry>' + i18n.markup('common.retry_942087') + '</button>'
-          : group?.loading ? '<span role="status">' + i18n.markup('shell.loading_ba3bbb') + '</span>'
-          : group?.cursor ? '<button type="button" data-worktree-more>' + i18n.markup('projects.moreCopies') + '</button>'
-          : group && !trees.length ? '<span role="status">' + i18n.markup(query ? 'shell.noMatchingTrees' : 'projects.noCopies') + '</span>' : '';
+        const actionFocus = 'data-tree-focus="page-' + esc(id) + '"';
+        const action = group?.error ? '<button type="button" data-worktree-retry ' + actionFocus + '>' + i18n.markup('common.retry_942087') + '</button>'
+          : group?.loading ? '<span role="status" tabindex="-1" ' + actionFocus + '>' + i18n.markup('shell.loading_ba3bbb') + '</span>'
+          : group?.cursor ? '<button type="button" data-worktree-more ' + actionFocus + '>' + i18n.markup('projects.moreCopies') + '</button>'
+          : group && !trees.length ? '<span role="status" data-no-worktrees>' + i18n.markup(query ? 'shell.noMatchingTrees' : 'projects.noCopies') + '</span>' : '';
         return `<div data-worktree-group="${esc(id)}">
           <button type="button" class="worktree-repository" data-worktree-repository="${esc(id)}" data-tree-focus="repo-${esc(id)}" aria-expanded="${!!group}">
             ${treeIcon(group ? 'chevron-down':'chevron-right')}${treeIcon('database')}<strong>${esc(name)}</strong>
@@ -190,6 +191,7 @@ window.DevCoordinatorProjectShell = (() => {
       const query = searchTree.value.trim();
       const group = more ? expanded.get(id) : {items:[], cursor:null};
       if (!group || group.loading || more && !group.cursor) return;
+      const previous = new Set(group.items.map(row => row.worktree_id));
       expanded.set(id, group);
       group.loading = true;
       group.error = false;
@@ -213,7 +215,16 @@ window.DevCoordinatorProjectShell = (() => {
       } catch {
         if (active()) group.error = true;
       } finally {
-        if (active()) { group.loading = false; drawTrees(); }
+        if (active()) {
+          const pending = document.activeElement?.dataset.treeFocus === 'page-' + id;
+          group.loading = false;
+          drawTrees();
+          if (pending && !group.error) {
+            const first = group.items.find(row => !previous.has(row.worktree_id));
+            const key = first ? 'tree-' + first.worktree_id : (group.cursor ? 'page-' : 'repo-') + id;
+            choices.querySelector('[data-tree-focus="' + CSS.escape(key) + '"]')?.focus();
+          }
+        }
       }
     }
 
@@ -235,19 +246,15 @@ window.DevCoordinatorProjectShell = (() => {
       if (focus) trigger.focus({preventScroll:true});
     }
     menu.addEventListener('beforetoggle', event => {
-      if (event.newState === 'closed') {
-        clearTimeout(treeSearchTimer);
-        expanded.clear();
-        trigger.setAttribute('aria-expanded', 'false');
-      }
-    });
-    trigger.addEventListener('click', () => {
-      if (menu.matches(':popover-open')) return closePicker(true);
-      searchTree.value = '';
+      clearTimeout(treeSearchTimer);
       expanded.clear();
+      trigger.setAttribute('aria-expanded', String(event.newState === 'open'));
+      if (event.newState === 'closed') return;
+      searchTree.value = '';
       void readTrees(route.sourceRepositoryId);
-      menu.showPopover({source:trigger});
-      trigger.setAttribute('aria-expanded', 'true');
+    });
+    menu.addEventListener('toggle', event => {
+      if (event.newState !== 'open') return;
       positionMenu();
       searchTree.focus({preventScroll:true});
     });
@@ -262,13 +269,19 @@ window.DevCoordinatorProjectShell = (() => {
       event.preventDefault();
       controls[(n + delta + controls.length) % controls.length].focus();
     });
-    searchTree.addEventListener('input', () => {
+    function searchWorktrees(event) {
       clearTimeout(treeSearchTimer);
+      if (event.isComposing || !menu.matches(':popover-open')) return;
+      // project.context bounds the query in UTF-8 bytes, not UTF-16 code units.
+      const {read} = new TextEncoder().encodeInto(searchTree.value, new Uint8Array(200));
+      if (read < searchTree.value.length) searchTree.value = searchTree.value.slice(0, read);
       treeSearchTimer = setTimeout(() => {
         const ids = expanded.size ? [...expanded.keys()] : [route.sourceRepositoryId];
         for (const id of ids) void readTrees(id);
       }, 120);
-    });
+    }
+    searchTree.addEventListener('input', searchWorktrees);
+    searchTree.addEventListener('compositionend', searchWorktrees);
     choices.addEventListener('click', event => {
       const button = event.target.closest('button');
       if (!button) return;
