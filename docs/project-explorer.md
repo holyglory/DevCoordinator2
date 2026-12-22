@@ -655,8 +655,9 @@ mount inspection, and readable ACLs and extended attributes. Run it from the
 trusted local host. During shutdown, Linux can remove a process's mount
 namespace before reporting that the process has exited. The Coordinator
 briefly rechecks the same process within the original deadline. Inspection
-can continue once the exit is confirmed. A timeout, a changed process
-identity or a permission error leaves the files protected.
+of other processes can continue while one shuts down. The Coordinator
+checks the pending exits together before accepting the result. A timeout,
+a changed process identity or a permission error leaves the files protected.
 
 An application can also keep working after its main thread exits. Other
 threads can still use files even when the main thread lists no open handles.

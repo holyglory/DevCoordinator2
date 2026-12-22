@@ -320,6 +320,14 @@ establish which operation was attempted, the original result remains
 available without a suggested action. See [checkout removal](project-explorer.md)
 for changed Git registrations.
 
+If a review returns `process_inventory_incomplete`, the Coordinator could
+not verify whether a process still uses the files. A worker can keep a file
+open after its main thread exits. The review checks pending exits together
+within the original deadline. Keep the affected files in place. Check for
+active workers and confirm that process information is readable. After
+the cause clears, check the original receipts and submit a fresh review
+for the remaining items. An expired approval for data loss stays expired.
+
 Before the first unlink, a checkout can still fail its final Git check.
 The item is then blocked. No filesystem space change is attributed to it,
 even if another process freed space during the check. A failure once removal

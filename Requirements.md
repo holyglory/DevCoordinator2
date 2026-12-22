@@ -510,6 +510,10 @@ not contradict them.
   During cleanup, relocation and terminal runtime inspection, account for
   worker threads that outlive their main thread. An empty list of handles
   on the exited main thread cannot prove that the workers released the files.
+  Continue independent checks while shutdown is in progress. Resolve all
+  pending exits within one bounded wait for the inspection. Verify every
+  affected identity before allowing the operation to proceed. Preserve the
+  original deadline across repeated checks.
 
 ## Managed cleanup (REQ-CLEANUP)
 
