@@ -6,6 +6,11 @@ use devcoordinator2_control::docker::{DockerCli, DockerControl, ExactContainerId
 /// Hold both parallel hash joins after they allocate dynamic segments. The
 /// advisory lock makes the observation independent of query execution speed.
 pub(super) fn parallel_shared_memory(world: &mut World, container: &str) -> Result<(), String> {
+    let limit = docker_inspect_json(container, "{{json .HostConfig.ShmSize}}")?;
+    let limit = limit.as_u64().ok_or("missing Docker shared memory limit")?;
+    world
+        .measurements
+        .insert("postgres_shm_limit_bytes".into(), u128::from(limit));
     let setup = r#"
 SET statement_timeout = '30s';
 CREATE EXTENSION dblink;
@@ -43,9 +48,19 @@ BEGIN
         PERFORM dblink_send_query(client, query);
     END LOOP;
     WHILE (SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=72625 AND NOT granted) < 2 LOOP
-        IF dblink_is_busy('first')=0 OR dblink_is_busy('second')=0 THEN
-            RAISE EXCEPTION 'parallel query returned before the join barrier';
-        END IF;
+        FOREACH client IN ARRAY ARRAY['first','second'] LOOP
+            IF dblink_is_busy(client)=0 THEN
+                BEGIN
+                    PERFORM n FROM dblink_get_result(client) AS r(n integer);
+                EXCEPTION WHEN OTHERS THEN
+                    IF SQLSTATE='53100' AND SQLERRM LIKE 'could not % shared memory segment %' THEN
+                        RAISE EXCEPTION 'parallel query exhausted shared memory (SQLSTATE 53100)';
+                    END IF;
+                    RAISE EXCEPTION 'parallel query failed before the join barrier (SQLSTATE %)', SQLSTATE;
+                END;
+                RAISE EXCEPTION 'parallel query returned before the join barrier';
+            END IF;
+        END LOOP;
         PERFORM pg_sleep(0.05);
     END LOOP;
 END $$;
@@ -95,7 +110,6 @@ DROP EXTENSION dblink;
         allocated > 64 * 1024 * 1024,
         "simultaneous PostgreSQL joins did not exceed the default shared memory ceiling"
     );
-    let limit = docker_inspect_json(container, "{{json .HostConfig.ShmSize}}")?;
     ensure!(
         limit == 1024 * 1024 * 1024,
         "parallel disk test did not use the bounded shared memory profile"
