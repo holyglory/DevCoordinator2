@@ -464,6 +464,17 @@ pub struct AgentMedia {
     _directory: Option<tempfile::TempDir>,
 }
 
+/// Serialize only the short outbox admission step. A concurrent file and
+/// text producer must observe each other's use of the shared row budget.
+fn lock_outbox_admission(tx: &Transaction<'_>) -> Result<(), DatabaseError> {
+    tx.query_row(
+        "SELECT pg_advisory_xact_lock(29162844963183799)",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
 fn queue_text(
     tx: &Transaction<'_>,
     chat_id: i64,
@@ -471,6 +482,7 @@ fn queue_text(
     now: &str,
 ) -> Result<i64, DatabaseError> {
     let bounded = text.chars().take(MESSAGE_MAX_CHARS).collect::<String>();
+    lock_outbox_admission(tx)?;
     let id = tx.query_row(
         "INSERT INTO telegram_outbox(chat_id,text,created_at,attempts,next_attempt_at) VALUES($1,$2,$3,0,$3) RETURNING message_id",
         crate::database::params![chat_id, bounded, now], |row| row.get(0))?;

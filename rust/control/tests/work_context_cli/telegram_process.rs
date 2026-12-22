@@ -197,16 +197,18 @@ impl Installation<'_> {
             .mode(0o600)
             .open(self.root.join("daemon.log"))
             .unwrap();
-        let mut child = self
+        let child = self
             .command()
             .arg("daemon")
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
             .unwrap();
+        // Keep ownership even when readiness or the exact build check fails.
+        self.daemon = Some(child);
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if let Some(code) = child.try_wait().unwrap() {
+            if let Some(code) = self.daemon.as_mut().unwrap().try_wait().unwrap() {
                 panic!("isolated daemon exited early: {code}")
             }
             let ping = self.command().args(["call", "ping"]).output().unwrap();
@@ -219,13 +221,10 @@ impl Installation<'_> {
                 break;
             }
             if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
                 panic!("isolated daemon did not become ready")
             }
             thread::sleep(Duration::from_millis(100));
         }
-        self.daemon = Some(child);
     }
     fn stop(&mut self) {
         if let Some(mut child) = self.daemon.take() {
