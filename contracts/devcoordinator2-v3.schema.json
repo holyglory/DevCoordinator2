@@ -14340,6 +14340,45 @@
       },
       "description": "Map existing repository identities to their explicitly configured projects.",
       "inputSchema": {
+        "$defs": {
+          "WorktreeScope": {
+            "additionalProperties": false,
+            "properties": {
+              "after_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "query": {
+                "description": "Case-insensitive literal search over branch, physical repository and worktree IDs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "description": "Canonical source, also the only entry in repository_ids.",
+                "type": "string"
+              },
+              "worktree_id": {
+                "description": "Verify one selection. Omit query and after_worktree_id.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "project_id",
+              "repository_id"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
@@ -14359,6 +14398,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "worktree_scope": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorktreeScope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Select visible registered worktrees of one project source instead of include_worktrees."
           }
         },
         "required": [
@@ -14371,6 +14421,45 @@
       "mcpTools": [
         {
           "inputSchema": {
+            "$defs": {
+              "WorktreeScope": {
+                "additionalProperties": false,
+                "properties": {
+                  "after_worktree_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "project_id": {
+                    "type": "string"
+                  },
+                  "query": {
+                    "description": "Case-insensitive literal search over branch, physical repository and worktree IDs.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "repository_id": {
+                    "description": "Canonical source, also the only entry in repository_ids.",
+                    "type": "string"
+                  },
+                  "worktree_id": {
+                    "description": "Verify one selection. Omit query and after_worktree_id.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "project_id",
+                  "repository_id"
+                ],
+                "type": "object"
+              }
+            },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
@@ -14390,6 +14479,17 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "worktree_scope": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeScope"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Select visible registered worktrees of one project source instead of include_worktrees."
               }
             },
             "required": [
@@ -14442,6 +14542,37 @@
             ],
             "type": "object"
           },
+          "RegisteredWorktree": {
+            "additionalProperties": false,
+            "properties": {
+              "access_role": {
+                "$ref": "#/$defs/AccessRole"
+              },
+              "branch_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "primary": {
+                "type": "boolean"
+              },
+              "repository_id": {
+                "description": "Physical owner of the registration and its access role.",
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository_id",
+              "worktree_id",
+              "primary",
+              "access_role"
+            ],
+            "type": "object"
+          },
           "RepositoryContext": {
             "additionalProperties": false,
             "description": "Path-free registry facts. Grouping never transfers a grant or usage.",
@@ -14478,6 +14609,27 @@
               "worktree_ids"
             ],
             "type": "object"
+          },
+          "WorktreePage": {
+            "additionalProperties": false,
+            "properties": {
+              "next_worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktrees": {
+                "items": {
+                  "$ref": "#/$defs/RegisteredWorktree"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "worktrees"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -14494,6 +14646,16 @@
               "$ref": "#/$defs/RepositoryContext"
             },
             "type": "array"
+          },
+          "worktree_page": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorktreePage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -47002,6 +47164,13 @@
               "string",
               "null"
             ]
+          },
+          "worktree_id": {
+            "description": "Read one exact worktree in repository_id. Omit after_worktree_id.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "title": "TestList",
@@ -47034,6 +47203,13 @@
               "repository_id": {
                 "default": null,
                 "description": "Restrict the page to one exact registered repository ID.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree_id": {
+                "description": "Read one exact worktree in repository_id. Omit after_worktree_id.",
                 "type": [
                   "string",
                   "null"
