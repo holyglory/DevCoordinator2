@@ -562,6 +562,8 @@ body.evidence-fullscreen-mode { overflow: hidden !important; }
 }
 @container project-pane (max-width:849px) {
   .evidence-shell .project-title { flex: 1 1 8rem; }
+  /* Let long checkout names share a row with the edit and view controls. */
+  .evidence-shell .worktree-picker { flex: 1 1 10rem; }
   [data-project-directory-toggle] { display: inline-flex; }
   .project-context { display: block; padding: 12px 0 10px; margin-inline: 14px; }
   .project-title { font-size: 20px; }
