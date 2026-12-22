@@ -16,6 +16,7 @@ use std::{
 pub(crate) mod artifacts;
 mod bare_worktrees;
 pub mod cleanup;
+mod context;
 pub mod github;
 mod refresh;
 mod retirement;
@@ -281,23 +282,6 @@ impl ProjectService {
                     .ok_or_else(not_found_db)
             })
             .map_err(database_error)
-    }
-    pub fn context(
-        &self,
-        p: api::Context,
-        caller: &Caller,
-    ) -> Result<api::Memberships, ProtocolError> {
-        if p.repository_ids.len() > 200 {
-            return Err(invalid("at most 200 repository identities may be mapped"));
-        }
-        for id in &p.repository_ids {
-            validate_id(id)?;
-        }
-        let scope = self.scope(caller)?;
-        let requested = serde_json::to_string(&p.repository_ids)
-            .map_err(|_| invalid("invalid repository identities"))?;
-        let visible = scope.visible_json();
-        self.database.read(|c|{let memberships=c.prepare("SELECT p.project_id,p.name,p.slug,m.physical_repository_id,m.repository_id FROM project_repository_memberships m JOIN projects p USING(project_id) WHERE m.physical_repository_id IN(SELECT jsonb_array_elements_text($1::jsonb)) AND ($2::jsonb IS NULL OR m.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) ORDER BY p.project_id,m.physical_repository_id LIMIT 2000")?.query_map(params![requested,visible],|r|Ok(api::Membership{project_id:r.get(0)?,project_name:r.get(1)?,project_slug:r.get(2)?,repository_id:r.get(3)?,source_repository_id:r.get(4)?}))?.collect::<crate::database::Result<_>>()?;Ok(api::Memberships{memberships})}).map_err(database_error)
     }
     pub fn configure(
         &self,

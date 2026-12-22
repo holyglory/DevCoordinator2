@@ -764,6 +764,28 @@ fn explicit_linked_candidate_status_tracks_its_origin_by_deployment_id() {
         .unwrap();
     assert_eq!(origin.path, linked);
     assert_ne!(stored.worktree_id, origin.worktree_id);
+    let check_context = |expected: Option<&str>| {
+        let current = fixture.reopen();
+        let listed = current
+            .list(DeploymentListParams { path: None }, &fixture.caller)
+            .unwrap();
+        let row = listed
+            .deployments
+            .iter()
+            .find(|row| row.deployment_id == *id)
+            .unwrap();
+        let status = current
+            .status(None, None, Some(id), &fixture.caller)
+            .unwrap();
+        for result in [
+            serde_json::to_value(row).unwrap(),
+            serde_json::to_value(status).unwrap(),
+        ] {
+            assert_eq!(result["worktree_id"], stored.worktree_id);
+            assert_eq!(result["generation_source_worktree_id"].as_str(), expected);
+        }
+    };
+    check_context(Some(&origin.worktree_id));
     assert!(
         fixture
             .reopen()
@@ -832,6 +854,7 @@ fn explicit_linked_candidate_status_tracks_its_origin_by_deployment_id() {
         .apply(None, None, Some(id), &fixture.caller)
         .unwrap();
     assert_eq!(ordinary.current_generation, Some(3));
+    check_context(None);
     assert!(
         fixture
             .deployments

@@ -7,6 +7,38 @@ not establish project ownership. An administrator assigns that ownership with
 `project.configure`; `project.context` supplies the same explicit membership to
 other Console pages.
 
+## Repository and worktree links
+
+`project.context` accepts up to 200 registered `repository_ids`. The usual
+request reads only project memberships. Set `include_worktrees` to `true`
+to also request `repositories` from the same registry snapshot. Each row
+has the authorized physical `repository_id`, its `access_role`, and up to 32
+`worktree_ids` in ID order. This includes active repositories outside a
+project. The response omits inaccessible repositories and private paths.
+The role is `administrator` for local and global administrators, `operator`
+for a caller with operator access on that repository and `viewer` otherwise.
+An individual deployment grant never conveys server administrator rights.
+To continue a row with a `next_worktree_id`, request just that repository
+with `include_worktrees` enabled and pass the cursor as `after_worktree_id`.
+
+`parent_repository_id` identifies one active, visible parent explicitly
+registered for this physical repository. A self-reference contributes no
+parent. Repeated claims for the same parent agree. Conflicting parents, an
+archived parent, and a missing or inaccessible parent leave the field null.
+Grouping never changes the repository that owns a worktree or grants access
+to another repository. Each operation still checks the caller's permissions.
+
+Join a `test.list` row or a managed `deployment.list` or `deployment.status`
+result by the exact pair of `repository_id` and `worktree_id`. The deployment
+keeps its original worktree when an explicit candidate supplies a generation.
+In that case `generation_source_worktree_id` identifies the candidate when
+its recorded path matches the registration or a committed move. Only the
+current generation contributes this link. Older receipts without explicit
+origins and ordinary applies omit it. Observed deployments omit both links.
+For current checkout availability, deployment readiness and measured usage
+attribution, consult the checkout inspection, live status and usage
+producer respectively.
+
 ## Linked copies backed by a bare Git store
 
 For an existing linked working copy whose Git store has no primary checkout,

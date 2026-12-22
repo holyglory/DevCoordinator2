@@ -5590,15 +5590,23 @@ impl Deployments {
         // A route probe can degrade a successful deployment, and component
         // control can restore service without fixing a failed update. Check
         // the latest attempt independently of those runtime transitions.
-        let (repository_name, latest_attempt) = self
+        let (repository_name, latest_attempt, worktree_id, generation_source_worktree_id) = self
             .database
             .read(|connection| {
+                let query = format!(
+                    "SELECT (SELECT display_name FROM repositories WHERE repository_id=$1),
+                            (SELECT state FROM generations WHERE deployment_id=$2 AND number >= coalesce($3::bigint,0) ORDER BY number DESC LIMIT 1),
+                            owner.worktree_id,candidate.worktree_id
+                     FROM (VALUES ($1::text,$2::text,$3::bigint,$4::text))
+                          d(repository_id,deployment_id,current_generation,worktree_id)
+                     {}",
+                    crate::deployment_state::WORKTREE_JOINS,
+                );
                 connection
                     .query_row(
-                        "SELECT (SELECT display_name FROM repositories WHERE repository_id=$1),
-                                (SELECT state FROM generations WHERE deployment_id=$2 AND number >= $3 ORDER BY number DESC LIMIT 1)",
-                        crate::database::params![row.repository_id, row.deployment_id, row.current_generation.unwrap_or_default()],
-                        |record| Ok((record.get::<_, Option<String>>(0)?, record.get::<_, Option<String>>(1)?)),
+                        &query,
+                        crate::database::params![row.repository_id, row.deployment_id, row.current_generation,row.worktree_id],
+                        |record| Ok((record.get::<_, Option<String>>(0)?, record.get::<_, Option<String>>(1)?,record.get(2)?,record.get(3)?)),
                     )
                     .map_err(DatabaseError::from)
             })
@@ -5639,6 +5647,8 @@ impl Deployments {
         Ok(DeploymentStatus {
             deployment_id: row.deployment_id.clone(),
             repository_id: row.repository_id.clone(),
+            worktree_id,
+            generation_source_worktree_id,
             repository_name,
             name: resolved.specification.name.clone(),
             source: deployment_source(&row.source)?,
@@ -7727,6 +7737,19 @@ tcp="127.0.0.1:25"
             .control_observed("restart", deployment_id, Some("api"))
             .unwrap();
         assert_eq!(status.state, "running");
+        assert!(status.worktree_id.is_none());
+        assert!(status.generation_source_worktree_id.is_none());
+        let inventory = world
+            .deployments
+            .list(DeploymentListParams { path: None }, &World::caller())
+            .unwrap();
+        let observed = inventory
+            .deployments
+            .iter()
+            .find(|row| row.deployment_id == deployment_id)
+            .unwrap();
+        assert!(observed.worktree_id.is_none());
+        assert!(observed.generation_source_worktree_id.is_none());
         assert_eq!(
             world.docker.actions.lock().unwrap().as_slice(),
             [format!("restart:{container_id}")]

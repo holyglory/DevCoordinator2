@@ -712,11 +712,31 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
         .context(
             api::Context {
                 repository_ids: vec!["physical-clone".into()],
+                include_worktrees: false,
+                after_worktree_id: None,
             },
             &caller(),
         )
         .unwrap();
     assert_eq!(context.memberships[0].source_repository_id, "project-alpha");
+    assert!(context.repositories.is_empty());
+    let invalid_cursor: api::Context = serde_json::from_value(serde_json::json!({
+        "repository_ids":["physical-clone","project-alpha"],"include_worktrees":true,"after_worktree_id":"clone-checkout"
+    })).unwrap();
+    assert!(service.context(invalid_cursor, &caller()).is_err());
+    let lookup = |id: &str, after: Option<&str>| {
+        let request = serde_json::from_value(serde_json::json!({
+            "repository_ids":[id], "include_worktrees":true, "after_worktree_id":after
+        }))
+        .unwrap();
+        let context = service.context(request, &caller()).unwrap();
+        serde_json::to_value(context).unwrap()["repositories"][0].clone()
+    };
+    let child = lookup("physical-clone", None);
+    assert_eq!(child["parent_repository_id"], "project-alpha");
+    assert_eq!(child["worktree_ids"], serde_json::json!(["clone-checkout"]));
+    assert_eq!(child["access_role"], "administrator");
+    assert!(lookup("project-alpha", None)["parent_repository_id"].is_null());
     // A deployment snapshot can appear in the same Git worktree inventory
     // while remaining unreadable to this source's registered owner. Retain
     // that copy as unavailable without losing readable branches or intent.
@@ -891,6 +911,32 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
             .len(),
         2
     );
+    // Historical claims can refer to the same parent from multiple
+    // projects. Different parents cannot be resolved by order or path.
+    fixture.database.transaction(|c| {
+        c.execute("INSERT INTO project_sources(project_id,repository_id,name) VALUES($1,'project-alpha','Shared')", [&other.project.project_id])?;
+        c.execute("INSERT INTO project_repository_memberships(project_id,repository_id,physical_repository_id) VALUES($1,'project-alpha','physical-clone')", [&other.project.project_id])?;
+        c.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) SELECT 'page-'||i,'physical-clone','/fixture/page-'||i,'t','t' FROM generate_series(1,35) i", [])?;
+        Ok(())
+    }).unwrap();
+    let page = lookup("physical-clone", None);
+    assert_eq!(page["parent_repository_id"], "project-alpha");
+    let first = page["worktree_ids"].as_array().unwrap();
+    let cursor = page["next_worktree_id"].as_str().unwrap();
+    assert_eq!(first.last().unwrap(), cursor);
+    let next = lookup("physical-clone", Some(cursor));
+    assert!(next["next_worktree_id"].is_null());
+    let all: BTreeSet<_> = first
+        .iter()
+        .chain(next["worktree_ids"].as_array().unwrap())
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert_eq!(all.len(), 36);
+    fixture.database.transaction(|c| {
+        c.execute("UPDATE project_repository_memberships SET repository_id='source-unrelated' WHERE project_id=$1 AND physical_repository_id='physical-clone'", [&other.project.project_id])?;
+        Ok(())
+    }).unwrap();
+    assert!(lookup("physical-clone", None)["parent_repository_id"].is_null());
 }
 
 #[test]
@@ -1544,6 +1590,26 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         ..caller()
     };
     let viewer = public("viewer");
+    let scope = |caller: &Caller| {
+        let request = serde_json::from_value(serde_json::json!({
+            "repository_ids":["project-alpha","private-clone"], "include_worktrees":true
+        }))
+        .unwrap();
+        let reply = service.context(request, caller).unwrap();
+        serde_json::to_value(reply).unwrap()["repositories"].clone()
+    };
+    let visible = scope(&viewer);
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+    assert_eq!(visible[0]["repository_id"], "project-alpha");
+    assert_eq!(visible[0]["access_role"], "viewer");
+    assert!(!visible.to_string().contains("private-checkout"));
+    assert!(
+        !visible
+            .to_string()
+            .contains(fixture._temporary.path().to_str().unwrap())
+    );
+    assert_eq!(scope(&public("operator"))[0]["access_role"], "operator");
+    assert_eq!(scope(&public("admin")).as_array().unwrap().len(), 2);
     let operator = public("operator");
     let admin = public("admin");
     let status = service
@@ -1604,7 +1670,9 @@ fn viewer_operator_admin_and_clone_isolation_apply_to_every_cached_projection() 
         service
             .context(
                 api::Context {
-                    repository_ids: vec!["private-clone".into()]
+                    repository_ids: vec!["private-clone".into()],
+                    include_worktrees: false,
+                    after_worktree_id: None,
                 },
                 &viewer
             )

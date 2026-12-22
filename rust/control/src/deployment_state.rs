@@ -22,6 +22,21 @@ use crate::platform::{Clock, HostClock};
 use crate::repository_config::{ComponentKind, ComponentSpec, DeploymentSpec};
 
 const OBSERVATION_SOURCE: &str = "legacy-current-import";
+
+// Keep list and status on the recorded deployment, including when a
+// different registered checkout supplied its current generation. Apply the
+// same committed path-alias rule as Registry::current_origin_path. These
+// are registry links only, never proof that a checkout can execute.
+pub(crate) const WORKTREE_JOINS: &str =
+    "LEFT JOIN worktrees owner ON owner.repository_id=d.repository_id AND owner.worktree_id=d.worktree_id
+     LEFT JOIN generation_source_origins origin ON origin.deployment_id=d.deployment_id
+          AND origin.number=d.current_generation
+     LEFT JOIN worktrees candidate ON candidate.repository_id=d.repository_id
+          AND candidate.worktree_id=origin.worktree_id
+          AND (candidate.worktree_path=origin.path OR EXISTS (
+              SELECT 1 FROM registry_path_aliases alias
+              WHERE alias.repository_id=d.repository_id AND alias.worktree_id=origin.worktree_id
+                AND alias.old_path=origin.path))";
 const TIMESTAMP_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
 
@@ -1469,9 +1484,15 @@ impl DeploymentStore {
         let active_repositories = active_repositories.clone();
         self.database
             .read(move |connection| {
-                let mut statement = connection.prepare(
-                    "SELECT d.deployment_id,d.repository_id,r.display_name,d.name,d.source,d.state,d.domain,d.public,d.current_generation,dr.port,d.updated_at,d.ttl_expires_at FROM deployments d JOIN repositories r ON r.repository_id=d.repository_id LEFT JOIN domain_routes dr ON dr.deployment_id=d.deployment_id WHERE r.archived_at IS NULL ORDER BY d.repository_id,d.name,d.source",
-                )?;
+                let query = format!(
+                    "SELECT d.deployment_id,d.repository_id,r.display_name,d.name,d.source,d.state,d.domain,d.public,
+                            d.current_generation,dr.port,d.updated_at,d.ttl_expires_at,owner.worktree_id,candidate.worktree_id
+                     FROM deployments d JOIN repositories r ON r.repository_id=d.repository_id
+                     LEFT JOIN domain_routes dr ON dr.deployment_id=d.deployment_id
+                     {WORKTREE_JOINS}
+                     WHERE r.archived_at IS NULL ORDER BY d.repository_id,d.name,d.source"
+                );
+                let mut statement = connection.prepare(&query)?;
                 let mut rows = Vec::new();
                 for row in statement.query_map([], |row| {
                     let source: String = row.get(4)?;
@@ -1488,6 +1509,8 @@ impl DeploymentStore {
                         row.get::<_, Option<u16>>(9)?,
                         row.get::<_, String>(10)?,
                         row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, Option<String>>(13)?,
                     ))
                 })? {
                     let (
@@ -1503,6 +1526,8 @@ impl DeploymentStore {
                         route_port,
                         updated_at,
                         ttl_expires_at,
+                        worktree_id,
+                        generation_source_worktree_id,
                     ) = row?;
                     if !active_repositories.contains(&repository_id) {
                         continue;
@@ -1510,6 +1535,8 @@ impl DeploymentStore {
                     rows.push(DeploymentListRow {
                         deployment_id,
                         repository_id,
+                        worktree_id,
+                        generation_source_worktree_id,
                         repository_name: Some(repository_name),
                         name,
                         source: deployment_source(&source)?,
@@ -1563,6 +1590,8 @@ impl DeploymentStore {
                         Ok(DeploymentListRow {
                             deployment_id: row.get(0)?,
                             repository_id: row.get(1)?,
+                            worktree_id: None,
+                            generation_source_worktree_id: None,
                             repository_name: row.get(2)?,
                             name: row.get(3)?,
                             source: DeploymentSource::Observed,
@@ -1652,6 +1681,8 @@ impl DeploymentStore {
                 Ok(Some(DeploymentStatus {
                     deployment_id: deployment_id_owned,
                     repository_id,
+                    worktree_id: None,
+                    generation_source_worktree_id: None,
                     repository_name,
                     name,
                     source: DeploymentSource::Observed,
@@ -2068,7 +2099,7 @@ independent_services=["worker"]
 
     #[test]
     fn generation_source_origins_are_atomic_optional_and_pruned_with_receipts() {
-        let (temporary, _database, store, specification) = world();
+        let (temporary, database, store, specification) = world();
         let id = DeploymentStore::deployment_id("w1111111111111111", "web", "checkout");
         store
             .upsert(
@@ -2105,6 +2136,51 @@ independent_services=["worker"]
         assert_eq!(
             store.generation_origin(&id, 2).unwrap(),
             Some(origin.clone())
+        );
+        store
+            .set_deployment_runtime(&id, "stopped", Some(2), Some(1))
+            .unwrap();
+        let current = || {
+            let rows = store
+                .managed_list_rows(&HashSet::from(["r1111111111111111".into()]))
+                .unwrap();
+            assert_eq!(rows[0].worktree_id.as_deref(), Some("w1111111111111111"));
+            rows[0].generation_source_worktree_id.clone()
+        };
+        assert_eq!(
+            current(),
+            None,
+            "an unregistered historical origin is not a current link"
+        );
+        database.transaction(|c| {
+            c.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES($1,'r1111111111111111','/unrelated','t','t')",[&origin.worktree_id])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            current(),
+            None,
+            "a different path requires a committed move"
+        );
+        database
+            .transaction(|c| {
+                c.execute(
+                    "UPDATE worktrees SET worktree_path=$1 WHERE worktree_id=$2",
+                    crate::database::params![
+                        origin.path.to_string_lossy().into_owned(),
+                        origin.worktree_id
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(current().as_ref(), Some(&origin.worktree_id));
+        store
+            .set_deployment_runtime(&id, "stopped", Some(1), None)
+            .unwrap();
+        assert_eq!(
+            current(),
+            None,
+            "a previous origin cannot label the current generation"
         );
         assert!(
             store

@@ -1812,6 +1812,12 @@ pub enum DeploymentStateBasis {
 pub struct DeploymentListRow {
     pub deployment_id: String,
     pub repository_id: String,
+    /// Registered worktree that owns this managed deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    /// Explicit registered candidate for the current generation, when proven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_source_worktree_id: Option<String>,
     pub repository_name: Option<String>,
     pub name: String,
     pub source: DeploymentSource,
@@ -1940,6 +1946,12 @@ pub struct DeploymentReadiness {
 pub struct DeploymentStatus {
     pub deployment_id: String,
     pub repository_id: String,
+    /// Registered worktree that owns this managed deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    /// Explicit registered candidate for the current generation, when proven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_source_worktree_id: Option<String>,
     pub repository_name: Option<String>,
     pub name: String,
     pub source: DeploymentSource,

@@ -6760,7 +6760,7 @@ fn case_edge_identity_trust_roles_and_revocation(world: &mut World) -> Result<()
     world.start_route_consumer(edge_uid, edge_gid)?;
     let command = fixture_command(world, &["http-server", "access"]);
     let config = format!(
-        r#"schema = 2
+        r#"{}
 [deployment.svc]
 components = ["api"]
 domain = "svc"
@@ -6771,9 +6771,20 @@ port = true
 route = true
 health = {{ tcp = true, timeout_seconds = 30 }}
 "#,
+        unit_config(&["/usr/bin/true".into()], Some(60))?,
         command_json(&command)?
     );
     world.write_config(&config)?;
+    let started = world.call("test.start", json!({"path":world.repo}))?;
+    let run = world.wait_run_status(
+        data(&started)?,
+        &["passed", "failed"],
+        Duration::from_secs(60),
+    )?;
+    ensure!(
+        run["status"] == "passed",
+        "worktree context test did not pass"
+    );
     let applied = world.call(
         "deployment.apply",
         json!({"path": world.repo, "name": "svc"}),
@@ -6847,6 +6858,58 @@ health = {{ tcp = true, timeout_seconds = 30 }}
         Ok((viewed["state"] == "running").then_some(viewed))
     });
     viewed_result.map_err(|error| format!("{error}; last={}", bounded_json(&last_viewed)))?;
+    let repository_id = data(&applied)?["repository_id"].clone();
+    let owner = data(&listed)?["deployments"][0]["worktree_id"].clone();
+    let runs = edge_call(
+        "test.list",
+        json!({"repository_id":repository_id}),
+        "owner@example.test",
+    )?;
+    ensure!(
+        data(&runs)?["runs"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|entry| {
+                entry["run_id"] == run["run_id"]
+                    && entry["repository_id"] == repository_id
+                    && entry["worktree_id"] == owner
+            })),
+        "the test and deployment from one registered checkout lost their shared identity"
+    );
+    ensure!(
+        owner.is_string()
+            && owner == data(&applied)?["worktree_id"]
+            && owner == last_viewed["worktree_id"]
+            && last_viewed["generation_source_worktree_id"].is_null(),
+        "deployment identity diverged between apply, list and status"
+    );
+    let context = edge_call(
+        "project.context",
+        json!({"repository_ids":[repository_id],"include_worktrees":true}),
+        "dev@example.test",
+    )?;
+    let row = &data(&context)?["repositories"][0];
+    ensure!(
+        row["repository_id"] == repository_id
+            && row["worktree_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&owner))
+            && row["access_role"] == "viewer"
+            && !row
+                .to_string()
+                .contains(world.repo.to_string_lossy().as_ref()),
+        "viewer context lost the registered worktree or exposed its private path"
+    );
+    for (operation, params) in [
+        ("repository.list", json!({"repository_id":repository_id})),
+        ("test.list", json!({"repository_id":repository_id})),
+        ("usage.repository", json!({"repository_id":repository_id})),
+    ] {
+        let denied = edge_call(operation, params, "dev@example.test")?;
+        ensure!(
+            error_code(&denied) == Some("permission_denied"),
+            format!("viewer context widened access to {operation}")
+        );
+    }
     let forbidden = edge_call(
         "deployment.stop",
         json!({"deployment_id": deployment_id}),

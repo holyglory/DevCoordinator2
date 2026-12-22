@@ -603,11 +603,31 @@ pub struct CommitRefresh {
 #[serde(deny_unknown_fields)]
 pub struct Context {
     pub repository_ids: Vec<String>,
+    /// Also return the authorized physical repositories and their registered worktrees.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_worktrees: bool,
+    /// Continue a single requested repository using its last worktree ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_worktree_id: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Memberships {
     pub memberships: Vec<Membership>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<RepositoryContext>,
+}
+
+/// Path-free registry facts. Grouping never transfers a grant or usage.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryContext {
+    pub repository_id: String,
+    pub parent_repository_id: Option<String>,
+    /// Effective repository scope. Each operation still enforces its own grants.
+    pub access_role: crate::params::AccessRole,
+    pub worktree_ids: Vec<String>,
+    pub next_worktree_id: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
