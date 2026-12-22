@@ -61,14 +61,18 @@ fn with_inbox(check: impl FnOnce(&Inbox)) {
 
 impl Inbox {
     fn call(&self, operation: &str, params: Value) -> Result<Value, ErrorBody> {
+        self.call_as(operation, params, ClientContext::default())
+    }
+
+    fn call_as(
+        &self,
+        operation: &str,
+        params: Value,
+        client: ClientContext,
+    ) -> Result<Value, ErrorBody> {
         match self
             .runtime
-            .block_on(crate::client::call(
-                &self.socket,
-                operation,
-                params,
-                ClientContext::default(),
-            ))
+            .block_on(crate::client::call(&self.socket, operation, params, client))
             .unwrap()
         {
             ResponseEnvelope::Success {
@@ -270,6 +274,133 @@ fn timestamps_use_the_instant_including_submicroseconds_then_the_id() {
         }
         let terminal = inbox.poll(Some(&id(1)), 1);
         assert!(terminal.messages.is_empty() && !terminal.has_more);
+    });
+}
+
+#[test]
+fn inspecting_another_scope_cannot_take_its_reminders_even_after_expiry() {
+    with_inbox(|inbox| {
+        let now = (NOW.unix_timestamp_nanos() / 1_000_000) as u64;
+        let first = "00000000-0000-0000-0000-000000000001";
+        let other = "00000000-0000-0000-0000-000000000002";
+        let client = |id: &str, scope: &str, expiry| ClientContext {
+            session: Some(id.to_owned()),
+            work: Some(
+                serde_json::from_value(json!({
+                    "version":1,"native_project_id":"project-native","thread_id":id,
+                    "workstream_id":scope, "alarm":{"alarm_namespace":"codex.review.v1",
+                        "capability_revision":1,"lease_expires_at":expiry}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let owner = || client(first, "site", now + 5000);
+        let visitor = || client(other, "elsewhere", now + 6000);
+        let scope = || json!({"repository_id":REPO,"workstream_id":"site"});
+        let read = || inbox.call("review.policy.status", scope()).unwrap()["data"].clone();
+        let set = json!({"repository_id":REPO,"workstream_id":"site",
+            "review_interval_ms":100,"window_start_ms":now-100,"active":true});
+        inbox
+            .call_as("review.policy.set", set, client(first, "site", now + 1000))
+            .unwrap();
+        let original = read();
+        assert_eq!(original["owner_thread_id"], first);
+        inbox
+            .call_as("review.policy.status", scope(), owner())
+            .unwrap();
+        assert_eq!(read()["lease_expires_at"], now + 5000);
+        // Expire only the registration, preserving the original due window.
+        inbox
+            .database
+            .call(|c| {
+                c.execute(
+                    "UPDATE review_policies SET lease_expires_at=$1 WHERE repository_id=$2",
+                    crate::database::params![now - 1, REPO],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        inbox.plane.deliver_review_reminders().unwrap();
+        let fallback_id = inbox.poll(None, 1).messages[0].message_id.clone();
+        let seen = inbox
+            .call_as("review.policy.status", scope(), visitor())
+            .unwrap();
+        assert_eq!(
+            read()["owner_thread_id"],
+            first,
+            "a read stole the expired lease"
+        );
+        assert!(seen["agent_messages"].is_null());
+        inbox
+            .call_as(
+                "review.policy.set",
+                json!({
+                    "repository_id":REPO,"workstream_id":"site","active":true,
+                    "clock_action":"follow_existing"
+                }),
+                client(other, "site", now + 6000),
+            )
+            .unwrap();
+        assert_eq!(read()["owner_thread_id"], first);
+        assert_eq!(read()["delivery_route"], "agent_messages");
+        assert_eq!(inbox.poll(None, 1).messages[0].message_id, fallback_id);
+        let transferred = inbox
+            .call_as(
+                "review.delivery.register",
+                json!({
+                    "repository_id":REPO, "workstream_id":"site", "owner_thread_id":other,
+                    "mode":"codex_alarm","alarm_namespace":"codex.review.v1",
+                    "capability_revision":1,"lease_expires_at":now+7000
+                }),
+                visitor(),
+            )
+            .unwrap();
+        assert_eq!(transferred["data"]["owner_thread_id"], other);
+        inbox
+            .call_as("review.policy.status", scope(), owner())
+            .unwrap();
+        let after = read();
+        assert_eq!(after["owner_thread_id"], other);
+        for field in [
+            "window_start_ms",
+            "window_end_ms",
+            "clock_hard_stop_at_ms",
+            "last_completed_receipt",
+        ] {
+            assert_eq!(after[field], original[field]);
+        }
+        let pending = || {
+            inbox
+                .call(
+                    "review.delivery.pending",
+                    json!({"alarm_namespace":"codex.review.v1"}),
+                )
+                .unwrap()["data"]["reminders"]
+                .clone()
+        };
+        let reminders = pending();
+        assert_eq!(reminders.as_array().unwrap().len(), 1);
+        assert_eq!(reminders[0]["owner_thread_id"], other);
+        assert_eq!(pending(), reminders);
+        assert!(inbox.poll(None, 1).messages.is_empty());
+        // An unrelated read must not claim a policy that never had an alarm.
+        inbox.reminder("unassigned");
+        let params = json!({"repository_id":REPO,"workstream_id":"unassigned"});
+        inbox
+            .call_as("review.policy.status", params.clone(), visitor())
+            .unwrap();
+        assert!(
+            inbox.call("review.policy.status", params).unwrap()["data"]["owner_thread_id"]
+                .is_null()
+        );
+        assert!(
+            inbox
+                .call_as("plan.overview", json!({"repository_id":REPO}), visitor())
+                .unwrap()["agent_messages"]
+                .is_null()
+        );
+        assert_eq!(inbox.poll(None, 10).messages.len(), 1);
     });
 }
 
