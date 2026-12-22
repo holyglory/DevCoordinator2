@@ -1006,7 +1006,16 @@ journey. The typed registry is the schema authority:
   prerequisites. These terminal replies have `retryable: false` and
   `waitable: false`. They preserve the original error and item results.
   Missing or inconsistent plan references can leave guidance absent.
-  For `project.checkout.remove.job`, match each `targets[].worktree_id` to
+  When checkout review finishes, `plan.targets[].artifacts` lists each
+  allocation's `artifact_id`, `revision`, `kind`, `allocated_bytes`,
+  `blockers` and `disposition`. The dispositions are `remove` for explicitly
+  exclusive separate build outputs, `remove_with_checkout` for contained
+  allocations and `retain` for separate data kept in place. An absent
+  array grants no additional removal authority. Check the exact effect
+  before approval. The review, approval and start bind the same scope.
+  See [build ownership and accounting](project-explorer.md#build-outputs-in-a-checkout-removal).
+  For `project.checkout.remove.job`, compare each removal with its
+  `job.receipts` entry by artifact ID. Match each `targets[].worktree_id` to
   the reviewed copy. Use that target's current `fully_removed` and
   `receipt_id` for branch retirement. A final Git refusal before any unlink
   produces a `blocked` item with its reason and no `space_change`. Earlier

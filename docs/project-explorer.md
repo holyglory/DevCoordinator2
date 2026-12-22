@@ -263,14 +263,36 @@ when the other removals remain confirmed.
 
 A refresh can see a missing folder before the job records its removal.
 Once the job ends, concurrent status reads record that retirement once
-and reconcile only the matching build associations inside the checkout.
-An earlier scan's removal time stays intact. External builds keep their
-ownership records. A changed binding blocks confirmation.
+and reconcile only allocations with evidence of removal. An earlier scan's
+removal time stays intact. Removing a linked checkout leaves its repository's
+shared Git storage in place. A missing source without a receipt has an
+unknown size.
 
-Recorded build outputs outside the selected checkout remain in place. The
-review lists their retained count and measured size; removing a source copy
-does not silently remove its external outputs. Shared outputs inside a removal
-target prevent removal until their ownership is resolved.
+### Build outputs in a checkout removal
+
+Read `project.checkout.artifact.list` to see the explicit ownership links.
+Review `plan.targets[].artifacts` before starting removal. Each entry gives
+the storage ID, revision, kind, measured bytes when available, blockers and
+one of three dispositions.
+
+| Disposition | What happens |
+| --- | --- |
+| `remove` | Remove the separate rebuildable output in a project build root after checking explicit exclusive ownership. |
+| `remove_with_checkout` | The checkout contains the allocation. Confirm its absence with a separate receipt. |
+| `retain` | Keep this separate allocation, including shared caches. |
+
+The worker checks the whole group before starting. An active lease, a
+shared allocation inside a removal target, changed ownership, protected
+data or an unapproved dependency holds that group. A similar folder name,
+branch or size entry never establishes ownership. The review counts the
+space occupied by nested files only once.
+
+Match each requested removal to its entry in `job.receipts`. If a build
+changes after the source was removed, inspect that exact artifact with
+`storage.artifact.get` and refresh its measurement. The source can show
+zero while the remaining build size is unknown. A failed, cancelled or
+partial removal cannot authorize retirement of an unfinished branch.
+A recreated output prevents confirmation even when its old receipt remains.
 
 ## Folder roles
 
