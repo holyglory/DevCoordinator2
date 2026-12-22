@@ -7,6 +7,32 @@ not establish project ownership. An administrator assigns that ownership with
 `project.configure`; `project.context` supplies the same explicit membership to
 other Console pages.
 
+## Linked copies backed by a bare Git store
+
+For an existing linked working copy whose Git store has no primary checkout,
+use the local administrator's normal `project.configure` request. Retain the
+project ID, expected revision, roots and adopted repository memberships.
+Add `bare_worktrees` with one entry per working copy. Set `path` to the exact
+physical directory inside a declared project root. Include `original_path`
+when an earlier location still resolves to that same directory. Listing
+both names lets the Coordinator verify Git's existing return pointer without
+changing configuration, branches, files or links. Omitted entries stay
+recorded. The project can hold up to 16 of these bounded observations.
+
+After the next local refresh an administrator can use `project.status` to
+check `bare_worktrees` and `project.bare_worktree_count`. Each record shows
+the actual store, current branch or detached head, commit, observation time
+and measured space. The storage totals count each shared store once. A store
+outside declared roots keeps its size unknown. No primary checkout, execution
+grant, removal permission or branch retirement record is created.
+
+Run `project.refresh` again with a fresh request key after resolving a terminal
+observation failure. A changed owner, replaced directory, broken lookup path
+or inconsistent Git pointer keeps the prior observation with an error and
+leaves current space unknown. The other copies can still refresh.
+
+## Refresh project inventory
+
 The Explorer opens saved inventory immediately and requests a fresh local and
 GitHub observation. A failed refresh leaves the last successful observation
 visible with its age and failure. Unknown space and remote preservation remain

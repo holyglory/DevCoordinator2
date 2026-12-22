@@ -139,6 +139,7 @@ fn native_shared_ancestor_claims_agree_with_storage_admission_and_preserve_real_
                             label: name.into(),
                             path: root.to_string_lossy().into_owned(),
                         }],
+                        bare_worktrees: vec![],
                         repositories: vec![project::RepositoryInput {
                             repository_id: r.repository_id.clone(),
                             name: name.into(),

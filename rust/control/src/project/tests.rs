@@ -6,6 +6,8 @@ use crate::{automation_test_support::Fixture, maintenance::Budget};
 use devcoordinator2_api::ClientKind;
 use std::{fs, process::Command, time::Duration};
 
+mod bare_worktrees;
+
 fn caller() -> Caller {
     Caller {
         via_edge: false,
@@ -81,6 +83,7 @@ fn configure(
                     path: f._temporary.path().to_string_lossy().into_owned(),
                 }],
                 repositories: sources,
+                bare_worktrees: vec![],
             },
             &caller(),
         )
@@ -831,6 +834,7 @@ fn persistent_products_group_explicit_sources_and_clones_and_preserve_missing_in
                     source("project-alpha", &["project-alpha", "physical-clone"]),
                     source("source-second", &["source-second"]),
                 ],
+                bare_worktrees: vec![],
             },
             &caller(),
         )
@@ -2037,6 +2041,7 @@ fn refreshing_facts_does_not_reject_or_overwrite_concurrent_intent_edits() {
             path: fixture._temporary.path().to_string_lossy().into_owned(),
         }],
         repositories: vec![source("project-alpha", &["project-alpha"])],
+        bare_worktrees: vec![],
     };
     let updated = service.configure(configured.clone(), &caller()).unwrap();
     assert_eq!(updated.project.revision, edited_revision + 1);

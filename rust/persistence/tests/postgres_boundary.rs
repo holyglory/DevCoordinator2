@@ -508,15 +508,22 @@ fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
         db.read::<_, Error, _>(|c| {
             c.query_row(
                 "SELECT (SELECT max(version) FROM dc2_schema_migrations),
-          to_regclass('public.storage_checkout_path_live') IS NOT NULL",
+          to_regclass('public.storage_checkout_path_live') IS NOT NULL,
+          to_regclass('public.project_bare_worktrees') IS NOT NULL",
                 [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
             )
         })
         .unwrap()
     };
     let before = snapshot(&database);
-    assert_eq!(installed(&database), (29, false));
+    assert_eq!(installed(&database), (29, false, false));
     let blocker = database.acquire(Lane::Write).unwrap();
     let held = blocker.unchecked_transaction().unwrap();
     held.execute_batch("LOCK TABLE storage_artifacts IN ROW EXCLUSIVE MODE")
@@ -524,11 +531,11 @@ fn checkout_path_upgrade_preserves_prior_artifacts_and_reopens() {
     let result = database.migrate();
     held.rollback().unwrap();
     assert!(matches!(result,Err(error) if error.is_timeout()));
-    assert_eq!(installed(&database), (29, false));
+    assert_eq!(installed(&database), (29, false, false));
     assert_eq!(snapshot(&database), before);
     database.migrate().unwrap();
     let migrated = installed(&database);
-    assert!(migrated.0 >= 30 && migrated.1);
+    assert!(migrated.0 >= 40 && migrated.1 && migrated.2);
     assert_eq!(snapshot(&database), before);
     let restarted = Persistence::connect(database.config()).unwrap();
     restarted.migrate().unwrap();

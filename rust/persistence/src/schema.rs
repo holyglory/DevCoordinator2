@@ -201,6 +201,11 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
         "telegram_replies",
         include_str!("../migrations/0039_telegram_replies.sql"),
     ),
+    (
+        40,
+        "project_bare_worktrees",
+        include_str!("../migrations/0040_project_bare_worktrees.sql"),
+    ),
 ];
 
 pub fn migrate(database: &Persistence) -> Result<()> {

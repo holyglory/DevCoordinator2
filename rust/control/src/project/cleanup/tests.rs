@@ -4924,6 +4924,7 @@ fn pure_refresh_keeps_loaded_cleanup_revisions_but_real_project_edits_invalidate
                     .to_string_lossy()
                     .into_owned(),
             }],
+            bare_worktrees: vec![],
             repositories: vec![api::RepositoryInput {
                 repository_id: registered.repository_id.clone(),
                 name: "Source".into(),

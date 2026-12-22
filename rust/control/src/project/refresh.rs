@@ -33,6 +33,7 @@ const CHECKOUT_BATCH: usize = 16;
 const CHECKOUT_SLICE: Duration = Duration::from_millis(500);
 const HEAD_CHANGED: &str = "checkout head changed during inspection";
 const ABSENT_FROM_GIT: &str = "checkout is absent from Git inventory";
+const BARE_STAGE: &str = "bare-store accounting";
 const PARTIAL_REFRESH: &str =
     "Source refresh incomplete. Retry project.refresh with a new request key";
 // The live index only narrows candidates. Recheck the complete owner and
@@ -147,6 +148,10 @@ struct RefreshCursor {
     failed_inventories: BTreeSet<usize>,
     #[serde(default)]
     retry_checkout: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bare_targets: Vec<String>,
+    #[serde(default)]
+    bare_index: usize,
     remote_source: usize,
     remote_cursor: Option<String>,
     #[serde(default)]
@@ -208,7 +213,7 @@ impl RefreshCursor {
             RefreshPhase::Inventory
         } else if self.retry_checkout.is_some() {
             RefreshPhase::Retry
-        } else if self.stage == "status" {
+        } else if self.stage == "status" || self.bare_index < self.bare_targets.len() {
             RefreshPhase::Checkouts
         } else if self.stage == "pull_requests" {
             RefreshPhase::GithubPullRequests
@@ -255,6 +260,9 @@ impl Pending {
                 _ if stage == "installer source inspection" => {
                     "Verify the private source with the installer and retain it"
                 }
+                _ if stage == BARE_STAGE => {
+                    "Check the bare store, checkout owner and original lookup path"
+                }
                 ErrorCode::PermissionDenied if stage.starts_with("GitHub") => "Check GitHub access",
                 ErrorCode::PermissionDenied => "Check owner access",
                 ErrorCode::ConfigurationConflict if error.message == HEAD_CHANGED => {
@@ -276,7 +284,8 @@ impl Pending {
         if progress.failures.len() < MAX_FAILURES {
             progress.failures.push(api::RefreshFailure {
                 repository_id: source.map(str::to_owned),
-                physical_repository_id: (!stage.starts_with("GitHub")).then(|| target.into()),
+                physical_repository_id: (!stage.starts_with("GitHub") && stage != BARE_STAGE)
+                    .then(|| target.into()),
                 worktree_id: checkout.map(str::to_owned),
                 stage: stage.into(),
                 reason: recovery.to_owned(),
@@ -456,6 +465,21 @@ impl ProjectService {
                     stage = "checkout status and storage";
                     return self.refresh_checkouts(&mut p, &physical, budget);
                 }
+            } else if let Some(id) = p.cursor.bare_targets.get(p.cursor.bare_index).cloned() {
+                if budget.exhausted() {
+                    return Ok(false);
+                }
+                // This observation has no repository identity. Continue other
+                // observations, keeping a failed member's last known facts.
+                if let Err(error) = super::bare_worktrees::refresh(
+                    &self.database,
+                    &p.project,
+                    &id,
+                    budget.remaining(),
+                ) {
+                    p.fail(None, "Linked checkout", None, BARE_STAGE, &error);
+                }
+                p.cursor.bare_index += 1;
             } else if p.remote {
                 stage = if p.cursor.stage == "pull_requests" {
                     "GitHub pull requests"
@@ -519,6 +543,7 @@ impl ProjectService {
             p.cursor.next_checkout_source();
         }
         let finished = p.cursor.physical >= p.physical.len()
+            && p.cursor.bare_index >= p.cursor.bare_targets.len()
             && (!p.remote || p.cursor.remote_source >= sources.len());
         let now = timestamp();
         p.cursor.checkpoint(finished, &now);
@@ -1656,8 +1681,12 @@ pub(super) fn admission_cursor(
     project: &str,
     physical: &[String],
     include_remote: bool,
+    bare_targets: Vec<String>,
 ) -> Result<String, DatabaseError> {
-    let mut cursor = RefreshCursor::default();
+    let mut cursor = RefreshCursor {
+        bare_targets,
+        ..RefreshCursor::default()
+    };
     cursor.progress.repositories_total = physical.len() as u32;
     if include_remote {
         let sources = c.prepare("SELECT s.repository_id,s.github_url FROM project_sources s WHERE s.project_id=$1 AND s.github_url IS NOT NULL AND EXISTS(SELECT 1 FROM project_repository_memberships m WHERE m.project_id=s.project_id AND m.repository_id=s.repository_id AND m.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) ORDER BY s.repository_id LIMIT 129")?.query_map(params![project,json(&physical)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<crate::database::Result<Vec<_>>>()?;
@@ -1826,6 +1855,35 @@ fn matching_heads(refs: &[LocalBranch], worktrees: &[Worktree]) -> Result<bool, 
             None => head.bytes().all(|b| b == b'0'),
         }
     }))
+}
+
+/// The bare record describes the store itself, never a primary checkout.
+/// Inspect only the two explicitly supplied names for this working copy.
+pub(super) fn bare_member(
+    bytes: &[u8],
+    path: &Path,
+    original: &Path,
+    common: &Path,
+) -> Option<(String, Option<String>)> {
+    let rows = parse_worktrees(bytes).ok()?;
+    let (store, copies) = rows.split_first()?;
+    if !store.bare
+        || Path::new(&store.path).canonicalize().ok()?.as_path() != common
+        || copies.iter().any(|row| row.bare)
+    {
+        return None;
+    }
+    let mut matches = copies
+        .iter()
+        .filter(|row| Path::new(&row.path) == path || Path::new(&row.path) == original);
+    let copy = matches.next()?;
+    if matches.next().is_some()
+        || copy.prunable
+        || copy.branch.as_ref().is_some_and(|s| s.len() > 512)
+    {
+        return None;
+    }
+    Some((copy.head.clone()?, copy.branch.clone()))
 }
 
 fn parse_worktrees(bytes: &[u8]) -> Result<Vec<Worktree>, ProtocolError> {

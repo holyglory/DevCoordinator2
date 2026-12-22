@@ -169,6 +169,37 @@ pub struct Configure {
     pub slug: String,
     pub roots: Vec<RootInput>,
     pub repositories: Vec<RepositoryInput>,
+    /// Explicit non-executing observations. Omission retains earlier entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bare_worktrees: Vec<BareWorktreeInput>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BareWorktreeInput {
+    /// Physical working copy under a configured project root.
+    pub path: String,
+    /// Earlier lookup path retained for existing consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+}
+
+/// A project accounting observation. This type carries no execution identity,
+/// cleanup permission, branch-retirement reference or synthetic main checkout.
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BareWorktree {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    pub git_common_dir: String,
+    pub head: String,
+    pub branch: Option<String>,
+    pub observed_at: String,
+    pub allocated_bytes: Option<u64>,
+    pub git_store_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,9 +342,14 @@ pub struct ProjectSummary {
     pub revision: u32,
     pub repository_count: u32,
     pub checkout_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bare_worktree_count: u32,
     pub branch_count: u32,
     pub local_bytes: Option<u64>,
     pub unmeasured_count: u32,
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,6 +362,8 @@ pub struct Status {
     pub repositories: Vec<Repository>,
     pub branches: Vec<Branch>,
     pub checkouts: Vec<Checkout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bare_worktrees: Vec<BareWorktree>,
     pub next_branch_cursor: Option<String>,
     pub next_checkout_cursor: Option<String>,
     pub storage: Storage,
