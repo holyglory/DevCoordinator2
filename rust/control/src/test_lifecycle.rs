@@ -2182,6 +2182,18 @@ impl TestLifecycle {
         &self,
         params: devcoordinator2_api::params::TestList,
     ) -> Result<TestList, ProtocolError> {
+        if params.worktree_id.as_ref().is_some_and(|id| {
+            params.repository_id.is_none()
+                || params.after_worktree_id.is_some()
+                || id.is_empty()
+                || id.len() > 128
+                || id.contains('\0')
+        }) {
+            return Err(ProtocolError::new(
+                ErrorCode::ParamsInvalid,
+                "use worktree_id with its exact repository_id and omit after_worktree_id",
+            ));
+        }
         let limit = usize::from(params.limit.unwrap_or(50));
         if !(1..=50).contains(&limit)
             || params
@@ -2202,7 +2214,9 @@ impl TestLifecycle {
             .inner
             .database
             .read(move |connection| {
-                let sql = if params.repository_id.is_some() {
+                let sql = if params.worktree_id.is_some() {
+                    "SELECT w.worktree_id,w.worktree_path,w.repository_id,r.display_name FROM worktrees w JOIN repositories r ON r.repository_id=w.repository_id WHERE r.archived_at IS NULL AND r.merged_into_repository_id IS NULL AND w.repository_id=$2 AND w.worktree_id=$1 LIMIT $3"
+                } else if params.repository_id.is_some() {
                     "SELECT w.worktree_id,w.worktree_path,w.repository_id,r.display_name FROM worktrees w JOIN repositories r ON r.repository_id=w.repository_id WHERE r.archived_at IS NULL AND w.repository_id=$2 AND w.worktree_id>$1 ORDER BY w.worktree_id LIMIT $3"
                 } else {
                     "SELECT w.worktree_id,w.worktree_path,w.repository_id,r.display_name FROM worktrees w JOIN repositories r ON r.repository_id=w.repository_id WHERE r.archived_at IS NULL AND w.worktree_id>$1 ORDER BY w.worktree_id LIMIT $2"
@@ -2216,11 +2230,11 @@ impl TestLifecycle {
                             row.get::<_, String>(3)?,
                         ))
                     };
-                let after = params.after_worktree_id.as_deref().unwrap_or("");
+                let position = params.worktree_id.as_deref().or(params.after_worktree_id.as_deref()).unwrap_or("");
                 let rows = if let Some(repository) = params.repository_id {
-                    statement.query_map(crate::database::params![after, repository, limit + 1], decode)?
+                    statement.query_map(crate::database::params![position, repository, limit + 1], decode)?
                 } else {
-                    statement.query_map(crate::database::params![after, limit + 1], decode)?
+                    statement.query_map(crate::database::params![position, limit + 1], decode)?
                 };
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })

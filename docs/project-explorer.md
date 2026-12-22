@@ -28,6 +28,41 @@ archived parent, and a missing or inaccessible parent leave the field null.
 Grouping never changes the repository that owns a worktree or grants access
 to another repository. Each operation still checks the caller's permissions.
 
+To select one worktree within a project, pass only the canonical source ID in
+`repository_ids` and add `worktree_scope` to `project.context`. Omit
+`include_worktrees` and the outer cursor. For example, a search can use
+
+```json
+{
+  "repository_ids": ["source-id"],
+  "worktree_scope": {
+    "project_id": "project-id",
+    "repository_id": "source-id",
+    "query": "feature"
+  }
+}
+```
+
+Only this request adds `worktree_page`. Its `worktrees` array contains up
+to 32 visible registrations in worktree ID order across the source and its
+explicitly adopted physical repositories. Each entry has the physical
+`repository_id`, `worktree_id`, effective `access_role`, `primary` and
+`branch_name`. A primary must match the source's recorded primary checkout
+and registered root. A branch label needs a matching local observation for
+the same physical checkout and head. Use the worktree ID when the label is
+null, including detached heads and registrations awaiting refresh. The
+selector excludes archived or merged repositories, conflicting parent
+claims, known missing checkouts and observations without a registration.
+No path, Git command or project refresh is needed to read the page.
+
+The optional `query` matches a literal substring of the branch label,
+physical repository ID or worktree ID, ignoring case. It accepts up to
+200 UTF-8 bytes. Continue with the same scope and query, passing the
+page's `next_worktree_id` as `worktree_scope.after_worktree_id` until the
+response cursor is null. For an exact lookup, pass `worktree_scope.worktree_id`
+without a query or cursor. Recheck that the returned physical repository
+matches the selection. An empty page means no visible matching registration.
+
 Join a `test.list` row or a managed `deployment.list` or `deployment.status`
 result by the exact pair of `repository_id` and `worktree_id`. The deployment
 keeps its original worktree when an explicit candidate supplies a generation.

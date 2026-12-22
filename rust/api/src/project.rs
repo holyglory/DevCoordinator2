@@ -609,6 +609,9 @@ pub struct Context {
     /// Continue a single requested repository using its last worktree ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_worktree_id: Option<String>,
+    /// Select visible registered worktrees of one project source instead of include_worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_scope: Option<WorktreeScope>,
 }
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -616,6 +619,42 @@ pub struct Memberships {
     pub memberships: Vec<Membership>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<RepositoryContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_page: Option<WorktreePage>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeScope {
+    pub project_id: String,
+    /// Canonical source, also the only entry in repository_ids.
+    pub repository_id: String,
+    /// Case-insensitive literal search over branch, physical repository and worktree IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_worktree_id: Option<String>,
+    /// Verify one selection. Omit query and after_worktree_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreePage {
+    pub worktrees: Vec<RegisteredWorktree>,
+    pub next_worktree_id: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredWorktree {
+    /// Physical owner of the registration and its access role.
+    pub repository_id: String,
+    pub worktree_id: String,
+    pub branch_name: Option<String>,
+    pub primary: bool,
+    pub access_role: crate::params::AccessRole,
 }
 
 /// Path-free registry facts. Grouping never transfers a grant or usage.

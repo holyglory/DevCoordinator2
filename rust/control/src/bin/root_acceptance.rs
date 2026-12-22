@@ -6899,9 +6899,51 @@ health = {{ tcp = true, timeout_seconds = 30 }}
                 .contains(world.repo.to_string_lossy().as_ref()),
         "viewer context lost the registered worktree or exposed its private path"
     );
+    let project = world.call(
+        "project.configure",
+        json!({
+            "expected_revision":0,"name":"Access","slug":"access",
+            "roots":[{"kind":"source","label":"Source","path":world.repo}],
+            "repositories":[{"name":"Source","repository_id":repository_id,
+                "physical_repository_ids":[repository_id]}]
+        }),
+    )?;
+    let scope = json!({"repository_ids":[repository_id],"worktree_scope":{
+        "project_id":data(&project)?["project"]["project_id"],
+        "repository_id":repository_id,"worktree_id":owner
+    }});
+    let verify_access = |identity: &str, role: &str| {
+        let response = edge_call("project.context", scope.clone(), identity)?;
+        let page = &data(&response)?["worktree_page"];
+        ensure!(
+            page["worktrees"]
+                == json!([{
+                    "repository_id":repository_id,"worktree_id":owner,
+                    "primary":true,"branch_name":null,"access_role":role
+                }])
+                && page["next_worktree_id"].is_null(),
+            "worktree selection changed the caller's role or exposed an unverified label"
+        );
+        Ok::<(), String>(())
+    };
+    verify_access("owner@example.test", "administrator")?;
+    verify_access("dev@example.test", "viewer")?;
+    let exact = json!({"repository_id":repository_id,"worktree_id":owner});
+    let selected = edge_call("test.list", exact.clone(), "owner@example.test")?;
+    let selected = data(&selected)?;
+    ensure!(
+        selected["runs"]
+            .as_array()
+            .is_some_and(|runs| runs.len() == 1)
+            && selected["runs"][0]["run_id"] == run["run_id"]
+            && selected["runs"][0]["worktree_id"] == owner
+            && selected["next_worktree_id"].is_null(),
+        "the selected worktree lost its exact test run"
+    );
     for (operation, params) in [
         ("repository.list", json!({"repository_id":repository_id})),
         ("test.list", json!({"repository_id":repository_id})),
+        ("test.list", exact.clone()),
         ("usage.repository", json!({"repository_id":repository_id})),
     ] {
         let denied = edge_call(operation, params, "dev@example.test")?;
@@ -6950,6 +6992,12 @@ health = {{ tcp = true, timeout_seconds = 30 }}
             "role": "operator",
         }),
     )?)?;
+    verify_access("dev@example.test", "operator")?;
+    let denied = edge_call("test.list", exact, "dev@example.test")?;
+    ensure!(
+        error_code(&denied) == Some("permission_denied"),
+        "operator access to the selected deployment exposed its test report"
+    );
     let stopped = edge_call(
         "deployment.stop",
         json!({"deployment_id": deployment_id}),
@@ -6960,6 +7008,11 @@ health = {{ tcp = true, timeout_seconds = 30 }}
         "operator could not stop deployment"
     );
     data(&world.call("user.remove", json!({"email": "dev@example.test"}))?)?;
+    let hidden = edge_call("project.context", scope, "dev@example.test")?;
+    ensure!(
+        error_code(&hidden) == Some("permission_denied"),
+        "revocation did not hide the selected worktree"
+    );
     let revoked = edge_call(
         "deployment.status",
         json!({"deployment_id": deployment_id}),

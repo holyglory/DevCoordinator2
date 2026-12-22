@@ -1768,6 +1768,7 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
             .list_current_page(devcoordinator2_api::params::TestList {
                 repository_id: None,
                 after_worktree_id: cursor,
+                worktree_id: None,
                 limit: Some(1),
             })
             .unwrap();
@@ -1800,6 +1801,7 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
             .list_current_page(devcoordinator2_api::params::TestList {
                 repository_id: Some(expected.repository_id.clone()),
                 after_worktree_id: None,
+                worktree_id: None,
                 limit: Some(1),
             })
             .unwrap();
@@ -1811,6 +1813,57 @@ fn current_run_pages_bound_large_reports_and_keep_every_worktree_discoverable() 
             assert_eq!(page.runs[0].worktree_id, expected.worktree_id);
             assert_eq!(page.runs[0].repository_id, expected.repository_id);
         }
+    }
+    let selected = &complete.runs[0];
+    let exact = |repository_id: &str, worktree_id: &str| {
+        world
+            .lifecycle
+            .list_current_page(devcoordinator2_api::params::TestList {
+                repository_id: Some(repository_id.to_owned()),
+                worktree_id: Some(worktree_id.to_owned()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    // A selected worktree may follow many registrations without a current run.
+    // A normal limit-one page would stop before the selected worktree.
+    world.database.transaction(|connection| {
+        connection.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at)
+            SELECT '000-'||i,$1,$2||'/absent-'||i,'t','t' FROM generate_series(1,1000) i",
+            devcoordinator2_control::database::params![selected.repository_id,world._temporary.path().to_string_lossy().to_string()])?;
+        Ok(())
+    }).unwrap();
+    let picked = exact(&selected.repository_id, &selected.worktree_id);
+    assert_eq!(picked.runs.len(), 1);
+    assert_eq!(picked.runs[0].worktree_id, selected.worktree_id);
+    assert_eq!(picked.runs[0].summary.run_id, selected.summary.run_id);
+    assert!(picked.next_worktree_id.is_none());
+    for absent in [
+        exact(&selected.repository_id, &sparse.worktree_id),
+        exact(&sparse.repository_id, &sparse.worktree_id),
+        exact(&selected.repository_id, "000-1"),
+        exact(&selected.repository_id, "unknown"),
+    ] {
+        assert!(absent.runs.is_empty() && absent.next_worktree_id.is_none());
+    }
+    for (repository, tree, after) in [
+        (None, "tree".to_string(), None),
+        (Some("repo"), String::new(), None),
+        (Some("repo"), "t".repeat(129), None),
+        (Some("repo"), "t\0invalid".to_string(), None),
+        (Some("repo"), "tree".to_string(), Some("after")),
+    ] {
+        let invalid = devcoordinator2_api::params::TestList {
+            repository_id: repository.map(str::to_string),
+            worktree_id: Some(tree),
+            after_worktree_id: after.map(str::to_string),
+            limit: None,
+        };
+        assert_eq!(
+            world.lifecycle.list_current_page(invalid).unwrap_err().code,
+            ErrorCode::ParamsInvalid
+        );
     }
     for invalid in [String::new(), "r".repeat(129), "r\0invalid".into()] {
         assert_eq!(
@@ -1863,6 +1916,7 @@ fn current_run_list_skips_worktrees_with_replaced_state_paths() {
         .list_current_page(devcoordinator2_api::params::TestList {
             repository_id: None,
             after_worktree_id: None,
+            worktree_id: None,
             limit: Some(50),
         })
         .expect("one stale worktree must not fail the global list");

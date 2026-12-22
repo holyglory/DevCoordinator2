@@ -1881,6 +1881,9 @@ pub struct TestList {
     /// Restrict the page to one exact registered repository ID.
     #[serde(default)]
     pub repository_id: Option<String>,
+    /// Read one exact worktree in repository_id. Omit after_worktree_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
     #[serde(default)]
     pub after_worktree_id: Option<String>,
     #[serde(default)]
