@@ -474,6 +474,60 @@ fn private_transfer_is_resume_safe_bound_to_sender_and_content_and_cannot_read_p
 }
 
 #[test]
+fn concurrent_private_files_share_the_last_slot_and_resume_with_the_same_key() {
+    let rt = runtime();
+    let f = Fixture::new(&rt);
+    let plane = f.start();
+    for key in ["one", "two"] {
+        f.call(&plane, UPLOAD, info(key, b"demo"));
+        f.call(
+            &plane,
+            CHUNK,
+            json!({"request_key":key,"offset":0,"base64":STANDARD.encode(b"demo")}),
+        );
+    }
+    // Hold each insert briefly after it checks capacity so two independent
+    // callers would both see one free slot without admission serialization.
+    f.change(&format!(
+        "INSERT INTO telegram_outbox(chat_id,text,created_at,attempts,next_attempt_at)
+         SELECT 77,'existing','2026-09-03T11:00:00Z',0,'2026-09-03T11:00:00Z'
+         FROM generate_series(1,{});
+         CREATE FUNCTION pause_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_sleep(0.35); RETURN NEW; END $$;
+         CREATE TRIGGER delay_queue BEFORE INSERT ON telegram_outbox FOR EACH ROW EXECUTE FUNCTION pause_insert()",
+        crate::telegram::OUTBOX_MAX_ROWS - 1
+    ));
+    let barrier = std::sync::Barrier::new(2);
+    let commit = |key| {
+        barrier.wait();
+        plane.execute(SEND, json!({"request_key":key,"chat_id":77}), &f.caller)
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| commit("one"));
+        let b = commit("two");
+        (a.join().unwrap(), b)
+    });
+    let (sent, retry, key) = if a.is_ok() {
+        (a, b, "two")
+    } else {
+        (b, a, "one")
+    };
+    assert_eq!(sent.unwrap()["state"], "queued");
+    assert_eq!(retry.unwrap_err().code, ErrorCode::Busy);
+    assert_eq!(f.status(&plane, key)["state"], "uploading");
+    assert_eq!(f.retained(), (2, 2, 1));
+    f.change(
+        "DROP TRIGGER delay_queue ON telegram_outbox;
+        DELETE FROM telegram_outbox WHERE message_id=(SELECT min(message_id) FROM telegram_outbox)",
+    );
+    assert_eq!(
+        f.call(&plane, SEND, json!({"request_key":key,"chat_id":77}))["state"],
+        "queued"
+    );
+    assert_eq!(f.retained(), (2, 2, 2));
+}
+
+#[test]
 fn recheck_private_owner_before_dispatch_and_resolve_expiry_eviction_and_uncertain_restart() {
     let rt = runtime();
     let f = Fixture::new(&rt);
