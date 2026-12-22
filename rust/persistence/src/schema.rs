@@ -203,8 +203,13 @@ pub const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
     (
         40,
+        "telegram_files",
+        include_str!("../migrations/0040_telegram_files.sql"),
+    ),
+    (
+        41,
         "project_bare_worktrees",
-        include_str!("../migrations/0040_project_bare_worktrees.sql"),
+        include_str!("../migrations/0041_project_bare_worktrees.sql"),
     ),
 ];
 

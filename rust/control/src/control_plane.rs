@@ -1052,13 +1052,10 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
                 self.persistent_agent.save_settings(settings, &actor)
             };
     AgentRuntimeStatusGet => self.persistent_agent.session();
-    AgentRuntimeTelegramSend => {
-                if !self.telegram.configured() || params.chat_id == 0 || params.text.trim().is_empty() || params.text.chars().count() > 4000 {
-                    return Err(ProtocolError::new(ErrorCode::ParamsInvalid, "A configured Telegram bot, destination and 1-4000 characters are required."));
-                }
-                self.telegram.enqueue_from(params.chat_id, &params.text,Some(caller))?;
-                Ok(devcoordinator2_api::EmptyParams {})
-            };
+    AgentRuntimeTelegramUpload => self.telegram.begin_upload(caller,params);
+    AgentRuntimeTelegramChunk => self.telegram.append_chunk(caller,params);
+    AgentRuntimeTelegramSend => self.telegram.send_agent_message(caller,params);
+    AgentRuntimeTelegramStatus => self.telegram.file_status(caller,params);
     AgentSettingsSave => {
                 let p: devcoordinator2_api::params::AgentSettingsSave = params;
                 if p.scope == devcoordinator2_api::agent_routing::Scope::Repository {
@@ -2701,6 +2698,7 @@ mod tests {
     use time::macros::datetime;
 
     mod messages;
+    mod telegram_files;
 
     fn config(root: &Path) -> Config {
         Config {

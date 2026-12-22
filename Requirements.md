@@ -398,6 +398,16 @@ not contradict them.
   acknowledged. Supply conversation context and actual forwarding receipts.
   Let the agent interpret the user's words and decide when and where to reply.
 
+- **REQ-ROUTING-06** (2026-12-22) Let a trusted local agent send an authorized
+  private file through the installation bot to a linked administrator. Support
+  ordinary images, audio, video, animations, voice and video messages,
+  stickers and arbitrary documents without a project profile or public URL.
+  Bind each upload to its exact destination and sender. Verify its contents,
+  recheck access on delivery and preserve a separate receipt across restart.
+  Distinguish Telegram acceptance with a message ID from pending, rejected
+  and uncertain delivery. Prevent accidental repeats. Keep ordinary text,
+  private reply routing and automatic three-option design albums available.
+
 ## Private project delivery (REQ-LOCAL-PROJECT)
 
 - **REQ-LOCAL-PROJECT-01** (2026-12-18) Let the registered owner verify an

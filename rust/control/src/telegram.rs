@@ -33,6 +33,8 @@ use crate::database::{Database, DatabaseError, Row, Transaction};
 use crate::platform::{Clock, HostClock, HostRandom, RandomSource};
 
 pub(crate) mod context;
+mod files;
+pub use files::TelegramFile;
 mod history;
 pub(crate) mod inbox;
 mod notifications;
@@ -126,6 +128,10 @@ pub trait TelegramHttp: Send + Sync + 'static {
         Box::pin(async { Err(TelegramHttpError::Unavailable) })
     }
 
+    fn send_file(&self, _file: TelegramFile, _timeout: StdDuration) -> TelegramHttpFuture<'_> {
+        Box::pin(async { Err(TelegramHttpError::Unavailable) })
+    }
+
     fn download<'a>(
         &'a self,
         _file_path: &'a str,
@@ -164,6 +170,7 @@ impl ReqwestTelegramHttp {
         reqwest::Url::parse(&file_base).map_err(|_| TelegramHttpError::Unavailable)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| TelegramHttpError::Unavailable)?;
         Ok(Self {
@@ -187,6 +194,9 @@ impl ReqwestTelegramHttp {
             .send()
             .await
             .map_err(|_| TelegramHttpError::Unavailable)?;
+        if response.status().is_server_error() {
+            return Err(TelegramHttpError::Unavailable);
+        }
         if !response.status().is_success() {
             return Err(TelegramHttpError::Rejected);
         }
@@ -220,6 +230,13 @@ impl ReqwestTelegramHttp {
 }
 
 impl TelegramHttp for ReqwestTelegramHttp {
+    fn send_file(&self, file: TelegramFile, timeout: StdDuration) -> TelegramHttpFuture<'_> {
+        Box::pin(async move {
+            let (method, form) = file.form()?;
+            let endpoint = format!("{}/{method}", self.authenticated_base);
+            Self::request(self.client.post(endpoint).timeout(timeout).multipart(form)).await
+        })
+    }
     fn call<'a>(
         &'a self,
         method: TelegramMethod,
@@ -451,6 +468,17 @@ pub struct AgentMedia {
     _directory: Option<tempfile::TempDir>,
 }
 
+/// Serialize only the short outbox admission step. A concurrent file and
+/// text producer must observe each other's use of the shared row budget.
+fn lock_outbox_admission(tx: &Transaction<'_>) -> Result<(), DatabaseError> {
+    tx.query_row(
+        "SELECT pg_advisory_xact_lock(29162844963183799)",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
 fn queue_text(
     tx: &Transaction<'_>,
     chat_id: i64,
@@ -458,6 +486,7 @@ fn queue_text(
     now: &str,
 ) -> Result<i64, DatabaseError> {
     let bounded = text.chars().take(MESSAGE_MAX_CHARS).collect::<String>();
+    lock_outbox_admission(tx)?;
     let id = tx.query_row(
         "INSERT INTO telegram_outbox(chat_id,text,created_at,attempts,next_attempt_at) VALUES($1,$2,$3,0,$3) RETURNING message_id",
         crate::database::params![chat_id, bounded, now], |row| row.get(0))?;
@@ -1369,6 +1398,7 @@ impl TelegramService {
                     .inner
                     .database
                     .transaction(|transaction| {
+                        files::expire(transaction, &now, &cutoff)?;
                         transaction.execute(
                             "DELETE FROM telegram_outbox WHERE created_at<$1 OR attempts>=$2",
                             crate::database::params![cutoff, OUTBOX_MAX_ATTEMPTS],
@@ -1389,7 +1419,7 @@ impl TelegramService {
                         let mut statement = connection.prepare(
                     "SELECT o.message_id,o.chat_id,o.text,o.attempts,a.pending_outbox_id IS NOT NULL,
                          EXISTS (SELECT 1 FROM telegram_sketch_reply_routes r WHERE r.outbox_id=o.message_id),
-                         o.subscriber_bindings IS NOT NULL
+                         o.subscriber_bindings IS NOT NULL, o.file_transfer_id
                      FROM telegram_outbox o LEFT JOIN telegram_sketch_albums a ON a.pending_outbox_id=o.message_id
                      WHERE o.notification_id IS NULL AND (o.subscriber_bindings IS NULL OR o.agent_approved)
                      AND o.next_attempt_at<=$1 ORDER BY o.message_id LIMIT $2",
@@ -1404,6 +1434,7 @@ impl TelegramService {
                                     sketch_album: row.get(4)?,
                                     sketch_reply: row.get(5)?,
                                     subscriber: row.get(6)?,
+                                    file_transfer: row.get(7)?,
                                 })
                             })?
                             .collect::<Result<Vec<_>, _>>()?)
@@ -1417,6 +1448,15 @@ impl TelegramService {
         };
         let mut delivered = 0u32;
         for row in rows {
+            if let Some(id) = row.file_transfer {
+                if self
+                    .deliver_file(id, &row, http.as_ref(), timeout, direct)
+                    .await?
+                {
+                    delivered = delivered.saturating_add(1);
+                }
+                continue;
+            }
             let result = if row.sketch_album {
                 let Some(result) = self
                     .send_sketch_album(&row, http.as_ref(), timeout, direct)
@@ -1629,6 +1669,7 @@ struct OutboxRow {
     sketch_album: bool,
     sketch_reply: bool,
     subscriber: bool,
+    file_transfer: Option<i64>,
 }
 
 fn read_private_token(path: &Path) -> Option<String> {

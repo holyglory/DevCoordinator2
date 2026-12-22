@@ -69,6 +69,18 @@ enum Command {
         #[arg(long)]
         profile: PathBuf,
     },
+    /// Upload one local file for private Telegram delivery and print its receipt.
+    ///
+    /// Provide a private JSON object with chat_id, request_key and path. Optional
+    /// fields are filename, caption and kind. Use kind "document" for arbitrary
+    /// bytes. Otherwise media type follows the outgoing name and file size.
+    /// Repeat with identical inputs to resume an interrupted upload. Check
+    /// agent.runtime.telegram.status with the same request_key for delivery.
+    TelegramSendFile {
+        /// Read private JSON from a regular file or use - for standard input.
+        #[arg(long, value_name = "FILE")]
+        params_file: PathBuf,
+    },
     /// Read or reply through this Telegram agent turn. Use --params-file - for private JSON on stdin.
     AgentInbox {
         /// JSON object. Defaults to an unread inbox query.
@@ -155,6 +167,9 @@ pub enum Invocation {
     Daemon,
     Mcp,
     AgentHubRegisterPrivate(PathBuf),
+    TelegramSendFile {
+        params_file: PathBuf,
+    },
     AgentInbox(Value),
     PreflightProject(String),
     ObserveProject {
@@ -239,6 +254,9 @@ impl Cli {
             Command::Mcp => Invocation::Mcp,
             Command::AgentHubRegisterPrivate { profile } => {
                 Invocation::AgentHubRegisterPrivate(profile)
+            }
+            Command::TelegramSendFile { params_file } => {
+                Invocation::TelegramSendFile { params_file }
             }
             Command::AgentInbox {
                 params,

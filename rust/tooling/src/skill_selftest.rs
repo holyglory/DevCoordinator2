@@ -204,6 +204,13 @@ pub fn validate_dev_coordinator_contract(
             "active_revision",
             "pending_apply",
             "plan.overview",
+            "telegram-send-file",
+            "agent.runtime.telegram.upload",
+            "agent.runtime.telegram.chunk",
+            "agent.runtime.telegram.send",
+            "agent.runtime.telegram.status",
+            "request_key",
+            "unconfirmed",
             "agent.message.poll",
             "agent.message.claim",
             "agent.message.ack",
@@ -283,6 +290,11 @@ pub fn validate_dev_coordinator_contract(
             "DEVCOORDINATOR_CHECK_NAME",
         ],
         "retained artifact help",
+    )?;
+    require_tokens(
+        lookup(&["telegram-send-file"])?,
+        &["--params-file"],
+        "private Telegram upload help",
     )?;
     require_tokens(
         lookup(&["local-project", "observe"])?,
@@ -476,6 +488,26 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             &["lease_id"],
             &["lease_id", "artifact_ids", "expires_at_ms"],
         ),
+        "agent.runtime.telegram.upload" => (
+            &[
+                "chat_id",
+                "request_key",
+                "filename",
+                "kind",
+                "bytes",
+                "sha256",
+                "caption",
+            ],
+            &["request_key", "received", "state"],
+        ),
+        "agent.runtime.telegram.chunk" => {
+            (&["request_key", "offset", "base64"], &["received", "state"])
+        }
+        "agent.runtime.telegram.send" => (&["chat_id", "request_key", "text"], &[]),
+        "agent.runtime.telegram.status" => (
+            &["request_key"],
+            &["request_key", "state", "message_id", "reason"],
+        ),
         "agent.message.poll" => (
             &["repository_id", "limit", "after_id"],
             &["messages", "has_more"],
@@ -503,6 +535,51 @@ fn check_recovery_schema(name: &str, observed: &Value) -> Result<(), String> {
             if observed[schema]["properties"].get(*field).is_none() {
                 return Err(format!("{name} is missing {schema} field {field}"));
             }
+        }
+    }
+    if name == "agent.runtime.telegram.upload" {
+        let input = &observed["inputSchema"];
+        let kinds = &input["$defs"]["TelegramKind"]["enum"];
+        if ["url", "path", "file_id"]
+            .iter()
+            .any(|field| input["properties"].get(*field).is_some())
+            || !kinds.as_array().is_some_and(|options| {
+                [
+                    "photo",
+                    "audio",
+                    "video",
+                    "voice",
+                    "video_note",
+                    "animation",
+                    "sticker",
+                    "document",
+                ]
+                .iter()
+                .all(|kind| options.iter().any(|v| v == kind))
+            })
+        {
+            return Err(
+                "The private upload must accept verified local bytes for all media kinds".into(),
+            );
+        }
+    }
+    if name == "agent.runtime.telegram.status" {
+        let states = &observed["outputSchema"]["$defs"]["TelegramState"]["enum"];
+        if !states.as_array().is_some_and(|options| {
+            [
+                "uploading",
+                "queued",
+                "sending",
+                "accepted",
+                "failed",
+                "unconfirmed",
+            ]
+            .iter()
+            .all(|state| options.iter().any(|v| v == state))
+        }) {
+            return Err(
+                "The private receipt must distinguish pending and uncertain delivery".into(),
+            );
         }
     }
     if name == "release.deliver_evidence" {
@@ -709,6 +786,10 @@ const RECOVERY_OPERATIONS: &[&str] = &[
     "storage.job.status",
     "storage.lease.set",
     "storage.lease.release",
+    "agent.runtime.telegram.upload",
+    "agent.runtime.telegram.chunk",
+    "agent.runtime.telegram.send",
+    "agent.runtime.telegram.status",
     "agent.message.poll",
     "agent.message.claim",
     "agent.message.ack",
@@ -730,6 +811,7 @@ pub fn dev_coordinator(source_root: &Path, control_binary: &Path) -> Result<Valu
         vec!["operations"],
         vec!["schema"],
         vec!["materialize"],
+        vec!["telegram-send-file"],
         vec!["local-project", "observe"],
         vec!["local-project", "deliver"],
     ];
@@ -844,6 +926,7 @@ mod tests {
             ),
             (vec!["operations"], "Usage: operations --prefix".to_owned()),
             (vec!["schema"], "Usage: schema OPERATION".to_owned()),
+            (vec!["telegram-send-file"], "--params-file".to_owned()),
             (
                 vec!["materialize"],
                 "--run-id --check --destination DEVCOORDINATOR_RUN_ID DEVCOORDINATOR_CHECK_NAME"
@@ -913,6 +996,10 @@ mod tests {
                 "test.capacity.preview" => ("outputSchema", "binding_digest"),
                 "test.capacity.get" => ("outputSchema", "remote"),
                 "test.status" => ("outputSchema", "checks"),
+                "agent.runtime.telegram.upload" => ("inputSchema", "sha256"),
+                "agent.runtime.telegram.chunk" => ("inputSchema", "offset"),
+                "agent.runtime.telegram.send" => ("inputSchema", "request_key"),
+                "agent.runtime.telegram.status" => ("outputSchema", "message_id"),
                 "agent.message.poll" => ("inputSchema", "after_id"),
                 "agent.message.claim" | "agent.message.ack" => ("inputSchema", "message_id"),
                 "project.checkout.remove.job" => ("outputSchema", "targets"),

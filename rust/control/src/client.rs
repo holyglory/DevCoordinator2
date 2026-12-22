@@ -15,6 +15,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 pub mod private_registration;
 mod start;
+pub mod telegram;
 
 pub async fn call(
     socket_path: &Path,

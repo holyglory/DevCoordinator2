@@ -112,6 +112,20 @@ async fn main() -> ExitCode {
         {
             return client::private_registration::Outcome::NotSent.report();
         }
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|arg| arg == "telegram-send-file") =>
+        {
+            return local_error(
+                OutputFormat::Json,
+                ErrorCode::ParamsInvalid,
+                "Use telegram-send-file --params-file - with private JSON on stdin or supply a regular parameters file.",
+                "",
+                2,
+            );
+        }
         Err(error) => error.exit(),
     };
     if !cli.uses_private_channel() {
@@ -149,6 +163,22 @@ async fn main() -> ExitCode {
     match invocation {
         Invocation::AgentHubRegisterPrivate(profile) => {
             client::private_registration::register(&profile).await
+        }
+        Invocation::TelegramSendFile { params_file } => {
+            let Ok(config) = Config::load() else {
+                return configuration_error(format, "Telegram file delivery is unavailable");
+            };
+            match client::telegram::send_file(&config.socket_path, &params_file, context).await {
+                Ok((receipt, unsuccessful)) => {
+                    let code = render_response(receipt, format, Some("telegram-send-file"));
+                    if unsuccessful && code == ExitCode::SUCCESS {
+                        ExitCode::FAILURE
+                    } else {
+                        code
+                    }
+                }
+                Err(error) => local_error(format, error.code, &error.message, "", 2),
+            }
         }
         Invocation::AgentInbox(value) => {
             match devcoordinator2_control::agent_runtime::channel::request(value).await {
@@ -536,12 +566,22 @@ async fn run_daemon(config: &Config) -> ExitCode {
     let periodic = devcoordinator2_control::maintenance::jobs::periodic(&plane);
     let periodic_scheduler = scheduler.clone();
     let recovery_plane = plane.clone();
+    let delivery_recovery = plane.telegram().clone();
     let maintenance_fence = installation_fence.clone();
     let maintenance_shutdown = shutdown_rx.clone();
     services.spawn(async move {
         let mut shutdown = maintenance_shutdown;
         if !wait_for_activation(&maintenance_fence, &mut shutdown).await {
             return ("maintenance scheduler", Ok(()));
+        }
+        let interrupted = tokio::task::spawn_blocking(move || {
+            devcoordinator2_control::database::maintenance_context(|| {
+                delivery_recovery.recover_file_deliveries()
+            })
+        })
+        .await;
+        if !matches!(interrupted, Ok(Ok(()))) {
+            tracing::error!("Telegram recovery deferred to the next delivery scan");
         }
         if recovery_deferred {
             let recovery = tokio::task::spawn_blocking(move || {
