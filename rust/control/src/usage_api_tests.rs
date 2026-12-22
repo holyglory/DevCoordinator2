@@ -1434,6 +1434,334 @@ fn headline_negotiation_falls_back_to_strict_rich_for_older_producers() {
 }
 
 #[test]
+fn selected_checkout_mapping_requires_valid_root_and_selected_identities() {
+    use crate::usage_api_fixture::Peer;
+    for (at_root, version, key) in [
+        (true, 2, json!("checkout_a")),
+        (true, 1, json!("/private/path")),
+        (true, 1, Value::Null),
+        (false, 1, Value::Null),
+        (false, 2, json!("checkout_b")),
+        (false, 1, json!("/private/path")),
+        (false, 1, json!("checkout_a")),
+        (false, 1, json!("")),
+        (false, 1, json!(42)),
+    ] {
+        // A missing root key is permitted when only the linked copy is
+        // selected. The root must still prove the shared repository.
+        let valid = at_root && version == 1 && key.is_null();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut cap = capability();
+        cap["worktreeAttributionVersion"] = json!(1);
+        let registered = root.to_path_buf();
+        let peer = Peer::with_identity_response(
+            root,
+            &root.join("home"),
+            Some(cap),
+            Vec::new(),
+            || true,
+            move |path| {
+                let primary = path == registered;
+                let default_key = if primary { "checkout_a" } else { "checkout_b" };
+                let mut reply = json!({"contractVersion":1,"formatVersion":3,"source":"usage-v2",
+                    "repositoryId":KEY,"worktreeAttributionVersion":1,"worktreeKey":default_key});
+                if primary == at_root {
+                    reply["worktreeAttributionVersion"] = json!(version);
+                    reply["worktreeKey"] = key.clone();
+                }
+                Ok(reply)
+            },
+            |_| panic!("identity checks must not read measurements"),
+        );
+        let paths = [root.join("copy")];
+        let result = checkout_identities(&peer.source, root, &paths, Instant::now() + API_BUDGET);
+        if valid {
+            assert_eq!(result.unwrap(), (KEY.into(), vec!["checkout_b".into()]));
+        } else {
+            assert_eq!(result.unwrap_err(), "worktree_mapping_unavailable");
+        }
+        let expected = if at_root && !valid { 2 } else { 3 };
+        assert_eq!(peer.requests.lock().unwrap().len(), expected);
+    }
+}
+
+#[test]
+fn selected_checkout_mapping_uses_one_bounded_connection_for_a_full_set() {
+    use crate::usage_api_fixture::Peer;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut cap = capability();
+    cap["worktreeAttributionVersion"] = json!(1);
+    let mut identities = (1..=1024)
+        .map(|index| {
+            (
+                root.join(format!("copy-{index}")),
+                format!("private_{index:04}"),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let paths = identities.keys().cloned().collect::<Vec<_>>();
+    identities.insert(root.to_owned(), "primary".to_owned());
+    let peer = Peer::with_identity_response(
+        root,
+        &root.join("home"),
+        Some(cap),
+        Vec::new(),
+        || true,
+        move |path| {
+            let key = &identities[path];
+            // Both lookups fit one foreground wait individually. Together
+            // they cross it, well inside the shared background deadline.
+            if matches!(key.as_str(), "primary" | "private_0001") {
+                std::thread::sleep(API_BUDGET / 2);
+            }
+            Ok(
+                json!({"contractVersion":1,"formatVersion":3,"source":"usage-v2",
+                "repositoryId":KEY,"worktreeAttributionVersion":1,"worktreeKey":key}),
+            )
+        },
+        |_| panic!("identity checks must not read measurements"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (repository, keys) = checkout_identities(&peer.source, root, &paths, deadline).unwrap();
+    assert_eq!(repository, KEY);
+    assert_eq!(keys.len(), 1024);
+    assert_eq!(keys[0], "private_0001");
+    assert_eq!(keys[1023], "private_1024");
+    assert_eq!(peer.requests.lock().unwrap().len(), 1026);
+}
+
+#[test]
+fn checkout_filters_require_exact_echoes_on_both_projections() {
+    use crate::usage_api_fixture::{Peer, headline_response};
+    let mut cap = capability();
+    cap["supportsTokenHeadlines"] = json!(true);
+    cap["worktreeAttributionVersion"] = json!(1);
+    for mode in [
+        "valid",
+        "other_key",
+        "assigned_total",
+        "partial",
+        "duplicate",
+        "omitted",
+        "unassigned",
+        "version",
+        "repository",
+        "coverage",
+        "foreign_row",
+        "unknown",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let peer = Peer::with_capability(
+            directory.path(),
+            &directory.path().join("home"),
+            Some(cap.clone()),
+            move |params| {
+                let rich = params["includeReview"] == true;
+                let mut value = if rich {
+                    response(params, 20, 135)
+                } else {
+                    headline_response(params, 20)
+                };
+                let report = &mut value["report"];
+                report["worktreeAttributionVersion"] = json!(1);
+                report["filters"] = json!({"repositoryId":KEY,"worktreeKeys":["exact_a"],"includeUnassigned":false});
+                if rich {
+                    report["worktreeCoverage"] = json!({
+                        "assignedOperationCount":2,"unassignedOperationCount":0,
+                        "assignedTokenObservationCount":2,"unassignedTokenObservationCount":0
+                    });
+                    report["worktrees"] = json!([{
+                        "worktreeKey":"exact_a","repositoryKey":KEY,"operationCount":2,"modelRequestCount":2,
+                        "label":"fixture-private","toolCount":0,"totalTokens":135,"unknownTokenObservations":0
+                    }]);
+                } else {
+                    report["coverage"]["worktrees"] = json!("deferred");
+                }
+                match mode {
+                    "assigned_total" => {
+                        // All assigned checkouts. Counts and filters agree,
+                        // but the complete rows sum to 120, not 135.
+                        report["filters"]["worktreeKeys"] = Value::Null;
+                        if rich {
+                            report["worktrees"][0]["totalTokens"] = json!(120);
+                        }
+                    }
+                    "partial" => {
+                        if rich {
+                            report["worktrees"][0]["totalTokens"] = Value::Null;
+                            report["worktrees"][0]["unknownTokenObservations"] = json!(1);
+                        }
+                        report["providerTokens"][0]["observationCount"] = json!(2);
+                        report["providerTokens"][0]["unknownObservations"] = json!(1);
+                        report["providerTokens"][0]["exactTokens"] = Value::Null;
+                        report["coverage"]["state"] = json!("partial");
+                        report["coverage"]["hasGaps"] = json!(true);
+                    }
+                    "other_key" => report["filters"]["worktreeKeys"] = json!(["other"]),
+                    "duplicate" => {
+                        report["filters"]["worktreeKeys"] = json!(["exact_a", "exact_a"])
+                    }
+                    "omitted" => {
+                        report["filters"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("worktreeKeys");
+                    }
+                    "unassigned" => report["filters"]["includeUnassigned"] = json!(true),
+                    "version" => report["worktreeAttributionVersion"] = json!(2),
+                    "repository" => report["filters"]["repositoryId"] = json!("foreign"),
+                    "coverage" if rich => {
+                        report["worktreeCoverage"]["unassignedTokenObservationCount"] = json!(1)
+                    }
+                    "coverage" => report["coverage"]["worktrees"] = json!("complete"),
+                    "foreign_row" if rich => {
+                        report["worktrees"][0]["repositoryKey"] = json!("foreign")
+                    }
+                    "foreign_row" => report["worktreeCoverage"] = json!({}),
+                    "unknown" => {
+                        if rich {
+                            report["worktrees"][0]["totalTokens"] = Value::Null;
+                            report["worktrees"][0]["unknownTokenObservations"] = json!(2);
+                        }
+                        let total = &mut report["providerTokens"][0];
+                        total["measuredTokens"] = json!(0);
+                        total["unknownObservations"] = total["observationCount"].clone();
+                        total["exactTokens"] = Value::Null;
+                    }
+                    "valid" => {
+                        let adjustment = report["providerTokens"]
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|t| t["category"] == "input_tokens")
+                            .unwrap();
+                        adjustment["measuredTokens"] = json!(-4);
+                        adjustment["exactTokens"] = json!(-4);
+                    }
+                    _ => unreachable!(),
+                }
+                value
+            },
+        );
+        let api = CollectorApi::default();
+        let keys = vec!["exact_a".to_owned()];
+        let selection = (mode != "assigned_total").then_some(keys.as_slice());
+        for rich in [true, false] {
+            let deadline = Instant::now() + API_BUDGET;
+            let read = if rich {
+                api.summary(&peer.source, Some(KEY), selection, false, 10, 20, deadline)
+            } else {
+                api.summary_headline(&peer.source, Some(KEY), selection, false, 10, 20, deadline)
+            };
+            if matches!(mode, "valid" | "unknown" | "partial")
+                || (!rich && mode == "assigned_total")
+            {
+                let summary = read.unwrap();
+                summary.require_worktree_attribution().unwrap();
+                let projection =
+                    summary.source_report(Some(KEY), TokenBuckets::Aggregate, selection, false);
+                assert_eq!(
+                    projection.tokens.contains_key("total_tokens"),
+                    mode != "unknown"
+                );
+                if mode == "valid" {
+                    assert_eq!(projection.tokens["input_tokens"], -4);
+                }
+            } else {
+                assert_eq!(
+                    read.err().as_deref(),
+                    Some("worktree_attribution_unavailable"),
+                    "{mode} rich={rich}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn checkout_capability_preserves_global_and_historical_only_measurements() {
+    use crate::usage_api_fixture::{Peer, headline_response};
+    let mut cap = capability();
+    cap["methods"] = json!([
+        "localUsage/summary",
+        "localUsage/repositoryIdentity",
+        "localUsage/bindingTransition",
+        "localUsage/bindingStatus"
+    ]);
+    cap["supportsTokenHeadlines"] = json!(true);
+    cap["worktreeAttributionVersion"] = json!(1);
+    let directory = tempfile::tempdir().unwrap();
+    let peer = Peer::with_capability(
+        directory.path(),
+        &directory.path().join("home"),
+        Some(cap),
+        |params| {
+            let rich = params["includeReview"] == true;
+            let repository = params["repositoryKey"].as_str();
+            let mut value = if rich {
+                response(params, 20, 135)
+            } else {
+                headline_response(params, 20)
+            };
+            let report = &mut value["report"];
+            report["worktreeAttributionVersion"] = json!(1);
+            report["filters"] = json!({"repositoryId":repository,"threadId":null,"accountId":null,
+                "worktreeKeys":params["worktreeKeys"],"includeUnassigned":true});
+            if repository.is_none() {
+                report["scope"] = json!({"type":"all","id":null});
+                for token in report["providerTokens"].as_array_mut().unwrap() {
+                    token["repositoryBucket"] = json!("all");
+                }
+            }
+            if rich && repository.is_some() {
+                report["worktrees"] = json!([]);
+                report["worktreeCoverage"] = json!({"assignedOperationCount":0,
+                    "unassignedOperationCount":2,"assignedTokenObservationCount":0,"unassignedTokenObservationCount":2});
+            } else {
+                report["worktrees"] = Value::Null;
+                report["worktreeCoverage"] = Value::Null;
+                report["coverage"]["worktrees"] = json!("deferred");
+            }
+            value
+        },
+    );
+    let api = CollectorApi::default();
+    for (repository, keys) in [(None, None), (Some(KEY), Some([].as_slice()))] {
+        let rich = api
+            .summary(
+                &peer.source,
+                repository,
+                keys,
+                true,
+                10,
+                20,
+                Instant::now() + API_BUDGET,
+            )
+            .unwrap();
+        let compact = api
+            .summary_headline(
+                &peer.source,
+                repository,
+                keys,
+                true,
+                10,
+                20,
+                Instant::now() + API_BUDGET,
+            )
+            .unwrap();
+        for (summary, total) in [(rich, 135), (compact, 120)] {
+            if keys.is_some() {
+                summary.require_worktree_attribution().unwrap();
+            }
+            let projected = summary.source_report(repository, TokenBuckets::Aggregate, keys, true);
+            assert_eq!(projected.tokens["total_tokens"], total);
+        }
+    }
+}
+
+#[test]
 fn headline_parser_rejects_rich_deferred_and_wrong_scope_or_provenance_confusion() {
     use crate::usage_api_fixture::{Peer, headline_response};
     let mut cap = capability();
@@ -2656,6 +2984,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         "duplicate",
         "unsupported",
         "filtered",
+        "filtered_valid_headline",
         "filtered_invalid_contract",
         "filtered_coverageState",
         "filtered_coverage_state",
@@ -2669,6 +2998,9 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         let prime = AtomicBool::new(stale);
         let mut cap = capability();
         cap["supportsTokenHeadlines"] = json!(mode != "unsupported");
+        if filtered {
+            cap["worktreeAttributionVersion"] = json!(1);
+        }
         let clock = Arc::new(AtomicU64::new(START + WEEK));
         let source_clock = clock.clone();
         let peer = Peer::with_reply_mode(
@@ -2679,7 +3011,11 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             move |params| {
                 if params["includeReview"] == true {
                     if prime.swap(false, Ordering::SeqCst) {
-                        return json!({"id":2,"result":response(params, START + WEEK, 135)});
+                        let mut value = response(params, START + WEEK, 135);
+                        value["report"]["worktreeAttributionVersion"] = json!(1);
+                        value["report"]["filters"] = json!({"repositoryId":KEY,"worktreeKeys":null,"includeUnassigned":false});
+                        value["report"]["coverage"]["state"] = json!("unavailable");
+                        return json!({"id":2,"result":value});
                     }
                     if stale {
                         return json!({"id":2,"error":{"code":-32602,"message":"private-source-detail"}});
@@ -2688,7 +3024,9 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
                     if mode == "filtered_invalid_contract" {
                         return json!({"id":2,"result":{"private":"private-source-detail"}});
                     }
-                    if let Some(field) = mode.strip_prefix("filtered_") {
+                    if let Some(field) = mode.strip_prefix("filtered_")
+                        && field != "valid_headline"
+                    {
                         let mut value = response(params, START + WEEK, 135);
                         value["report"]["worktreeCoverage"] = json!({
                             "assignedOperationCount":2,"unassignedOperationCount":0,
@@ -2706,6 +3044,12 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
                     return json!({"id":2,"error":{"code":-32603,"message":"private-source-message","data":"private-source-detail"}});
                 }
                 let mut value = headline_response(params, START + WEEK);
+                if mode == "filtered_valid_headline" {
+                    value["report"]["worktreeAttributionVersion"] = json!(1);
+                    value["report"]["filters"] =
+                        json!({"repositoryId":KEY,"worktreeKeys":null,"includeUnassigned":false});
+                    value["report"]["coverage"]["worktrees"] = json!("deferred");
+                }
                 if matches!(mode, "old_empty" | "old_prefix") {
                     value["snapshot"]["watermarkAtMs"] = json!(START);
                     value["snapshot"]["updatedAtMs"] = json!(START);
@@ -2783,12 +3127,13 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         );
         assert!(service.wait_for_collector_refresh(Instant::now() + Duration::from_secs(2)));
         let coverage = &report.coverage;
-        assert!(
-            !report
+        assert_eq!(
+            report
                 .worktree_scope
                 .as_ref()
                 .unwrap()
                 .attribution_available,
+            mode == "filtered_valid_headline",
             "{mode}"
         );
         let expected = match mode {
@@ -2812,7 +3157,7 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
         );
         let wire = serde_json::to_value(&report).unwrap();
         assert!(!wire.to_string().contains("private-source"));
-        if mode == "measured" {
+        if matches!(mode, "measured" | "filtered_valid_headline") {
             assert_eq!(report.totals.total_tokens, Some(120));
             assert_eq!(report.totals.input_tokens, Some(100));
             assert_eq!(report.totals.model_requests, None);
@@ -2866,7 +3211,9 @@ fn usage_repository_keeps_only_measured_headlines_when_detail_fails() {
             .collect::<Vec<_>>();
         assert_eq!(
             summaries.len(),
-            if mode == "unsupported" || (filtered && !stale) {
+            if mode == "unsupported"
+                || (filtered && !stale && !matches!(mode, "filtered" | "filtered_valid_headline"))
+            {
                 1
             } else {
                 2

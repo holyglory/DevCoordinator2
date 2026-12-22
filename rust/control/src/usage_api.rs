@@ -78,7 +78,7 @@ struct ConfirmedLink {
     key: String,
     checked: Instant,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SocketIdentity {
     device: u64,
     inode: u64,
@@ -372,12 +372,13 @@ fn query_key(
     start: u64,
     end: u64,
 ) -> String {
+    let producer = (worktree_keys.is_some() || !include_unassigned)
+        .then(|| source.api_socket.as_deref().and_then(socket_identity));
     format!(
-        "{}:{:?}:{}:{:?}:{include_unassigned}:{start}:{end}",
+        "{}:{:?}:{}:{worktree_keys:?}:{include_unassigned}:{start}:{end}:{producer:?}",
         source.uid,
         source.api_socket,
         repository.unwrap_or("all"),
-        worktree_keys,
     )
 }
 
@@ -606,7 +607,8 @@ impl HeadlineSummary {
                 operations_by_activity: None,
                 measured_execution_interval_sum_ms: None,
                 cost: None,
-                worktrees: Vec::new(),
+                worktree_attribution: false,
+                worktrees: None,
                 worktree_coverage: None,
             },
             review: None,
@@ -661,51 +663,135 @@ pub(super) struct Report {
     pub measured_execution_interval_sum_ms: Option<u64>,
     #[serde(default)]
     pub cost: Option<SourceCost>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub worktrees: Vec<WorktreeSummary>,
-    #[serde(default)]
-    pub worktree_coverage: Option<WorktreeCoverage>,
+    // Set only after validating the handshake, effective filters and rows.
+    #[serde(skip)]
+    worktree_attribution: bool,
+    worktrees: Option<Vec<WorktreeSummary>>,
+    worktree_coverage: Option<WorktreeCoverage>,
+}
+
+fn exact_checkout_filters(
+    report: &Value,
+    repository: Option<&str>,
+    keys: Option<&[String]>,
+    include_unassigned: bool,
+    projection: QueryProjection,
+) -> bool {
+    let filters = &report["filters"];
+    report["worktreeAttributionVersion"].as_u64() == Some(1)
+        && filters["repositoryId"] == json!(repository)
+        && filters["accountId"].is_null()
+        && filters["threadId"].is_null()
+        && filters.get("worktreeKeys") == Some(&json!(keys))
+        && filters["includeUnassigned"] == include_unassigned
+        && (projection != QueryProjection::Headline
+            || (report["coverage"]["worktrees"] == "deferred"
+                && report["worktreeCoverage"].is_null()
+                && (report["worktrees"].is_null()
+                    || report["worktrees"].as_array().is_some_and(Vec::is_empty))))
 }
 
 impl Report {
     fn has_worktree_attribution(&self) -> bool {
-        self.worktree_coverage.is_some() && self.coverage.state != "unavailable"
+        self.worktree_attribution
+    }
+
+    fn matches_checkout_coverage(
+        &self,
+        repository: Option<&str>,
+        keys: Option<&[String]>,
+        include_unassigned: bool,
+    ) -> bool {
+        let Counts::Measured(counts) = &self.counts else {
+            // The negotiated token headline proves only its effective scope.
+            return true;
+        };
+        let (Some(repository), Some(coverage), Some(rows)) =
+            (repository, &self.worktree_coverage, &self.worktrees)
+        else {
+            return false;
+        };
+        if self
+            .provider_tokens
+            .iter()
+            .any(|token| token.repository_bucket != repository)
+            || (rows.is_empty() && coverage.assigned_token_observation_count > 0)
+            || coverage
+                .assigned_operation_count
+                .checked_add(coverage.unassigned_operation_count)
+                != Some(counts.operations)
+            || (!include_unassigned
+                && (coverage.unassigned_operation_count != 0
+                    || coverage.unassigned_token_observation_count != 0))
+            || (keys == Some(&[])
+                && (coverage.assigned_operation_count != 0
+                    || coverage.assigned_token_observation_count != 0))
+        {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        let mut operations = 0u128;
+        let mut checkout_total = Some(0u128);
+        for row in rows {
+            if row.repository_key != repository
+                || !valid_checkout_key(&row.worktree_key)
+                || keys.is_some_and(|keys| keys.binary_search(&row.worktree_key).is_err())
+                || !seen.insert(&row.worktree_key)
+                || (row.unknown_token_observations > 0 && row.total_tokens.is_some())
+            {
+                return false;
+            }
+            operations += u128::from(row.operation_count);
+            checkout_total = checkout_total
+                .zip(row.total_tokens)
+                .map(|(sum, total)| sum + u128::from(total));
+        }
+        if operations != u128::from(coverage.assigned_operation_count) {
+            return false;
+        }
+        // Compare only complete provider totals over identical facts. There
+        // is no checkout row for legacy observations. Input/output components
+        // can carry signed corrections and never define the provider total.
+        let mut totals = self.provider_tokens.iter().filter(|token| {
+            token.category == "total_tokens" && token.measurement_provenance == "provider_reported"
+        });
+        let Some(total) = totals.next() else {
+            return true;
+        };
+        if totals.next().is_some() || total.unknown_observations > total.observation_count {
+            return false;
+        }
+        if let Some(exact) = total.exact_tokens {
+            if total.unknown_observations != 0 || total.measured_tokens != exact {
+                return false;
+            }
+            if coverage.unassigned_token_observation_count == 0
+                && let Some(sum) = checkout_total
+            {
+                return u128::try_from(exact).ok() == Some(sum);
+            }
+        }
+        true
     }
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct WorktreeSummary {
-    #[allow(dead_code)]
-    pub worktree_key: String,
-    #[allow(dead_code)]
-    pub repository_key: String,
-    #[allow(dead_code)]
-    pub label: String,
-    #[allow(dead_code)]
-    pub operation_count: u64,
-    #[allow(dead_code)]
-    pub model_request_count: u64,
-    #[allow(dead_code)]
-    pub tool_count: u64,
-    #[allow(dead_code)]
-    pub total_tokens: Option<u64>,
-    #[allow(dead_code)]
-    pub unknown_token_observations: u64,
+struct WorktreeSummary {
+    worktree_key: String,
+    repository_key: String,
+    operation_count: u64,
+    total_tokens: Option<u64>,
+    unknown_token_observations: u64,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct WorktreeCoverage {
-    #[allow(dead_code)]
-    pub assigned_operation_count: u64,
-    #[allow(dead_code)]
-    pub unassigned_operation_count: u64,
-    #[allow(dead_code)]
-    pub assigned_token_observation_count: u64,
-    #[allow(dead_code)]
-    pub unassigned_token_observation_count: u64,
+struct WorktreeCoverage {
+    assigned_operation_count: u64,
+    unassigned_operation_count: u64,
+    assigned_token_observation_count: u64,
+    unassigned_token_observation_count: u64,
 }
 
 #[derive(Clone)]
@@ -1072,12 +1158,18 @@ impl CollectorApi {
         Ok((key, checked))
     }
 
-    /// Only a negotiated, measured repository headline can substitute for
-    /// missing detail. A second rich query here would repeat the failed read.
+    /// Only a negotiated, measured headline at the same scope can substitute
+    /// for missing detail. A second rich query would repeat the failed read.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The compact fallback must use the exact detail filters and cutoff"
+    )]
     pub(super) fn detail_headline(
         &self,
         source: &CodexUsageSource,
         repository: &str,
+        worktree_keys: Option<&[String]>,
+        include_unassigned: bool,
         start: u64,
         end: u64,
         buckets: TokenBuckets,
@@ -1087,8 +1179,8 @@ impl CollectorApi {
             .summary_with_projection(
                 source,
                 Some(repository),
-                None,
-                true,
+                worktree_keys,
+                include_unassigned,
                 None,
                 &[],
                 start,
@@ -1099,6 +1191,9 @@ impl CollectorApi {
                 None,
             )
             .ok()?;
+        if worktree_keys.is_some() || !include_unassigned {
+            summary.require_worktree_attribution().ok()?;
+        }
         let report = &summary.report;
         let mut totals = report
             .provider_tokens
@@ -1115,7 +1210,7 @@ impl CollectorApi {
         {
             return None;
         }
-        Some(summary.source_report(Some(repository), buckets, None, true))
+        Some(summary.source_report(Some(repository), buckets, worktree_keys, include_unassigned))
     }
 
     #[expect(
@@ -1756,8 +1851,13 @@ fn fetch_once(
         require_headline,
         expected_snapshot,
     } = query;
-    let (mut socket, supports_headlines) = connect(source, deadline)?;
+    let (mut socket, capabilities) = connect(source, deadline)?;
+    let supports_headlines = capabilities.headlines;
     let rich_read_is_occupied = note_capability(supports_headlines);
+    let filtered = worktree_keys.is_some() || !include_unassigned;
+    if filtered && !capabilities.worktrees {
+        return Err("worktree_attribution_unavailable".into());
+    }
     if projection == QueryProjection::Headline
         && !supports_headlines
         && (require_headline || rich_read_is_occupied)
@@ -1782,7 +1882,15 @@ fn fetch_once(
     let bytes = serde_json::to_vec(&value)
         .map_err(|_| "api_contract_unsupported")?
         .len();
-    let summary: Summary = match actual_projection {
+    let echo = capabilities.worktrees
+        && exact_checkout_filters(
+            &value["report"],
+            repository,
+            worktree_keys,
+            include_unassigned,
+            actual_projection,
+        );
+    let mut summary: Summary = match actual_projection {
         QueryProjection::Rich => {
             serde_json::from_value(value).map_err(|_| "api_contract_unsupported")?
         }
@@ -1795,6 +1903,22 @@ fn fetch_once(
         QueryProjection::Headline => {
             validate_projection(&summary, repository, start, end, actual_projection)?
         }
+    }
+    // Verify the exact selection before caching either projection. A peer can
+    // accept a field it does not understand and return a full repository total.
+    if capabilities.worktrees && !echo {
+        return Err("worktree_attribution_unavailable".into());
+    }
+    summary.report.worktree_attribution = echo
+        && summary.report.coverage.state != "unavailable"
+        && summary
+            .report
+            .matches_checkout_coverage(repository, worktree_keys, include_unassigned);
+    if filtered
+        && summary.report.coverage.state != "unavailable"
+        && !summary.report.worktree_attribution
+    {
+        return Err("worktree_attribution_unavailable".into());
     }
     if let Some(expected) = expected_snapshot
         && summary
@@ -1811,18 +1935,25 @@ fn fetch_once(
     Ok((summary, bytes.saturating_mul(4)))
 }
 
+struct Capabilities {
+    headlines: bool,
+    worktrees: bool,
+}
+
 fn connect(
     source: &CodexUsageSource,
     deadline: Instant,
-) -> Result<(WebSocket<DeadlineStream>, bool), String> {
+) -> Result<(WebSocket<DeadlineStream>, Capabilities), String> {
     let (socket, initialize) = codex_ipc::connect("devcoordinator2-usage", source, deadline)?;
     validate_capability(&initialize)?;
-    let supports_headlines = initialize
-        .get("localUsageAccounting")
-        .and_then(|capability| capability.get("supportsTokenHeadlines"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    Ok((socket, supports_headlines))
+    let capability = &initialize["localUsageAccounting"];
+    Ok((
+        socket,
+        Capabilities {
+            headlines: capability["supportsTokenHeadlines"] == true,
+            worktrees: capability["worktreeAttributionVersion"].as_u64() == Some(1),
+        },
+    ))
 }
 
 fn validate_capability(initialize: &Value) -> Result<(), String> {
@@ -1862,27 +1993,110 @@ pub(super) fn repository_identity(
     deadline: Instant,
 ) -> Result<String, String> {
     let (mut socket, _) = connect(source, deadline)?;
+    read_identity(&mut socket, 2, path, false, deadline).map(|(repository, _)| repository)
+}
+
+fn read_identity(
+    socket: &mut WebSocket<DeadlineStream>,
+    id: u64,
+    path: &Path,
+    require_attribution: bool,
+    deadline: Instant,
+) -> Result<(String, Option<String>), String> {
+    if !path.is_absolute() || path.to_str().is_none() {
+        return Err("mapping_unavailable".into());
+    }
     let value = exchange(
-        &mut socket,
-        2,
+        socket,
+        id,
         "localUsage/repositoryIdentity",
         json!({"contractVersion":1,"path":path}),
         deadline,
     )?;
-    if value.get("contractVersion").and_then(Value::as_u64) != Some(1)
-        || value.get("source").and_then(Value::as_str) != Some("usage-v2")
-        || value.get("formatVersion").and_then(Value::as_u64) != Some(3)
+    if value["contractVersion"].as_u64() != Some(1)
+        || value["source"] != "usage-v2"
+        || value["formatVersion"].as_u64() != Some(3)
     {
         return Err("api_contract_unsupported".into());
     }
-    // The producer represents an unrecognized checkout with an optional
-    // identity. A malformed supplied value is a failed contract check and
-    // must not masquerade as a neutral gap or be echoed in a public reason.
-    match value.get("repositoryId") {
-        None | Some(Value::Null) => Err("mapping_unavailable".into()),
-        Some(Value::String(key)) if super::valid_repository_key(key) => Ok(key.clone()),
-        Some(_) => Err("api_contract_unsupported".into()),
+    let repository = match value.get("repositoryId") {
+        None | Some(Value::Null) => return Err("mapping_unavailable".into()),
+        Some(Value::String(key)) if super::valid_repository_key(key) => key.clone(),
+        Some(_) => return Err("api_contract_unsupported".into()),
+    };
+    if !require_attribution {
+        return Ok((repository, None));
     }
+    // Both responses must use the same checkout identity contract, even
+    // when the root itself is not selected and its key can be null.
+    let checkout = match (
+        value["worktreeAttributionVersion"].as_u64(),
+        value.get("worktreeKey"),
+    ) {
+        (Some(1), Some(Value::Null)) => None,
+        (Some(1), Some(Value::String(key))) if valid_checkout_key(key) => Some(key.clone()),
+        _ => return Err("worktree_mapping_unavailable".into()),
+    };
+    Ok((repository, checkout))
+}
+
+fn valid_checkout_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+/// Reconfirm the root and just the selected checkouts with one authenticated
+/// producer. Reusing the connection keeps a large selection within one budget.
+pub(super) fn checkout_identities(
+    source: &CodexUsageSource,
+    root: &Path,
+    paths: &[PathBuf],
+    deadline: Instant,
+) -> Result<(String, Vec<String>), String> {
+    let gap = "worktree_mapping_unavailable";
+    let socket_path = source.api_socket.as_deref().ok_or("api_not_configured")?;
+    let identity = socket_identity(socket_path).ok_or("api_socket_unavailable")?;
+    // The socket retains its opening deadline across every RPC. Give each
+    // selected checkout one allowance within the shared background deadline.
+    let count = u32::try_from(paths.len()).map_err(|_| gap)?;
+    let deadline = deadline.min(Instant::now() + API_BUDGET * count);
+    let (mut socket, capability) = connect(source, deadline)?;
+    if !capability.worktrees {
+        return Err(gap.into());
+    }
+    let (repository, primary) = read_identity(&mut socket, 2, root, true, deadline)?;
+    let mut keys = BTreeSet::new();
+    for (index, path) in paths.iter().enumerate() {
+        let key = if path == root {
+            primary.clone()
+        } else {
+            let (owner, checkout) =
+                read_identity(&mut socket, index as u64 + 3, path, true, deadline).map_err(
+                    |error| {
+                        if error == "mapping_unavailable" {
+                            gap.into()
+                        } else {
+                            error
+                        }
+                    },
+                )?;
+            if owner != repository || checkout == primary {
+                return Err(gap.into());
+            }
+            checkout
+        };
+        if !keys.insert(key.ok_or(gap)?) {
+            // Different registered IDs may not silently collapse into one.
+            return Err(gap.into());
+        }
+    }
+    if socket_identity(socket_path) != Some(identity) {
+        return Err("api_socket_identity_mismatch".into());
+    }
+    Ok((repository, keys.into_iter().collect()))
 }
 
 fn validate(
@@ -2131,7 +2345,8 @@ impl Summary {
         let partial =
             r.coverage.has_gaps || r.coverage.state != "complete" || (!headline && source_partial);
         let mut result = SourceReport {
-            worktree_attribution: r.has_worktree_attribution(),
+            worktree_attribution: r.has_worktree_attribution()
+                && r.matches_checkout_coverage(repository, worktree_keys, include_unassigned),
             supplied_execution_wall: self
                 .review
                 .as_ref()
@@ -2337,9 +2552,6 @@ impl Summary {
             }
         }
         r.activity_effort(&mut result);
-        // The caller checks coverage before accepting filtered results.
-        // A repository total alone cannot stand in for a worktree subset.
-        let _ = (worktree_keys, include_unassigned);
         if buckets == 1 {
             for ((phase, _), value) in &result.activities {
                 *result.phase_series[0].entry(phase.clone()).or_default() += value;

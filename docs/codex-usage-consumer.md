@@ -56,12 +56,48 @@ empty list with unassigned work included asks for unassigned history only.
 Omitting the list while excluding unassigned work asks for attributed
 history only. Both filters need proof from the source.
 
-The current version of the producer does not supply individual checkout
-identities. A missing registered mapping is `worktree_mapping_unavailable`.
-When the producer cannot supply the requested attribution the reason is
-`worktree_attribution_unavailable`. Neither result establishes a measured
-zero. The consumer keeps genuine source errors and never substitutes the
-unfiltered total. A pending read does not prove availability.
+For example, the Console sends
+`{"repository_id":"example","worktree_ids":["copy-a","copy-b"],"include_unassigned":false}`
+to show only two registered checkouts. Adding unassigned history to this
+request includes older records without a checkout. An omitted
+`include_unassigned` in the Console API defaults to true. The consumer always
+sends the effective Boolean explicitly to the producer.
+
+The producer advertises `worktreeAttributionVersion: 1` in
+`initialize.result.localUsageAccounting`. A filtered read requires this
+capability. For each producer, the background reader resolves the registered
+root and only the selected checkouts with `localUsage/repositoryIdentity`.
+Each selection must have its own opaque `worktreeKey` and the same
+`repositoryId` as the root. Repeating an ID counts it once. Up to 1,024
+distinct IDs can be selected. One connection per producer covers the whole
+selection. Each selected checkout contributes 650 milliseconds to the lookup
+budget, capped at five seconds across sources. The consolidated view needs
+no per-checkout calls.
+
+A saved selection is specific to its registered paths and checkout
+incarnations. Changes to checkout metadata invalidate the display cache.
+The producer alone determines the accounting keys. Recreating a checkout
+at the same path can change its key, and the new checkout cannot inherit
+measurements recorded against the old key. Paths and opaque keys stay
+private. The Console receives the registered IDs and availability flags.
+
+The consumer checks the version and the exact `report.filters.worktreeKeys`
+and `report.filters.includeUnassigned` returned by `localUsage/summary`.
+An omitted key list and an empty list have different meanings. Rich reports
+also supply `worktreeCoverage` and rows restricted to the requested
+repository and key set. If every checkout reports a complete token total
+and no unassigned observations contribute, the sum must match the exact
+provider total. Partial measurements stay partial. The consumer never
+reconstructs that total from input, output or signed corrections.
+A measured token headline for the same selection can appear while detail
+is unavailable. Its checkout breakdown, counts, timing and cost remain
+deferred.
+
+An unverified mapping gives `worktree_mapping_unavailable`. Missing
+attribution proof gives `worktree_attribution_unavailable`. Older producers
+remain usable for consolidated reads. A pending read cannot prove that a
+selection is available. The consumer keeps genuine source errors and
+never substitutes a repository total or a measured zero for missing data.
 
 ## Explicit work context
 

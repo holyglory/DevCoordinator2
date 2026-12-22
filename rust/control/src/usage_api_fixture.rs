@@ -267,6 +267,28 @@ impl Peer {
         identity: impl Fn(&Path) -> Result<Option<String>, Value> + Send + Sync + 'static,
         respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_identity_response(
+            root,
+            home,
+            cap,
+            messages,
+            handshake,
+            move |path| {
+                identity(path).map(|key| json!({"contractVersion":1,"source":"usage-v2","repositoryId":key,"formatVersion":3}))
+            },
+            respond,
+        )
+    }
+
+    pub(crate) fn with_identity_response(
+        root: &Path,
+        home: &Path,
+        cap: Option<Value>,
+        messages: Vec<Message>,
+        handshake: impl Fn() -> bool + Send + Sync + 'static,
+        identity: impl Fn(&Path) -> Result<Value, Value> + Send + Sync + 'static,
+        respond: impl Fn(&Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> Self {
         let handshake = Arc::new(handshake);
         let resolver = Arc::new(identity);
         let messages = Arc::new(messages);
@@ -300,64 +322,77 @@ impl Peer {
                 let resolver = resolver.clone();
                 let handshake = handshake.clone();
                 let messages = messages.clone();
-                child_handles.lock().unwrap().push(std::thread::spawn(move || {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
-                    if !handshake() {
-                        // Withhold the upgrade until the client abandons the request.
-                        // The socket timeout above bounds a broken client.
-                        std::io::copy(&mut &stream, &mut std::io::sink()).unwrap();
-                        return;
-                    }
-                    let mut ws = tungstenite::accept(stream).unwrap();
-                    let init: Value =
-                        serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-                    assert_eq!(init["method"], "initialize");
-                    observed.lock().unwrap().push(init.clone());
-                    let mut result = json!({"codexHome":peer_home});
-                    if let Some(cap) = &cap {
-                        result["localUsageAccounting"] = cap.clone();
-                    }
-                    ws.send(Message::Text(
-                        json!({"id":init["id"],"result":result}).to_string().into(),
-                    ))
-                    .unwrap();
-                    if ws.read().is_err() {
-                        return;
-                    }
-                    let Ok(request) = ws.read() else { return };
-                    let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
-                    observed.lock().unwrap().push(request.clone());
-                    let identity = request["method"] == "localUsage/repositoryIdentity";
-                    let response = if identity {
-                        assert_eq!(request["params"]["contractVersion"], 1);
-                        let path = Path::new(request["params"]["path"].as_str().unwrap());
-                        assert!(path.is_absolute());
-                        resolver(path).map(|key| json!({"contractVersion":1,"source":"usage-v2","repositoryId":key,"formatVersion":3}))
-                    } else {
-                        assert_eq!(request["method"], "localUsage/summary");
-                        assert_eq!(request["params"]["contractVersion"], 1);
-                        if request["params"]["includeReview"] != true {
-                            assert_eq!(request["params"]["includeReview"], false);
-                            assert_eq!(
-                                cap.as_ref().and_then(|cap| cap.get("supportsTokenHeadlines")),
-                                Some(&json!(true))
-                            );
-                        }
-                        responder(&request["params"])
-                    };
-                    for message in messages.iter() {
-                        if ws.send(message.clone()).is_err() {
+                child_handles
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::spawn(move || {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        if !handshake() {
+                            // Withhold the upgrade until the client abandons the request.
+                            // The socket timeout above bounds a broken client.
+                            std::io::copy(&mut &stream, &mut std::io::sink()).unwrap();
                             return;
                         }
-                    }
-                    let reply = match response {
-                        Ok(result) => json!({"id":request["id"],"result":result}),
-                        Err(error) => json!({"id":request["id"],"error":error}),
-                    };
-                    let _ = ws.send(Message::Text(reply.to_string().into()));
-                }));
+                        let mut ws = tungstenite::accept(stream).unwrap();
+                        let init: Value =
+                            serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                        assert_eq!(init["method"], "initialize");
+                        observed.lock().unwrap().push(init.clone());
+                        let mut result = json!({"codexHome":peer_home});
+                        if let Some(cap) = &cap {
+                            result["localUsageAccounting"] = cap.clone();
+                        }
+                        ws.send(Message::Text(
+                            json!({"id":init["id"],"result":result}).to_string().into(),
+                        ))
+                        .unwrap();
+                        if ws.read().is_err() {
+                            return;
+                        }
+                        while let Ok(request) = ws.read() {
+                            if request.is_close() {
+                                return;
+                            }
+                            let request: Value =
+                                serde_json::from_str(request.to_text().unwrap()).unwrap();
+                            observed.lock().unwrap().push(request.clone());
+                            let identity = request["method"] == "localUsage/repositoryIdentity";
+                            let response = if identity {
+                                assert_eq!(request["params"]["contractVersion"], 1);
+                                let path = Path::new(request["params"]["path"].as_str().unwrap());
+                                assert!(path.is_absolute());
+                                resolver(path)
+                            } else {
+                                assert_eq!(request["method"], "localUsage/summary");
+                                assert_eq!(request["params"]["contractVersion"], 1);
+                                if request["params"]["includeReview"] != true {
+                                    assert_eq!(request["params"]["includeReview"], false);
+                                    assert_eq!(
+                                        cap.as_ref()
+                                            .and_then(|cap| cap.get("supportsTokenHeadlines")),
+                                        Some(&json!(true))
+                                    );
+                                }
+                                responder(&request["params"])
+                            };
+                            for message in messages.iter() {
+                                if ws.send(message.clone()).is_err() {
+                                    return;
+                                }
+                            }
+                            let reply = match response {
+                                Ok(result) => json!({"id":request["id"],"result":result}),
+                                Err(error) => json!({"id":request["id"],"error":error}),
+                            };
+                            if ws.send(Message::Text(reply.to_string().into())).is_err()
+                                || !identity
+                            {
+                                return;
+                            }
+                        }
+                    }));
             }
         });
         Self {

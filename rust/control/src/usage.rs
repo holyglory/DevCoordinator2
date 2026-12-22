@@ -147,9 +147,54 @@ pub struct RepositoryRecord {
 #[derive(Clone)]
 pub(crate) struct WorktreeSelection {
     scope: UsageWorktreeScope,
-    include_unassigned: bool,
-    source_keys: BTreeMap<u32, Option<Vec<String>>>,
-    unavailable_sources: BTreeSet<u32>,
+    paths: Option<Vec<PathBuf>>,
+}
+
+impl WorktreeSelection {
+    // Registration identifies a choice, not a checkout incarnation. A replacement
+    // can keep its path and registry ID. These private metadata stamps invalidate
+    // display entries only. The producer still supplies every accounting key.
+    fn display_revision(
+        &self,
+        repository: &RepositoryRecord,
+        sources: &[CodexUsageSource],
+    ) -> String {
+        if (self.paths.is_none() && self.scope.include_unassigned)
+            || sources.iter().all(|source| source.api_socket.is_none())
+        {
+            return String::new();
+        }
+        use sha2::Digest;
+        use std::os::unix::fs::MetadataExt;
+        let mut digest = sha2::Sha256::new();
+        let mut stamp = |path: &Path, changes: bool| {
+            let metadata = path.symlink_metadata().ok().map(|m| {
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.created().ok(),
+                    (changes || m.is_file()).then(|| m.modified().ok()),
+                )
+            });
+            digest.update(format!("{path:?}:{metadata:?}"));
+        };
+        stamp(&repository.root_path.join(".git"), false);
+        stamp(&repository.root_path.join(".git/worktrees"), true);
+        for path in self.paths.iter().flatten() {
+            stamp(path, false);
+            stamp(&path.join(".git"), false);
+        }
+        for source in sources {
+            if let Some(socket) = &source.api_socket {
+                stamp(socket, false);
+            }
+        }
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -357,8 +402,6 @@ impl UsageService {
             &repository,
             params.worktree_ids.as_deref(),
             params.include_unassigned,
-            now_ms,
-            None,
         )?;
         // Clear excludes both registered worktrees and unassigned history.
         // Preserve the validated scope and chart window, without scheduling
@@ -411,12 +454,19 @@ impl UsageService {
             self.usage.wait_for_refresh(Some(&repository.repository_id));
             report = read()?;
         }
-        // A cached chart can predate registration changes or lack a selector.
-        // Keep the current choices and use only the report's attribution proof.
+        // A shared chart can predate registration changes or lack a selector.
+        // Only a verified response for the exact selection enables these rows.
         let mut scope = selection.scope;
         scope.attribution_available = report
             .worktree_scope
             .is_some_and(|s| s.attribution_available);
+        if scope.attribution_available
+            && let Some(ids) = &scope.selected_worktree_ids
+        {
+            for row in &mut scope.worktrees {
+                row.available = ids.binary_search(&row.worktree_id).is_ok();
+            }
+        }
         report.worktree_scope = Some(scope);
         self.attach_outcome_titles(&mut report)?;
         Ok(report)
@@ -729,8 +779,14 @@ impl CodexUsage {
             Projection::Collection(_) => "Collection",
             Projection::Headline => "Headline",
         };
+        let revision = selection
+            .as_ref()
+            .map(|selection| {
+                selection.display_revision(repository, &self.config.codex_usage_sources)
+            })
+            .unwrap_or_default();
         let key = format!(
-            "{}:{:?}:{}:{start_ms}:{end_key}:{bucket_ms}:{bucket_count}:{label}:scope-{:?}:unassigned-{}:rate-{}",
+            "{}:{:?}:{}:{start_ms}:{end_key}:{bucket_ms}:{bucket_count}:{label}:scope-{:?}:unassigned-{}:rate-{}:checkout-{revision}",
             repository.repository_id,
             repository.root_path,
             range_name(&range),
@@ -739,7 +795,7 @@ impl CodexUsage {
                 .and_then(|selection| selection.scope.selected_worktree_ids.as_ref()),
             selection
                 .as_ref()
-                .is_none_or(|selection| selection.include_unassigned),
+                .is_none_or(|selection| selection.scope.include_unassigned),
             rate_cards.revision
         );
         let mut empty = combine(
@@ -799,19 +855,26 @@ impl CodexUsage {
             projection,
             prepare,
             load: Box::new(move |cutoff_ms, projection| {
-                // Identity mapping belongs to this existing background loader,
-                // never the Console request. One shared budget bounds every path.
-                let selection = selection
-                    .map(|selection| {
-                        usage.resolve_worktree_selection(
-                            &repository,
-                            selection.scope.selected_worktree_ids.as_deref(),
-                            selection.include_unassigned,
-                            now_ms,
-                            Some(Instant::now() + Duration::from_secs(5)),
-                        )
-                    })
-                    .transpose()?;
+                // Resolve only the requested checkouts, inside the existing
+                // background loader. Never probe every registered path.
+                if let Some(selected) = &selection
+                    && selected
+                        .paths
+                        .as_ref()
+                        .is_some_and(|paths| !paths.is_empty())
+                {
+                    let current = usage.resolve_worktree_selection(
+                        &repository,
+                        selected.scope.selected_worktree_ids.as_deref(),
+                        selected.scope.include_unassigned,
+                    )?;
+                    if current.paths != selected.paths
+                        || current.display_revision(&repository, &usage.config.codex_usage_sources)
+                            != revision
+                    {
+                        return Err(source_error("worktree_mapping_unavailable"));
+                    }
+                }
                 usage.repository_window(
                     &repository,
                     range,
@@ -852,6 +915,11 @@ impl CodexUsage {
         let mut loading = None;
         let mut progress = Vec::new();
         let source_deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
+        let mapping_deadline = source_deadline.min(Instant::now() + Duration::from_secs(5));
+        let include_unassigned = selection
+            .as_ref()
+            .is_none_or(|s| s.scope.include_unassigned);
+        let paths = selection.as_ref().and_then(|s| s.paths.as_deref());
         let deadline = Some(source_deadline);
         for (index, source) in self.config.codex_usage_sources.iter().enumerate() {
             let source_snapshot = source_progress(source);
@@ -874,26 +942,41 @@ impl CodexUsage {
                 increment(&mut failures, "query_budget_exhausted");
                 continue;
             }
-            if let Some(selection) = &selection
-                && selection.unavailable_sources.contains(&source.uid)
-            {
-                increment(&mut failures, "worktree_mapping_unavailable");
-                continue;
-            }
-            let prepared = match &projection {
-                Projection::Collection(row) => row.key(index, source),
-                _ => None,
+            let keys = || {
+                if let Some(paths) = paths
+                    && !paths.is_empty()
+                {
+                    if !has_usage_v2_manifest(source) {
+                        return Err(source_error("legacy_source_unsupported"));
+                    }
+                    let (key, keys) = collector_api::checkout_identities(
+                        source,
+                        &repository.root_path,
+                        paths,
+                        mapping_deadline,
+                    )
+                    .map_err(source_error)?;
+                    self.save_repository_link(source.uid, repository, &key)?;
+                    return Ok((key, Some(keys)));
+                }
+                let prepared = match &projection {
+                    Projection::Collection(row) => row.key(index, source),
+                    _ => None,
+                };
+                let key = prepared.unwrap_or_else(|| {
+                    self.repository_key_until(
+                        source,
+                        repository,
+                        now_ms,
+                        resolve_missing,
+                        source_deadline,
+                    )
+                })?;
+                Ok((key, paths.map(|_| Vec::new())))
             };
-            match prepared.unwrap_or_else(|| {
-                self.repository_key_until(
-                    source,
-                    repository,
-                    now_ms,
-                    resolve_missing,
-                    source_deadline,
-                )
-            }) {
-                Ok(key) => {
+            match keys() {
+                Ok((key, selected)) => {
+                    let selected_keys = selected.as_deref();
                     match self.read_source(
                         source,
                         &key,
@@ -904,12 +987,8 @@ impl CodexUsage {
                         deadline,
                         &projection,
                         &rate_cards.cards,
-                        selection
-                            .as_ref()
-                            .and_then(|selection| selection.source_keys.get(&source.uid)),
-                        selection
-                            .as_ref()
-                            .map(|selection| selection.include_unassigned),
+                        selected_keys,
+                        include_unassigned,
                     ) {
                         Ok(report) => reports.push((source.uid, report)),
                         Err(reason) => {
@@ -921,8 +1000,8 @@ impl CodexUsage {
                                     self.api.headline_loading_for(
                                         source,
                                         Some(&key),
-                                        None,
-                                        true,
+                                        selected_keys,
+                                        include_unassigned,
                                         start_ms,
                                         end_ms,
                                     )
@@ -930,14 +1009,8 @@ impl CodexUsage {
                                     self.api.loading_for(
                                         source,
                                         Some(&key),
-                                        selection
-                                            .as_ref()
-                                            .and_then(|s| s.source_keys.get(&source.uid))
-                                            .and_then(|v| v.as_deref()),
-                                        selection
-                                            .as_ref()
-                                            .map(|s| s.include_unassigned)
-                                            .unwrap_or(true),
+                                        selected_keys,
+                                        include_unassigned,
                                         None,
                                         &[],
                                         start_ms,
@@ -946,19 +1019,17 @@ impl CodexUsage {
                                 };
                                 merge_loading(&mut loading, candidate);
                             }
-                            // The compact contract has no worktree attribution. A
-                            // measured repository prefix may stand in for delayed
-                            // detail, but must keep the original status and cutoff.
+                            // A headline may stand in for delayed detail only
+                            // at the same scope and original cutoff.
                             if matches!(projection, Projection::Tokens)
-                                && selection.as_ref().is_some_and(|selection| {
-                                    selection.scope.selected_worktree_ids.is_none()
-                                        && selection.include_unassigned
-                                })
+                                && selection.is_some()
                                 && (collector_api::is_pending(&reason)
                                     || reason == "api_source_unavailable")
                                 && let Some(mut headline) = self.api.detail_headline(
                                     source,
                                     &key,
+                                    selected_keys,
+                                    include_unassigned,
                                     start_ms,
                                     end_ms,
                                     TokenBuckets::Series {
@@ -1122,8 +1193,6 @@ impl CodexUsage {
         repository: &RepositoryRecord,
         requested: Option<&[String]>,
         include_unassigned: bool,
-        now_ms: u64,
-        deadline: Option<Instant>,
     ) -> Result<WorktreeSelection, ProtocolError> {
         let repository_id = repository.repository_id.clone();
         let rows = self
@@ -1153,32 +1222,28 @@ impl CodexUsage {
         });
 
         let requested_set = requested.map(|ids| ids.iter().cloned().collect::<BTreeSet<_>>());
-        if let Some(ids) = &requested_set
-            && ids
-                .iter()
-                .any(|id| !rows.iter().any(|(known, _)| known == id))
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::ParamsInvalid,
-                "usage worktree is not registered for this repository",
-            ));
-        }
-
-        let mut source_keys_by_worktree = BTreeMap::<String, BTreeMap<u32, Option<String>>>::new();
-        let paths_to_probe = requested_set.as_ref().map(|ids| {
-            rows.iter()
-                .filter(|(id, _)| ids.contains(id))
-                .collect::<Vec<_>>()
-        });
-        for (worktree_id, path) in paths_to_probe.into_iter().flatten() {
-            for source in &self.config.codex_usage_sources {
-                let key = self.cached_worktree_key(source, path, now_ms, deadline)?;
-                source_keys_by_worktree
-                    .entry(worktree_id.clone())
-                    .or_default()
-                    .insert(source.uid, key);
+        let paths = if let Some(ids) = &requested_set {
+            if ids.len() > 1024 {
+                return Err(ProtocolError::new(
+                    ErrorCode::ParamsInvalid,
+                    "select at most 1024 worktrees",
+                ));
             }
-        }
+            let paths = rows
+                .iter()
+                .filter(|(id, _)| ids.contains(id))
+                .map(|(_, p)| p.clone())
+                .collect::<Vec<_>>();
+            if paths.len() != ids.len() {
+                return Err(ProtocolError::new(
+                    ErrorCode::ParamsInvalid,
+                    "usage worktree is not registered for this repository",
+                ));
+            }
+            Some(paths)
+        } else {
+            None
+        };
         let mut labels = rows
             .iter()
             .map(|(id, path)| {
@@ -1206,82 +1271,24 @@ impl CodexUsage {
                 labels.insert(id.clone(), format!("{parent}/{base}"));
             }
         }
-        let mut scope_rows = Vec::with_capacity(rows.len());
-        for (id, _) in &rows {
-            let available = requested.is_some()
-                && self.config.codex_usage_sources.iter().any(|source| {
-                    source_keys_by_worktree
-                        .get(id)
-                        .and_then(|keys| keys.get(&source.uid))
-                        .and_then(Option::as_ref)
-                        .is_some()
-                });
-            scope_rows.push(UsageWorktree {
-                worktree_id: id.clone(),
-                label: labels
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| "repository".into()),
-                available,
-            });
-        }
+        let worktrees = rows
+            .into_iter()
+            .map(|(id, _)| UsageWorktree {
+                label: labels.remove(&id).unwrap_or_else(|| "repository".into()),
+                worktree_id: id,
+                available: false,
+            })
+            .collect();
 
-        let selected_paths = requested.map(|ids| {
-            rows.iter()
-                .filter(|(id, _)| ids.iter().any(|selected| selected == id))
-                .map(|(_, path)| path.clone())
-                .collect::<Vec<_>>()
-        });
-        let mut source_keys = BTreeMap::new();
-        let mut unavailable_sources = BTreeSet::new();
-        for source in &self.config.codex_usage_sources {
-            let keys = selected_paths.as_ref().map(|paths| {
-                let mut keys = Vec::with_capacity(paths.len());
-                for path in paths {
-                    let id = rows
-                        .iter()
-                        .find(|(_, candidate)| candidate == path)
-                        .map(|(id, _)| id)
-                        .expect("selected worktree path came from registered rows");
-                    match source_keys_by_worktree
-                        .get(id)
-                        .and_then(|values| values.get(&source.uid))
-                        .and_then(Option::clone)
-                    {
-                        Some(key) => keys.push(key),
-                        None => {
-                            unavailable_sources.insert(source.uid);
-                        }
-                    }
-                }
-                keys
-            });
-            source_keys.insert(source.uid, keys);
-        }
         Ok(WorktreeSelection {
             scope: UsageWorktreeScope {
-                worktrees: scope_rows,
-                selected_worktree_ids: requested.map(|ids| ids.to_vec()),
+                worktrees,
+                selected_worktree_ids: requested_set.map(|ids| ids.into_iter().collect()),
                 include_unassigned,
                 attribution_available: false,
             },
-            include_unassigned,
-            source_keys,
-            unavailable_sources,
+            paths,
         })
-    }
-
-    fn cached_worktree_key(
-        &self,
-        source: &CodexUsageSource,
-        path: &Path,
-        now_ms: u64,
-        deadline: Option<Instant>,
-    ) -> Result<Option<String>, ProtocolError> {
-        // Usage-v2 does not capture worktree identities. A registered
-        // path cannot stand in for one, and the retired CLI stays unused.
-        let _ = (source, path, now_ms, deadline);
-        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1296,11 +1303,9 @@ impl CodexUsage {
         deadline: Option<Instant>,
         projection: &Projection,
         rate_cards: &[devcoordinator2_api::rate_card::RateCard],
-        worktree_keys: Option<&Option<Vec<String>>>,
-        include_unassigned: Option<bool>,
+        selected_keys: Option<&[String]>,
+        include_unassigned: bool,
     ) -> Result<SourceReport, String> {
-        let selected_keys = worktree_keys.and_then(Option::as_deref);
-        let include_unassigned = include_unassigned.unwrap_or(true);
         let filtered = selected_keys.is_some() || !include_unassigned;
         let deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
         let _ = rate_cards;
@@ -1308,11 +1313,6 @@ impl CodexUsage {
             return Err("query_budget_exhausted".into());
         }
         if has_usage_v2_manifest(source) {
-            // Version 1 rejects any explicit worktreeKeys, including [] for
-            // unassigned-only. Omitting that filter would select all history.
-            if selected_keys.is_some() {
-                return Err("worktree_attribution_unavailable".into());
-            }
             let summary = if let Projection::Collection(row) = projection {
                 self.api.collection_headline(
                     source,
@@ -1355,7 +1355,12 @@ impl CodexUsage {
             if matches!(projection, Projection::Headline) && !filtered && bucket_count > 1 {
                 return Ok(self.api.progress_series(source, &summary, layout, deadline));
             }
-            return Ok(summary.source_report(None, layout, selected_keys, include_unassigned));
+            return Ok(summary.source_report(
+                Some(repository_key),
+                layout,
+                selected_keys,
+                include_unassigned,
+            ));
         }
         Err("legacy_source_unsupported".into())
     }
