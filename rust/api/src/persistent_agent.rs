@@ -74,8 +74,107 @@ pub struct SettingsSave {
 #[serde(deny_unknown_fields)]
 pub struct TelegramSend {
     pub chat_id: i64,
+    /// Send text, or supply request_key to commit a complete private upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4000))]
-    pub text: String,
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 96))]
+    pub request_key: Option<String>,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TelegramSendResult {
+    File(TelegramReceipt),
+    Text(crate::EmptyParams),
+}
+
+/// Document preserves arbitrary bytes. Other kinds request Telegram playback.
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramKind {
+    Photo,
+    Audio,
+    Video,
+    Voice,
+    Animation,
+    VideoNote,
+    Sticker,
+    Document,
+}
+
+pub const TELEGRAM_CHUNK_BYTES: usize = 32 * 1024;
+pub const TELEGRAM_MAX_BYTES: u64 = 50 * 1024 * 1024;
+pub const TELEGRAM_PHOTO_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramUpload {
+    pub chat_id: i64,
+    #[schemars(length(min = 1, max = 96))]
+    pub request_key: String,
+    pub kind: TelegramKind,
+    /// Outgoing basename only. No path, URL, file ID or server-side read.
+    #[schemars(length(min = 1, max = 160))]
+    pub filename: String,
+    #[schemars(range(min = 1, max = 52428800))]
+    pub bytes: u64,
+    #[schemars(length(min = 64, max = 64))]
+    pub sha256: String,
+    #[serde(default)]
+    #[schemars(length(max = 1024))]
+    pub caption: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramChunk {
+    #[schemars(length(min = 1, max = 96))]
+    pub request_key: String,
+    pub offset: u64,
+    #[schemars(length(min = 4, max = 43692))]
+    pub base64: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramStatus {
+    #[schemars(length(min = 1, max = 96))]
+    pub request_key: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramState {
+    Uploading,
+    Queued,
+    Sending,
+    Accepted,
+    Failed,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramReason {
+    Rejected,
+    Expired,
+    AccessChanged,
+    ContentMismatch,
+    DeliveryUncertain,
+    Capacity,
+}
+
+/// A durable per-item receipt, never the file contents, caption or private path.
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramReceipt {
+    pub request_key: String,
+    pub received: u64,
+    pub state: TelegramState,
+    pub message_id: Option<i64>,
+    pub reason: Option<TelegramReason>,
 }
 
 /// Durable process/session state used to resume the same conversation after a
