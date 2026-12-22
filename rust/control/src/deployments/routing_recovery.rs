@@ -80,7 +80,8 @@ impl Deployments {
         }
         // Explicit origins have already passed origin_target's read-only
         // identity check. Never acquire a new source pin from status.
-        if self.store.generation_origin(id, number)?.is_none() {
+        let explicit_candidate = self.store.generation_origin(id, number)?.is_some();
+        if !explicit_candidate {
             let identity = crate::repository::resolve_worktree(
                 &target.worktree,
                 Some((target.caller_uid, target.caller_gid)),
@@ -90,11 +91,15 @@ impl Deployments {
                 return Ok(None);
             }
         }
-        if (generation.path != target.worktree
-            && self.files.owned_generation(id, &generation.path).is_none())
+        if !self.valid_recovery_path(target, &generation, explicit_candidate)
             || !self
                 .compose_context(target, spec, &generation.path, number)
-                .is_ok_and(|context| context.project == identity)
+                .is_ok_and(|context| {
+                    context.project == identity
+                        && self
+                            .compose_recovery_starts(target, spec, number, &context)
+                            .is_ok_and(|starts| starts.is_some_and(|ids| ids.is_empty()))
+                })
             || self
                 .route_runtime_failure(id, &spec.name, port, row.domain.as_deref())?
                 .is_some()

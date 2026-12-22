@@ -168,77 +168,14 @@ impl SavedSite<'_> {
         if spec.is_finite_workload() {
             return Ok(saved.state == "completed");
         }
-        let desires = service.store.compose_service_desires(id, &spec.name)?;
         let context = service.compose_context(self.target, spec, &self.generation.path, number)?;
         if context.project != project {
             return Ok(false);
         }
-        let files = context
-            .files
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let mut start = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut ready = true;
-        for container in service
-            .docker
-            .compose_container_ids(project)
-            .map_err(runtime_error)?
-        {
-            let info = service.docker.inspect(&container).map_err(runtime_error)?;
-            let labels = &info["Config"]["Labels"];
-            let Some(name) = labels["com.docker.compose.service"].as_str() else {
-                return Ok(false);
-            };
-            if info["Id"] != container.as_str()
-                || labels["com.docker.compose.project"] != project
-                || (!spec.services.is_empty() && !spec.services.iter().any(|s| s == name))
-                || labels["com.docker.compose.oneoff"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-            {
-                return Ok(false);
-            }
-            if spec.finite_services.iter().any(|s| s == name)
-                || desires.get(name).is_some_and(|d| d == "stopped")
-            {
-                continue;
-            }
-            seen.insert(name.to_owned());
-            match info["State"]["Status"].as_str() {
-                Some("running") => {
-                    ready &= info
-                        .pointer("/State/Health/Status")
-                        .is_none_or(|state| state == "healthy");
-                }
-                Some("exited") => {
-                    crate::repository::relocation::compose_rebind::owned_compose(
-                        &info,
-                        container.as_str(),
-                        id,
-                        &self.target.repository_id,
-                        &self.target.worktree_id,
-                        &spec.name,
-                        number,
-                        project,
-                        &self.generation.path,
-                        &files,
-                    )?;
-                    start.push(container);
-                }
-                _ => ready = false,
-            }
-        }
-        if seen.is_empty()
-            || spec.services.iter().any(|name| {
-                !spec.finite_services.contains(name)
-                    && desires.get(name).is_none_or(|s| s != "stopped")
-                    && !seen.contains(name)
-            })
-        {
+        let Some(start) = service.compose_recovery_starts(self.target, spec, number, &context)?
+        else {
             return Ok(false);
-        }
+        };
         if !start.is_empty() {
             for container in start {
                 service
@@ -250,6 +187,105 @@ impl SavedSite<'_> {
             // old completion receipt proves the new listeners are healthy.
             return Ok(false);
         }
-        Ok(ready && self.endpoint_ready(spec, &("compose".to_owned(), project.to_owned()), port))
+        Ok(self.endpoint_ready(spec, &("compose".to_owned(), project.to_owned()), port))
+    }
+}
+
+impl Deployments {
+    /// Read-only proof shared by startup and the explicit route recovery
+    /// recommendation. Only an empty, verified start list means ready.
+    pub(in super::super) fn compose_recovery_starts(
+        &self,
+        target: &DeploymentTarget,
+        spec: &ComponentSpec,
+        number: u32,
+        context: &ComposeContext,
+    ) -> Result<Option<Vec<ExactContainerId>>, ProtocolError> {
+        use crate::repository::relocation::compose_rebind::{owned_compose, verify_compose_owner};
+        let id = &target.deployment_id;
+        let project = &context.project;
+        let desires = self.store.compose_service_desires(id, &spec.name)?;
+        let files = context
+            .files
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let mut start = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut ready = true;
+        for container in self
+            .docker
+            .compose_container_ids(project)
+            .map_err(runtime_error)?
+        {
+            let info = self.docker.inspect(&container).map_err(runtime_error)?;
+            let labels = &info["Config"]["Labels"];
+            let Some(name) = labels["com.docker.compose.service"].as_str() else {
+                return Ok(None);
+            };
+            if info["Id"] != container.as_str()
+                || labels["com.docker.compose.project"] != project.as_str()
+                || labels
+                    .get("devcoordinator2.instance")
+                    .is_some_and(|instance| {
+                        instance.as_str() != Some(self.config.unit_prefix.as_str())
+                    })
+                || (!spec.services.is_empty() && !spec.services.iter().any(|s| s == name))
+                || labels["com.docker.compose.oneoff"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
+                return Ok(None);
+            }
+            let status = info["State"]["Status"].as_str();
+            if spec.finite_services.iter().any(|s| s == name)
+                || desires.get(name).is_some_and(|d| d == "stopped")
+            {
+                // Neither a stopped service nor a completed setup job can
+                // supply a live listener for the saved route.
+                if status == Some("running") {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let verify = if status == Some("exited") {
+                owned_compose
+            } else {
+                verify_compose_owner
+            };
+            verify(
+                &info,
+                container.as_str(),
+                id,
+                &target.repository_id,
+                &target.worktree_id,
+                &spec.name,
+                number,
+                project,
+                &context.cwd,
+                &files,
+            )?;
+            seen.insert(name.to_owned());
+            match status {
+                Some("running") => {
+                    ready &= info
+                        .pointer("/State/Health/Status")
+                        .is_none_or(|state| state == "healthy");
+                }
+                Some("exited") => start.push(container),
+                _ => ready = false,
+            }
+        }
+        if (!ready && start.is_empty())
+            || seen.is_empty()
+            || spec.services.iter().any(|name| {
+                !spec.finite_services.contains(name)
+                    && desires.get(name).is_none_or(|s| s != "stopped")
+                    && !seen.contains(name)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(start))
     }
 }

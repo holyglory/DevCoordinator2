@@ -276,25 +276,42 @@ impl Deployments {
             .into_iter()
             .map(|c| (c.name.clone(), c))
             .collect::<BTreeMap<_, _>>();
+        // The saved specification reader validates historical process
+        // records and fills neutral defaults. Their fingerprints still
+        // cover the original fields, without those later defaults.
+        let Ok(recorded) = serde_json::from_str::<serde_json::Value>(&row.spec_json) else {
+            return Ok(true);
+        };
         if components
             .get(&route.component)
             .is_none_or(|c| c.desired_state != "running")
             || components.len() != spec.components.len()
-            || spec.components.iter().any(|component| {
-                components.get(&component.name).is_none_or(|saved| {
-                    let expected = if DeploymentStore::is_generation_scoped(component) {
-                        number
-                    } else {
-                        0
-                    };
-                    saved.kind != component.kind.as_str()
-                        || saved.generation != Some(expected)
-                        || saved.spec_fingerprint
-                            != DeploymentStore::component_fingerprint(component)
-                        || saved.last_error.is_some()
-                        || !matches!(saved.state.as_str(), "running" | "completed" | "stopped")
+            || spec
+                .components
+                .iter()
+                .enumerate()
+                .any(|(index, component)| {
+                    components.get(&component.name).is_none_or(|saved| {
+                        let expected = if DeploymentStore::is_generation_scoped(component) {
+                            number
+                        } else {
+                            0
+                        };
+                        let original = &recorded["components"][index];
+                        let fingerprint = if original.get("compose_file").is_some() {
+                            DeploymentStore::fingerprint(original)
+                        } else {
+                            DeploymentStore::component_fingerprint(component)
+                        };
+                        saved.kind != component.kind.as_str()
+                            || saved.order_index as usize != index
+                            || component.order != index
+                            || saved.generation != Some(expected)
+                            || saved.spec_fingerprint != fingerprint
+                            || saved.last_error.is_some()
+                            || !matches!(saved.state.as_str(), "running" | "completed" | "stopped")
+                    })
                 })
-            })
         {
             return Ok(true);
         }
@@ -426,17 +443,15 @@ impl Deployments {
         let gid = primary_gid(uid).map_err(systemd_error)?;
         let worktree = self.worktree_path(&row.worktree_id)?;
         let origin = self.store.generation_origin(id, generation.number)?;
-        let source = if let Some(origin) = &origin {
+        if let Some(origin) = &origin {
             crate::deployment_origin::resolve_for_execution(
                 &self.registry,
                 origin,
                 &row.repository_id,
                 uid,
                 gid,
-            )?
-        } else {
-            worktree.clone()
-        };
+            )?;
+        }
         let caller = Caller {
             via_edge: false,
             pid: 0,
@@ -454,19 +469,28 @@ impl Deployments {
             self.pin_declared_source(&target)?;
         }
         self.ensure_project_runtime(&target)?;
-        // A rollback records a new number at the retained generation path.
-        if (target.source != "worktree" || generation.path != source)
-            && self
-                .files
-                .owned_generation(&target.deployment_id, &generation.path)
-                .is_none()
-        {
+        if !self.valid_recovery_path(&target, generation, origin.is_some()) {
             return Err(ProtocolError::new(
                 ErrorCode::ConfigurationConflict,
                 "saved site generation path differs from its registered source",
             ));
         }
         Ok(target)
+    }
+
+    pub(super) fn valid_recovery_path(
+        &self,
+        target: &DeploymentTarget,
+        generation: &GenerationRow,
+        explicit_candidate: bool,
+    ) -> bool {
+        // Only ordinary worktree deployments run from a mutable source.
+        // A rollback can assign a new number to an older retained path.
+        (!explicit_candidate && target.source == "worktree" && generation.path == target.worktree)
+            || self
+                .files
+                .owned_generation(&target.deployment_id, &generation.path)
+                .is_some()
     }
 }
 

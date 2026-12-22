@@ -23,6 +23,27 @@ pub(super) fn exercise_compose_route_recovery(
     }));
     let action_count = docker.actions.lock().unwrap().len();
     let status = || deployments.status(None, None, Some(id), caller).unwrap();
+    let project = stack.binding.identity.as_deref().unwrap();
+    let worker = ExactContainerId::parse("a".repeat(64)).unwrap();
+    let owned = serde_json::json!({
+        "Id": worker.as_str(),
+        "Config": {"Labels": {
+            "com.docker.compose.project": project,
+            "com.docker.compose.service": "worker",
+            "com.docker.compose.project.working_dir": worktree,
+            "com.docker.compose.project.config_files": worktree.join("compose.yml"),
+            "com.docker.compose.config-hash": "b".repeat(64)
+        }}
+    });
+    let inspect = |info| {
+        docker
+            .inspections
+            .lock()
+            .unwrap()
+            .insert(worker.to_string(), info);
+    };
+    docker.set_state(&worker, RuntimeState::Running);
+    inspect(owned.clone());
     let no_start = || {
         let readiness = status().readiness.unwrap();
         assert!(!readiness.ready);
@@ -183,6 +204,48 @@ pub(super) fn exercise_compose_route_recovery(
             .last()
             .unwrap()
             .ends_with(":worker")
+    );
+    // A project and service name are insufficient proof after a restart.
+    // Exercise both a running impostor and a stopped one, then let the
+    // original container resume without replaying finite setup.
+    let mut reboot = deployments.clone();
+    reboot.startup_routes = Arc::new(Mutex::new(site_recovery::StartupRoutes::new(
+        &deployments.database,
+    )));
+    let mut foreign = owned.clone();
+    foreign["Config"]["Labels"]["devcoordinator2.deployment"] = serde_json::json!("another-site");
+    inspect(foreign);
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(status().route_port, None);
+    no_start();
+    docker.set_state(&worker, RuntimeState::Stopped);
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(status().route_port, None);
+    let mut moved = owned.clone();
+    moved["Config"]["Labels"]["com.docker.compose.project.working_dir"] =
+        serde_json::json!(worktree.join("another-site"));
+    inspect(moved);
+    docker.set_state(&worker, RuntimeState::Running);
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(status().route_port, None);
+    no_start();
+    assert_eq!(docker.actions.lock().unwrap().len(), action_count + 1);
+    inspect(owned);
+    docker.set_state(&worker, RuntimeState::Stopped);
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(status().route_port, None);
+    reboot.reconcile_routes().unwrap();
+    let resumed = status();
+    assert_eq!(resumed.route_port, applied.route_port);
+    assert_eq!(resumed.current_generation, applied.current_generation);
+    assert_eq!(resumed.components[0].lease_id, stack.lease_id);
+    assert_eq!(
+        resumed.components[0].completed_services,
+        stack.completed_services
+    );
+    assert_eq!(
+        &docker.actions.lock().unwrap()[action_count + 1..],
+        &[format!("start:{worker}")]
     );
     // Lease IDs are immutable. Releasing one and allocating the same port
     // again must require a full apply even if the serving runtime is healthy.
@@ -1025,6 +1088,40 @@ fn explicit_worktree_candidate_keeps_identity_and_tracks_its_origin() {
         "rollback must keep the exact frozen source"
     );
     assert!(fixture.world.worktree.is_dir());
+
+    // The source mode remains "worktree" even for this frozen candidate.
+    // Recovery must not execute a mutable origin in place of its saved path.
+    let set_path = |path: &Path| {
+        fixture
+            .world
+            .database
+            .transaction(|db| {
+                db.execute(
+                    "UPDATE generations SET path=$1 WHERE deployment_id=$2 AND number=5",
+                    [path.to_str().unwrap(), &first.deployment_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let unit = restored.components[0].binding.identity.as_ref().unwrap();
+    fixture.systemd.states.lock().unwrap().remove(unit);
+    fixture.systemd.actions.lock().unwrap().clear();
+    set_path(&origin.path);
+    let reboot = fixture.reopen();
+    reboot.reconcile_routes().unwrap();
+    assert!(fixture.systemd.actions.lock().unwrap().is_empty());
+    assert_eq!(fixture.status(&first.deployment_id).route_port, None);
+    set_path(&frozen);
+    reboot.reconcile_routes().unwrap();
+    let resumed = fixture.status(&first.deployment_id);
+    assert_eq!(resumed.current_generation, restored.current_generation);
+    assert_eq!(resumed.previous_generation, restored.previous_generation);
+    assert_eq!(resumed.route_port, restored.route_port);
+    assert_eq!(
+        *fixture.systemd.actions.lock().unwrap(),
+        [format!("start:{unit}")]
+    );
 
     let declaration = fixture.world.worktree.join(".devcoordinator.toml");
     let original = std::fs::read(&declaration).unwrap();
@@ -2223,6 +2320,64 @@ fn reconcile_recovers_missing_saved_process_on_original_route_lease() {
         drop(maintenance);
         assert!(fixture.deployments.busy.entries.lock().unwrap().is_empty());
     });
+
+    // Historical process records predate the Compose defaults. Their
+    // fingerprints cover the exact saved shape, even after decoding.
+    let id = first.deployment_id.as_str();
+    let row = fixture.deployments.store.get(id).unwrap().unwrap();
+    let mut historical: serde_json::Value = serde_json::from_str(&row.spec_json).unwrap();
+    let component = historical["components"][0].as_object_mut().unwrap();
+    for field in [
+        "compose_files",
+        "compose_env_file",
+        "compose_build",
+        "finite_services",
+        "independent_services",
+        "compose_timeout_seconds",
+        "allow_new_privileges",
+    ] {
+        component.remove(field);
+    }
+    component.insert("compose_file".into(), serde_json::Value::Null);
+    let fingerprint = DeploymentStore::fingerprint(&historical["components"][0]);
+    fixture
+        .world
+        .database
+        .transaction(|db| {
+            db.execute(
+                "UPDATE deployments SET spec_json=$1 WHERE deployment_id=$2",
+                (historical.to_string(), id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.systemd.states.lock().unwrap().remove(&unit);
+    fixture.systemd.actions.lock().unwrap().clear();
+    fixture.reopen().reconcile_routes().unwrap();
+    assert!(fixture.systemd.actions.lock().unwrap().is_empty());
+    assert!(fixture.status(id).route_port.is_none());
+    fixture
+        .world
+        .database
+        .transaction(|db| {
+            db.execute(
+                "UPDATE components SET spec_fingerprint=$1 WHERE deployment_id=$2 AND name='api'",
+                (&fingerprint, id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.reopen().reconcile_routes().unwrap();
+    assert_eq!(fixture.status(id).route_port, first.route_port);
+    assert_eq!(
+        *fixture.systemd.actions.lock().unwrap(),
+        [format!("start:{unit}")]
+    );
+    let after = fixture.deployments.store.get(id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&after.spec_json).unwrap(),
+        historical
+    );
 }
 
 #[test]

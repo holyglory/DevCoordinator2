@@ -6699,6 +6699,21 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn compose_container_ids(
+            &self,
+            project: &str,
+        ) -> Result<Vec<ExactContainerId>, DockerError> {
+            self.inspections
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, info)| {
+                    info["Config"]["Labels"]["com.docker.compose.project"] == project
+                })
+                .map(|(id, _)| ExactContainerId::parse(id.clone()))
+                .collect()
+        }
+
         fn create_container(
             &self,
             request: &CreateContainerRequest,
@@ -6749,7 +6764,10 @@ mod tests {
                 .get(identity.as_str())
                 .cloned()
                 .ok_or_else(|| DockerError::InvalidRequest("unknown fixture container".into()))?;
-            record["State"] = serde_json::json!({"Status":state.status});
+            record["State"] = serde_json::json!({
+                "Status":state.status, "Running":state.state == RuntimeState::Running,
+                "Paused":false, "Restarting":false
+            });
             if state.state != RuntimeState::Running {
                 record["NetworkSettings"]["Ports"] = serde_json::json!({});
             }
