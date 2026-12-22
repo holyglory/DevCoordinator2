@@ -648,7 +648,33 @@ fn ensure_not_relocating(c: &Connection, physical: &[String]) -> Result<(), Data
 fn storage_summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::Storage, DatabaseError> {
     let visible = scope.visible_json();
     let api::Storage{allocated_bytes:total,source_bytes:source,build_bytes:build,shared_bytes:shared,unmeasured_count:unmeasured,measured_at:measured}=c.query_row("SELECT sum(allocated_bytes)::bigint,sum(allocated_bytes) FILTER(WHERE kind='source')::bigint,sum(allocated_bytes) FILTER(WHERE kind='build')::bigint,sum(allocated_bytes) FILTER(WHERE kind='shared')::bigint,count(*) FILTER(WHERE allocated_bytes IS NULL),min(measured_at) FROM project_storage WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,visible],|r|Ok(api::Storage{allocated_bytes:r.get(0)?,source_bytes:r.get(1)?,build_bytes:r.get(2)?,shared_bytes:r.get(3)?,unmeasured_count:r.get(4)?,measured_at:r.get(5)?}))?;
-    let missing:u32=c.query_row("SELECT count(*) FROM project_checkouts c WHERE c.project_id=$1 AND c.exists_on_disk IS DISTINCT FROM false AND NOT coalesce((c.record_json->>'immutable_generation')::boolean,false) AND ($2::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))) AND NOT EXISTS(SELECT 1 FROM project_storage s WHERE s.project_id=c.project_id AND s.worktree_id=c.worktree_id AND s.kind='source')",params![id,visible],|r|r.get(0))?;
+    // A missing directory by itself says nothing about whether the original
+    // allocation was released. Only the exact recorded storage retirement can
+    // account for an absent source as zero bytes.
+    let (missing, retired): (u32, bool) = c.query_row(
+        "SELECT count(*) FILTER (WHERE NOT confirmed),coalesce(bool_or(confirmed),false)
+         FROM (
+            SELECT c.exists_on_disk IS FALSE AND c.lifecycle='retired' AND EXISTS (
+                SELECT 1 FROM project_events e
+                JOIN storage_item_receipts r ON r.job_id=substring(e.actor FROM 9)
+                JOIN storage_artifacts a ON a.artifact_id=r.artifact_id
+                WHERE e.project_id=c.project_id AND e.repository_id=c.repository_id
+                  AND e.physical_repository_id=c.physical_repository_id AND e.target_id=c.worktree_id
+                  AND e.kind='checkout_removed' AND e.actor LIKE 'storage:%' AND e.actor=c.updated_by
+                  AND r.receipt_json->>'status'='removed' AND r.receipt_json->>'code' IS NULL
+                  AND a.kind='worktree' AND a.removed_at_ms::text=r.receipt_json->>'removed_at_ms'
+                  AND a.record_json#>>'{locator,path}'=c.absolute_path
+                  AND a.record_json#>>'{artifact,repository_id}'=c.physical_repository_id
+            ) AS confirmed
+            FROM project_checkouts c WHERE c.project_id=$1
+              AND NOT coalesce((c.record_json->>'immutable_generation')::boolean,false)
+              AND ($2::jsonb IS NULL OR c.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))
+              AND (c.exists_on_disk IS FALSE OR NOT EXISTS(
+                  SELECT 1 FROM project_storage s WHERE s.project_id=c.project_id
+                    AND s.worktree_id=c.worktree_id AND s.kind='source'))
+         ) observations",
+        params![id,visible], |r| Ok((r.get(0)?,r.get(1)?)),
+    )?;
     let (unknown_source,unknown_build,unknown_shared):(bool,bool,bool)=c.query_row("SELECT coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='source'),false),coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='build'),false),coalesce(bool_or(allocated_bytes IS NULL) FILTER(WHERE kind='shared'),false) FROM project_storage WHERE project_id=$1 AND ($2::jsonb IS NULL OR physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb)))",params![id,visible],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let missing_build:u32=c.query_row(&format!("SELECT count(*) FROM project_sources s WHERE s.project_id=$1 AND {SOURCE_VISIBLE} AND EXISTS(SELECT 1 FROM project_roots r WHERE r.project_id=s.project_id AND r.kind='build') AND NOT EXISTS(SELECT 1 FROM project_storage a WHERE a.project_id=s.project_id AND a.repository_id=s.repository_id AND a.kind='build' AND ($2::jsonb IS NULL OR a.physical_repository_id IN(SELECT jsonb_array_elements_text($2::jsonb))))"),params![id,visible],|r|r.get(0))?;
     let unknown = unmeasured
@@ -659,7 +685,7 @@ fn storage_summary(c: &Connection, id: &str, scope: &Scope) -> Result<api::Stora
         source_bytes: if unknown_source || missing > 0 {
             None
         } else {
-            source
+            source.or(retired.then_some(0))
         },
         build_bytes: if unknown_build || missing_build > 0 {
             None
