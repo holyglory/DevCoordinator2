@@ -150,15 +150,18 @@ name="compile"
 tier="development"
 phase="build"
 command=["true"]
+produces=["build/result"]
 [[test.all.check]]
 name="collect"
 tier="development"
 env={ROLE="read-only"}
 command=["/bin/sh","entry.sh"]
+retained_artifacts=[{name="images",max_bytes=1024}]
 [[test.all.check]]
 name="other"
 tier="development"
 command=["/bin/sh","entry.sh"]
+retained_artifacts=[{name="screens",max_bytes=1024},{name="fixed",path="results",max_bytes=1024}]
 [[test.all.check]]
 name="subset"
 tier="development"
@@ -183,6 +186,14 @@ cases=[{id="first",args=[]}]
     let binding = preview(request.clone(), &world.caller).unwrap();
     let again = preview(request.clone(), &world.caller).unwrap();
     assert_eq!(again, binding);
+    // Managed outputs do not hide an actual collision between fixed paths.
+    std::fs::write(
+        &declaration,
+        config.replace("path=\"results\"", "path=\"build\""),
+    )
+    .unwrap();
+    assert!(preview(request.clone(), &world.caller).is_err());
+    std::fs::write(&declaration, config).unwrap();
     assert!(!world.worktree.join(".devcoordinator/test/current").exists());
     assert!(!world.worktree.join("should-not-exist").exists());
     assert_eq!(world.systemd.starts.load(Ordering::SeqCst), 0);

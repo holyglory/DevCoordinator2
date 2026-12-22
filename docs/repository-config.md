@@ -170,7 +170,10 @@ retained_artifacts = [{ name = "images", max_bytes = 1677721600 }]
 Write files to `DEVCOORDINATOR_OUTPUT_DIR` when one managed tree is declared.
 For several trees, write under `DEVCOORDINATOR_OUTPUT_ROOT/<name>`. The
 executor creates these directories inside the check's scratch space after
-capacity is granted. The retained copies expire with the run's evidence.
+capacity is granted. Independent checks can use managed trees concurrently,
+even with the same tree name. Only explicit repository paths participate in
+overlap checks against other retained trees and `produces` files. The retained
+copies expire with the run's evidence.
 
 For a program that needs a fixed directory, set `path` to a literal
 repository-relative directory. The executor records existing regular files

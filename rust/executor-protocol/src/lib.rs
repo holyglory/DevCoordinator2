@@ -1149,6 +1149,8 @@ fn validate_output_ownership(
                     check
                         .retained_artifacts
                         .iter()
+                        // Omitted paths are private to the check's scratch directory.
+                        .filter(|artifact| !artifact.path.is_empty())
                         .map(|artifact| artifact.path.as_str()),
                 )
                 .collect::<Vec<_>>()
@@ -2994,12 +2996,43 @@ mod tests {
             max_bytes: 1024,
         }];
         assert!(
-            plan(vec![first, second])
+            plan(vec![first.clone(), second.clone()])
                 .validate()
                 .unwrap_err()
                 .to_string()
                 .contains("overlapping output")
         );
+        let mut managed = check("managed", ValidationTier::Development);
+        managed.retained_artifacts = second.retained_artifacts.clone();
+        managed.retained_artifacts[0].path.clear();
+        second.retained_artifacts.push(RetainedArtifactSpec {
+            name: "extra".into(),
+            path: String::new(),
+            max_bytes: 1024,
+        });
+        first.produces = vec!["out/result".into()];
+        plan(vec![managed.clone(), first.clone(), second.clone()])
+            .validate()
+            .unwrap();
+        for path in ["build", "build/nested"] {
+            first.retained_artifacts = vec![RetainedArtifactSpec {
+                name: "fixed".into(),
+                path: path.into(),
+                max_bytes: 1024,
+            }];
+            assert!(
+                plan(vec![managed.clone(), first.clone(), second.clone()])
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overlapping output")
+            );
+            first.after = vec![second.name.clone()];
+            plan(vec![managed.clone(), first.clone(), second.clone()])
+                .validate()
+                .unwrap();
+            first.after.clear();
+        }
     }
 
     #[test]

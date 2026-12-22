@@ -1613,7 +1613,7 @@ async fn managed_output_is_empty_for_each_run_and_uses_the_whole_check_budget() 
                 r#"test "$(stat -c %a "$DEVCOORDINATOR_CHECK_SCRATCH")" = 700
                test -d "$DEVCOORDINATOR_OUTPUT_DIR"
                test ! -e "$DEVCOORDINATOR_OUTPUT_DIR/result"
-               printf %s "$DEVCOORDINATOR_RUN_ID" >"$DEVCOORDINATOR_OUTPUT_DIR/result""#
+               printf '%s/%s' "$DEVCOORDINATOR_RUN_ID" "$DEVCOORDINATOR_CHECK_NAME" >"$DEVCOORDINATOR_OUTPUT_DIR/result""#
                     .into(),
             ],
         );
@@ -1622,20 +1622,25 @@ async fn managed_output_is_empty_for_each_run_and_uses_the_whole_check_budget() 
             path: String::new(),
             max_bytes: 1_600 * 1024 * 1024,
         }];
-        let mut request = plan(&repository, id, vec![check]);
+        let mut sibling = check.clone();
+        sibling.name = "sibling".into();
+        sibling.retained_artifacts[0].name = "screens".into();
+        let mut request = plan(&repository, id, vec![check, sibling]);
         request.test = "x".repeat(64);
         let report = execute(request).await;
         assert_eq!(report.status, RunStatus::Passed);
-        assert_eq!(report.checks[0].retained_artifacts[0].files, 1);
-        assert_eq!(
-            fs::read(
-                repository
-                    .logs(id)
-                    .join("checks/browser/check/evidence/retained/diagnostics/result")
-            )
-            .unwrap(),
-            id.as_bytes()
-        );
+        assert_eq!(report.checks.len(), 2);
+        for (check, name) in [("browser", "diagnostics"), ("sibling", "screens")] {
+            let result = report.checks.iter().find(|row| row.name == check).unwrap();
+            assert_eq!(result.retained_artifacts[0].files, 1);
+            assert_eq!(
+                fs::read_to_string(repository.logs(id).join(format!(
+                    "checks/{check}/check/evidence/retained/{name}/result"
+                )))
+                .unwrap(),
+                format!("{id}/{check}")
+            );
+        }
     }
     let mut check = direct(
         "browser",
