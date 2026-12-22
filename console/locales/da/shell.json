@@ -111,5 +111,8 @@
   "moreProjects": "Flere projekter",
   "noProjects": "Ingen tilgængelige projekter.",
   "loadingProjects": "Indlæser projekter…",
-  "destination_storage": "Lager"
+  "destination_storage": "Lager",
+  "allTrees": "Alle arbejdskopier",
+  "findTree": "Find en arbejdskopi",
+  "noMatchingTrees": "Ingen matchende arbejdskopier."
 }

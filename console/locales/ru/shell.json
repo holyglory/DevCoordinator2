@@ -111,5 +111,8 @@
   "moreProjects": "Ещё проекты",
   "noProjects": "Нет доступных проектов.",
   "loadingProjects": "Загрузка проектов…",
-  "destination_storage": "Хранилище"
+  "destination_storage": "Хранилище",
+  "allTrees": "Все рабочие копии",
+  "findTree": "Найти рабочую копию",
+  "noMatchingTrees": "Подходящих рабочих копий нет."
 }

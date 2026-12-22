@@ -25,7 +25,7 @@ window.DevCoordinatorProjectShell = (() => {
     return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
   }
 
-  function create({ api, esc, identity }) {
+  function create({ api, esc, identity, workspace, resetUsage, refresh }) {
     const nav = window.DevCoordinatorNavigation;
     const i18n = window.DevCoordinatorI18n;
     const shell = document.getElementById('console-workspace');
@@ -45,6 +45,11 @@ window.DevCoordinatorProjectShell = (() => {
     const directoryToggle = shell.querySelector('[data-project-directory-toggle]');
     const repoPicker = header.querySelector('[data-repository-picker]');
     const repoSelect = header.querySelector('[data-project-repository]');
+    const picker = header.querySelector('[data-worktree-picker]');
+    const trigger = picker.querySelector('[data-worktree-trigger]');
+    const menu = picker.querySelector('[data-worktree-menu]');
+    const searchTree = menu.querySelector('[data-worktree-search]');
+    const choices = menu.querySelector('[data-worktree-choices]');
     const repositoryPresentation = header.querySelector('#repository-presentation');
     const repositoryHeading = header.querySelector('#workspace-heading');
     const compact = matchMedia('(max-width: 760px)');
@@ -103,6 +108,7 @@ window.DevCoordinatorProjectShell = (() => {
       const params = {};
       if (projectId === route.projectId) {
         if (scope.repository) params.repository = scope.repository;
+        if (scope.tree && nav.worktreeViews.has(inputView)) params.tree = scope.tree;
         if (nav.sourceViews.has(inputView)) {
           if (scope.branch) params.branch = scope.branch;
           if (scope.checkout) params.checkout = scope.checkout;
@@ -119,13 +125,189 @@ window.DevCoordinatorProjectShell = (() => {
       return record?.presentation?.display_name || record?.repository_name || record?.name || '';
     }
 
+    function sourceRows() {
+      return route?.status?.repositories.map(source => route.repositories.find(row => row.repository_id === source.repository_id) || source) || [];
+    }
+
+    function treeLabel(tree) {
+      return tree.branch_name || tree.worktree_id;
+    }
+
+    function updateTreeCaption() {
+      const source = sourceRows().find(record => record.repository_id === route.sourceRepositoryId);
+      const detail = route.tree ? treeLabel(route.tree)
+        : route.repositoryId !== route.sourceRepositoryId ? repositoryDisplayName() : i18n.t('shell.allTrees');
+      const label = [repositoryDisplayName(source || null), detail].filter(Boolean).join(' / ');
+      trigger.querySelector('[data-worktree-caption]').textContent = label;
+      trigger.title = label;
+    }
+
+    const expanded = new Map();
+    let treeSearchTimer;
+    function treeIcon(name) {
+      return '<span class="pe-icon pe-icon-' + name + '" aria-hidden="true"></span>';
+    }
+
+    function drawTrees() {
+      const focused = document.activeElement;
+      const focus = choices.contains(focused) && focused.dataset.treeFocus;
+      const query = searchTree.value.trim().toLocaleLowerCase();
+      const rows = sourceRows().filter(row => nav.visible(route.view, identity(), row.permissions));
+      choices.innerHTML = rows.map(row => {
+        const id = row.repository_id;
+        const selected = id === route.sourceRepositoryId;
+        const group = expanded.get(id);
+        const name = repositoryDisplayName(row);
+        const current = selected && !route.tree && id === route.repositoryId;
+        const mark = active => active ? treeIcon('circle-check') : '';
+        const trees = group?.items || [];
+        const menuRows = trees.map(tree => {
+          const key = tree.worktree_id;
+          const active = selected && key === route.tree?.worktree_id && tree.repository_id === route.repositoryId;
+          const primary = tree.primary ? '<small>' + i18n.markup('shell.primary_efe10c') + '</small>' : '';
+          const label = treeLabel(tree);
+          const ambiguous = tree.branch_name && trees.some(other => other !== tree && other.branch_name === label);
+          return `<button type="button" class="worktree-row" data-pick-worktree="${esc(key)}" data-tree-focus="tree-${esc(key)}" aria-current="${active}" title="${esc(key)}">
+            ${mark(active)}${treeIcon('git-branch')}<span>${esc(ambiguous ? label + ' · ' + key : label)}</span>${primary}</button>`;
+        }).join('');
+        const action = group?.error ? '<button type="button" data-worktree-retry>' + i18n.markup('common.retry_942087') + '</button>'
+          : group?.loading ? '<span role="status">' + i18n.markup('shell.loading_ba3bbb') + '</span>'
+          : group?.cursor ? '<button type="button" data-worktree-more>' + i18n.markup('projects.moreCopies') + '</button>'
+          : group && !trees.length ? '<span role="status">' + i18n.markup(query ? 'shell.noMatchingTrees' : 'projects.noCopies') + '</span>' : '';
+        return `<div data-worktree-group="${esc(id)}">
+          <button type="button" class="worktree-repository" data-worktree-repository="${esc(id)}" data-tree-focus="repo-${esc(id)}" aria-expanded="${!!group}">
+            ${treeIcon(group ? 'chevron-down':'chevron-right')}${treeIcon('database')}<strong>${esc(name)}</strong>
+          </button>
+          ${group ? `<button type="button" class="worktree-row" data-pick-all data-tree-focus="all-${esc(id)}" aria-current="${current}">
+            ${mark(current)}${treeIcon('file-text')}<span>${i18n.markup('shell.allTrees')}</span></button>
+            ${menuRows}${action}` : ''}
+        </div>`;
+      }).join('');
+      if (focus) choices.querySelector('[data-tree-focus="' + CSS.escape(focus) + '"]')?.focus({preventScroll:true});
+    }
+
+    async function readTrees(id, more = false) {
+      const query = searchTree.value.trim();
+      const group = more ? expanded.get(id) : {items:[], cursor:null};
+      if (!group || group.loading || more && !group.cursor) return;
+      expanded.set(id, group);
+      group.loading = true;
+      group.error = false;
+      drawTrees();
+      const signal = routeSignal;
+      const active = () => !signal.aborted && expanded.get(id) === group && query === searchTree.value.trim();
+      try {
+        const page = await workspace.worktrees(route.projectId, id, {
+          ...(query ? {query} : {}), ...(group.cursor ? {after_worktree_id:group.cursor} : {}),
+        },signal);
+        if (!active()) return;
+        const next = page.worktrees.filter(tree => nav.visible(route.view, identity(), {
+          edit:['operator','administrator'].includes(tree.access_role), admin:tree.access_role === 'administrator',
+        }));
+        group.cursor = page.next_worktree_id;
+        const items = new Map(group.items.map(row => [row.worktree_id, row]));
+        if (!query && route.tree && id === route.sourceRepositoryId) items.set(route.tree.worktree_id, route.tree);
+        for (const tree of next) items.set(tree.worktree_id, tree);
+        group.items = [...items.values()];
+        group.items.sort((a,b) => Number(b.primary) - Number(a.primary));
+      } catch {
+        if (active()) group.error = true;
+      } finally {
+        if (active()) { group.loading = false; drawTrees(); }
+      }
+    }
+
+    function positionMenu() {
+      if (!menu.matches(':popover-open')) return;
+      const box = trigger.getBoundingClientRect();
+      const left = Math.max(10, Math.min(box.left, innerWidth - menu.offsetWidth - 10));
+      const top = Math.max(8, Math.min(box.bottom + 5, innerHeight - 208));
+      menu.style.left = left + 'px';
+      menu.style.top = top + 'px';
+      menu.style.maxHeight = Math.max(120, innerHeight - top - 12) + 'px';
+    }
+
+    function closePicker(focus = false) {
+      clearTimeout(treeSearchTimer);
+      expanded.clear();
+      if (menu.matches(':popover-open')) menu.hidePopover();
+      trigger.setAttribute('aria-expanded', 'false');
+      if (focus) trigger.focus({preventScroll:true});
+    }
+    menu.addEventListener('beforetoggle', event => {
+      if (event.newState === 'closed') {
+        clearTimeout(treeSearchTimer);
+        expanded.clear();
+        trigger.setAttribute('aria-expanded', 'false');
+      }
+    });
+    trigger.addEventListener('click', () => {
+      if (menu.matches(':popover-open')) return closePicker(true);
+      searchTree.value = '';
+      expanded.clear();
+      void readTrees(route.sourceRepositoryId);
+      menu.showPopover({source:trigger});
+      trigger.setAttribute('aria-expanded', 'true');
+      positionMenu();
+      searchTree.focus({preventScroll:true});
+    });
+    window.addEventListener('resize', positionMenu);
+    document.addEventListener('scroll', positionMenu, {capture:true, passive:true});
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); closePicker(true); return; }
+      if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+      const controls = [searchTree, ...choices.querySelectorAll('button')];
+      const n = controls.indexOf(document.activeElement);
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      event.preventDefault();
+      controls[(n + delta + controls.length) % controls.length].focus();
+    });
+    searchTree.addEventListener('input', () => {
+      clearTimeout(treeSearchTimer);
+      treeSearchTimer = setTimeout(() => {
+        const ids = expanded.size ? [...expanded.keys()] : [route.sourceRepositoryId];
+        for (const id of ids) void readTrees(id);
+      }, 120);
+    });
+    choices.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      const id = button.closest('[data-worktree-group]').dataset.worktreeGroup;
+      const group = expanded.get(id);
+      if (button.hasAttribute('data-worktree-repository')) {
+        if (expanded.delete(id)) drawTrees();
+        else void readTrees(id);
+        return;
+      }
+      if (button.hasAttribute('data-worktree-more') || button.hasAttribute('data-worktree-retry')) {
+        void readTrees(id, !!group?.cursor);
+        return;
+      }
+      const tree = group?.items.find(w => w.worktree_id === button.dataset.pickWorktree);
+      if (!tree && !button.hasAttribute('data-pick-all')) return;
+      closePicker(true);
+      const repository = tree?.repository_id || id;
+      const target = nav.projectHref(route.projectId, route.view, {repository, tree:tree?.worktree_id});
+      resetUsage(repository);
+      if (target === location.hash) {
+        if (!tree && route.view === 'usage') refresh();
+        return;
+      }
+      location.hash = target;
+    });
+    document.addEventListener('dc2:localechange', () => {
+      if (!picker.hidden) updateTreeCaption();
+      if (menu.matches(':popover-open')) drawTrees();
+    });
+
     function updateRepositoryPresentation() {
       const record = selectedRepository();
       const displayName = repositoryDisplayName(record);
       repositoryHeading.textContent = displayName;
       const icon = record?.presentation?.icon;
       if (icon && icon !== 'folder') repositoryHeading.insertAdjacentHTML('afterbegin', repositoryIcon(icon));
-      repositoryHeading.hidden = !displayName || (displayName === route?.project?.name && !icon);
+      repositoryHeading.hidden = !picker.hidden || !displayName || (displayName === route?.project?.name && !icon);
+      if (!picker.hidden) updateTreeCaption();
       repositoryPresentation.hidden = !((route?.kind === 'project' || route?.kind === 'unassigned') && record && identity()?.administrator === true);
       repoSelect.replaceChildren(...(route?.repositories || []).map(item => new Option(repositoryDisplayName(item), item.repository_id)));
       repoSelect.value = route?.repositoryId || '';
@@ -390,6 +572,8 @@ window.DevCoordinatorProjectShell = (() => {
     }
 
     function show(next, signal) {
+      closePicker();
+      picker.hidden = true;
       route = next;
       routeSignal = signal;
       setDrawer(false);
@@ -418,12 +602,13 @@ window.DevCoordinatorProjectShell = (() => {
         clearTimeout(debounce);
         projects = []; query = ''; cursor = ''; loading = false; loaded = false; issue = ''; search.value = '';
       }
-      scope = { repository: next.repositoryId, branch: next.params?.get('branch'), checkout: next.params?.get('checkout') };
+      scope = { repository: next.repositoryId, tree: next.tree?.worktree_id, branch: next.params?.get('branch'), checkout: next.params?.get('checkout') };
       title.innerHTML = next.project ? `<a href="${esc(nav.projectHref(next.projectId, 'overview'))}" title="${esc(next.project.name)}">${esc(next.project.name)}</a>` : '';
       directory.hidden = !next.project;
       directoryToggle.hidden = !next.project;
       const rows = next.repositories || [];
-      repoPicker.hidden = !(nav.ownRepository(next.view) && next.repositoryId && rows.length > 1);
+      picker.hidden = !(next.kind === 'project' && nav.worktreeViews.has(next.view) && next.repositoryId && next.sourceRepositoryId);
+      repoPicker.hidden = !picker.hidden || !(nav.ownRepository(next.view) && next.repositoryId && rows.length > 1);
       updateRepositoryPresentation();
       drawDirectory();
       if (next.kind === 'chooser') {

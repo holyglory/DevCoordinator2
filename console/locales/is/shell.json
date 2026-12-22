@@ -111,5 +111,8 @@
   "moreProjects": "Fleiri verkefni",
   "noProjects": "Engin verkefni eru tiltæk.",
   "loadingProjects": "Hleð verkefnum…",
-  "destination_storage": "Geymslurými"
+  "destination_storage": "Geymslurými",
+  "allTrees": "Öll vinnueintök",
+  "findTree": "Finna vinnueintak",
+  "noMatchingTrees": "Engin samsvarandi vinnueintök."
 }

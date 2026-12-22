@@ -288,7 +288,9 @@ const fixtures = (scenario) => {
     'agent.instruction.current': { repository_id: null, harness: 'codex', current_model: null, current_effort: null, assignments: [], text: 'Follow the configured routing rules.', cache_expires_at_ms: Date.now() + 86400000 },
     'health.incidents': {attention_count:scenario.empty?0:1,dismissed_count:0,total:scenario.empty?0:1,next_before:null,incidents:scenario.empty?[]:[{incident_id:'fixture-web-incident',alert_key:'fixture-web',opened_at:new Date(Date.now()-3600000).toISOString(),last_seen_at:new Date().toISOString(),repository_name:primaryRepositoryName,repository_id:REPO,deployment_id:'d1111111111111111',deployment_name:degraded.name,component:'worker',summary:'Preview is unavailable',what_happened:'The worker exited and the preview is unavailable.',agent_response:'The agent inspected the failed worker.',escalation_reason:'The owner needs to choose which version to restore.',next_step:'Review the deployment and its logs.',status:'escalated',severity:'critical',condition_active:true,revision:1,updated_at:new Date().toISOString()}]},
     'deployment.list': { deployments: scenario.empty ? [] : [
-      { ...running, state_basis: 'recorded' }, { ...degraded, state_basis: 'recorded' }, { ...observed, state_basis: 'observed' },
+      { ...running, state_basis: 'recorded', worktree_id: 'w1' },
+      { ...degraded, state_basis: 'recorded', worktree_id: 'w3', generation_source_worktree_id: 'w1' },
+      { ...observed, state_basis: 'observed' },
     ], declared: scenario.empty ? [] : [{ name: 'tool', source: 'worktree', deployment_id: 'd2222222222222222' }] },
     'deployment.status': { ...running, previous_generation: 16, route_port: 20002, route_component: 'api', components, log_dir: '/state/logs' },
     'deployment.observed-status': { ...observed, previous_generation: null, components: observedComponents, log_dir: null, native_project: 'existing-compose-stack', observation_source: 'legacy-current-import' },
@@ -552,7 +554,7 @@ function storageFixture(operation, params, populated = false) {
 // Match the native registry's explicit project/source/physical relationships.
 // A test that requests an arbitrary or unassigned ID cannot acquire membership.
 function projectFixture(operation, params, scenario) {
-  const primaryName = scenario.projectContextFixture ? 'Console test project' : 'repo-one';
+  const primaryName = scenario.pickerReview ? 'Atlas' : scenario.projectContextFixture ? 'Console test project' : 'repo-one';
   const known = [
     { project_id:'project-repo-one',name:primaryName,source:REPO,physical:[REPO,'release-clone'] },
     { project_id:'project-long-name',name:LONG,source:'r2',physical:['r2'] },
@@ -563,7 +565,8 @@ function projectFixture(operation, params, scenario) {
   if (scenario.workspaceLongList) {
     for (let index=0;index<16;index++) known.push({ project_id:`project-workspace-${index}`, name:`Independent project ${index+1}`, source:`workspace-${index}`, physical:[`workspace-${index}`] });
   }
-  const summary = row => ({project_id:row.project_id,name:row.name,slug:row.project_id,revision:1,repository_count:1,branch_count:0,checkout_count:1,unmeasured_count:1,local_bytes:null});
+  const split = row => scenario.pickerReview && row.source === REPO;
+  const summary = row => ({project_id:row.project_id,name:row.name,slug:row.project_id,revision:1,repository_count:split(row)?2:1,branch_count:0,checkout_count:split(row)?4:1,unmeasured_count:1,local_bytes:null});
   const visible = scenario.denied ? known.slice(0,2) : known;
   if (operation === 'project.list') {
     const matching=visible.filter(row=>row.name.toLowerCase().includes((params.query || '').toLowerCase())).sort((a,b)=>a.project_id.localeCompare(b.project_id));
@@ -573,7 +576,27 @@ function projectFixture(operation, params, scenario) {
     return {ok:true,data:{projects,next_project_id:start+projects.length<matching.length ? projects.at(-1)?.project_id : null}};
   }
   if (operation === 'project.context') {
-    const memberships = visible.flatMap(row=>row.physical.filter(id=>params.repository_ids.includes(id)).map(repository_id=>({ repository_id,project_id:row.project_id,project_name:row.name,project_slug:row.project_id,source_repository_id:row.source })));
+    const memberships = visible.flatMap(row=>(split(row) ? [...row.physical,'r-atlas-web'] : row.physical)
+      .filter(id=>params.repository_ids.includes(id)).map(repository_id=>({repository_id,project_id:row.project_id,
+        project_name:row.name,project_slug:row.project_id,source_repository_id:repository_id==='r-atlas-web'?repository_id:row.source})));
+    if (params.worktree_scope) {
+      const {project_id,repository_id,query,after_worktree_id,worktree_id} = params.worktree_scope;
+      const allowed = memberships.some(m => m.project_id === project_id && m.repository_id === repository_id);
+      const choices = repository_id === 'r-atlas-web'
+        ? [{repository_id,worktree_id:'w4',branch_name:'web-main',primary:true}] : [
+        {repository_id: REPO, worktree_id:'w1', branch_name:'main', primary:true},
+        {repository_id:'release-clone', worktree_id:'w2c', branch_name:'feature/search', primary:false},
+        {repository_id: REPO, worktree_id:'w3', branch_name:'fix/export', primary:false},
+      ];
+      const matching = allowed && [REPO, 'r-atlas-web'].includes(repository_id) ? choices.filter(w => w.worktree_id > (after_worktree_id || '')
+        && (!worktree_id || w.worktree_id === worktree_id)
+        && (!query || w.branch_name.toLowerCase().includes(query.toLowerCase()))) : [];
+      const rows = matching.slice(0, scenario.treePaging ? 2 : 32);
+      return {ok:true,data:{memberships, worktree_page:{
+        worktrees:rows.map(w=>({...w,access_role:scenario.admin?'administrator':'viewer'})),
+        next_worktree_id:matching.length>rows.length?rows.at(-1).worktree_id:null,
+      }}};
+    }
     return {ok:true,data:{memberships}};
   }
   const row=visible.find(row=>row.project_id===params.project_id);
@@ -584,7 +607,11 @@ function projectFixture(operation, params, scenario) {
     github_url:'https://github.com/example/project-repository', default_branch:'main', refresh_state:'failed',
     error:'One or more source observations failed; previous data retained',
   });
-  return {ok:true,data:{project:summary(row),revision:1,roots:[],repositories:[source],branches:[],checkouts:[],activity:[],storage:{unmeasured_count:1},permissions,refreshing:false}};
+  const repositories = split(row) ? [
+    {...source, name:'Atlas API', primary_checkout_id:'w1', presentation:null},
+    {...source, name:'Atlas Web', primary_checkout_id:'w4', repository_id:'r-atlas-web', presentation:null},
+  ] : [source];
+  return {ok:true,data:{project:summary(row),revision:1,roots:[],repositories,branches:[],checkouts:[],activity:[],storage:{unmeasured_count:1},permissions,refreshing:false}};
 }
 
 async function startFakeDaemon(dir) {
@@ -855,6 +882,7 @@ async function startFakeDaemon(dir) {
       if (cmd === 'test.start' && scenario.supersededRun) return reply({ ok: true, data: { run_id: 't20260101T000300Z-fed123', superseded_run_id: scenario.supersededRun } });
       if (cmd === 'test.list') {
         const data = fixtures(scenario)['test.list'];
+        if (scenario.pickerReview) Object.assign(data.runs[0], { display_name:'Atlas API', worktree_path:'/srv/repos/Atlas' });
         if (scenario.duplicateEvidenceRun) {
           data.runs[0] = {...data.runs[0], run_id:TEST_RUN, status:'passed', visual_evidence:data.runs[1].visual_evidence};
         }
@@ -886,7 +914,8 @@ async function startFakeDaemon(dir) {
           if (req.params.after_worktree_id === 'w1-sparse') return reply({ ok: true, data: { runs: [{ ...data.runs[0], worktree_id: 'w1z', worktree_path: '/srv/repos/repo-one/.worktrees/later', run_id: 't20260101T000050Z-later1', status: 'passed' }], next_worktree_id: null } });
           return reply({ ok: true, data: { runs: [data.runs[0]], next_worktree_id: 'w1' } });
         }
-        const rows = data.runs.filter((run) => (!req.params.repository_id || run.repository_id === req.params.repository_id) && run.worktree_id > (req.params.after_worktree_id || ''));
+        const rows = data.runs.filter((run) => (!req.params.repository_id || run.repository_id === req.params.repository_id)
+          && (!req.params.worktree_id || req.params.worktree_id === run.worktree_id) && run.worktree_id > (req.params.after_worktree_id || ''));
         const limit = scenario.testPaged ? 1 : req.params.limit || 50;
         return reply({ ok: true, data: { runs: rows.slice(0, limit), next_worktree_id: rows.length > limit ? rows[limit - 1].worktree_id : null } });
       }
@@ -1114,6 +1143,9 @@ async function startFakeDaemon(dir) {
       }
       if (cmd === 'repository.list') {
         const repository = { repository_id: REPO, root_path: '/repo-one', display_name: 'repo-one', registered_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-01T00:00:00Z', archived_at: null, archived_by_uid: null, archive_note: null, merged_into_repository_id: null, worktrees: [{ worktree_id: 'wmain', worktree_path: '/repo-one' }, { worktree_id: 'wfeature', worktree_path: '/repo-one/.worktrees/feature-ux' }, { worktree_id: 'wrelease', worktree_path: '/repo-one/.worktrees/release-candidate' }] };
+        if (scenario.treePaging) repository.worktrees = [
+          { worktree_id: 'w1', worktree_path: '/repo-one' }, { worktree_id: 'w3', worktree_path: '/copies/export' },
+        ];
         if (scenario.workspaceViewer) return reply({ ok: false, error: { code: 'permission_denied', message: 'Registry requires administrator', detail: '' } });
         if (scenario.workspacePaging && ['rffffffffffffffff', 'release-clone'].includes(req.params.repository_id)) {
           const alias = req.params.repository_id === 'release-clone';
@@ -1144,7 +1176,7 @@ async function startFakeDaemon(dir) {
           serviceStopped: mutable.serviceStopped })['usage.repository']);
         const selected = req.params.worktree_ids;
         result.worktree_scope = {
-          worktrees: ['wmain', 'wfeature', 'wrelease'].map(id => ({ worktree_id: id, label: id, available: false })),
+          worktrees: (scenario.treePaging ? ['w1', 'w3'] : ['wmain', 'wfeature', 'wrelease']).map(id => ({ worktree_id: id, label: id, available: false })),
           selected_worktree_ids: selected ?? null, include_unassigned: req.params.include_unassigned ?? true,
           attribution_available: false,
         };

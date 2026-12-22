@@ -111,5 +111,8 @@
   "moreProjects": "Altri progetti",
   "noProjects": "Nessun progetto disponibile.",
   "loadingProjects": "Caricamento dei progetti…",
-  "destination_storage": "Archiviazione"
+  "destination_storage": "Archiviazione",
+  "allTrees": "Tutte le copie di lavoro",
+  "findTree": "Cerca una copia di lavoro",
+  "noMatchingTrees": "Nessuna copia di lavoro corrispondente."
 }

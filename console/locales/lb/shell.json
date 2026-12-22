@@ -111,5 +111,8 @@
   "moreProjects": "Méi Projeten",
   "noProjects": "Keng Projete sinn disponibel.",
   "loadingProjects": "Projete gi gelueden…",
-  "destination_storage": "Späicher"
+  "destination_storage": "Späicher",
+  "allTrees": "All Aarbechtskopien",
+  "findTree": "Eng Aarbechtskopie sichen",
+  "noMatchingTrees": "Keng passend Aarbechtskopie fonnt."
 }

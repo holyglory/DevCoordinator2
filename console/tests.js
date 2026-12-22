@@ -29,6 +29,7 @@ window.DevCoordinatorTests = (() => {
     let previewDialog;
     const hasMore = () => !!loadPromise || pending.length > 0 || repository && !repository.complete;
     const belongsToPage = (run, page) => (!page.params.repository_id || run.repository_id === page.params.repository_id)
+      && (!page.params.worktree_id || run.worktree_id === page.params.worktree_id)
       && run.worktree_id > (page.params.after_worktree_id || '') && (!page.end || run.worktree_id <= page.end);
     const recordInspection = (params, page) => {
       const key = params.repository_id || '';
@@ -80,7 +81,7 @@ window.DevCoordinatorTests = (() => {
     };
     const current = () => ({
       name: repository.name,
-      runs: runs.filter(run => repository.ids.includes(run.repository_id))
+      runs: runs.filter(run => repository.ids.includes(run.repository_id) && (!repository.treeId || repository.treeId === run.worktree_id))
         .sort((left, right) => timestamp(right) - timestamp(left) || left.run_id.localeCompare(right.run_id)),
     });
     const query = (selector) => main.querySelector(selector);

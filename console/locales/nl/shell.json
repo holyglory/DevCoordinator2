@@ -111,5 +111,8 @@
   "moreProjects": "Meer projecten",
   "noProjects": "Er zijn geen projecten beschikbaar.",
   "loadingProjects": "Projecten laden…",
-  "destination_storage": "Opslag"
+  "destination_storage": "Opslag",
+  "allTrees": "Alle werkkopieën",
+  "findTree": "Werkkopie zoeken",
+  "noMatchingTrees": "Geen overeenkomende werkkopieën."
 }

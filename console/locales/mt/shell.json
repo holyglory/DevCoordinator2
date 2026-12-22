@@ -111,5 +111,8 @@
   "moreProjects": "Aktar proġetti",
   "noProjects": "Ma hemm ebda proġett disponibbli.",
   "loadingProjects": "Qed jitgħabbew il-proġetti…",
-  "destination_storage": "Ħażna"
+  "destination_storage": "Ħażna",
+  "allTrees": "Il-kopji tax-xogħol kollha",
+  "findTree": "Fittex kopja tax-xogħol",
+  "noMatchingTrees": "Ma nstabet ebda kopja tax-xogħol li taqbel."
 }

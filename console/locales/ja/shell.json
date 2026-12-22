@@ -111,5 +111,8 @@
   "moreProjects": "他のプロジェクト",
   "noProjects": "利用可能なプロジェクトはありません。",
   "loadingProjects": "プロジェクトを読み込み中…",
-  "destination_storage": "ストレージ"
+  "destination_storage": "ストレージ",
+  "allTrees": "すべての作業コピー",
+  "findTree": "作業コピーを検索",
+  "noMatchingTrees": "一致する作業コピーがありません。"
 }

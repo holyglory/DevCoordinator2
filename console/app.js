@@ -2572,13 +2572,13 @@ function bindTestPopovers() {
 const viewTests = guard(async (runId = null, settings = null) => {
   if (runId) return viewTestEvidence(runId);
   main.innerHTML = `${pageHeading('Tests', navigation.featureHref('tests', workspace.repositoryId))}${skeleton()}`;
-  const repository = { name: workspace.current()?.name,
+  const repository = { name: workspace.current()?.name, treeId: workspace.tree?.worktree_id,
     get ids() { return [...new Set([workspace.repositoryId, ...(workspace.current()?.records.map((record) => record.repository_id) || [])].filter(Boolean))]; },
     get complete() { return workspace.catalogueComplete; },
     get error() { return workspace.catalogueError; },
     subscribe: workspace.subscribe,
   };
-  const listParams = repository.ids.map(id => ({ repository_id: id, limit: 20 }));
+  const listParams = repository.ids.map(id => ({ repository_id: id, worktree_id: repository.treeId, limit: 20 }));
   const [initialPage, capacity, retention] = await Promise.all([apiPage('test.list', listParams[0]), api('test.capacity.get', {}), api('test.log.retention.get', {})]);
   await window.DevCoordinatorTests.render({
     main, initialPage, listParams, capacity, retention, api, apiPage, esc, badge, durationMs, bytes, signal: viewAbort.signal, repository,
@@ -3187,6 +3187,10 @@ function usageWorktreeLabel(worktree, rootPath, repositoryName) {
 }
 
 function usageWorktreeScope(repositoryId, repositoryList, repositoryName) {
+  if (workspace.tree?.repository_id === repositoryId) {
+    const tree = workspace.tree;
+    return { worktrees: [tree], selectedIds: [tree.worktree_id], allSelected: false, empty: false, unavailable: true, exact: true };
+  }
   const repository = (repositoryList?.repositories || []).find((row) => row.repository_id === repositoryId);
   const worktrees = (repository?.worktrees || []).map((worktree) => ({
     ...worktree,
@@ -3210,13 +3214,16 @@ function usageWorktreeScope(repositoryId, repositoryList, repositoryName) {
 }
 
 function usageWorktreeRequest(repositoryId) {
+  if (workspace.tree?.repository_id === repositoryId) {
+    return { worktree_ids: [workspace.tree.worktree_id], include_unassigned: false };
+  }
   const selected = state.usageWorktreeSelection.get(repositoryId);
   if (!selected || state.usageWorktreeAllSelection.get(repositoryId) !== false) return {};
   return { worktree_ids: [...selected], include_unassigned: false };
 }
 
 function usageWorktreeScopeMarkup(scope) {
-  if (!scope) return '';
+  if (!scope || scope.exact) return '';
   const selected = new Set(scope.selectedIds);
   const { t, markup, computedAttribute, computedMarkup } = window.DevCoordinatorI18n;
   const title = () => t('usage.treeScope');
@@ -3242,7 +3249,7 @@ function usageWorktreeScopeMarkup(scope) {
 }
 
 function bindUsageWorktreeScope(root, repositoryId, scope, saved) {
-  if (!scope) return;
+  if (!scope || scope.exact) return;
   const control = $('.usage-worktree-scope', root);
   const toggle = $('[data-usage-worktree-scope-toggle]', root);
   const popover = $('.usage-worktree-scope-popover', root);
@@ -3312,7 +3319,7 @@ function bindUsageWorktreeScope(root, repositoryId, scope, saved) {
 
 function usageWorktreeUnavailable(scope) {
   if (!scope?.unavailable) return '';
-  return `<section class="usage-worktree-unavailable" role="status">
+  return `<section class="usage-worktree-unavailable" data-worktree-unavailable role="status">
     <strong data-ui-continuation-anchor>${scope.empty ? usageMessage('treeNone') : window.DevCoordinatorI18n.markup('common.usageTreeUnavailable')}</strong>
     <p>${usageMessage(scope.empty ? 'treeChoose' : 'treeWhy')}</p></section>`;
 }
@@ -3802,10 +3809,10 @@ const viewCodexUsage = guard(async (repositoryId, loadedRepositories = null, rea
     api('usage.repository', { repository_id: repositoryId, range: state.codexUsageRange, ...usageWorktreeRequest(repositoryId), ...(waitForRefresh ? { wait_for_refresh: true } : {}) }).catch(error => { loading.finish(loadingKey); throw error; }),
     // A continuation reads the same selection. Do not fetch every page of
     // worktrees again while waiting for the measurements.
-    loadedRepositories ?? api('repository.list', { repository_id: repositoryId }).catch(error => {
+    loadedRepositories ?? (workspace.tree ? { repositories: [] } : api('repository.list', { repository_id: repositoryId }).catch(error => {
       if (error.code === 'permission_denied') return { repositories: [] };
       throw error;
-    }),
+    })),
   ]);
   if (signal.aborted || identity !== usageViewIdentity()) return;
   const scope = usageWorktreeScope(repositoryId, repositoryList, workspace.current()?.name || data.display_name);
@@ -5660,7 +5667,14 @@ const viewDecisions = guard(async (repoId) => {
 const languageReady = import("./i18n.mjs").then(({ i18n }) => i18n.ready);
 const performancePage = window.DevCoordinatorPerformance.create({ api, esc, compactNumber, durationMs, coverageText, identity: () => state.who });
 const workspace = window.DevCoordinatorWorkspace.create({apiPage, identity: () => state.who});
-const projectShell = window.DevCoordinatorProjectShell.create({api:apiPage, esc, identity:() => state.who});
+const projectShell = window.DevCoordinatorProjectShell.create({
+  api:apiPage, esc, identity:() => state.who, workspace,
+  resetUsage(repositoryId) {
+    state.usageWorktreeSelection.delete(repositoryId);
+    state.usageWorktreeAllSelection.delete(repositoryId);
+  },
+  refresh:() => render(),
+});
 let committedHash;
 const contextHeader = document.querySelector('[data-project-context]');
 
@@ -5716,7 +5730,7 @@ async function render(event) {
   if (signal.aborted || location.hash !== requestedHash) return;
   closeGlossaryDialog?.();
   document.body.classList.remove('sketch-drawer-open');
-  const preparedPerformance = parsed.view === 'performance' && parsed.kind === 'legacy'
+  const preparedPerformance = parsed.view === 'performance' && parsed.kind === 'legacy' && !parsed.params.has('tree')
     ? performancePage.prepare(parsed.repositoryId, signal) : null;
   let route;
   try {
@@ -5790,6 +5804,11 @@ async function render(event) {
     return viewPlan(arg);
   }
   if (view === 'progress') return viewProgress(arg);
+  if (view === 'performance' && route.tree) {
+    main.innerHTML = pageHeading('Performance', navigation.featureHref('performance', route.repositoryId))
+      + usageWorktreeUnavailable({ unavailable: true });
+    return;
+  }
   if (view === 'performance') return performancePage.render(main,arg,signal,preparedPerformance);
   if (view === 'usage') return viewCodexUsage(arg);
   if (view === 'decisions') {

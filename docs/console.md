@@ -45,8 +45,22 @@ project's record selection. A feature that needs a repository uses the selected
 source, the project's sole primary source, or its only source. When the choice
 is ambiguous, select a repository to continue.
 
+On **Tests**, **Deployments**, **Codex Usage** and **Performance**, open the
+menu beside the project name. Expand a repository, search for a branch or
+worktree ID and choose one checkout. Each source appears once with its
+registered worktrees, including linked copies. The primary checkout has a
+**Primary** label. A detached checkout or one without a confirmed branch
+uses its worktree ID. Escape returns focus to the button.
+
+The selection follows you among those four pages. Tests uses that checkout's
+run. Deployments shows sites owned by the checkout even when another checkout
+supplied the current build. Usage and Performance explain when the collector
+can only report repository totals. Choose **All worktrees** to see those
+totals and return to the whole repository. An unavailable or mismatched
+selection stops on that page so it cannot silently show someone else's work.
+
 Project URLs use `#/projects/<project_id>?view=<view>`. Optional `repository`,
-`branch`, `checkout`, and exact record parameters stay in that URL, so Back,
+`tree`, `branch`, `checkout`, and exact record parameters stay in that URL, so Back,
 forward, reload, and copied links preserve the selected scope. Existing links such
 as `#/plan/<repository_id>`, `#/tests/<run_id>`, and
 `#/deployments/<deployment_id>` remain accepted. The resolver validates the exact
@@ -216,10 +230,8 @@ Concurrent requests for one unchanged representation can share compression.
    history.
 5. **Tests** opens from Quality in the project directory. The
    selected repository's results appear immediately, newest first,
-   without repeating its name. Matching verified Git origins group independent
-   release clones under the source repository name, including bounded,
-   caller-readable chains of local Git origins and linked worktrees. Missing
-   ancestors, cycles, and ordinary subdirectories never infer a parent. Every action retains
+   without repeating its name. The project registry groups explicitly adopted
+   physical copies under their source repository. Every action retains
    the exact run and checkout. Repositories without a usable origin keep their
    registered identity. Matching names or nesting inside a project-specific
    directory cannot establish a relationship. A registered owner stays primary

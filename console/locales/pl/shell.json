@@ -111,5 +111,8 @@
   "moreProjects": "Więcej projektów",
   "noProjects": "Brak dostępnych projektów.",
   "loadingProjects": "Wczytywanie projektów…",
-  "destination_storage": "Pamięć masowa"
+  "destination_storage": "Pamięć masowa",
+  "allTrees": "Wszystkie kopie robocze",
+  "findTree": "Znajdź kopię roboczą",
+  "noMatchingTrees": "Brak pasujących kopii roboczych."
 }

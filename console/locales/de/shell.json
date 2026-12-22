@@ -111,5 +111,8 @@
   "moreProjects": "Weitere Projekte",
   "noProjects": "Keine Projekte verfügbar.",
   "loadingProjects": "Projekte werden geladen…",
-  "destination_storage": "Speicher"
+  "destination_storage": "Speicher",
+  "allTrees": "Alle Arbeitskopien",
+  "findTree": "Arbeitskopie suchen",
+  "noMatchingTrees": "Keine passenden Arbeitskopien."
 }

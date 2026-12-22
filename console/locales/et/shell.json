@@ -111,5 +111,8 @@
   "moreProjects": "Veel projekte",
   "noProjects": "Saadaolevaid projekte pole.",
   "loadingProjects": "Projektide laadimine…",
-  "destination_storage": "Salvestusruum"
+  "destination_storage": "Salvestusruum",
+  "allTrees": "Kõik töökoopiad",
+  "findTree": "Otsi töökoopiat",
+  "noMatchingTrees": "Sobivaid töökoopiaid ei leitud."
 }

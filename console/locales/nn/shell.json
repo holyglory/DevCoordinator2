@@ -111,5 +111,8 @@
   "moreProjects": "Fleire prosjekt",
   "noProjects": "Ingen tilgjengelege prosjekt.",
   "loadingProjects": "Lastar prosjekt…",
-  "destination_storage": "Lagring"
+  "destination_storage": "Lagring",
+  "allTrees": "Alle arbeidskopiar",
+  "findTree": "Finn ein arbeidskopi",
+  "noMatchingTrees": "Ingen samsvarande arbeidskopiar."
 }

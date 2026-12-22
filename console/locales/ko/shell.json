@@ -111,5 +111,8 @@
   "moreProjects": "프로젝트 더 보기",
   "noProjects": "사용 가능한 프로젝트가 없습니다.",
   "loadingProjects": "프로젝트를 불러오는 중…",
-  "destination_storage": "저장 공간"
+  "destination_storage": "저장 공간",
+  "allTrees": "모든 작업 사본",
+  "findTree": "작업 사본 찾기",
+  "noMatchingTrees": "일치하는 작업 사본이 없습니다."
 }

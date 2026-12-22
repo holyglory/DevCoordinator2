@@ -111,5 +111,8 @@
   "moreProjects": "Daha çox layihə",
   "noProjects": "Əlçatan layihə yoxdur.",
   "loadingProjects": "Layihələr yüklənir…",
-  "destination_storage": "Saxlama sahəsi"
+  "destination_storage": "Saxlama sahəsi",
+  "allTrees": "Bütün iş nüsxələri",
+  "findTree": "İş nüsxəsi axtar",
+  "noMatchingTrees": "Uyğun iş nüsxəsi tapılmadı."
 }

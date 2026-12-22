@@ -111,5 +111,8 @@
   "moreProjects": "Mai multe proiecte",
   "noProjects": "Nu există proiecte disponibile.",
   "loadingProjects": "Se încarcă proiectele…",
-  "destination_storage": "Stocare"
+  "destination_storage": "Stocare",
+  "allTrees": "Toate copiile de lucru",
+  "findTree": "Caută o copie de lucru",
+  "noMatchingTrees": "Nu există copii de lucru corespunzătoare."
 }

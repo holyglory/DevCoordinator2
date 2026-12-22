@@ -351,6 +351,46 @@ export async function verifyProjects({page,browser,base,call,request,check,cooki
     const other=await call('project.list',{},'outsider@example.test');
     assert.equal(other.projects.some(p=>p.project_id===id),false);
   });
+  await check('Select a registered worktree from Tests and reopen the same checkout', async () => {
+    const repository = fixture.repository_id, tree = fixture.feature_worktree_id;
+    const state = await call('project.status', {project_id:id});
+    const primary = state.checkouts.find(row => row.role === 'primary' && row.repository_id === repository);
+    assert.ok(primary);
+    const selector = '[data-pick-worktree="' + tree + '"]';
+    const trigger = page.locator('[data-worktree-trigger]');
+    await page.goto(route + '?' + new URLSearchParams({view:'tests',repository}));
+    await page.locator('#test-runs-collection').waitFor({state:'attached'});
+    await trigger.click();
+    const group = page.locator('[data-worktree-group="' + repository + '"]');
+    await group.locator(selector).waitFor();
+    assert.equal(await page.locator('[data-worktree-repository]').count(), state.repositories.length);
+    assert.equal(await group.locator('[data-pick-worktree="' + primary.worktree_id + '"] small').innerText(), 'Primary');
+    const search = page.locator('[data-worktree-search]');
+    await search.fill('sample-list-sort');
+    await group.locator('[data-pick-worktree="' + primary.worktree_id + '"]').waitFor({state:'detached'});
+    assert.match(await group.locator(selector).innerText(), /feature\/sample-list-sort/);
+    const requested = () => page.waitForResponse(response => response.url().endsWith('/api/v3/test.list')
+      && response.request().postDataJSON().worktree_id === tree);
+    const verifySelected = async read => {
+      const response = await read;
+      assert.equal(response.status(), 200);
+      assert.equal(response.request().postDataJSON().repository_id, repository);
+      const result = await response.json();
+      assert.ok(result.ok && result.data.runs.every(run => run.repository_id === repository && run.worktree_id === tree));
+      await page.locator('#test-runs-collection').waitFor({state:'attached'});
+      assert.match(await trigger.innerText(), /feature\/sample-list-sort/);
+    };
+    const selected = requested();
+    await group.locator(selector).click();
+    await verifySelected(selected);
+    const reopened = requested();
+    await page.reload();
+    await verifySelected(reopened);
+    await trigger.click();
+    await group.locator(selector + '[aria-current="true"]').waitFor();
+    await search.press('Escape');
+    assert.ok(await trigger.evaluate(button => button === document.activeElement));
+  },page);
   await check('Explorer renders real branches and copy relationships',async()=>{
     await page.goto(route); await branch().waitFor();
     await branch().click();

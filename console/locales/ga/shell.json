@@ -111,5 +111,8 @@
   "moreProjects": "Tuilleadh tionscadal",
   "noProjects": "Níl aon tionscadal ar fáil.",
   "loadingProjects": "Tionscadail á lódáil…",
-  "destination_storage": "Stóras"
+  "destination_storage": "Stóras",
+  "allTrees": "Gach cóip oibre",
+  "findTree": "Aimsigh cóip oibre",
+  "noMatchingTrees": "Níor aimsíodh aon chóip oibre a mheaitseálann."
 }

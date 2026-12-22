@@ -33,6 +33,7 @@ window.DevCoordinatorNavigation = (() => {
     { view: 'admin', href: '#/admin', label: 'common.destination_admin' },
   ];
   const sourceViews = new Set(['overview', 'copies', 'branches', 'storage', 'history']);
+  const worktreeViews = new Set(['usage', 'performance', 'tests', 'deployments']);
   const knownView = view => Object.hasOwn(labels, view);
   const ownRepository = view => knownView(view) && !sourceViews.has(view);
   const featureRoles = { progress: 'operator', usage: 'operator', performance: 'server-admin', tests: 'server-admin', sketches: 'server-admin' };
@@ -129,6 +130,11 @@ window.DevCoordinatorNavigation = (() => {
     if (repositoryId) params.set('repository', repositoryId);
     const parents = projectsByRepository.get(repositoryId);
     const sameProject = current.kind === 'project' && (!repositoryId || repositoryId === current.repositoryId || parents?.has(current.projectId));
+    if (sameProject && worktreeViews.has(view) && current.params.has('tree')
+        && current.repositoryId === repositoryId && !params.has('tree')
+        && (!params.has('worktree') || params.get('worktree') === current.params.get('tree'))) {
+      params.set('tree', current.params.get('tree'));
+    }
     const projectId = sameProject ? current.projectId : parents?.size === 1 ? [...parents][0] : '';
     if (projectId) return projectHref(projectId, view, params);
     // A cross-project resource (e.g. a deployment in Health) may have no known
@@ -151,6 +157,6 @@ window.DevCoordinatorNavigation = (() => {
     return path + (params.size ? '?' + params : '');
   }
 
-  return { groups, labels, groupLabels, hostDestinations, adminOnly, sourceViews, ownRepository,
+  return { groups, labels, groupLabels, hostDestinations, adminOnly, sourceViews, worktreeViews, ownRepository,
     visible, projectHref, chooserHref, parse, featureHref, rememberMembership };
 })();
