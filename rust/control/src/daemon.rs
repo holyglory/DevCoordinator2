@@ -29,6 +29,13 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 /// services own their own serialization and may invoke bounded local process
 /// adapters without blocking the async socket reactor.
 pub trait OperationExecutor: Send + Sync + 'static {
+    #[doc(hidden)]
+    fn with_supervised_input(
+        &self,
+        _input: devcoordinator2_executor_core::supervised::Handoff,
+    ) -> Option<Arc<dyn OperationExecutor>> {
+        None
+    }
     /// Only the direct owner-verification handshake can mint this value.
     /// The returned executor belongs to this request alone.
     #[doc(hidden)]
@@ -668,7 +675,24 @@ async fn serve_connection(
             Ok(request) => {
                 observation.record_request(&request);
                 let id = request.id.clone();
-                let app = if crate::local_project::transport::requested(&request) {
+                let app = if crate::supervised::requested(&request) {
+                    let input = crate::supervised::challenge(
+                        &mut stream,
+                        &request,
+                        peer,
+                        app.edge_uid,
+                        #[cfg(feature = "test-fixtures")]
+                        app.fixture_image,
+                    )
+                    .await;
+                    match input.and_then(|grant| app.executor.with_supervised_input(grant)) {
+                        Some(executor) => Arc::new(App {
+                            executor,
+                            ..(*app).clone()
+                        }),
+                        None => app,
+                    }
+                } else if crate::local_project::transport::requested(&request) {
                     // This is a private continuation of the same accepted
                     // request. It still enters normal authorization, admission
                     // and the installer fence below.

@@ -686,6 +686,9 @@ pub struct TestConfigDiagnostic {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestStarted {
+    /// Opaque comparison receipt. Never authority to supply an input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_diagnostics: Vec<TestConfigDiagnostic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -967,6 +970,8 @@ pub struct ExecutionCapacity {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1096,6 +1101,8 @@ pub struct TestList {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestHistoryRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

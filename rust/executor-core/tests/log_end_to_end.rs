@@ -178,6 +178,7 @@ async fn hundreds_of_discovered_cases_finish_with_complete_queryable_logs() {
     check.discover = Some(fixture(&["manifest", "431-cases"]));
     check.case_command = Some(fixture(&["case-status"]));
     let plan = ExecutionPlan {
+        supervised_input: None,
         database_checks: Default::default(),
         fixture_program: None,
         environment_files: BTreeMap::new(),
@@ -313,6 +314,7 @@ async fn executor_logs_remain_complete_queryable_and_catalogue_safe() {
     }];
 
     let plan = ExecutionPlan {
+        supervised_input: None,
         database_checks: Default::default(),
         fixture_program: None,
         environment_files: BTreeMap::new(),

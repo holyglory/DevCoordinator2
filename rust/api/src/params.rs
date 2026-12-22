@@ -436,6 +436,10 @@ pub struct RetireRepository {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartTest {
+    /// Requires private descriptors from the local CLI on this same connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub supervised_check: Option<String>,
     #[schemars(length(min = 1))]
     pub path: String,
     /// Require the worktree identified by an earlier admission attempt.
@@ -525,6 +529,10 @@ fn release_tier() -> ValidationTier {
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetryTest {
+    /// Only the original supervised binding can retry a supervised check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub supervised_check: Option<String>,
     #[schemars(length(min = 1))]
     pub path: String,
     /// Require the worktree identified by an earlier admission attempt.

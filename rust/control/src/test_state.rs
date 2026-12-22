@@ -28,6 +28,10 @@ pub(crate) mod terminal_report;
 pub const PLAN_FILE: &str = "check-plan.json";
 pub const REPORT_FILE: &str = "check-report.json";
 pub const SUMMARY_FILE: &str = "summary.json";
+// Only new supervised run IDs carry this discriminator. A lost optional
+// receipt cannot make one look like an ordinary legacy run.
+pub(crate) const SUPERVISED_RUN_SUFFIX: &str = "-si";
+
 pub const ENV_FILE: &str = "env";
 pub const CONTAINERS_FILE: &str = "containers.json";
 pub const CONTAINER_LIFECYCLE_FILE: &str = "container-lifecycle.json";
@@ -64,6 +68,8 @@ pub struct PreparedRun {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestHistoryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +153,8 @@ pub struct RetryCheckEvidence {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetryEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised_input: Option<devcoordinator2_executor_protocol::SupervisedInput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1141,10 +1149,11 @@ impl TestRunStore {
             return Ok(Vec::new());
         };
         if document.runs.len() > HISTORY_CAP
-            || document
-                .runs
-                .iter()
-                .any(|run| !is_terminal(&run.status) || validate_run_id(&run.run_id).is_err())
+            || document.runs.iter().any(|run| {
+                !is_terminal(&run.status)
+                    || validate_run_id(&run.run_id).is_err()
+                    || !valid_input_receipt(&run.run_id, run.supervised_input_id.as_deref())
+            })
         {
             return Err(TestStateError::Invalid(
                 "test history contains invalid runs".into(),
@@ -1169,6 +1178,7 @@ impl TestRunStore {
         let mut runs = self.read_history(worktree)?;
         runs.retain(|run| run.run_id != summary.run_id);
         runs.push(TestHistoryEntry {
+            supervised_input_id: summary.supervised_input_id.clone(),
             targets: summary.targets.clone(),
             work: summary.work.clone(),
             run_id: summary.run_id.clone(),
@@ -1270,6 +1280,10 @@ impl TestRunStore {
                 ))
             })?;
             if run.status == RunStatus::Running
+                || !valid_input_receipt(
+                    run_id,
+                    run.supervised_input.as_ref().map(|i| i.binding_id.as_str()),
+                )
                 || run.readiness_eligible
                     != (run.proof == ProofKind::Complete
                         && run.requested_tier == ValidationTier::Release)
@@ -1315,9 +1329,11 @@ impl TestRunStore {
             let run: TestHistoryEntry = serde_json::from_value(value.clone()).map_err(|error| {
                 TestStateError::Json(format!("history for run {run_id} is invalid: {error}"))
             })?;
-            if !is_terminal(&run.status) {
+            if !is_terminal(&run.status)
+                || !valid_input_receipt(run_id, run.supervised_input_id.as_deref())
+            {
                 return Err(TestStateError::Invalid(format!(
-                    "history for run {run_id} is not terminal"
+                    "history for run {run_id} is invalid or not terminal"
                 )));
             }
             return Ok(Some(run));
@@ -1347,7 +1363,17 @@ impl TestRunStore {
         let current = self
             .read_current_summary(worktree)?
             .filter(|summary| summary.run_id == report.run_id);
+        if current
+            .as_ref()
+            .and_then(|s| s.supervised_input_id.as_ref())
+            != report.supervised_input.as_ref().map(|i| &i.binding_id)
+        {
+            return Err(TestStateError::Invalid(
+                "supervised input receipt does not match the current run".into(),
+            ));
+        }
         runs.push(RetryEvidence {
+            supervised_input: report.supervised_input.clone(),
             targets: current
                 .as_ref()
                 .map(|s| s.targets.clone())
@@ -1479,6 +1505,7 @@ pub fn initial_summary(
     requested_tier: ValidationTier,
 ) -> TestSummary {
     TestSummary {
+        supervised_input_id: None,
         targets: Vec::new(),
         case_selection: BTreeMap::new(),
         phase_durations: Vec::new(),
@@ -1576,6 +1603,19 @@ fn retry_check(
     }
 }
 
+fn valid_input_receipt(run_id: &str, id: Option<&str>) -> bool {
+    match id {
+        Some(value) => {
+            run_id.ends_with(SUPERVISED_RUN_SUFFIX)
+                && value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }
+        None => !run_id.ends_with(SUPERVISED_RUN_SUFFIX),
+    }
+}
+
 fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
     if summary.execution_uid == Some(0) {
         return Err(TestStateError::Invalid(
@@ -1583,6 +1623,11 @@ fn validate_summary(summary: &TestSummary) -> Result<(), TestStateError> {
         ));
     }
     validate_run_id(&summary.run_id)?;
+    if !valid_input_receipt(&summary.run_id, summary.supervised_input_id.as_deref()) {
+        return Err(TestStateError::Invalid(
+            "invalid supervised input receipt".into(),
+        ));
+    }
     if let Some(origin) = summary.fresh_from_run_id.as_ref() {
         validate_run_id(origin)?;
         if origin == &summary.run_id

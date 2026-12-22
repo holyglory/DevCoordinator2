@@ -10,6 +10,10 @@ use devcoordinator2_control::daemon::{
 use serde_json::{Value, json};
 use std::sync::mpsc;
 
+#[cfg(target_os = "linux")]
+#[path = "supervised.rs"]
+mod supervised;
+
 struct ObservedPlane {
     tests: TestLifecycle,
     plane: ControlPlane,
@@ -17,6 +21,16 @@ struct ObservedPlane {
 }
 
 impl OperationExecutor for ObservedPlane {
+    fn with_supervised_input(
+        &self,
+        input: devcoordinator2_executor_core::supervised::Handoff,
+    ) -> Option<Arc<dyn OperationExecutor>> {
+        Some(Arc::new(Self {
+            tests: self.tests.with_supervised_input(input),
+            plane: self.plane.clone(),
+            observed: self.observed.clone(),
+        }))
+    }
     fn execute(
         &self,
         operation: &str,
@@ -112,14 +126,17 @@ impl Probe {
             Arc::new(FixtureClock),
         )
         .unwrap();
-        let app = Arc::new(App::with_executor(
-            None,
-            Arc::new(ObservedPlane {
-                tests: world.lifecycle.clone(),
-                plane: observer,
-                observed,
-            }),
-        ));
+        let app = Arc::new(
+            App::with_executor(
+                None,
+                Arc::new(ObservedPlane {
+                    tests: world.lifecycle.clone(),
+                    plane: observer,
+                    observed,
+                }),
+            )
+            .with_fixture_verifier(Path::new(env!("CARGO_BIN_EXE_devcoordinator2"))),
+        );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

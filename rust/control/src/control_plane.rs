@@ -2169,6 +2169,15 @@ handlers! { self,params,caller,now,actor,administrator,repository,operation;
 }
 
 impl OperationExecutor for ControlPlane {
+    fn with_supervised_input(
+        &self,
+        input: devcoordinator2_executor_core::supervised::Handoff,
+    ) -> Option<Arc<dyn OperationExecutor>> {
+        let mut request = self.clone();
+        request.tests = self.tests.with_supervised_input(input);
+        Some(Arc::new(request))
+    }
+
     fn with_project_witness(
         &self,
         witness: crate::local_project::Witness,

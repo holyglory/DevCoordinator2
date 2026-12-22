@@ -423,6 +423,45 @@ fn run() -> Result<i32, String> {
             write_descriptor("DEVCOORDINATOR_CASE_MANIFEST_FD", b"not-json")?;
             Ok(0)
         }
+        #[cfg(target_os = "linux")]
+        "supervised-reader" => {
+            use std::os::unix::fs::MetadataExt;
+            let file = fs::metadata("/proc/self/fd/0").map_err(|_| "missing input")?;
+            let mode = rustix::fs::fcntl_getfl(io::stdin()).map_err(|_| "missing input mode")?;
+            if !file.is_file()
+                || file.mode() & 0o777 != 0o400
+                || mode.intersects(
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::RDWR
+                        | rustix::fs::OFlags::PATH,
+                )
+                || fs::read_dir("/proc/self/fd")
+                    .map_err(|_| "descriptors")?
+                    .flatten()
+                    .filter(|item| item.file_name() != "0")
+                    .any(|item| {
+                        fs::metadata(item.path())
+                            .is_ok_and(|m| m.dev() == file.dev() && m.ino() == file.ino())
+                    })
+            {
+                return Err("supervised input is not a single read-only regular descriptor".into());
+            }
+            let mut observed = Vec::new();
+            io::stdin()
+                .take(128)
+                .read_to_end(&mut observed)
+                .map_err(|_| "read failed")?;
+            if observed != b"opaque supervisor fixture bytes\0\xff" {
+                return Err("unexpected supervised input".into());
+            }
+            let mut socket = std::os::unix::net::UnixStream::connect(argument(2, "socket")?)
+                .map_err(|_| "fixture handshake")?;
+            socket
+                .write_all(b"ready")
+                .map_err(|_| "fixture handshake")?;
+            socket.read_exact(&mut [0]).map_err(|_| "fixture release")?;
+            Ok(0)
+        }
         "hold-socket" => {
             let mut socket = std::os::unix::net::UnixStream::connect(argument(2, "socket")?)
                 .map_err(|e| e.to_string())?;

@@ -141,6 +141,7 @@ retained_artifacts = [{{ name="book-proof", path="public-proof", max_bytes=65536
             .prepare(&world.worktree, RUN, uid, gid)
             .unwrap();
         let plan = ExecutionPlan {
+            supervised_input: None,
             schema: Schema2,
             run_id: RUN.into(),
             test: "book".into(),

@@ -154,6 +154,8 @@ mod request_responsiveness;
 mod storage_cases;
 #[path = "root_acceptance/storage_upstream.rs"]
 mod storage_upstream_cases;
+#[path = "root_acceptance/supervised.rs"]
+mod supervised;
 #[path = "root_acceptance/terminal_ipc.rs"]
 mod terminal_ipc;
 
@@ -8450,6 +8452,10 @@ fn cases() -> Vec<Case> {
         (
             "selection_and_failed_check_retry_remain_non_readiness_proof",
             case_selection_and_failed_check_retry_remain_non_readiness_proof,
+        ),
+        (
+            "supervised_input_reaches_only_the_verified_child",
+            supervised::run,
         ),
         (
             "upgrade_drain_rejects_new_starts_and_stop_reason_is_operational",

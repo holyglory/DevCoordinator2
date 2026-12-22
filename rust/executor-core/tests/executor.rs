@@ -133,6 +133,7 @@ fn plan(repository: &Repository, run_id: &str, checks: Vec<CheckPlan>) -> Execut
     fs::create_dir_all(repository.current(run_id)).expect("create run directory");
     fs::create_dir_all(repository.logs(run_id)).expect("create log directory");
     ExecutionPlan {
+        supervised_input: None,
         database_checks: Default::default(),
         fixture_program: None,
         environment_files: BTreeMap::new(),

@@ -98,6 +98,9 @@ enum Command {
     /// Invoke an operation. Use --params-file - for bounded JSON on stdin.
     Call {
         operation: String,
+        /// Supply the private independent approval for supervised_check. Stdin is the input file.
+        #[arg(long, value_name = "FD")]
+        supervised_approval_fd: Option<i32>,
         #[arg(long, conflicts_with = "params_file")]
         params: Option<String>,
         #[arg(long, conflicts_with = "params")]
@@ -177,6 +180,11 @@ pub enum Invocation {
         output: String,
     },
     DeliverProject(Box<devcoordinator2_api::delivery::Deliver>),
+    Supervised {
+        operation: String,
+        params: Value,
+        approval_fd: i32,
+    },
     Remote {
         operation: String,
         params: Value,
@@ -330,9 +338,18 @@ impl Cli {
             }
             Command::Call {
                 operation: name,
+                supervised_approval_fd,
                 params,
                 params_file,
             } => {
+                if supervised_approval_fd.is_some()
+                    && (!matches!(name.as_str(), "test.start" | "test.retry")
+                        || params_file.as_deref() == Some(std::path::Path::new("-")))
+                {
+                    return Err(invalid(
+                        "Supervised starts and retries reserve stdin for the read-only input",
+                    ));
+                }
                 let definition = operation(&name).ok_or_else(|| {
                     invalid("Unknown operation; use operations or schema to discover it")
                 })?;
@@ -349,6 +366,22 @@ impl Cli {
                     return Err(invalid("Operation parameters must be an object"));
                 }
                 (definition.validate_params)(&params)?;
+                if let Some(approval_fd) = supervised_approval_fd {
+                    if params["supervised_check"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                        || approval_fd < 3
+                    {
+                        return Err(invalid(
+                            "Name the supervised_check and supply an independent approval descriptor above stderr",
+                        ));
+                    }
+                    return Ok(Invocation::Supervised {
+                        operation: name,
+                        params,
+                        approval_fd,
+                    });
+                }
                 match definition.id {
                     devcoordinator2_api::OperationId::BugReport => {
                         let p: devcoordinator2_api::params::BugReport =

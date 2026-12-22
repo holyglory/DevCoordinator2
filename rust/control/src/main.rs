@@ -235,6 +235,29 @@ async fn main() -> ExitCode {
             },
             Err(error) => configuration_error(format, &error.to_string()),
         },
+        Invocation::Supervised {
+            operation,
+            params,
+            approval_fd,
+        } => match Config::load() {
+            Ok(config) => match client::supervised_call(
+                &config.socket_path,
+                operation.clone(),
+                params,
+                context,
+                approval_fd,
+            )
+            .await
+            {
+                Ok(response) => render_response(response, format, Some(&operation)),
+                Err(error) => render_response(
+                    ResponseEnvelope::failure("", error),
+                    format,
+                    Some(&operation),
+                ),
+            },
+            Err(_) => configuration_error(format, "Supervised local execution is unavailable"),
+        },
         Invocation::Remote { operation, params } => match Config::load() {
             Ok(config) => {
                 match client::call(&config.socket_path, operation.clone(), params, context).await {

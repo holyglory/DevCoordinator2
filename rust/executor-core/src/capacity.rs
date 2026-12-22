@@ -31,6 +31,9 @@ pub struct CapacityObservation {
 type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ExecutorError>> + Send + 'a>>;
 
 pub trait CapacityPermit: Send {
+    fn take_supervised(&mut self) -> Option<crate::supervised::Handoff> {
+        None
+    }
     fn transport(&self) -> Option<&str> {
         None
     }
@@ -81,6 +84,9 @@ struct ProcessReservation {
     _reservation: Arc<ResourceReservation>,
 }
 impl CapacityPermit for ProcessReservation {
+    fn take_supervised(&mut self) -> Option<crate::supervised::Handoff> {
+        self._process._guard.take_supervised()
+    }
     fn transport(&self) -> Option<&str> {
         self._process._guard.transport()
     }
@@ -283,6 +289,8 @@ struct ReleaseRequest<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrokerResponse {
+    #[serde(default)]
+    supervised: bool,
     schema: u8,
     transport: Option<String>,
     status: String,
@@ -294,6 +302,7 @@ struct BrokerResponse {
 }
 
 struct UnixPermit {
+    supervised: Option<crate::supervised::Handoff>,
     transport: Option<String>,
     grant: Option<String>,
     stream: Option<UnixStream>,
@@ -303,6 +312,9 @@ struct UnixPermit {
 }
 
 impl CapacityPermit for UnixPermit {
+    fn take_supervised(&mut self) -> Option<crate::supervised::Handoff> {
+        self.supervised.take()
+    }
     fn transport(&self) -> Option<&str> {
         self.transport.as_deref()
     }
@@ -461,6 +473,27 @@ impl PermitProvider for UnixPermitProvider {
                     "capacity broker returned invalid capacity values",
                 ));
             }
+            // Acknowledge the JSON frame before receiving ancillary data.
+            // An ordinary read could otherwise discard the descriptor message.
+            let supervised = if response.supervised {
+                if self.plan_digest.is_none() || response.transport.is_some() {
+                    return Err(crate::supervised::unavailable());
+                }
+                let uid = rustix::process::getuid().as_raw();
+                Some(
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        stream
+                            .write_all(b"I")
+                            .await
+                            .map_err(|_| crate::supervised::unavailable())?;
+                        crate::supervised::Handoff::receive(&stream, uid).await
+                    })
+                    .await
+                    .map_err(|_| crate::supervised::unavailable())??,
+                )
+            } else {
+                None
+            };
             Ok(AcquiredPermit {
                 observation: CapacityObservation {
                     learned_capacity: Some(learned),
@@ -468,6 +501,7 @@ impl PermitProvider for UnixPermitProvider {
                     waited,
                 },
                 _guard: Box::new(UnixPermit {
+                    supervised,
                     transport: response.transport,
                     grant: None,
                     stream: Some(stream),

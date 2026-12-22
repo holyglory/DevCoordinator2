@@ -7,6 +7,7 @@ use devcoordinator2_executor_protocol::ArtifactReceipt;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct RunCoverage {
+    pub(super) supervised_input: Option<devcoordinator2_executor_protocol::SupervisedInput>,
     pub(super) test: String,
     pub(super) targets: Vec<String>,
     pub(super) selection: Vec<String>,
@@ -43,6 +44,7 @@ impl RunCoverage {
             self.requested_tier,
         );
         summary.targets = self.targets.clone();
+        summary.supervised_input_id = self.supervised_input.as_ref().map(|i| i.binding_id.clone());
         summary.case_selection = self.case_selection.clone();
         summary.fresh_from_run_id = self.fresh_from_run_id.clone();
         summary
@@ -62,6 +64,10 @@ impl RunHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let coverage = &self.coverage;
         TestStarted {
+            supervised_input_id: coverage
+                .supervised_input
+                .as_ref()
+                .map(|i| i.binding_id.clone()),
             run_id: self.run_id.clone(),
             repository_id: self.repository_id.clone(),
             worktree_id: self.worktree_id.clone(),
@@ -477,6 +483,11 @@ impl TestLifecycle {
         {
             return Err(changed_inputs());
         }
+        if let Some(input) = &self.supervised {
+            input
+                .verify(execution.0)
+                .map_err(|_| crate::supervised::refuse())?;
+        }
         Ok(())
     }
 
@@ -542,6 +553,13 @@ impl TestLifecycle {
             .find_evidence(worktree, run_id)
             .map_err(state_start_error)?
         {
+            if let Some(input) = &origin.supervised_input {
+                let summary = store
+                    .read_current_summary(worktree)
+                    .map_err(state_start_error)?
+                    .filter(|s| s.run_id == run_id);
+                self.verify_retry_input(worktree, run_id, summary.as_ref(), input)?;
+            }
             return Ok(origin);
         }
         if let Some(summary) = store
@@ -557,12 +575,17 @@ impl TestLifecycle {
                 )
             })?
             && report.run_id == run_id
+            && report.supervised_input.as_ref().map(|i| &i.binding_id)
+                == summary.supervised_input_id.as_ref()
             && report.test == summary.test
             && api_proof(report.proof) == summary.proof
             && report.selection == summary.selection
             && report.origin_run_id == summary.origin_run_id
             && api_tier(report.requested_tier) == summary.requested_tier
         {
+            if let Some(input) = &report.supervised_input {
+                self.verify_retry_input(worktree, run_id, Some(&summary), input)?;
+            }
             store
                 .record_evidence(
                     worktree,
@@ -608,6 +631,10 @@ impl TestLifecycle {
                 continue;
             };
             if coverage.selection.contains(&check.name)
+                || coverage
+                    .supervised_input
+                    .as_ref()
+                    .is_some_and(|input| input.check == check.name)
                 || check.completion != devcoordinator2_executor_protocol::CompletionMode::Process
                 || check.command.is_none()
                 || previous.artifacts.is_empty()

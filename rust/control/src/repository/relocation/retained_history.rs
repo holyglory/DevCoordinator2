@@ -296,6 +296,7 @@ fn terminal(
     let mut records = history.iter().filter(|row| row.run_id == summary.run_id);
     if !records.next().is_some_and(|run| {
         run.test == summary.test
+            && run.supervised_input_id == summary.supervised_input_id
             && run.status == summary.status
             && run.started_at == summary.started_at
             && run.finished_at == summary.finished_at

@@ -28,6 +28,7 @@ use crate::platform::{
 mod incoming;
 mod observation;
 pub(crate) mod remote;
+mod supervised;
 use remote::{Decision, RemotePeer, Route};
 
 pub const CAPACITY_PROTOCOL_SCHEMA: u8 = 1;
@@ -199,6 +200,7 @@ struct State {
     learned: u32,
     cap: Option<u32>,
     registered_runs: BTreeMap<String, u32>,
+    inputs: BTreeMap<String, Arc<supervised::LocalInput>>,
     remote: remote::RemoteState,
     resources: BTreeMap<String, BTreeMap<String, Vec<ResourceClaim>>>,
     reservations: BTreeMap<u64, Reservation>,
@@ -403,6 +405,8 @@ struct AcquireRequest {
 #[derive(Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BrokerResponse<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    supervised: bool,
     schema: u8,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -700,6 +704,7 @@ impl CapacityBroker {
         let (adjustment, learned, cap) = {
             let mut state = self.state()?;
             state.registered_runs.remove(run_id);
+            state.inputs.remove(run_id);
             state.remove_remote_run(run_id);
             state.resources.remove(run_id);
             state
@@ -1018,6 +1023,7 @@ impl CapacityBroker {
             write_response(
                 &mut stream,
                 &BrokerResponse {
+                    supervised: false,
                     schema: CAPACITY_PROTOCOL_SCHEMA,
                     status: "reserved",
                     transport: None,
@@ -1160,7 +1166,19 @@ impl CapacityBroker {
                 }
             }
         };
+        ownership.permit_id = Some(grant.permit_id.clone());
+        let input = match self
+            .verify_input(&request, &peer, &mut stream, &grant.permit_id)
+            .await
+        {
+            Ok(input) => input,
+            Err(_) => {
+                send_denied(&mut stream,"Supervised input changed or is no longer available. Restore the original approved files and start again.").await;
+                return Ok(());
+            }
+        };
         let response = BrokerResponse {
+            supervised: input.is_some(),
             schema: CAPACITY_PROTOCOL_SCHEMA,
             status: "granted",
             transport: ticket.map(|t| t.id()),
@@ -1170,8 +1188,11 @@ impl CapacityBroker {
             waited: Some(grant.waited),
             error: None,
         };
-        ownership.permit_id = Some(grant.permit_id.clone());
         write_response(&mut stream, &response).await?;
+        if let Some(input) = input {
+            self.send_input(&input, &mut stream, &grant.permit_id)
+                .await?;
+        }
 
         if let Some(ticket) = ticket {
             return self
@@ -1488,6 +1509,7 @@ impl State {
             learned,
             cap,
             registered_runs: BTreeMap::new(),
+            inputs: BTreeMap::new(),
             remote: remote::RemoteState {
                 available_mb: HostMemory::read(Path::new("/proc")).map_or(0, |m| m.available >> 20),
                 ..Default::default()
@@ -2093,6 +2115,7 @@ async fn read_line(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
 
 async fn send_denied(stream: &mut UnixStream, message: &str) {
     let response = BrokerResponse {
+        supervised: false,
         schema: CAPACITY_PROTOCOL_SCHEMA,
         status: "denied",
         transport: None,

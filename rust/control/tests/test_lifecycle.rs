@@ -681,6 +681,7 @@ impl UnitProcess for FixtureProcess {
 }
 
 struct FixtureSystemd {
+    executor_pid: u32,
     runs: Mutex<HashMap<String, SharedFixtureProcess>>,
     next_exit: AtomicI32,
     starts: AtomicU64,
@@ -700,6 +701,7 @@ struct FixtureSystemd {
 impl FixtureSystemd {
     fn new() -> Self {
         Self {
+            executor_pid: 500,
             runs: Mutex::new(HashMap::new()),
             next_exit: AtomicI32::new(0),
             starts: AtomicU64::new(0),
@@ -742,6 +744,10 @@ impl FixtureSystemd {
     fn write_report(specification: &TransientUnitSpec, exit: i32) {
         let plan_path = PathBuf::from(&specification.command[2]);
         let plan = ExecutionPlan::from_json(&std::fs::read(plan_path).unwrap()).unwrap();
+        if plan.supervised_input.is_some() {
+            // These tests run the real executor and persist its actual report.
+            return;
+        }
         let passed = exit == 0;
         let leaf = if passed {
             LeafStatus::Passed
@@ -805,6 +811,7 @@ impl FixtureSystemd {
             .collect();
         let current_dir = plan.current_dir.clone();
         let report = ExecutionReport {
+            supervised_input: None,
             schema: Schema2,
             run_id: plan.run_id,
             test: plan.test,
@@ -891,7 +898,7 @@ impl SystemdControl for FixtureSystemd {
             active_state: if running { "active" } else { "inactive" }.into(),
             sub_state: "fixture".into(),
             result: if running { "" } else { "success" }.into(),
-            main_pid: u32::from(running) * 500,
+            main_pid: u32::from(running) * self.executor_pid,
             restarts: 0,
             cgroup: "/fixture".into(),
         })
@@ -925,7 +932,7 @@ impl SystemdControl for FixtureSystemd {
                 let value = match *name {
                     "ActiveState" if running => "active".into(),
                     "ActiveState" => "inactive".into(),
-                    "MainPID" if running => "500".into(),
+                    "MainPID" if running => self.executor_pid.to_string(),
                     "MainPID" => "0".into(),
                     "ExecMainStatus" => exit.to_string(),
                     "Result" if running => String::new(),
@@ -1027,7 +1034,7 @@ impl SystemdControl for FixtureSystemd {
         }
         self.runs.lock().unwrap().values().find_map(|state| {
             let state = state.0.lock().unwrap();
-            (!state.done && pid == 500).then_some(
+            (!state.done && pid == self.executor_pid).then_some(
                 [if self.mismatch_uid.load(Ordering::SeqCst) {
                     state.uid.saturating_add(1)
                 } else {
@@ -1185,6 +1192,16 @@ impl LifecycleWorld {
         uid: u32,
         gid: u32,
     ) -> Self {
+        Self::with_executor(docker, clock, uid, gid, None)
+    }
+
+    fn with_executor(
+        docker: Arc<dyn DockerControl>,
+        clock: Arc<dyn Clock>,
+        uid: u32,
+        gid: u32,
+        executor: Option<PathBuf>,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         assert_ne!(uid, 0, "lifecycle fixture requires non-root caller");
@@ -1254,7 +1271,11 @@ command=["true"]
         let capacity =
             CapacityBroker::new(database.clone(), config.capacity_socket_path()).unwrap();
         let logs = TestLogService::new(database.clone(), registry.clone());
-        let systemd = Arc::new(FixtureSystemd::new());
+        let mut manager = FixtureSystemd::new();
+        if executor.is_some() {
+            manager.executor_pid = std::process::id();
+        }
+        let systemd = Arc::new(manager);
         let (lifetime, released) = std::sync::mpsc::channel();
         let command = Arc::new(FixtureCommand {
             _lifetime: Some(lifetime),
@@ -1280,7 +1301,7 @@ command=["true"]
             clock,
             monotonic.clone(),
             Arc::new(SequenceRandom(AtomicU64::new(0))),
-            PathBuf::from("/fixture/devcoordinator2-executor"),
+            executor.unwrap_or_else(|| PathBuf::from("/fixture/devcoordinator2-executor")),
         )
         .unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -1342,6 +1363,7 @@ command=["true"]
     ) -> Result<TestStarted, devcoordinator2_api::ProtocolError> {
         self.lifecycle.start(
             StartTest {
+                supervised_check: None,
                 targets: Vec::new(),
                 cases: Default::default(),
                 path: self.worktree.to_string_lossy().into_owned(),
@@ -1386,6 +1408,7 @@ command=["true"]
             .lifecycle
             .start(
                 StartTest {
+                    supervised_check: None,
                     targets: Vec::new(),
                     cases: Default::default(),
                     path: path.to_string_lossy().into_owned(),
@@ -1470,6 +1493,7 @@ command=["true"]
     }
     std::fs::write(world.worktree.join(".devcoordinator.toml"), config).unwrap();
     let request = StartTest {
+        supervised_check: None,
         path: world.worktree.to_string_lossy().into_owned(),
         test: None,
         targets: vec!["beta".into(), "alpha".into()],
@@ -2050,6 +2074,7 @@ fn interrupted_executor_retains_a_retry_receipt_without_rewriting_its_report() {
             .lifecycle
             .retry(
                 RetryTest {
+                    supervised_check: None,
                     mode: devcoordinator2_api::params::StartMode::Attach,
                     replace_run_id: None,
                     expected_worktree_id: None,
@@ -2956,6 +2981,7 @@ fn legacy_terminal_snapshot_is_reconciled_and_can_recover_its_missing_retry_rece
             .lifecycle
             .retry(
                 RetryTest {
+                    supervised_check: None,
                     mode: devcoordinator2_api::params::StartMode::Attach,
                     replace_run_id: None,
                     expected_worktree_id: None,
@@ -2985,6 +3011,7 @@ fn legacy_terminal_snapshot_is_reconciled_and_can_recover_its_missing_retry_rece
         .lifecycle
         .retry(
             RetryTest {
+                supervised_check: None,
                 mode: devcoordinator2_api::params::StartMode::Attach,
                 replace_run_id: None,
                 expected_worktree_id: None,
@@ -3010,6 +3037,7 @@ fn passing_checks_do_not_become_retry_targets() {
     world.wait_status(TestStatus::Passed);
     let result = world.lifecycle.retry(
         RetryTest {
+            supervised_check: None,
             mode: devcoordinator2_api::params::StartMode::Attach,
             replace_run_id: None,
             expected_worktree_id: None,
@@ -3846,6 +3874,7 @@ fn equivalent_start_attaches_to_the_active_run_by_default() {
     let first = world.start();
     let starts = world.systemd.starts.load(Ordering::SeqCst);
     let request = StartTest {
+        supervised_check: None,
         targets: Vec::new(),
         cases: Default::default(),
         path: world.worktree.to_string_lossy().into_owned(),
@@ -3910,6 +3939,7 @@ fn repeated_registration_start_and_retry_explain_a_held_relocation_fence() {
     let retry = || {
         world.lifecycle.retry(
             RetryTest {
+                supervised_check: None,
                 mode: devcoordinator2_api::params::StartMode::Attach,
                 replace_run_id: None,
                 expected_worktree_id: None,
@@ -4066,6 +4096,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
         .lifecycle
         .retry(
             RetryTest {
+                supervised_check: None,
                 mode: devcoordinator2_api::params::StartMode::Attach,
                 replace_run_id: None,
                 expected_worktree_id: None,
@@ -4094,6 +4125,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     world.systemd.fail_spawn.store(true, Ordering::SeqCst);
     let failed_launch = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),
@@ -4126,6 +4158,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     let stops_before = world.systemd.stops.load(Ordering::SeqCst);
     let capture_start = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),
@@ -4156,6 +4189,7 @@ fn lifecycle_completes_cancels_supersedes_lists_and_retries() {
     world.systemd.mismatch_uid.store(true, Ordering::SeqCst);
     let mismatch = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),
@@ -4287,6 +4321,7 @@ database="app_test"
     let started = lifecycle
         .start(
             StartTest {
+                supervised_check: None,
                 targets: Vec::new(),
                 cases: Default::default(),
                 path: worktree.to_string_lossy().into_owned(),
@@ -5989,6 +6024,7 @@ fn deferred_recovery_cannot_erase_newly_admitted_release_runs() {
     let during = world.lifecycle.admission_status().unwrap();
     let attempt = world.lifecycle.start(
         StartTest {
+            supervised_check: None,
             targets: Vec::new(),
             cases: Default::default(),
             path: world.worktree.to_string_lossy().into_owned(),

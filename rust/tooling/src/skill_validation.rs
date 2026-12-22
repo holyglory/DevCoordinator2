@@ -712,6 +712,7 @@ pub fn build_validation_plan(
         &serde_json::to_vec(&checks).map_err(|error| format!("cannot encode checks: {error}"))?,
     );
     let plan = ExecutionPlan {
+        supervised_input: None,
         database_checks: Default::default(),
         fixture_program: None,
         environment_files: BTreeMap::new(),
@@ -981,6 +982,7 @@ pub fn self_test(executor: &Path, leaf: &Path) -> Result<Value, String> {
         );
         let run_id = "validator-self-test";
         let plan = ExecutionPlan {
+            supervised_input: None,
             database_checks: Default::default(),
             fixture_program: None,
             environment_files: BTreeMap::new(),

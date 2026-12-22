@@ -2492,6 +2492,11 @@ fn process_request(
     let diagnostics_dir = leaf_log_directory(log_dir, &log_selector).join("diagnostics");
     let evidence_dir = leaf_log_directory(log_dir, &log_selector).join("evidence");
     ProcessRequest {
+        supervised_input: plan
+            .supervised_input
+            .as_ref()
+            .filter(|input| input.check == leaf && input.check == check.name)
+            .cloned(),
         progress,
         run_id: plan.run_id.clone(),
         check_name: check.name.clone(),
@@ -3255,6 +3260,7 @@ fn write_report(
             .sum::<u64>(),
     );
     let report = ExecutionReport {
+        supervised_input: plan.supervised_input.clone(),
         schema: Schema2,
         run_id: plan.run_id.clone(),
         test: plan.test.clone(),

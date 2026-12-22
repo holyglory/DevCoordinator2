@@ -59,6 +59,7 @@ pub(crate) use launch::changed_worktree;
 
 mod launch;
 mod remote_capacity;
+mod supervised;
 
 struct PreparedSelection {
     specification: TestSpec,
@@ -108,6 +109,7 @@ const RUN_FORMAT: &[FormatItem<'static>] =
 #[derive(Clone)]
 pub struct TestLifecycle {
     inner: Arc<Inner>,
+    supervised: Option<Arc<devcoordinator2_executor_core::supervised::Handoff>>,
 }
 
 struct LogMaintenanceScope<'a> {
@@ -365,6 +367,7 @@ impl TestLifecycle {
             clock.clone(),
         );
         let lifecycle = Self {
+            supervised: None,
             inner: Arc::new(Inner {
                 databases: Arc::new(DatabasePool::new(
                     docker.clone(),
@@ -395,7 +398,7 @@ impl TestLifecycle {
         let weak = Arc::downgrade(&lifecycle.inner);
         lifecycle.inner.capacity.set_memory_pressure_handler(Arc::new(move || {
             if let Some(inner) = weak.upgrade() {
-                let lifecycle = Self { inner };
+                let lifecycle = Self { inner, supervised:None };
                 if let Err(error) = lifecycle.relieve_memory_pressure(|| HostMemory::read(Path::new("/proc"))) {
                     tracing::error!(code = ?error.code, "governed memory emergency cleanup failed");
                 }
@@ -632,6 +635,11 @@ impl TestLifecycle {
         }
         if let Ok(Some(report)) = self.inner.store.read_report(&current)
             && report.run_id == summary.run_id
+            && report
+                .supervised_input
+                .as_ref()
+                .map(|input| &input.binding_id)
+                == summary.supervised_input_id.as_ref()
             && report.test == summary.test
         {
             apply_report(&mut summary, &report).map_err(state_error)?;
@@ -724,6 +732,17 @@ impl TestLifecycle {
         Ok(())
     }
 
+    #[doc(hidden)]
+    pub fn with_supervised_input(
+        &self,
+        input: devcoordinator2_executor_core::supervised::Handoff,
+    ) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            supervised: Some(Arc::new(input)),
+        }
+    }
+
     pub fn start(&self, params: StartTest, caller: &Caller) -> Result<TestStarted, ProtocolError> {
         if params.test.is_some() && !params.targets.is_empty() {
             return Err(ProtocolError::new(
@@ -737,6 +756,7 @@ impl TestLifecycle {
     pub fn retry(&self, params: RetryTest, caller: &Caller) -> Result<TestStarted, ProtocolError> {
         self.start_inner(
             StartTest {
+                supervised_check: params.supervised_check,
                 path: params.path,
                 expected_worktree_id: params.expected_worktree_id,
                 test: params.test,
@@ -906,6 +926,10 @@ impl TestLifecycle {
             .source_digest(&self.inner.executor, worktree, execution_uid, execution_gid)
             .map_err(command_start_error)?;
         let coverage = RunCoverage {
+            supervised_input: self
+                .supervised
+                .as_ref()
+                .map(|input| input.binding().clone()),
             test: specification.name.clone(),
             targets: specification.targets.clone(),
             case_selection,
@@ -943,6 +967,12 @@ impl TestLifecycle {
             ));
         }
         launch::validate_replacement(&params)?;
+        if params.supervised_check.as_ref()
+            != self.supervised.as_ref().map(|input| &input.binding().check)
+            || self.supervised.is_some() && (caller.via_edge || caller.is_console())
+        {
+            return Err(crate::supervised::refuse());
+        }
         let deadline = params
             .deadline_at
             .as_deref()
@@ -1036,7 +1066,21 @@ impl TestLifecycle {
             )
         };
         let mut reused = BTreeMap::new();
+        if let Some(input) = &self.supervised {
+            let check = selected
+                .iter()
+                .find(|c| c.name == input.binding().check)
+                .ok_or_else(crate::supervised::refuse)?;
+            if !specification.env.is_empty()
+                || !input.matches(&worktree, &coverage.test, &coverage.config_digest, check)
+            {
+                return Err(crate::supervised::refuse());
+            }
+        }
         if let Some(origin) = &origin {
+            if origin.supervised_input != coverage.supervised_input {
+                return Err(crate::supervised::refuse());
+            }
             if let Some(receipts) =
                 self.reusable_prerequisites(origin, &coverage, &selected, &worktree, execution)?
             {
@@ -1049,7 +1093,9 @@ impl TestLifecycle {
         }
         // The configuration may itself be ignored by Git. Check it explicitly
         // after fingerprinting and validating any reusable prerequisites.
-        if origin.is_some() && self.current_handle(&registered.worktree_id).is_some() {
+        if (origin.is_some() || self.supervised.is_some())
+            && self.current_handle(&registered.worktree_id).is_some()
+        {
             // Receipt checking may take longer than fingerprinting the
             // source. Neither attach nor replace using the pre-check digest.
             self.verify_launch_inputs(&worktree, &coverage, execution)
@@ -1112,6 +1158,16 @@ impl TestLifecycle {
             &unit,
             &environment,
         )?;
+        if let Some(input) = &self.supervised {
+            if remote.is_some()
+                || crate::local_project::transport::image(&self.inner.executor).is_none()
+            {
+                return Err(crate::supervised::refuse());
+            }
+            input
+                .verify(execution_uid)
+                .map_err(|_| crate::supervised::refuse())?;
+        }
         let mut admission = self
             .inner
             .admission
@@ -1178,7 +1234,20 @@ impl TestLifecycle {
             OsString::from("run"),
             prepared.current_path.join(PLAN_FILE).into_os_string(),
         ];
-        if let Some(remote) = remote {
+        if let Some(input) = &self.supervised {
+            if let Err(error) = self.register_supervision(
+                input.clone(),
+                execution,
+                &registered,
+                &unit,
+                &plan,
+                &environment,
+            ) {
+                self.rollback_accepted_start(&worktree, &run_id, &containers);
+                return Err(error);
+            }
+            executor_command.push(OsString::from("--confirm-inputs"));
+        } else if let Some(remote) = remote {
             if let Err(error) = self.inner.capacity.register_remote_run(&run_id, remote) {
                 self.rollback_accepted_start(&worktree, &run_id, &containers);
                 return Err(error);
@@ -1487,6 +1556,7 @@ impl TestLifecycle {
         {
             records.retain(|record| record.run_id != current.run_id);
             records.push(crate::test_state::TestHistoryEntry {
+                supervised_input_id: current.supervised_input_id,
                 targets: current.targets.clone(),
                 work: current.work,
                 run_id: current.run_id,
@@ -1523,6 +1593,7 @@ impl TestLifecycle {
         let mut bytes = 0;
         for record in &records[start..end] {
             let row = devcoordinator2_api::results::TestHistoryRun {
+                supervised_input_id: record.supervised_input_id.clone(),
                 targets: record.targets.clone(),
                 work: record.work.clone(),
                 run_id: record.run_id.clone(),
@@ -2518,6 +2589,7 @@ impl TestLifecycle {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let plan = ExecutionPlan {
+            supervised_input: coverage.supervised_input.clone(),
             database_checks: selected
                 .iter()
                 .filter(|check| {
@@ -3046,7 +3118,12 @@ impl TestLifecycle {
         use crate::test_state::TestStateError;
         use devcoordinator2_api::results::TestReportIssue;
         match self.inner.store.read_report(&handle.current) {
-            Ok(Some(report)) if !report_matches(handle, &report) => {
+            Ok(Some(report))
+                if !report_matches(handle, &report)
+                    || (report.supervised_input.is_some()
+                        && report.status == RunStatus::Passed
+                        && !self.inner.capacity.input_delivered(&handle.run_id)) =>
+            {
                 (None, Some(TestReportIssue::IdentityMismatch))
             }
             Ok(Some(report)) => {
@@ -3250,7 +3327,12 @@ impl TestLifecycle {
             ProtocolError::new(ErrorCode::InternalError, "cannot create test run ID")
                 .with_detail(error.to_string())
         })?;
-        Ok(format!("t{timestamp}-{}", lower_hex(&random)))
+        let suffix = if self.supervised.is_some() {
+            crate::test_state::SUPERVISED_RUN_SUFFIX
+        } else {
+            ""
+        };
+        Ok(format!("t{timestamp}-{}{suffix}", lower_hex(&random)))
     }
 
     fn timestamp(&self) -> Result<String, ProtocolError> {
@@ -3565,6 +3647,16 @@ fn apply_report(
     summary: &mut TestSummary,
     report: &ExecutionReport,
 ) -> Result<(), crate::test_state::TestStateError> {
+    if report
+        .supervised_input
+        .as_ref()
+        .map(|input| &input.binding_id)
+        != summary.supervised_input_id.as_ref()
+    {
+        return Err(crate::test_state::TestStateError::Invalid(
+            "supervised input receipt mismatch".into(),
+        ));
+    }
     let all_checks = &report.checks;
     summary.requested_tier = api_tier(report.requested_tier);
     summary.readiness_eligible = report.readiness_eligible;
@@ -3696,6 +3788,7 @@ where
 fn report_matches(handle: &RunHandle, report: &ExecutionReport) -> bool {
     let coverage = &handle.coverage;
     report.run_id == handle.run_id
+        && report.supervised_input == coverage.supervised_input
         && report.test == coverage.test
         && report.proof == coverage.proof
         && report.selection == coverage.selection

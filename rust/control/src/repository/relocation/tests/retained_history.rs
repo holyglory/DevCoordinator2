@@ -62,6 +62,7 @@ fn run_with_clock(world: &World, nested: &Path, clock: std::sync::Arc<dyn crate:
     lifecycle
         .start(
             devcoordinator2_api::params::StartTest {
+                supervised_check: None,
                 path: nested.to_string_lossy().into_owned(),
                 test: Some("quick".into()),
                 checks: vec![],
@@ -329,6 +330,15 @@ fn real_parent_move_preserves_uninspected_terminal_history_without_inventing_a_c
         rows.push(rows[0].clone());
         write_owned(&path, serde_json::to_vec(&duplicate).unwrap());
         refuse("ambiguous receipt");
+        let mut inserted = original.clone();
+        if name == "history.json" {
+            inserted["runs"][0]["supervised_input_id"] = "a".repeat(64).into();
+        } else {
+            inserted["runs"][0]["supervised_input"] =
+                serde_json::json!({"check":"unit", "binding_id":"a".repeat(64)});
+        }
+        write_owned(&path, serde_json::to_vec(&inserted).unwrap());
+        refuse("foreign supervised input");
         let mut changed = original;
         if name == "history.json" {
             changed["runs"][0]["started_at"] = report["started_at"].clone();
