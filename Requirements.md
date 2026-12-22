@@ -960,6 +960,13 @@ not contradict them.
   project directory use the same grouped navigation model. Sketches is reachable
   from the project directory, while host-wide Storage, Health, Bugs, Feature
   requests, Agent hub, Shared glossary, and Administration remain global.
+- **REQ-CONSOLE-09** (2026-12-22): Tests, Deployments, Usage and Performance
+  share one searchable repository and worktree selector. Expand a registered
+  source to see its authorized checkouts, including explicitly adopted copies.
+  Bind a selected worktree to its physical repository and recheck both on
+  navigation. Preserve the selection across these views. Never attribute a
+  candidate's deployment or repository-wide measurements to that worktree.
+  Show when separate measurements are unavailable.
 
 ## Public access (REQ-ACCESS, P5)
 

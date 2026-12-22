@@ -51,6 +51,16 @@ owned sources without a native event mechanism. No agent, conversation, turn,
 task-execution, or wake-up semantics are introduced; clients decide what an
 event or elapsed heartbeat means.
 
+## test.list
+
+List visible test summaries with an optional `repository_id`, a page
+`limit` from 1 to 50 and the prior page's `next_worktree_id` as
+`after_worktree_id`. To inspect one checkout, supply both its physical
+`repository_id` and `worktree_id` and omit the cursor. Find the pair with
+[`project.context`](project-explorer.md). An exact lookup never substitutes
+another checkout. The result can be empty, for example when there is no
+visible run for that checkout.
+
 ## test.start
 
 Args:

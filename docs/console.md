@@ -22,6 +22,27 @@ project page on desktop, Sketches is one click away. On compact screens, open
 **Project views** and choose **Sketches**. The project list becomes a keyboard
 accessible drawer there. On desktop its width and collapsed state persist.
 
+On **Tests**, **Deployments**, **Usage** and **Performance**, open the button
+beside the project name to choose a repository and worktree. Expand a source
+to see its authorized checkouts. Search by branch, worktree ID or physical
+repository ID within the expanded sources. Load more matches without losing
+the current list. Use the arrow keys to move through choices, Enter to
+choose and Escape to return to the button. **All worktrees** restores the
+repository view.
+
+The selection stays with you across these four pages and when you reload a
+link. The URL carries the physical repository in `repository` and the selected
+worktree ID in `tree`. The `worktree` parameter in a test evidence link still
+identifies the run's evidence. The Console verifies membership and access
+before showing results. A missing or mismatched registration cannot silently
+switch the page to another checkout.
+
+Tests shows the selected checkout's run. Deployments shows sites owned by
+that checkout, even when a different checkout supplied the running version.
+Usage and Performance explain any missing worktree measurements. Choose
+**All worktrees** for available repository totals. The [project registry
+contract](project-explorer.md) describes the identities used for each lookup.
+
 ```mermaid
 flowchart LR
     Console --> Projects
