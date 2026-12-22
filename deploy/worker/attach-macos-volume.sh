@@ -55,8 +55,10 @@ image="$disk/DevCoordinator2/Work.sparsebundle"
 [ ! -L "$root" ] && [ -d "$root" ] || unavailable
 if [ "$(stat -f %d "$root")" = "$(stat -f %d "$base")" ]; then
     # Even during login the resident cannot populate the internal disk.
-    [ "$(stat -f '%u:%Lp:%Sf' "$root")" = "$uid:500:uchg" ] &&
-        [ -z "$(ls -A "$root")" ] || unavailable
+    [ "$(stat -f '%u:%Lp:%Sf' "$root")" = "$uid:500:uchg" ] || unavailable
+    # Check the listing's exit status. A privacy denial can yield no output.
+    entries=$(ls -Aq "$root") || unavailable
+    [ -z "$entries" ] || unavailable
     if ! device=$(info "$volume" DeviceNode); then
         hdiutil attach -quiet -noautoopen -nomount -owners on "$image" || unavailable
         device=$(info "$volume" DeviceNode) || unavailable
