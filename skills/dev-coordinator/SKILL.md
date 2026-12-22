@@ -788,9 +788,13 @@ For continuing persistent work, read or set `review.policy` for the repository
 and workstream. Coordinator owns the 24-hour default review window, the one-hour
 escalation and validated `review.record` receipts. Act on reminders before
 unrelated work; after escalation complete the review or record an explicit user
-override without clearing the obligation. Native alarm capabilities register a
-leased `review.delivery` route automatically when the policy is used. Other
-clients can receive a bounded reminder subset with normal tool responses.
+override without clearing the obligation. Creating a policy from its own work
+context registers the native alarm recipient when available. Only that recipient
+can renew the same route through ordinary calls. Expiry restores message
+delivery. Reading or following the clock leaves the recipient unchanged.
+Use `review.delivery.register` to assign an existing scope or deliberately
+transfer it. Check the owner, lease, dates and last receipt afterward.
+Clients can receive a bounded reminder subset with normal tool responses.
 Check the full pending queue with the paging procedure above. Recheck the
 policy and latest receipt before acting. Acknowledge only your own deliveries.
 Neither message acknowledgement nor native `alarm_ack` completes a review.

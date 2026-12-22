@@ -306,8 +306,16 @@ fn inspecting_another_scope_cannot_take_its_reminders_even_after_expiry() {
             .unwrap();
         let original = read();
         assert_eq!(original["owner_thread_id"], first);
-        inbox
+        let renewed = inbox
             .call_as("review.policy.status", scope(), owner())
+            .unwrap();
+        assert_eq!(renewed["data"]["lease_expires_at"], now + 5000);
+        inbox
+            .call_as(
+                "review.policy.status",
+                scope(),
+                client(first, "site", now + 2000),
+            )
             .unwrap();
         assert_eq!(read()["lease_expires_at"], now + 5000);
         // Expire only the registration, preserving the original due window.
@@ -345,6 +353,14 @@ fn inspecting_another_scope_cannot_take_its_reminders_even_after_expiry() {
         assert_eq!(read()["owner_thread_id"], first);
         assert_eq!(read()["delivery_route"], "agent_messages");
         assert_eq!(inbox.poll(None, 1).messages[0].message_id, fallback_id);
+        let same_scope_reader = inbox
+            .call_as(
+                "plan.overview",
+                json!({"repository_id":REPO}),
+                client(other, "site", now + 6000),
+            )
+            .unwrap();
+        assert!(same_scope_reader["agent_messages"].is_null());
         let transferred = inbox
             .call_as(
                 "review.delivery.register",

@@ -332,6 +332,12 @@ not contradict them.
   expiry. Acknowledgement requires the live claimant. Hide resolved reminders
   from polling, claims, acknowledgements and inline delivery. Preserve review
   history and require a validated review receipt for completion.
+- **REQ-MESSAGE-03** (2026-12-22) Register a native reminder recipient on
+  creation of its own workstream. Renew only the same active registration.
+  Inspection, lease expiry and following a clock never transfer ownership.
+  Restore message delivery on expiry, suppress duplicates on renewal and keep
+  inline reminders with their recipient. Explicit registration transfers
+  pending reminders while preserving dates, escalation and review receipts.
 
 ## Agent Settings and assignments (REQ-ROUTING)
 

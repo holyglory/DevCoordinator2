@@ -448,6 +448,23 @@ window or hard-stop into new work. Historical clock actions are retained in
 Coordinator history. Legacy runtime state marked `schedulingActive:false` is
 migration evidence only and cannot block Coordinator implementation.
 
+On creation, a matching local work context with a valid native alarm can
+register the initial recipient. Subsequent requests may extend that same
+thread's lease in the same scope and namespace. Reading a policy, following
+its clock or waiting for expiry cannot reassign it. After expiry the existing
+reminder remains available through `agent.message.poll`. An attributed call
+receives inline reminders only for its workstream and recipient, or for its
+unassigned workstream. A live native lease suppresses duplicate fallback
+delivery, including claims and acknowledgements.
+
+To register an existing scope or deliberately transfer it, submit
+`review.delivery.register` with the exact repository and workstream,
+`owner_thread_id`, `mode` of `codex_alarm`, `alarm_namespace`,
+`capability_revision` of 1 and a future `lease_expires_at` in UTC milliseconds
+within 48 hours. Verify the resulting owner, route and expiry and reconcile
+pending alarms with `review.delivery.pending`. The current dates and completed
+receipt stay in place.
+
 `review.prepare` accepts:
 
 ```json
