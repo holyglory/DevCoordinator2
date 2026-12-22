@@ -105,6 +105,11 @@ struct ResolvedDeployment {
     specification: DeploymentSpec,
 }
 
+struct ServingRuntime {
+    specification: DeploymentSpec,
+    bindings: Vec<ComponentRow>,
+}
+
 struct DeploymentTarget {
     row: Option<DeploymentRow>,
     deployment_id: String,
@@ -5061,16 +5066,21 @@ impl Deployments {
     }
 
     fn validate_or_withdraw_route(&self, deployment_id: &str) -> Result<bool, ProtocolError> {
-        self.check_route(deployment_id, |reason| {
+        let Some(row) = self.store.get(deployment_id)? else {
+            return Ok(false);
+        };
+        self.check_route(&row, |reason| {
             self.publish_route_event(deployment_id, Some(reason));
         })
+        .map(|route| route.is_some())
     }
 
     fn check_route(
         &self,
-        deployment_id: &str,
+        row: &DeploymentRow,
         on_withdrawal: impl FnOnce((String, RouteWithdrawalReason)),
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Option<(ManagedRoute, ServingRuntime)>, ProtocolError> {
+        let deployment_id = row.deployment_id.as_str();
         let (route, lease_failure) = self
             .database
             .read(|connection| {
@@ -5083,30 +5093,25 @@ impl Deployments {
             })
             .map_err(database_error)?;
         let Some(route) = route else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(port) = route.port else {
             // Retry publication after an interrupted write without inventing
             // another withdrawal or changing the original evidence.
             self.routes.publish_current()?;
-            return Ok(false);
+            return Ok(None);
         };
         let failure = match lease_failure {
             Some(reason) => reason,
-            None => match self.route_runtime_failure(
-                deployment_id,
-                &route.component,
-                port,
-                Some(&route.domain),
-            )? {
-                Some(reason) => reason,
-                None => return Ok(true),
+            None => match self.route_runtime(row, &route.component, port, Some(&route.domain))? {
+                Err(reason) => reason,
+                Ok(runtime) => return Ok(Some((route, runtime))),
             },
         };
         if self.withdraw_route(deployment_id, &route, failure)? {
             on_withdrawal((route.component, failure));
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn withdraw_route(
@@ -5132,39 +5137,50 @@ impl Deployments {
         port: u16,
         expected_domain: Option<&str>,
     ) -> Result<Option<RouteWithdrawalReason>, ProtocolError> {
-        use RouteWithdrawalReason::*;
         let Some(row) = self.store.get(deployment_id)? else {
-            return Ok(Some(GenerationMismatch));
+            return Ok(Some(RouteWithdrawalReason::GenerationMismatch));
         };
-        let Ok(specification) = stored_deployment_specification(&row) else {
-            return Ok(Some(BindingMismatch));
+        Ok(self.route_runtime(&row, name, port, expected_domain)?.err())
+    }
+
+    fn route_runtime(
+        &self,
+        row: &DeploymentRow,
+        name: &str,
+        port: u16,
+        expected_domain: Option<&str>,
+    ) -> Result<Result<ServingRuntime, RouteWithdrawalReason>, ProtocolError> {
+        use RouteWithdrawalReason::*;
+        let deployment_id = row.deployment_id.as_str();
+        let Ok(specification) = stored_deployment_specification(row) else {
+            return Ok(Err(BindingMismatch));
         };
         if let Some(domain) = expected_domain
             && (row.domain.as_deref() != Some(domain)
-                || DeploymentStore::effective_domain(Some(&row), &specification, &row.source)
+                || DeploymentStore::effective_domain(Some(row), &specification, &row.source)
                     .as_deref()
                     != Some(domain))
         {
-            return Ok(Some(DomainConflict));
+            return Ok(Err(DomainConflict));
         }
         let Some(component) = specification
             .route_component()
             .filter(|component| component.name == name)
         else {
-            return Ok(Some(BindingMismatch));
+            return Ok(Err(BindingMismatch));
         };
         let Ok(bindings) = self.store.components(deployment_id) else {
-            return Ok(Some(RuntimeUnverified));
+            return Ok(Err(RuntimeUnverified));
         };
-        let Some(binding) = bindings.into_iter().find(|r| r.name == name) else {
-            return Ok(Some(BindingMismatch));
+        let Some(binding) = bindings.iter().find(|r| r.name == name) else {
+            return Ok(Err(BindingMismatch));
         };
         let (Some(kind), Some(identity)) = (&binding.binding_kind, &binding.binding_identity)
         else {
-            return Ok(Some(BindingMismatch));
+            return Ok(Err(BindingMismatch));
         };
         if binding.desired_state != "running" {
-            return Ok(Some(ComponentUnhealthy));
+            return Ok(Err(ComponentUnhealthy));
         }
         if component.kind == ComponentKind::Process
             && (kind != "unit"
@@ -5179,25 +5195,31 @@ impl Deployments {
                 }))
             || component.kind == ComponentKind::Docker && kind != "container"
         {
-            return Ok(Some(BindingMismatch));
+            return Ok(Err(BindingMismatch));
         }
         // A stopped independent worker or a failed finite job need not take
         // down a healthy committed endpoint. Prove the serving container.
         if component.kind == ComponentKind::Compose {
             if kind != "compose" || !self.managed_compose_binding(deployment_id, name, identity)? {
-                return Ok(Some(BindingMismatch));
+                return Ok(Err(BindingMismatch));
             }
         } else {
-            match self.component_status(&row, &binding, Some(component), Some(port)) {
+            match self.component_status(row, binding, Some(component), Some(port)) {
                 Ok(live) if live.state == "running" && live.health == "healthy" => {}
-                Ok(_) => return Ok(Some(ComponentUnhealthy)),
-                Err(_) => return Ok(Some(RuntimeUnverified)),
+                Ok(_) => return Ok(Err(ComponentUnhealthy)),
+                Err(_) => return Ok(Err(RuntimeUnverified)),
             }
         }
         if !self.binding_owns_port(component, &(kind.clone(), identity.clone()), port) {
-            return Ok(Some(PortOwnershipUnverified));
+            return Ok(Err(PortOwnershipUnverified));
         }
-        Ok((!self.health.tcp_probe("127.0.0.1", port)).then_some(ListenerUnreachable))
+        if !self.health.tcp_probe("127.0.0.1", port) {
+            return Ok(Err(ListenerUnreachable));
+        }
+        Ok(Ok(ServingRuntime {
+            specification,
+            bindings,
+        }))
     }
 
     fn origin_target(
@@ -6576,6 +6598,8 @@ mod tests {
     struct MutationDocker {
         states: Mutex<HashMap<String, ContainerState>>,
         inspections: Mutex<HashMap<String, serde_json::Value>>,
+        state_checks: Mutex<Vec<String>>,
+        exec_count: AtomicU64,
         actions: Mutex<Vec<String>>,
         next: AtomicU64,
         fail_create: std::sync::atomic::AtomicBool,
@@ -6592,6 +6616,8 @@ mod tests {
             Self {
                 states: Mutex::new(HashMap::new()),
                 inspections: Mutex::new(HashMap::new()),
+                state_checks: Mutex::new(Vec::new()),
+                exec_count: AtomicU64::new(0),
                 actions: Mutex::new(Vec::new()),
                 next: AtomicU64::new(1),
                 fail_create: std::sync::atomic::AtomicBool::new(false),
@@ -6721,6 +6747,7 @@ mod tests {
         }
 
         fn container_state(&self, identity: &ExactContainerId) -> ContainerState {
+            self.state_checks.lock().unwrap().push(identity.to_string());
             self.states
                 .lock()
                 .unwrap()
@@ -6793,6 +6820,7 @@ mod tests {
             _argv: &[String],
             _timeout: Duration,
         ) -> bool {
+            self.exec_count.fetch_add(1, Ordering::Relaxed);
             true
         }
 
@@ -9301,6 +9329,20 @@ depends_on=["db"]
                 .lease_id,
             owner.components[0].lease_id
         );
+
+        // A periodic pass over a healthy owner needs one status lookup.
+        // Full readiness commands belong to startup and actual recovery.
+        docker.state_checks.lock().unwrap().clear();
+        docker.exec_count.store(0, Ordering::Relaxed);
+        service.reconcile_routes().unwrap();
+        let checks = docker
+            .state_checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == db.as_str())
+            .count();
+        assert_eq!((checks, docker.exec_count.load(Ordering::Relaxed)), (1, 0));
 
         // A web listener may stay up when its database has gone away.
         // A healthy TCP port alone must not strand that dependency.

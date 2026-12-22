@@ -100,8 +100,19 @@ impl Deployments {
         // Save the rejected lease before any attempted start. The private
         // withdrawal receipt stays intact over failed probes and restarts.
         let mut withdrawn = None;
-        let published = self.check_route(id, |event| withdrawn = Some(event))?;
-        let result = self.resume_site(id, published);
+        let serving = self.check_route(&row, |event| withdrawn = Some(event))?;
+        let databases = if let Some((route, runtime)) = &serving
+            && !self.startup_site(id, route)?
+        {
+            let exited = self.exited_databases(runtime)?;
+            if exited.is_empty() {
+                return Ok(true);
+            }
+            Some(exited)
+        } else {
+            None
+        };
+        let result = self.resume_site(id, serving.is_some(), databases.as_ref());
         // The edge must stop routing immediately, but waiters need only the
         // final outcome of this guarded attempt. Avoid notifying a transient
         // withdrawal followed by recovery in the same step.
@@ -118,7 +129,61 @@ impl Deployments {
         result
     }
 
-    fn resume_site(&self, id: &str, published: bool) -> Result<bool, ProtocolError> {
+    /// A working listener can hide an exited database. Inspect just the
+    /// saved, exact container on routine passes. Only an exit warrants
+    /// opening the checkout, proving ownership and testing readiness.
+    fn exited_databases(
+        &self,
+        runtime: &ServingRuntime,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
+        let mut exited = BTreeSet::new();
+        for component in &runtime.specification.components {
+            if component.kind != ComponentKind::Postgres || !component.depends_on.is_empty() {
+                continue;
+            }
+            let Some(saved) = runtime.bindings.iter().find(|binding| {
+                binding.name == component.name && binding.desired_state == "running"
+            }) else {
+                continue;
+            };
+            let identity = if let Some(shared) = &component.shared_from {
+                let Some((owner, name)) = shared.split_once('/') else {
+                    continue;
+                };
+                self.database
+                    .read(|db| {
+                        Ok(db
+                            .query_row(
+                                "SELECT binding_identity FROM components
+                             WHERE deployment_id=$1 AND name=$2 AND type='postgres'
+                               AND desired_state='running' AND binding_kind='container'
+                               AND binding_identity IS NOT NULL",
+                                [owner, name],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?)
+                    })
+                    .map_err(database_error)?
+            } else if saved.binding_kind.as_deref() == Some("container") {
+                saved.binding_identity.clone()
+            } else {
+                None
+            };
+            if let Some(id) = identity.and_then(|id| ExactContainerId::parse(id).ok())
+                && self.docker.container_state(&id).status.as_deref() == Some("exited")
+            {
+                exited.insert(component.name.clone());
+            }
+        }
+        Ok(exited)
+    }
+
+    fn resume_site(
+        &self,
+        id: &str,
+        published: bool,
+        databases: Option<&BTreeSet<String>>,
+    ) -> Result<bool, ProtocolError> {
         let (route, withdrawal) = self
             .database
             .read_transaction(|db| {
@@ -133,7 +198,6 @@ impl Deployments {
             .map_err(database_error)?;
         let Some(route) = route else { return Ok(true) };
         let startup = self.startup_site(id, &route)?;
-        let check_database = !startup && published;
         let original = match withdrawal.as_ref() {
             Some(receipt)
                 if matches!(
@@ -175,11 +239,6 @@ impl Deployments {
                 ComponentKind::Process | ComponentKind::Docker | ComponentKind::Compose
             )
             || (!startup && !published && endpoint.kind != ComponentKind::Process)
-            || (check_database
-                && !spec
-                    .components
-                    .iter()
-                    .any(|c| c.kind == ComponentKind::Postgres))
             || DeploymentStore::effective_domain(Some(&row), &spec, &row.source).as_deref()
                 != Some(&route.domain)
             || row.domain.as_deref() != Some(&route.domain)
@@ -251,13 +310,14 @@ impl Deployments {
             generation: &generation,
             ports: &ports,
         };
-        if check_database {
+        if let Some(databases) = databases {
             // A live listener can mask an exited database. Inspect only
             // managed PostgreSQL here. Never turn this periodic check into
             // an implicit restart of ordinary Docker or Compose services.
             for component in &target.specification.components {
                 let saved = &components[&component.name];
-                if component.kind == ComponentKind::Postgres
+                if databases.contains(&component.name)
+                    && component.kind == ComponentKind::Postgres
                     && component.depends_on.is_empty()
                     && saved.desired_state == "running"
                     && let Err(error) = site.resume(component, saved)
