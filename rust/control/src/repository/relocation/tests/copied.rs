@@ -2,6 +2,10 @@
 use super::super::copy_transfer::test_fault;
 use super::*;
 
+const PHASE_INTERRUPTION: &str = "injected copy interruption after durable phase";
+const UNLINK_INTERRUPTION: &str = "injected copy interruption after synchronized unlink";
+const ACTION_INTERRUPTION: &str = "injected copy interruption after synchronized native action";
+
 struct CopyWorld {
     world: World,
     destination: tempfile::TempDir,
@@ -40,6 +44,25 @@ impl CopyWorld {
 
     fn prepared(&self) -> api::Receipt {
         self.world.prepare()
+    }
+
+    // A real refusal before the selected fault is a different failure. Report
+    // it at the call site and never use it as evidence of interrupted recovery.
+    #[track_caller]
+    fn expect_interruption(&self, prepared: &api::Receipt, stage: &str, expected: &str) {
+        let error = self
+            .world
+            .registry
+            .relocate_commit(World::reference(prepared), &self.world.caller)
+            .unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (
+                devcoordinator2_api::ErrorCode::ConfigurationConflict,
+                expected
+            ),
+            "copy interruption at {stage}"
+        );
     }
 }
 
@@ -206,14 +229,11 @@ fn real_copy_recovers_after_target_custody_and_partial_original_retirement() {
         fixture.copy();
         if after_unlink {
             test_fault::unlinks(&world.registry, &prepared, 1);
+            fixture.expect_interruption(&prepared, "first unlink", UNLINK_INTERRUPTION);
         } else {
             test_fault::phase(&world.registry, &prepared, "TargetHeld");
+            fixture.expect_interruption(&prepared, "TargetHeld", PHASE_INTERRUPTION);
         }
-        let error = world
-            .registry
-            .relocate_commit(World::reference(&prepared), &world.caller)
-            .unwrap_err();
-        assert!(error.message.contains("injected copy interruption"));
         if after_unlink {
             let (original, target) = test_fault::paths(&world.registry, &prepared);
             assert!(original.join("tracked.txt").exists());
@@ -242,15 +262,7 @@ fn real_copy_rehashes_a_protected_target_before_resuming_any_source_unlink() {
     let prepared = fixture.prepared();
     fixture.copy();
     test_fault::unlinks(&world.registry, &prepared, 1);
-    let injected = world
-        .registry
-        .relocate_commit(World::reference(&prepared), &world.caller)
-        .unwrap_err();
-    assert!(
-        injected.message.contains("injected"),
-        "{}",
-        injected.message
-    );
+    fixture.expect_interruption(&prepared, "first unlink", UNLINK_INTERRUPTION);
     let (original, target) = test_fault::paths(&world.registry, &prepared);
     write_owned(target.join("tracked.txt"), "changed surviving copy\n");
     let error = world
@@ -317,14 +329,7 @@ fn real_copy_refuses_changed_content_replacement_and_reused_old_path() {
                 .unwrap();
         } else {
             test_fault::phase(&world.registry, &prepared, "SourceRemoved");
-            assert!(
-                world
-                    .registry
-                    .relocate_commit(World::reference(&prepared), &world.caller)
-                    .unwrap_err()
-                    .message
-                    .contains("injected")
-            );
+            fixture.expect_interruption(&prepared, "SourceRemoved", PHASE_INTERRUPTION);
             std::fs::create_dir(&world.old).unwrap();
             own(&world.old);
             write_owned(
@@ -622,15 +627,7 @@ fn real_copy_native_action_and_journal_gaps_are_idempotently_recovered() {
         let prepared = fixture.prepared();
         fixture.copy();
         test_fault::phase(&world.registry, &prepared, &format!("action:{action}"));
-        let error = world
-            .registry
-            .relocate_commit(World::reference(&prepared), &world.caller)
-            .unwrap_err();
-        assert!(
-            error.message.contains("injected copy interruption"),
-            "{action}: {}",
-            error.message
-        );
+        fixture.expect_interruption(&prepared, action, ACTION_INTERRUPTION);
         let committed = world
             .registry
             .relocate_commit(World::reference(&prepared), &world.caller)
@@ -984,14 +981,7 @@ fn real_copy_changed_destination_authority_preserves_complete_original_before_re
         let prepared = fixture.prepared();
         fixture.copy();
         test_fault::phase(&world.registry, &prepared, phase);
-        assert!(
-            world
-                .registry
-                .relocate_commit(World::reference(&prepared), &world.caller)
-                .unwrap_err()
-                .message
-                .contains("injected")
-        );
+        fixture.expect_interruption(&prepared, phase, PHASE_INTERRUPTION);
         world.database.transaction(|connection| {
             if changed_revision {connection.execute("UPDATE project_checkouts SET revision=revision+1,record_json=jsonb_set(record_json,'{revision}',to_jsonb(revision+1)) WHERE project_id='p-relocation' AND worktree_id=$1",[&world.registered.worktree_id])?;}
             else {connection.execute("DELETE FROM project_roots WHERE project_id='p-relocation' AND root_id='copy-destination'",[])?;}
