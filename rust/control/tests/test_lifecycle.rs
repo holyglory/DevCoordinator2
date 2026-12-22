@@ -286,6 +286,7 @@ impl Clock for FinalizationClock {
 struct PostgresDocker {
     disk: bool,
     usage_unavailable: bool,
+    readiness_timeout: bool,
     samples: AtomicU64,
     removed: AtomicU64,
     provisioned: AtomicU64,
@@ -311,6 +312,7 @@ impl PostgresDocker {
         Self {
             disk: false,
             usage_unavailable: false,
+            readiness_timeout: false,
             samples: AtomicU64::new(0),
             removed: AtomicU64::new(0),
             provisioned: AtomicU64::new(0),
@@ -410,6 +412,11 @@ impl DockerControl for PostgresDocker {
             }
             ["logs", id] => {
                 assert_eq!(*id, "d".repeat(64));
+                if self.readiness_timeout {
+                    // Exercise the real private log sink with only fixture data.
+                    return devcoordinator2_control::docker::DockerCli::new("/bin/echo")
+                        .invoke(invocation);
+                }
                 output.stderr = self.diagnostic_logs.lock().unwrap().clone();
                 return Ok(output);
             }
@@ -504,6 +511,11 @@ impl DockerControl for PostgresDocker {
         _timeout: Duration,
     ) -> Result<(), DockerError> {
         assert_eq!((user, database), ("app", "app_test"));
+        if self.readiness_timeout {
+            return Err(DockerError::Timeout {
+                operation: "postgres readiness".into(),
+            });
+        }
         Ok(())
     }
 
@@ -1099,6 +1111,14 @@ fn execute_admitted_database_setup(
     started: &TestStarted,
     worktree: &Path,
 ) {
+    assert!(attempt_admitted_database_setup(capacity, started, worktree).1);
+}
+
+fn attempt_admitted_database_setup(
+    capacity: &CapacityBroker,
+    started: &TestStarted,
+    worktree: &Path,
+) -> (String, bool) {
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let plan = ExecutionPlan::from_json(
@@ -1128,10 +1148,10 @@ fn execute_admitted_database_setup(
         let mut response=String::new();
         BufReader::new(stream).read_line(&mut response).await.unwrap();
         let result:serde_json::Value=serde_json::from_str(&response).unwrap();
-        assert_eq!(result["ok"],true);
         drop(permit);shutdown.send(true).unwrap();
         server.await.unwrap().unwrap();
-    });
+        (setup.name.clone(), result["ok"].as_bool().unwrap())
+    })
 }
 
 impl LifecycleWorld {
@@ -3007,6 +3027,31 @@ fn postgres_18_tag_uses_explicit_disposable_data_directory() {
     world.systemd.finish(&started.unit);
     world.wait_status(TestStatus::Passed);
     assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shared_postgres_readiness_timeout_keeps_setup_logs_private() {
+    let docker = Arc::new(PostgresDocker {
+        readiness_timeout: true,
+        ..PostgresDocker::new()
+    });
+    let world = shared_postgres_world(docker.clone());
+    world.systemd.next_exit.store(1, Ordering::SeqCst);
+    let started = world.start();
+    let (setup, ok) = attempt_admitted_database_setup(&world.capacity, &started, &world.worktree);
+    assert!(!ok);
+    assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+    let path = world
+        .worktree
+        .join(".devcoordinator/test/current/scratch")
+        .join(setup)
+        .join("native.log");
+    let private = std::fs::read_to_string(path).unwrap();
+    world.systemd.finish(&started.unit);
+    let summary = world.wait_status(TestStatus::Failed);
+    let marker = format!("logs {}", "d".repeat(64));
+    assert!(private.contains(&marker));
+    assert!(!serde_json::to_string(&summary).unwrap().contains(&marker));
 }
 
 #[test]

@@ -336,6 +336,7 @@ impl FixtureRun {
                     &shared.scope,
                     cancelled.clone(),
                     observation.clone(),
+                    Some(log.clone()),
                 )?);
             }
             if self.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
@@ -754,6 +755,7 @@ impl DatabasePool {
         scope: &str,
         cancelled: Arc<AtomicBool>,
         observation: Arc<Mutex<DatabaseIncident>>,
+        log: Log,
     ) -> Result<SharedDatabase, String> {
         if cancelled.load(Ordering::Acquire) {
             return Err("shared database setup cancelled".into());
@@ -845,7 +847,17 @@ impl DatabasePool {
             )
             .is_err()
         {
-            return Err("shared database did not become ready; inspect its cleanup observation and retained container diagnostics".into());
+            // A server can time out while still running, without an exit
+            // diagnostic. Preserve the existing private setup log as well.
+            if let Ok(invocation) = DockerInvocation::new(
+                vec!["logs".into(), container.as_str().into()],
+                Duration::from_secs(30),
+            ) {
+                let _ = self.docker.invoke(invocation.with_output_log(log));
+            }
+            return Err(
+                "shared database did not become ready; inspect setup diagnostics and the cleanup observation".into(),
+            );
         }
         if cancelled.load(Ordering::Acquire) {
             return Err("shared database setup cancelled".into());
