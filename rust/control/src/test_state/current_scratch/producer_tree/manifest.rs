@@ -81,12 +81,7 @@ fn names(dir: &File) -> Result<Vec<String>, TestStateError> {
             continue;
         }
         if name.chars().any(char::is_control)
-            || matches!(
-                name,
-                ".git" | ".svn" | ".hg" | ".ssh" | ".gnupg" | ".env" | ".npmrc" | ".devcoordinator"
-            )
-            || crate::storage::fs::protected_metadata_name(std::ffi::OsStr::new(name))
-            || name.starts_with(".env.")
+            || protected_component(name)
             || list.len() >= MAX_ENTRIES
         {
             return Err(changed());
@@ -204,9 +199,12 @@ impl Scope {
                     return Err(changed());
                 }
             }
-        } else if top.into_iter().any(|(p, e)| {
-            !matches!(p.as_str(), "jobs" | "submissions") || e.kind() != FileType::Directory
-        }) {
+        } else if top
+            .into_iter()
+            .any(|(_, e)| e.kind() != FileType::Directory)
+        {
+            // Fixture-specific subdirectory names are bound by the reviewed
+            // manifest. A loose file or link at this level is never eligible.
             return Err(changed());
         }
         Ok(seal)

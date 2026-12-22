@@ -2223,6 +2223,13 @@ fn retire_old_terminal_current_scratch_keeps_source_younger_and_replaced_files()
     let old = datetime!(2026-09-04 00:00 UTC);
     let old_output = write("old.log", old);
     let source = write("source.rs", old);
+    let hidden = write(".private.log", old);
+    let private_dir = check.join(".private");
+    std::fs::create_dir(&private_dir).unwrap();
+    std::os::unix::fs::chown(&private_dir, Some(uid), Some(gid)).unwrap();
+    let hidden_output = write(".private/old.log", old);
+    let messages = write("messages.log", old);
+    let credential = write("credentials.log", old);
     let unselected = write("unselected.png", old);
     let replaced = write("replaced.log", old);
     let younger = write("younger.log", datetime!(2026-09-05 00:00 UTC));
@@ -2261,9 +2268,19 @@ fn retire_old_terminal_current_scratch_keeps_source_younger_and_replaced_files()
         finished_before_ms: u64::try_from(datetime!(2026-09-05 00:00 UTC).unix_timestamp())
             .unwrap()
             * 1000,
-        files: [&old_output, &younger, &source, &replaced, &link]
-            .map(|path| select(path))
-            .to_vec(),
+        files: [
+            &old_output,
+            &younger,
+            &source,
+            &replaced,
+            &link,
+            &hidden,
+            &hidden_output,
+            &messages,
+            &credential,
+        ]
+        .map(|path| select(path))
+        .to_vec(),
     };
     let copied = check.join("prior.log");
     std::fs::rename(&replaced, &copied).unwrap();
@@ -2332,12 +2349,27 @@ fn retire_old_terminal_current_scratch_keeps_source_younger_and_replaced_files()
             Status::TooRecent,
             Status::Unsupported,
             Status::Unverified,
+            Status::Unsupported,
+            Status::Unsupported,
+            Status::Unsupported,
+            Status::Unsupported,
             Status::Unsupported
         ]
     );
     assert_eq!(result.files[0].retired_bytes, 16);
     assert!(!old_output.exists());
-    for retained in [younger, source, replaced, unselected, link, copied] {
+    for retained in [
+        younger,
+        source,
+        replaced,
+        unselected,
+        link,
+        copied,
+        hidden,
+        hidden_output,
+        messages,
+        credential,
+    ] {
         assert_eq!(std::fs::read(retained).unwrap(), b"fixture evidence");
     }
     assert_eq!(std::fs::read(summary_path).unwrap(), summary_bytes);
