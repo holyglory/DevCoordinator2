@@ -314,11 +314,11 @@ pub fn seed(
     plane: &ControlPlane,
     database: &Database,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let source = root.join("projects/hdlripper");
-    let build = root.join("build/projects/hdlripper");
+    let source = root.join("inputs/lot-41");
+    let build = root.join("build/bay-06/zone");
     let primary = source.join("repos/core/primary");
     let docs = source.join("repos/docs/primary");
-    let feature = source.join("repos/core/worktrees/clock-divider-drag");
+    let feature = source.join("repos/core/worktrees/trial-08");
     repo(&primary)?;
     repo(&docs)?;
     std::fs::create_dir_all(&build)?;
@@ -346,21 +346,21 @@ pub fn seed(
             "add",
             "-q",
             "-b",
-            "codex/clock-divider-drag",
+            "feature/sample-list-sort",
             feature.to_str().ok_or("fixture path")?,
         ],
     )?;
     std::fs::write(
-        feature.join("drag.txt"),
-        "Drag preserves attached signals and labels.\n",
+        feature.join("samples.txt"),
+        "Sorting preserves every sample and label.\n",
     )?;
-    git(&feature, &["add", "drag.txt"])?;
+    git(&feature, &["add", "samples.txt"])?;
     git(
         &feature,
-        &["commit", "-q", "-m", "Preserve connections while dragging"],
+        &["commit", "-q", "-m", "Preserve labels when sorting samples"],
     )?;
     git(&feature, &["push", "-q", "-u", "origin", "HEAD"])?;
-    git(&primary, &["branch", "codex/waveform-export"])?;
+    git(&primary, &["branch", "feature/catalog-export"])?;
     std::fs::write(
         primary.join("unsaved-notes.txt"),
         "Dirty primary work must survive cleanup.\n",
@@ -383,8 +383,8 @@ pub fn seed(
     let safe = source.join("repos/core/worktrees/safe-cleanup");
     let dirty = source.join("repos/core/worktrees/dirty-cleanup");
     for (path, branch) in [
-        (&safe, "codex/safe-cleanup"),
-        (&dirty, "codex/dirty-cleanup"),
+        (&safe, "feature/safe-cleanup"),
+        (&dirty, "feature/dirty-cleanup"),
     ] {
         git(
             &primary,
@@ -410,7 +410,7 @@ pub fn seed(
     let dirty_record = plane.registry().register(&dirty, uid, gid)?;
 
     let docs_record = plane.registry().register(&docs, uid, gid)?;
-    let configured = plane.execute("project.configure",json!({"expected_revision":0,"name":"HDL Ripper","slug":"hdlripper","roots":[{"kind":"source","label":"Source","path":source},{"kind":"build","label":"Build","path":build}],"repositories":[{"repository_id":registered.repository_id,"name":"core","default_branch":"main","physical_repository_ids":[registered.repository_id]},{"repository_id":docs_record.repository_id,"name":"docs","default_branch":"main","physical_repository_ids":[docs_record.repository_id]}]}),&caller)?;
+    let configured = plane.execute("project.configure",json!({"expected_revision":0,"name":"Orchard Lab","slug":"orchard-lab","roots":[{"kind":"source","label":"Source","path":source},{"kind":"build","label":"Build","path":build}],"repositories":[{"repository_id":registered.repository_id,"name":"core","default_branch":"main","physical_repository_ids":[registered.repository_id]},{"repository_id":docs_record.repository_id,"name":"docs","default_branch":"main","physical_repository_ids":[docs_record.repository_id]}]}),&caller)?;
     let project_id = configured
         .get("project")
         .and_then(|p| p.get("project_id"))
@@ -455,9 +455,9 @@ pub fn seed(
     let status = plane.execute("project.status", json!({"project_id":project_id}), &caller)?;
     if let Some(branch) = status["branches"].as_array().and_then(|rows| {
         rows.iter()
-            .find(|b| b["branch_name"] == "codex/clock-divider-drag")
+            .find(|b| b["branch_name"] == "feature/sample-list-sort")
     }) {
-        plane.execute("project.branch.update",json!({"project_id":project_id,"branch_id":branch["branch_id"],"expected_revision":branch["revision"],"intent":"Make clock dividers easier to reposition","outcome":"Dragging preserves connections and labels","owner":"UI agent","lifecycle":"ready"}),&caller)?;
+        plane.execute("project.branch.update",json!({"project_id":project_id,"branch_id":branch["branch_id"],"expected_revision":branch["revision"],"intent":"Sort samples by collection date","outcome":"Sorting preserves samples and labels","owner":"UI agent","lifecycle":"ready"}),&caller)?;
     }
     Ok(
         json!({"project_id":project_id,"repository_id":registered.repository_id,"feature_worktree_id":feature_record.worktree_id,"primary":primary,"feature":feature,"build":build,"refresh_job":job,"safe_worktree_id":safe_record.worktree_id,"dirty_worktree_id":dirty_record.worktree_id,"safe":safe,"dirty":dirty,"cleanup_outputs": outputs,"native":unsafe{libc::geteuid()}==0}),
