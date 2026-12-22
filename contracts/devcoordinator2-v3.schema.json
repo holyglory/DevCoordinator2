@@ -30529,6 +30529,15 @@
               "null"
             ]
           },
+          "supervised_check": {
+            "description": "Requires private descriptors from the local CLI on this same connection.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "targets": {
             "default": [],
             "items": {
@@ -30629,6 +30638,15 @@
               "replace_run_id": {
                 "default": null,
                 "description": "Required for mode=replace. Never stop a different owner of the slot.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "supervised_check": {
+                "description": "Requires private descriptors from the local CLI on this same connection.",
+                "maxLength": 64,
+                "minLength": 1,
                 "type": [
                   "string",
                   "null"
@@ -30788,6 +30806,13 @@
             "type": "string"
           },
           "superseded_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supervised_input_id": {
+            "description": "Opaque comparison receipt. Never authority to supply an input.",
             "type": [
               "string",
               "null"
@@ -35279,6 +35304,12 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "supervised_input_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "targets": {
                 "items": {
                   "type": "string"
@@ -35586,6 +35617,15 @@
             "minLength": 1,
             "type": "string"
           },
+          "supervised_check": {
+            "description": "Only the original supervised binding can retry a supervised check.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "test": {
             "default": null,
             "type": [
@@ -35663,6 +35703,15 @@
               "run_id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "supervised_check": {
+                "description": "Only the original supervised binding can retry a supervised check.",
+                "maxLength": 64,
+                "minLength": 1,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "test": {
                 "default": null,
@@ -35808,6 +35857,13 @@
             "type": "string"
           },
           "superseded_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supervised_input_id": {
+            "description": "Opaque comparison receipt. Never authority to supply an input.",
             "type": [
               "string",
               "null"
@@ -37550,6 +37606,12 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "supervised_input_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "targets": {
             "items": {
@@ -46921,6 +46983,12 @@
               "status": {
                 "$ref": "#/$defs/TestStatus"
               },
+              "supervised_input_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "targets": {
                 "items": {
                   "type": "string"
@@ -48734,6 +48802,12 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "supervised_input_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "targets": {
                 "items": {
