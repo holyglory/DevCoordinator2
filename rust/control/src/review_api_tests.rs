@@ -1758,20 +1758,9 @@ fn usage_repository_keeps_clear_distinct_from_unassigned_assigned_subset_and_all
         Some(capability()),
         Vec::new(),
         |params| {
-            // Usage-v2 rejects even [] as an explicit worktree key filter.
-            if !params["worktreeKeys"].is_null()
-                || (params["includeUnassigned"] == false && params["fromAt"] == 0)
-            {
+            // Legacy peers can serve the repository. No filtered request is safe.
+            if !params["worktreeKeys"].is_null() || params["includeUnassigned"] == false {
                 return Err(json!({"code":-32602,"message":"fixture-private"}));
-            }
-            if params["includeUnassigned"] == false && params["fromAt"] == 6 * 3_600_000 {
-                // Only this synthetic assigned-only reply supplies proof.
-                let mut report = response(params, START + WEEK, 85);
-                report["report"]["worktreeCoverage"] = json!({
-                    "assignedOperationCount":2,"unassignedOperationCount":0,
-                    "assignedTokenObservationCount":2,"unassignedTokenObservationCount":0
-                });
-                return Ok(report);
             }
             Ok(response(params, START + WEEK, 135))
         },
@@ -1857,7 +1846,7 @@ fn usage_repository_keeps_clear_distinct_from_unassigned_assigned_subset_and_all
         Value::Null,
         false,
         "30d",
-        "api_params_invalid",
+        "worktree_attribution_unavailable",
     );
     assert_eq!(all()["totals"]["total_tokens"], 135);
     let assigned = |wait| {
@@ -1869,9 +1858,9 @@ fn usage_repository_keeps_clear_distinct_from_unassigned_assigned_subset_and_all
         assigned(false)["worktree_scope"]["attribution_available"],
         false
     );
-    let proved = assigned(true);
-    assert_eq!(proved["worktree_scope"]["attribution_available"], true);
-    assert_eq!(proved["totals"]["total_tokens"], 85);
+    let legacy = assigned(true);
+    assert_eq!(legacy["worktree_scope"]["attribution_available"], false);
+    assert!(legacy["totals"]["total_tokens"].is_null());
     let calls = peer.requests.lock().unwrap();
     assert!(
         calls
@@ -1881,7 +1870,313 @@ fn usage_repository_keeps_clear_distinct_from_unassigned_assigned_subset_and_all
     assert!(
         calls
             .iter()
-            .any(|call| call["params"]["includeUnassigned"] == false)
+            .all(|call| call["params"]["includeUnassigned"] != false)
+    );
+}
+
+#[test]
+fn usage_repository_verifies_exact_checkout_sets_through_dispatch() {
+    const PRIMARY: &str = "w1111111111111111";
+    const LINKED: &str = "w2222222222222222";
+    const OTHER: &str = "w3333333333333333";
+    const A: &str = "checkout_private_a";
+    const B: &str = "checkout_private_b";
+    const C: &str = "checkout_private_c";
+    let mut fixture = Fixture::new();
+    let root = fixture._temporary.path();
+    let primary = fixture.repository.clone();
+    let linked = root.join("copies/repo");
+    let other = root.join("different/repo");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir(primary.join(".git")).unwrap();
+    std::fs::write(linked.join(".git"), "first").unwrap();
+    fixture.database.transaction(|tx| {
+        for (id, path) in [(LINKED, &linked), (OTHER, &other)] {
+            tx.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at) VALUES($1,'project-alpha',$2,'1970-01-01T00:16:40Z','1970-01-01T00:16:40Z')", [id, path.to_str().unwrap()])?;
+        }
+        Ok(())
+    }).unwrap();
+    let mut cap = capability();
+    cap["worktreeAttributionVersion"] = json!(1);
+    cap["supportsTokenHeadlines"] = json!(true);
+    let copy = linked.clone();
+    let peer = Peer::with_identity_response(
+        root,
+        &root.join("usage-home"),
+        Some(cap),
+        Vec::new(),
+        || true,
+        move |path| {
+            let (repo, key) = if path == primary {
+                (KEY, A)
+            } else if path == copy {
+                (
+                    KEY,
+                    if std::fs::read(path.join(".git")).unwrap() == b"first" {
+                        B
+                    } else {
+                        C
+                    },
+                )
+            } else {
+                assert_eq!(path, other);
+                ("repo_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", B)
+            };
+            Ok(
+                json!({"contractVersion":1,"formatVersion":3,"source":"usage-v2",
+                "repositoryId":repo,"worktreeAttributionVersion":1,"worktreeKey":key}),
+            )
+        },
+        |params| {
+            if params["fromAt"] == 0 {
+                return Err(json!({"code":-32602,"message":"fixture-private"}));
+            }
+            if params["fromAt"] == 6 * 3_600_000 {
+                assert_eq!(params["worktreeKeys"], json!([A]));
+                assert_eq!(params["includeUnassigned"], false);
+                if params["includeReview"] == true {
+                    return Err(json!({"code":-32603,"message":"fixture-private"}));
+                }
+                let mut value = crate::usage_api_fixture::headline_response(params, START + WEEK);
+                value["report"]["worktreeAttributionVersion"] = json!(1);
+                value["report"]["filters"] =
+                    json!({"repositoryId":KEY,"worktreeKeys":[A],"includeUnassigned":false});
+                value["report"]["coverage"]["worktrees"] = json!("deferred");
+                return Ok(value);
+            }
+            let selected = params["worktreeKeys"].as_array();
+            let unassigned = u64::from(params["includeUnassigned"] == true);
+            let mut rows = vec![];
+            let mut total = 7 * unassigned;
+            for (key, tokens) in [(A, 120), (B, 31), (C, 11)] {
+                if !selected.map_or(key != C, |keys| keys.iter().any(|entry| entry == key)) {
+                    continue;
+                }
+                total += tokens;
+                rows.push(
+                    json!({"worktreeKey":key,"repositoryKey":KEY,"label":"fixture-private",
+                    "operationCount":1,"modelRequestCount":1,"toolCount":0,
+                    "totalTokens":tokens,"unknownTokenObservations":0}),
+                );
+            }
+            let assigned = rows.len() as u64;
+            let count = assigned + unassigned;
+            let mut value = response(params, START + WEEK, total);
+            value["review"]["time"]["execution_wall"] =
+                json!({"measured_ms":1000,"unknown_intervals":0});
+            let report = &mut value["report"];
+            let mut cost = priced_response(params)["report"]["cost"].take();
+            for component in [
+                "inputTokens",
+                "uncachedInputTokens",
+                "providerTotalTokens",
+                "inputUsdMicros",
+                "estimatedUsdMicros",
+            ] {
+                cost[component] = json!(total);
+            }
+            cost["pricedObservations"] = json!(count);
+            report["cost"] = cost;
+            report["worktreeAttributionVersion"] = json!(1);
+            report["filters"] = json!({"repositoryId":KEY,"worktreeKeys":params["worktreeKeys"],
+                "includeUnassigned":params["includeUnassigned"]});
+            report["worktrees"] = json!(rows);
+            report["worktreeCoverage"] = json!({"assignedOperationCount":assigned,"unassignedOperationCount":unassigned,
+                "assignedTokenObservationCount":assigned,"unassignedTokenObservationCount":unassigned});
+            report["counts"] = json!({"operations":count,"modelRequests":count,"tools":0});
+            for token in report["providerTokens"].as_array_mut().unwrap() {
+                token["observationCount"] = json!(count);
+            }
+            value["review"]["totals"]["operations"] = json!(count);
+            Ok(value)
+        },
+    );
+    fixture.config.codex_usage_sources = vec![peer.source.clone()];
+    let plane = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let _drain = DrainUsage(plane.usage());
+    let user = Caller {
+        work: None,
+        ..caller()
+    };
+    let check = |ids: Value, include: bool, expected: u64| {
+        let detail = settled_repository_detail(
+            &plane,
+            &user,
+            json!({"repository_id":"project-alpha","worktree_ids":ids,"include_unassigned":include}),
+            |reply| {
+                let wire = reply.to_string();
+                for private in [
+                    KEY,
+                    "fixture-private",
+                    "checkout_private_",
+                    root.to_str().unwrap(),
+                ] {
+                    assert!(!wire.contains(private));
+                }
+                if !reply["totals"]["total_tokens"].is_null() {
+                    assert_eq!(reply["totals"]["total_tokens"], expected);
+                }
+            },
+        );
+        assert_eq!(
+            detail["totals"]["total_tokens"], expected,
+            "{ids} {:?}",
+            detail["coverage"]
+        );
+        assert_eq!(detail["totals"]["cost"]["estimated_usd_micros"], expected);
+        assert_eq!(detail["time"]["execution_wall"]["measured_ms"], 1000);
+        assert_eq!(detail["worktree_scope"]["include_unassigned"], include);
+        assert_eq!(detail["worktree_scope"]["attribution_available"], true);
+        if let Some(selected) = ids.as_array() {
+            let scope = &detail["worktree_scope"];
+            for row in scope["worktrees"].as_array().unwrap() {
+                assert_eq!(row["available"], selected.contains(&row["worktree_id"]));
+            }
+        }
+    };
+    check(json!([PRIMARY]), false, 120);
+    check(json!([LINKED]), false, 31);
+    check(json!([LINKED, PRIMARY, PRIMARY]), false, 151);
+    check(json!([LINKED]), true, 38);
+    check(json!([]), true, 7);
+    check(Value::Null, false, 151);
+    check(Value::Null, true, 158);
+    check_worktree_gap(
+        &plane,
+        &user,
+        json!([PRIMARY, OTHER]),
+        false,
+        "24h",
+        "worktree_mapping_unavailable",
+    );
+    check_worktree_gap(
+        &plane,
+        &user,
+        Value::Null,
+        false,
+        "30d",
+        "api_params_invalid",
+    );
+    let compact = settled_repository_detail(
+        &plane,
+        &user,
+        json!({"repository_id":"project-alpha","worktree_ids":[PRIMARY],"range":"7d","include_unassigned":false}),
+        |_| {},
+    );
+    assert_eq!(compact["worktree_scope"]["attribution_available"], true);
+    assert_eq!(compact["totals"]["total_tokens"], 120);
+    assert!(compact["totals"]["model_requests"].is_null());
+    assert!(compact["totals"]["cost"]["estimated_usd_micros"].is_null());
+    assert_eq!(
+        compact["coverage"]["unavailable_reasons"]["detail_unavailable"],
+        1
+    );
+    // Same registered ID and path, new checkout. A cache hit for B is wrong.
+    std::fs::rename(linked.join(".git"), linked.join("old-admin")).unwrap();
+    std::fs::write(linked.join(".git"), "second").unwrap();
+    check(json!([LINKED]), false, 11);
+    let calls = peer.requests.lock().unwrap();
+    let filters = calls
+        .iter()
+        .filter(|c| c["method"] == "localUsage/summary")
+        .map(|c| c["params"]["worktreeKeys"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        filters,
+        [
+            json!([A]),
+            json!([B]),
+            json!([A, B]),
+            json!([B]),
+            json!([]),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!([A]),
+            json!([A]),
+            json!([C])
+        ]
+    );
+    drop(calls);
+
+    // A large inventory must not trigger identity probes for unrelated paths.
+    // A second source without checkout support contributes a gap, never its
+    // consolidated total. The configured peers share a fixture Unix account.
+    let spare = root.join("unused");
+    fixture.database.transaction(|tx| {
+        tx.execute("INSERT INTO worktrees(worktree_id,repository_id,worktree_path,registered_at,last_seen_at)
+            SELECT 'w'||lpad(n::text,16,'0'),'project-alpha',$1||'/'||n,'1970-01-01T00:16:40Z','1970-01-01T00:16:40Z'
+            FROM generate_series(1,1025) AS n", [spare.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
+    let legacy_home = root.join("old");
+    std::fs::create_dir(&legacy_home).unwrap();
+    let legacy = Peer::start(&legacy_home, &legacy_home.join("home"), |params| {
+        response(params, START + WEEK, 999)
+    });
+    fixture
+        .config
+        .codex_usage_sources
+        .push(legacy.source.clone());
+    let mixed = ControlPlane::with_adapters(
+        fixture.config.clone(),
+        fixture.database.clone(),
+        Arc::new(|_: &RouteAccessSection| Ok(())),
+        Arc::new(FixtureClock),
+    )
+    .unwrap();
+    let _drain_mixed = DrainUsage(mixed.usage());
+    let too_many = (1..=1025)
+        .map(|id| format!("w{id:016}"))
+        .collect::<Vec<_>>();
+    let before = peer.requests.lock().unwrap().len();
+    assert_eq!(mixed.execute("usage.repository",
+        json!({"repository_id":"project-alpha","worktree_ids":too_many,"include_unassigned":false}),
+        &user).unwrap_err().code, ErrorCode::ParamsInvalid);
+    assert_eq!(peer.requests.lock().unwrap().len(), before);
+    assert!(legacy.requests.lock().unwrap().is_empty());
+    let report = settled_repository_detail(
+        &mixed,
+        &user,
+        json!({"repository_id":"project-alpha","worktree_ids":[PRIMARY],"include_unassigned":false}),
+        |_| {},
+    );
+    assert_eq!(report["totals"]["total_tokens"], 120);
+    assert_eq!(report["coverage"]["available_collectors"], 1);
+    assert_eq!(report["coverage"]["configured_collectors"], 2);
+    assert_eq!(report["coverage"]["state"], "partial");
+    assert_eq!(
+        report["coverage"]["unavailable_reasons"]["worktree_mapping_unavailable"],
+        1
+    );
+    assert_eq!(
+        report["worktree_scope"]["worktrees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1028
+    );
+    assert_eq!(
+        peer.requests.lock().unwrap()[before..]
+            .iter()
+            .filter(|r| r["method"] == "localUsage/repositoryIdentity")
+            .count(),
+        1
+    );
+    assert!(
+        legacy
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r["method"] == "initialize")
     );
 }
 
