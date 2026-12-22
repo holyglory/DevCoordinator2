@@ -329,6 +329,28 @@ fn same_binding_survives_capacity_and_retry_but_never_cross_attaches() {
         let crossed = s.call(&different, &s.approval, "test.retry", retry.clone());
         assert_eq!(crossed["error"]["code"], "permission_denied");
         let evidence = s.world.worktree.join(".devcoordinator/test/evidence.json");
+        let current = evidence.with_file_name("current");
+        // A retained receipt cannot overrule conflicting records still
+        // available for this run, even if the original files are supplied.
+        for name in ["check-report.json", "check-plan.json", "summary.json"] {
+            let file = current.join(name);
+            let original = fs::read(&file).unwrap();
+            let mut damaged: Value = serde_json::from_slice(&original).unwrap();
+            if name == "summary.json" {
+                damaged
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("supervised_input_id")
+                    .unwrap();
+            } else {
+                damaged["supervised_input"]["binding_id"] = json!("0".repeat(64));
+            }
+            fs::write(&file, damaged.to_string()).unwrap();
+            let refused = s.call(&s.input, &s.approval, "test.retry", retry.clone());
+            assert_eq!(refused["error"]["code"], "permission_denied", "{name}");
+            assert_eq!(s.world.systemd.starts.load(Ordering::SeqCst), 1);
+            fs::write(file, original).unwrap();
+        }
         let bytes = fs::read(&evidence).unwrap();
         let mut damaged: Value = serde_json::from_slice(&bytes).unwrap();
         damaged["runs"][0]
@@ -348,7 +370,6 @@ fn same_binding_survives_capacity_and_retry_but_never_cross_attaches() {
         let history_bytes = fs::read(&history).unwrap();
         // With every corroborating copy gone, the original run ID still
         // prevents this damaged receipt from being treated as an old run.
-        let current = evidence.with_file_name("current");
         let retained = current.with_file_name("withheld");
         fs::rename(&current, &retained).unwrap();
         fs::remove_file(&history).unwrap();
@@ -372,6 +393,12 @@ fn same_binding_survives_capacity_and_retry_but_never_cross_attaches() {
         let final_status = s.execute(probe, data, || {}, true);
         assert_eq!(final_status["origin_run_id"], started["run_id"]);
         assert_eq!(s.world.systemd.starts.load(Ordering::SeqCst), 2);
+        // A later run owns the current directory and has a different binding.
+        // Retrying the first one must still use its own retained identity.
+        let other = s.call(&different, &s.approval, "test.start", json!({}));
+        let other = &other["data"];
+        assert_ne!(other["supervised_input_id"], started["supervised_input_id"]);
+        s.execute(probe, other, || {}, true);
         fs::write(s.world.worktree.join("NOTES.md"), "source edit").unwrap();
         let retry = json!({"run_id":started["run_id"],"check":"reader"});
         let fresh = s.call(&s.input, &s.approval, "test.retry", retry);
@@ -392,10 +419,18 @@ fn same_binding_survives_capacity_and_retry_but_never_cross_attaches() {
                 &s.world.caller,
             )
             .unwrap();
-        assert_eq!(history.runs.len(), 3);
-        assert!(history.runs.iter().all(
-            |row| row.supervised_input_id.as_deref() == started["supervised_input_id"].as_str()
-        ));
+        assert_eq!(history.runs.len(), 4);
+        for row in &history.runs {
+            let expected = if row.run_id == other["run_id"] {
+                other
+            } else {
+                &started
+            };
+            assert_eq!(
+                row.supervised_input_id.as_deref(),
+                expected["supervised_input_id"].as_str()
+            );
+        }
     })
 }
 

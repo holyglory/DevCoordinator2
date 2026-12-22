@@ -3,6 +3,7 @@
 use super::*;
 use crate::local_project::transport::image;
 use devcoordinator2_executor_core::{UnixPermitProvider, supervised::Handoff};
+use devcoordinator2_executor_protocol::SupervisedInput;
 
 struct Expected {
     account: (u32, u32),
@@ -69,31 +70,53 @@ impl Expected {
 }
 
 impl TestLifecycle {
-    /// An absent optional field in a legacy receipt must never override an
-    /// independent retained copy of the input binding.
+    /// Validate each retained copy of the requested run's binding. A newer
+    /// run's current directory cannot corroborate or invalidate this retry.
     pub(super) fn verify_retry_input(
         &self,
         worktree: &Path,
         run_id: &str,
         current: Option<&TestSummary>,
-        input: &devcoordinator2_executor_protocol::SupervisedInput,
+        input: &SupervisedInput,
     ) -> Result<(), ProtocolError> {
         let store = &self.inner.store;
         let id = Some(&input.binding_id);
-        if current.is_some_and(|s| s.supervised_input_id.as_ref() != id)
-            || store
-                .find_history(worktree, run_id)
-                .map_err(state_start_error)?
-                .is_some_and(|s| s.supervised_input_id.as_ref() != id)
+        if store
+            .find_history(worktree, run_id)
+            .map_err(state_start_error)?
+            .is_some_and(|s| s.supervised_input_id.as_ref() != id)
         {
             return Err(crate::supervised::refuse());
         }
-        if current.is_some()
-            && let Some(directory) = store.open_current(worktree).map_err(state_start_error)?
-            && let Some(plan) = store
-                .read_current_plan(&directory)
+        if let Some(summary) = current {
+            if summary.run_id != run_id {
+                return Ok(());
+            }
+            if summary.supervised_input_id.as_ref() != id {
+                return Err(crate::supervised::refuse());
+            }
+        }
+        let Some(directory) = store.open_current(worktree).map_err(state_start_error)? else {
+            return Ok(());
+        };
+        // The ordinary summary reader returns None for damaged summaries.
+        // If a remaining plan or report names this run, that absence is an
+        // inconsistency, not a reason to ignore the remaining records.
+        let conflicts = |stored_id: &str, binding: Option<&SupervisedInput>| {
+            if current.is_some() {
+                stored_id != run_id || binding != Some(input)
+            } else {
+                stored_id == run_id
+            }
+        };
+        if store
+            .read_current_plan(&directory)
+            .map_err(state_start_error)?
+            .is_some_and(|plan| conflicts(&plan.run_id, plan.supervised_input.as_ref()))
+            || store
+                .read_report(&directory)
                 .map_err(state_start_error)?
-            && (plan.run_id != run_id || plan.supervised_input.as_ref() != Some(input))
+                .is_some_and(|report| conflicts(&report.run_id, report.supervised_input.as_ref()))
         {
             return Err(crate::supervised::refuse());
         }

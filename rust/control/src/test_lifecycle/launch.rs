@@ -556,8 +556,7 @@ impl TestLifecycle {
             if let Some(input) = &origin.supervised_input {
                 let summary = store
                     .read_current_summary(worktree)
-                    .map_err(state_start_error)?
-                    .filter(|s| s.run_id == run_id);
+                    .map_err(state_start_error)?;
                 self.verify_retry_input(worktree, run_id, summary.as_ref(), input)?;
             }
             return Ok(origin);
