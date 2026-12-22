@@ -1118,47 +1118,95 @@ fn execute_admitted_database_setup(
     started: &TestStarted,
     worktree: &Path,
 ) {
-    assert!(attempt_admitted_database_setup(capacity, started, worktree).1);
+    assert!(attempt_admitted_database(capacity, started, worktree, None).1);
 }
 
-fn attempt_admitted_database_setup(
+fn attempt_admitted_database(
     capacity: &CapacityBroker,
     started: &TestStarted,
     worktree: &Path,
+    before_cleanup: Option<&dyn Fn()>,
 ) -> (String, bool) {
     use devcoordinator2_executor_core::{PermitProvider, PermitRequest, UnixPermitProvider};
+    use devcoordinator2_executor_protocol::CheckPhase;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let plan = ExecutionPlan::from_json(
         &std::fs::read(worktree.join(".devcoordinator/test/current/check-plan.json")).unwrap(),
     )
     .unwrap();
-    let setup = plan
-        .checks
-        .iter()
-        .find(|check| check.phase == devcoordinator2_executor_protocol::CheckPhase::Setup)
-        .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (shutdown,receive)=tokio::sync::watch::channel(false);
-        let (ready,ready_wait)=tokio::sync::oneshot::channel();
-        let broker=capacity.clone();
-        let server=tokio::spawn(async move {broker.serve_with_readiness(receive,Some(ready)).await});
-        tokio::time::timeout(Duration::from_secs(5),ready_wait).await.unwrap().unwrap();
-        let provider=UnixPermitProvider::new(capacity.socket_path().to_owned()).unwrap();
-        let permit=provider.acquire(PermitRequest{run_id:started.run_id.clone(),leaf_id:setup.name.clone()}).await.unwrap();
-        let mut stream=tokio::net::UnixStream::connect(capacity.socket_path()).await.unwrap();
-        let mut payload=serde_json::to_vec(&serde_json::json!({"schema":1,"action":"fixture","run_id":started.run_id,"leaf_id":setup.name})).unwrap();payload.push(b'\n');
-        stream.write_all(&payload).await.unwrap();
-        let mut response=String::new();
-        BufReader::new(stream).read_line(&mut response).await.unwrap();
-        let result:serde_json::Value=serde_json::from_str(&response).unwrap();
-        drop(permit);shutdown.send(true).unwrap();
+        let (shutdown, receive) = tokio::sync::watch::channel(false);
+        let (ready, ready_wait) = tokio::sync::oneshot::channel();
+        let broker = capacity.clone();
+        let server =
+            tokio::spawn(async move { broker.serve_with_readiness(receive, Some(ready)).await });
+        tokio::time::timeout(Duration::from_secs(5), ready_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let provider = UnixPermitProvider::new(capacity.socket_path().to_owned()).unwrap();
+        let run = async |phase: CheckPhase| {
+            let node = plan
+                .checks
+                .iter()
+                .find(|check| check.phase == phase)
+                .unwrap();
+            let permit = provider
+                .acquire(PermitRequest {
+                    run_id: started.run_id.clone(),
+                    leaf_id: node.name.clone(),
+                })
+                .await
+                .unwrap();
+            let mut stream = tokio::net::UnixStream::connect(capacity.socket_path())
+                .await
+                .unwrap();
+            let mut payload = serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "action": "fixture",
+                "run_id": started.run_id,
+                "leaf_id": node.name,
+            }))
+            .unwrap();
+            payload.push(b'\n');
+            stream.write_all(&payload).await.unwrap();
+            let mut response = String::new();
+            BufReader::new(stream)
+                .read_line(&mut response)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_str(&response).unwrap();
+            drop(permit);
+            (node.name.clone(), result["ok"].as_bool().unwrap())
+        };
+        let mut result = run(CheckPhase::Setup).await;
+        if let Some(before_cleanup) = before_cleanup {
+            assert!(result.1);
+            before_cleanup();
+            result = run(CheckPhase::Cleanup).await;
+        }
+        shutdown.send(true).unwrap();
         server.await.unwrap().unwrap();
-        (setup.name.clone(), result["ok"].as_bool().unwrap())
+        result
     })
+}
+
+fn private_database_observation(worktree: &Path, cleanup: &str) -> serde_json::Value {
+    let path = worktree
+        .join(".devcoordinator/test/current/scratch")
+        .join(cleanup)
+        .join("native.log");
+    let log = std::fs::read_to_string(path).unwrap();
+    let mut entries = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("postgres_observation "));
+    let entry = serde_json::from_str(entries.next().unwrap()).unwrap();
+    assert!(entries.next().is_none());
+    entry
 }
 
 impl LifecycleWorld {
@@ -3120,7 +3168,7 @@ fn shared_postgres_readiness_timeout_keeps_setup_logs_private() {
     let world = shared_postgres_world(docker.clone());
     world.systemd.next_exit.store(1, Ordering::SeqCst);
     let started = world.start();
-    let (setup, ok) = attempt_admitted_database_setup(&world.capacity, &started, &world.worktree);
+    let (setup, ok) = attempt_admitted_database(&world.capacity, &started, &world.worktree, None);
     assert!(!ok);
     assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
     let path = world
@@ -3172,6 +3220,9 @@ fn shared_postgres_capacity_reports_first_error_peak_and_downstream_failures() {
         config.push_str(&format!(
             "\n[test.all.postgres]\nimage='postgres:18'\nuser='app'\ndatabase='app_test'\nstorage='{mode}'\n{settings}\n"
         ));
+        config.push_str(
+            "[[test.all.check]]\nname='dependent'\ntier='release'\nrequires=['unit']\ncommand=['true']\n"
+        );
         std::fs::write(path, config).unwrap();
         world.systemd.next_exit.store(1, Ordering::SeqCst);
         let started = world.start();
@@ -3184,9 +3235,54 @@ fn shared_postgres_capacity_reports_first_error_peak_and_downstream_failures() {
              {prefix} ERROR:  {first}\n\
              {prefix} FATAL:  the database system is in recovery mode\n"
         );
+        // The supervisor finishes cleanup directly if the executor never
+        // reaches its cleanup node. Retain the same observation either way.
+        let report_path = world
+            .worktree
+            .join(".devcoordinator/test/current")
+            .join(REPORT_FILE);
+        let mut report = ExecutionReport::from_json(&std::fs::read(&report_path).unwrap()).unwrap();
+        let cleanup = report
+            .checks
+            .iter()
+            .find(|c| c.phase == devcoordinator2_executor_protocol::CheckPhase::Cleanup)
+            .unwrap()
+            .name
+            .clone();
+        let blocked = report
+            .checks
+            .iter_mut()
+            .find(|c| c.name == "dependent")
+            .unwrap();
+        blocked.status = LeafStatus::NotMeaningful;
+        blocked.exit = DiagnosticExit::default();
+        *report.counts.get_mut("failed").unwrap() -= 1;
+        report.counts.insert("not_meaningful".into(), 1);
+        let consumer = report.checks.iter_mut().find(|c| c.name == "unit").unwrap();
+        consumer.case_count = 3;
+        consumer.cases_truncated = true;
+        consumer
+            .cases
+            .push(devcoordinator2_executor_protocol::CaseReport {
+                id: "case-only-label".into(),
+                phases: Vec::new(),
+                execution: None,
+                status: LeafStatus::Failed,
+                exit: DiagnosticExit {
+                    code: Some(1),
+                    signal: None,
+                },
+                duration_ms: 1,
+                streams: Vec::new(),
+            });
+        report.validate().unwrap();
+        std::fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
         world.systemd.finish(&started.unit);
         let summary = world.wait_status(TestStatus::Failed);
         assert_eq!(docker.removed.load(Ordering::SeqCst), 1);
+        let observation = private_database_observation(&world.worktree, &cleanup);
+        assert_eq!(observation["first_error"], class);
+        assert!(!observation.to_string().contains("never-forward"));
         assert!(
             !serde_json::to_string(&summary)
                 .unwrap()
@@ -3212,6 +3308,10 @@ fn shared_postgres_capacity_reports_first_error_peak_and_downstream_failures() {
         assert_eq!(incident["errors"][class], 2);
         assert_eq!(incident["errors"]["connection_unavailable"], 1);
         assert_eq!(incident["failed_checks"], 1);
+        assert_eq!(incident["blocked_checks"], 1);
+        assert_eq!(incident["failed_cases_observed"], 1);
+        assert_eq!(incident["cases_truncated"], true);
+        assert_eq!(incident["peak_data_bytes"], observation["peak_data_bytes"]);
         if unavailable {
             assert!(incident["capacity_bytes"].is_null());
             assert!(incident["peak_data_bytes"].is_null());
@@ -3226,9 +3326,15 @@ fn shared_postgres_capacity_reports_first_error_peak_and_downstream_failures() {
             );
             assert_eq!(incident["peak_data_bytes"], 384 * 1024);
             assert_eq!(incident["shm_capacity_bytes"], 64 * 1024 * 1024);
-            assert!(docker.samples.load(Ordering::SeqCst) >= 2);
+            assert!(docker.samples.load(Ordering::SeqCst) >= 3);
         }
-        for value in ["private", "never-forward", "PostgreSQL.123", "app_test"] {
+        for value in [
+            "private",
+            "never-forward",
+            "PostgreSQL.123",
+            "app_test",
+            "case-only-label",
+        ] {
             assert!(!entries.to_string().contains(value));
         }
     }
@@ -4918,11 +5024,26 @@ fn shared_postgres_failed_cleanup_survives_replacement_and_refuses_a_reused_name
     let docker = Arc::new(PostgresDocker::new());
     let world = shared_postgres_world(docker.clone());
     let started = world.start();
-    execute_admitted_database_setup(&world.capacity, &started, &world.worktree);
+    let (cleanup, ok) = attempt_admitted_database(
+        &world.capacity,
+        &started,
+        &world.worktree,
+        Some(&|| {
+            docker.fail_remove.store(true, Ordering::SeqCst);
+            *docker.diagnostic_logs.lock().unwrap() =
+                "2026-12-22 12:01:02.321 UTC [81] FATAL:  sorry, too many clients already\n".into();
+        }),
+    );
     let reference = shared_postgres_reference(&world, &docker, &started);
-    docker.fail_remove.store(true, Ordering::SeqCst);
+    assert!(!ok);
+    let observation = private_database_observation(&world.worktree, &cleanup);
+    assert_eq!(observation["first_error"], "connections_full");
     world.systemd.finish(&started.unit);
     let summary = world.wait_status(TestStatus::Failed);
+    assert_eq!(
+        private_database_observation(&world.worktree, &cleanup),
+        observation
+    );
     assert_eq!(
         summary.container_cleanup_status,
         Some(ContainerCleanupStatus::Failed)

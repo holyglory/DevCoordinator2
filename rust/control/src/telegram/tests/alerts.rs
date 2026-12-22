@@ -152,11 +152,25 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
             .unwrap(),
         1
     );
+    // A burst of later runs must not evict the database incident from the
+    // review before the agent can decide what to do with it.
+    for index in 3..=13 {
+        assert_eq!(
+            world
+                .service
+                .enqueue_event(&development("browser", index))
+                .unwrap(),
+            1
+        );
+    }
     assert!(!read(&first, None).unwrap());
     let group = list(waiting.id, 1).pop().unwrap();
     assert_eq!(group.id, first.id);
     assert!(group.body.contains("types") && group.body.contains("browser"));
     let grouped: Value = serde_json::from_str(&group.body).unwrap();
+    assert_eq!(grouped["count"], 12);
+    assert_eq!(grouped["runs"][0]["run_id"], "run-1");
+    assert_eq!(grouped["runs"][11]["run_id"], "run-12");
     assert_eq!(
         grouped["runs"][0]["database_incidents"][0]["storage"],
         "memory"
@@ -169,6 +183,13 @@ fn busy_agent_reads_the_exact_group_once_without_losing_idle_diagnostics() {
     assert!(!read(&group, Some(announcement)).unwrap());
     assert_eq!(world.outbox_count(), 0);
     assert_eq!(state.session().unwrap().event_cursor, group.id as u64);
+    let remaining = list(group.id, 1).pop().unwrap();
+    let facts: Value = serde_json::from_str(&remaining.body).unwrap();
+    assert_eq!(facts["count"], 1);
+    assert_eq!(facts["runs"][0]["run_id"], "run-13");
+    assert!(facts["runs"][0].get("database_incidents").is_none());
+    assert!(read(&remaining, Some(r#"{"decision":"quiet"}"#)).unwrap());
+    assert_eq!(deliver(), 0);
 
     // An explicit choice can send or suppress even a critical notice.
     // The active request remains unchanged.

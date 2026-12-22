@@ -135,7 +135,8 @@ pub(super) fn retained_exit_diagnostics(world: &mut World) -> Result<(), String>
 [test.database]
 timeout_seconds=120
 [test.database.postgres]
-image="postgres:16-alpine"
+image="postgres:18.6"
+storage="memory"
 user="app"
 database="app_test"
 [[test.database.check]]
@@ -182,6 +183,28 @@ timeout_seconds=10
             && data(&live)?["record"].get("diagnostic").is_none(),
         "fixture was not ready, exactly owned, and diagnostic-free before failure"
     );
+    let tmpfs = docker_inspect_json(id, "{{json .HostConfig.Tmpfs}}")?;
+    ensure!(
+        tmpfs["/var/lib/postgresql/data"] == "rw,size=1g,mode=0700",
+        "explicit memory storage was not applied to the data directory"
+    );
+    // PostgreSQL 18 also declares a volume on the parent of the memory mount.
+    let mounts = docker_inspect_json(id, "{{json .Mounts}}")?;
+    let volume = mounts
+        .as_array()
+        .and_then(|mounts| {
+            mounts
+                .iter()
+                .find(|m| m["Type"] == "volume" && m["Destination"] == "/var/lib/postgresql")
+        })
+        .and_then(|m| m["Name"].as_str())
+        .ok_or("missing PostgreSQL parent volume")?;
+    ensure!(
+        volume.len() == 64
+            && volume.bytes().all(|b| b.is_ascii_hexdigit())
+            && postgres_volume_present(volume)?,
+        "the PostgreSQL parent volume could not be verified"
+    );
     // The harness owns this exact container in its isolated namespace. Write
     // non-secret PostgreSQL log lines through its real logging driver, then stop
     // PostgreSQL after readiness without asking governed cleanup to cause it.
@@ -209,6 +232,43 @@ timeout_seconds=10
             && String::from_utf8_lossy(&denied.stderr)
                 .contains("permission denied to create database"),
         "the controlled test role did not encounter the expected permission error"
+    );
+    // Exceed a role's connection limit without exhausting the server. This
+    // distinct FATAL error must not replace the first ERROR or reveal the role.
+    docker_exec(
+        id,
+        &[
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "app",
+            "-d",
+            "app_test",
+            "-c",
+            "CREATE ROLE bounded_probe LOGIN CONNECTION LIMIT 0",
+        ],
+    )?;
+    let refused = Command::new("docker")
+        .args([
+            "exec",
+            id,
+            "psql",
+            "-XqAt",
+            "-U",
+            "bounded_probe",
+            "-d",
+            "app_test",
+            "-c",
+            "SELECT 1",
+        ])
+        .output()
+        .map_err(|_| "could not submit the controlled connection attempt")?;
+    ensure!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("too many connections for role"),
+        "PostgreSQL did not refuse the controlled connection at its role limit"
     );
     run_status(
         "docker",
@@ -245,8 +305,14 @@ timeout_seconds=10
     let usage = storage_observation(world, &status)?;
     ensure!(
         usage["storage"] == "memory"
+            && usage["capacity_bytes"] == 1_u64 << 30
+            && usage["peak_data_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
             && usage["first_error"] == "permission_denied"
             && usage["errors"]["permission_denied"] == 1
+            && usage["errors"]["connections_full"] == 1
+            && !usage.to_string().contains("bounded_probe")
             && !usage.to_string().contains("never_created")
             && !usage
                 .to_string()
@@ -259,6 +325,7 @@ timeout_seconds=10
             .map_err(|_| "cannot prove exact fixture absence")?,
         "governed cleanup did not remove the exact exited fixture"
     );
+    wait_for_postgres_volume_removal(volume)?;
     let cleaned = world.call("test.container.inspect", request.clone())?;
     let record = &data(&cleaned)?["record"];
     ensure!(

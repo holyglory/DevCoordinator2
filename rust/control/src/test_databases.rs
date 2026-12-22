@@ -37,7 +37,18 @@ pub(crate) struct SharedFixtures {
 
 struct SharedObservation {
     owners: Vec<String>,
+    cleanup: String,
     incident: Arc<Mutex<DatabaseIncident>>,
+}
+
+impl SharedObservation {
+    fn write_log(&self, mut log: impl Write) {
+        let usage = self
+            .incident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(log, "postgres_observation {}", serde_json::json!(&*usage));
+    }
 }
 
 struct SharedDatabase {
@@ -250,6 +261,7 @@ pub(crate) fn add_shared_phases(
             key.clone(),
             SharedObservation {
                 owners,
+                cleanup,
                 incident: Arc::new(Mutex::new(DatabaseIncident::new(target, postgres.storage))),
             },
         );
@@ -301,21 +313,18 @@ impl FixtureRun {
         let mut instance = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let observation = &self.shared.observations[&shared.scope].incident;
+        let observation = &self.shared.observations[&shared.scope];
         let result = (|| {
             if shared.cleanup {
-                if let Some(database) = instance.as_mut() {
-                    database.remove()?;
-                }
-                let usage = observation
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = writeln!(
-                    log.lock()
+                // Removal stops the monitor even when Docker cannot delete
+                // the container. Keep its final sample alongside that failure.
+                let result = instance.as_mut().map_or(Ok(()), SharedDatabase::remove);
+                observation.write_log(
+                    &mut *log
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    "postgres_observation {}",
-                    serde_json::json!(&*usage)
                 );
+                result?;
                 *instance = None;
                 return Ok(());
             }
@@ -335,7 +344,7 @@ impl FixtureRun {
                     self.gid,
                     &shared.scope,
                     cancelled.clone(),
-                    observation.clone(),
+                    observation.incident.clone(),
                     Some(log.clone()),
                 )?);
             }
@@ -469,13 +478,27 @@ impl FixtureRun {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for slot in shared.values() {
+        for (scope, slot) in shared {
             if let Some(mut database) = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
             {
+                let skipped_cleanup = database.monitor.is_some();
                 complete &= database.remove().is_ok();
+                // On an interrupted executor the cleanup node may never have
+                // opened its private log. Never replace an existing one.
+                let observation = &self.shared.observations[&scope];
+                if skipped_cleanup
+                    && let Ok(log) = TestRunStore.fixture_log(
+                        &self.current,
+                        &["scratch", &observation.cleanup],
+                        self.context.caller_uid,
+                        self.gid,
+                    )
+                {
+                    observation.write_log(log);
+                }
             }
         }
         for (_, slot) in slots {
@@ -861,6 +884,9 @@ impl DatabasePool {
         }
         if cancelled.load(Ordering::Acquire) {
             return Err("shared database setup cancelled".into());
+        }
+        if let Some(monitor) = &database.monitor {
+            monitor.ready();
         }
         database.environment = BTreeMap::from([
             ("PGHOST".into(), "127.0.0.1".into()),

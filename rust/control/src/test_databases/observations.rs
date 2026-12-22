@@ -91,6 +91,9 @@ fn classify(line: &str) -> Option<ServerError> {
         } else if code == "53300"
             || message.starts_with("sorry, too many clients already")
             || message.starts_with("remaining connection slots are reserved")
+            || severity == "FATAL"
+                && (message.starts_with("too many connections for role \"")
+                    || message.starts_with("too many connections for database \""))
         {
             ServerError::ConnectionsFull
         } else if code.starts_with("08")
@@ -284,7 +287,7 @@ impl DatabaseIncident {
 /// The owned container outlives this monitor. Closing the channel interrupts
 /// the sample interval and joins the final read before exact-ID removal.
 pub(super) struct Monitor {
-    stop: Option<mpsc::Sender<()>>,
+    refresh: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -294,7 +297,7 @@ impl Monitor {
         id: ExactContainerId,
         incident: Arc<Mutex<DatabaseIncident>>,
     ) -> Self {
-        let (stop, closed) = mpsc::channel();
+        let (refresh, requests) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("test-postgres-usage".into())
             .spawn(move || {
@@ -304,9 +307,9 @@ impl Monitor {
                     .clone();
                 loop {
                     current.sample(&*docker, &id);
-                    if !matches!(
-                        closed.recv_timeout(SAMPLE_INTERVAL),
-                        Err(mpsc::RecvTimeoutError::Timeout)
+                    if matches!(
+                        requests.recv_timeout(SAMPLE_INTERVAL),
+                        Err(mpsc::RecvTimeoutError::Disconnected)
                     ) {
                         break;
                     }
@@ -319,15 +322,23 @@ impl Monitor {
             })
             .ok();
         Self {
-            stop: Some(stop),
+            refresh: Some(refresh),
             worker,
+        }
+    }
+
+    // The creation sample can precede initdb, and an early crash makes the
+    // pre-removal probe impossible. Sample the ready server without delaying it.
+    pub(super) fn ready(&self) {
+        if let Some(refresh) = &self.refresh {
+            let _ = refresh.send(());
         }
     }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.stop.take();
+        self.refresh.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -355,6 +366,9 @@ mod tests {
             "{prefix} ERROR:  53100: could not write to file \"pg_wal/secret\"\n\
             {prefix} STATEMENT: {}\n\
             {prefix} FATAL:  sorry, too many clients already\n\
+            {prefix} FATAL:  too many connections for role \"app\"\n\
+            {prefix} FATAL:  too many connections for database \"app_test\"\n\
+            {prefix} ERROR:  too many connections for role \"unrelated exception\"\n\
             {prefix} PANIC:  could not write to file \"pg_wal/secret\": No space left on device\n\
             {prefix} ERROR:  out of memory\n\
             {prefix} ERROR:  cannot interpret arbitrary SQL\n",
@@ -369,9 +383,9 @@ mod tests {
             errors.counts,
             BTreeMap::from([
                 (ServerError::DataFull, 2),
-                (ServerError::ConnectionsFull, 1),
+                (ServerError::ConnectionsFull, 3),
                 (ServerError::OutOfMemory, 1),
-                (ServerError::Other, 1),
+                (ServerError::Other, 2),
             ])
         );
         assert!(filesystem("dev 0 0 0 0% /").is_none());

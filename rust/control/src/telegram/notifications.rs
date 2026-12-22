@@ -6,6 +6,7 @@ use crate::database::params;
 use sha2::{Digest, Sha256};
 
 const GROUP_SECONDS: i64 = 45;
+const MAX_GROUP_RUNS: usize = 12;
 
 impl From<crate::test_lifecycle::TestLifecycleEvent> for TelegramEvent {
     fn from(event: crate::test_lifecycle::TestLifecycleEvent) -> Self {
@@ -250,9 +251,6 @@ impl Facts {
                 };
                 self.event = format!("{} {checks} did not finish successfully.", self.count);
             }
-            if self.runs.len() == 12 {
-                self.runs.remove(0);
-            }
             let mut run = json!({});
             for key in [
                 "test",
@@ -389,6 +387,11 @@ fn append_batch(
         return Ok(false);
     };
     let mut facts = Facts::read(&data)?;
+    // Keep every run and its server incidents available for review. Once a
+    // group is full, enqueue the next group under the same advisory lock.
+    if facts.runs.len() >= MAX_GROUP_RUNS {
+        return Ok(false);
+    }
     facts.append(event);
     tx.execute(
         "UPDATE agent_runtime_notifications SET body=$1 WHERE notification_id=$2",
