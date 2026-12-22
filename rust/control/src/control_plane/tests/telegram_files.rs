@@ -478,7 +478,7 @@ fn recheck_private_owner_before_dispatch_and_resolve_expiry_eviction_and_uncerta
     let rt = runtime();
     let f = Fixture::new(&rt);
     let plane = f.start();
-    let upload = |key| f.upload(&plane, key, "document", "report.pdf", b"local bytes");
+    let upload = |key: &str| f.upload(&plane, key, "document", "report.pdf", b"local bytes");
     let deliver = || rt.block_on(plane.telegram().deliver_once()).unwrap();
     for (i, (revoke, restore)) in [
         (
