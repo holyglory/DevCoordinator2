@@ -1,6 +1,7 @@
 //! Identity-based alias inspection supplements the existing path-based guard.
 //! Deleted hardlink names and bind-mount names cannot hide an open writer.
 use super::*;
+use crate::process_stat::ExitChecks;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
@@ -59,6 +60,32 @@ fn read_opened(path: &Path, file: &File) -> Result<Option<String>, ProtocolError
 mod tests {
     use super::*;
 
+    fn mount_namespace(
+        root: &Path,
+        pid: u32,
+        previous: Option<u64>,
+    ) -> Result<Option<(u64, u64)>, ProtocolError> {
+        ExitChecks::new(None).mount_namespace(root, pid, previous)
+    }
+
+    // Serve the observation made between namespace teardown and final exit.
+    // Install the next observation before delivering EOF on the first read.
+    fn transition(status: &Path, first: &str, next: &str, probe: impl FnOnce() -> bool) -> bool {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        use std::io::Write;
+        std::fs::remove_file(status).unwrap();
+        mkfifoat(CWD, status, Mode::RUSR | Mode::WUSR).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut stream = File::options().write(true).open(status).unwrap();
+                std::fs::remove_file(status).unwrap();
+                std::fs::write(status, next).unwrap();
+                stream.write_all(first.as_bytes()).unwrap();
+            });
+            probe()
+        })
+    }
+
     #[test]
     fn a_proc_fd_whose_exact_task_exited_is_not_an_incomplete_live_scan() {
         use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
@@ -74,10 +101,10 @@ mod tests {
         let pid = Pid::from_child(&child);
         kill_process(pid, Signal::STOP).unwrap();
         waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED).unwrap();
-        let before = live_start_ticks(&root, id, None);
+        let before = ExitChecks::new(None).live_start_ticks(&root, id);
         let observed = before.as_ref().ok().copied().flatten();
         let live = mount_namespace(&root, id, observed);
-        let stopped = confirm_exit(&root, id, observed);
+        let stopped = ExitChecks::new(None).confirm_exit(&root, id, observed);
         child.kill().unwrap();
         waitid(
             WaitId::Pid(pid),
@@ -115,7 +142,89 @@ mod tests {
             assert!(probe().is_err());
             assert!(mount_namespace(&task, id, None).is_err());
         }
-        std::fs::write(&status, terminal).unwrap();
+        let exiting = terminal.replace(") Z ", ") R ");
+        let copied = transition(&status, &exiting, &terminal, || matches!(probe(), Ok(None)));
+        let mounted = transition(&status, &exiting, &terminal, || {
+            matches!(mount_namespace(&task, id, None), Ok(None))
+        });
+        let (head, rest) = terminal.rsplit_once(") ").unwrap();
+        let changed = |index: usize, value: &str| {
+            let mut fields = rest.split_ascii_whitespace().collect::<Vec<_>>();
+            fields[index] = value;
+            format!("{head}) {}", fields.join(" "))
+        };
+        let leader = changed(17, "2");
+        std::fs::write(&status, &leader).unwrap();
+        let mut shared = ExitChecks::new(None);
+        let held = shared.live_start_ticks(&task, id).is_err();
+        assert_eq!(
+            (copied, mounted, held),
+            (true, true, true),
+            "both scans need a final exit and must protect a leader with surviving threads"
+        );
+        assert!(
+            transition(&status, &exiting, &terminal, || {
+                shared.confirm_exit(&task, id, Some(start)).is_err()
+            }),
+            "a second process cannot restart an exhausted wait allowance"
+        );
+        assert!(
+            transition(&status, &leader, &terminal, || {
+                matches!(ExitChecks::new(None).live_start_ticks(&task, id), Ok(None))
+            }),
+            "the final worker has exited"
+        );
+        assert!(
+            ExitChecks::new(Some(Instant::now()))
+                .confirm_exit(&task, id, Some(start))
+                .is_err(),
+            "exit evidence after the caller's deadline cannot authorize a copy"
+        );
+        for invalid in [
+            changed(6, "2097152"), // newly observed kernel thread
+            changed(17, "0"),
+            changed(17, "unknown"),
+            changed(19, &(start + 1).to_string()),
+            String::from("invalid"),
+        ] {
+            assert!(
+                transition(&status, &exiting, &invalid, || {
+                    mount_namespace(&task, id, None).is_err()
+                }),
+                "an exit recheck cannot ignore changed or incomplete evidence"
+            );
+        }
+        // The leader may have released the descriptor table even before Z.
+        // PF_EXITING (4) cannot prove that the remaining worker has exited.
+        let mut unfinished = rest.split_ascii_whitespace().collect::<Vec<_>>();
+        unfinished[0] = "R";
+        unfinished[6] = "4";
+        unfinished[17] = "2";
+        let unfinished = format!("{head}) {}", unfinished.join(" "));
+        std::fs::write(&status, unfinished).unwrap();
+        assert!(
+            ExitChecks::new(None)
+                .finish_inspection(&task, id, start)
+                .is_err(),
+            "an exiting leader is not a complete view of its workers"
+        );
+        std::fs::write(&status, format!("{terminal}{}", " ".repeat(65536))).unwrap();
+        assert!(probe().is_err());
+        std::fs::write(&status, [0xff]).unwrap();
+        assert!(probe().is_err());
+        let opaque_command = [
+            format!("{id} (a) ").as_bytes(),
+            &[0xff],
+            b") ",
+            rest.as_bytes(),
+        ]
+        .concat();
+        std::fs::write(&status, opaque_command).unwrap();
+        assert!(
+            probe().unwrap().is_none(),
+            "command bytes are not lifecycle evidence"
+        );
+        std::fs::write(&status, &terminal).unwrap();
         assert!(mount_namespace(&task, id + 1, Some(start)).is_err());
         assert!(mount_namespace(&task, id, Some(start + 1)).is_err());
         assert!(probe().unwrap().is_none());
@@ -213,9 +322,10 @@ pub(in super::super) fn check_checkout_mount_aliases(
         }
         Ok(())
     };
-    let inspect = || {
+    let mut exits = ExitChecks::new(deadline);
+    let mut inspect = || {
         within_budget()?;
-        inspect_aliases(device, root, backing, active)
+        inspect_aliases(device, root, backing, active, &mut exits)
     };
     if inspect()?.is_empty() {
         return within_budget();
@@ -288,6 +398,7 @@ fn inspect_aliases(
     root: &Path,
     backing: &Path,
     active: &Path,
+    exits: &mut ExitChecks,
 ) -> Result<Vec<File>, ProtocolError> {
     let mut inspected = BTreeSet::new();
     let mut watches = Vec::new();
@@ -303,21 +414,26 @@ fn inspect_aliases(
             continue;
         };
         let directory = process.path();
-        let Some(ns) = mount_namespace(&directory, pid, None)? else {
+        let Some(start) = exits.live_start_ticks(&directory, pid)? else {
+            continue;
+        };
+        let Some(ns) = exits.mount_namespace(&directory, pid, Some(start))? else {
             continue;
         };
         if inspected.contains(&ns) {
+            exits.finish_inspection(&directory, pid, start)?;
             continue;
         }
         let mountinfo = directory.join("mountinfo");
         let Some(file) = open_proc(&mountinfo)? else {
-            confirm_exit(&directory, pid, None)?;
+            exits.confirm_exit(&directory, pid, Some(start))?;
             continue;
         };
         let Some(content) = read_opened(&mountinfo, &file)? else {
-            confirm_exit(&directory, pid, None)?;
+            exits.confirm_exit(&directory, pid, Some(start))?;
             continue;
         };
+        exits.finish_inspection(&directory, pid, start)?;
         let mut ancestor = false;
         for mount in mounts(&content)?.iter().filter(|m| m.device == device) {
             if let Ok(relative) = root.strip_prefix(&mount.root) {
@@ -457,69 +573,21 @@ pub(in super::super) fn ensure_terminal_ipc_mounts_until(
     )
 }
 
-// /proc/PID/stat identifies a task by PID and start ticks. Only the initial
-// observation may classify a kernel thread as having no userspace resources.
-fn live_start_ticks(
-    root: &Path,
-    pid: u32,
-    previous: Option<u64>,
-) -> Result<Option<u64>, ProtocolError> {
-    let invalid = || fail("copy process lifecycle evidence is invalid");
-    let Some(status) = read(&root.join("stat"))? else {
-        return match std::fs::metadata(root) {
-            Err(error) if disappeared(&error) => Ok(None),
-            _ => Err(fail("copy process lifecycle evidence is incomplete")),
-        };
-    };
-    // The parenthesized command can itself contain whitespace and ')'.
-    let (head, rest) = status.rsplit_once(") ").ok_or_else(invalid)?;
-    if head.split_once(" (").and_then(|(id, _)| id.parse().ok()) != Some(pid) {
-        return Err(invalid());
-    }
-    let fields = rest.split_ascii_whitespace().collect::<Vec<_>>();
-    // These are fields 3, 9 and 22 of stat, counted from the PID.
-    let state = *fields.first().ok_or_else(invalid)?;
-    let flags = fields
-        .get(6)
-        .and_then(|n| n.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-    let start = fields
-        .get(19)
-        .and_then(|n| n.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-    let kernel = flags & 0x0020_0000 != 0;
-    if previous.is_some_and(|earlier| earlier != start || kernel) {
-        return Err(fail("copy process identity changed during inspection"));
-    }
-    match state {
-        "Z" | "X" | "x" => Ok(None),
-        "R" | "S" | "D" | "T" | "t" | "K" | "W" | "P" | "I" => Ok((!kernel).then_some(start)),
-        _ => Err(invalid()),
-    }
-}
-
-fn confirm_exit(root: &Path, pid: u32, previous: Option<u64>) -> Result<(), ProtocolError> {
-    if live_start_ticks(root, pid, previous)?.is_some() {
-        Err(fail("complete copy mount namespace inspection unavailable"))
-    } else {
-        Ok(())
-    }
-}
-
-fn mount_namespace(
-    root: &Path,
-    pid: u32,
-    previous: Option<u64>,
-) -> Result<Option<(u64, u64)>, ProtocolError> {
-    match std::fs::metadata(root.join("ns/mnt")) {
-        Ok(namespace) => Ok(Some((namespace.dev(), namespace.ino()))),
-        Err(error) if disappeared(&error) => {
-            // A zombie can retain both its PID directory and mountinfo
-            // after losing its namespace. Neither path proves liveness.
-            confirm_exit(root, pid, previous)?;
-            Ok(None)
+impl ExitChecks {
+    fn mount_namespace(
+        &mut self,
+        root: &Path,
+        pid: u32,
+        previous: Option<u64>,
+    ) -> Result<Option<(u64, u64)>, ProtocolError> {
+        match std::fs::metadata(root.join("ns/mnt")) {
+            Ok(namespace) => Ok(Some((namespace.dev(), namespace.ino()))),
+            Err(error) if disappeared(&error) => {
+                self.confirm_exit(root, pid, previous)?;
+                Ok(None)
+            }
+            Err(_) => Err(fail("complete copy mount namespace inspection unavailable")),
         }
-        Err(_) => Err(fail("complete copy mount namespace inspection unavailable")),
     }
 }
 
@@ -561,6 +629,7 @@ pub(super) fn ensure(
     }
     let own = std::process::id();
     let mut namespaces = BTreeMap::<(u64, u64), Vec<Mount>>::new();
+    let mut exits = ExitChecks::new(None);
     let mut inspected = 0_u64;
     for process in std::fs::read_dir("/proc")
         .map_err(|_| fail("complete copy process inspection unavailable"))?
@@ -574,15 +643,15 @@ pub(super) fn ensure(
             continue;
         };
         let root = process.path();
-        let Some(start) = live_start_ticks(&root, pid, None)? else {
+        let Some(start) = exits.live_start_ticks(&root, pid)? else {
             continue;
         };
-        let Some(key) = mount_namespace(&root, pid, Some(start))? else {
+        let Some(key) = exits.mount_namespace(&root, pid, Some(start))? else {
             continue;
         };
         if let std::collections::btree_map::Entry::Vacant(entry) = namespaces.entry(key) {
             let Some(content) = read(&root.join("mountinfo"))? else {
-                confirm_exit(&root, pid, Some(start))?;
+                exits.confirm_exit(&root, pid, Some(start))?;
                 continue;
             };
             entry.insert(mounts(&content)?);
@@ -603,9 +672,10 @@ pub(super) fn ensure(
                     }
                 }
             }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) if disappeared(&error) => {
+                exits.confirm_exit(&root, pid, Some(start))?;
+                continue;
+            }
             Err(_) => return Err(fail("copy file descriptor inventory is incomplete")),
         }
         for link in links {
@@ -655,6 +725,9 @@ pub(super) fn ensure(
                     return Err(fail("a mapped process file still uses the protected copy"));
                 }
             }
+            exits.finish_inspection(&root, pid, start)?;
+        } else {
+            exits.confirm_exit(&root, pid, Some(start))?;
         }
     }
     for mount in namespaces.values().flatten() {

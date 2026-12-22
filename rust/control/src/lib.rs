@@ -49,6 +49,7 @@ pub mod platform;
 pub use devcoordinator2_persistence as persistence;
 pub mod persistent_agent;
 pub mod ports;
+mod process_stat;
 pub mod progress;
 pub mod project;
 pub mod rate_card;
