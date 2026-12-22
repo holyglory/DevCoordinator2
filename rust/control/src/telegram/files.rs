@@ -302,7 +302,7 @@ impl TelegramService {
             let inserted=tx.execute("INSERT INTO telegram_file_transfers(sender_uid,sender_thread,request_key,chat_id,owner_id,linked_at,created_at,
                     manifest_sha256,expected_sha256,kind,filename,caption,byte_size)
                 SELECT $1,$2,$3,a.chat_id,a.user_id,a.linked_at,$5,$6,$7,$8,$9,$10,$11 FROM telegram_sketch_owners a
-                WHERE a.chat_id=$4 AND NOT EXISTS(SELECT 1 FROM telegram_file_transfers WHERE sender_uid=$1 AND request_key=$3)",
+                WHERE a.chat_id=$4 AND NOT EXISTS(SELECT 1 FROM telegram_file_transfers WHERE request_key=$3)",
                 params![caller.uid,thread,p.request_key,p.chat_id,now,fingerprint,p.sha256,kind.as_str(),p.filename,p.caption,p.bytes])?;
             if inserted!=1{return Err(denied().into())}
             receipt(tx,caller.uid,&thread,&p.request_key)
@@ -420,6 +420,9 @@ impl TelegramService {
                     FROM telegram_file_chunks WHERE transfer_id=f.id)
                     FROM telegram_file_transfers f WHERE id=$1",[item.id],|r|r.get(0))?;
                 if !verified{fail(tx,item.id,"content_mismatch")?}
+                else if tx.query_row("SELECT count(*) FROM telegram_outbox",[],|row|row.get::<_,u32>(0))? >= OUTBOX_MAX_ROWS {
+                    return Err(ProtocolError::new(ErrorCode::Busy,"Private Telegram delivery queue is full. Resume with the same request_key.").into());
+                }
                 else{
                     let outbox:i64=tx.query_row("INSERT INTO telegram_outbox(chat_id,text,created_at,attempts,next_attempt_at,file_transfer_id)
                         VALUES($1,'',$2,0,$2,$3) RETURNING message_id",params![chat,now,item.id],|r|r.get(0))?;
@@ -432,7 +435,6 @@ impl TelegramService {
                         tx.execute("INSERT INTO telegram_codex_routes(history_id,owner_uid,thread_id) VALUES($1,$2,$3)",params![history,caller.uid,thread])?;
                     }
                     tx.execute("UPDATE telegram_file_transfers SET state='queued' WHERE id=$1",[item.id])?;
-                    tx.execute("DELETE FROM telegram_outbox WHERE message_id IN (SELECT message_id FROM telegram_outbox ORDER BY message_id DESC OFFSET $1)",[OUTBOX_MAX_ROWS])?;
                 }
             }
             receipt(tx,caller.uid,&thread,key)
@@ -519,7 +521,8 @@ impl TelegramService {
                 return Ok(false)
             }
             let message_id=if let Some(n)=message_id{
-                let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM telegram_file_transfers WHERE chat_id=$1 AND message_id=$2)",
+                let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM telegram_history WHERE chat_id=$1 AND message_id=$2)
+                    OR EXISTS(SELECT 1 FROM telegram_file_transfers WHERE chat_id=$1 AND message_id=$2)",
                     params![chat,n],|r|r.get(0))?;
                 (!duplicate).then_some(n)
             }else{None};

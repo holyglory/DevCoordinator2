@@ -20,13 +20,16 @@ CREATE TABLE telegram_file_transfers (
     send_deadline TEXT,
     message_id BIGINT CHECK(message_id>0),
     reason TEXT CHECK(reason IN ('rejected','expired','access_changed','content_mismatch','delivery_uncertain','capacity')),
-    UNIQUE(sender_uid,request_key),
+    UNIQUE(request_key),
+    UNIQUE(chat_id,message_id),
     CHECK((state='accepted')=(message_id IS NOT NULL)),
     CHECK((state IN ('failed','unconfirmed'))=(reason IS NOT NULL)),
     CHECK((state='sending')=(send_deadline IS NOT NULL))
 );
 CREATE INDEX telegram_files_active ON telegram_file_transfers(created_at)
     WHERE state IN ('uploading','queued','sending');
+CREATE INDEX telegram_files_terminal ON telegram_file_transfers(created_at)
+    WHERE state IN ('accepted','failed','unconfirmed');
 CREATE TABLE telegram_file_chunks (
     transfer_id BIGINT NOT NULL REFERENCES telegram_file_transfers(id) ON DELETE CASCADE,
     position BIGINT NOT NULL CHECK(position>=0 AND position%32768=0),
