@@ -6207,6 +6207,11 @@ fn case_native_compose_finite_service_receipt_and_start_semantics(
         worker_stopped["route_port"] == first["route_port"],
         "independent worker stop withdrew the healthy route"
     );
+    ensure!(
+        component(&worker_stopped, "compose")?["completed_services"]
+            == compose["completed_services"],
+        "explicit Compose recovery replaced an existing finite-service receipt"
+    );
     // The operator intentionally stopped only the worker. Lose the serving
     // container while the daemon is off, then check the original route,
     // without calling deployment.start or replaying the finite bootstrap.
@@ -6249,15 +6254,23 @@ fn case_native_compose_finite_service_receipt_and_start_semantics(
     )?;
     ensure!(
         resumed["state"] == "degraded"
-            && resumed["current_generation"] == first["current_generation"]
-            && component(&resumed, "compose")?["completed_services"]
-                == compose["completed_services"]
-            && compose_service_id(&project, "worker")? == worker
-            && docker_inspect_json(&worker, "{{json .State.Running}}")? == false
-            && compose_service_id(&project, "cache")? == cache
-            && docker_exec(&cache, &["cat", "/state/count"])? == "1"
-            && docker_exec(&cache, &["valkey-cli", "ping"])? == "PONG",
-        "cold restart changed the saved Compose services, worker intent, or finite receipt"
+            && resumed["current_generation"] == first["current_generation"],
+        "cold restart changed the saved Compose aggregate state or generation"
+    );
+    ensure!(
+        component(&resumed, "compose")?["completed_services"] == compose["completed_services"]
+            && docker_exec(&cache, &["cat", "/state/count"])? == "1",
+        "cold restart replayed bootstrap or changed its receipt"
+    );
+    ensure!(
+        compose_service_id(&project, "worker")? == worker
+            && docker_inspect_json(&worker, "{{json .State.Running}}")? == false,
+        "cold restart changed the explicitly stopped Compose worker"
+    );
+    ensure!(
+        compose_service_id(&project, "cache")? == cache
+            && docker_exec(&cache, &["valkey-cli", "PING"])? == "PONG",
+        "cold restart failed to restore the saved Compose cache"
     );
     let worker_started = world.call(
         "deployment.start",

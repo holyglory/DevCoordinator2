@@ -99,7 +99,26 @@ impl Deployments {
 
         // Save the rejected lease before any attempted start. The private
         // withdrawal receipt stays intact over failed probes and restarts.
-        let published = self.validate_or_withdraw_route(id)?;
+        let mut withdrawn = None;
+        let published = self.check_route(id, |event| withdrawn = Some(event))?;
+        let result = self.resume_site(id, published);
+        // The edge must stop routing immediately, but waiters need only the
+        // final outcome of this guarded attempt. Avoid notifying a transient
+        // withdrawal followed by recovery in the same step.
+        if let Some(event) = withdrawn
+            && self
+                .database
+                .read(
+                    |db| Ok(ManagedRoute::read(db, id)?.is_some_and(|route| route.port.is_none())),
+                )
+                .map_err(database_error)?
+        {
+            self.publish_route_event(id, Some(event));
+        }
+        result
+    }
+
+    fn resume_site(&self, id: &str, published: bool) -> Result<bool, ProtocolError> {
         let (route, withdrawal) = self
             .database
             .read_transaction(|db| {
@@ -195,9 +214,9 @@ impl Deployments {
             .into_iter()
             .map(|c| (c.name.clone(), c))
             .collect::<BTreeMap<_, _>>();
-        if !components
+        if components
             .get(&route.component)
-            .is_some_and(|c| c.desired_state == "running")
+            .is_none_or(|c| c.desired_state != "running")
             || components.len() != spec.components.len()
             || spec.components.iter().any(|component| {
                 components.get(&component.name).is_none_or(|saved| {
@@ -250,35 +269,22 @@ impl Deployments {
             }
         }
         if !ready.contains(&route.component) {
-            if published {
-                self.withdraw_route(id, &route, RouteWithdrawalReason::ComponentUnhealthy)?;
+            let reason = RouteWithdrawalReason::ComponentUnhealthy;
+            if published && self.withdraw_route(id, &route, reason)? {
+                self.publish_route_event(id, Some((route.component, reason)));
             }
             return Ok(!retry);
         }
         if !published {
             // The component, real listener, lease and generation must still
             // match after the probes. Never adopt another lease on this port.
-            let exact = self
-                .database
-                .read_transaction(|db| {
-                    Ok(ManagedRoute::read(db, id)?.as_ref() == Some(&route)
-                        && original.lease_failure(db, id)?.is_none())
-                })
-                .map_err(database_error)?;
-            if !exact
-                || self
-                    .route_runtime_failure(id, &route.component, port)?
-                    .is_some()
+            if self
+                .route_runtime_failure(id, &route.component, port, Some(&route.domain))?
+                .is_some()
             {
                 return Ok(false);
             }
-            self.store.set_route(
-                Some(&route.domain),
-                id,
-                Some(&route.component),
-                Some(port),
-                Some(number),
-            )?;
+            self.store.restore_withdrawn_route(id, original)?;
             // Only reverse a state transition made by the route guard.
             // An independently stopped Compose worker must stay degraded.
             if withdrawal.is_some_and(|receipt| receipt.was_running) {

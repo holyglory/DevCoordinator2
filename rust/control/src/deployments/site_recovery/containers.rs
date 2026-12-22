@@ -22,7 +22,8 @@ impl SavedSite<'_> {
             || labels["devcoordinator2.deployment"] != self.target.deployment_id
             || labels["devcoordinator2.component"] != spec.name
             || (DeploymentStore::is_generation_scoped(spec)
-                && labels["devcoordinator2.generation"] != self.generation.number.to_string())
+                && labels["devcoordinator2.generation"].as_str()
+                    != Some(self.generation.number.to_string().as_str()))
         {
             return Ok(false);
         }
@@ -50,7 +51,7 @@ impl SavedSite<'_> {
             let bindings = &info["HostConfig"]["PortBindings"][format!("{inner}/tcp")];
             if bindings.as_array().is_none_or(|rows| rows.len() != 1)
                 || bindings[0]["HostIp"] != "127.0.0.1"
-                || bindings[0]["HostPort"] != port.to_string()
+                || bindings[0]["HostPort"].as_str() != Some(port.to_string().as_str())
             {
                 return Ok(false);
             }
@@ -232,7 +233,7 @@ impl SavedSite<'_> {
         if seen.is_empty()
             || spec.services.iter().any(|name| {
                 !spec.finite_services.contains(name)
-                    && !desires.get(name).is_some_and(|s| s == "stopped")
+                    && desires.get(name).is_none_or(|s| s != "stopped")
                     && !seen.contains(name)
             })
         {

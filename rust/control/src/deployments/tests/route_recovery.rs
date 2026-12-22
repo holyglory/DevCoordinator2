@@ -1533,7 +1533,7 @@ impl RouteWorld {
             config.clone(),
             self.world.database.clone(),
             Registry::new(self.world.database.clone()),
-            Arc::new(MutationDocker::new()),
+            self.deployments.docker.clone(),
             self.systemd.clone(),
             Arc::new(ReadyNetwork),
             self.git.clone(),
@@ -2274,6 +2274,175 @@ fn restoring_only_a_route_keeps_the_original_process_log_identity() {
         first.components[0].lease_id
     );
     assert!(replaced.route_port.is_none());
+}
+
+#[test]
+fn cold_restart_rechecks_an_implicit_docker_site_after_delayed_network_and_refuses_a_foreign_binding()
+ {
+    let mut fixture = RouteWorld::new("worktree");
+    let docker = Arc::new(MutationDocker::new());
+    fixture.deployments.docker = docker.clone();
+    std::fs::write(
+        fixture.world.worktree.join(".devcoordinator.toml"),
+        r#"schema=2
+[deployment.web]
+source="worktree"
+components=["api"]
+[deployment.web.component.api]
+type="docker"
+image="example/site:1"
+port=8080
+"#,
+    )
+    .unwrap();
+    let first = fixture.apply().unwrap();
+    let id = first.deployment_id.clone();
+    fixture
+        .deployments
+        .set_domain(SetDomain {
+            deployment_id: id.clone(),
+            domain: Some("review".into()),
+            public: None,
+            port: None,
+            component: None,
+        })
+        .unwrap();
+    let published = fixture.route()["routes"].clone();
+    assert_eq!(published[0]["label"], "review");
+    let container =
+        ExactContainerId::parse(first.components[0].binding.identity.clone().unwrap()).unwrap();
+    docker.set_state(&container, RuntimeState::Stopped);
+    docker.actions.lock().unwrap().clear();
+    docker.bridge_unavailable.store(true, Ordering::SeqCst);
+    let reboot = fixture.reopen();
+    let period = Duration::from_secs(60);
+    for delay in [1, 2, 4, 8, 16, 32, 60, 60] {
+        reboot.reconcile_routes().unwrap();
+        assert_eq!(
+            reboot.next_route_interval(period),
+            Duration::from_secs(delay)
+        );
+        assert!(docker.actions.lock().unwrap().is_empty());
+        assert!(fixture.status(&id).route_port.is_none());
+    }
+    docker.bridge_unavailable.store(false, Ordering::SeqCst);
+    reboot.reconcile_routes().unwrap();
+    assert_eq!(fixture.route()["routes"], published);
+    assert!(fixture.status(&id).readiness.unwrap().ready);
+    assert_eq!(
+        *docker.actions.lock().unwrap(),
+        [format!("start:{container}")]
+    );
+    // A real outage later in this daemon's lifetime must follow the normal
+    // withdrawal path. Another boot cannot restart a foreign container.
+    docker.set_state(&container, RuntimeState::Stopped);
+    reboot.reconcile_routes().unwrap();
+    assert!(fixture.status(&id).route_port.is_none());
+    docker
+        .inspections
+        .lock()
+        .unwrap()
+        .get_mut(container.as_str())
+        .unwrap()["Config"]["Labels"]["devcoordinator2.deployment"] =
+        serde_json::json!("another-site");
+    fixture.reopen().reconcile_routes().unwrap();
+    assert_eq!(
+        *docker.actions.lock().unwrap(),
+        [format!("start:{container}")]
+    );
+    assert!(fixture.status(&id).route_port.is_none());
+}
+
+#[test]
+fn restart_preserves_a_stopped_component_an_expired_preview_and_a_failed_update() {
+    let fixture = RouteWorld::new("worktree");
+    let declaration = fixture.world.worktree.join(".devcoordinator.toml");
+    let original = std::fs::read_to_string(&declaration).unwrap();
+    let site = original.replace("components=[\"api\"]","components=[\"worker\",\"api\"]\n[deployment.web.component.worker]\ntype='process'\ncommand=['work']\n");
+    std::fs::write(&declaration, site).unwrap();
+    let first = fixture.apply().unwrap();
+    let id = first.deployment_id.as_str();
+    let api = first
+        .components
+        .iter()
+        .find(|c| c.name == "api")
+        .unwrap()
+        .binding
+        .identity
+        .clone()
+        .unwrap();
+    fixture
+        .deployments
+        .control(
+            "stop",
+            None,
+            None,
+            Some(id),
+            Some("worker"),
+            &fixture.caller,
+        )
+        .unwrap();
+    fixture.systemd.states.lock().unwrap().remove(&api);
+    fixture.systemd.actions.lock().unwrap().clear();
+    fixture.reopen().reconcile_routes().unwrap();
+    let status = fixture.status(id);
+    assert_eq!(status.route_port, first.route_port);
+    assert_eq!(status.state, "degraded");
+    assert_eq!(
+        status
+            .components
+            .iter()
+            .find(|c| c.name == "worker")
+            .unwrap()
+            .state,
+        "stopped"
+    );
+    assert_eq!(
+        *fixture.systemd.actions.lock().unwrap(),
+        [format!("start:{api}")]
+    );
+
+    fixture.systemd.states.lock().unwrap().remove(&api);
+    fixture.systemd.actions.lock().unwrap().clear();
+    fixture.world.database.transaction(|db| {
+        db.execute("UPDATE deployments SET ttl_expires_at='2000-01-01T00:00:00Z' WHERE deployment_id=$1", [id])?;
+        Ok(())
+    }).unwrap();
+    fixture.reopen().reconcile_routes().unwrap();
+    assert!(fixture.systemd.actions.lock().unwrap().is_empty());
+    assert!(fixture.status(id).route_port.is_none());
+    fixture
+        .world
+        .database
+        .transaction(|db| {
+            db.execute(
+                "UPDATE deployments SET ttl_expires_at=NULL WHERE deployment_id=$1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fixture
+        .deployments
+        .store
+        .add_generation(id, 2, None, false, &fixture.world.worktree, "new-candidate")
+        .unwrap();
+    fixture
+        .deployments
+        .store
+        .set_generation_state(id, 2, "failed")
+        .unwrap();
+    fixture.reopen().reconcile_routes().unwrap();
+    assert!(fixture.systemd.actions.lock().unwrap().is_empty());
+    assert!(
+        fixture
+            .status(id)
+            .readiness
+            .unwrap()
+            .blockers
+            .iter()
+            .any(|blocker| blocker.code == ErrorCode::DeploymentApplyFailed)
+    );
 }
 
 #[test]

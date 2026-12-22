@@ -95,7 +95,9 @@ impl Deployments {
             || !self
                 .compose_context(target, spec, &generation.path, number)
                 .is_ok_and(|context| context.project == identity)
-            || self.route_runtime_failure(id, &spec.name, port)?.is_some()
+            || self
+                .route_runtime_failure(id, &spec.name, port, row.domain.as_deref())?
+                .is_some()
         {
             return Ok(None);
         }

@@ -929,11 +929,50 @@ impl DeploymentStore {
         port: Option<u16>,
         generation: Option<u32>,
     ) -> Result<(), ProtocolError> {
+        self.write_route(domain, deployment_id, component, port, generation, None)
+    }
+
+    /// The saved proof must still match in the writing transaction. The
+    /// host port alone cannot distinguish a newly allocated lease.
+    pub(crate) fn restore_withdrawn_route(
+        &self,
+        deployment_id: &str,
+        original: &crate::ports::ManagedRoute,
+    ) -> Result<(), ProtocolError> {
+        self.write_route(
+            Some(&original.domain),
+            deployment_id,
+            Some(&original.component),
+            original.port,
+            original.generation,
+            Some(original.clone()),
+        )
+    }
+
+    fn write_route(
+        &self,
+        domain: Option<&str>,
+        deployment_id: &str,
+        component: Option<&str>,
+        port: Option<u16>,
+        generation: Option<u32>,
+        original: Option<crate::ports::ManagedRoute>,
+    ) -> Result<(), ProtocolError> {
         let now = self.timestamp()?;
         let domain = domain.map(str::to_owned);
         let deployment_id = deployment_id.to_owned();
         let component = component.map(str::to_owned);
         let conflict = self.database.transaction(move |transaction| {
+            if let Some(expected) = &original {
+                let Some(route) = crate::ports::ManagedRoute::read(transaction, &deployment_id)? else {
+                    return Ok(true);
+                };
+                if route.withdrawal(transaction, &deployment_id)?.as_ref().map(|saved| &saved.route) != Some(expected)
+                    || expected.lease_id.is_none() || expected.port.is_none()
+                {
+                    return Ok(true);
+                }
+            }
             if let Some(domain) = domain {
                 let component = component.ok_or_else(|| domain_error(ErrorCode::ParamsInvalid, "route component is required"))?;
                 let other: bool = transaction.query_row(
@@ -942,7 +981,7 @@ impl DeploymentStore {
                 )?;
                 let lease = match (other, port) {
                     (true, _) => Err(devcoordinator2_api::results::RouteWithdrawalReason::DomainConflict),
-                    (false, Some(port)) => crate::ports::check_route_lease(transaction, &deployment_id, &component, port, generation, None)?.map(Some),
+                    (false, Some(port)) => crate::ports::check_route_lease(transaction, &deployment_id, &component, port, generation, original.as_ref().and_then(|route| route.lease_id.as_deref()))?.map(Some),
                     (false, None) => Ok(None),
                 };
                 let lease_id = match lease {
@@ -1165,7 +1204,7 @@ impl DeploymentStore {
                         && component
                             .get("type")
                             .and_then(Value::as_str)
-                            .is_some_and(|kind| matches!(kind, "process" | "docker"))
+                            .is_some_and(|kind| matches!(kind, "process" | "docker" | "compose"))
                 })
                 .filter_map(|component| component.get("name").and_then(Value::as_str))
                 .map(str::to_owned)
@@ -1177,7 +1216,7 @@ impl DeploymentStore {
         let component = route_component.ok_or_else(|| {
             ProtocolError::new(
                 ErrorCode::ParamsInvalid,
-                "this deployment has no routable component; mark one port-leasing process or Docker component with route = true and apply",
+                "this deployment has no routable component; mark one port-leasing process, Docker or Compose component with route = true and apply",
             )
         })?;
         let generation = row.current_generation.unwrap_or(0);
@@ -1325,8 +1364,18 @@ impl DeploymentStore {
         let candidates = candidates.to_vec();
         self.database.transaction(move |transaction| {
             for candidate in candidates {
+                // A health check can observe the same completed bootstrap on
+                // every start. Keep its original receipt unless the execution
+                // itself changed, including when a timestamp is unavailable.
                 transaction.execute(
-                    "INSERT INTO compose_completions(deployment_id,component,service,generation,container_id,image_id,exit_code,started_at,finished_at,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(deployment_id,component,service,generation) DO UPDATE SET container_id=excluded.container_id,image_id=excluded.image_id,exit_code=excluded.exit_code,started_at=excluded.started_at,finished_at=excluded.finished_at,recorded_at=excluded.recorded_at",
+                    "INSERT INTO compose_completions AS saved
+                       (deployment_id,component,service,generation,container_id,image_id,exit_code,started_at,finished_at,recorded_at)
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                     ON CONFLICT(deployment_id,component,service,generation) DO UPDATE SET
+                       container_id=excluded.container_id,image_id=excluded.image_id,exit_code=excluded.exit_code,
+                       started_at=excluded.started_at,finished_at=excluded.finished_at,recorded_at=excluded.recorded_at
+                     WHERE (saved.container_id,saved.image_id,saved.exit_code,saved.started_at,saved.finished_at)
+                       IS DISTINCT FROM (excluded.container_id,excluded.image_id,excluded.exit_code,excluded.started_at,excluded.finished_at)",
                     crate::database::params![deployment_id,component,candidate.service,generation,candidate.container_id,candidate.image_id,candidate.exit_code,candidate.started_at,candidate.finished_at,now],
                 )?;
             }
@@ -2195,28 +2244,36 @@ independent_services=["worker"]
                 Ok(())
             })
             .unwrap();
-        store
-            .record_compose_completions(
-                &deployment_id,
-                "stack",
-                2,
-                &[ComposeCompletionInput {
-                    service: "bootstrap".into(),
-                    container_id: "a".repeat(64),
-                    image_id: Some("sha256:image".into()),
-                    exit_code: 0,
-                    started_at: Some("start".into()),
-                    finished_at: Some("finish".into()),
-                }],
-            )
-            .unwrap();
-        assert_eq!(
+        let mut completion = ComposeCompletionInput {
+            service: "bootstrap".into(),
+            container_id: "a".repeat(64),
+            image_id: Some("sha256:image".into()),
+            exit_code: 0,
+            started_at: Some("start".into()),
+            finished_at: Some("finish".into()),
+        };
+        let observe = |input: &ComposeCompletionInput| {
+            store
+                .record_compose_completions(&deployment_id, "stack", 2, std::slice::from_ref(input))
+                .unwrap();
             store
                 .compose_completions(&deployment_id, "stack", 2)
                 .unwrap()["bootstrap"]
-                .exit_code,
-            0
-        );
+                .clone()
+        };
+        assert_eq!(observe(&completion).exit_code, 0);
+        database
+            .transaction(|transaction| {
+                transaction.execute(
+                    "UPDATE compose_completions SET recorded_at='original' WHERE deployment_id=$1",
+                    [&deployment_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(observe(&completion).recorded_at, "original");
+        completion.finished_at = None;
+        assert_ne!(observe(&completion).recorded_at, "original");
         store
             .set_route(
                 Some("app"),

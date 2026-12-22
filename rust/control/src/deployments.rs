@@ -877,6 +877,35 @@ impl Deployments {
                     "port and component apply only to observed deployments",
                 ));
             }
+            // A first assignment may select the sole implicit endpoint.
+            // Check live ownership before turning its reservation into a URL.
+            // An existing withdrawal retains its original proof and guards.
+            if params.domain.is_some()
+                && let Some(row) = self.store.get(&params.deployment_id)?
+                && row.domain.is_none()
+                && let Some(endpoint) = stored_deployment_specification(&row)?.route_component()
+            {
+                let port = crate::ports::assigned(&self.database, &params.deployment_id, 0)
+                    .map_err(runtime_error)?
+                    .get(&endpoint.name)
+                    .copied();
+                if !port.is_some_and(|port| {
+                    matches!(
+                        self.route_runtime_failure(
+                            &params.deployment_id,
+                            &endpoint.name,
+                            port,
+                            None
+                        ),
+                        Ok(None)
+                    )
+                }) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::RouteLeaseConflict,
+                        "the endpoint is not serving on its saved port",
+                    ));
+                }
+            }
             let mut changed = self
                 .store
                 .override_managed_domain(&params.deployment_id, params.domain.as_deref())?;
@@ -5032,6 +5061,16 @@ impl Deployments {
     }
 
     fn validate_or_withdraw_route(&self, deployment_id: &str) -> Result<bool, ProtocolError> {
+        self.check_route(deployment_id, |reason| {
+            self.publish_route_event(deployment_id, Some(reason));
+        })
+    }
+
+    fn check_route(
+        &self,
+        deployment_id: &str,
+        on_withdrawal: impl FnOnce((String, RouteWithdrawalReason)),
+    ) -> Result<bool, ProtocolError> {
         let (route, lease_failure) = self
             .database
             .read(|connection| {
@@ -5054,12 +5093,19 @@ impl Deployments {
         };
         let failure = match lease_failure {
             Some(reason) => reason,
-            None => match self.route_runtime_failure(deployment_id, &route.component, port)? {
+            None => match self.route_runtime_failure(
+                deployment_id,
+                &route.component,
+                port,
+                Some(&route.domain),
+            )? {
                 Some(reason) => reason,
                 None => return Ok(true),
             },
         };
-        self.withdraw_route(deployment_id, &route, failure)?;
+        if self.withdraw_route(deployment_id, &route, failure)? {
+            on_withdrawal((route.component, failure));
+        }
         Ok(false)
     }
 
@@ -5068,7 +5114,7 @@ impl Deployments {
         deployment_id: &str,
         route: &ManagedRoute,
         failure: RouteWithdrawalReason,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<bool, ProtocolError> {
         let changed = self
             .database
             .transaction(|connection| {
@@ -5076,10 +5122,7 @@ impl Deployments {
             })
             .map_err(database_error)?;
         self.routes.publish_current()?;
-        if changed {
-            self.publish_route_event(deployment_id, Some((route.component.clone(), failure)));
-        }
-        Ok(())
+        Ok(changed)
     }
 
     fn route_runtime_failure(
@@ -5087,6 +5130,7 @@ impl Deployments {
         deployment_id: &str,
         name: &str,
         port: u16,
+        expected_domain: Option<&str>,
     ) -> Result<Option<RouteWithdrawalReason>, ProtocolError> {
         use RouteWithdrawalReason::*;
         let Some(row) = self.store.get(deployment_id)? else {
@@ -5095,6 +5139,14 @@ impl Deployments {
         let Ok(specification) = stored_deployment_specification(&row) else {
             return Ok(Some(BindingMismatch));
         };
+        if let Some(domain) = expected_domain
+            && (row.domain.as_deref() != Some(domain)
+                || DeploymentStore::effective_domain(Some(&row), &specification, &row.source)
+                    .as_deref()
+                    != Some(domain))
+        {
+            return Ok(Some(DomainConflict));
+        }
         let Some(component) = specification
             .route_component()
             .filter(|component| component.name == name)
@@ -5111,14 +5163,29 @@ impl Deployments {
         else {
             return Ok(Some(BindingMismatch));
         };
+        if binding.desired_state != "running" {
+            return Ok(Some(ComponentUnhealthy));
+        }
+        if component.kind == ComponentKind::Process
+            && (kind != "unit"
+                || row.current_generation.is_none_or(|generation| {
+                    *identity
+                        != process_unit_name(
+                            &self.config.deploy_unit_prefix(),
+                            deployment_id,
+                            name,
+                            generation,
+                        )
+                }))
+            || component.kind == ComponentKind::Docker && kind != "container"
+        {
+            return Ok(Some(BindingMismatch));
+        }
         // A stopped independent worker or a failed finite job need not take
         // down a healthy committed endpoint. Prove the serving container.
         if component.kind == ComponentKind::Compose {
             if kind != "compose" || !self.managed_compose_binding(deployment_id, name, identity)? {
                 return Ok(Some(BindingMismatch));
-            }
-            if binding.desired_state == "stopped" {
-                return Ok(Some(ComponentUnhealthy));
             }
         } else {
             match self.component_status(&row, &binding, Some(component), Some(port)) {
@@ -6508,6 +6575,7 @@ mod tests {
 
     struct MutationDocker {
         states: Mutex<HashMap<String, ContainerState>>,
+        inspections: Mutex<HashMap<String, serde_json::Value>>,
         actions: Mutex<Vec<String>>,
         next: AtomicU64,
         fail_create: std::sync::atomic::AtomicBool,
@@ -6523,6 +6591,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 states: Mutex::new(HashMap::new()),
+                inspections: Mutex::new(HashMap::new()),
                 actions: Mutex::new(Vec::new()),
                 next: AtomicU64::new(1),
                 fail_create: std::sync::atomic::AtomicBool::new(false),
@@ -6603,6 +6672,25 @@ mod tests {
             }
             let value = self.next.fetch_add(1, Ordering::SeqCst);
             let identity = ExactContainerId::parse(format!("{value:064x}"))?;
+            let mut ports = BTreeMap::new();
+            for binding in &request.publish {
+                let [host, port, inner] = binding.split(':').collect::<Vec<_>>()[..] else {
+                    panic!("invalid fixture port");
+                };
+                ports.insert(
+                    format!("{inner}/tcp"),
+                    serde_json::json!([{"HostIp": host, "HostPort": port}]),
+                );
+            }
+            self.inspections.lock().unwrap().insert(
+                identity.to_string(),
+                serde_json::json!({
+                    "Id":identity.as_str(),
+                    "Config":{"Labels":crate::docker::managed_labels(&request.label_context,&request.labels)?},
+                    "HostConfig":{"PortBindings":ports},
+                    "NetworkSettings":{"Ports":ports}
+                }),
+            );
             self.actions.lock().unwrap().push(format!(
                 "create:{}:{}",
                 request
@@ -6614,6 +6702,22 @@ mod tests {
             ));
             self.set_state(&identity, RuntimeState::Stopped);
             Ok(identity)
+        }
+
+        fn inspect(&self, identity: &ExactContainerId) -> Result<serde_json::Value, DockerError> {
+            let state = self.container_state(identity);
+            let mut record = self
+                .inspections
+                .lock()
+                .unwrap()
+                .get(identity.as_str())
+                .cloned()
+                .ok_or_else(|| DockerError::InvalidRequest("unknown fixture container".into()))?;
+            record["State"] = serde_json::json!({"Status":state.status});
+            if state.state != RuntimeState::Running {
+                record["NetworkSettings"]["Ports"] = serde_json::json!({});
+            }
+            Ok(record)
         }
 
         fn container_state(&self, identity: &ExactContainerId) -> ContainerState {
@@ -8788,6 +8892,40 @@ route=true
                 .iter()
                 .any(|action| action.contains("compose-down") && action.ends_with("true"))
         );
+
+        let declaration = worktree.join(".devcoordinator.toml");
+        let source = std::fs::read_to_string(&declaration)
+            .unwrap()
+            .replace("domain=\"app\"", "")
+            .replace("route=true", "");
+        std::fs::write(&declaration, source).unwrap();
+        let unassigned = deployments
+            .apply(Some(worktree.to_str().unwrap()), Some("web"), None, &caller)
+            .unwrap();
+        assert!(unassigned.route_port.is_none());
+        let assign = || {
+            deployments.set_domain(SetDomain {
+                deployment_id: unassigned.deployment_id.clone(),
+                domain: Some("review".into()),
+                port: None,
+                component: None,
+                public: None,
+            })
+        };
+        docker.compose_missing_port.store(true, Ordering::Release);
+        assert_eq!(assign().unwrap_err().code, ErrorCode::RouteLeaseConflict);
+        assert!(deployments.store.domain_owner("review").unwrap().is_none());
+        docker.compose_missing_port.store(false, Ordering::Release);
+        assert_eq!(assign().unwrap().route_port, unassigned.components[0].port);
+        let resumed = deployments
+            .status(None, None, Some(&unassigned.deployment_id), &caller)
+            .unwrap();
+        assert_eq!(resumed.domain.as_deref(), Some("review"));
+        assert_eq!(resumed.route_component.as_deref(), Some("stack"));
+        assert!(resumed.readiness.unwrap().ready);
+        deployments
+            .remove(None, None, Some(&unassigned.deployment_id), true, &caller)
+            .unwrap();
     }
 
     #[test]
