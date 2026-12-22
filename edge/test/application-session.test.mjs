@@ -28,15 +28,15 @@ before(async () => {
       return res.end('{"private":"challenge details"}');
     }
     if (req.url === '/invalid-sign-in') {
-      res.writeHead(401, { 'content-type': 'application/json', 'set-cookie': ['kaizen_session=; Path=/; Max-Age=0', 'dc2_session=overwrite; Path=/', 'dc_flow=overwrite; Path=/'] });
+      res.writeHead(401, { 'content-type': 'application/json', 'set-cookie': ['upstream_sid=; Path=/; Max-Age=0', 'dc2_session=overwrite; Path=/', 'dc_flow=overwrite; Path=/'] });
       return res.end('{"message":"The name or password is incorrect."}');
     }
     if (req.url === '/auth/google/start' || req.url === '/auth/google/callback' || req.url === '/auth/sign-out') {
-      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'kaizen_session=application-owned; Path=/' });
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'upstream_sid=application-owned; Path=/' });
       return res.end(JSON.stringify({ applicationRoute: req.url }));
     }
     if (req.url === '/forbidden') { res.writeHead(403, { 'content-type': 'application/json' }); return res.end('{"message":"Permission required."}'); }
-    if (req.headers.cookie?.includes('kaizen_session=valid')) {
+    if (req.headers.cookie?.includes('upstream_sid=valid')) {
       res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"name":"founder"}');
     }
     res.writeHead(401); res.end();
@@ -72,8 +72,8 @@ function request(route, { appCookie = '', edgeCookie = cookie, host = 'app.examp
   });
 }
 
-test('missing or expired application sessions retain401 after edge sign-in', async () => {
-  for (const appCookie of ['', 'kaizen_session=expired']) {
+test('missing or expired application sessions retain 401 after edge sign-in', async () => {
+  for (const appCookie of ['', 'upstream_sid=expired']) {
     const response = await request('/api/auth/me', { appCookie });
     assert.equal(response.status, 401); assert.equal(response.body, '');
     assert.equal(response.headers['www-authenticate'], undefined);
@@ -99,7 +99,7 @@ test('public and authorized protected application authentication routes reach th
       assert.equal(response.status, 200, `${route}: ${response.body}`);
       assert.deepEqual(JSON.parse(response.body), { applicationRoute: route });
       assert.equal(response.headers.location, undefined);
-      assert.deepEqual(response.headers['set-cookie'], ['kaizen_session=application-owned; Path=/']);
+      assert.deepEqual(response.headers['set-cookie'], ['upstream_sid=application-owned; Path=/']);
     }
   }
 });
@@ -108,13 +108,13 @@ test('invalid application sign-in keeps its error and only application cookies',
   const response = await request('/invalid-sign-in');
   assert.equal(response.status, 401);
   assert.equal(JSON.parse(response.body).message, 'The name or password is incorrect.');
-  assert.deepEqual(response.headers['set-cookie'], ['kaizen_session=; Path=/; Max-Age=0']);
+  assert.deepEqual(response.headers['set-cookie'], ['upstream_sid=; Path=/; Max-Age=0']);
 });
 
 test('valid application session passes while the edge session stays private', async () => {
-  const response = await request('/api/auth/me', { appCookie: 'kaizen_session=valid; dc_flow=private-flow' });
+  const response = await request('/api/auth/me', { appCookie: 'upstream_sid=valid; dc_flow=private-flow' });
   assert.equal(response.status, 200); assert.equal(JSON.parse(response.body).name, 'founder');
-  assert.equal(seen, 'kaizen_session=valid');
+  assert.equal(seen, 'upstream_sid=valid');
 });
 
 test('protected HTTP authentication challenges still cannot open a browser password prompt', async () => {
@@ -134,7 +134,7 @@ test('application denial and public-route challenges keep their original meaning
 });
 
 test('an application session alone cannot bypass the edge access boundary', async () => {
-  const response = await request('/api/auth/me', { edgeCookie: '', appCookie: 'kaizen_session=valid' });
+  const response = await request('/api/auth/me', { edgeCookie: '', appCookie: 'upstream_sid=valid' });
   assert.equal(response.status, 302);
   assert.equal(response.headers.location,
     `${edge.consoleOrigin}/auth/login?rt=${encodeURIComponent(`http://app.example.test:${port}/api/auth/me`)}`);

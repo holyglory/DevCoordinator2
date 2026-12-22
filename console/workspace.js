@@ -46,19 +46,6 @@ window.DevCoordinatorWorkspace = (() => {
           && isPathInside(path, candidate.root_path))
         .sort((left, right) => (right.root_path?.length || 0) - (left.root_path?.length || 0))[0] || null;
     };
-    // Some Codex checkouts are registered as standalone records because their
-    // local Git metadata cannot prove the origin relationship. A generated
-    // state checkout beneath a verified repository root is still presented as
-    // that repository's worktree while retaining its own record identity.
-    const generatedStateOwner = (row) => {
-      const path = row.worktree_path || row.root_path;
-      if (!path || !path.includes('/.state/')) return null;
-      return repositories
-        .filter((candidate) => candidate.repository_id !== row.repository_id
-          && candidate.repository_source?.key
-          && isPathInside(path, candidate.root_path))
-        .sort((left, right) => (right.root_path?.length || 0) - (left.root_path?.length || 0))[0] || null;
-    };
     const add = (row) => {
       if (!row.repository_id) return;
       const previous = records.get(row.repository_id);
@@ -69,7 +56,7 @@ window.DevCoordinatorWorkspace = (() => {
       const registeredOwner = registeredOwnerCandidate?.repository_id === row.repository_id
         ? null
         : registeredOwnerCandidate;
-      const owner = registeredOwner || scratchOwner(row) || registeredRootOwner(row) || generatedStateOwner(row);
+      const owner = registeredOwner || scratchOwner(row) || registeredRootOwner(row);
       const ownerSource = owner?.repository_source;
       const ownerGroupKey = owner ? (ownerSource?.key || owner.repository_id) : row.repository_group_key;
       const ownerGroupName = owner ? (ownerSource?.name || owner.display_name) : row.repository_group_name;
@@ -94,6 +81,7 @@ window.DevCoordinatorWorkspace = (() => {
     }
     for (const group of groups.values()) {
       group.records.sort((left, right) => Number(right.repository_id === right.source_repository_id) - Number(left.repository_id === left.source_repository_id)
+        || Number(right.repository_id === group.key) - Number(left.repository_id === group.key)
         || Number(right.display_name === group.name) - Number(left.display_name === group.name)
         || left.display_name.localeCompare(right.display_name) || left.repository_id.localeCompare(right.repository_id));
       group.repositoryId = group.records[0].repository_id;

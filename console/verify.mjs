@@ -511,7 +511,7 @@ function storageFixture(operation, params, populated = false) {
   ];
   const rows = volumes.map(([name, gib], i) => {
     const artifact_id = id((leasePair ? 20 : 10) + i);
-    return { ...common, artifact_id, name, accounting_id:artifact_id, repository_name:leasePair ? 'new-lease' : 'GlobalFinance',
+    return { ...common, artifact_id, name, accounting_id:artifact_id, repository_name:leasePair ? 'new-lease' : 'Sample Ledger',
       group_id:'legacy', group_name:'Legacy v3', kind:'volume', effect:'permanent_data', ownership:'cleanup_owned',
       allocated_bytes:Math.round(gib * 2 ** 30), safety:'safe', reasons:['retired_disposal_approved'], deletable:true };
   });

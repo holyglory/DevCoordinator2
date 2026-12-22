@@ -221,7 +221,9 @@ Concurrent requests for one unchanged representation can share compression.
    caller-readable chains of local Git origins and linked worktrees. Missing
    ancestors, cycles, and ordinary subdirectories never infer a parent. Every action retains
    the exact run and checkout. Repositories without a usable origin keep their
-   registered identity; equal display names alone never merge repositories.
+   registered identity. Matching names or nesting inside a project-specific
+   directory cannot establish a relationship. A registered owner stays primary
+   even when a child sorts first or the parent has a custom display name.
    Selection persists across reloads. Each result shows its test, status, date,
    duration, direct actions and small screenshot thumbnails. Check results,
    validation tier, worktree path, exit code and output sizes stay in **Details**.

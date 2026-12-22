@@ -6,7 +6,7 @@ fn add_representative_files(fixture: &CheckoutFixture) -> u64 {
     let mut total_bytes = 0u64;
     let tracked = fixture.checkout.join("models");
     fs::create_dir(&tracked).unwrap();
-    // Files typical of a KiCad checkout include many sources and large tracked models.
+    // A large checkout can combine many source files and tracked models.
     for index in 0..128 {
         let path = tracked.join(format!("model-{index}.dat"));
         fs::write(path, vec![index as u8; 256 * 1024]).unwrap();

@@ -261,14 +261,14 @@ mod tests {
 
     #[test]
     fn legacy_compose_accepts_a_shared_config_subdirectory() {
-        let root = Path::new("/tmp/skydive-smtp");
+        let root = Path::new("/tmp/legacy-config");
         let info = serde_json::json!({
             "Id": "container-id",
             "State": {"Running": false, "Paused": false, "Restarting": false},
             "Config": {"Labels": {
                 "com.docker.compose.project": "compose-project",
-                "com.docker.compose.project.config_files": "/tmp/skydive-smtp/deploy/compose.yml",
-                "com.docker.compose.project.working_dir": "/tmp/skydive-smtp/deploy",
+                "com.docker.compose.project.config_files": "/tmp/legacy-config/deploy/compose.yml",
+                "com.docker.compose.project.working_dir": "/tmp/legacy-config/deploy",
                 "com.docker.compose.config-hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "com.docker.compose.service": "smtp"
             }}
