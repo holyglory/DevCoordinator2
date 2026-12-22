@@ -733,6 +733,13 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
             )?;
             chown_path(&fifo, original.uid(), original.gid())?;
             same_mtime(&fifo, &original)?;
+            // Live runs are checked against the saved IPC identity before
+            // the destination fingerprint. Expired runs use the fingerprint.
+            let expected = if profile == "replaced" {
+                "the terminal run or its IPC proof changed during relocation"
+            } else {
+                "destination files, dirty work, ignored data, index or Git refs do not match the prepared source"
+            };
             for operation in [
                 "project.checkout.relocate.verify",
                 "project.checkout.relocate.commit",
@@ -741,10 +748,8 @@ fn journey(world: &mut World, profile: &str) -> Result<(), String> {
                 ensure!(
                     reply["ok"] == false
                         && reply["error"]["code"] == "configuration_conflict"
-                        && reply["error"]["message"]
-                            .as_str()
-                            .is_some_and(|s| s.contains("do not match the prepared source")),
-                    "a same-name replacement runtime endpoint reached verify or commit: {}",
+                        && reply["error"]["message"] == expected,
+                    "{operation} did not reject the replaced endpoint for the expected reason: {}",
                     bounded_json(&reply)
                 );
             }

@@ -918,7 +918,8 @@ mod tests {
         let help = vec![
             (
                 vec![],
-                "call operations schema mcp materialize emit-event".to_owned(),
+                "call operations schema mcp agent-hub-register-private materialize emit-event"
+                    .to_owned(),
             ),
             (
                 vec!["call"],
@@ -941,6 +942,13 @@ mod tests {
         assert_eq!(
             validate_dev_coordinator_contract(root, &help).unwrap()["ok"],
             true
+        );
+        let mut missing = help.clone();
+        missing[0].1 = missing[0].1.replace("agent-hub-register-private", "");
+        assert!(
+            validate_dev_coordinator_contract(root, &missing)
+                .unwrap_err()
+                .contains("agent-hub-register-private")
         );
         let mut missing = help.clone();
         missing
