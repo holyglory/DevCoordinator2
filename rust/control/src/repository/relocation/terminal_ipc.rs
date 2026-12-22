@@ -147,7 +147,7 @@ fn utc(value: &str) -> Result<i128, ProtocolError> {
         .map_err(|_| fail())
 }
 
-fn evidence(source: &Path, initial: bool) -> Result<Option<LiveObservation>, ProtocolError> {
+fn evidence(source: &Path, preparing: bool) -> Result<Option<LiveObservation>, ProtocolError> {
     let scratch_path = source.join(SCRATCH);
     if crate::storage::fs::absent(&scratch_path)? {
         return Ok(None);
@@ -188,7 +188,10 @@ fn evidence(source: &Path, initial: bool) -> Result<Option<LiveObservation>, Pro
         .find_history(source, &summary.run_id)
         .map_err(|_| fail())?
         .ok_or_else(fail)?;
-    if summary != current_summary
+    // New requests also require a consistent controller/executor interval.
+    // Existing v6 receipts still compare their original evidence encoding.
+    if (preparing && !crate::test_state::terminal_report::matches(&plan, &summary, &report))
+        || summary != current_summary
         || summary.status == TestStatus::Running
         || summary.finished_at.is_none()
         || summary.execution_uid.unwrap_or(summary.caller_uid) != owner.0
@@ -208,7 +211,6 @@ fn evidence(source: &Path, initial: bool) -> Result<Option<LiveObservation>, Pro
     }
     let original_root = PathBuf::from(&plan.worktree_root);
     if !original_root.is_absolute()
-        || (initial && original_root != source)
         || Path::new(&plan.current_dir) != original_root.join(".devcoordinator/test/current")
         || Path::new(&plan.log_dir)
             != original_root
@@ -368,13 +370,13 @@ fn evidence(source: &Path, initial: bool) -> Result<Option<LiveObservation>, Pro
     }))
 }
 
-pub(super) fn prepare(source: &Path) -> Result<bool, ProtocolError> {
+pub(super) fn prepare(source: &Path) -> Result<Option<terminal_lineage::Origin>, ProtocolError> {
     let path = source.join(SCRATCH);
     // This only selects the additional profile. An ordinary file or symlink
     // in this metadata path keeps the original walk and its original guards;
     // never follow it or add a refusal for a checkout with no proven IPC.
     let Ok(directory) = crate::storage::fs::open_directory(&path) else {
-        return Ok(false);
+        return Ok(None);
     };
     let rows = names(&directory)?;
     if rows.is_empty()
@@ -382,12 +384,27 @@ pub(super) fn prepare(source: &Path) -> Result<bool, ProtocolError> {
             !name.starts_with("clr-debug-pipe-") && !name.starts_with("dotnet-diagnostic-")
         })
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(evidence(source, true)?.is_some())
+    // The admission transaction proves the source is the original plan path
+    // or an exact successor. This observation alone grants no permission.
+    evidence(source, true)?
+        .map(|live| live.origin())
+        .transpose()
 }
 
 impl LiveObservation {
+    fn origin(&self) -> Result<terminal_lineage::Origin, ProtocolError> {
+        let mut digest = Sha256::new();
+        self.bind(&mut digest)?;
+        Ok(terminal_lineage::Origin {
+            run_id: self.evidence.run_id.clone(),
+            original_root: self.evidence.original_root.clone(),
+            plan_sha256: self.evidence.plan_sha256.clone(),
+            evidence_sha256: lower_hex(&digest.finalize()),
+        })
+    }
+
     pub(super) fn capture(
         source: &Path,
         deadline: std::time::Instant,
@@ -436,10 +453,17 @@ impl Observation {
     pub(super) fn capture(
         source: &Path,
         deadline: std::time::Instant,
+        expected: Option<&terminal_lineage::Origin>,
     ) -> Result<Self, ProtocolError> {
-        Ok(Self::Live(Box::new(LiveObservation::capture(
-            source, deadline,
-        )?)))
+        let live = LiveObservation::capture(source, deadline)?;
+        if let Some(expected) = expected
+            && live.origin()? != *expected
+        {
+            return Err(blocked(
+                "the terminal run or its IPC proof changed during relocation",
+            ));
+        }
+        Ok(Self::Live(Box::new(live)))
     }
     pub(super) fn capture_retained(
         source: &Path,

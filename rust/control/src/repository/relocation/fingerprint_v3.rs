@@ -702,7 +702,17 @@ pub(super) fn fingerprint(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 3, None, None, None)
+    fingerprint_version(
+        source,
+        repository_root,
+        native,
+        owner,
+        3,
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 pub(super) fn validate_fixture_owner(
@@ -729,6 +739,7 @@ pub(super) fn fingerprint_fixtures(
         None,
         Some(fixtures),
         None,
+        None,
     )
 }
 
@@ -749,6 +760,7 @@ pub(super) fn fingerprint_manifest(
         None,
         None,
         Some((original, request)),
+        None,
     )
 }
 
@@ -759,6 +771,7 @@ pub(super) fn fingerprint_private_module(
     owner: (u32, u32),
     version: u32,
     module: &str,
+    origin: Option<&super::terminal_lineage::Origin>,
 ) -> Result<String, ProtocolError> {
     fingerprint_version(
         source,
@@ -769,6 +782,7 @@ pub(super) fn fingerprint_private_module(
         Some(module),
         None,
         None,
+        origin,
     )
 }
 
@@ -778,7 +792,17 @@ pub(super) fn fingerprint_contained(
     native: &NativeIdentity,
     owner: (u32, u32),
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 5, None, None, None)
+    fingerprint_version(
+        source,
+        repository_root,
+        native,
+        owner,
+        5,
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 pub(super) fn fingerprint_terminal(
@@ -786,8 +810,19 @@ pub(super) fn fingerprint_terminal(
     repository_root: &Path,
     native: &NativeIdentity,
     owner: (u32, u32),
+    origin: Option<&super::terminal_lineage::Origin>,
 ) -> Result<String, ProtocolError> {
-    fingerprint_version(source, repository_root, native, owner, 6, None, None, None)
+    fingerprint_version(
+        source,
+        repository_root,
+        native,
+        owner,
+        6,
+        None,
+        None,
+        None,
+        origin,
+    )
 }
 
 pub(super) fn discover_module_group(
@@ -1091,6 +1126,7 @@ fn fingerprint_version(
     private: Option<&str>,
     fixtures: Option<&api::TerminalGitFixtures>,
     manifest: Option<(&Path, &api::RetainedGitInputManifest)>,
+    origin: Option<&super::terminal_lineage::Origin>,
 ) -> Result<String, ProtocolError> {
     let linked = !native.git_relative.is_empty();
     let common = repository_root.join(".git");
@@ -1126,6 +1162,7 @@ fn fingerprint_version(
         Some(super::terminal_ipc::Observation::capture(
             source,
             budget.deadline,
+            origin,
         )?)
     } else {
         None

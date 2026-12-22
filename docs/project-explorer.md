@@ -656,6 +656,21 @@ existing Git and contained-submodule checks. Existing version-1 through
 version-5 receipts are unchanged; cross-device copies and bind retargets do
 not gain this special-file support.
 
+After committing a version-6 move you can move that checkout again, including
+back to the original location. Read the current checkout revision, give each
+move a fresh idempotency key and use the normal prepare, rename, verify and
+commit sequence. A pending move still uses its own original receipt. Keep the
+test plan unchanged at every step.
+
+Each later move checks the ordered committed receipts for the same project,
+repository, checkout and native directory identities. The run ID, original
+plan bytes, retained run and endpoint evidence must still match. An older
+version-6 receipt without a separate run identity requires its full original
+fingerprint at the first new move. A return replaces the exact previous
+lookup entry for the now-current location and retains all historical receipts.
+A missing or ambiguous chain, a replaced directory or an unrelated destination
+alias stops the move. No old path is opened to prove ownership.
+
 New version-8 receipts cover the separate case where the normal governed-log
 retention service already removed that exact terminal run. They bind the
 existing completed retention job, its nonempty removed-item receipts, original
