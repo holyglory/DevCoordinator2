@@ -1114,7 +1114,7 @@ impl CapacityBroker {
                 Some(PendingOutcome::Granted(grant)) => break grant,
                 Some(PendingOutcome::Denied(message)) => {
                     if let Some(ticket) = ticket {
-                        let _ = ticket.release().await;
+                        let _ = ticket.cancel_unstarted().await;
                     }
                     send_denied(&mut stream, &message).await;
                     return Ok(());

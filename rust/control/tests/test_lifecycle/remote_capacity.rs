@@ -72,6 +72,22 @@ command=["true"]
     }).unwrap();
     let binding = preview().unwrap();
     let info = binding.transport.as_ref().unwrap();
+    assert!(!info.verified_return);
+    let protected = config.replace("\"role\":", "\"verified_return\":true,\"role\":");
+    std::fs::write(&declaration, &protected).unwrap();
+    assert!(
+        preview().is_err(),
+        "transport claims alone cannot prove verified return"
+    );
+    world.database.call(|c| {
+        c.execute("UPDATE execution_hosts SET health=jsonb_build_object('transport_claims',true,'verified_transport_return',true) WHERE name='runner'", [])?;
+        Ok(())
+    }).unwrap();
+    let protected_binding = preview().unwrap();
+    assert!(protected_binding.transport.unwrap().verified_return);
+    assert_ne!(protected_binding.binding_digest, binding.binding_digest);
+    std::fs::write(&declaration, &config).unwrap();
+    assert_eq!(preview().unwrap(), binding);
     assert_eq!(binding.test, name);
     assert_eq!(
         (

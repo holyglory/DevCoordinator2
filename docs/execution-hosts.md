@@ -66,6 +66,10 @@ Remote compilation does not occupy a local test slot.
 Workers advertising `health.transport_claims=true` also schedule approved
 [pinned SSH transports](instance-configuration.md#pinned-transports) on the
 same queue. They keep the controller's own data and result protocol.
+For an exclusive test whose original wrapper must reconnect, check
+`health.verified_transport_return=true` as well. Choose
+[verified transport return](#verified-transport-return) when the controller
+and wrapper both implement that protocol.
 
 Submit from the account registered for both the checkout and connection.
 Pass a JSON object to `devcoordinator2 call execution.submit --params-file -`.
@@ -147,7 +151,93 @@ share these locks. Continue using their common lock if they need exclusion.
 Read `execution.list` for current capacity, advertised devices, reservations
 and guarantees before deciding where to submit.
 
+## Verified transport return
+
+Use this protocol when a graphics measurement must keep its original ticket
+from the wrapper's preflight until verified return and cleanup. Request
+`verified_return=true` in the [pinned transport declaration](instance-configuration.md#pinned-transports).
+Use the same exclusive key on all participating programs and include
+`demand.quiet=true` when needed. The worker's normal scheduler still decides
+admission. It holds that demand on the original running entry during
+collection, disconnection and recovery.
+
+The approved controller and destination wrapper provide the actual program,
+result transfer, product checks and cleanup. They must use the same registered
+SSH destination and account. This option adds no forwarding, graphics access
+or remote command launcher. It does not change `execution.submit`, upgrade
+an existing wrapper or check physical GPU utilization. If either peer lacks
+support, keep the current reviewed procedure and its safeguards.
+
+### Controller and wrapper protocol
+
+The broker reserves and activates one ticket. The executor gives the pinned
+controller `DEVCOORDINATOR_TRANSPORT_ID` and a private
+`DEVCOORDINATOR_TRANSPORT_GRANT` JSON object with `id`, `origin`, `worker_id`,
+`controller_key` and `wrapper_key`. The ID must match. Before preflight,
+save the grant durably in the controller's private recovery storage outside
+the repository and evidence directories. Pass only the wrapper key and
+identifiers to the reviewed wrapper over the authenticated connection.
+Remove the grant from child environments. Never put keys in command lines,
+logs, reports, ordinary queue data or prompts.
+
+Use the destination's existing `worker rpc` channel. Recheck the worker ID
+and both capabilities on every connection. Send newline-delimited JSON
+through private standard input. Each request uses `op="ticket"`, the
+original `id`, `origin` and `worker_id`, the sender's private `key` and a
+`step` object. For example, an inspection uses `"step":{"action":"inspect"}`.
+Require a successful response before proceeding.
+
+1. The wrapper sends `preflight`. Confirm that `ticket` identifies the
+   expected project, check and demand. Only this authenticated response's
+   `health.queue` omits the ticket itself. Other work remains visible.
+   The wrapper must still check its own quiet, device and host conditions.
+   Waiting, reserved and activated tickets without preflight can expire
+   after 120 seconds without refresh. Once preflight succeeds, the hold has
+   no timeout.
+2. The wrapper sends `take` with the exact `demand` inside `step`. Launch
+   once only when the reply contains `launch=true`. The worker commits
+   this decision before replying. A duplicate request or lost reply never
+   authorizes another launch. Keep the wrapper's own durable supervisor
+   identity linked to this ticket.
+3. Keep **all** remote work, return data and temporary files under
+   `worker-data/<id>/` beneath the worker root. Start with an absent
+   directory. Write the final result as the regular file `result`, bundling
+   evidence as needed. For success and failure alike the wrapper sends
+   `result` with its independently computed lowercase `sha256`, `bytes` and
+   integer `exit_code`. These fields become immutable.
+4. The controller collects the original result, verifies the product checks
+   and size, saves it durably and hashes the local bytes. Compare that digest
+   with `result_sha256` before sending `received` with the local `sha256`.
+   The worker checks the file type and length and compares the two peers'
+   digest reports. It relies on the approved programs to hash the bytes.
+   A missing file, failed check or truncated transfer keeps the claim.
+5. After confirming `received`, the wrapper stops all remaining work, removes
+   its ticket directory and sends `cleaned` with the same `sha256`. The
+   controller sends `release` or lets a successful exit ask the broker to
+   do so. The worker independently checks that the directory is absent.
+   An empty directory, dangling link or unreadable path keeps the hold.
+   Files elsewhere are outside this guarantee. Use the existing reviewed
+   procedure if any required remote paths cannot fit inside this directory.
+
+### Reconnect to the original ticket
+
+Use the saved grant with `inspect`. Read `phase`, `ticket`, `result_sha256`,
+`result_bytes` and `exit_code` where present. Resume the next unfinished
+step on the same connection target. At `claimed`, first find the original
+supervisor or its evidence. Never retry by running the command again.
+At `result`, resume collecting the existing bytes. At `received`, complete
+cleanup. At `cleaned`, recheck and request release. Exact repeated receipts,
+cleanup acknowledgements and release requests are safe across worker restarts.
+Preserve the local evidence and the original failure status after release.
+A controller may send `cancel_unstarted` only before handoff with an absent
+workspace. Missing credentials or ambiguous execution require recovery of
+the original controller's private state. A queue ID alone cannot release
+an active verified ticket.
+
 ## Recover a transport claim
+
+The following steps apply to ordinary pinned transports. For verified
+return use [the saved grant](#reconnect-to-the-original-ticket) instead.
 
 Look in the destination's `health.queue` for the `transport-` ID, originating
 worker ID, project, check and requested resources. A transport has no direct

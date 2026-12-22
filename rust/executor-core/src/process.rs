@@ -329,6 +329,27 @@ async fn run_process_observed(
                 ..failure(ProcessStatus::Unsafe, None, error.to_string())
             };
         }
+        let grant = permit._guard.take_transport_grant();
+        let verified_return = request
+            .env
+            .get("DC2_TRANSPORT")
+            .and_then(|declaration| serde_json::from_str::<serde_json::Value>(declaration).ok())
+            .is_some_and(|declaration| declaration["verified_return"] == true);
+        if verified_return != grant.is_some() {
+            return ProcessResult {
+                capacity,
+                ..failure(
+                    ProcessStatus::Unsafe,
+                    None,
+                    "Transport return protocol mismatch",
+                )
+            };
+        }
+        if let Some(grant) = grant {
+            request
+                .env
+                .insert("DEVCOORDINATOR_TRANSPORT_GRANT".into(), grant);
+        }
     }
     let spawned = match spawn_process(&request, stdout_writer, stderr_writer).await {
         Ok(spawned) => spawned,
@@ -656,7 +677,7 @@ async fn run_to_exit(
             && let Some(id) = permit._guard.transport()
         {
             outcome.2 = Some(format!(
-                "{}. Worker claim {id} retained. Recover the original ticket before releasing it.",
+                "{}. Inspect worker claim {id} and recover the original ticket before releasing it.",
                 outcome.2.unwrap_or_default()
             ));
         }

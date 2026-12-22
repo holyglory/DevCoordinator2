@@ -33,7 +33,12 @@ fn pinned(dest: &Destination) -> io::Result<&str> {
 pub(super) async fn transport_call(dest: &Destination, request: Request) -> io::Result<Reply> {
     let (mut session, health) =
         Session::open(rpc::command(dest, dest.windows)?, Some(pinned(dest)?)).await?;
-    if !health.transport_claims {
+    if !health.transport_claims
+        || (matches!(
+            &request,
+            Request::ReserveTicket { .. } | Request::Ticket { .. }
+        ) && !health.verified_transport_return)
+    {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
             "worker has no transport queue",

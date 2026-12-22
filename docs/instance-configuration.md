@@ -204,6 +204,20 @@ Exit successfully only after collecting and verifying all required results
 and completing the controller's cleanup protocol. A failure or disconnect
 after activation keeps the destination claim for [explicit recovery](execution-hosts.md#recover-a-transport-claim).
 
+For continuous ownership by a ticket-aware controller and shared wrapper,
+add `"verified_return":true` to the `DC2_TRANSPORT` object and request at
+least one exclusive resource or a quiet measurement. For example, use
+`"exclusive":["gpu"],"quiet":true` within `demand` for a quiet GPU run.
+This changes the approval binding. Check `health.verified_transport_return`
+and `health.transport_claims` in `execution.list`. Both must be true before
+preview and at connection. Missing support blocks this choice. Existing
+approvals with the field omitted retain their ordinary behavior.
+
+Approve this mode only after reviewing both programs' recovery storage,
+key handling, single-launch decision, result checks and cleanup of the
+entire ticket directory. See the [verified return protocol](execution-hosts.md#verified-transport-return)
+for the exact handoff, limitations and reconnection steps.
+
 ## Compose environment-file authorization
 
 Repository `env_file` declarations grant no authority by themselves. The

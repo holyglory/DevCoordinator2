@@ -1331,6 +1331,9 @@ pub struct TestCapacityBinding {
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransportBinding {
+    /// Require authenticated handoff, receipt and independent workspace checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_return: bool,
     pub role: RemoteRole,
     pub local_millicores: u32,
     pub local_memory_mb: u32,

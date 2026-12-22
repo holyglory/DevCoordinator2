@@ -11,6 +11,8 @@ pub(super) const DECLARATION: &str = "DC2_TRANSPORT";
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Declaration {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified_return: bool,
     destination: String,
     role: RemoteRole,
     dependencies: Vec<PathBuf>,
@@ -29,6 +31,7 @@ pub(super) fn allowed(info: &TransportBinding) -> bool {
         && info.local_memory_mb > 0
         && info.dependencies <= 32
         && info.exclusive_resources <= 32
+        && (!info.verified_return || info.quiet || info.exclusive_resources > 0)
 }
 
 fn digest(value: &impl serde::Serialize) -> Option<String> {
@@ -67,6 +70,7 @@ pub(super) fn candidate(
         return None;
     }
     let info = TransportBinding {
+        verified_return: declaration.verified_return,
         role: declaration.role,
         local_millicores: declaration.local_millicores,
         local_memory_mb: declaration.local_memory_mb,
@@ -78,7 +82,12 @@ pub(super) fn candidate(
     if !allowed(&info) {
         return None;
     }
-    let target = Target::resolve(database, &declaration.destination, uid)?;
+    let target = Target::resolve(
+        database,
+        &declaration.destination,
+        uid,
+        declaration.verified_return,
+    )?;
     let mut pins = BTreeMap::new();
     for (index, path) in std::iter::once(Path::new(program))
         .chain(declaration.dependencies.iter().map(PathBuf::as_path))

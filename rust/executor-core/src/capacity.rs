@@ -34,6 +34,9 @@ pub trait CapacityPermit: Send {
     fn transport(&self) -> Option<&str> {
         None
     }
+    fn take_transport_grant(&mut self) -> Option<String> {
+        None
+    }
     fn transport_step(&mut self, _complete: bool) -> TransportFuture<'_> {
         Box::pin(async { Err(ExecutorError::new("no destination permit")) })
     }
@@ -80,6 +83,9 @@ struct ProcessReservation {
 impl CapacityPermit for ProcessReservation {
     fn transport(&self) -> Option<&str> {
         self._process._guard.transport()
+    }
+    fn take_transport_grant(&mut self) -> Option<String> {
+        self._process._guard.take_transport_grant()
     }
     fn transport_step(&mut self, complete: bool) -> TransportFuture<'_> {
         self._process._guard.transport_step(complete)
@@ -289,6 +295,7 @@ struct BrokerResponse {
 
 struct UnixPermit {
     transport: Option<String>,
+    grant: Option<String>,
     stream: Option<UnixStream>,
     run_id: String,
     leaf_id: String,
@@ -298,6 +305,9 @@ struct UnixPermit {
 impl CapacityPermit for UnixPermit {
     fn transport(&self) -> Option<&str> {
         self.transport.as_deref()
+    }
+    fn take_transport_grant(&mut self) -> Option<String> {
+        self.grant.take()
     }
 
     fn transport_step(&mut self, complete: bool) -> TransportFuture<'_> {
@@ -321,8 +331,21 @@ impl CapacityPermit for UnixPermit {
             payload.push(b'\n');
             tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 stream.write_all(&payload).await.map_err(|_| error())?;
-                if read_line_bounded(stream).await.map_err(|_| error())? != b"ok" {
-                    return Err(error());
+                let reply = read_line_bounded(stream).await.map_err(|_| error())?;
+                if reply != b"ok" {
+                    if complete {
+                        return Err(error());
+                    }
+                    let grant: serde_json::Value =
+                        serde_json::from_slice(&reply).map_err(|_| error())?;
+                    if grant["id"].as_str() != self.transport.as_deref()
+                        || !["origin", "worker_id", "controller_key", "wrapper_key"]
+                            .iter()
+                            .all(|&field| grant[field].as_str().is_some_and(|s| !s.is_empty()))
+                    {
+                        return Err(error());
+                    }
+                    self.grant = Some(String::from_utf8(reply).map_err(|_| error())?);
                 }
                 Ok(())
             })
@@ -446,6 +469,7 @@ impl PermitProvider for UnixPermitProvider {
                 },
                 _guard: Box::new(UnixPermit {
                     transport: response.transport,
+                    grant: None,
                     stream: Some(stream),
                     run_id: request.run_id,
                     leaf_id: request.leaf_id,

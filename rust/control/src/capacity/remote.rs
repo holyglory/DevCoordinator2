@@ -145,14 +145,22 @@ impl CapacityBroker {
                 || !self.is_active(permit).map_err(protocol_io)?
             {
                 if action == "activate" {
-                    let _ = ticket.release().await;
+                    let _ = ticket.cancel_unstarted().await;
                 }
                 return Ok(());
             }
             if action == "activate" {
                 if ticket.activate().await.is_err() {
-                    let _ = ticket.release().await;
+                    let _ = ticket.cancel_unstarted().await;
                     return Ok(());
+                }
+                // Only this already authenticated Unix permit sees the grant.
+                // It never becomes a queue identity, event, or error detail.
+                if let Some(grant) = ticket.grant() {
+                    let mut line = serde_json::to_vec(grant)?;
+                    line.push(b'\n');
+                    timeout(WRITE_DEADLINE, stream.write_all(&line)).await??;
+                    continue;
                 }
             } else {
                 ticket.release().await?;
