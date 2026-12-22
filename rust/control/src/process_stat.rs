@@ -3,7 +3,7 @@
 use devcoordinator2_api::{ErrorCode, ProtocolError};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) struct ProcessStat<'a> {
@@ -98,23 +98,137 @@ fn observe(root: &Path, pid: u32, previous: Option<u64>) -> Result<Observation, 
     Ok(Observation::Live(stat.start))
 }
 
-// A process may release its namespace just before its final state is visible.
-// The last worker may outlive its leader by hundreds of milliseconds on
-// a busy host. Share one brief wait across a scan and repeated alias passes,
-// always capped by the original deadline. Elapsed time never proves exit.
+// A process can release its namespace before its final state is visible.
+// Continue the rest of the inspection while its last workers shut down.
+// One wait allowance covers the entire group and repeated alias passes.
 pub(crate) struct ExitChecks {
     remaining: Duration,
     deadline: Option<Instant>,
 }
 
+struct Pending {
+    root: PathBuf,
+    pid: u32,
+    start: u64,
+}
+
+// Only ExitChecks can construct this scope. A skipped leader with an
+// unresolved exit cannot silently become a successful inspection.
+pub(crate) struct ProcessScan<'a> {
+    pending: Vec<Pending>,
+    deadline: Option<Instant>,
+    incomplete: &'a dyn Fn(ProtocolError) -> ProtocolError,
+}
+
+fn checked_now(deadline: Option<Instant>) -> Result<Instant, ProtocolError> {
+    let now = Instant::now();
+    if deadline.is_some_and(|end| now >= end) {
+        return Err(unavailable(
+            "process inspection exceeded its review deadline",
+        ));
+    }
+    Ok(now)
+}
+
 impl ExitChecks {
     pub(crate) fn new(deadline: Option<Instant>) -> Self {
         Self {
-            remaining: Duration::from_millis(500),
+            remaining: Duration::from_secs(2),
             deadline,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn brief() -> Self {
+        Self {
+            remaining: Duration::from_millis(25),
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn scan<T>(
+        &mut self,
+        inspect: impl FnOnce(&mut ProcessScan<'_>) -> Result<T, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        self.scan_as(std::convert::identity, inspect)
+    }
+
+    pub(crate) fn scan_as<T>(
+        &mut self,
+        incomplete: impl Fn(ProtocolError) -> ProtocolError,
+        inspect: impl FnOnce(&mut ProcessScan<'_>) -> Result<T, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        self.run(incomplete, inspect, |_| false)
+    }
+
+    // A positive reference is already a refusal. Do not lose that evidence
+    // or make a known active user wait for unrelated workers to exit.
+    pub(crate) fn any_reference(
+        &mut self,
+        incomplete: impl Fn(ProtocolError) -> ProtocolError,
+        inspect: impl FnOnce(&mut ProcessScan<'_>) -> Result<bool, ProtocolError>,
+    ) -> Result<bool, ProtocolError> {
+        self.run(incomplete, inspect, |active| *active)
+    }
+
+    fn run<T>(
+        &mut self,
+        incomplete: impl Fn(ProtocolError) -> ProtocolError,
+        inspect: impl FnOnce(&mut ProcessScan<'_>) -> Result<T, ProtocolError>,
+        held: impl FnOnce(&T) -> bool,
+    ) -> Result<T, ProtocolError> {
+        let mut scan = ProcessScan {
+            pending: Vec::new(),
+            deadline: self.deadline,
+            incomplete: &incomplete,
+        };
+        let result = inspect(&mut scan)?;
+        if !held(&result) {
+            self.settle(scan.pending).map_err(incomplete)?;
+        }
+        Ok(result)
+    }
+
+    fn settle(&mut self, mut pending: Vec<Pending>) -> Result<(), ProtocolError> {
+        let began = checked_now(self.deadline)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let until = began + self.remaining;
+        let until = self.deadline.map_or(until, |end| end.min(until));
+        let mut delay = Duration::from_micros(50);
+        // Recheck every unresolved identity before sleeping again. The
+        // deadline and wait allowance never restart for a different PID.
+        while Instant::now() < until {
+            let mut index = 0;
+            while index < pending.len() {
+                let item = &pending[index];
+                let observation = observe(&item.root, item.pid, Some(item.start))?;
+                let now = checked_now(self.deadline)?;
+                if now >= until {
+                    break;
+                }
+                if matches!(observation, Observation::Gone) {
+                    pending.swap_remove(index);
+                    if pending.is_empty() {
+                        self.remaining = self.remaining.saturating_sub(now - began);
+                        return Ok(());
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            std::thread::sleep(delay.min(until.saturating_duration_since(Instant::now())));
+            delay = (delay * 2).min(Duration::from_millis(20));
+        }
+        self.remaining = Duration::ZERO;
+        Err(unavailable(
+            "could not confirm process exit during inspection",
+        ))
+    }
+}
+
+impl ProcessScan<'_> {
     pub(crate) fn live_start_ticks(
         &mut self,
         root: &Path,
@@ -141,16 +255,6 @@ impl ExitChecks {
         self.inspect(root, pid, previous, true).map(|_| ())
     }
 
-    fn checked_now(&self) -> Result<Instant, ProtocolError> {
-        let now = Instant::now();
-        if self.deadline.is_some_and(|end| now >= end) {
-            return Err(unavailable(
-                "process inspection exceeded its review deadline",
-            ));
-        }
-        Ok(now)
-    }
-
     fn inspect(
         &mut self,
         root: &Path,
@@ -158,37 +262,37 @@ impl ExitChecks {
         previous: Option<u64>,
         require_exit: bool,
     ) -> Result<Option<u64>, ProtocolError> {
-        self.checked_now()?;
-        let observation = observe(root, pid, previous)?;
-        let began = self.checked_now()?;
+        // A PID seen again during socket inspection must still identify
+        // the same group, even if its new observation looks terminal.
+        let prior = self.pending.iter().find(|item| item.pid == pid);
+        if prior.is_some_and(|item| {
+            item.root != root || previous.is_some_and(|start| start != item.start)
+        }) {
+            return Err((self.incomplete)(unavailable(
+                "process identity changed during inspection",
+            )));
+        }
+        let previous = previous.or_else(|| prior.map(|item| item.start));
+        checked_now(self.deadline).map_err(self.incomplete)?;
+        let observation = observe(root, pid, previous).map_err(self.incomplete)?;
+        checked_now(self.deadline).map_err(self.incomplete)?;
         let start = match observation {
             Observation::Gone => return Ok(None),
             Observation::Live(start) if !require_exit => return Ok(Some(start)),
             Observation::Live(start) | Observation::Incomplete(start) => start,
         };
-
-        // Recheck immediately, then back off for a short teardown interval.
-        // Every further observation must refer to the same process, even if
-        // we acquired its start ticks only after the missing namespace.
-        let until = began + self.remaining;
-        let until = self.deadline.map_or(until, |end| end.min(until));
-        let mut delay = Duration::from_micros(50);
-        while Instant::now() < until {
-            let observation = observe(root, pid, Some(start))?;
-            let now = Instant::now();
-            if now >= until {
-                break;
+        if prior.is_none() {
+            if self.pending.len() >= 128 {
+                return Err((self.incomplete)(unavailable(
+                    "too many pending process exits during inspection",
+                )));
             }
-            if matches!(observation, Observation::Gone) {
-                self.remaining = self.remaining.saturating_sub(now - began);
-                return Ok(None);
-            }
-            std::thread::sleep(delay.min(until - now));
-            delay = (delay * 2).min(Duration::from_millis(10));
+            self.pending.push(Pending {
+                root: root.to_owned(),
+                pid,
+                start,
+            });
         }
-        self.remaining = Duration::ZERO;
-        Err(unavailable(
-            "could not confirm process exit during inspection",
-        ))
+        Ok(None)
     }
 }

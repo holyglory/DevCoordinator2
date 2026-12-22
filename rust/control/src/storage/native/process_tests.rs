@@ -2,6 +2,7 @@
 //! The unprivileged tests replay its leader's restricted view because only the
 //! privileged journey can read all of /proc and see an empty leader fd list.
 use super::*;
+use crate::process_stat::ExitChecks;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
@@ -104,8 +105,15 @@ fn managed_files_stay_protected_when_the_leader_exits() {
     }
     let temp = tempfile::tempdir().unwrap();
     let paths = [temp.path().join("protected")];
-    let inspect =
-        || processes_reference_in(temp.path(), &paths, &BTreeSet::new(), &Default::default());
+    let inspect = || {
+        processes_reference_in(
+            temp.path(),
+            &paths,
+            &BTreeSet::new(),
+            &Default::default(),
+            &mut ExitChecks::brief(),
+        )
+    };
     leader_view(temp.path(), "Z", 2);
     let held = inspect();
     leader_view(temp.path(), "X", 0);
@@ -120,10 +128,19 @@ fn managed_files_stay_protected_when_the_leader_exits() {
     leader_view(temp.path(), "Z", 2);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(70));
+            std::thread::sleep(Duration::from_millis(650));
             fs::rename(&exited, &stat).unwrap();
         });
-        assert!(!inspect().unwrap());
+        assert!(
+            !processes_reference_in(
+                temp.path(),
+                &paths,
+                &BTreeSet::new(),
+                &Default::default(),
+                &mut ExitChecks::new(None)
+            )
+            .unwrap()
+        );
     });
     assert_eq!(held.unwrap_err().message, "process_inventory_incomplete");
     assert_eq!(unknown.unwrap_err().message, "process_inventory_incomplete");
@@ -137,6 +154,44 @@ fn managed_files_stay_protected_when_the_leader_exits() {
         inspect().unwrap_err().message,
         "process_inventory_incomplete"
     );
+
+    // The scan must reach all other processes before waiting, then check
+    // every original identity, even when the last observation is terminal.
+    let second = temp.path().join("another");
+    fs::create_dir(&second).unwrap();
+    let write = |path: &Path, pid: u32, threads: u32, start: u64| {
+        fs::write(
+            path.join("stat"),
+            format!("{pid} (exit) Z 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {threads} 0 {start}\n"),
+        )
+        .unwrap();
+    };
+    for end in [42, 43] {
+        let result = ExitChecks::brief().scan(|scan| {
+            write(&task, 11, 2, 42);
+            write(&second, 12, 2, 42);
+            assert!(scan.live_start_ticks(&task, 11)?.is_none());
+            assert!(scan.live_start_ticks(&second, 12)?.is_none());
+            write(&task, 11, 1, 42);
+            write(&second, 12, 1, end);
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), end == 42);
+    }
+    write(&task, 11, 2, 42);
+    let known = ExitChecks::brief().any_reference(std::convert::identity, |scan| {
+        scan.live_start_ticks(&task, 11)?;
+        Ok(true)
+    });
+    assert!(known.unwrap(), "an unrelated exit cannot hide a known user");
+    let overflow = ExitChecks::brief().scan(|scan| {
+        for pid in 1..=129 {
+            write(&task, pid, 2, 42);
+            scan.live_start_ticks(&task, pid)?;
+        }
+        Ok(())
+    });
+    assert!(overflow.unwrap_err().message.contains("too many pending"));
 }
 
 // A live exited leader makes *all* concurrent host process inventories
@@ -158,6 +213,7 @@ fn isolated_worker_stays_protected_when_the_leader_exits() {
             &[file.path().to_owned()],
             &BTreeSet::new(),
             &Default::default(),
+            &mut ExitChecks::new(None),
         )
     };
     let held = inspect();
@@ -179,8 +235,15 @@ fn process_scan_preserves_only_the_exact_reader_and_checks_mapped_aliases() {
     symlink(&target, task.join("cwd")).unwrap();
     let reader = BTreeMap::from([(fixture_pid(), target.as_path())]);
     let paths = [target.clone()];
-    let inspect =
-        |identities, readers| processes_reference_in(temp.path(), &paths, identities, readers);
+    let inspect = |identities, readers| {
+        processes_reference_in(
+            temp.path(),
+            &paths,
+            identities,
+            readers,
+            &mut ExitChecks::brief(),
+        )
+    };
     let empty = BTreeSet::new();
     let no_readers = BTreeMap::new();
     assert!(inspect(&empty, &no_readers).unwrap());

@@ -177,7 +177,13 @@ pub(super) fn ensure_with_missing(
         return Err(unavailable());
     }
     super::super::copy_transfer::safety::ensure_terminal_ipc_mounts_until(source, deadline)?;
-    ensure_processes(Path::new("/proc"), entries, deadline, missing_socket_names)
+    ensure_processes(
+        Path::new("/proc"),
+        entries,
+        deadline,
+        missing_socket_names,
+        &mut crate::process_stat::ExitChecks::new(Some(deadline)),
+    )
 }
 
 fn ensure_processes(
@@ -185,6 +191,26 @@ fn ensure_processes(
     entries: &[Entry],
     deadline: std::time::Instant,
     missing_socket_names: &BTreeSet<Vec<u8>>,
+    checks: &mut crate::process_stat::ExitChecks,
+) -> Result<(), ProtocolError> {
+    let incomplete = |_| {
+        if std::time::Instant::now() >= deadline {
+            deadline_error()
+        } else {
+            unavailable()
+        }
+    };
+    checks.scan_as(incomplete, |exits| {
+        inspect_processes(proc_root, entries, deadline, missing_socket_names, exits)
+    })
+}
+
+fn inspect_processes(
+    proc_root: &Path,
+    entries: &[Entry],
+    deadline: std::time::Instant,
+    missing_socket_names: &BTreeSet<Vec<u8>>,
+    exits: &mut crate::process_stat::ProcessScan<'_>,
 ) -> Result<(), ProtocolError> {
     let within_budget = || {
         if std::time::Instant::now() < deadline {
@@ -216,8 +242,6 @@ fn ensure_processes(
     let mut sockets = Vec::new();
     let mut socket_owners = Vec::new();
     let mut handled = 0usize;
-    let mut exits = crate::process_stat::ExitChecks::new(Some(deadline));
-    let incomplete = |_| within_budget().err().unwrap_or_else(unavailable);
     'process: for row in std::fs::read_dir(proc_root).map_err(|_| unavailable())? {
         within_budget()?;
         let row = row.map_err(|_| unavailable())?;
@@ -225,13 +249,11 @@ fn ensure_processes(
             continue;
         };
         let root = row.path();
-        let Some(ticks) = exits.live_start_ticks(&root, pid).map_err(incomplete)? else {
+        let Some(ticks) = exits.live_start_ticks(&root, pid)? else {
             continue;
         };
         let Some(status) = read(&root.join("status"))? else {
-            exits
-                .confirm_exit(&root, pid, Some(ticks))
-                .map_err(incomplete)?;
+            exits.confirm_exit(&root, pid, Some(ticks))?;
             continue;
         };
         let ids = status
@@ -252,9 +274,7 @@ fn ensure_processes(
             return Err(blocked("terminal runtime IPC producer is still active"));
         }
         if !namespace(&root.join("ns/net"), &mut namespaces)? {
-            exits
-                .confirm_exit(&root, pid, Some(ticks))
-                .map_err(incomplete)?;
+            exits.confirm_exit(&root, pid, Some(ticks))?;
             continue;
         }
         if pid == std::process::id() {
@@ -267,9 +287,7 @@ fn ensure_processes(
                 if e.kind() == std::io::ErrorKind::NotFound
                     || e.raw_os_error() == Some(libc::ESRCH) =>
             {
-                exits
-                    .confirm_exit(&root, pid, Some(ticks))
-                    .map_err(incomplete)?;
+                exits.confirm_exit(&root, pid, Some(ticks))?;
                 continue;
             }
             Err(_) => return Err(unavailable()),
@@ -279,9 +297,7 @@ fn ensure_processes(
             let fd = match fd {
                 Ok(fd) => fd,
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                    exits
-                        .confirm_exit(&root, pid, Some(ticks))
-                        .map_err(incomplete)?;
+                    exits.confirm_exit(&root, pid, Some(ticks))?;
                     continue 'process;
                 }
                 Err(_) => return Err(unavailable()),
@@ -334,9 +350,7 @@ fn ensure_processes(
                 Err(_) => return Err(unavailable()),
             }
         }
-        exits
-            .finish_inspection(&root, pid, ticks)
-            .map_err(incomplete)?;
+        exits.finish_inspection(&root, pid, ticks)?;
         if before != sockets.len() {
             socket_owners.push((root, pid, ticks));
         }
@@ -412,9 +426,7 @@ fn ensure_processes(
     // scan. Recheck each identity once, including a leader which now has
     // no visible descriptors but whose worker is still alive.
     for (root, pid, ticks) in socket_owners {
-        exits
-            .finish_inspection(&root, pid, ticks)
-            .map_err(incomplete)?;
+        exits.finish_inspection(&root, pid, ticks)?;
     }
     if extra_namespaces.len() > 1024 {
         return Err(unavailable());
@@ -704,7 +716,15 @@ fn terminal_ipc_stays_protected_when_the_leader_exits() {
         metadata: [0; 11],
     }];
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let inspect = || ensure_processes(temp.path(), &producer, deadline, &BTreeSet::new());
+    let inspect = || {
+        ensure_processes(
+            temp.path(),
+            &producer,
+            deadline,
+            &BTreeSet::new(),
+            &mut crate::process_stat::ExitChecks::brief(),
+        )
+    };
     leader_view(temp.path(), "Z", 2);
     let held = inspect();
     leader_view(temp.path(), "Z", 1);
@@ -719,9 +739,15 @@ fn terminal_ipc_stays_protected_when_the_leader_exits() {
     // A live non-producer whose network namespace cannot be observed still
     // prevents a complete inspection. An expired review cannot continue.
     assert_eq!(
-        ensure_processes(temp.path(), &[], deadline, &BTreeSet::new())
-            .unwrap_err()
-            .message,
+        ensure_processes(
+            temp.path(),
+            &[],
+            deadline,
+            &BTreeSet::new(),
+            &mut crate::process_stat::ExitChecks::brief()
+        )
+        .unwrap_err()
+        .message,
         unavailable().message
     );
     assert_eq!(
@@ -729,7 +755,8 @@ fn terminal_ipc_stays_protected_when_the_leader_exits() {
             temp.path(),
             &[],
             std::time::Instant::now(),
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            &mut crate::process_stat::ExitChecks::brief()
         )
         .unwrap_err()
         .message,

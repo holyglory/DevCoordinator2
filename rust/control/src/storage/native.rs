@@ -1263,7 +1263,13 @@ pub(crate) fn processes_reference_observing_cwd(
     identities: &BTreeSet<(u64, u64)>,
     readers: &std::collections::BTreeMap<u32, &Path>,
 ) -> Result<bool, ProtocolError> {
-    processes_reference_in(Path::new("/proc"), paths, identities, readers)
+    processes_reference_in(
+        Path::new("/proc"),
+        paths,
+        identities,
+        readers,
+        &mut crate::process_stat::ExitChecks::new(super::registration::deadline()),
+    )
 }
 
 fn processes_reference_in(
@@ -1271,6 +1277,24 @@ fn processes_reference_in(
     paths: &[PathBuf],
     identities: &BTreeSet<(u64, u64)>,
     readers: &std::collections::BTreeMap<u32, &Path>,
+    checks: &mut crate::process_stat::ExitChecks,
+) -> Result<bool, ProtocolError> {
+    let incomplete = |_| {
+        super::registration::check_time()
+            .err()
+            .unwrap_or_else(|| unavailable("process_inventory_incomplete"))
+    };
+    checks.any_reference(incomplete, |exits| {
+        inspect_references(proc_root, paths, identities, readers, exits)
+    })
+}
+
+fn inspect_references(
+    proc_root: &Path,
+    paths: &[PathBuf],
+    identities: &BTreeSet<(u64, u64)>,
+    readers: &std::collections::BTreeMap<u32, &Path>,
+    exits: &mut crate::process_stat::ProcessScan<'_>,
 ) -> Result<bool, ProtocolError> {
     use std::os::unix::fs::MetadataExt;
     if paths.is_empty() && identities.is_empty() {
@@ -1292,12 +1316,6 @@ fn processes_reference_in(
     let entries =
         std::fs::read_dir(proc_root).map_err(|_| unavailable("process_inventory_unavailable"))?;
     let own = std::process::id();
-    let mut exits = crate::process_stat::ExitChecks::new(super::registration::deadline());
-    let incomplete = |_| {
-        super::registration::check_time()
-            .err()
-            .unwrap_or_else(|| unavailable("process_inventory_incomplete"))
-    };
     'process: for entry in entries {
         super::registration::check_time()?;
         let entry = entry.map_err(|_| unavailable("process_inventory_unavailable"))?;
@@ -1314,7 +1332,7 @@ fn processes_reference_in(
         let root = entry.path();
         // The leader's handles can disappear while a sibling still has the
         // protected file open. Bind both ends of this scan to one process.
-        let Some(start) = exits.live_start_ticks(&root, pid).map_err(incomplete)? else {
+        let Some(start) = exits.live_start_ticks(&root, pid)? else {
             continue;
         };
         let mut links = vec![root.join("cwd"), root.join("exe")];
@@ -1327,9 +1345,7 @@ fn processes_reference_in(
                             if e.kind() == std::io::ErrorKind::NotFound
                                 || e.raw_os_error() == Some(libc::ESRCH) =>
                         {
-                            exits
-                                .confirm_exit(&root, pid, Some(start))
-                                .map_err(incomplete)?;
+                            exits.confirm_exit(&root, pid, Some(start))?;
                             continue 'process;
                         }
                         Err(_) => return Err(unavailable("process_inventory_incomplete")),
@@ -1340,9 +1356,7 @@ fn processes_reference_in(
                 if e.kind() == std::io::ErrorKind::NotFound
                     || e.raw_os_error() == Some(libc::ESRCH) =>
             {
-                exits
-                    .confirm_exit(&root, pid, Some(start))
-                    .map_err(incomplete)?;
+                exits.confirm_exit(&root, pid, Some(start))?;
                 continue;
             }
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
@@ -1413,16 +1427,12 @@ fn processes_reference_in(
                 }
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
-                exits
-                    .confirm_exit(&root, pid, Some(start))
-                    .map_err(incomplete)?;
+                exits.confirm_exit(&root, pid, Some(start))?;
                 continue;
             }
             Err(_) => return Err(unavailable("process_inventory_incomplete")),
         }
-        exits
-            .finish_inspection(&root, pid, start)
-            .map_err(incomplete)?;
+        exits.finish_inspection(&root, pid, start)?;
     }
     super::registration::check_time()?;
     Ok(false)

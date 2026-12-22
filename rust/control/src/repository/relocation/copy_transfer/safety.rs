@@ -1,7 +1,7 @@
 //! Identity-based alias inspection supplements the existing path-based guard.
 //! Deleted hardlink names and bind-mount names cannot hide an open writer.
 use super::*;
-use crate::process_stat::ExitChecks;
+use crate::process_stat::{ExitChecks, ProcessScan};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
@@ -65,7 +65,7 @@ mod tests {
         pid: u32,
         previous: Option<u64>,
     ) -> Result<Option<(u64, u64)>, ProtocolError> {
-        ExitChecks::new(None).mount_namespace(root, pid, previous)
+        ExitChecks::brief().scan(|scan| scan.mount_namespace(root, pid, previous))
     }
 
     // Serve the observation made between namespace teardown and final exit.
@@ -101,10 +101,10 @@ mod tests {
         let pid = Pid::from_child(&child);
         kill_process(pid, Signal::STOP).unwrap();
         waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED).unwrap();
-        let before = ExitChecks::new(None).live_start_ticks(&root, id);
+        let before = ExitChecks::brief().scan(|scan| scan.live_start_ticks(&root, id));
         let observed = before.as_ref().ok().copied().flatten();
         let live = mount_namespace(&root, id, observed);
-        let stopped = ExitChecks::new(None).confirm_exit(&root, id, observed);
+        let stopped = ExitChecks::brief().scan(|scan| scan.confirm_exit(&root, id, observed));
         child.kill().unwrap();
         waitid(
             WaitId::Pid(pid),
@@ -155,8 +155,10 @@ mod tests {
         };
         let leader = changed(17, "2");
         std::fs::write(&status, &leader).unwrap();
-        let mut shared = ExitChecks::new(None);
-        let held = shared.live_start_ticks(&task, id).is_err();
+        let mut shared = ExitChecks::brief();
+        let held = shared
+            .scan(|scan| scan.live_start_ticks(&task, id))
+            .is_err();
         assert_eq!(
             (copied, mounted, held),
             (true, true, true),
@@ -164,19 +166,24 @@ mod tests {
         );
         assert!(
             transition(&status, &exiting, &terminal, || {
-                shared.confirm_exit(&task, id, Some(start)).is_err()
+                shared
+                    .scan(|scan| scan.confirm_exit(&task, id, Some(start)))
+                    .is_err()
             }),
             "a second process cannot restart an exhausted wait allowance"
         );
         assert!(
             transition(&status, &leader, &terminal, || {
-                matches!(ExitChecks::new(None).live_start_ticks(&task, id), Ok(None))
+                matches!(
+                    ExitChecks::brief().scan(|scan| scan.live_start_ticks(&task, id)),
+                    Ok(None)
+                )
             }),
             "the final worker has exited"
         );
         assert!(
             ExitChecks::new(Some(Instant::now()))
-                .confirm_exit(&task, id, Some(start))
+                .scan(|scan| scan.confirm_exit(&task, id, Some(start)))
                 .is_err(),
             "exit evidence after the caller's deadline cannot authorize a copy"
         );
@@ -203,8 +210,8 @@ mod tests {
         let unfinished = format!("{head}) {}", unfinished.join(" "));
         std::fs::write(&status, unfinished).unwrap();
         assert!(
-            ExitChecks::new(None)
-                .finish_inspection(&task, id, start)
+            ExitChecks::brief()
+                .scan(|scan| scan.finish_inspection(&task, id, start))
                 .is_err(),
             "an exiting leader is not a complete view of its workers"
         );
@@ -325,7 +332,7 @@ pub(in super::super) fn check_checkout_mount_aliases(
     let mut exits = ExitChecks::new(deadline);
     let mut inspect = || {
         within_budget()?;
-        inspect_aliases(device, root, backing, active, &mut exits)
+        exits.scan(|scan| inspect_aliases(device, root, backing, active, scan))
     };
     if inspect()?.is_empty() {
         return within_budget();
@@ -398,7 +405,7 @@ fn inspect_aliases(
     root: &Path,
     backing: &Path,
     active: &Path,
-    exits: &mut ExitChecks,
+    exits: &mut ProcessScan<'_>,
 ) -> Result<Vec<File>, ProtocolError> {
     let mut inspected = BTreeSet::new();
     let mut watches = Vec::new();
@@ -573,7 +580,7 @@ pub(in super::super) fn ensure_terminal_ipc_mounts_until(
     )
 }
 
-impl ExitChecks {
+impl ProcessScan<'_> {
     fn mount_namespace(
         &mut self,
         root: &Path,
@@ -628,8 +635,18 @@ pub(super) fn ensure(
         protected.push((device, mounted.root.join(relative)));
     }
     let own = std::process::id();
+    ExitChecks::new(None)
+        .scan(|exits| inspect_copy_users(exits, own, &objects, &mapped_objects, &protected))
+}
+
+fn inspect_copy_users(
+    exits: &mut ProcessScan<'_>,
+    own: u32,
+    objects: &BTreeSet<(u64, u64)>,
+    mapped_objects: &BTreeSet<((u32, u32), u64)>,
+    protected: &[(String, PathBuf)],
+) -> Result<(), ProtocolError> {
     let mut namespaces = BTreeMap::<(u64, u64), Vec<Mount>>::new();
-    let mut exits = ExitChecks::new(None);
     let mut inspected = 0_u64;
     for process in std::fs::read_dir("/proc")
         .map_err(|_| fail("complete copy process inspection unavailable"))?
