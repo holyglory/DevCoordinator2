@@ -12,7 +12,7 @@ pub struct Measurement {
     /// Private evidence from the nofollow directory walk. Checkout snapshots
     /// use their own content proof and never supply this observation.
     #[serde(skip)]
-    pub(super) directory_baseline: Option<[u8; 32]>,
+    pub(crate) directory_baseline: Option<[u8; 32]>,
 }
 
 /// A zero-byte regular `.git` is neither a Git directory nor a gitdir pointer.

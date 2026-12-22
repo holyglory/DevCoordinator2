@@ -4306,6 +4306,12 @@ fn checkout_build_record(
     record.artifact.name = id.into();
     record.artifact.kind = storage_api::Kind::BuildOutput;
     record.artifact.effect = storage_api::Effect::Rebuildable;
+    record.discovered_effect = storage_api::Effect::Rebuildable;
+    record.directory_baseline = measured.directory_baseline;
+    record.last_activity_signature = format!(
+        "{}:{}:{}",
+        measured.newest_modified_ns, measured.bytes, measured.entries
+    );
     record.artifact.allocated_bytes = Some(measured.bytes);
     record.artifact.removed_at_ms = None;
     record.locator = crate::storage::model::Locator::Directory {
@@ -4326,6 +4332,7 @@ fn checkout_build_record(
         })
         .collect();
     record.private_aliases = vec![path.into()];
+    record.fingerprint = format!("fixture-build-{id}");
     record.blockers.clear();
     fixture.fixture.database.call(|connection| {
         connection.execute("INSERT INTO storage_artifacts(artifact_id,repository_id,kind,revision,record_json,updated_at_ms) VALUES($1,'project-alpha','build_output',1,$2,1)",params![id,json(&record)?])?;
@@ -4354,11 +4361,22 @@ fn check_cleanup_projection(reconciled: bool) {
     let fixture = CheckoutFixture::new();
     let first = fixture.plan();
     let template = fixture.storage.stored_plan(&first.plan_id).unwrap().records[0].clone();
-    let external_path = fixture.fixture._temporary.path().join("external-output");
+    let builds = fixture.fixture._temporary.path().join("builds");
+    fixture.fixture.database.call(|c| {
+        c.execute("INSERT INTO project_roots(project_id,root_id,kind,label,absolute_path) VALUES('product','build','build','Builds',$1)", [builds.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
+    let external_path = builds.join("shared-cache");
+    let owned_path = builds.join("owned");
+    let unrelated = builds.join("other-work");
     let inside_path = fixture.checkout.join(".devcoordinator/test/current");
     let external = checkout_build_record(&fixture, &template, &external_path, "external-build");
+    let owned = checkout_build_record(&fixture, &template, &owned_path, "owned-build");
     let inside = checkout_build_record(&fixture, &template, &inside_path, "inside-build");
-    bind_checkout_build(&fixture, &external, "feature-checkout", "exclusive");
+    fs::write(&unrelated, "unrelated build data").unwrap();
+    own_fixture_tree(fixture.fixture._temporary.path());
+    bind_checkout_build(&fixture, &external, "feature-checkout", "shared");
+    bind_checkout_build(&fixture, &owned, "feature-checkout", "exclusive");
     bind_checkout_build(&fixture, &inside, "feature-checkout", "exclusive");
     let mut row = empty_checkout(
         "feature-checkout",
@@ -4375,7 +4393,7 @@ fn check_cleanup_projection(reconciled: bool) {
     row.source_bytes = Some(999);
     row.build_bytes = Some(999);
     row.local_bytes = Some(1998);
-    row.locations = ["external-build", "inside-build"]
+    row.locations = ["external-build", "inside-build", "owned-build"]
         .map(|id| api::Location {
             kind: "artifact".into(),
             relative_path: id.into(),
@@ -4390,7 +4408,10 @@ fn check_cleanup_projection(reconciled: bool) {
         Ok(())
     }).unwrap();
     let plan = fixture.plan();
-    assert_eq!(plan.targets[0].retained_external_artifacts, 1);
+    assert_eq!(
+        plan.targets[0].retained_external_artifacts, 1,
+        "only the shared external allocation should be retained"
+    );
     assert_eq!(
         plan.targets[0].retained_external_bytes,
         external.artifact.allocated_bytes
@@ -4534,7 +4555,28 @@ fn check_cleanup_projection(reconciled: bool) {
         .unwrap();
     assert_eq!(events, 1);
     assert!(external_path.join("check-report.json").is_file());
+    assert_eq!(
+        fs::read_to_string(&unrelated).unwrap(),
+        "unrelated build data"
+    );
+    assert!(!owned_path.exists());
     assert!(!inside_path.exists());
+    for id in [
+        &template.artifact.artifact_id,
+        &owned.artifact.artifact_id,
+        &inside.artifact.artifact_id,
+    ] {
+        let receipts: Vec<_> = result
+            .job
+            .receipts
+            .iter()
+            .filter(|r| &r.artifact_id == id)
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, "removed");
+        assert!(receipts[0].removed_at_ms.is_some());
+    }
+    assert_eq!(result.job.receipts.len(), 3);
     let (active_external,active_inside,bytes,projection)=fixture.fixture.database.read(|connection|Ok((
         connection.query_row("SELECT active FROM project_checkout_artifacts WHERE artifact_id='external-build'",[],|row|row.get::<_,bool>(0))?,
         connection.query_row("SELECT active FROM project_checkout_artifacts WHERE artifact_id='inside-build'",[],|row|row.get::<_,bool>(0))?,
