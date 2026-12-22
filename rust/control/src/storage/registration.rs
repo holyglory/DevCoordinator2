@@ -77,8 +77,12 @@ impl Deadline {
     }
 }
 
+pub(super) fn deadline() -> Option<Instant> {
+    DEADLINE.get()
+}
+
 pub(super) fn remaining(max: Duration) -> Result<Duration, ProtocolError> {
-    let Some(deadline) = DEADLINE.get() else {
+    let Some(deadline) = deadline() else {
         return Ok(max);
     };
     deadline
