@@ -7,23 +7,28 @@ use crate::docker::{
 };
 use devcoordinator2_api::project::relocation::{Rebind, RebindAction};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
 struct InterruptedDocker {
     real: DockerCli,
-    armed: AtomicBool,
+    replacement: OnceLock<String>,
+    reply_lost: AtomicBool,
 }
 impl DockerControl for InterruptedDocker {
     fn default_bridge_preflight(&self) -> Result<(), DockerError> {
         self.real.default_bridge_preflight()
     }
     fn invoke(&self, request: DockerInvocation) -> Result<DockerOutput, DockerError> {
-        let interrupt = request.args().iter().any(|arg| arg == "--no-start")
-            && self.armed.swap(false, Ordering::AcqRel);
+        let interrupt = self.replacement.get().is_some_and(|expected| {
+            matches!(request.args(), [command, flag, project, ..]
+                if command == "compose" && flag == "--project-name"
+                    && project == expected.as_str())
+                && request.args().iter().any(|arg| arg == "--no-start")
+        });
         let result = self.real.invoke(request)?;
-        if interrupt && result.success() {
+        if interrupt && result.success() && !self.reply_lost.swap(true, Ordering::AcqRel) {
             return Err(DockerError::InvalidOutput(
                 "fixture lost its reply after successful stopped-container creation".into(),
             ));
@@ -237,7 +242,8 @@ fn setup(
         .insert((world.registered.repository_id.clone(), "private.env".into()));
     let adapter = Arc::new(InterruptedDocker {
         real: DockerCli::system(),
-        armed: AtomicBool::new(false),
+        replacement: OnceLock::new(),
+        reply_lost: AtomicBool::new(false),
     });
     let deployments = crate::deployments::Deployments::with_adapters(
         config,
@@ -467,9 +473,11 @@ fn real_absent_recorded_compose_stop_preserves_saved_generation_without_runtime_
             .is_empty()
     );
 }
+#[track_caller]
 fn one(project: &str) -> ExactContainerId {
     service_id(project, "worker")
 }
+#[track_caller]
 fn service_id(project: &str, service: &str) -> ExactContainerId {
     let docker = DockerCli::system();
     let ids = docker
@@ -485,7 +493,7 @@ fn service_id(project: &str, service: &str) -> ExactContainerId {
                 == Some(service)
         })
         .collect::<Vec<_>>();
-    assert_eq!(ids.len(), 1);
+    assert_eq!(ids.len(), 1, "expected exactly one {service} container");
     ids[0].clone()
 }
 fn request(receipt: &api::Receipt, action: RebindAction) -> Rebind {
@@ -1050,7 +1058,10 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
         assert!(
             premature_restore
                 .message
-                .contains("has not been frozen or replaced")
+                .contains("has not been frozen or replaced"),
+            "expected the pre-freeze guard, got {:?}: {}",
+            premature_restore.code,
+            premature_restore.message
         );
         deployments
             .relocate_rebind(request(&prepared, RebindAction::Freeze), &world.caller)
@@ -1067,14 +1078,26 @@ pub(super) fn journeys(mounted: bool, missing: bool) {
         deployments
             .control("stop", None, None, Some(&id), None, &world.caller)
             .unwrap();
-        adapter.armed.store(true, Ordering::Release);
-        assert!(
-            deployments
-                .relocate_rebind(request(&prepared, RebindAction::Apply), &world.caller)
-                .is_err(),
-            "a lost native reply leaves a resumable prepared move"
-        );
+        // An earlier safety refusal also returns an error. It cannot prove
+        // recovery after a successful create whose reply never arrived.
         let replacement_project = cleanup.projects.last().unwrap().clone();
+        adapter
+            .replacement
+            .set(replacement_project.clone())
+            .unwrap();
+        let interrupted = deployments
+            .relocate_rebind(request(&prepared, RebindAction::Apply), &world.caller)
+            .unwrap_err();
+        assert!(
+            adapter.reply_lost.load(Ordering::Acquire),
+            "no successful stopped replacement before {:?}: {}",
+            interrupted.code,
+            interrupted.message
+        );
+        assert_eq!(
+            interrupted.code,
+            devcoordinator2_api::ErrorCode::ConfigurationConflict
+        );
         let replacement = one(&replacement_project);
         if missing {
             let ids = DockerCli::system()
