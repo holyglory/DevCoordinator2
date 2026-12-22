@@ -9,6 +9,46 @@ use std::path::PathBuf;
 
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A start or cancellation may already have taken effect when receipt
+/// verification fails. Only the original job can establish the outcome.
+pub(crate) fn unconfirmed_receipt(error: ProtocolError, job_id: Option<&str>) -> ProtocolError {
+    use devcoordinator2_api::recovery::{Action, Guidance, RecoveryOption};
+    let mut guidance = Guidance::transient(
+        "Checkout removal is unconfirmed. Keep the original plan and do not repeat a start or cancellation.",
+        "checkout_removal_unconfirmed",
+    );
+    guidance.waitable = false;
+    let (operation, effect) = if job_id.is_some() {
+        (
+            "project.checkout.remove.job",
+            "Check the same project and job after recovery. Verify fully_removed and the matching receipt_id for each checkout before retiring a branch.",
+        )
+    } else {
+        (
+            "storage.history",
+            "Page through storage.history without an artifact filter as a trusted local caller or administrator. Match the cleanup job by the original plan_id and caller. Verify that exact job with project.checkout.remove.job. Leave ambiguous results unresolved.",
+        )
+    };
+    guidance.options.push(RecoveryOption {
+        id: "inspect-checkout-removal".into(),
+        action: Action::Inspect,
+        operation: Some(operation.into()),
+        effect: effect.into(),
+        target: job_id
+            .filter(|id| {
+                id.strip_prefix("sj")
+                    .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .map(str::to_owned),
+        cost: None,
+        risk: None,
+        prerequisites: vec![],
+        independent_work_safe: true,
+        user_action_required: false,
+    });
+    error.with_recovery(guidance)
+}
+
 /// Proof issued only after an exact storage item receipt, path absence and Git
 /// metadata absence agree. Remote branch retirement cannot accept a request
 /// flag or a deserialized assertion in its place.
@@ -405,7 +445,17 @@ impl ProjectService {
         let storage = self.cleanup_storage()?;
         let (job, data) = storage.checkout_job(&request.project_id, &request.job_id)?;
         self.checkout_authorize_plan(&request.project_id, &data.public.plan_id, caller, false)?;
-        let absent = storage.checkout_absences(&request.project_id, &job, &data.targets)?;
+        let absent = storage
+            .checkout_absences(&request.project_id, &job, &data.targets)
+            .map_err(|error| {
+                if error.code == ErrorCode::StorageUnavailable
+                    && error.message == "git_observation_unavailable"
+                {
+                    unconfirmed_receipt(error, Some(&job.job_id))
+                } else {
+                    error
+                }
+            })?;
         // Polling a running batch must not advance its own reviewed
         // project revision while another exact item is being checked.
         let terminal = matches!(

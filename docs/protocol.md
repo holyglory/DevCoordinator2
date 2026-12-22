@@ -41,9 +41,20 @@ metadata from that same Rust catalog. No v2 fallback is retained.
   and conflicting actions return `busy` while the original operation runs.
 - Limits: request ≤ 65536 bytes, response ≤ 262144 bytes. Server request-read
   timeout is 5 s and response-write timeout is 10 s. Ordinary clients use a
-  10-second response deadline; `event.wait` has no client response deadline
+  10-second response deadline. `event.wait` has no client response deadline
   beyond its per-filter deadlines and is still one bounded response, never a
   stream, session, or pipeline.
+- The CLI, MCP, sandbox bridge and edge allow 100 seconds for a
+  `project.checkout.remove.start`, `project.checkout.remove.job` or
+  `project.checkout.remove.cancel` response. Each can verify current
+  removal receipts. This allows three sequential 30-second Git listings
+  plus the ordinary exchange time. The read and mutation pools stay
+  separate. Longer batches can still time out. [Inspect the original
+  job](project-explorer.md#checking-an-unconfirmed-removal) before taking
+  further action.
+- The edge reports socket failures and malformed JSON with safe diagnostics
+  that omit the socket path and raw response. A valid daemon refusal keeps
+  its original error and recovery guidance.
 
 File-bridge requests are atomically published as private `0600` files named
 with the request id. The daemon claims each request once, derives the local

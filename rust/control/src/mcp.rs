@@ -360,11 +360,14 @@ fn client_kind(name: &str) -> ClientKind {
 }
 
 fn visible_error(error: ProtocolError) -> CallToolResult {
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "code": error.code,
         "message": error.message,
         "detail": error.detail,
     });
+    if let Some(recovery) = error.recovery {
+        value["recovery"] = serde_json::json!(recovery);
+    }
     CallToolResult::error(vec![ContentBlock::text(value.to_string())])
 }
 
@@ -448,6 +451,47 @@ mod tests {
     fn client_names_map_only_to_descriptive_kinds() {
         assert_eq!(client_kind("OpenAI Codex"), ClientKind::Codex);
         assert_eq!(client_kind("unknown host"), ClientKind::Other);
+    }
+
+    #[tokio::test]
+    async fn lost_checkout_receipt_keeps_inspection_guidance_in_mcp() {
+        let temporary = tempfile::tempdir().unwrap();
+        let socket = temporary.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let adapter = McpAdapter::new(&socket);
+        let job = "sj0123456789abcdef01234567";
+        let arguments = serde_json::json!({"project_id":"fixture", "job_id":job});
+        let disconnect = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let request = devcoordinator2_api::parse_request(&raw).unwrap();
+            assert_eq!(request.operation, "project.checkout.remove.cancel");
+            assert_eq!(request.params, arguments);
+        };
+        let call = adapter.execute(
+            mcp_tool("project_checkout_remove_cancel").unwrap(),
+            arguments.as_object().unwrap().clone(),
+            ClientKind::Other,
+            None,
+            None,
+            None,
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(call, disconnect)
+        })
+        .await
+        .unwrap();
+        let encoded = serde_json::to_value(result).unwrap();
+        assert_eq!(encoded["isError"], true);
+        let error: Value =
+            serde_json::from_str(encoded["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error["recovery"]["retryable"], false);
+        assert_eq!(
+            error["recovery"]["options"][0]["operation"],
+            "project.checkout.remove.job"
+        );
+        assert_eq!(error["recovery"]["options"][0]["target"], job);
     }
 
     #[tokio::test]

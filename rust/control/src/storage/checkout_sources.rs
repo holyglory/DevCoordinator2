@@ -6,15 +6,15 @@
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 #[derive(Clone, Default)]
 pub(crate) struct SourceScope {
     files: BTreeMap<PathBuf, SourceFile>,
     directories: BTreeSet<PathBuf>,
-    /// A public resource bundle is valid only when every file, including its
-    /// manifest, is present as a single-link regular file in the checkout.
+    /// Every file supporting a source proof, including a bundle manifest,
+    /// must remain a single-link regular file in the checkout.
     pub(crate) required_files: BTreeSet<PathBuf>,
     terminal_owner: Option<u32>,
     reviewed: BTreeMap<PathBuf, ReviewedEntryIdentity>,
@@ -163,6 +163,11 @@ impl SourceScope {
         }
     }
 
+    pub(crate) fn insert_required(&mut self, path: PathBuf, proof: SourceFile) {
+        self.required_files.insert(path.clone());
+        self.insert(path, proof);
+    }
+
     pub(crate) fn file(&self, path: &Path) -> Option<&SourceFile> {
         self.files.get(path)
     }
@@ -199,10 +204,24 @@ impl SourceScope {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SourceKind {
-    RouteOrMessages,
+    AppRoute,
+    Stylesheet,
     PackageConfig,
     LocaleCatalog,
-    PublicAuthV1,
+    ModuleCatalog,
+    ReviewedResource,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProvenBlob {
+    pub(crate) file: SourceFile,
+    pub(crate) catalog: Option<CatalogFingerprint>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CatalogFingerprint {
+    pub(crate) keys: [u8; 32],
+    pub(crate) translations: [u8; 32],
 }
 
 impl SourceKind {
@@ -215,98 +234,105 @@ impl SourceKind {
 
     // Only the exact regular blob and mode shared by stage zero and HEAD
     // are eligible. The no-follow filesystem scan separately checks its bytes.
-    pub(crate) fn proof(self, executable: bool, contents: &[u8]) -> Option<SourceFile> {
-        match self {
-            Self::PackageConfig if !boolean_package_config(contents) => return None,
-            Self::LocaleCatalog if executable || !namespaced_translations(contents) => return None,
-            _ => {}
-        }
-        Some(SourceFile {
-            owner: None,
-            executable,
-            length: contents.len() as u64,
-            sha256: Sha256::digest(contents).into(),
+    pub(crate) fn proof(self, executable: bool, contents: &[u8]) -> Option<ProvenBlob> {
+        let mut catalog = None;
+        let valid = match self {
+            Self::PackageConfig => boolean_package_config(contents),
+            Self::LocaleCatalog | Self::ModuleCatalog => {
+                catalog = Some(translations(contents, self == Self::LocaleCatalog)?);
+                !executable
+            }
+            Self::AppRoute | Self::Stylesheet => application_source(self, contents),
+            // Only the reviewed inventory can admit this class. Never inspect
+            // the structure, keys or values of protected authentication files.
+            Self::ReviewedResource => !executable,
+        };
+        valid.then(|| ProvenBlob {
+            catalog,
+            file: SourceFile {
+                owner: None,
+                executable,
+                length: contents.len() as u64,
+                sha256: Sha256::digest(contents).into(),
+            },
         })
     }
 }
 
 // Two- or three-letter languages optionally followed by a region or script,
 // as in en, fil, fr-CA and sr-Cyrl. Other message filenames remain protected.
-static CATALOG_FILENAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A[a-z]{2,3}(?:-(?:[A-Z]{2}|[A-Z][a-z]{3}))?\.json\z")
+static LOCALE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A[a-z]{2,3}(?:-(?:[A-Z]{2}|[A-Z][a-z]{3}))?\z")
         .expect("static locale catalog pattern")
 });
 
+/// The reviewed member names are relative to the bundle, never to a particular
+/// checkout. The caller must compare the complete group before reading blobs.
+pub(crate) fn bundle_root(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    match path.file_name()?.to_str()? {
+        "manifest.json" => Some(parent),
+        "auth.json" => parent.parent(),
+        _ => None,
+    }
+}
+
 pub(crate) fn source_kind(path: &Path) -> Option<SourceKind> {
-    let parts = path
-        .components()
-        .map(|component| match component {
-            Component::Normal(value) => value.to_str(),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if parts.as_slice() == [".npmrc"] {
+    if path == Path::new(".npmrc") {
         return Some(SourceKind::PackageConfig);
     }
-    // Candidates only. The entire published bundle must match a reviewed
-    // object list before any of these blobs can be read for a proof.
-    if matches!(
-        parts.as_slice(),
-        ["console", "locales", "manifest.json"] | ["console", "locales", _, "auth.json"]
-    ) {
-        return Some(SourceKind::PublicAuthV1);
+    let relative = path.to_str()?;
+    if !matches!(path.file_name()?.to_str()?, "auth.json" | "manifest.json")
+        && !relative.split('/').any(|part| part == "messages")
+    {
+        return None;
     }
-    // A protected metadata name never becomes source merely by being tracked.
-    if parts.iter().any(|part| {
-        super::fs::protected_metadata_name(part.as_ref())
-            || matches!(
-                *part,
-                ".git"
-                    | ".devcoordinator"
-                    | "private"
-                    | "chat"
-                    | "chats"
-                    | "chat-history"
-                    | "chat_history"
-                    | "conversations"
-            )
+    let parts = relative.split('/').collect::<Vec<_>>();
+    let (&file, directories) = parts.split_last()?;
+    // A source proof grants traversal of its parents, so never allow it to
+    // cross private state or to grant access to a second messages directory.
+    if directories.iter().any(|part| {
+        part.is_empty()
+            || part.starts_with('.')
+            || (*part != "messages" && private_identifier(part))
+            || super::fs::protected_metadata_name(part.to_ascii_lowercase().as_ref())
     }) {
         return None;
     }
-    if let ["locales", "messages", file] = parts.as_slice() {
-        return CATALOG_FILENAME
-            .is_match(file)
+    let Some(messages) = directories.iter().position(|part| *part == "messages") else {
+        return bundle_root(path).map(|_| SourceKind::ReviewedResource);
+    };
+    if directories[messages + 1..].contains(&"messages")
+        || super::fs::protected_metadata_name(file.to_ascii_lowercase().as_ref())
+    {
+        return None;
+    }
+    if directories == ["locales", "messages"] {
+        return LOCALE
+            .is_match(file.strip_suffix(".json")?)
             .then_some(SourceKind::LocaleCatalog);
     }
-    let frontend = match parts.as_slice() {
-        ["frontend", rest @ ..] | ["retirement", _, "frontend", rest @ ..] => rest,
-        _ => return None,
-    };
-    if let ["messages", locale, file] = frontend {
-        let locale = locale.split('-').all(|part| {
-            (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphabetic())
-        });
-        let name = file.strip_suffix(".json")?;
-        return (locale
-            && !matches!(name, "inbox" | "credentials" | "sessions" | "conversations")
+    if let [locale] = &directories[messages + 1..]
+        && let Some(name) = file.strip_suffix(".json")
+    {
+        return (LOCALE.is_match(locale)
+            && !private_identifier(name)
             && !name.is_empty()
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-        .then_some(SourceKind::RouteOrMessages);
+        .then_some(SourceKind::ModuleCatalog);
     }
-    let route = match frontend {
-        ["src", "app", rest @ ..] | ["app", rest @ ..] => rest,
-        _ => return None,
-    };
-    let (file, directories) = route.split_last()?;
-    if !directories.contains(&"messages") {
+    if !directories[..messages].contains(&"app") {
         return None;
     }
     let (stem, extension) = file.rsplit_once('.')?;
-    ((extension == "css")
-        || (matches!(extension, "ts" | "tsx" | "js" | "jsx")
-            && matches!(
+    match extension {
+        "css" if !stem.is_empty() && (stem == "messages" || !private_identifier(stem)) => {
+            Some(SourceKind::Stylesheet)
+        }
+        "ts" | "tsx" | "js" | "jsx"
+            if matches!(
                 stem,
                 "page"
                     | "layout"
@@ -317,17 +343,144 @@ pub(crate) fn source_kind(path: &Path) -> Option<SourceKind> {
                     | "not-found"
                     | "default"
                     | "route"
-            )))
-    .then_some(SourceKind::RouteOrMessages)
+            ) =>
+        {
+            Some(SourceKind::AppRoute)
+        }
+        _ => None,
+    }
 }
 
-fn namespaced_translations(contents: &[u8]) -> bool {
-    static KEY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)+\z")
-            .expect("static translation key pattern")
+fn private_identifier(identifier: &str) -> bool {
+    let lower = identifier.to_ascii_lowercase();
+    lower
+        .split('.')
+        .any(|key| matches!(key, "api-key" | "api_key"))
+        || lower
+            .split(['.', '-', '_', '[', ']', '(', ')', '@'])
+            .any(|segment| {
+                matches!(
+                    segment,
+                    "private"
+                        | "inbox"
+                        | "credential"
+                        | "credentials"
+                        | "session"
+                        | "sessions"
+                        | "conversation"
+                        | "conversations"
+                        | "chat"
+                        | "chats"
+                        | "messages"
+                        | "token"
+                        | "accesstoken"
+                        | "refreshtoken"
+                        | "apikey"
+                        | "password"
+                        | "secret"
+                        | "secrets"
+                        | "clientsecret"
+                        | "privatekey"
+                )
+            })
+}
+
+// A source extension is not proof of a module. Ignore comments and quoted
+// text before checking for App Router exports or a stylesheet declaration.
+// This is a conservative format check, never an evaluator for repository code.
+fn application_source(kind: SourceKind, contents: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(contents) else {
+        return false;
+    };
+    if text.contains('\0') {
+        return false;
+    }
+    static NON_CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?s)/\*.*?(?:\*/|\z)|//[^\n]*",
+            r#"|"(?:\\.|[^"\\])*(?:"|\z)"#,
+            r"|'(?:\\.|[^'\\])*(?:'|\z)",
+            r"|\x60(?:\\.|[^\x60\\])*(?:\x60|\z)",
+        ))
+        .expect("static source comment and literal pattern")
     });
-    serde_json::from_slice::<BTreeMap<String, String>>(contents)
-        .is_ok_and(|messages| !messages.is_empty() && messages.keys().all(|key| KEY.is_match(key)))
+    let code = NON_CODE.replace_all(text, " ");
+    if kind == SourceKind::Stylesheet {
+        return code.split_once('{').is_some_and(|(selector, rules)| {
+            !selector.trim().is_empty() && rules.contains(':') && rules.contains('}')
+        });
+    }
+    static EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?m)^[ \t]*export\s+(?:",
+            r"default\s+(?:(?:async\s+)?function\b|class\b|[\w$]+\s*[;(]|\([^)]*\)\s*=>)",
+            r"|\{[^}]*\b(?:default|GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)\b[^}]*\}",
+            r"|(?:async\s+)?(?:function|const)\s+(?:GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)\s*[(=])",
+        )).expect("static App Router module pattern")
+    });
+    EXPORT.is_match(&code)
+}
+
+// A module filename supplies its namespace. Standalone catalogs need it on
+// every message ID. Parse each entry once without collapsing duplicate keys.
+fn translations(contents: &[u8], require_namespace: bool) -> Option<CatalogFingerprint> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct Translations(bool);
+    impl<'de> Visitor<'de> for Translations {
+        type Value = Option<CatalogFingerprint>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a flat map of translation identifiers to strings")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            static KEY: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*\z")
+                    .expect("static translation key pattern")
+            });
+            let mut entries = BTreeMap::new();
+            let (mut addressed, mut payload) = (false, false);
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                // A flat chat envelope can also be a map of strings.
+                for part in key.to_ascii_lowercase().split(['.', '-', '_']) {
+                    addressed |= matches!(
+                        part,
+                        "from" | "sender" | "senderid" | "recipient" | "to" | "author"
+                    );
+                    payload |= matches!(part, "body" | "text" | "content" | "message" | "payload");
+                }
+                if !KEY.is_match(&key)
+                    || (self.0 && !key.contains('.'))
+                    || private_identifier(&key)
+                    || (addressed && payload)
+                    || entries
+                        .insert(key, Sha256::digest(value.as_bytes()))
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            // Compare actual keys and translated strings independently of
+            // JSON whitespace, member order and escape spelling.
+            let mut keys = Sha256::new();
+            let mut translations = Sha256::new();
+            for (key, value) in entries {
+                keys.update(key.as_bytes());
+                keys.update([0]);
+                translations.update(value);
+            }
+            Ok(Some(CatalogFingerprint {
+                keys: keys.finalize().into(),
+                translations: translations.finalize().into(),
+            }))
+        }
+    }
+    let mut json = serde_json::Deserializer::from_slice(contents);
+    let catalog = json.deserialize_map(Translations(require_namespace)).ok()?;
+    json.end().ok()?;
+    catalog
 }
 
 fn boolean_package_config(contents: &[u8]) -> bool {

@@ -1,6 +1,7 @@
 //! A reviewed terminal pytest temporary directory can include complete generated test cases.
 //! The evidence decision binds the whole directory and the native producing run before staging.
 mod manifest;
+mod producer;
 
 use super::*;
 use crate::database::{Database, DatabaseError, OptionalExtension, params};
@@ -36,12 +37,7 @@ pub(super) fn producer_name(name: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
     }
-    name.strip_prefix("airfoilfoam-tests-").is_some_and(|id| {
-        id.len() == 8
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-    })
+    producer::temp_prefix(name).is_some()
 }
 
 fn digest(value: &str) -> bool {
@@ -179,31 +175,20 @@ fn source_matches(
     {
         return Ok(false);
     }
-    let Some([python, module, pytest, test, ..]) = check.command.as_deref() else {
+    let Some(suite) = producer::suite(check) else {
         return Ok(false);
     };
-    if python != ".venv/bin/python"
-        || module != "-m"
-        || pytest != "pytest"
-        || !test.starts_with("tests/")
-        || !test
-            .split('/')
-            .all(|c| c != "." && c != ".." && !c.is_empty())
-    {
-        return Ok(false);
-    }
-    let Some(tests) = open_child(root, "tests")? else {
+    let Some(tests) = open_child(root, suite)? else {
         return Ok(false);
     };
+    let before = stat(&tests, "conftest.py")?;
     let Some(conftest) = read_json_bytes(&tests, "conftest.py")? else {
         return Ok(false);
     };
-    if crate::storage::hash(&conftest) != review.conftest_sha256
-        || !std::str::from_utf8(&conftest).is_ok_and(|src| {
-            src.lines().any(|line| {
-                line.trim() == r#"_TMP = tempfile.mkdtemp(prefix="airfoilfoam-tests-")"#
-            })
-        })
+    if before.st_nlink != 1
+        || stat_key(&before) != stat_key(&stat(&tests, "conftest.py")?)
+        || crate::storage::hash(&conftest) != review.conftest_sha256
+        || !producer::matches(&review.name, &conftest)
     {
         return Ok(false);
     }
@@ -260,61 +245,44 @@ pub(super) fn retire(
     if seal.digest() != review.manifest_sha256 || seal.bytes != review.logical_bytes {
         return refused;
     }
-    // Re-open current and check the same summary and producer after the potentially expensive walk.
-    let Some(reopened) = open_worktree_if_present(Path::new(&request.path))? else {
-        return refused;
+    // Re-open both before and after the staging rename. A producer, sealed
+    // report, history or approval that changed during either scan must hold
+    // the whole directory, even when the file manifest still matches.
+    let still_reviewed = || -> Result<bool, TestStateError> {
+        let Some(reopened) = open_worktree_if_present(Path::new(&request.path))? else {
+            return Ok(false);
+        };
+        let Some(latest) = open_chain(&reopened, CURRENT)? else {
+            return Ok(false);
+        };
+        let Some(latest_scratch) = open_child(&latest, "scratch")? else {
+            return Ok(false);
+        };
+        Ok(directory_key(&latest)? == directory_key(current)?
+            && directory_key(&latest_scratch)? == directory_key(scratch)?
+            && matches_directory(&reopened, &request.worktree, owner)?
+            && read_json_bytes(&latest, SUMMARY_FILE)?
+                .is_some_and(|p| crate::storage::hash(&p) == request.summary_sha256)
+            && source_matches(review, request, &reopened, &latest, summary)?
+            && review_current())
     };
-    let Some(latest) = open_chain(&reopened, CURRENT)? else {
-        return refused;
-    };
-    let Some(latest_scratch) = open_child(&latest, "scratch")? else {
-        return refused;
-    };
-    if directory_key(&latest)? != directory_key(current)?
-        || directory_key(&latest_scratch)? != directory_key(scratch)?
-        || !matches_directory(&reopened, &request.worktree, owner)?
-        || read_json_bytes(&latest, SUMMARY_FILE)?
-            .is_none_or(|p| crate::storage::hash(&p) != request.summary_sha256)
-        || crate::storage::ensure_relocation_inactive(&[
-            Path::new(&request.path).join(".devcoordinator/test/current/scratch")
-        ])
-        .is_err()
+    if crate::storage::ensure_relocation_inactive(&[
+        Path::new(&request.path).join(".devcoordinator/test/current/scratch")
+    ])
+    .is_err()
+        || !still_reviewed().unwrap_or(false)
     {
-        return refused;
-    }
-    if !review_current() {
         return refused;
     }
     let vault = create_directory(test, staging_name, 0o700, None)?;
     test.sync_all()
         .map_err(|e| filesystem("sync scratch recovery directory", e))?;
     let mutation = (|| {
-        unix_fs::renameat_with(
-            scratch,
-            review.name.as_str(),
-            &vault,
-            "tree",
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(|e| errno("stage reviewed scratch directory", e))?;
-        let verified = open_child(&vault, "tree")?.is_some_and(|staged| {
-            directory_key(&staged).is_ok_and(|key| key == identity)
-                && scope.scan(&staged).is_ok_and(|after| after == seal)
-        });
-        scratch
-            .sync_all()
-            .map_err(|e| filesystem("sync staged scratch source", e))?;
-        vault
-            .sync_all()
-            .map_err(|e| filesystem("sync staged scratch custody", e))?;
-        if !verified || !review_current() {
-            let _ = unix_fs::renameat_with(
-                &vault,
-                "tree",
-                scratch,
-                review.name.as_str(),
-                RenameFlags::NOREPLACE,
-            );
+        if !stage_reviewed(scratch, &review.name, &vault, |staged| {
+            directory_key(staged).is_ok_and(|key| key == identity)
+                && scope.scan(staged).is_ok_and(|after| after == seal)
+                && still_reviewed().unwrap_or(false)
+        })? {
             return Ok(Status::Unverified);
         }
         // Only the pinned and sealed entries may be removed; a changed entry stays in custody.
@@ -332,4 +300,64 @@ pub(super) fn retire(
             .map_err(|e| filesystem("sync scratch directory retirement", e))?
     }
     Ok((mutation.unwrap_or(Status::Unverified), recovery))
+}
+
+fn stage_reviewed(
+    scratch: &File,
+    name: &str,
+    vault: &File,
+    verify: impl FnOnce(&File) -> bool,
+) -> Result<bool, TestStateError> {
+    unix_fs::renameat_with(scratch, name, vault, "tree", RenameFlags::NOREPLACE)
+        .map_err(|e| errno("stage reviewed scratch directory", e))?;
+    let verified = scratch.sync_all().is_ok()
+        && vault.sync_all().is_ok()
+        && open_child(vault, "tree")
+            .ok()
+            .flatten()
+            .as_ref()
+            .is_some_and(verify);
+    if !verified {
+        // Never overwrite a replacement. A nonempty vault remains available
+        // through the existing recovery_directory receipt.
+        let _ = unix_fs::renameat_with(vault, "tree", scratch, name, RenameFlags::NOREPLACE);
+    }
+    Ok(verified)
+}
+
+#[test]
+fn rejected_stage_restores_only_to_an_unoccupied_name() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let parent = File::open(root.path()).unwrap();
+    let vault = create_directory(&parent, "vault", 0o700, None).unwrap();
+    let scratch = create_directory(&parent, "scratch", 0o700, None).unwrap();
+    let original = root.path().join("scratch/selected");
+    let staged = root.path().join("vault/tree");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::write(original.join("keep"), b"reviewed").unwrap();
+    for replacement in [false, true] {
+        let approved = stage_reviewed(&scratch, "selected", &vault, |_| {
+            assert!(!original.exists());
+            assert_eq!(vault.metadata().unwrap().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::read(staged.join("keep")).unwrap(), b"reviewed");
+            if replacement {
+                std::fs::create_dir(&original).unwrap();
+                std::fs::write(original.join("keep"), b"replacement").unwrap();
+            }
+            false
+        })
+        .unwrap();
+        assert!(!approved);
+        if replacement {
+            assert_eq!(
+                std::fs::read(original.join("keep")).unwrap(),
+                b"replacement"
+            );
+            assert_eq!(std::fs::read(staged.join("keep")).unwrap(), b"reviewed");
+        } else {
+            assert_eq!(std::fs::read(original.join("keep")).unwrap(), b"reviewed");
+            assert!(!staged.exists());
+        }
+    }
 }

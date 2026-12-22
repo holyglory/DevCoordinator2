@@ -541,6 +541,8 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "tree-sitter",
+ "tree-sitter-python",
  "tungstenite",
  "unicode-normalization",
 ]

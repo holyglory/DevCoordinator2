@@ -13,15 +13,14 @@ fn read(path: &Path) -> Result<Option<String>, ProtocolError> {
     read_opened(path, &file)
 }
 
+fn disappeared(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+}
+
 fn open_proc(path: &Path) -> Result<Option<File>, ProtocolError> {
     match File::open(path) {
         Ok(file) => Ok(Some(file)),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ESRCH) =>
-        {
-            Ok(None)
-        }
+        Err(error) if disappeared(&error) => Ok(None),
         Err(_) => Err(fail(
             "complete copy process or mount inspection is unavailable",
         )),
@@ -62,6 +61,71 @@ mod tests {
 
     #[test]
     fn a_proc_fd_whose_exact_task_exited_is_not_an_incomplete_live_scan() {
+        use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+
+        // Observe the exact interval between the initial stat and the
+        // namespace lookup without races against reaping in the test.
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let root = PathBuf::from(format!("/proc/{id}"));
+        let pid = Pid::from_child(&child);
+        kill_process(pid, Signal::STOP).unwrap();
+        waitid(WaitId::Pid(pid), WaitIdOptions::STOPPED).unwrap();
+        let before = live_start_ticks(&root, id, None);
+        let observed = before.as_ref().ok().copied().flatten();
+        let live = mount_namespace(&root, id, observed);
+        let stopped = confirm_exit(&root, id, observed);
+        child.kill().unwrap();
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let after = read(&root.join("stat"));
+        let mountinfo = root.join("mountinfo").exists();
+        let exited = mount_namespace(&root, id, observed);
+        child.wait().unwrap();
+        let start = before.unwrap().unwrap();
+        assert!(stopped.is_err(), "a stopped process is still alive");
+        assert!(live.unwrap().is_some());
+        let terminal = after.unwrap().unwrap();
+        assert!(terminal.contains(") Z "));
+        assert!(mountinfo);
+        assert!(exited.unwrap().is_none());
+
+        // Model PID reuse and unavailable evidence without manipulating any
+        // other process. A missing namespace alone cannot authorize a copy.
+        let fixture = tempfile::tempdir().unwrap();
+        let task = fixture.path().join("task");
+        let probe = || mount_namespace(&task, id, Some(start));
+        assert!(probe().unwrap().is_none(), "the entire process is gone");
+        std::fs::create_dir(&task).unwrap();
+        assert!(probe().is_err(), "a missing stat alone is ambiguous");
+        let status = task.join("stat");
+        for invalid in [
+            String::from("invalid"),
+            format!("{id} (truncated) Z 0 0 0 0 0 0"),
+            terminal.replace(") Z ", ") S "),
+            terminal.replace(") Z ", ") ? "),
+        ] {
+            std::fs::write(&status, invalid).unwrap();
+            assert!(probe().is_err());
+            assert!(mount_namespace(&task, id, None).is_err());
+        }
+        std::fs::write(&status, terminal).unwrap();
+        assert!(mount_namespace(&task, id + 1, Some(start)).is_err());
+        assert!(mount_namespace(&task, id, Some(start + 1)).is_err());
+        assert!(probe().unwrap().is_none());
+        std::fs::write(task.join("ns"), b"not a directory").unwrap();
+        assert!(probe().is_err(), "unexpected lookup errors must block");
+        for errno in [libc::EACCES, libc::EPERM, libc::EIO] {
+            assert!(!disappeared(&std::io::Error::from_raw_os_error(errno)));
+        }
+        assert!(disappeared(&std::io::Error::from_raw_os_error(libc::ESRCH)));
+
         for kind in ["stat", "maps"] {
             let mut child = std::process::Command::new("/usr/bin/sleep")
                 .arg("60")
@@ -231,33 +295,27 @@ fn inspect_aliases(
         std::fs::read_dir("/proc").map_err(|_| fail("mount namespace inventory unavailable"))?
     {
         let process = process.map_err(|_| fail("mount namespace inventory incomplete"))?;
-        if process
+        let Some(pid) = process
             .file_name()
             .to_str()
             .and_then(|s| s.parse::<u32>().ok())
-            .is_none()
-        {
+        else {
             continue;
-        }
+        };
         let directory = process.path();
-        let ns = match std::fs::metadata(directory.join("ns/mnt")) {
-            Ok(m) => (m.dev(), m.ino()),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || e.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                continue;
-            }
-            Err(_) => return Err(fail("mount namespace identity could not be inspected")),
+        let Some(ns) = mount_namespace(&directory, pid, None)? else {
+            continue;
         };
         if inspected.contains(&ns) {
             continue;
         }
         let mountinfo = directory.join("mountinfo");
         let Some(file) = open_proc(&mountinfo)? else {
+            confirm_exit(&directory, pid, None)?;
             continue;
         };
         let Some(content) = read_opened(&mountinfo, &file)? else {
+            confirm_exit(&directory, pid, None)?;
             continue;
         };
         let mut ancestor = false;
@@ -399,6 +457,72 @@ pub(in super::super) fn ensure_terminal_ipc_mounts_until(
     )
 }
 
+// /proc/PID/stat identifies a task by PID and start ticks. Only the initial
+// observation may classify a kernel thread as having no userspace resources.
+fn live_start_ticks(
+    root: &Path,
+    pid: u32,
+    previous: Option<u64>,
+) -> Result<Option<u64>, ProtocolError> {
+    let invalid = || fail("copy process lifecycle evidence is invalid");
+    let Some(status) = read(&root.join("stat"))? else {
+        return match std::fs::metadata(root) {
+            Err(error) if disappeared(&error) => Ok(None),
+            _ => Err(fail("copy process lifecycle evidence is incomplete")),
+        };
+    };
+    // The parenthesized command can itself contain whitespace and ')'.
+    let (head, rest) = status.rsplit_once(") ").ok_or_else(invalid)?;
+    if head.split_once(" (").and_then(|(id, _)| id.parse().ok()) != Some(pid) {
+        return Err(invalid());
+    }
+    let fields = rest.split_ascii_whitespace().collect::<Vec<_>>();
+    // These are fields 3, 9 and 22 of stat, counted from the PID.
+    let state = *fields.first().ok_or_else(invalid)?;
+    let flags = fields
+        .get(6)
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let start = fields
+        .get(19)
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let kernel = flags & 0x0020_0000 != 0;
+    if previous.is_some_and(|earlier| earlier != start || kernel) {
+        return Err(fail("copy process identity changed during inspection"));
+    }
+    match state {
+        "Z" | "X" | "x" => Ok(None),
+        "R" | "S" | "D" | "T" | "t" | "K" | "W" | "P" | "I" => Ok((!kernel).then_some(start)),
+        _ => Err(invalid()),
+    }
+}
+
+fn confirm_exit(root: &Path, pid: u32, previous: Option<u64>) -> Result<(), ProtocolError> {
+    if live_start_ticks(root, pid, previous)?.is_some() {
+        Err(fail("complete copy mount namespace inspection unavailable"))
+    } else {
+        Ok(())
+    }
+}
+
+fn mount_namespace(
+    root: &Path,
+    pid: u32,
+    previous: Option<u64>,
+) -> Result<Option<(u64, u64)>, ProtocolError> {
+    match std::fs::metadata(root.join("ns/mnt")) {
+        Ok(namespace) => Ok(Some((namespace.dev(), namespace.ino()))),
+        Err(error) if disappeared(&error) => {
+            // A zombie can retain both its PID directory and mountinfo
+            // after losing its namespace. Neither path proves liveness.
+            confirm_exit(root, pid, previous)?;
+            Ok(None)
+        }
+        Err(_) => Err(fail("complete copy mount namespace inspection unavailable")),
+    }
+}
+
 pub(super) fn ensure(
     roots: &[PathBuf],
     manifests: &[&tree::Manifest],
@@ -450,36 +574,18 @@ pub(super) fn ensure(
             continue;
         };
         let root = process.path();
-        let Some(status) = read(&root.join("stat"))? else {
+        let Some(start) = live_start_ticks(&root, pid, None)? else {
             continue;
         };
-        let (_, fields) = status
-            .rsplit_once(')')
-            .ok_or_else(|| fail("copy process lifecycle evidence is invalid"))?;
-        let fields = fields.split_whitespace().collect::<Vec<_>>();
-        let state = fields
-            .first()
-            .ok_or_else(|| fail("copy process lifecycle evidence is incomplete"))?;
-        let flags = fields
-            .get(6)
-            .ok_or_else(|| fail("copy process flags are incomplete"))?
-            .parse::<u64>()
-            .map_err(|_| fail("copy process flags are invalid"))?;
-        // Kernel threads have no userspace files or mount namespace. Zombies
-        // have already released their open-file table. Distinguish these from
-        // an unreadable live process, which remains a verification failure.
-        if flags & 0x0020_0000 != 0 || matches!(*state, "Z" | "X" | "x") {
+        let Some(key) = mount_namespace(&root, pid, Some(start))? else {
             continue;
-        }
-        if let Ok(namespace) = std::fs::metadata(root.join("ns/mnt")) {
-            let key = (namespace.dev(), namespace.ino());
-            if let std::collections::btree_map::Entry::Vacant(entry) = namespaces.entry(key)
-                && let Some(content) = read(&root.join("mountinfo"))?
-            {
-                entry.insert(mounts(&content)?);
-            }
-        } else if root.exists() && root.join("mountinfo").exists() {
-            return Err(fail("complete copy mount namespace inspection unavailable"));
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) = namespaces.entry(key) {
+            let Some(content) = read(&root.join("mountinfo"))? else {
+                confirm_exit(&root, pid, Some(start))?;
+                continue;
+            };
+            entry.insert(mounts(&content)?);
         }
         if pid == own {
             continue;
