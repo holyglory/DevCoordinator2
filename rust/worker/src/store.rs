@@ -53,6 +53,39 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The supervisor starts in a separate process with only the job directory.
+/// A missing opt-in keeps the native profile. A malformed opt-in must not
+/// silently send temporary files back to the host's default disk.
+pub fn native_job_temp(job_dir: &Path) -> io::Result<bool> {
+    const SETTING: &[u8] = b"per-job\n";
+    // Store::dir places each job under worker-data/jobs/<digest>.
+    let root = job_dir
+        .ancestors()
+        .nth(2)
+        .ok_or_else(|| reject("missing_parent"))?;
+    let marker = match archive::open_file(root, "job-temp") {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = marker.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o600 {
+            return Err(reject("invalid_job_temp"));
+        }
+    }
+    let mut bytes = Vec::new();
+    marker
+        .take(SETTING.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes != SETTING {
+        return Err(reject("invalid_job_temp"));
+    }
+    Ok(true)
+}
+
 pub fn options() -> OpenOptions {
     let mut opts = File::options();
     #[cfg(unix)]

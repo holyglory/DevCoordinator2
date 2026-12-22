@@ -4869,20 +4869,17 @@ fn exercise_cold_site_restart(
         http_fixture_request(api_port, "/saved-row")?["saved_row"].is_null(),
         "fixture did not expose a database outage behind a live web listener"
     );
-    let until = Instant::now() + Duration::from_secs(120);
-    loop {
-        if docker_inspect_json(database, "{{json .State.Running}}")? == true
-            && http_fixture_request(api_port, "/saved-row")?["saved_row"] == 7
-        {
-            break;
-        }
-        ensure!(
-            Instant::now() < until,
-            "live site did not regain its saved database row"
-        );
-        thread::sleep(Duration::from_secs(1));
-    }
-    let resumed = http_fixture_request(api_port, "/saved-row")?;
+    let resumed = wait_for_value(
+        "live site's saved database row",
+        Duration::from_secs(120),
+        || {
+            if docker_inspect_json(database, "{{json .State.Running}}")? != true {
+                return Ok(None);
+            }
+            let response = http_fixture_request(api_port, "/saved-row")?;
+            Ok((response["saved_row"] == 7).then_some(response))
+        },
+    )?;
     ensure!(
         resumed["server_pid"] == serving["server_pid"]
             && resumed["saved_row"] == 7

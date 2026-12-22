@@ -239,9 +239,7 @@ fn command(dir: &Path, work: &Path, job: &Job) -> io::Result<Command> {
         // A disposable profile for ordinary builds. Native jobs instead use
         // the destination account's existing installed tools and profile.
         let home = dir.join("home");
-        let temp = dir.join("tmp");
         store::private_dir(&home)?;
-        store::private_dir(&temp)?;
         command.env_clear();
         for key in [
             "PATH",
@@ -260,10 +258,14 @@ fn command(dir: &Path, work: &Path, job: &Job) -> io::Result<Command> {
         for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
             command.env(key, &home);
         }
+        command.env("XDG_CACHE_HOME", home.join(".cache"));
+    }
+    if !job.native || store::native_job_temp(dir)? {
+        let temp = dir.join("tmp");
+        store::private_dir(&temp)?;
         for key in ["TMPDIR", "TEMP", "TMP"] {
             command.env(key, &temp);
         }
-        command.env("XDG_CACHE_HOME", home.join(".cache"));
     }
     Ok(command)
 }
