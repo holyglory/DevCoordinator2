@@ -110,7 +110,26 @@ async fn main() -> ExitCode {
             ),
         )
         .init();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Clap can include an invalid argument verbatim, including private
+        // JSON pasted on the command line in place of --params-file.
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|arg| arg == "telegram-send-file") =>
+        {
+            return local_error(
+                OutputFormat::Json,
+                ErrorCode::ParamsInvalid,
+                "Use telegram-send-file --params-file - with private JSON on stdin or supply a regular parameters file.",
+                "",
+                2,
+            );
+        }
+        Err(error) => error.exit(),
+    };
     let format = cli.format;
     // The per-turn private channel has no general service identity or RPC
     // work context. Reading one can register a separate alarm route.
@@ -132,6 +151,22 @@ async fn main() -> ExitCode {
         }
     };
     match invocation {
+        Invocation::TelegramSendFile { params_file } => {
+            let Ok(config) = Config::load() else {
+                return configuration_error(format, "Telegram file delivery is unavailable");
+            };
+            match client::telegram::send_file(&config.socket_path, &params_file, context).await {
+                Ok((receipt, unsuccessful)) => {
+                    let code = render_response(receipt, format, Some("telegram-send-file"));
+                    if unsuccessful && code == ExitCode::SUCCESS {
+                        ExitCode::FAILURE
+                    } else {
+                        code
+                    }
+                }
+                Err(error) => local_error(format, error.code, &error.message, "", 2),
+            }
+        }
         Invocation::AgentInbox(value) => {
             match devcoordinator2_control::agent_runtime::channel::request(value).await {
                 Ok(response) => {

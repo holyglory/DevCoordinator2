@@ -14,6 +14,7 @@ use tokio::net::UnixStream;
 use tokio::time::{Instant, sleep, timeout};
 
 mod start;
+pub mod telegram;
 
 pub async fn call(
     socket_path: &Path,
