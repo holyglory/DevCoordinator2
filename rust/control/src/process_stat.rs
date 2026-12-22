@@ -99,7 +99,9 @@ fn observe(root: &Path, pid: u32, previous: Option<u64>) -> Result<Observation, 
 }
 
 // A process may release its namespace just before its final state is visible.
-// Share one wait allowance across a scan, including any repeated alias passes.
+// The last worker may outlive its leader by hundreds of milliseconds on
+// a busy host. Share one brief wait across a scan and repeated alias passes,
+// always capped by the original deadline. Elapsed time never proves exit.
 pub(crate) struct ExitChecks {
     remaining: Duration,
     deadline: Option<Instant>,
@@ -108,7 +110,7 @@ pub(crate) struct ExitChecks {
 impl ExitChecks {
     pub(crate) fn new(deadline: Option<Instant>) -> Self {
         Self {
-            remaining: Duration::from_millis(25),
+            remaining: Duration::from_millis(500),
             deadline,
         }
     }
@@ -182,7 +184,7 @@ impl ExitChecks {
                 return Ok(None);
             }
             std::thread::sleep(delay.min(until - now));
-            delay = (delay * 2).min(Duration::from_millis(1));
+            delay = (delay * 2).min(Duration::from_millis(10));
         }
         self.remaining = Duration::ZERO;
         Err(unavailable(

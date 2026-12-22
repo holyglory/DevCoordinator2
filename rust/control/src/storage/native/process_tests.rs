@@ -112,6 +112,19 @@ fn managed_files_stay_protected_when_the_leader_exits() {
     let unknown = inspect();
     let task = leader_view(temp.path(), "Z", 1);
     assert!(!inspect().unwrap());
+    // Busy hosts can need longer than one short scheduling interval to
+    // finish the last worker. Publish its exit atomically during this scan.
+    let stat = task.join("stat");
+    let exited = task.join("exited");
+    fs::rename(&stat, &exited).unwrap();
+    leader_view(temp.path(), "Z", 2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(70));
+            fs::rename(&exited, &stat).unwrap();
+        });
+        assert!(!inspect().unwrap());
+    });
     assert_eq!(held.unwrap_err().message, "process_inventory_incomplete");
     assert_eq!(unknown.unwrap_err().message, "process_inventory_incomplete");
     fs::remove_file(task.join("stat")).unwrap();
