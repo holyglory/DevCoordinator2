@@ -546,6 +546,8 @@ pub enum ExecutionProfile {
     PassiveWait,
     Finite,
     Extended,
+    /// Verify removal receipts on the existing read or mutation pool.
+    CheckoutReceipt,
 }
 
 impl OperationDefinition {
@@ -560,6 +562,10 @@ impl OperationDefinition {
             ExecutionProfile::PassiveWait | ExecutionProfile::Finite => None,
             ExecutionProfile::Extended => Some(20),
             ExecutionProfile::Ordinary => Some(10),
+            // One fresh Git listing per affected store, in sequence. Allow
+            // three full 30s probes plus the ordinary exchange budget. Larger
+            // batches can still hit this ceiling and require inspection.
+            ExecutionProfile::CheckoutReceipt => Some(100),
         }
     }
 }
@@ -896,9 +902,9 @@ operation_catalog! {
     ProjectCheckoutRemovePlanStatus, "project.checkout.remove.plan.status", "Read a checkout review's phase, last progress and any current wait with its cause, elapsed time and what lets it resume.", READ_SERVER_VIEWER, Protocol, ["project_checkout_remove_plan_status"], project::cleanup::JobReference, project::cleanup::ReviewJob;
     ProjectCheckoutRemovePlanCancel, "project.checkout.remove.plan.cancel", "Cancel one asynchronous checkout review without deleting files.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_plan_cancel"], project::cleanup::JobReference, project::cleanup::ReviewJob;
     ProjectCheckoutRemoveApprove, "project.checkout.remove.approve", "Approve one fingerprint-bound cleanup plan.", REVERSIBLE_SERVER_ADMIN, Protocol, ["project_checkout_remove_approve"], project::cleanup::Approve, project::cleanup::ApprovalReceipt;
-    ProjectCheckoutRemoveStart, "project.checkout.remove.start", "Start exact approved checkout cleanup on the shared storage engine.", DESTRUCTIVE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_start"], project::cleanup::Start, project::cleanup::RemovalJob;
-    ProjectCheckoutRemoveJob, "project.checkout.remove.job", "Verify a checkout cleanup job and its exact removal receipts.", READ_SERVER_VIEWER, Protocol, ["project_checkout_remove_job"], project::cleanup::JobReference, project::cleanup::RemovalJob;
-    ProjectCheckoutRemoveCancel, "project.checkout.remove.cancel", "Request cancellation of one owned checkout cleanup job.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_cancel"], project::cleanup::JobReference, project::cleanup::RemovalJob;
+    ProjectCheckoutRemoveStart, "project.checkout.remove.start", "Start exact approved checkout cleanup on the shared storage engine.", DESTRUCTIVE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_start"], project::cleanup::Start, project::cleanup::RemovalJob, CheckoutReceipt;
+    ProjectCheckoutRemoveJob, "project.checkout.remove.job", "Verify a checkout cleanup job and its exact removal receipts.", READ_SERVER_VIEWER, Protocol, ["project_checkout_remove_job"], project::cleanup::JobReference, project::cleanup::RemovalJob, CheckoutReceipt;
+    ProjectCheckoutRemoveCancel, "project.checkout.remove.cancel", "Request cancellation of one owned checkout cleanup job.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_remove_cancel"], project::cleanup::JobReference, project::cleanup::RemovalJob, CheckoutReceipt;
     ProjectCheckoutArtifactList, "project.checkout.artifact.list", "List explicit build and dependency artifact ownership links for one checkout.", READ_SERVER_VIEWER, Protocol, ["project_checkout_artifact_list"], project::artifacts::List, project::artifacts::Page;
     ProjectCheckoutArtifactAdopt, "project.checkout.artifact.adopt", "Bind one observed build artifact to a checkout with revision and identity proof.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_adopt"], project::artifacts::Adopt, project::artifacts::Association;
     ProjectCheckoutArtifactDetach, "project.checkout.artifact.detach", "Detach one explicit checkout artifact ownership link.", REVERSIBLE_PROJECT_OPERATOR, Protocol, ["project_checkout_artifact_detach"], project::artifacts::Detach, project::artifacts::Association;
@@ -1487,13 +1493,34 @@ mod tests {
                 .role,
             Role::Viewer
         );
-        assert_eq!(
-            operation("project.checkout.remove.start")
-                .unwrap()
-                .policy
-                .effect,
-            Effect::Destructive
-        );
+        for (name, policy) in [
+            (
+                "project.checkout.remove.start",
+                DESTRUCTIVE_PROJECT_OPERATOR,
+            ),
+            ("project.checkout.remove.job", READ_SERVER_VIEWER),
+            (
+                "project.checkout.remove.cancel",
+                REVERSIBLE_PROJECT_OPERATOR,
+            ),
+        ] {
+            let definition = operation(name).unwrap();
+            assert_eq!(definition.policy, policy);
+            assert!(!definition.long_running() && !definition.passive_wait());
+            assert_eq!(definition.response_timeout_seconds(), Some(100));
+            let tool = mcp_tool(&name.replace('.', "_")).unwrap();
+            assert_eq!(tool.operation.id, definition.id);
+        }
+        for name in [
+            "project.checkout.remove.plan.status",
+            "project.job.status",
+            "storage.job.status",
+        ] {
+            assert_eq!(
+                operation(name).unwrap().response_timeout_seconds(),
+                Some(10)
+            );
+        }
         assert_eq!(
             operation("project.branch.retire").unwrap().policy.role,
             Role::Administrator

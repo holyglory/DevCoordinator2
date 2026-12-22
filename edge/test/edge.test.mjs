@@ -99,6 +99,11 @@ before(async () => {
         pendingWaitHooks.received();
         return;
       }
+      if (req.params.project_id === 'lost-reply') {
+        // A parser may quote invalid response bytes in its diagnostic.
+        socket.end(['project.checkout.remove.start', 'project.job.status'].includes(req.operation) ? 'private-diagnostic\n' : '');
+        return;
+      }
       socket.end(`${JSON.stringify({ protocol: 3, id: req.id, ok: true, data: { echoed: req.operation, identity: req.client.identity, params: req.params } })}\n`);
     } });
   });
@@ -356,6 +361,28 @@ test('sign-in admits the invited identity via the daemon and enforces grants per
   assert.ok(daemonCalls.some((c) => c.operation === 'test.log.catalog'
     && c.client.identity === 'dev@example.test'));
   assert.equal((await get('/api/v3/deployment.list', { method: 'POST', body: {} })).status, 401);
+  const malformed = await get('/api/v3/project.job.status', {
+    cookie: session, method: 'POST', body: { project_id: 'lost-reply', job_id: 'job' },
+  });
+  assert.equal(malformed.status, 503);
+  assert.deepEqual(JSON.parse(malformed.body).error, {
+    code: 'daemon_unavailable', message: 'invalid protocol-v3 daemon JSON',
+  });
+  for (const action of ['start', 'job', 'cancel']) {
+    const operation = `project.checkout.remove.${action}`;
+    const body = action === 'start'
+      ? { project_id: 'lost-reply', plan_id: 'plan', fingerprint: 'private-print', idempotency_key: 'private-key' }
+      : { project_id: 'lost-reply', job_id: 'job' };
+    const count = daemonCalls.length;
+    const response = await get(`/api/v3/${operation}`, { cookie: session, method: 'POST', body });
+    assert.equal(daemonCalls.length, count + 1);
+    assert.equal(response.status, 503);
+    const { error } = JSON.parse(response.body);
+    assert.equal(error.code, 'daemon_unavailable');
+    assert.match(error.message, /project\.checkout\.remove\.job/);
+    if (action === 'start') assert.match(error.message, /storage\.history without an artifact filter/);
+    assert.doesNotMatch(response.body, /private-|example\.test|lost-reply/);
+  }
   // ping is the daemon's one dotless operation and passes; other dotless words
   // are grammar garbage and never reach the daemon.
   const ping = await get('/api/v3/ping', { cookie: session, method: 'POST', body: {} });

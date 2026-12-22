@@ -235,21 +235,7 @@ pub(crate) fn retire(
             }
             let components = target.relative_path.split('/').collect::<Vec<_>>();
             let (name, directories) = components.split_last().expect("validated scratch path");
-            if !is_output(name)
-                || directories.iter().any(|part| {
-                    matches!(
-                        *part,
-                        ".git"
-                            | ".hg"
-                            | ".svn"
-                            | ".devcoordinator"
-                            | "node_modules"
-                            | "src"
-                            | "source"
-                            | "fixtures"
-                    )
-                })
-            {
+            if !is_output(name) || components.iter().any(|part| protected_component(part)) {
                 return Ok(Status::Unsupported);
             }
             let Some(parent) =
@@ -333,6 +319,27 @@ fn output_parent(
         directory = child;
     }
     Ok(Some(directory))
+}
+
+// A reviewed tree and an individually selected output must both leave
+// private metadata, hidden paths and source directories in place.
+fn protected_component(name: &str) -> bool {
+    use crate::storage::{fs, native::HostBackend};
+    let name = name.to_ascii_lowercase();
+    // Apply the ignored-file review exclusions to stems too. A suffix
+    // such as ".log" cannot turn a chat archive into a test output.
+    let stem = name.split_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    name.starts_with('.')
+        || matches!(
+            stem,
+            "node_modules" | "src" | "source" | "fixtures" | "private" | "credentials" | "secrets"
+        )
+        || matches!(
+            name.rsplit_once('.'),
+            Some((_, "pem" | "key" | "p12" | "pfx"))
+        )
+        || fs::protected_metadata_name(name.as_ref())
+        || !HostBackend::ignored_review_path_allowed(Path::new(stem))
 }
 
 fn is_output(name: &str) -> bool {

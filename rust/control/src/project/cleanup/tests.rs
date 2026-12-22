@@ -444,7 +444,10 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../console/locales");
     let destination = fixture.checkout.join("public-translations");
     copy_translation_fixture(&source, &destination);
-    original_auth_catalogs(&fixture.checkout);
+    original_auth_catalogs(&fixture.checkout.join("console/locales"));
+    // Both published copies have the same reviewed contents. Their roots,
+    // names and depth are unrelated and neither can fill gaps in the other.
+    original_auth_catalogs(&fixture.checkout.join("packages/lantern/strings"));
     // Real catalogs are larger than the generic 64 KiB Git command budget.
     let full_catalog = serde_json::json!({"app.title": "Circuits".repeat(32 * 1024)}).to_string();
     for (path, contents) in [
@@ -478,12 +481,32 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
             r#"{"title":"Home"}"#,
         ),
         (
+            "retirement/previous/frontend/messages/fr/home.json",
+            r#"{"title":"Accueil"}"#,
+        ),
+        (
             "retirement/2026-09-06-implementation/frontend/messages/en/admin.json",
             r#"{"title":"Administration"}"#,
         ),
         (
             "retirement/2026-09-06-implementation/frontend/app/[lang]/(public)/account/messages/page.tsx",
             "export default function Page() { return <main>Account messages</main>; }",
+        ),
+        (
+            "packages/lantern/app/messages/page.tsx",
+            "export default function Page() { return <main>Library</main>; }",
+        ),
+        (
+            "packages/lantern/messages/fr-CA/library.json",
+            r#"{"title":"Collections"}"#,
+        ),
+        (
+            "packages/widget/messages/en-GB/menu.json",
+            r#"{"title":"Library","body":"Choose a book"}"#,
+        ),
+        (
+            "packages/widget/messages/fr-CA/menu.json",
+            r#"{"body":"Choisir un livre","title":"Bibliothèque"}"#,
         ),
     ] {
         let path = fixture.checkout.join(path);
@@ -497,6 +520,7 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
             "--",
             "public-translations",
             "console/locales",
+            "packages",
             "locales",
             "frontend",
             "retirement",
@@ -743,9 +767,9 @@ fn safe_checkout_removal_keeps_tasks_history_refs_and_canonical_source() {
     );
 }
 
-fn original_auth_catalogs(checkout: &Path) {
+fn original_auth_catalogs(directory: &Path) {
     for (relative, bytes) in crate::automation_test_support::public_sign_in_v1() {
-        let path = checkout.join(relative);
+        let path = directory.join(relative.strip_prefix("console/locales").unwrap());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
@@ -889,18 +913,26 @@ fn checkout_review_counts_root_owned_log_metadata_without_waiving_protection() {
 #[test]
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn exact_console_approval_allows_known_loss_but_stale_content_requires_a_new_plan() {
-    // A committed public route can be clean when planned and still acquire
+    // Committed source can be clean when planned and still acquire
     // private working bytes without changing its masked index or status.
-    {
+    for relative in [
+        "frontend/src/app/messages/page.tsx",
+        "resources/account/strings/en/auth.json",
+        "resources/account/strings/manifest.json",
+    ] {
         let masked = CheckoutFixture::new();
-        let relative = "frontend/src/app/messages/page.tsx";
         let route = masked.checkout.join(relative);
-        fs::create_dir_all(route.parent().unwrap()).unwrap();
-        fs::write(&route, "export default function Page() { return null; }\n").unwrap();
-        git(&masked.checkout, &["add", "--", relative]);
+        if relative.ends_with(".tsx") {
+            fs::create_dir_all(route.parent().unwrap()).unwrap();
+            fs::write(&route, "export default function Page() { return null; }\n").unwrap();
+            git(&masked.checkout, &["add", "--", relative]);
+        } else {
+            original_auth_catalogs(&masked.checkout.join("resources/account/strings"));
+            git(&masked.checkout, &["add", "--", "resources"]);
+        }
         git(
             &masked.checkout,
-            &["commit", "-qm", "public route before review"],
+            &["commit", "-qm", "public source before review"],
         );
         git(&masked.checkout, &["push", "-q", "origin", "feature"]);
         git(
@@ -1323,6 +1355,42 @@ fn replacement_active_leases_and_expiry_cannot_be_approved_away() {
 #[ignore = "requires a marked isolated root work area and explicit nonroot Git/PostgreSQL identities"]
 fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
     for scope in [
+        "tracked-message-envelope",
+        "tracked-unproved-conventional",
+        "tracked-region-duplicate",
+        "tracked-same-translation",
+        "tracked-catalog-key-mismatch",
+        "tracked-catalog-module-mismatch",
+        "tracked-catalog-package-mismatch",
+        "tracked-non-catalog",
+        "tracked-catalog-credentials",
+        "tracked-catalog-inbox",
+        "tracked-catalog-nested",
+        "tracked-catalog-duplicate",
+        "tracked-catalog-private",
+        "tracked-catalog-private-root",
+        "tracked-catalog-protected-root",
+        "tracked-catalog-secret-segment",
+        "tracked-catalog-inbox-segment",
+        "tracked-catalog-hidden-root",
+        "tracked-catalog-credential-case",
+        "tracked-catalog-messages-case",
+        "tracked-forged-catalog",
+        "tracked-false-locale",
+        "tracked-false-route",
+        "tracked-comment-route",
+        "tracked-text-route",
+        "tracked-comment-style",
+        "tracked-unrelated-package",
+        "tracked-unrelated-style",
+        "tracked-nested-messages",
+        "auth-private-ancestor",
+        "auth-protected-ancestor",
+        "auth-mixed-bundles",
+        "auth-extra-catalog",
+        "auth-head-extra",
+        "auth-staged-change",
+        "auth-wrong-mode",
         "credentials",
         "auth-credentials",
         "tracked-auth-credentials",
@@ -1341,6 +1409,8 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
         "masked-locale-catalog",
         "untracked-file-in-message-route",
         "masked-message-route-change",
+        "masked-message-route-missing",
+        "unpublished-route",
         "credential-in-npm-config",
         "extra-npm-configuration",
         "masked-npm-config",
@@ -1375,6 +1445,46 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                     git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
                 }
             }
+            "auth-private-ancestor"
+            | "auth-protected-ancestor"
+            | "auth-mixed-bundles"
+            | "auth-extra-catalog"
+            | "auth-head-extra"
+            | "auth-staged-change"
+            | "auth-wrong-mode" => {
+                let root = &fixture.checkout;
+                let relative = match scope {
+                    "auth-private-ancestor" => "packages/private/strings",
+                    "auth-protected-ancestor" => "packages/messages/strings",
+                    _ => "packages/lantern/strings",
+                };
+                let bundle = root.join(relative);
+                original_auth_catalogs(&bundle);
+                let target = bundle.join("en/auth.json");
+                if matches!(scope, "auth-extra-catalog" | "auth-head-extra") {
+                    fs::create_dir(bundle.join("xx")).unwrap();
+                    fs::copy(&target, bundle.join("xx/auth.json")).unwrap();
+                } else if scope == "auth-wrong-mode" {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+                } else if scope == "auth-mixed-bundles" {
+                    original_auth_catalogs(&root.join("packages/other/strings"));
+                    fs::remove_file(&target).unwrap();
+                }
+                let public = fs::read(&target).ok();
+                if scope == "auth-staged-change" {
+                    fs::write(&target, "fixture-secret-never-returned").unwrap();
+                }
+                git(root, &["add", "--", "packages"]);
+                git(root, &["commit", "-qm", "bundle integrity control"]);
+                git(root, &["push", "-q", "origin", "feature"]);
+                if scope == "auth-staged-change" {
+                    fs::write(&target, public.unwrap()).unwrap();
+                    git(root, &["add", "--", "packages"]);
+                } else if scope == "auth-head-extra" {
+                    git(root, &["rm", "--", "packages/lantern/strings/xx/auth.json"]);
+                }
+            }
             "auth-catalog-replaced-value"
             | "auth-catalog-unpublished"
             | "auth-catalog-masked"
@@ -1383,7 +1493,7 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
             | "auth-manifest-masked"
             | "auth-manifest-symlink" => {
                 let root = &fixture.checkout;
-                original_auth_catalogs(root);
+                original_auth_catalogs(&root.join("console/locales"));
                 let catalog = "console/locales/en/auth.json";
                 let manifest = "console/locales/manifest.json";
                 if scope == "auth-catalog-replaced-value" {
@@ -1467,12 +1577,153 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                     fs::write(path, format!("{public}{credential}")).unwrap();
                 }
             }
-            "tracked-credential-in-locale-file"
+            "tracked-unproved-conventional"
+            | "tracked-region-duplicate"
+            | "tracked-same-translation"
+            | "tracked-catalog-key-mismatch"
+            | "tracked-catalog-module-mismatch"
+            | "tracked-catalog-package-mismatch" => {
+                let root = &fixture.checkout;
+                let first = "frontend/messages/en/home.json";
+                let second = match scope {
+                    "tracked-region-duplicate" => "frontend/messages/en-GB/home.json",
+                    "tracked-catalog-module-mismatch" => "frontend/messages/fr/other.json",
+                    "tracked-catalog-package-mismatch" => "other/messages/fr/home.json",
+                    _ => "frontend/messages/fr/home.json",
+                };
+                let translated = match scope {
+                    "tracked-same-translation" => r#"{ "title" : "Home" }"#,
+                    "tracked-catalog-key-mismatch" => r#"{"heading":"Accueil"}"#,
+                    _ => r#"{"title":"Accueil"}"#,
+                };
+                for (relative, contents) in [(first, r#"{"title":"Home"}"#), (second, translated)] {
+                    if relative == second && scope == "tracked-unproved-conventional" {
+                        continue;
+                    }
+                    let file = root.join(relative);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, contents).unwrap();
+                    git(root, &["add", "--", relative]);
+                }
+                git(root, &["commit", "-qm", "incomplete locale evidence"]);
+                git(root, &["push", "-q", "origin", "feature"]);
+            }
+            "tracked-message-envelope"
+            | "tracked-non-catalog"
+            | "tracked-catalog-credentials"
+            | "tracked-catalog-inbox"
+            | "tracked-catalog-nested"
+            | "tracked-catalog-duplicate"
+            | "tracked-catalog-private"
+            | "tracked-catalog-private-root"
+            | "tracked-catalog-protected-root"
+            | "tracked-catalog-secret-segment"
+            | "tracked-catalog-inbox-segment"
+            | "tracked-catalog-hidden-root"
+            | "tracked-catalog-credential-case"
+            | "tracked-catalog-messages-case"
+            | "tracked-forged-catalog"
+            | "tracked-false-locale"
+            | "tracked-false-route"
+            | "tracked-comment-route"
+            | "tracked-text-route"
+            | "tracked-comment-style"
+            | "tracked-unrelated-package"
+            | "tracked-unrelated-style"
+            | "tracked-nested-messages"
+            | "tracked-credential-in-locale-file"
             | "tracked-nested-locale-file"
             | "tracked-non-locale-file"
             | "oversized-locale-catalog"
             | "masked-locale-catalog" => {
                 let (relative, contents) = match scope {
+                    "tracked-message-envelope" => (
+                        "frontend/messages/en/home.json",
+                        r#"{"sender":"Alice","body":"fixture-secret-never-returned"}"#,
+                    ),
+                    "tracked-non-catalog" => (
+                        "frontend/messages/en/home.json",
+                        "fixture-secret-never-returned",
+                    ),
+                    "tracked-catalog-credentials" => (
+                        "frontend/messages/en/home.json",
+                        r#"{"token":"fixture-secret-never-returned"}"#,
+                    ),
+                    "tracked-catalog-inbox" => {
+                        ("frontend/messages/en/inbox.json", r#"{"title":"Private"}"#)
+                    }
+                    "tracked-catalog-nested" => (
+                        "frontend/messages/en/home.json",
+                        r#"{"title":{"body":"Private"}}"#,
+                    ),
+                    "tracked-catalog-duplicate" => (
+                        "frontend/messages/en/home.json",
+                        r#"{"title":"Private","title":"Home"}"#,
+                    ),
+                    "tracked-catalog-private" => (
+                        "private/frontend/messages/en/home.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-catalog-private-root" => (
+                        "A/Private-State/frontend/messages/en/home.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-catalog-protected-root" => (
+                        "A/Sessions/frontend/messages/en/home.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-catalog-secret-segment" => (
+                        "frontend/messages/en/home.json",
+                        r#"{"app.access-ToKen":"fixture-secret-never-returned"}"#,
+                    ),
+                    "tracked-catalog-inbox-segment" => (
+                        "frontend/messages/en/accounts-InBox.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-catalog-hidden-root" => (
+                        "A/.ENV.production/frontend/messages/en/home.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-catalog-credential-case" => {
+                        ("frontend/messages/en/AUTH.json", r#"{"title":"Private"}"#)
+                    }
+                    "tracked-catalog-messages-case" => (
+                        "A/MESSAGES/frontend/messages/en/home.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-comment-route" => (
+                        "office/app/messages/page.tsx",
+                        "/*\nexport default function Page() { return null; }\n*/\n",
+                    ),
+                    "tracked-text-route" => (
+                        "office/app/messages/page.tsx",
+                        "const text = `\nexport default function Page() { return null; }\n`;\n",
+                    ),
+                    "tracked-comment-style" => {
+                        ("office/app/messages/page.css", "/* main { color: red; } */")
+                    }
+                    "tracked-unrelated-package" => {
+                        ("vault/messages/en/home.json", r#"{"title":"Private"}"#)
+                    }
+                    "tracked-unrelated-style" => (
+                        "office/app/other/messages/records.css",
+                        "main { display: block; }",
+                    ),
+                    "tracked-forged-catalog" => {
+                        ("unrelated/messages/en/home.json", r#"{"title":"Private"}"#)
+                    }
+                    "tracked-false-locale" => (
+                        "frontend/messages/inbox/home.json",
+                        r#"{"title":"Private"}"#,
+                    ),
+                    "tracked-false-route" => (
+                        "frontend/src/app/messages/page.tsx",
+                        "fixture-secret-never-returned",
+                    ),
+                    "tracked-nested-messages" => (
+                        "frontend/app/messages/messages/page.tsx",
+                        "export default function Page() { return null; }",
+                    ),
                     "tracked-credential-in-locale-file" => {
                         ("locales/messages/en.json", r#"{"token":"fixture-only"}"#)
                     }
@@ -1490,6 +1741,24 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                 };
                 let file = fixture.checkout.join(relative);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
+                if relative.starts_with("frontend/messages/") {
+                    // Isolate the invalid catalog from missing route evidence.
+                    let route = fixture.checkout.join("frontend/app/messages/page.tsx");
+                    fs::create_dir_all(route.parent().unwrap()).unwrap();
+                    fs::write(route, "export default function Page() { return null; }").unwrap();
+                    git(&fixture.checkout, &["add", "--", "frontend/app"]);
+                }
+                if matches!(
+                    scope,
+                    "tracked-comment-style"
+                        | "tracked-unrelated-package"
+                        | "tracked-unrelated-style"
+                ) {
+                    let route = fixture.checkout.join("office/app/messages/page.tsx");
+                    fs::create_dir_all(route.parent().unwrap()).unwrap();
+                    fs::write(route, "export default function Page() { return null; }").unwrap();
+                    git(&fixture.checkout, &["add", "--", "office"]);
+                }
                 if scope == "oversized-locale-catalog" {
                     let oversized = serde_json::json!({"app.title": "x".repeat(1024 * 1024)});
                     fs::write(&file, oversized.to_string()).unwrap();
@@ -1512,6 +1781,8 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
             }
             "tracked-private-messages"
             | "untracked-file-in-message-route"
+            | "masked-message-route-missing"
+            | "unpublished-route"
             | "masked-message-route-change" => {
                 let path = if scope == "tracked-private-messages" {
                     "private/messages/inbox.json"
@@ -1520,13 +1791,26 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                 };
                 let file = fixture.checkout.join(path);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(&file, "tracked fixture").unwrap();
+                let contents = if scope == "tracked-private-messages" {
+                    "tracked fixture"
+                } else {
+                    "export default function Page() { return null; }"
+                };
+                fs::write(&file, contents).unwrap();
                 git(&fixture.checkout, &["add", "--", path]);
+                if scope == "masked-message-route-missing" {
+                    let catalog = fixture.checkout.join("frontend/messages/en/home.json");
+                    fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+                    fs::write(catalog, r#"{"title":"Home"}"#).unwrap();
+                    git(&fixture.checkout, &["add", "--", "frontend/messages"]);
+                }
                 git(
                     &fixture.checkout,
                     &["commit", "-qm", "tracked messages fixture"],
                 );
-                git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                if scope != "unpublished-route" {
+                    git(&fixture.checkout, &["push", "-q", "origin", "feature"]);
+                }
                 if scope == "untracked-file-in-message-route" {
                     fs::write(
                         file.with_file_name("inbox.json"),
@@ -1534,12 +1818,19 @@ fn protected_credentials_nested_sources_and_primary_copies_remain_blocked() {
                     )
                     .unwrap();
                 }
-                if scope == "masked-message-route-change" {
+                if matches!(
+                    scope,
+                    "masked-message-route-change" | "masked-message-route-missing"
+                ) {
                     git(
                         &fixture.checkout,
                         &["update-index", "--skip-worktree", "--", path],
                     );
-                    fs::write(file, "fixture-secret-never-returned").unwrap();
+                    if scope == "masked-message-route-missing" {
+                        fs::remove_file(file).unwrap();
+                    } else {
+                        fs::write(file, "fixture-secret-never-returned").unwrap();
+                    }
                 }
             }
             "nested" => {
@@ -1596,15 +1887,40 @@ fn cancelled_cleanup_and_recreated_directory_never_issue_verified_removal() {
         .service
         .checkout_remove_start(fixture.start(&plan, None), &caller())
         .unwrap();
-    fixture
+    // A caller missing the start reply can identify this cleanup before
+    // any item receipt exists. The review job has the same plan ID.
+    let history = fixture
         .storage
-        .cancel(
-            storage_api::JobReference {
-                job_id: queued.job.job_id.clone(),
-            },
-            &caller(),
-        )
+        .history(storage_api::HistoryRequest::default())
         .unwrap();
+    let matches = history
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.kind == "cleanup"
+                && job.actor == caller().actor()
+                && job.plan_id.as_ref() == Some(&plan.plan_id)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].receipts.is_empty());
+    assert_eq!(matches[0].job_id, queued.job.job_id);
+    let reference = removal::JobReference {
+        project_id: plan.project_id.clone(),
+        job_id: matches[0].job_id.clone(),
+    };
+    let found = fixture
+        .service
+        .checkout_remove_job(reference.clone(), &caller())
+        .unwrap();
+    assert_eq!(found.job.job_id, queued.job.job_id);
+    assert!(matches!(found.job.state, storage_api::JobState::Queued));
+    let cancelled = fixture
+        .service
+        .checkout_remove_cancel(reference, &caller())
+        .unwrap();
+    assert_eq!(cancelled.job.job_id, queued.job.job_id);
+    assert!(!cancelled.targets[0].fully_removed);
     fixture
         .storage
         .execute_queued_job_for_fixture(&queued.job.job_id)

@@ -277,6 +277,15 @@ Follow the same job through a late revision or deadline check. Keep its
 original `plan_id` and any `refreshed_plan_ids` as evidence. Never start a
 successor plan yourself or repeat a completed removal.
 
+For `checkout_removal_unconfirmed`, follow `inspect-checkout-removal`.
+Never repeat a start or cancellation to learn its result. With a known job
+ID, read `project.checkout.remove.job` for that project and job. If the
+start reply was lost, use authorized `storage.history` pages to match the
+original `plan_id` and `actor` to a single cleanup job. Omit `artifact_id`
+because a queued job can have no receipts. Carry `next_before_ms` and any
+`next_before_job_id` into `before_ms` and `before_job_id`. Verify that job
+and each checkout. An absent or ambiguous match leaves removal unconfirmed.
+
 For terminal holds, read every receipt and any `recovery` on the job.
 Check `project.checkout.remove.plan.status` or `project.checkout.remove.job`
 for checkout work. If Git registrations changed, run `project.refresh`,
@@ -719,6 +728,12 @@ already establishes an unfinished outcome. Record it when decided:
   Use `test.scratch.hold` with checkout path, failed run ID and `until_ms`
   within 24 hours to keep diagnostics across cleanup. While held, do new
   work in another checkout. Release that exact run with `until_ms: 0`.
+  For `test.scratch.retention.retire_aged`, select only the exact old
+  outputs reviewed for that checkout and terminal run. A whole directory
+  requires its own independent data decision, original consent, complete
+  manifest and verified producer. Never infer ownership from a name or
+  run a fixture to inspect it. Preserve a hold or interrupted staging
+  record and inspect the same selection before any further action.
 
   `delivery.json` is a separate small file inside the retained artifact. It
   must match the `Verification` contract: source and observed file digests,
